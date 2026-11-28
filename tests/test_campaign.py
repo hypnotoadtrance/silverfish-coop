@@ -358,6 +358,76 @@ class AsyncCampaignCheckpointTests(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(self.store, "_write", side_effect=pause_first_primary))
 
+    async def test_retained_checkpoint_accepts_a_lease_released_while_checkpoint_is_starting(self):
+        self.resume.set()
+        leaving_identity, leaving = CampaignStoreTests.create_guest(self.store, "Leaving")
+        reserved_identity, reserved = CampaignStoreTests.create_guest(self.store, "Reserved")
+        offline_identity, offline = CampaignStoreTests.create_guest(self.store, "Offline")
+        leaving_id, reserved_id, offline_id = (character["character_id"] for character in (leaving, reserved, offline))
+        leaving_lease = self.store.activate(character_id=leaving_id, **leaving_identity)["lease_id"]
+        reserved_lease = self.store.activate(character_id=reserved_id, **reserved_identity)["lease_id"]
+        self.store.disconnect(reserved_lease)
+        prior_revision = self.store.revision
+        snapshot_start, allow_snapshot = threading.Event(), threading.Event()
+        candidate = self.store._checkpoint_candidate
+
+        def pause_candidate(*args, **kwargs):
+            snapshot_start.set()
+            if not allow_snapshot.wait(5):
+                raise TimeoutError("test did not release the lease snapshot")
+            return candidate(*args, **kwargs)
+
+        with patch.object(self.store, "_checkpoint_candidate", side_effect=pause_candidate):
+            checkpoint = asyncio.create_task(self.store.checkpoint_async(
+                {"visit": 1}, {}, retained_states={
+                    leaving_id: (leaving_lease, {"health": 15}),
+                    reserved_id: (reserved_lease, {"health": 35}),
+                    offline_id: (None, {"health": 70}),
+                },
+            ))
+            try:
+                self.assertTrue(await asyncio.to_thread(snapshot_start.wait, 3))
+                self.store.release(leaving_lease)
+            finally:
+                allow_snapshot.set()
+            self.assertEqual(await checkpoint, prior_revision + 1)
+        self.assertEqual(self.store.status()["world"], {"visit": 1})
+        for identity, health in ((leaving_identity, 15), (reserved_identity, 35), (offline_identity, 70)):
+            self.assertEqual(self.store.list_characters(**identity)[0]["state"], {"health": health})
+
+    async def test_invalid_retained_checkpoint_leaves_the_complete_prior_revision_intact(self):
+        self.resume.set()
+        identity, active = CampaignStoreTests.create_guest(self.store, "Active")
+        _, offline = CampaignStoreTests.create_guest(self.store, "Offline")
+        _, deleted = CampaignStoreTests.create_guest(self.store, "Deleted")
+        status = self.store.status()
+        active_id, offline_id, deleted_id = (character["character_id"] for character in (active, offline, deleted))
+        self.store.remove_character(status["campaign_id"], status["revision"], deleted_id)
+        prior_lease = self.store.activate(character_id=active_id, **identity)["lease_id"]
+        self.store.release(prior_lease)
+        active_lease = self.store.activate(character_id=active_id, **identity)["lease_id"]
+        before = self.store.status()
+        primary, previous = self.store.path.read_bytes(), self.store.previous_path.read_bytes()
+        cases = (
+            ("replacement lease", {}, {}, {active_id: (prior_lease, {})}, LeaseError),
+            ("new lease", {}, {}, {active_id: (None, {})}, LeaseError),
+            ("leased overlap", {active_lease: {"health": 2}}, {}, {active_id: (active_lease, {})}, LeaseError),
+            ("unleased overlap", {}, {offline_id: {"health": 2}}, {offline_id: (None, {})}, LeaseError),
+            ("deleted", {}, {}, {deleted_id: (None, {})}, LeaseError),
+            ("unknown", {}, {}, {str(uuid.uuid4()): (None, {})}, LeaseError),
+            ("malformed bound", {}, {}, {offline_id: (True, {})}, CampaignFormatError),
+            ("malformed state", {active_lease: {"health": 2}}, {},
+             {offline_id: (None, {"health": float("nan")})}, CampaignFormatError),
+        )
+        for label, leased, unleased, retained, error in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(error):
+                    await self.store.checkpoint_async({"visit": 2}, leased, unleased_states=unleased,
+                                                      retained_states=retained)
+                self.assertEqual(self.store.status(), before)
+                self.assertEqual(self.store.path.read_bytes(), primary)
+                self.assertEqual(self.store.previous_path.read_bytes(), previous)
+
     async def test_reads_continue_until_an_ordered_checkpoint_publishes(self):
         first = asyncio.create_task(self.store.checkpoint_async({"visit": 1}, {}))
         try:

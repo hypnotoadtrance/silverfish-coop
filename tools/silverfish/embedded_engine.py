@@ -1,7 +1,7 @@
 """Lease the exact staged Unreal process that owns the embedded Python worker."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 import threading
+import uuid
 
 from . import native_host_save, native_title_entry, runtime
 from .control import NAME
@@ -28,6 +29,7 @@ _UUID = re.compile(r"[a-f0-9]{32}")
 _FEATURE = re.compile(r"SILVERFISH_COOP_[A-Z0-9_]+")
 _STARTUP_OPTIONS = ("userdir", "multihome", "port")
 _STARTUP_OPTION = re.compile(r"(?<!\w)(?:userdir|multihome|port)\s*=", re.IGNORECASE)
+_CREATOR_MAP = "/Game/Classes/Maps/CharacterSelect_Map_P"
 _MAX_TIMEOUT = 30
 
 
@@ -393,6 +395,74 @@ class EmbeddedEngine:
                 or sequence <= self._sequence):
             raise RuntimeError("The initial host world did not match the current scoped launch")
         self._initial_host_world = InitialHostWorld(area, self._save_scope, sequence)
+
+    async def create_stock_host(self, scope: native_host_save.SaveScope, *,
+                                on_progress: Callable[[dict], None] | None = None,
+                                timeout: float = 30) -> dict | None:
+        """Open the stock host editor and qualify its finished host or cancelled title."""
+        if (self._state != "active" or not self.bridge.resident_host_native_status
+                or self.bridge.local_bridge is None or type(self.internal_port) is not int
+                or not 1 <= self.internal_port <= 65535 or self._save_scope != scope.id
+                or scope.profile != self.profile or self._initial_host_world is not None
+                or not 0 < timeout <= _MAX_TIMEOUT):
+            raise ValueError("The native host creator does not match the active engine lease")
+        slot = f"SFCoopLive_{uuid.uuid4().hex}"
+        opened = await self.bridge.command(
+            "native-resident-host-creator-open", scope.id, slot, str(self.internal_port), timeout=timeout,
+        )
+        sequence = opened["sequence"]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        creating = False
+        reported = None
+
+        def current(frame):
+            return (frame["sequence"] > sequence and frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True
+                    and frame.get("save_scope") == scope.id
+                    and frame.get("native_stock_creator", {}).get("working_slot") == slot)
+
+        def verify_working_save():
+            path = native_host_save.directory(scope) / f"{slot}.sav"
+            saved = path.lstat()
+            _assert_no_reparse(saved)
+            if path.resolve(strict=True) != path or not stat.S_ISREG(saved.st_mode) or saved.st_size < 16:
+                raise RuntimeError("The stock creator did not write its scoped Unreal save")
+            with path.open("rb") as stream:
+                if stream.read(4) != b"GVAS":
+                    raise RuntimeError("The stock creator wrote an invalid scoped Unreal save")
+
+        while True:
+            remaining = timeout if creating else deadline - loop.time()
+            frame = await self.bridge.wait_for(current, timeout=remaining)
+            sequence = frame["sequence"]
+            creator = frame["native_stock_creator"]
+            stage = creator["state"]
+            if stage == "cancelled":
+                if not _isolated_stock_title(frame, self._saved_directory):
+                    raise RuntimeError("The stock creator did not return to the isolated title")
+                return None
+            if stage == "failed":
+                detail = frame.get("diagnostic")
+                raise RuntimeError(detail if isinstance(detail, str) and detail
+                                   else "The stock creator could not finish the scoped campaign")
+            if stage == "verified":
+                area = creator.get("map")
+                local = frame.get("pawns", {}).get("local", {})
+                if (not area or area in {_CREATOR_MAP, runtime.MENU} or frame.get("remote_clients") != 0
+                        or not local.get("name", "").startswith(f"Player_FP_C {area}.")
+                        or not local.get("controller", "").startswith(f"PlayerControler_FP_C {area}.")):
+                    raise RuntimeError("The stock creator did not adopt an authoritative host pawn")
+                await asyncio.to_thread(verify_working_save)
+                self.record_initial_host_world(area, frame)
+                return frame
+            if stage == "creating" and frame.get("map") != _CREATOR_MAP:
+                raise RuntimeError("The stock creator reported an unexpected editor world")
+            if creating and stage != "creating":
+                deadline = loop.time() + timeout
+            creating = stage == "creating"
+            if on_progress is not None and stage != reported:
+                on_progress(frame)
+                reported = stage
 
     async def resume_stock_host(self, scope: native_host_save.SaveScope, saved: dict, *, timeout: float = 18) -> dict:
         """Restore a verified stock host generation using the ordinary native bridge."""

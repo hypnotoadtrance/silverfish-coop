@@ -122,6 +122,34 @@ class EmbeddedEngineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "already used"):
             await self.host()
 
+    async def test_native_creator_waits_for_its_exact_adopted_host_and_save(self):
+        engine = await self.host()
+        engine.bridge.resident_host_native_status = True
+        engine.bridge.local_bridge = Mock()
+        scope = embedded.native_host_save.SaveScope(engine.profile, "a" * 32)
+        engine._save_scope = scope.id
+        token = "4" * 32
+        area = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
+        slot = f"SFCoopLive_{token}"
+        save = embedded.native_host_save.directory(scope) / f"{slot}.sav"
+        save.parent.mkdir(parents=True)
+        save.write_bytes(b"GVAS" + bytes(24))
+        editor = {"sequence": 6, "map": embedded._CREATOR_MAP, "save_scope": scope.id,
+                  runtime.NATIVE_RESIDENT_HOST_STATUS: True,
+                  "native_stock_creator": {"state": "creating", "working_slot": slot}}
+        hosted = {**editor, "sequence": 8, "mode": "host", "state": "hosting", "map": area,
+                  "server_connection": False, "remote_clients": 0, "pawns": {"local": {
+                      "name": f"Player_FP_C {area}.Local",
+                      "controller": f"PlayerControler_FP_C {area}.Controller",
+                  }}, "native_stock_creator": {"state": "verified", "working_slot": slot, "map": area}}
+        engine.bridge.frames = [dict(hosted, save_scope="b" * 32), editor, dict(editor, sequence=7), hosted]
+        progress = Mock()
+        with patch.object(embedded.uuid, "uuid4", return_value=Mock(hex=token)):
+            self.assertEqual(await engine.create_stock_host(scope, on_progress=progress), hosted)
+        self.assertEqual(engine.bridge.commands, [("native-resident-host-creator-open", (scope.id, slot, "28016"), 30)])
+        progress.assert_called_once_with(editor)
+        self.assertEqual(engine.initial_host_world, embedded.InitialHostWorld(area, scope.id, 8))
+
     async def test_client_requires_its_own_role_and_no_startup_port(self):
         client = self.process_spec(self.client, host=False)
         self.startup.return_value = replace(client, argv=(*client.argv, "-port=28016"))

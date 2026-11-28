@@ -629,8 +629,9 @@ class Host:
 
             cleanup = prune_generations
         try:
+            retained = {"retained_states": retained_guest_changes} if retained_guest_changes else {}
             revision = await self.store.checkpoint_async(world, changes, unleased_states=unleased_states,
-                                                         after_commit=cleanup)
+                                                         after_commit=cleanup, **retained)
         except asyncio.CancelledError:
             # The disk commit may have completed without its caller applying the
             # proposed party in memory. Shutdown must not overwrite that commit.
@@ -678,22 +679,22 @@ class Host:
                 world.pop("native_rest", None)
         captures = guest_records or {}
         changes = self.checkpoint_guest_changes(status, captures)
-        if retained_guest_changes:
-            changes = retained_guest_changes | changes
+        detached = dict(unleased_states or {})
+        detached.update({character: state for character, (_, state) in (retained_guest_changes or {}).items()})
         if require_guest_frames:
             previous = {entry["character_id"]: entry["state"].get("native_guest_save") or {} for entry in status["characters"]}
             planned = [state.get("native_guest_save") for state in changes.values()]
             for character in require_guest_frames:
-                unleased = (unleased_states or {}).get(character, {}).get("native_guest_save")
-                expected = captures.get(character) or unleased
+                retained = detached.get(character, {}).get("native_guest_save")
+                expected = captures.get(character) or retained
                 if (not expected or expected.get("character_id") != character or not expected.get("slot")
                         or expected["slot"] == previous.get(character, {}).get("slot")
-                        or (expected not in planned and expected != unleased)):
+                        or (expected not in planned and expected != retained)):
                     raise RuntimeError("The checkpoint would omit a newly modified detached guest save")
         if guard := getattr(self, "restart_wipe_guard", None):
             guard.checkpoint(status, world, set(self.roles().values()), self.native_recipients(),
                              paired=native_record is not None, captures=captures, changes=changes,
-                             unleased=unleased_states or {})
+                             unleased=detached)
         return world, changes
 
     def checkpoint_guest_changes(self, status: dict, guest_records: dict[str, dict]) -> dict[str, dict]:
@@ -874,19 +875,11 @@ class Host:
             guest_records = await self.capture_guest_records(bridge)
         retained_changes = {}
         if missing := pending_guests.difference(guest_records, unleased_states or {}):
-            unleased_states = dict(unleased_states or {})
-            current_leases = {lease["character_id"] for lease in self.store.status()["leases"]}
             lease_ids = self.guest_lease_ids()
             for character in sorted(missing):
                 saved = await self.capture_retained_guest_save(bridge, character, source)
                 guest_records[character] = saved["native_guest_save"]
-                if character in current_leases:
-                    lease_id = lease_ids.get(character)
-                    if not lease_id:
-                        raise RuntimeError("The retained guest has no matching campaign lease")
-                    retained_changes[lease_id] = saved
-                else:
-                    unleased_states[character] = saved
+                retained_changes[character] = (lease_ids.get(character), saved)
         revision = await self.commit_checkpoint(saved_party if escrow_records else proposed_party,
                                                 native_record=record, guest_records=guest_records,
                                                 unleased_states=unleased_states, require_guest_frames=require_guest_frames,
@@ -5133,10 +5126,10 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             raise ValueError("The resident title does not own this campaign profile")
         embedded_port = resident_engine.internal_port
     resident_native = bool(resident_engine is not None and resident_engine.bridge.resident_host_native_status)
-    if resident_native and (stock_creator or start_preset or extraction is not None or friendly_fire):
-        raise ValueError("The native Host worker currently resumes a stock checkpoint with its existing rules")
+    if resident_native and (start_preset or extraction is not None or friendly_fire):
+        raise ValueError("The native Host worker uses the rules from the stock character creator or saved campaign")
     if stock_creator and (resident_engine is None or start_preset or start_zone or extraction is not None
-                          or not staged_script(work, "native_stock_creator.lua")):
+                          or not resident_native and not staged_script(work, "native_stock_creator.lua")):
         raise ValueError("Start a new resident campaign to use the stock character creator")
     if embedded_port is not None and (type(embedded_port) is not int or not 1 <= embedded_port <= 65535
                                       or port == embedded_port or not (native_events and native_guest and native_zones)):
@@ -5241,8 +5234,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                                        or not staged_script(work, "main.lua", "native-extraction-prepare")):
             raise ValueError("Stock extraction settings require a new authored native campaign with detached guest saves")
         native_record = old_world.get("native_host_save")
-        if resident_native and (save_scope is None or not native_record):
-            raise ValueError("The native Host worker requires an existing scoped stock checkpoint")
+        if resident_native and (save_scope is None or not (stock_creator or native_record)):
+            raise ValueError("The native Host worker needs a scoped stock campaign")
         if native_record and native_profile is None:
             raise ValueError("Restage the current mod to restore this campaign's native host save")
         saved_party = party.load_party(old_world.get("party"))
@@ -5337,16 +5330,23 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                     arguments += (dream["kind"],)
             if runtime_listener or embedded_port is not None:
                 arguments += (f"listener={internal_port}",)
-            if resident_native:
-                initial_game = await embedded.resume_stock_host(save_scope, native_record)
-            elif stock_creator:
-                initial_game = await _stock_creator_launch(bridge, control, internal_port, save_scope)
+            if stock_creator:
+                if resident_native:
+                    initial_game = await embedded.create_stock_host(
+                        save_scope,
+                        on_progress=lambda game: control.status(
+                            active=True, role="host", state="character_creation", game=game),
+                    )
+                else:
+                    initial_game = await _stock_creator_launch(bridge, control, internal_port, save_scope)
                 if initial_game is None:
                     stop_reason = "creator_cancelled"
                     return
                 entry_map = initial_game["map"]
                 if entry_map not in AUTHORED_MAPS and not (expanded_zones and entry_map in EXPANDED_MAPS):
                     raise RuntimeError("The stock creator selected an unqualified co-op start")
+            elif resident_native:
+                initial_game = await embedded.resume_stock_host(save_scope, native_record)
             else:
                 await bridge.command("host", entry_map, *arguments)
                 initial_game = await bridge.wait_for(lambda state: state["state"] == "hosting")
@@ -5515,7 +5515,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                             with contextlib.suppress(OSError, RuntimeError):
                                 peers = await transport.announce_session_end(control.generation, revision)
                                 control.event("host_recovery_notified", revision=revision, peers_acknowledged=peers)
-                        if native_guest and process.poll() is None:
+                        if native_guest and not resident_native and process.poll() is None:
                             with contextlib.suppress(OSError, RuntimeError):
                                 await bridge.command("native-guest-clear", timeout=2)
                 finally:

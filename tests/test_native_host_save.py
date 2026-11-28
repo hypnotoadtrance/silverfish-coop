@@ -171,12 +171,12 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         native_host_save.verify_record(self.host.native_profile, frame)
         self.assertEqual(released, [slot])
 
-    async def test_explicit_save_captures_a_retained_inventory_after_its_lease_expires(self):
+    async def test_explicit_save_keeps_the_observed_owner_when_a_retained_capture_outlives_the_lease(self):
         guest = "departed-character"
         pawn = "departed-pawn"
+        lease = "departing-lease"
         self.host.pending_guest_saves[guest] = (pawn, {"map": CROSSROADS, "location": [1, 2, 3], "health": 20})
-        self.host.store.status = Mock(return_value={"leases": []})
-        self.host.guest_lease_ids = Mock(return_value={})
+        self.host.guest_lease_ids = Mock(return_value={guest: lease})
 
         async def command(action, *arguments, **options):
             if action == "native-guest-save-release-retained":
@@ -186,6 +186,7 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
             if action == "native-guest-save-capture-retained":
                 character, slot = arguments
                 self.assertEqual(character, guest)
+                self.host.guest_lease_ids.return_value = {}
                 native_host_save.slot_path(self.host.native_profile, slot).write_bytes(b"GVAS" + bytes(32))
                 proof = {"map": CROSSROADS, "pawn": pawn, "slot": slot, "health": 19}
                 return {**self.host.last_game, "native_guest_save_retained_frames": {guest: proof}}
@@ -195,7 +196,9 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.host.checkpoint_native(self.bridge), 19)
         recorded = self.host.commit_checkpoint.await_args.kwargs
         self.assertEqual(recorded["require_guest_frames"], {guest})
-        state = recorded["unleased_states"][guest]
+        expected, state = recorded["retained_guest_changes"][guest]
+        self.assertEqual(expected, lease)
+        self.assertIsNone(recorded["unleased_states"])
         self.assertEqual((state["health"], state["native_guest_save"]["character_id"]), (19, guest))
         self.assertFalse(self.host.pending_guest_saves)
 

@@ -688,32 +688,55 @@ class CampaignStore:
             self._expire_leases(self._clock())
             self._drop_lease(self._get_lease(lease_id))
 
-    def _checkpoint_candidate(self, world, character_states, unleased_states=None):
+    def _checkpoint_candidate(self, world, character_states, unleased_states=None, *, retained_states=None):
         self._require_open()
         _validate_state(world)
         if type(character_states) is not dict:
             raise CampaignFormatError("Character snapshots must be keyed by lease ID.")
+        if retained_states is not None and type(retained_states) is not dict:
+            raise CampaignFormatError("Retained character snapshots must be keyed by character ID.")
         with self._mutex:
             self._expire_leases(self._clock())
             previous = self._data
-            leased = {lease.character_id for lease in self._lease_by_id.values()} if unleased_states else set()
             assignments = {lease_id: lease.character_id for lease_id, lease in self._lease_by_id.items()}
+        current_leases = {character_id: lease_id for lease_id, character_id in assignments.items()}
         candidate = copy.deepcopy(previous)
         candidate["world"] = copy.deepcopy(world)
+        characters = candidate["characters"]
+        updated = set()
         if unleased_states:
             if type(unleased_states) is not dict:
                 raise CampaignFormatError("Unleased character snapshots must be keyed by character ID.")
             for character_id, state in unleased_states.items():
-                if character_id in leased or character_id not in candidate["characters"]:
+                if character_id in current_leases or character_id not in characters:
                     raise LeaseError("The character is leased or no longer exists.")
                 _validate_state(state)
-                self._update_character_state(candidate["characters"][character_id], state)
+                self._update_character_state(characters[character_id], state)
+                updated.add(character_id)
         for lease_id, state in character_states.items():
             character_id = assignments.get(lease_id) if type(lease_id) is str else None
             if character_id is None:
                 raise LeaseError("The character lease is unavailable or expired.")
             _validate_state(state)
-            self._update_character_state(candidate["characters"][character_id], state)
+            self._update_character_state(characters[character_id], state)
+            updated.add(character_id)
+        if retained_states:
+            for character_id, retained in retained_states.items():
+                if not _is_uuid(character_id) or type(retained) is not tuple or len(retained) != 2:
+                    raise CampaignFormatError("A retained snapshot requires a character ID, lease, and state.")
+                expected_lease, state = retained
+                if expected_lease is not None and (type(expected_lease) is not str or not expected_lease):
+                    raise CampaignFormatError("A retained snapshot has an invalid expected lease.")
+                if character_id in updated:
+                    raise LeaseError("The retained character already has a checkpoint snapshot.")
+                character = characters.get(character_id)
+                if character is None or character["state"].get(DELETED) is True:
+                    raise LeaseError("The retained character no longer exists.")
+                current_lease = current_leases.get(character_id)
+                if current_lease is not None and current_lease != expected_lease:
+                    raise LeaseError("The retained character has a different lease.")
+                _validate_state(state)
+                self._update_character_state(character, state)
         return candidate
 
     @staticmethod
@@ -727,9 +750,9 @@ class CampaignStore:
         """Save a campaign and its exact character snapshots in one revision."""
         return self._write_checkpoint(world, character_states, unleased_states)
 
-    def _write_checkpoint(self, world, character_states, unleased_states, after_commit=None):
+    def _write_checkpoint(self, world, character_states, unleased_states, after_commit=None, *, retained_states=None):
         with self._writer:
-            candidate = self._checkpoint_candidate(world, character_states, unleased_states)
+            candidate = self._checkpoint_candidate(world, character_states, unleased_states, retained_states=retained_states)
             revision = self._commit(candidate)
             if after_commit is not None:
                 after_commit()
@@ -740,13 +763,14 @@ class CampaignStore:
         while not self._checkpoint_idle.is_set():
             await self._checkpoint_idle.wait()
 
-    async def checkpoint_async(self, world, character_states, *, unleased_states=None, after_commit=None):
+    async def checkpoint_async(self, world, character_states, *, unleased_states=None, retained_states=None, after_commit=None):
         """Commit on a worker and run optional cleanup before releasing the writer."""
         await self.wait_for_checkpoint()
         self._checkpoint_idle.clear()
         try:
             writer = asyncio.create_task(asyncio.to_thread(
                 self._write_checkpoint, world, character_states, unleased_states, after_commit,
+                retained_states=retained_states,
             ))
             try:
                 return await asyncio.shield(writer)
