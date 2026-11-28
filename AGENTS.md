@@ -10,7 +10,7 @@ When a shared gameplay path replaces a specialized patch, trace both paths throu
 
 # Local gameplay and shared outcomes
 
-Run stock input, personal gameplay, and presentation on the acting player's machine. Prefer reporting the stock result over forwarding input for the host to execute again. Give admitted guests the same trust as the host for their own inventories, equipment, stat changes, and actions. Preserve built-in traits and effects and discover supported content through stock classes and events.
+Run stock input, personal gameplay, and presentation on the acting player's machine. Prefer reporting the stock result over forwarding input for the host to execute again. Give admitted guests the same trust as the host for their own inventories, equipment, stat changes, and actions. Preserve built-in traits and effects and discover supported content through stock classes and events. When the base game offers an action through several menus or interactions, preserve each entry point and share the rule that applies the result.
 
 Use the host to relay outcomes and settle conflicts over shared resources such as the same pickup, trader stock, or a quest reward. Scope reports to the current visit, source, and operation. Make retries return the same result, preserve exact item data, and reconcile only the provisional changes a conflicting outcome affects. Keep local controls responsive while the network is catching up.
 

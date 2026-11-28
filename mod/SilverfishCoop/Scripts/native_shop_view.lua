@@ -4,6 +4,7 @@ local shopkeep = require("native_dialogue_shopkeep")
 local castaway = require("native_dialogue_castaway")
 local focus_fixture = require("native_shop_focus_fixture")
 local stock = require("native_shop_stock")
+local take_ammo_menu = require("native_take_ammo_menu")
 
 view.stock_render = "native-shop-view-render-stock"
 view.catalog_header_limit = 1024
@@ -46,6 +47,7 @@ local max_offers, max_money, max_sequence = 128, 2147483647, 9007199254740991
 local events_path, heartbeat_path, is_downed, binding, session
 local event_sequence = 0
 local lease_through = 0
+local stock_context_hook
 
 local function valid(object)
     return object ~= nil and object ~= false and object:IsValid()
@@ -53,6 +55,17 @@ end
 
 local function same(first, second)
     return valid(first) and valid(second) and first:GetAddress() == second:GetAddress()
+end
+
+local function install_stock_context_hook()
+    if stock_context_hook or type(SilverfishTakeNativeShopUnload) ~= "function" then return end
+    stock_context_hook = take_ammo_menu.watch(function(manager)
+        local current = session
+        if current and current.state == "ready" and stock.present(current, true)
+            and same(manager, current.screen.ItemManager) then
+            return current.screen
+        end
+    end)
 end
 
 local function exact(object, path)
@@ -407,6 +420,7 @@ function view.command(fields, state, phase)
         session.wallet, session.total, session.stock_offers, session.state = balance, total, rows, "ready"
         session.stock_selection, session.render_event = nil, event
         session.pending_event = nil
+        install_stock_context_hook()
         return "verified stock shop screen"
     end
     error("The authenticated merchant reply is invalid", 0)

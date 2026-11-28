@@ -1,7 +1,7 @@
 local inventory_view = {}
 local world_path = require("world_path")
 local guest_weapon = require("native_guest_weapon")
-local weapon_profiles = require("guest_weapon_registry")
+local take_ammo_menu = require("native_take_ammo_menu")
 local save_scope = require("native_save_scope")
 
 local enabled = os.getenv("SILVERFISH_COOP_NATIVE_INVENTORY_VIEW") == "1"
@@ -15,7 +15,6 @@ local inventory_action_event = "InpActEvt_IA_Inventory_K2Node_EnhancedInputActio
 local inventory_path = "/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C"
 local card_path = "/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C"
 local context_menu_path = "/Game/Classes/GUI/New/Components/ItemContextMenu.ItemContextMenu_C"
-local open_context_menu_path = "/Game/Classes/GUI/New/Components/ItemManager.ItemManager_C:OpenContextMenu"
 local split_popup_path = "/Game/Classes/GUI/New/Components/SplitStackPopup.SplitStackPopup_C"
 local item_guid = "GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"
 local item_class = "Item_Class_3_2813641E42AA35FC0693029E4EE49F81"
@@ -231,32 +230,17 @@ local function stock_cards(screen, save, guid, remaining, ordered, raw_ammo)
     end
 end
 
-local function take_ammo_button(screen)
-    local manager, panel = screen.ItemManager, screen.BackpackPanel
-    local menu = manager.ItemContextMenu
-    if not exact(menu, context_menu_path) or not menu:IsVisible() then return end
-    local card = menu["Item Card"]
-    if not exact(card, card_path) or not same(card.ItemManager, manager)
-        or (not same(card.InventoryWidget, panel) and not same(card, stock_equipped_card(screen, stock_card_guid(card)))) then return end
-    local class = card.Item[item_class]
-    local path = valid(class) and class:GetFullName():match("^BlueprintGeneratedClass (.+)$")
-    local count, maximum = card.Item[item_ammo], weapon_profiles.magazine_capacity[path]
-    if not maximum or math.type(count) ~= "integer" or count < 1 or count > maximum then return end
-    local button = menu.Button_SplitStack
-    if exact(button, "/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C") then return button end
+local function equipped_ammo_card(screen, card)
+    return same(card, stock_equipped_card(screen, stock_card_guid(card)))
 end
 
 local function install_stock_context_hook()
-    if stock_context_hook or type(RegisterHook) ~= "function" or not valid(StaticFindObject(open_context_menu_path)) then return end
-    stock_context_hook = RegisterHook(open_context_menu_path, function(context)
+    if stock_context_hook then return end
+    stock_context_hook = take_ammo_menu.watch(function(manager)
         local session = stock_session
         if not session or not valid(session.screen) or not can_view(session.context)
-            or not same(context:get(), session.screen.ItemManager) then return end
-        local button = take_ammo_button(session.screen)
-        if button then
-            button:UpdateText(FText("TAKE AMMO"))
-            button:SetVisibility(0)
-        end
+            or not same(manager, session.screen.ItemManager) then return end
+        return session.screen, equipped_ammo_card
     end)
 end
 
@@ -1035,7 +1019,7 @@ function inventory_view.command(fields, state, phase)
                 manager:InsertItem(screen.PlayerCard, -1)
             elseif fields[4] == "take-ammo" then
                 manager:OpenContextMenu(card)
-                local button = take_ammo_button(screen)
+                local button = take_ammo_menu.button(screen, equipped_ammo_card)
                 if not valid(button) or not button:IsVisible() or button.Button_Text:ToString() ~= "TAKE AMMO" then
                     error("The loaded stock weapon has no Take Ammo button after opening the context menu", 0)
                 end

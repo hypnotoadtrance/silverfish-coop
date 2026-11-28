@@ -73,7 +73,7 @@ from portable_simmi_jammer import accept_fine_vintage, instrument_jammer_sampler
 from portable_quarry_photo import verify_quarry_photo
 from portable_weather_travel import verify_weather_travel
 from portable_lightning import verify_stock_lightning
-from portable_stock_shop_unload import verify_stock_shop_unload_and_kit
+from portable_stock_shop_unload import verify_stock_ammo_kit, verify_stock_shop_unload
 from portable_storm import StockStormTrial
 from portable_stock_door import verify_stock_crossroads_door, verify_stock_crossroads_latch, verify_stock_dock_gate
 from portable_stock_shovel import verify_stock_buried_placements, verify_stock_shovel, verify_stock_shovel_reconnect
@@ -8950,7 +8950,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                  stock_bandage_revisit: bool = False, stock_shovel: bool = False, stock_shovel_loot: bool = False,
                  stock_shovel_quest: bool = False, stock_shovel_host_quest: bool = False,
                  stock_buried_placements: bool = False,
-                 stock_take_ammo: bool = False, stock_shop_unload_kit: bool = False,
+                 stock_take_ammo: bool = False, stock_shop_unload: bool = False, stock_ammo_kit: bool = False,
                  stock_shotguns: bool = False, stock_alternate_ammo: bool = False,
                  stock_impact_cues: bool = False,
                  stock_avatar_tail: bool = False, stock_avatar_binoculars: bool = False,
@@ -9138,7 +9138,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
         (stock_wipe_chooser, "wipe_chooser_host_first", "stock_wipe_chooser_host_first",
          lambda host, guest, pawn: verify_stock_wipe_chooser(host, guest, pawn, portable_probe_command, first="host")),
         (stock_take_ammo, "take_ammo", "stock_take_ammo", verify_stock_take_ammo),
-        (stock_shop_unload_kit, "shop_unload_kit", "stock_shop_unload_kit", verify_stock_shop_unload_and_kit),
+        (stock_shop_unload, "shop_unload", "stock_shop_unload", verify_stock_shop_unload),
+        (stock_ammo_kit, "stock_ammo_kit", "stock_ammo_kit", verify_stock_ammo_kit),
         (stock_guest_regen_traits, "stock_guest_regen_traits", "stock_guest_regen_traits",
          lambda host, guest, pawn: verify_stock_guest_regen_traits(host, guest, pawn, portable_probe_command)),
         (stock_shotguns, "observatory", "stock_shotguns",
@@ -9523,7 +9524,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             proof["stock_split_refusal_overlays"] = [
                 probes.enter_context(stock_split_refusal_overlay(game)) for game in games
             ]
-        if (stock_take_ammo or stock_shop_unload_kit or stock_shotguns or stock_impact_cues or stock_loki_guest
+        if (stock_take_ammo or stock_shop_unload or stock_ammo_kit or stock_shotguns or stock_impact_cues or stock_loki_guest
                 or resident_held_queue
                 or stock_interaction_feedback or stock_wipe_chooser):
             proof["stock_take_ammo_overlays"] = [
@@ -9702,7 +9703,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             proof["nonmirrored_startup_overlay"] = {
                 str(game): probes.enter_context(nonmirrored_startup_overlay(game)) for game in games
             }
-        if guest_shop_lease or stock_shop_unload_kit:
+        if guest_shop_lease or stock_shop_unload:
             overlays = [probes.enter_context(shop_lease_overlay(game)) for game in games]
             proof["shop_lease_overlay"] = dict(zip(map(str, games), overlays, strict=True))
             for key in ("script_source_overlay", "manifest_overlay_sha256"):
@@ -10438,8 +10439,10 @@ if __name__ == "__main__":
                         help="compare Crossroads walks with host Lua maintenance running and briefly suspended")
     parser.add_argument("--stock-guest-regen-traits", action="store_true",
                         help="verify personal artifact effects on stock regeneration for both players")
-    parser.add_argument("--stock-shop-unload-kit", action="store_true",
-                        help="verify unloading in the stock shop and opening a stock ammo kit")
+    parser.add_argument("--stock-shop-unload", action="store_true",
+                        help="verify unloading in the guest backpack of a stock merchant screen")
+    parser.add_argument("--stock-ammo-kit", action="store_true",
+                        help="verify opening a stock ammo kit in the guest backpack")
     parser.add_argument("--stock-lightning", action="store_true",
                         help="verify one stock lightning strike and thunder across a private Crossroads pair")
     parser.add_argument("--stock-storm-ambience", action="store_true",
@@ -10549,7 +10552,7 @@ if __name__ == "__main__":
                               "stock_interaction_feedback",
                               "stock_loki_control", "stock_loki_guest",
                               "stock_host_corpse_carry", "stock_host_prop_observer", "stock_streamed_pickup", "stock_flashlights", "stock_simmi_jammers",
-                              "stock_fine_vintage", "stock_broker_safehouse", "stock_guest_regen_traits", "stock_shop_unload_kit",
+                              "stock_fine_vintage", "stock_broker_safehouse", "stock_guest_regen_traits", "stock_shop_unload", "stock_ammo_kit",
                               "stock_weather_travel", "stock_lightning", "stock_crossroads_door", "stock_dock_gate",
                               "stock_storm_ambience",
                               "stock_melee_family", "stock_melee_edges", "stock_warehouse_switch", "stock_warehouse_board", "stock_bottle",
@@ -10606,7 +10609,7 @@ if __name__ == "__main__":
             args.stock_dead_drops, args.stock_guest_title_recovery,
             args.stock_board_offers, args.stock_streamed_board, args.stock_quarry_photo, args.tutorial_dock_melee,
             args.stock_npc_rivalry, args.stock_bandage_revisit, args.stock_shovel, args.stock_buried_placements,
-            args.stock_take_ammo, args.stock_shop_unload_kit, args.stock_guest_regen_traits, args.stock_shotguns,
+            args.stock_take_ammo, args.stock_shop_unload, args.stock_ammo_kit, args.stock_guest_regen_traits, args.stock_shotguns,
             args.stock_impact_cues, args.stock_avatar_tail, args.stock_avatar_binoculars, args.stock_interaction_feedback,
             args.stock_avatar_lean, args.stock_footsteps,
             args.stock_loki_control, args.stock_loki_guest,
@@ -10711,7 +10714,7 @@ if __name__ == "__main__":
                        stock_shovel=args.stock_shovel, stock_buried_placements=args.stock_buried_placements,
                        stock_shovel_loot=args.stock_shovel_loot,
                        stock_shovel_quest=args.stock_shovel_quest, stock_shovel_host_quest=args.stock_shovel_host_quest,
-                       stock_take_ammo=args.stock_take_ammo, stock_shop_unload_kit=args.stock_shop_unload_kit,
+                       stock_take_ammo=args.stock_take_ammo, stock_shop_unload=args.stock_shop_unload, stock_ammo_kit=args.stock_ammo_kit,
                        stock_guest_regen_traits=args.stock_guest_regen_traits, stock_shotguns=args.stock_shotguns,
                        stock_impact_cues=args.stock_impact_cues,
                        stock_avatar_tail=args.stock_avatar_tail, stock_avatar_binoculars=args.stock_avatar_binoculars,

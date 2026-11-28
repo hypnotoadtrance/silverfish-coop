@@ -12,62 +12,59 @@ from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL, THI
 from tools.silverfish.native_gold import valid_guid
 
 
-async def verify_stock_shop_unload_and_kit(host, guest, pawn):
+def checkpoints(host, guest):
+    return (campaign_save_hashes(host.campaign),
+            saved_hashes(host.profile / "Saved" / "SaveGames"),
+            saved_hashes(guest.profile / "Saved" / "SaveGames"))
+
+
+async def inventory(run):
+    outcome = await submit(run, "native-inventory-list")
+    assert outcome["ok"], outcome
+    return outcome["native_inventory"]
+
+
+async def seed(host, guest, pawn, kind, quantity):
+    snapshot = await host.bridge.command("fixture-stock-take-ammo-seed", pawn, kind, str(quantity))
+    guid = snapshot["ack"]["message"]
+    assert valid_guid(guid), snapshot["ack"]
+    async with asyncio.timeout(15):
+        while True:
+            try:
+                snapshot = await guest.bridge.command("fixture-stock-take-ammo-backpack", guid, timeout=2)
+            except TimeoutError:
+                pass
+            else:
+                if snapshot["ack"]["message"] != "waiting":
+                    return guid
+            await asyncio.sleep(.15)
+
+
+async def event_after(run, frame, started, accepted, refused, key, guid, identity_field):
+    async with asyncio.timeout(15):
+        while True:
+            for outcome in await resident_events(run, frame):
+                if outcome["time_unix"] >= started:
+                    if outcome["event"] in refused:
+                        raise AssertionError(outcome)
+                    if outcome["event"] == accepted and outcome.get(key, {}).get(identity_field) == guid:
+                        return outcome
+            await asyncio.sleep(.1)
+
+
+async def verify_stock_shop_unload(host, guest, pawn):
     host_run, guest_run = host.campaign / "run", guest.client / "run"
     area = native_finite_shop.OBSERVATORY
     actor = native_finite_shop.MERCHANTS[area]
     frame = await wait_resident_status(guest_run, lambda row: row.get("state") == "connected")
     local_pawn = frame["game"]["pawns"]["local"]["name"]
 
-    def backpack_screen(row):
-        return row.get("game", {}).get("native_inventory_view", {}).get("state")
-
     def shop_screen(row):
         return row.get("game", {}).get("native_shop_view", {})
 
-    def checkpoints():
-        return (campaign_save_hashes(host.campaign),
-                saved_hashes(host.profile / "Saved" / "SaveGames"),
-                saved_hashes(guest.profile / "Saved" / "SaveGames"))
-
-    async def inventory(run):
-        outcome = await submit(run, "native-inventory-list")
-        assert outcome["ok"], outcome
-        return outcome["native_inventory"]
-
-    async def seed(kind, quantity):
-        snapshot = await host.bridge.command("fixture-stock-take-ammo-seed", pawn, kind, str(quantity))
-        guid = snapshot["ack"]["message"]
-        assert valid_guid(guid), snapshot["ack"]
-        return guid
-
-    async def wait_local_backpack_row(guid):
-        async with asyncio.timeout(15):
-            while True:
-                try:
-                    snapshot = await guest.bridge.command("fixture-stock-take-ammo-backpack", guid, timeout=2)
-                except TimeoutError:
-                    pass
-                else:
-                    if snapshot["ack"]["message"] != "waiting":
-                        return
-                await asyncio.sleep(.15)
-
-    async def event_after(started, accepted, refused, key, guid, identity_field):
-        async with asyncio.timeout(15):
-            while True:
-                for outcome in await resident_events(guest_run, frame):
-                    if outcome["time_unix"] >= started:
-                        if outcome["event"] in refused:
-                            raise AssertionError(outcome)
-                        if outcome["event"] == accepted and outcome.get(key, {}).get(identity_field) == guid:
-                            return outcome
-                await asyncio.sleep(.1)
-
     host_before = await inventory(host_run)
-    before_checkpoints = checkpoints()
-    rifle_guid = await seed("obrez", 4)
-    await wait_local_backpack_row(rifle_guid)
+    before_checkpoints = checkpoints(host, guest)
+    rifle_guid = await seed(host, guest, pawn, "obrez", 4)
 
     approached = await host.bridge.command("native-finite-shop-approach", pawn, timeout=5)
     assert approached["ack"]["message"] == "exact stock merchant approach verified", approached["ack"]
@@ -93,7 +90,7 @@ async def verify_stock_shop_unload_and_kit(host, guest, pawn):
     requested = await submit(guest_run, "native-shop-view-fixture", target=f"stock-unload:{rifle_guid}")
     assert requested["ok"], requested
     key = native_inventory.TAKE_AMMO_KEY
-    outcome = await event_after(started, "native_shop_view_unloaded",
+    outcome = await event_after(guest_run, frame, started, "native_shop_view_unloaded",
                                 {"native_shop_view_unload_refused", "native_shop_view_rejected"}, key, rifle_guid, "source_guid")
     unload = outcome[key]
     assert (unload["state"], unload["quantity_before"], unload["split"], unload["remaining"], unload["class_path"]) == (
@@ -107,24 +104,35 @@ async def verify_stock_shop_unload_and_kit(host, guest, pawn):
     assert (await submit(guest_run, "native-shop-view-fixture", target="back"))["ok"]
     await wait_resident_status(guest_run, lambda row: shop_screen(row).get("state") in (None, "closed"))
     assert await inventory(host_run) == host_before
-    assert checkpoints() == before_checkpoints
+    assert checkpoints(host, guest) == before_checkpoints
+    return {"stock_shop_unload": unload, "verified_unchanged_vendor_catalog": True,
+            "verified_unchanged_saves": True}
+
+
+async def verify_stock_ammo_kit(host, guest, pawn):
+    host_run, guest_run = host.campaign / "run", guest.client / "run"
+    frame = await wait_resident_status(guest_run, lambda row: row.get("state") == "connected")
+    host_before = await inventory(host_run)
+    before_checkpoints = checkpoints(host, guest)
+
+    def backpack_screen(row):
+        return row.get("game", {}).get("native_inventory_view", {}).get("state")
 
     starting = await inventory(guest_run)
     assert all(row["class_path"] != NINE_MM_AP.item_path for row in starting["items"]), starting
     reserve = next((row for row in starting["items"] if row["source"] == "backpack"
                     and row["class_path"] == NINE_MM_BALL.item_path), None)
-    ball_guid, ball_before = (reserve["guid"], reserve["quantity"]) if reserve else (await seed("ammo-9mm-ball", 10), 10)
-    kit_guid = await seed("ammo-kit-9mm", 1)
-    await wait_local_backpack_row(kit_guid)
+    ball_guid, ball_before = (reserve["guid"], reserve["quantity"]) if reserve else (await seed(host, guest, pawn, "ammo-9mm-ball", 10), 10)
+    kit_guid = await seed(host, guest, pawn, "ammo-kit-9mm", 1)
     assert (await submit(guest_run, "native-inventory-view-fixture"))["ok"]
     await wait_resident_status(guest_run, lambda row: backpack_screen(row) == "stock")
     started = time.time()
     requested = await submit(guest_run, "native-inventory-stock-use-click-fixture", target=kit_guid)
-    assert requested["ok"], {"stock_shop_unload": unload, "stock_container_request": requested}
+    assert requested["ok"], requested
     assert (requested["stock_action"]["entry"], requested["stock_action"]["guid"]) == ("use-stock-container", kit_guid), requested
     action = native_guest_consumable.STOCK_CONTAINER
     key = native_guest_consumable.RESULT[action]
-    outcome = await event_after(started, "native_stock_inventory_action", {"native_stock_inventory_rejected"}, key, kit_guid, "guid")
+    outcome = await event_after(guest_run, frame, started, "native_stock_inventory_action", {"native_stock_inventory_rejected"}, key, kit_guid, "guid")
     kit = outcome[key]
     assert (kit["state"], kit["pawn"], kit["quantity_before"], kit["quantity_after"]) == ("used", pawn, 1, 0), kit
     assert len(kit["rewards"]) == 2, kit
@@ -141,6 +149,5 @@ async def verify_stock_shop_unload_and_kit(host, guest, pawn):
     assert (await submit(guest_run, "native-inventory-view-fixture"))["ok"]
     await wait_resident_status(guest_run, lambda row: backpack_screen(row) == "closed")
     assert await inventory(host_run) == host_before
-    assert checkpoints() == before_checkpoints
-    return {"stock_container": kit, "stock_shop_unload": unload, "verified_unchanged_vendor_catalog": True,
-            "verified_unchanged_saves": True}
+    assert checkpoints(host, guest) == before_checkpoints
+    return {"stock_container": kit, "verified_unchanged_saves": True}
