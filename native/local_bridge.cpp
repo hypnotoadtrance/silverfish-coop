@@ -9,6 +9,7 @@
 #include "local_catalog_ticket.hpp"
 #include "host_resume.hpp"
 #include "save_scope.hpp"
+#include "session_exit_input.hpp"
 #include "session_observation.hpp"
 #include "title_startup.hpp"
 #include "title_menu.hpp"
@@ -1843,17 +1844,28 @@ namespace
         namespace startup = silverfish::native_title_startup;
         namespace title = silverfish::native_title_entry;
         namespace session = silverfish::session_observation;
+        namespace pause = silverfish::native_session_exit_input;
         if (native_resident_requested() != ResidentOwner::host || !native_dispatch_installed.load(std::memory_order_acquire))
+        {
+            pause::clear_host();
             return false;
+        }
 
         const auto now = BridgeClock::now();
         bool retiring{};
+        bool unavailable{};
         {
             std::scoped_lock lock(mutex, status_mutex);
             retiring = native_resident_retiring;
-            if (!runtime_initialized || (!retiring && (coop_lua_registered || !resident_status_enabled ||
-                native_title_attached || native_title_retiring.load(std::memory_order_relaxed)))) return false;
+            unavailable = !runtime_initialized || (!retiring && (coop_lua_registered || !resident_status_enabled ||
+                native_title_attached || native_title_retiring.load(std::memory_order_relaxed)));
         }
+        if (unavailable)
+        {
+            pause::clear_host();
+            return false;
+        }
+        if (retiring) pause::clear_host();
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + std::chrono::milliseconds{50};
 
@@ -1941,6 +1953,21 @@ namespace
             frame.push_back('\n');
         }
         append_ordinary_host_scene(frame, hosting ? &*observation : nullptr, now);
+        std::optional<pause::HostOffer> pause_offer;
+        if (hosting && !scope.empty() && scope == observation->scope && observation->connection->world == world &&
+            !observation->connection->server_connection && !observation->connection->pawns.empty())
+        {
+            const auto& connection = *observation->connection;
+            const auto& local = connection.pawns.front();
+            pause_offer = pause::observe_host(connection.world, connection.driver, connection.controller, local.actor);
+        }
+        else pause::clear_host();
+        if (pause_offer)
+        {
+            frame.append("native-coop-pause\thost\t").append(pause_offer->token)
+                .append(pause_offer->press ? "\trequested\t" : "\tarmed\t")
+                .append(std::to_string(pause_offer->press)).push_back('\n');
+        }
         if (hosting)
         {
             const auto& connection = *observation->connection;
@@ -3531,7 +3558,11 @@ namespace silverfish::local_bridge
         if (game_thread && native_host_resume::active())
             return native_host_resume::preserve_load(source, map, listen, pending || !host.empty());
         if (game_thread && native_host_resume::ordinary_active())
-            return native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty());
+        {
+            if (!native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty())) return false;
+            native_session_exit_input::clear_host();
+            return true;
+        }
         if (game_thread && native_stock_creator::active())
             return native_stock_creator::accept_load(source, map, listen, pending || !host.empty());
         {

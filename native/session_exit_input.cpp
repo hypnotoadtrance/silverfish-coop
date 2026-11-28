@@ -29,6 +29,7 @@ namespace
 {
     namespace U = RC::Unreal;
     namespace Hooks = U::Hook;
+    namespace ExitInput = silverfish::native_session_exit_input;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hooks::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
@@ -56,6 +57,7 @@ namespace
         std::string token;
         Role role;
         Address world, controller, pawn;
+        std::uint64_t native_scene{};
 
         bool operator==(const Lease&) const = default;
     };
@@ -102,6 +104,18 @@ namespace
         return !offer.token.empty() && Clock::now() < offer.expires;
     }
 
+    std::optional<ExitInput::HostOffer> bind_offer(Lease lease)
+    {
+        bound = false;
+        std::lock_guard lock(offer_mutex);
+        if (!active_offer() || offer.role != lease.role) return {};
+        lease.token = offer.token;
+        if (binding && binding->token == lease.token && *binding != lease) return {};
+        if (!binding || *binding != lease) binding = std::move(lease);
+        bound = true;
+        return ExitInput::HostOffer{offer.token, offer.press};
+    }
+
     int bind_scene(const Lua& lua)
     {
         if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw()) return 0;
@@ -114,21 +128,11 @@ namespace
         const auto pawn = lua.get_integer();
         if (world <= 0 || controller <= 0 || pawn <= 0) return 0;
 
-        std::string token;
-        std::uint64_t press{};
-        {
-            std::lock_guard lock(offer_mutex);
-            if (!active_offer() || offer.role != role) return 0;
-            token = offer.token;
-            press = offer.press;
-        }
-        auto lease = Lease{token, role, static_cast<Address>(world), static_cast<Address>(controller),
-            static_cast<Address>(pawn)};
-        if (binding && binding->token == token && *binding != lease) return 0;
-        binding = std::move(lease);
-        bound = true;
-        lua.set_string(token);
-        lua.set_integer(static_cast<std::int64_t>(press));
+        const auto state = bind_offer({{}, role, static_cast<Address>(world), static_cast<Address>(controller),
+            static_cast<Address>(pawn)});
+        if (!state) return 0;
+        lua.set_string(state->token);
+        lua.set_integer(static_cast<std::int64_t>(state->press));
         return 2;
     }
 
@@ -259,9 +263,8 @@ namespace
             return players.size() == 1 && players.at(0) == l;
         }
 
-        bool bind(U::UObject* widget, const Lease& lease)
+        bool bind(U::UObject* w, const Lease& lease)
         {
-            auto* w = widget->GetWorld();
             if (!live(w) || address(w) != lease.world ||
                 !silverfish::world_path::object(std::wstring_view{w->GetPathName()})) return false;
             auto* game = object_field(w, STR("OwningGameInstance"));
@@ -289,6 +292,16 @@ namespace
             return current(lease);
         }
     };
+
+    struct NativeHostScene
+    {
+        Lease identity;
+        Seat seat;
+    };
+    std::optional<NativeHostScene> native_host;
+    std::uint64_t native_host_serial{};
+    U::FWeakObjectPtr set_game_paused{};
+    U::CallbackId keep_running_hook{U::InvalidCallbackId};
 
     int read_pause_driver(const Lua& lua)
     {
@@ -430,6 +443,36 @@ namespace
         return !result->GetPropertyValueInContainer(&parameters);
     }
 
+    void install_keep_running()
+    {
+        auto* function = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:SetGamePaused"));
+        auto* context = field<U::FObjectProperty>(function, STR("WorldContextObject"));
+        auto* paused = field<U::FBoolProperty>(function, STR("bPaused"));
+        auto* result = bool_result(function, sizeof(U::UObject*) + 1);
+        constexpr auto excluded = U::CPF_OutParm | U::CPF_ReturnParm | U::CPF_ReferenceParm;
+        if (!context || !paused || !result || context->GetOffset_Internal() != 0 ||
+            paused->GetOffset_Internal() != sizeof(U::UObject*) || function->GetNumParms() != 3 ||
+            !function->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) ||
+            !function->GetFunc() ||
+            !context->HasAllPropertyFlags(U::CPF_Parm) || context->HasAnyPropertyFlags(excluded) ||
+            !paused->HasAllPropertyFlags(U::CPF_Parm) || paused->HasAnyPropertyFlags(excluded) ||
+            function->GetParmsSize() < sizeof(U::UObject*) + 2 ||
+            function->GetParmsSize() > 2 * sizeof(U::UObject*)) return;
+        keep_running_hook = function->RegisterPreHook(
+            [context, paused](U::UnrealScriptFunctionCallableContext& call, void*) {
+                if (!U::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) || !native_host ||
+                    call.TheStack.Node() != set_game_paused.Get()) return;
+                auto* parameters = call.TheStack.Locals();
+                if (!parameters || !paused->GetPropertyValueInContainer(parameters)) return;
+                auto* widget = context->GetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(parameters));
+                const auto& scene = *native_host;
+                if (exact(widget, pause_path) && scene.seat.current(scene.identity) &&
+                    pause_belongs(widget, scene.seat) && host_unpaused(scene.seat.world.Get()))
+                    paused->SetPropertyValueInContainer(parameters, false);
+            });
+        if (keep_running_hook != U::InvalidCallbackId) set_game_paused = function;
+    }
+
     struct Exit
     {
         Lease lease;
@@ -453,7 +496,7 @@ namespace
         const auto name = function->GetFName();
         if (name != quit_event && name != save_event) return;
         auto lease = read_lease();
-        if ((!lease && !published) || !exact(widget, pause_path)) return;
+        if ((!lease && !published && !native_host) || !exact(widget, pause_path)) return;
         const auto intent = name == quit_event ? Intent::quit_to_menu : Intent::save_and_quit;
         if (function != script(pause_path, intent == Intent::quit_to_menu ? quit_name : save_name) ||
             function->GetNumParms() != 0 || function->GetParmsSize() != 0 || function->GetReturnProperty()) return;
@@ -464,8 +507,20 @@ namespace
             published->seat.world.Get() == widget->GetWorld() &&
             published->seat.current(published->lease);
         if (!lease && repeat) lease = published->lease;
+        // The stock branch must not bypass the paired checkpoint while an ordinary
+        // host is waiting for the worker's first offer or sitting between offers.
+        const auto* identity = lease ? &*lease : nullptr;
+        if (!identity && native_host) identity = &native_host->identity;
+        if (!identity) return;
         Seat seat;
-        if (!lease || !seat.bind(widget, *lease) || !pause_belongs(widget, seat) ||
+        if (identity->native_scene)
+        {
+            if (!native_host || native_host->identity.native_scene != identity->native_scene ||
+                !native_host->seat.current(*identity)) return;
+            seat = native_host->seat;
+        }
+        else if (!seat.bind(widget->GetWorld(), *identity)) return;
+        if (!pause_belongs(widget, seat) ||
             object_field(widget, STR("As Game Instance FP")) != seat.instance.Get()) return;
         ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
         const int count = stack.size();
@@ -481,7 +536,7 @@ namespace
 
         // Both callbacks must be stopped before the stock save or level preparation can run.
         call.PreventOriginalFunctionCall();
-        if (!call.OriginalFunctionCallPrevented() || pending || serial >= max_serial) return;
+        if (!call.OriginalFunctionCallPrevented() || !lease || pending || serial >= max_serial) return;
         const bool cleanup_only = published && published->lease == *lease;
         pending = Exit{std::move(*lease), seat, U::FWeakObjectPtr{widget}, intent, now + pending_limit, cleanup_only};
     }
@@ -565,6 +620,37 @@ extern "C" __declspec(dllexport) int SilverfishPauseTakeV1(const char* token, un
 
 namespace silverfish::native_session_exit_input
 {
+    std::optional<HostOffer> observe_host(U::UWorld* world, U::UObject* driver,
+        U::UObject* controller, U::UObject* pawn)
+    {
+        if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw()) return {};
+        if (!world || !driver || !controller || !pawn)
+        {
+            clear_host();
+            return {};
+        }
+        if (!native_host || native_host->seat.world.Get() != world || native_host->seat.driver.Get() != driver ||
+            native_host->seat.controller.Get() != controller || native_host->seat.pawn.Get() != pawn)
+        {
+            clear_host();
+            Lease identity{{}, Role::host, address(world), address(controller), address(pawn), ++native_host_serial};
+            Seat seat;
+            if (!seat.bind(world, identity) || seat.driver.Get() != driver) return {};
+            native_host.emplace(NativeHostScene{std::move(identity), std::move(seat)});
+        }
+        return bind_offer(native_host->identity);
+    }
+
+    void clear_host()
+    {
+        if (!U::IsInGameThreadRaw() || !native_host) return;
+        native_host.reset();
+        // Keep the old token's binding so it cannot be reused in a replacement scene.
+        if (binding && binding->native_scene) bound = false;
+        if (pending && pending->lease.native_scene) pending.reset();
+        if (published && published->lease.native_scene) published.reset();
+    }
+
     void register_lua(Lua& lua)
     {
         lua.register_function("SilverfishBindStockPauseExit", bind_scene);
@@ -594,6 +680,7 @@ namespace silverfish::native_session_exit_input
             uninstall_hooks();
             return;
         }
+        if (enabled(L"SILVERFISH_COOP_NATIVE_HOST_STATUS")) install_keep_running();
         installed.store(true, std::memory_order_release);
     }
 
@@ -605,8 +692,16 @@ namespace silverfish::native_session_exit_input
             if (hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(hook);
             hook = Hooks::ERROR_ID;
         }
+        if (keep_running_hook != U::InvalidCallbackId)
+        {
+            if (auto* function = U::Cast<U::UFunction>(set_game_paused.Get()))
+                function->UnregisterHook(keep_running_hook);
+            keep_running_hook = U::InvalidCallbackId;
+            set_game_paused.Reset();
+        }
         if (U::IsInGameThreadRaw())
         {
+            clear_host();
             pending.reset();
             published.reset();
             binding.reset();
