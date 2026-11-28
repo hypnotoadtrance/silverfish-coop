@@ -79,7 +79,9 @@ namespace
     {
         auto* field = U::CastField<T>(function->GetPropertyByNameInChain(name));
         return field && field->GetArrayDim() == 1 && field->HasAnyPropertyFlags(U::CPF_Parm) &&
-            !field->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) && field->GetSize() == size &&
+            !field->HasAnyPropertyFlags(U::CPF_ReturnParm) &&
+            (!field->HasAnyPropertyFlags(U::CPF_OutParm) ||
+             field->HasAllPropertyFlags(U::CPF_ConstParm | U::CPF_ReferenceParm)) && field->GetSize() == size &&
             field->GetOffset_Internal() == offset ? field : nullptr;
     }
 
@@ -481,7 +483,7 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
         auto* property = U::CastField<U::FStrProperty>(candidate->GetPropertyByNameInChain(STR("EntranceTag")));
         if (!property || property->GetArrayDim() != 1) return;
         const auto name = property->GetPropertyValueInContainer(candidate);
-        if (name.Len() == entrance.size() && std::wstring_view{*name, entrance.size()} == entrance &&
+        if (name.Len() == static_cast<int>(entrance.size()) && std::wstring_view{*name, entrance.size()} == entrance &&
             silverfish::native_zone::visible_actor_level(candidate, roster.world))
         {
             duplicate |= marker != nullptr;
