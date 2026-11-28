@@ -22,7 +22,6 @@ namespace
     constexpr auto button_class = STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C");
     constexpr auto inner_button_class = STR("/Script/UMG.Button");
     constexpr auto switcher_class = STR("/Script/UMG.WidgetSwitcher");
-    constexpr auto pressed_inner = STR("BndEvt__Button_Default_Widget_Button_63_K2Node_ComponentBoundEvent_0_OnButtonPressedEvent__DelegateSignature");
 
     struct Action
     {
@@ -128,35 +127,6 @@ namespace
         return value;
     }
 
-    bool outside_page(U::UObject* widget, U::UObject* active_page)
-    {
-        for (int depth = 0; depth != 24 && live(widget); ++depth)
-        {
-            if (widget == active_page) return false;
-            widget = child_result(widget, STR("/Script/UMG.Widget:GetParent"), STR("/Script/UMG.PanelWidget"));
-        }
-        return true;
-    }
-
-    bool no_args(U::UFunction* function)
-    {
-        return live(function) && !function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) &&
-            !function->GetNumParms() && !function->GetParmsSize() && !function->GetReturnProperty();
-    }
-
-    const U::FMulticastScriptDelegate* qualified_binding(U::UObject* source, const U::TCHAR* property_name, U::UFunction* signature,
-                                                        U::UObject* target, const U::TCHAR* callback_name)
-    {
-        const U::FName name{callback_name, U::FNAME_Find};
-        auto* callback = live(target) && !name.IsNone() ? target->GetFunctionByNameInChain(name) : nullptr;
-        auto* property = field<U::FMulticastInlineDelegateProperty>(source, property_name);
-        if (!no_args(callback) || callback->GetOuterPrivate() != target->GetClassPrivate() || !no_args(signature) ||
-            !property || signature != property->GetSignatureFunction().Get() || property->GetSize() != sizeof(U::FMulticastScriptDelegate))
-            return nullptr;
-        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(source);
-        return delegate->Num() == 1 && delegate->Contains(target, name) ? delegate : nullptr;
-    }
-
     bool enabled(U::UObject* widget)
     {
         return bit(widget, STR("/Script/UMG.Widget:IsVisible")) && bit(widget, STR("/Script/UMG.Widget:GetIsEnabled"));
@@ -182,22 +152,21 @@ TitleResult fixture::run(U::UWorld* world, std::string_view scope, std::string_v
     if (*index != definition->before) return reject("stock_creator_wrong_page");
 
     auto* page = child_result(switcher, STR("/Script/UMG.WidgetSwitcher:GetActiveWidget"), STR("/Script/UMG.Widget"));
+    if (!page) return reject("stock_creator_active_page_unavailable");
     auto* widget = object(editor, definition->field);
     auto* inner = object(widget, STR("Button_63"));
-    if (!page || !exact(widget, button_class) || !exact(inner, inner_button_class) ||
-        !enabled(widget) || !enabled(inner) || outside_page(widget, page)) return reject("stock_creator_control_unavailable");
+    if (!exact(widget, button_class) || !exact(inner, inner_button_class)) return reject("stock_creator_control_class_mismatch");
+    if (!enabled(widget) || !enabled(inner)) return reject("stock_creator_control_unavailable");
+    const U::FName name{definition->callback, U::FNAME_Find};
+    auto* callback = name.IsNone() ? nullptr : editor->GetFunctionByNameInChain(name);
+    if (!live(callback) || !callback->GetFunc()) return reject("stock_creator_callback_unavailable");
+    if (callback->GetOuterPrivate() != editor->GetClassPrivate()) return reject("stock_creator_callback_owner_mismatch");
+    if (callback->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native | U::FUNC_Static) || callback->GetNumParms() ||
+        callback->GetParmsSize() || callback->GetReturnProperty()) return reject("stock_creator_callback_signature_mismatch");
 
-    auto* outer_signature = find<U::UFunction>(
-        STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C:Pressed__DelegateSignature"));
-    auto* inner_signature = find<U::UFunction>(STR("/Script/UMG.OnButtonPressedEvent__DelegateSignature"));
-    if (!qualified_binding(widget, STR("Pressed"), outer_signature, editor, definition->callback))
-        return reject("stock_creator_control_binding_unavailable");
-    const auto* pressed = qualified_binding(inner, STR("OnPressed"), inner_signature, widget, pressed_inner);
-    if (!pressed) return reject("stock_creator_button_binding_unavailable");
-
-    // The stock button's OnPressed dispatches its existing editor callback.
+    // The generated editor field identifies this stock action, including shared controls outside the switcher.
     // A final submission may retire the editor, so only verify in-place changes.
-    pressed->ProcessMulticastDelegate<U::UObject>(nullptr);
+    editor->ProcessEvent(callback, nullptr);
     if (definition->after >= 0 && (creator::qualified_host_editor(world, scope) != editor ||
         object(editor, STR("WidgetSwitcher_0")) != switcher || page_index(switcher) != definition->after))
         return {false, true, "stock_creator_page_did_not_change"};

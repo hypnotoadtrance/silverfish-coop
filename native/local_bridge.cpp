@@ -1588,16 +1588,22 @@ namespace
         const auto current = startup::command_context(engine);
         auto* world = current ? current->world : startup::command_world(engine);
         auto creation = creator::observe(world, current);
-        if (creation && creation->stage == creator::Stage::verified &&
-            host::adopt_creator_host(world, *creation).accepted)
-            creation.reset();
+        std::string_view adoption_diagnostic;
+        if (creation && creation->stage == creator::Stage::verified)
+        {
+            const auto adopted = host::adopt_creator_host(world, *creation);
+            if (adopted.accepted) creation.reset();
+            else adoption_diagnostic = adopted.message;
+        }
         auto observation = host::observe_ordinary(world, current);
         const auto scope = save::selected_id();
+        const bool creator_at_title = current && creation &&
+            (creation->stage == creator::Stage::cancelled || creation->stage == creator::Stage::failed);
         if (retiring)
         {
             if (creator::active())
             {
-                if (!current)
+                if (!creator_at_title)
                 {
                     creator::cancel(world, scope);
                     return true;
@@ -1626,7 +1632,8 @@ namespace
 
         const auto sequence = ++native_resident_sequence;
         const auto rows = current ? title::rows(*current, sequence) : std::nullopt;
-        const bool ready = rows && rows->startup && (!observation || observation->phase == session::Phase::ready);
+        const bool ready = rows && rows->startup && (!creation || creator_at_title) &&
+            (!observation || observation->phase == session::Phase::ready);
         const bool hosting = observation && observation->phase == session::Phase::hosting && observation->connection;
         std::string frame = "schema\t1\nseq\t" + std::to_string(sequence) + '\n';
         frame.append(native_resident_ack);
@@ -1646,10 +1653,11 @@ namespace
             frame.append("native-stock-creator\t").append(stages[static_cast<std::size_t>(creation->stage)]).push_back('\t');
             frame.append(creation->map.empty() ? "-" : creation->map).push_back('\t');
             frame.append(creation->slot).push_back('\n');
-            if (!creation->diagnostic.empty())
+            const auto message = adoption_diagnostic.empty() ? creation->diagnostic : adoption_diagnostic;
+            if (!message.empty())
             {
                 frame.append("diagnostic\t");
-                append_status_field(frame, creation->diagnostic);
+                append_status_field(frame, message);
                 frame.push_back('\n');
             }
         }
@@ -1724,7 +1732,14 @@ namespace
         if (action == NativeCommand::resident_host_return && fields.count == 3)
         {
             auto* world = input ? input->world : startup::command_world(engine);
-            if (creator::active() && !input) return creator::cancel(world, scope);
+            if (creator::active())
+            {
+                const auto observed = creator::observe(world, input);
+                if (input && observed && observed->scope == scope &&
+                    (observed->stage == creator::Stage::cancelled || observed->stage == creator::Stage::failed))
+                    return {true, false, "The stock title is already available"};
+                return creator::cancel(world, scope);
+            }
             if (!host::ordinary_active() && input && save::selected_id() == scope)
                 return {true, false, "The stock title is already available"};
             return host::return_ordinary(world, input, scope);

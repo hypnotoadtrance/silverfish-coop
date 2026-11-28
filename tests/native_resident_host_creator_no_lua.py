@@ -116,7 +116,16 @@ async def verify(title, progress):
             assert creator.get("state") != "failed", frame
             return creator.get("state") == expected and (not editor or frame.get("map") == EDITOR)
 
-        return await bridge.wait_for(current, timeout=35)
+        try:
+            return await bridge.wait_for(current, timeout=35)
+        except TimeoutError as failure:
+            latest = bridge.snapshot() or {}
+            status = {key: latest.get(key) for key in (
+                "state", "map", "save_scope", "native_stock_creator", "diagnostic")}
+            if not latest:
+                status["decode_error"] = bridge.status_error
+                status["frame"] = getattr(bridge, "_status_text", None)
+            raise AssertionError(f"Expected Creator {expected}: {status}") from failure
 
     async def open_editor(scope, slot):
         opened = await execute(OPEN, scope, slot, str(port))
@@ -163,8 +172,10 @@ async def verify(title, progress):
         second_editor = await open_editor(selected.id, working_slot)
         assert second_editor > clean_title["sequence"] > first_editor
         for action, expected in (("preset", "page=4"), ("next", "page=3")):
+            progress["step"] = f"create-{action}"
             await execute(CONTROL, selected.id, action, expected=expected)
         assert hashes() == before, "Stock preset selection wrote a save"
+        progress["step"] = "create-confirm"
         finished = await execute(CONTROL, selected.id, "finish", expected="stock_finish_invoked")
 
         progress["step"] = "first-save"

@@ -51,8 +51,8 @@ namespace
         std::string scope, slot, guest_attempt, map;
         std::wstring destination;
         std::uint16_t port{};
-        U::FWeakObjectPtr source, instance, working_save, editor, editor_panel, hosted_world, hosted_driver;
-        bool load_seen{}, restored{};
+        U::FWeakObjectPtr source, instance, working_save, editor, editor_panel, hosted_world, hosted_driver, return_source;
+        bool load_seen{}, restored{}, explicit_return{};
         Clock::time_point deadline;
         creator::ResolveDestination resolve;
         creator::ObserveGuestEditor observe_editor;
@@ -143,9 +143,9 @@ namespace
         return live(world) && world->GetPathName() == editor_world;
     }
 
-    U::UObject* editor_controller(U::UWorld* world, U::UObject* instance)
+    U::UObject* owned_controller(U::UWorld* world, U::UObject* instance)
     {
-        if (!world_is_editor(world) || !live(instance) || instance != object(world, STR("OwningGameInstance"))) return nullptr;
+        if (!live(world) || !live(instance) || instance != object(world, STR("OwningGameInstance"))) return nullptr;
         auto* local_players = field<U::FArrayProperty>(instance, STR("LocalPlayers"));
         auto* entry = element(local_players);
         if (!entry) return nullptr;
@@ -162,6 +162,11 @@ namespace
             controller->GetClassPrivate() == actual_controller && controller->GetWorld() == world &&
             object(controller, STR("Player")) == player && dead && !dead->GetPropertyValueInContainer(controller) &&
             role && role->GetPropertyValueInContainer(controller) == 3 ? controller : nullptr;
+    }
+
+    U::UObject* editor_controller(U::UWorld* world, U::UObject* instance)
+    {
+        return world_is_editor(world) ? owned_controller(world, instance) : nullptr;
     }
 
     bool is_editor_panel(U::UWorld* world, U::UObject* controller, U::UObject* panel)
@@ -381,6 +386,24 @@ namespace
 
     save::TitleResult refused(std::string_view reason) { return {false, false, reason}; }
 
+    save::TitleResult request_return(Attempt& attempt, U::UWorld* world, Stage result, std::string_view diagnostic = {})
+    {
+        auto* controller = owned_controller(world, attempt.instance.Get());
+        if (!controller || !travel::request_local_title(world, controller))
+            return refused("The stock creator could not return to title");
+        // Editor OpenLevel may already have passed through our stock hook.
+        if (attempt.stage != Stage::returning) return_to_title(attempt, world, result, diagnostic);
+        else if (result == Stage::failed && attempt.return_result != Stage::failed)
+        {
+            attempt.return_result = result;
+            attempt.diagnostic = diagnostic;
+        }
+        attempt.return_source = world;
+        attempt.explicit_return = true;
+        attempt.deadline = Clock::now() + transition_timeout;
+        return {true, true, "returning from stock character creator"};
+    }
+
     save::TitleResult begin(const title::Input& input, Attempt attempt)
     {
         if (!available() || active_creator || save::selected_id() != attempt.scope)
@@ -466,14 +489,24 @@ bool creator::accept_load(U::UWorld* source, std::wstring_view map, bool listen,
         attempt.load_seen = true;
         return true;
     }
-    if (!arriving_at_title) return false;
+    if (!arriving_at_title)
+    {
+        if (leaving_editor && attempt.diagnostic.empty())
+            attempt.diagnostic = attempt.stage == Stage::travelling ? "The prepared stock listen travel did not match" :
+                "The stock editor attempted to leave before its submission was qualified";
+        return false;
+    }
     if (attempt.stage == Stage::creating && leaving_editor)
         return_to_title(attempt, source, Stage::cancelled);
     else if ((attempt.stage == Stage::travelling && attempt.load_seen && (!source || leaving_editor)) ||
         (attempt.stage == Stage::verified && source && source == attempt.hosted_world.Get()))
         return_to_title(attempt, source, Stage::failed, "The stock host returned to title");
-    if (attempt.stage != Stage::returning || attempt.load_seen ||
-        (!leaving_editor && source && source != attempt.hosted_world.Get())) return false;
+    if (attempt.stage != Stage::returning || attempt.load_seen) return false;
+    if (attempt.explicit_return)
+    {
+        if (!source || source != attempt.return_source.Get()) return false;
+    }
+    else if (!leaving_editor && source && source != attempt.hosted_world.Get()) return false;
     attempt.load_seen = true;
     return true;
 }
@@ -483,7 +516,7 @@ std::optional<creator::Observation> creator::observe(U::UWorld* world, const std
     if (!available() || !active_creator || save::selected_id() != active_creator->scope) return {};
     auto& attempt = *active_creator;
     std::optional<session::Snapshot> connection;
-    if (attempt.stage == Stage::opening && attempt.load_seen && world_is_editor(world) &&
+    if (attempt.stage == Stage::opening && attempt.load_seen && world_is_editor(world) && attempt.instance.Get() &&
         object(world, STR("OwningGameInstance")) == attempt.instance.Get())
     {
         attempt.editor = world;
@@ -493,9 +526,7 @@ std::optional<creator::Observation> creator::observe(U::UWorld* world, const std
     {
         if (!attempt.working_save.Get())
         {
-            auto* controller = editor_controller(world, attempt.instance.Get());
-            if (controller && travel::request_local_title(world, controller))
-                attempt.return_result = Stage::failed;
+            request_return(attempt, world, Stage::failed, attempt.diagnostic);
         }
         else if (attempt.mode == CreatorMode::guest && !attempt.editor_panel.Get())
         {
@@ -520,12 +551,19 @@ std::optional<creator::Observation> creator::observe(U::UWorld* world, const std
             }
             else connection.reset();
         }
+        if (world && session::world_package(world) == attempt.map)
+        {
+            if (connection) attempt.diagnostic = {};
+            else attempt.diagnostic = owned ? "The stock host pawn has not adopted the working save" :
+                "The stock host world has not adopted the working save";
+        }
     }
     if (!terminal(attempt.stage) && attempt.stage != Stage::verified && attempt.stage != Stage::creating &&
         Clock::now() >= attempt.deadline && attempt.diagnostic.empty())
         attempt.diagnostic = "The stock creator did not complete its map change";
-    if (!terminal(attempt.stage) && exact_title(world, input) &&
-        (attempt.stage == Stage::returning || attempt.stage == Stage::creating || Clock::now() >= attempt.deadline))
+    const bool return_observed = attempt.stage == Stage::returning && (!attempt.explicit_return || attempt.load_seen);
+    if (!terminal(attempt.stage) && exact_title(world, input) && (return_observed || attempt.stage == Stage::creating ||
+        (attempt.stage != Stage::returning && Clock::now() >= attempt.deadline)))
     {
         if (!attempt.restored)
         {
@@ -579,13 +617,43 @@ std::optional<save::CreatorView> creator::complete_host_adoption(const Observati
 
 save::TitleResult creator::cancel(U::UWorld* world, std::string_view scope)
 {
-    if (!available() || !active_creator || active_creator->scope != scope || save::selected_id() != scope ||
-        active_creator->stage != Stage::creating || active_creator->editor.Get() != world)
+    if (!available() || !active_creator || !world || active_creator->scope != scope || save::selected_id() != scope)
         return refused("The stock creator is not ready to cancel");
-    auto* controller = editor_controller(world, active_creator->instance.Get());
-    if (!controller || !travel::request_local_title(world, controller))
-        return refused("The stock creator could not return to title");
-    return {true, true, "returning from stock character creator"};
+    auto& attempt = *active_creator;
+    if (attempt.stage == Stage::returning)
+    {
+        if (attempt.explicit_return && !attempt.load_seen && attempt.return_source.Get() == world &&
+            Clock::now() >= attempt.deadline)
+            return request_return(attempt, world, attempt.return_result, attempt.diagnostic);
+        return {true, false, "returning from stock character creator"};
+    }
+    if (terminal(attempt.stage))
+    {
+        auto* controller = owned_controller(world, attempt.instance.Get());
+        const title::Input current{world, controller, title::Phase::ready};
+        return exact_title(world, current) ? save::TitleResult{true, false, "The stock title is already available"}
+            : refused("The stock creator has not returned to title");
+    }
+    if (attempt.stage == Stage::creating && attempt.editor.Get() == world)
+        return request_return(attempt, world, Stage::cancelled);
+    if (attempt.stage == Stage::opening && attempt.source.Get() == world)
+    {
+        // Stock schedules a delayed editor travel. Hold the scoped view until
+        // reloading this exact title retires the departing world's latent work.
+        return request_return(attempt, world, Stage::cancelled);
+    }
+    if (attempt.mode == CreatorMode::host && (attempt.stage == Stage::travelling || attempt.stage == Stage::verified) &&
+        attempt.load_seen && session::world_package(world) == attempt.map)
+    {
+        const auto owned = save::observe_creator_save(world, scope);
+        const auto* driver = object(world, STR("NetDriver"));
+        const bool driver_matches = attempt.stage == Stage::travelling || (attempt.hosted_world.Get() == world &&
+            attempt.hosted_driver.Get() == driver);
+        if (owned && owned->instance == attempt.instance.Get() && owned->save == attempt.working_save.Get() &&
+            driver && driver_matches)
+            return request_return(attempt, world, Stage::cancelled);
+    }
+    return refused("The stock creator is not ready to cancel");
 }
 
 save::TitleResult creator::finish(const title::Input& input, std::string_view scope)
