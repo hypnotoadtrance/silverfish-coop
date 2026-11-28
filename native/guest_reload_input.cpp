@@ -268,6 +268,16 @@ namespace
         return local_client(pawn) && (lua_owner.load(std::memory_order_acquire) || ordinary_matches(pawn));
     }
 
+    bool ordinary_can_begin_reload(Unreal::UObject* pawn)
+    {
+        if (ordinary.pawn.Get() != pawn) return true;
+        constexpr std::array flags{STR("IsWeaponBlocked"), STR("UsingItem"), STR("Reloading"), STR("HeadUnderWater")};
+        return std::ranges::all_of(flags, [pawn](const auto* name) {
+            auto* property = field<Unreal::FBoolProperty>(pawn, name);
+            return property && !property->GetPropertyValueInContainer(pawn);
+        });
+    }
+
     bool close_selector(Unreal::UObject* widget, Unreal::UFunction* function)
     {
         static const Unreal::FName close_name{STR("Close")};
@@ -295,7 +305,7 @@ namespace
         // Stock Close restores the cursor and removes the widget, then ejects the
         // magazine and reloads. Suppress just that inventory branch on the guest.
         highlighted->SetObjectPropertyValue(highlighted->ContainerPtrToValuePtr<void>(widget), nullptr);
-        if (!standing_autonomous(pawn) || sequence == max_sequence) return true;
+        if (!standing_autonomous(pawn) || !ordinary_can_begin_reload(pawn) || sequence == max_sequence) return true;
         auto weapon = reload_weapon(pawn);
         auto* receiver = weapon.receiver.Get();
         auto* barrel = weapon.underbarrel ? object_field(receiver, STR("InputIntercept")) : receiver;
@@ -368,6 +378,7 @@ namespace
         if (index == 0)
         {
             press = {};
+            if (!ordinary_can_begin_reload(pawn)) return;
             press.weapon = reload_weapon(pawn);
             if (press.weapon.guid.empty()) return;
             press.pawn = pawn;
@@ -376,7 +387,7 @@ namespace
         }
         if (!current || index != 2 || sequence == max_sequence) return;
         auto started = std::exchange(press, {});
-        if (!started.weapon.matches(reload_weapon(pawn))) return;
+        if (!ordinary_can_begin_reload(pawn) || !started.weapon.matches(reload_weapon(pawn))) return;
         pending = {started.pawn, now + intent_timeout, std::move(started.weapon)};
         ++sequence;
         publish_intent(pawn);

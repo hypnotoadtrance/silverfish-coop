@@ -2057,6 +2057,7 @@ namespace
     {
         std::string session, visit, scope;
         std::uint64_t revision{};
+        Unreal::FWeakObjectPtr connection, pawn;
     };
     thread_local ReloadRevision projected_reload;
 
@@ -5030,13 +5031,14 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
             world, projection.session, projection.visit, projection.map, projection.scope);
     };
     if (!current_visit()) return wrong_owner;
-    if (projected_reload.session == projection.session && projected_reload.visit == projection.visit &&
-        projected_reload.scope == projection.scope && projection.revision <= projected_reload.revision)
-        return "guest_reload_projection_stale";
-
     const auto snapshot = session_observation::observe(world, session_observation::Seat::guest, projection.map, false);
     const auto visit = snapshot ? native_guest_join::ordinary_visit(*snapshot) : std::nullopt;
     if (!visit || snapshot->pawns.front().name != projection.pawn) return wrong_owner;
+    if (projected_reload.session == projection.session && projected_reload.visit == projection.visit &&
+        projected_reload.scope == projection.scope && projected_reload.connection.Get() == snapshot->server_connection &&
+        projected_reload.pawn.Get() == snapshot->pawns.front().actor && projection.revision <= projected_reload.revision)
+        return "guest_reload_projection_stale";
+
     Context context;
     context.world = world;
     context.pawn = snapshot->pawns.front().actor;
@@ -5044,8 +5046,8 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     context.instance = object(world, STR("OwningGameInstance"));
     context.save = visit->save;
     if (!live(context.save) || context.save->GetClassPrivate() != find<Unreal::UClass>(save_path) ||
-        object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save ||
-        !ready_pawn(context)) return wrong_owner;
+        object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save)
+        return wrong_owner;
     if (!parse_guid(projection.guid, context.guid)) return invalid;
 
     auto* receiver = object(context.pawn, STR("EquipedItem"));
@@ -5138,7 +5140,7 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     // All writes and stock readback run in the same world turn. Retire this
     // revision before stock callbacks so a reentrant submit cannot debit twice.
     projected_reload = {std::string{projection.session}, std::string{projection.visit},
-        std::string{projection.scope}, projection.revision};
+        std::string{projection.scope}, projection.revision, snapshot->server_connection, context.pawn};
     view.backpack->CopyCompleteValue(backpack, staged.get());
     if (!projection.underbarrel)
         view.ammo->SetPropertyValueInContainer(view.item, projection.rounds_after);
