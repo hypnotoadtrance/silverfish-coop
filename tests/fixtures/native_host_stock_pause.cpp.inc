@@ -27,10 +27,10 @@ namespace
 
     bool pause_fixture_enabled()
     {
-        static const bool permitted = enabled(L"SILVERFISH_COOP_HEADLESS") &&
-            enabled(L"SILVERFISH_COOP_TITLE_FIXTURES") && enabled(L"SILVERFISH_COOP_NATIVE_HOST_STATUS") &&
-            enabled(L"SILVERFISH_COOP_NATIVE_DETACHED_SAVE_PROOF") &&
-            enabled(L"SILVERFISH_COOP_NATIVE_HOST_PAUSE_PROOF");
+        static const bool permitted = enabled(L"SILVERFISH_COOP_HEADLESS") && enabled(L"SILVERFISH_COOP_TITLE_FIXTURES") &&
+            ((enabled(L"SILVERFISH_COOP_NATIVE_HOST_STATUS") && enabled(L"SILVERFISH_COOP_NATIVE_DETACHED_SAVE_PROOF") &&
+              enabled(L"SILVERFISH_COOP_NATIVE_HOST_PAUSE_PROOF")) ||
+             (enabled(L"SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") && enabled(L"SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF")));
         return permitted;
     }
 
@@ -87,10 +87,10 @@ namespace
     const char* pause_fixture_run(const PauseFixtureRequest& request)
     {
         const auto lease = read_lease();
-        if (!lease || !native_host || lease->token != request.token || !lease->native_scene ||
-            lease->role != Role::host || !native_host->seat.current(*lease) || pending)
+        if (!lease || !native_scene || lease->token != request.token || !lease->native_scene ||
+            native_scene->identity.role != lease->role || !native_scene->seat.current(*lease) || pending)
             return "pause_lease_unavailable";
-        const auto seat = native_host->seat;
+        const auto seat = native_scene->seat;
         ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
         if (request.action == PauseAction::open)
         {
@@ -119,6 +119,7 @@ namespace
         }
         if (request.action == PauseAction::save)
         {
+            if (lease->role != Role::host) return "pause_save_requires_host";
             auto* function = script(pause_path, STR("Get_Button_SaveAndQuit_bIsEnabled"));
             auto* result = bool_result(function, 0);
             if (stack.size() != 1 || !mounted(menu) || !result ||

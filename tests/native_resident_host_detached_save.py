@@ -163,9 +163,11 @@ async def verify_creator_bootstrap(client):
             "verified": True}
 
 
-async def stock_pause_exit(host, pause_exit, action, before, current):
+async def stock_pause_exit(host, pause_exit, action, before, current, *, role="host"):
     """Drive exact stock widgets, then await the ordinary checkpoint worker's receipt."""
-    assert pause_exit is not None and action in ("save_and_quit", "quit_to_menu")
+    assert pause_exit is not None and (role, action) in {
+        ("host", "save_and_quit"), ("host", "quit_to_menu"), ("guest", "quit_to_menu"),
+    }
     library = _loaded_bridge_library(_current_startup(()).image)
     assert library is not None, "The private stock Pause add-on is not loaded"
     submit = library.SilverfishHostPauseFixtureSubmitV1
@@ -176,7 +178,7 @@ async def stock_pause_exit(host, pause_exit, action, before, current):
     async def perform(step, receipt):
         def ready():
             armed = host.last_game.get("stock_pause_exit", {})
-            if (armed.get("role"), armed.get("state"), armed.get("press")) == ("host", "armed", 0):
+            if (armed.get("role"), armed.get("state"), armed.get("press")) == (role, "armed", 0):
                 return pause_exit.active_token()
             return None
 
@@ -207,8 +209,13 @@ async def stock_pause_exit(host, pause_exit, action, before, current):
         assert len(events) <= 1, events
         return events[0] if events else None
 
-    steps = [await perform(1, "opened"), await perform(2, "running")]
-    if action == "save_and_quit":
+    steps = [await perform(1, "opened")]
+    if role == "host":
+        steps.append(await perform(2, "running"))
+    if role == "guest":
+        assert current() == before and stock_event() is None
+        steps.extend((await perform(3, "prompted"), await perform(5, "quit_confirmed")))
+    elif action == "save_and_quit":
         assert current() == before and stock_event() is None
         steps.append(await perform(6, "save_pressed"))
     else:

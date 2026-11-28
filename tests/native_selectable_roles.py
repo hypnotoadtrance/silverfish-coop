@@ -1,0 +1,256 @@
+"""Prove ordinary Lua-free Host, Guest, and Host roles on one process."""
+
+import asyncio
+import os
+from pathlib import Path
+import traceback
+import uuid
+
+from tools.silverfish import direct_ip, native_host_save, runtime, service
+from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.embedded_engine import EmbeddedEngine, assert_private_saved_tree
+from tools.silverfish.title_form_model import GuestCharacter, Selection
+from tools.silverfish.title_handoff import Claim, _isolated_stock_title
+from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
+
+from ._native_resident_host_detached_save_fixture import (
+    CAMPAIGN, CREATOR_APPEARANCE, CREATOR_PROFILE, character_state, fingerprint,
+    message, stock_pause_exit, wait_for, workspace,
+)
+
+
+FLAG = "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF"
+SETTINGS = "native-selectable-role-settings.json"
+NEUTRAL = runtime.NATIVE_RESIDENT_TITLE_STATUS
+ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RESIDENT_GUEST_STATUS}
+NAME = "Selectable role scout"
+
+
+def context(work):
+    seat = work.parent.name
+    replica = {"host": "a", "guest": "b"}[seat]
+    assert os.environ.get(FLAG) == "1" and os.environ.get("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") == "1"
+    assert all(os.environ.get(flag) != "1" for flag in
+               ("SILVERFISH_COOP_NATIVE_HOST_STATUS", "SILVERFISH_COOP_NATIVE_GUEST_STATUS"))
+    shared = workspace(work, seat)
+    image = runtime.content_root(work)
+    assert image.name == replica.upper() and shared.parent.parent == image.parent / "proof"
+    return shared, replica
+
+
+def role_frame(frame, role, bridge):
+    assert bridge.status_source == "memory" and bridge.local_bridge is not None
+    assert {key for key in (*ROLE.values(), NEUTRAL) if frame.get(key) is True} == {ROLE[role]}, frame
+    assert frame["map"] == OBSERVATORY and frame["save_scope"], frame
+    assert type(frame["sequence"]) is int and frame["sequence"] > 0
+    return frame["sequence"]
+
+
+def checkpoint(engine):
+    return CampaignStore.read_existing(
+        engine.session_directory / "save", verify_world=service.verify_travel_checkpoint,
+        verify_checkpoint=lambda data: native_host_save.verify_checkpoint(engine.profile, data),
+    )
+
+
+def stock_files(engine):
+    directory = engine.profile / "Saved/SaveGames"
+    return {path: value for path, value in fingerprint(engine.profile).items() if Path(path).parent == directory}
+
+
+async def observe_host(work, engine, host, pause_exit):
+    shared, replica = context(work)
+    frame = host.last_game
+    sequence = role_frame(frame, "host", engine.bridge)
+    assert (frame["state"], frame["mode"], frame["server_connection"]) == ("hosting", "host", False), frame
+    before = checkpoint(engine)
+    scope = native_host_save.checkpoint_profile(engine.profile, before)
+    assert host.native_profile == scope and frame["save_scope"] == scope.id
+    pawn = frame["pawns"]["local"]["name"]
+    restored = frame["native_host_save"]
+    assert (restored["state"], restored["slot"], restored["pawn"]) == (
+        "restored", before["world"]["native_host_save"]["slot"], pawn), restored
+    relay = await wait_for(lambda: host.relay, f"{replica} native listener")
+    await asyncio.to_thread(verify_loopback_socket, engine.pid, host.port)
+    evidence = {"pid": engine.pid, "session": host.control.generation, "visit": host.zone_epoch,
+                "scope": scope.id, "pawn": pawn, "sequence": sequence, "port": host.port,
+                "restored": before["world"]["native_host_save"], "revision_before": before["revision"]}
+
+    if replica == "a":
+        label = "second" if (shared / "a-host-first.json").is_file() else "first"
+        current = lambda: fingerprint(engine.profile, engine.session_directory)
+        final, pause = await stock_pause_exit(host, pause_exit, "save_and_quit", current(), current)
+        committed = checkpoint(engine)
+        assert committed["revision"] == final["revision"] > before["revision"], final
+        runtime.write_json(shared / f"a-host-{label}.json", {
+            **evidence, "pause": pause, "checkpoint": committed["world"]["native_host_save"],
+            "revision": committed["revision"], "verified": True,
+        })
+        return
+
+    runtime.write_json(shared / "b-host-ready.json", evidence)
+    joined = await message(shared / "a-guest-joined.json", lambda row: row.get("session") == evidence["session"],
+                           timeout=60)
+    assert joined["visit"] == evidence["visit"] and joined["pid"] != engine.pid
+    character = joined["character"]
+
+    def bound():
+        recipient = host.native_recipients().get(character, {})
+        target = recipient.get("pawn")
+        owner = host.last_game.get("native_guest_save_members", {}).get(target, {})
+        return target if recipient.get("connected") and owner.get("state") == "bound" else None
+
+    guest_pawn = await wait_for(bound, "the detached guest on B", timeout=20)
+    assert guest_pawn != pawn and host.last_game["remote_clients"] == 1
+    current = checkpoint(engine)
+    assert not character_state(current, character).get("native_guest_save"), current
+    runtime.write_json(shared / "b-guest-bound.json", {
+        **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
+    })
+    quit_receipt = await message(shared / "a-guest-quit.json", lambda row: row.get("session") == evidence["session"])
+    assert (quit_receipt["character"], quit_receipt["pawn"]) == (character, joined["pawn"])
+    await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the stock Guest Quit retirement")
+    committed = checkpoint(engine)
+    record = character_state(committed, character)["native_guest_save"]
+    assert committed["revision"] == quit_receipt["revision"] > current["revision"]
+    assert record["slot"] != committed["world"]["native_host_save"]["slot"]
+    native_host_save.guest_record(scope, record, character)
+    assert role_frame(host.last_game, "host", engine.bridge) > sequence
+    assert host.control.generation == evidence["session"] and host.last_game["pawns"]["local"]["name"] == pawn
+    runtime.write_json(shared / "b-guest-checkpoint.json", {
+        **evidence, "character": character, "guest_save": record, "revision": committed["revision"],
+        "guest_pawn": guest_pawn, "host_stayed_in_world": True,
+    })
+    await message(shared / "a-result.json", lambda row: row.get("pid") == joined["pid"], timeout=60)
+    final = await host.end_session(engine.bridge, relay)
+    assert final["revision"] > committed["revision"]
+
+
+async def observe_guest(client, pause_exit):
+    engine = client.bridge.process
+    shared, replica = context(engine.session_directory.parents[1])
+    assert replica == "a"
+    frame = await wait_for(lambda: client.last_game if client.last_game.get("state") == "connected" else None,
+                           "the authenticated native guest world", timeout=30)
+    sequence = role_frame(frame, "guest", client.bridge)
+    assert (frame["state"], frame["mode"], frame["server_connection"]) == ("connected", "client", True), frame
+    character = client.invite["character_id"]
+    assert frame["save_scope"] == uuid.UUID(character).hex
+    identity = {"pid": engine.pid, "character": character, "session": client.host_session, "visit": client.zone_epoch,
+                "scope": frame["save_scope"], "pawn": frame["pawns"]["local"]["name"], "sequence": sequence}
+    runtime.write_json(shared / "a-guest-joined.json", identity)
+    await message(shared / "b-guest-bound.json", lambda row: (
+        row.get("character"), row.get("session"), row.get("visit")) == (
+            character, identity["session"], identity["visit"]))
+    current = lambda: fingerprint(engine.profile)
+    departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
+    assert departure["retirement_confirmed"] is True, departure
+    runtime.write_json(shared / "a-guest-quit.json", {**identity, "pause": pause, "revision": departure["revision"]})
+
+
+async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
+    """Take real resident plans while the observer never acquires the command lane."""
+    shared, replica = context(work)
+    pid = os.getpid()
+    title = EmbeddedEngine(pid, mailbox, saved, None, session_directory=seat)
+    assert_private_saved_tree(title.profile)
+    original = stock_files(title)
+    assert original
+    stage = "initial_title"
+
+    async def neutral(after=0):
+        def observed():
+            frame = title.bridge.snapshot()
+            if (frame and _isolated_stock_title(frame, saved) and frame.get(NEUTRAL) is True
+                    and frame.get("save_scope") is None and frame["sequence"] > after
+                    and all(not frame.get(key) for key in ROLE.values())):
+                assert title.bridge.status_source == "memory" and title.bridge.local_bridge is None
+                return frame["sequence"]
+            return None
+        return await wait_for(observed, f"{replica} neutral native stock title", timeout=18)
+
+    try:
+        initial = await neutral()
+        options = await message(shared / SETTINGS)
+        ports = options["ports"]
+        assert set(ports) == {"a", "b"} and ports["a"] != ports["b"] and all(type(p) is int and 0 < p <= 65535
+                                                                          for p in ports.values())
+        selection = Selection("host", host_settings=(CAMPAIGN, "127.0.0.1", str(ports[replica])), stock_resume=True)
+
+        async def start_host(label, prior):
+            plan = host.resolve_claim(selection)
+            await plan.start()
+            stopped = plan.read_status()
+            assert (stopped["state"], stopped["stop_reason"], stopped["pid"]) == ("stopped", "host_session_ended", pid)
+            proof = await message(shared / label, lambda row: row.get("pid") == pid)
+            assert proof["sequence"] > prior
+            return proof, await neutral(proof["sequence"])
+
+        if replica == "b":
+            stage = "persistent_host"
+            pair, returned = await start_host("b-host-ready.json", initial)
+            assert stock_files(title) == original and not await asyncio.to_thread(owns_udp_port, pid, ports["b"])
+            runtime.write_json(shared / "b-result.json", {
+                "pid": pid, "initial": initial, "returned": returned, "host": pair, "solo_save_unchanged": True,
+            })
+            return
+
+        stage = "first_host"
+        first, after_host = await start_host("a-host-first.json", initial)
+        assert not await asyncio.to_thread(owns_udp_port, pid, ports["a"])
+        assert stock_files(title) == original
+        before_join = fingerprint(title.profile, work / "campaigns" / CAMPAIGN)
+
+        stage = "authenticated_guest_catalogue"
+        b = await message(shared / "b-host-ready.json")
+        assert b["pid"] != pid and b["port"] == ports["b"] and b["scope"] != first["scope"], b
+        generation = uuid.uuid4().hex
+        join_settings.begin_native(generation)
+        try:
+            catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(ports["b"]))
+        except direct_ip.HostTrustRequired as trust:
+            catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(ports["b"]),
+                                                            fingerprint=trust.fingerprint)
+        assert not catalogue.characters
+        catalogue = await join_settings.create_native(
+            generation, catalogue.import_id, uuid.uuid4().hex,
+            GuestCharacter(NAME, CREATOR_APPEARANCE, CREATOR_PROFILE),
+        )
+        assert len(catalogue.characters) == 1
+        character, name = catalogue.characters[0]
+        assert name == NAME
+        claim = Claim("join", uuid.uuid4().hex, generation, object(),
+                      join_settings=(catalogue.import_id, seat.name, character))
+        plan = join.resolve_claim(claim)
+        join_settings.disarm_native()
+
+        stage = "guest_session"
+        await plan.start()
+        stopped = plan.read_status()
+        assert (stopped["state"], stopped["stop_reason"], stopped["pid"], stopped["character_id"]) == (
+            "stopped", "guest_left", pid, character), stopped
+        guest = await message(shared / "a-guest-quit.json", lambda row: row.get("pid") == pid)
+        saved_guest = await message(shared / "b-guest-checkpoint.json", lambda row: row.get("pid") == b["pid"])
+        assert (guest["character"], guest["revision"], guest["session"]) == (
+            character, saved_guest["revision"], b["session"])
+        assert guest["scope"] not in (first["scope"], b["scope"]) and guest["sequence"] > after_host
+        after_guest = await neutral(guest["sequence"])
+        assert fingerprint(title.profile, work / "campaigns" / CAMPAIGN) == before_join
+
+        stage = "resumed_host"
+        second, after_resume = await start_host("a-host-second.json", after_guest)
+        assert second["scope"] == first["scope"] and second["session"] != first["session"]
+        assert second["restored"] == first["checkpoint"] and second["revision_before"] == first["revision"]
+        assert stock_files(title) == original and not await asyncio.to_thread(owns_udp_port, pid, ports["a"])
+        runtime.write_json(shared / "a-result.json", {
+            "pid": pid, "first_host": first, "guest": guest, "second_host": second,
+            "neutral_sequences": [initial, after_host, after_guest, after_resume],
+            "guest_did_not_change_host_or_stock_saves": True, "solo_save_unchanged": True,
+        })
+    except Exception as error:
+        runtime.write_json(shared / f"{replica}-role-error.json", {
+            "pid": pid, "stage": stage, "error": repr(error)[:1024],
+            "traceback": traceback.format_exc(limit=8)[-6144:],
+        })
+        raise
