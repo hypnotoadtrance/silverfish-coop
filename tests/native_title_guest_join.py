@@ -9,7 +9,7 @@ import uuid
 
 from tools.silverfish import link, native_host_save, native_title_entry, runtime, udp_ownership
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
-from tools.silverfish.local_bridge import LocalBridge, NativeTitleStartup
+from tools.silverfish.local_bridge import LocalBridge, LocalCommandNotSubmitted, NativeTitleStartup
 from tools.silverfish.title_handoff import _isolated_stock_title
 from tools.silverfish.travel import OBSERVATORY
 
@@ -54,6 +54,12 @@ def pawn_name(value):
     return isinstance(value, str) and value.startswith(f"Player_FP_C {OBSERVATORY}.") and ":PersistentLevel." in value
 
 
+def profile_saves(profile):
+    saved = profile / "Saved"
+    return {path.relative_to(saved).as_posix(): runtime._file_sha256(path)
+            for path in (saved / "SaveGames").rglob("*") if path.is_file()}
+
+
 async def wait_json(path, timeout):
     async with asyncio.timeout(timeout):
         while True:
@@ -61,6 +67,62 @@ async def wait_json(path, timeout):
                 return runtime.read_json(path, limit=8192)
             except (FileNotFoundError, PermissionError):
                 await asyncio.sleep(.05)
+
+
+async def verify_host_capture(engine, hosted, peer, *, timeout):
+    """Exercise the host game-thread save command while stock travel keeps the peer connected."""
+    game = engine.bridge
+    lane = game.local_bridge
+    owner = native_host_save.SaveScope(engine.profile, hosted["scope"])
+    other = native_host_save.SaveScope(engine.profile, uuid.uuid4().hex)
+    native_host_save.directory(other).mkdir(exist_ok=False)
+    generation = native_host_save.new_slot()
+    path = native_host_save.slot_path(owner, generation)
+    assert not path.exists() and not native_host_save.slot_path(other, generation).exists()
+    assert_private_saved_tree(engine.profile)
+    before = profile_saves(engine.profile)
+    assert before
+    sequence = peer["sequence"]
+    receipts = {}
+    progress = game.directory / "native-title-host-capture-progress.json"
+
+    async def capture(label, scope, result):
+        nonlocal sequence
+        runtime.write_json(progress, {"step": label, "stage": "submit", "generation": generation, "receipts": receipts})
+        request = uuid.uuid4().hex
+        raw = await lane.command(f"{request}\tnative-host-capture\t{scope}\t{generation}\n".encode("ascii"), timeout)
+        frame = game._parse_status(raw, cache=False)
+        assert frame is not None and frame["sequence"] > sequence, raw
+        assert (frame.get("mode"), frame.get("state"), frame.get("map"), frame.get("save_scope"),
+                frame.get("remote_clients"), frame.get("server_connection")) == (
+                    "host", "hosting", OBSERVATORY, owner.id, 1, False), raw
+        assert status_rows(raw, "native-host-peer") == [[str(peer["slot"]), peer["pawn"]]], raw
+        ack = frame.get("ack", {})
+        assert (ack.get("id"), ack.get("result")) == (request, result), raw
+        sequence = frame["sequence"]
+        receipts[label] = {"sequence": sequence, "result": result, "message": ack["message"]}
+        runtime.write_json(progress, {"step": label, "stage": "received", "generation": generation, "receipts": receipts})
+        return frame
+
+    await capture("wrong_scope", other.id, "error")
+    assert profile_saves(engine.profile) == before and not path.exists()
+    frame = await capture("capture", owner.id, "accepted")
+    captured = frame.get("native_host_save", {})
+    expected = {"state": "captured", "slot": generation, "map": OBSERVATORY, "pawn": hosted["pawn"],
+                "seed": INSTANCE_SEED}
+    assert all(captured.get(key) == value for key, value in expected.items()), captured
+    assert all(type(captured.get(key)) is int and captured[key] >= 0
+               for key in ("backpack_count", "equipment_count")), captured
+    record = native_host_save.record(owner, generation, OBSERVATORY)
+    native_host_save.verify_record(owner, record)
+    relative = path.relative_to(engine.profile / "Saved").as_posix()
+    after = {**before, relative: record["sha256"]}
+    assert profile_saves(engine.profile) == after, "Host capture changed a file outside the new scoped generation"
+    await capture("duplicate", owner.id, "error")
+    assert profile_saves(engine.profile) == after, "Duplicate capture changed the stock save tree"
+    native_host_save.verify_record(owner, record)
+    return {"scope": owner.id, "record": record, "stock_capture": captured, "receipts": receipts,
+            "only_new_scoped_generation_written": True}
 
 
 async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
@@ -79,6 +141,7 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                   "seed": INSTANCE_SEED, "clock_ms": GAME_MILLISECONDS, "protocol_version": PROTOCOL_VERSION,
                   "game_build": admission["game_build"]}
     disconnected = asyncio.Event()
+    peer_observed = asyncio.Event()
     proof = {}
     observation = {}
     observed_state = None
@@ -93,6 +156,7 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
     def retired(peer):
         if peer == guest_id:
             disconnected.set()
+            peer_observed.set()
 
     def host_state(frame, count):
         return (frame.get("sequence", 0) >= hosted["sequence"]
@@ -132,7 +196,14 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                 proof.update(host_peer={"slot": 1, "pawn": rows[0][1], "sequence": frame["sequence"],
                                        "loopback_relay_port": route[1]},
                              game_packets={"to_guest": stats["game_packets_queued"], "from_guest": stats["game_packets_delivered"]})
+                peer_observed.set()
             return {"accepted": True, "host_peer": proof["host_peer"]}
+        if action == "native-pair-capture-complete":
+            capture = proof.get("checkpoint_capture")
+            if not capture or not frame or not host_state(frame, 1):
+                return ready
+            return {"accepted": True, "generation": capture["record"]["slot"],
+                    "sha256": capture["record"]["sha256"]}
         if action == "native-pair-same-peer" and "host_peer" in proof:
             if not frame or not host_state(frame, 1) or not rows:
                 return ready
@@ -159,9 +230,13 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
         runtime.write_json(shared / "rendezvous.json", {"port": relay.address[1], "certificate": identity.certificate_pem,
                                                         "admission": admission})
         async with asyncio.timeout(timeout * 2):
+            await peer_observed.wait()
+            assert "host_peer" in proof and not disconnected.is_set(), (proof, observation)
+            proof["checkpoint_capture"] = await verify_host_capture(engine, hosted, proof["host_peer"], timeout=timeout)
             await disconnected.wait()
-        assert set(proof) == {"host_peer", "game_packets", "same_peer", "host_peer_retired"}, (proof, observation)
-        assert proof["host_peer_retired"] > proof["host_peer"]["sequence"] >= initial["sequence"]
+        assert set(proof) == {"host_peer", "game_packets", "checkpoint_capture", "same_peer", "host_peer_retired"}, (proof, observation)
+        last_capture = proof["checkpoint_capture"]["receipts"]["duplicate"]["sequence"]
+        assert proof["host_peer_retired"] > last_capture > proof["host_peer"]["sequence"] >= initial["sequence"]
     return {"verified": True, "pid": engine.pid, "session": session, "epoch": epoch, "scope": scope,
             "initial_clients": 0, "connected_clients": 1, "final_clients": 0, **proof}
 
@@ -178,11 +253,7 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
     shared = fixture_pair_directory(game.directory, "guest")
     assert profile.is_relative_to(game.directory.parents[4])
 
-    def save_hashes():
-        return {path.relative_to(saved).as_posix(): runtime._file_sha256(path)
-                for path in (saved / "SaveGames").rglob("*") if path.is_file()}
-
-    before = save_hashes()
+    before = profile_saves(profile)
     assert before, "The native guest proof requires copied stock saves"
     startup = NativeTitleStartup.connect(boot.image)
     assert startup is not None
@@ -241,11 +312,17 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
         guest_stock = {}
         progress = game.directory / "native-title-guest-join-progress.json"
 
-        async def command(label, action, *arguments, expected="accepted"):
+        async def command(label, action, *arguments, expected="accepted", allow_not_submitted=False):
             nonlocal sequence
             runtime.write_json(progress, {"step": label, "stage": "submit", "receipts": receipts, "guest_stock": guest_stock})
             ticket = uuid.uuid4().hex
-            raw = await lane.command(("\t".join((ticket, action, *arguments)) + "\n").encode("ascii"), timeout)
+            try:
+                raw = await lane.command(("\t".join((ticket, action, *arguments)) + "\n").encode("ascii"), timeout)
+            except LocalCommandNotSubmitted:
+                if not allow_not_submitted:
+                    raise
+                receipts[label] = {"result": "not_submitted"}
+                return sequence
             frame = game._parse_status(raw, cache=False)
             assert frame is not None and frame["sequence"] > sequence, raw
             ack = frame.get("ack", {})
@@ -314,6 +391,13 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
             common = {"scope": scope, "session": session, "epoch": epoch}
             paired = await await_host("native-pair-connected", common)
             assert paired["accepted"] and paired["host_peer"]["slot"] == 1 and pawn_name(paired["host_peer"]["pawn"])
+            refused = await command("guest_cannot_capture", "native-host-capture", scope, native_host_save.new_slot(),
+                                    expected="error", allow_not_submitted=True)
+            await game.wait_for(lambda frame: connected(frame) and frame["sequence"] >= refused,
+                                timeout, interval=.025)
+            assert read_rows(lane, "native-guest-join") == rows and profile_saves(profile) == before
+            captured = await await_host("native-pair-capture-complete", common)
+            assert native_host_save.SLOT.fullmatch(captured["generation"]) and re.fullmatch(r"[0-9a-f]{64}", captured["sha256"])
 
             for label, scope_id, session_id in (("wrong_leave_scope", uuid.uuid4().hex, session),
                                                 ("wrong_leave_session", scope, uuid.uuid4().hex)):
@@ -337,10 +421,10 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
             game.local_bridge = None
             lane.close()
     assert_private_saved_tree(profile)
-    assert save_hashes() == before, "Lua-free guest travel changed the copied stock save tree"
+    assert profile_saves(profile) == before, "Lua-free guest travel changed the copied stock save tree"
     return {"verified": True, "pid": engine.pid, **common, "pawn": pawn, "server_connection": server_connection,
             "game_packets": {"sent": sent, "received": received}, "wrong_credential_denied": True,
             "initial_startup_sequence": initial_startup, "final_startup_sequence": final_startup,
             "title_return_sequence": returned["sequence"], "receipts": receipts, "copied_saves_unchanged": True,
-            "stock_connection_closed": True, "host_peer": paired["host_peer"],
+            "stock_connection_closed": True, "host_peer": paired["host_peer"], "host_checkpoint": captured,
             "host_peer_retired": retired["host_peer_retired"]}

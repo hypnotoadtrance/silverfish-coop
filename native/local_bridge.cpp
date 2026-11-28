@@ -78,7 +78,7 @@ namespace
     constexpr std::string_view guest_health_action = "native-guest-health-project";
 
     enum class State { idle, queued, taken, running, replied, too_large };
-    enum class NativeCommand { none, clock, health, title_select, title_release, host_resume, host_leave, guest_join, guest_leave };
+    enum class NativeCommand { none, clock, health, title_select, title_release, host_resume, host_capture, host_leave, guest_join, guest_leave };
     std::mutex mutex;
     std::mutex status_mutex;
     std::condition_variable changed;
@@ -1073,7 +1073,7 @@ namespace
     bool title_command(NativeCommand action)
     {
         return action == NativeCommand::title_select || action == NativeCommand::title_release ||
-            action == NativeCommand::host_resume || action == NativeCommand::host_leave ||
+            action == NativeCommand::host_resume || action == NativeCommand::host_capture || action == NativeCommand::host_leave ||
             action == NativeCommand::guest_join || action == NativeCommand::guest_leave;
     }
 
@@ -1082,6 +1082,12 @@ namespace
         return id.size() == 32 && id.find_first_not_of('0') != id.npos && std::ranges::all_of(id, [](char ch) {
             return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
         });
+    }
+
+    bool stock_generation(std::string_view name)
+    {
+        constexpr std::string_view prefix = "SFCoop_";
+        return name.starts_with(prefix) && native_scope_id(name.substr(prefix.size()));
     }
 
     template <typename Integer>
@@ -1137,13 +1143,13 @@ namespace
         const auto action = fields->values[1];
         if (action == "native-host-resume" && fields->count == 6)
         {
-            constexpr std::string_view prefix = "SFCoop_";
             const auto name = fields->values[3];
             const auto map = fields->values[4];
-            if (name.starts_with(prefix) && native_scope_id(name.substr(prefix.size())) &&
-                map == native_proof_map && loopback_port(fields->values[5]))
+            if (stock_generation(name) && map == native_proof_map && loopback_port(fields->values[5]))
                 return NativeCommand::host_resume;
         }
+        if (action == "native-host-capture" && fields->count == 4 && stock_generation(fields->values[3]))
+            return NativeCommand::host_capture;
         if (action == "native-guest-join" && parse_native_guest_plan(*fields)) return NativeCommand::guest_join;
         if (action == "native-guest-leave" && fields->count == 5 && native_scope_id(fields->values[3]) &&
             native_scope_id(fields->values[4])) return NativeCommand::guest_leave;
@@ -2164,7 +2170,9 @@ namespace silverfish::local_bridge
         if (!fields || !claim_native_command(ticket, action, true)) return;
         save::TitleResult result{false, false, "The stock title is unavailable"};
         const auto scope = fields->values[2];
-        if (action == NativeCommand::host_leave)
+        if (action == NativeCommand::host_capture)
+            result = host::capture(world, scope, fields->values[3]);
+        else if (action == NativeCommand::host_leave)
             result = host::leave(world, scope);
         else if (action == NativeCommand::guest_leave)
             result = guest::leave(world, input, scope, fields->values[3], fields->values[4]);

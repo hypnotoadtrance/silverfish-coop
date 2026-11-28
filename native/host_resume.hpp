@@ -15,6 +15,7 @@ namespace silverfish::native_host_resume
     bool observation_due();
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         std::string_view generation, std::string_view map, std::uint16_t port);
+    native_save_scope::TitleResult capture(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
     native_save_scope::TitleResult leave(RC::Unreal::UWorld* world, std::string_view id);
     bool preserve_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);
     bool poll(RC::Unreal::UWorld* world, const std::optional<native_title_entry::Input>& title);

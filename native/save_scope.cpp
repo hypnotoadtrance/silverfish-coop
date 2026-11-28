@@ -1,4 +1,5 @@
 #include "save_scope.hpp"
+#include "inventory_census.hpp"
 #include "title_entry.hpp"
 #include "world_path.hpp"
 
@@ -42,7 +43,9 @@ namespace
     constexpr auto title_required = "Switch co-op save scope at the stock title";
     constexpr auto scope_mismatch = "The co-op save scope did not match";
     constexpr auto statics_path = STR("/Script/Engine.Default__GameplayStatics");
+    constexpr auto save_slot_path = STR("/Script/Engine.GameplayStatics:SaveGameToSlot");
     constexpr auto load_slot_path = STR("/Script/Engine.GameplayStatics:LoadGameFromSlot");
+    constexpr auto exists_slot_path = STR("/Script/Engine.GameplayStatics:DoesSaveGameExist");
     constexpr auto slot_name = STR("SlotName");
 
     struct Route
@@ -56,6 +59,16 @@ namespace
     std::mutex lifecycle;
     std::shared_ptr<const Route> selected;
     std::uint64_t generation{};
+
+    thread_local std::wstring_view explicit_capture_slot;
+
+    struct CaptureSlot
+    {
+        std::wstring_view previous;
+
+        explicit CaptureSlot(std::wstring_view slot) : previous(explicit_capture_slot) { explicit_capture_slot = slot; }
+        ~CaptureSlot() { explicit_capture_slot = previous; }
+    };
 
     struct GuestStartLease
     {
@@ -114,9 +127,9 @@ namespace
     };
 
     constexpr std::array targets{
-        Target{STR("/Script/Engine.GameplayStatics:SaveGameToSlot"), 1},
+        Target{save_slot_path, 1},
         Target{load_slot_path, 0},
-        Target{STR("/Script/Engine.GameplayStatics:DoesSaveGameExist"), 0},
+        Target{exists_slot_path, 0},
         Target{STR("/Script/Engine.GameplayStatics:DeleteGameInSlot"), 0},
         Target{STR("/Script/Engine.AsyncActionHandleSaveGame:AsyncLoadGameFromSlot"), 1},
         Target{STR("/Script/Engine.AsyncActionHandleSaveGame:AsyncSaveGameToSlot"), 2},
@@ -290,7 +303,7 @@ namespace
         return current ? save_fields(*current, reason) : std::nullopt;
     }
 
-    struct GuestPawn
+    struct LocalPawn
     {
         GuestFields fields;
         U::UObject* controller;
@@ -308,35 +321,36 @@ namespace
         }
     };
 
-    bool local_guest_actor(U::UObject* actor, U::UClass* type, U::UWorld* world)
+    bool local_stock_actor(U::UObject* actor, U::UClass* type, U::UWorld* world, int expected_role)
     {
         if (!type || !live(actor) || actor->GetClassPrivate() != type) return false;
         auto* role = field<U::FByteProperty>(actor, STR("Role"));
         auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-        return role && role->GetPropertyValueInContainer(actor) == 2 && destroying &&
+        return role && role->GetPropertyValueInContainer(actor) == expected_role && destroying &&
             !destroying->GetPropertyValueInContainer(actor) && static_cast<U::AActor*>(actor)->GetWorld() == world;
     }
 
-    std::optional<GuestPawn> arrived_guest(U::UWorld* world)
+    std::optional<LocalPawn> current_local_pawn(U::UWorld* world, bool listen_host)
     {
-        const auto current = save_world(world);
-        if (!current || current->at_title || object(current->server, STR("Driver")) != current->driver) return {};
+        const auto current = save_world(world, nullptr, listen_host);
+        if (!current || current->at_title || (!listen_host && object(current->server, STR("Driver")) != current->driver)) return {};
         const auto fields = save_fields(*current, nullptr);
         if (!fields) return {};
+        const int role = listen_host ? 3 : 2;
         static U::FWeakObjectPtr controller_type, pawn_type;
         auto* controller = object(current->local_player, STR("PlayerController"));
         auto* controller_class = loaded_class(controller_type, STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"));
-        if (!local_guest_actor(controller, controller_class, world) || object(controller, STR("Player")) != current->local_player)
+        if (!local_stock_actor(controller, controller_class, world, role) || object(controller, STR("Player")) != current->local_player)
             return {};
         auto* pawn = object(controller, STR("Pawn"));
         auto* pawn_class = loaded_class(pawn_type, STR("/Game/Classes/Player/Player_FP.Player_FP_C"));
-        if (!local_guest_actor(pawn, pawn_class, world) || object(pawn, STR("Controller")) != controller) return {};
+        if (!local_stock_actor(pawn, pawn_class, world, role) || object(pawn, STR("Controller")) != controller) return {};
         auto* pawn_save = field<U::FObjectProperty>(pawn, STR("Save"));
         if (!pawn_save || pawn_save->GetPropertyClass().Get() != fields->save_class) return {};
-        return GuestPawn{*fields, controller, static_cast<U::AActor*>(pawn), pawn_save};
+        return LocalPawn{*fields, controller, static_cast<U::AActor*>(pawn), pawn_save};
     }
 
-    bool guest_in_map(U::UWorld* world, std::string_view map)
+    bool world_matches_map(U::UWorld* world, std::string_view map)
     {
         const auto name = world->GetPathName();
         const std::wstring_view path{name};
@@ -616,6 +630,133 @@ namespace
         return nullptr;
     }
 
+    bool generation_slot(std::string_view slot)
+    {
+        constexpr std::string_view prefix = "SFCoop_";
+        return slot.starts_with(prefix) && hex_token(slot.substr(prefix.size()));
+    }
+
+    bool stock_function(U::UObject* receiver, U::UFunction* function, int parameters,
+        std::size_t minimum, std::size_t maximum)
+    {
+        return receiver && receiver->HasAnyFlags(U::RF_ClassDefaultObject) && function &&
+            function->GetOuterPrivate() == receiver->GetClassPrivate() && function->GetFunc() &&
+            function->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) && function->GetNumParms() == parameters &&
+            function->GetParmsSize() >= minimum && function->GetParmsSize() <= maximum;
+    }
+
+    bool slot_arguments(U::UFunction* function, int slot_parameter, int slot_offset, int user_offset)
+    {
+        auto* slot = input(function, slot_parameter);
+        auto* user = field<U::FIntProperty>(function, STR("UserIndex"));
+        return slot && slot->GetFName() == U::FName{slot_name, U::FNAME_Find} &&
+            slot->GetOffset_Internal() == slot_offset && user && user->HasAnyPropertyFlags(U::CPF_Parm) &&
+            !user->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) && user->GetSize() == sizeof(std::int32_t) &&
+            user->GetOffset_Internal() == user_offset;
+    }
+
+    struct LoadArguments { U::FString slot; std::int32_t user{}; U::UObject* save{}; };
+    struct ExistsArguments { U::FString slot; std::int32_t user{}; std::uint8_t found{}; };
+    struct SaveArguments { U::UObject* save; U::FString slot; std::int32_t user{}; std::uint8_t success{}; };
+
+    struct StockLoadCall
+    {
+        U::UObject* receiver;
+        U::UFunction* function;
+        U::FObjectProperty* output;
+        U::UClass* base;
+
+        U::UObject* read(const std::wstring& slot) const
+        {
+            // The exact stock slot hook adds the selected campaign prefix.
+            LoadArguments arguments{U::FString{slot}};
+            receiver->ProcessEvent(function, &arguments);
+            return output->GetObjectPropertyValue(output->ContainerPtrToValuePtr<void>(&arguments));
+        }
+    };
+
+    std::optional<StockLoadCall> stock_loader(std::string_view& reason)
+    {
+        static U::FWeakObjectPtr receiver_cache, function_cache, save_type;
+        auto* receiver = loaded<U::UObject>(receiver_cache, statics_path);
+        auto* function = loaded<U::UFunction>(function_cache, load_slot_path);
+        auto* base = loaded_class(save_type, STR("/Script/Engine.SaveGame"));
+        if (!base || !stock_function(receiver, function, 3, sizeof(LoadArguments), sizeof(LoadArguments)))
+        {
+            reason = "host_save_generation_load_signature";
+            return {};
+        }
+        auto* output = field<U::FObjectProperty>(function, STR("ReturnValue"));
+        if (!slot_arguments(function, 0, offsetof(LoadArguments, slot), offsetof(LoadArguments, user)) ||
+            !output || output != function->GetReturnProperty() || output->GetSize() != sizeof(U::UObject*) ||
+            output->GetOffset_Internal() != offsetof(LoadArguments, save) || output->GetPropertyClass().Get() != base)
+        {
+            reason = "host_save_generation_load_fields";
+            return {};
+        }
+        return StockLoadCall{receiver, function, output, base};
+    }
+
+    U::FBoolProperty* stock_bool_result(U::UFunction* function, int offset)
+    {
+        auto* value = field<U::FBoolProperty>(function, STR("ReturnValue"));
+        return value && value == function->GetReturnProperty() && value->IsNativeBool() && value->GetByteOffset() == 0 &&
+            value->GetSize() == sizeof(std::uint8_t) && value->GetOffset_Internal() == offset ? value : nullptr;
+    }
+
+    struct StockCaptureCalls
+    {
+        StockLoadCall load;
+        U::UFunction* exists;
+        U::UFunction* serialize;
+        U::FBoolProperty* exists_result;
+        U::FBoolProperty* serialize_result;
+
+        bool already_saved(const std::wstring& slot) const
+        {
+            ExistsArguments arguments{U::FString{slot}};
+            load.receiver->ProcessEvent(exists, &arguments);
+            return exists_result->GetPropertyValueInContainer(&arguments);
+        }
+
+        bool write(U::UObject* save, const std::wstring& slot) const
+        {
+            SaveArguments arguments{save, U::FString{slot}};
+            load.receiver->ProcessEvent(serialize, &arguments);
+            return serialize_result->GetPropertyValueInContainer(&arguments);
+        }
+    };
+
+    std::optional<StockCaptureCalls> stock_capture_calls(std::string_view& reason)
+    {
+        const auto load = stock_loader(reason);
+        if (!load) return {};
+        static U::FWeakObjectPtr exists_cache, save_cache;
+        auto* exists = loaded<U::UFunction>(exists_cache, exists_slot_path);
+        auto* save = loaded<U::UFunction>(save_cache, save_slot_path);
+        constexpr auto exists_size = offsetof(ExistsArguments, found) + sizeof(std::uint8_t);
+        constexpr auto save_size = offsetof(SaveArguments, success) + sizeof(std::uint8_t);
+        if (!stock_function(load->receiver, exists, 3, exists_size, sizeof(ExistsArguments)) ||
+            !stock_function(load->receiver, save, 4, save_size, sizeof(SaveArguments)))
+        {
+            reason = "host_save_capture_signature";
+            return {};
+        }
+        auto* exists_result = stock_bool_result(exists, offsetof(ExistsArguments, found));
+        auto* save_result = stock_bool_result(save, offsetof(SaveArguments, success));
+        auto* profile = field<U::FObjectProperty>(save, STR("SaveGameObject"));
+        if (!exists_result || !save_result || !profile || !profile->HasAnyPropertyFlags(U::CPF_Parm) ||
+            profile->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || profile->GetSize() != sizeof(U::UObject*) ||
+            profile->GetOffset_Internal() != offsetof(SaveArguments, save) || profile->GetPropertyClass().Get() != load->base ||
+            !slot_arguments(exists, 0, offsetof(ExistsArguments, slot), offsetof(ExistsArguments, user)) ||
+            !slot_arguments(save, 1, offsetof(SaveArguments, slot), offsetof(SaveArguments, user)))
+        {
+            reason = "host_save_capture_fields";
+            return {};
+        }
+        return StockCaptureCalls{*load, exists, save, exists_result, save_result};
+    }
+
     std::shared_ptr<const Route> host_route(std::string_view id)
     {
         std::scoped_lock lock{lifecycle};
@@ -625,9 +766,8 @@ namespace
 
     scope::HostGenerationResult load_generation(U::UWorld* world, std::string_view id, std::string_view generation)
     {
-        constexpr std::string_view generation_prefix = "SFCoop_";
-        if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation.starts_with(generation_prefix) ||
-            !hex_token(generation.substr(generation_prefix.size()))) return {nullptr, "host_save_generation_invalid_scope"};
+        if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation_slot(generation))
+            return {nullptr, "host_save_generation_invalid_scope"};
         const auto fields = guest_fields(world);
         if (!fields || !fields->at_title) return {nullptr, "host_save_generation_title_unavailable"};
         auto* previous = fields->current_save();
@@ -641,38 +781,72 @@ namespace
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
             return {nullptr, "host_save_generation_load_failed"};
 
-        static U::FWeakObjectPtr receiver_cache, function_cache, save_type;
-        auto* receiver = loaded<U::UObject>(receiver_cache, statics_path);
-        auto* function = loaded<U::UFunction>(function_cache, load_slot_path);
-        auto* base = loaded_class(save_type, STR("/Script/Engine.SaveGame"));
-        struct Arguments { U::FString slot; std::int32_t user{}; U::UObject* save{}; };
-        if (!receiver || !receiver->HasAnyFlags(U::RF_ClassDefaultObject) || !function || !base ||
-            function->GetOuterPrivate() != receiver->GetClassPrivate() || !function->GetFunc() ||
-            !function->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) || function->GetNumParms() != 3 ||
-            function->GetParmsSize() != sizeof(Arguments)) return {nullptr, "host_save_generation_load_signature"};
-        auto* slot = input(function, 0);
-        auto* user = field<U::FIntProperty>(function, STR("UserIndex"));
-        auto* output = field<U::FObjectProperty>(function, STR("ReturnValue"));
-        if (!slot || slot->GetFName() != U::FName{slot_name, U::FNAME_Find} ||
-            slot->GetOffset_Internal() != offsetof(Arguments, slot) || !user || !user->HasAnyPropertyFlags(U::CPF_Parm) ||
-            user->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || user->GetSize() != sizeof(std::int32_t) ||
-            user->GetOffset_Internal() != offsetof(Arguments, user) || !output || output != function->GetReturnProperty() ||
-            output->GetSize() != sizeof(U::UObject*) || output->GetOffset_Internal() != offsetof(Arguments, save) ||
-            output->GetPropertyClass().Get() != base) return {nullptr, "host_save_generation_load_fields"};
-
-        // The exact stock slot hook adds the selected campaign prefix. Keep
-        // its lock free so the reflected load can call that hook normally.
-        Arguments arguments{U::FString{generation_name}};
+        std::string_view reason;
+        const auto load = stock_loader(reason);
+        if (!load) return {nullptr, reason};
         const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
-        receiver->ProcessEvent(function, &arguments);
+        auto* snapshot = load->read(generation_name);
         const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
         if (!current || !current->at_title || current->instance != instance_ref.Get() || current->save_class != fields->save_class ||
             previous_ref.Get() != previous || current->current_save() != previous || host_route(id) != lease)
             return {nullptr, "host_save_generation_scope_changed"};
-        auto* loaded = output->GetObjectPropertyValue(output->ContainerPtrToValuePtr<void>(&arguments));
-        if (!live(loaded) || loaded == previous || loaded->GetClassPrivate() != current->save_class)
+        if (!live(snapshot) || snapshot == previous || snapshot->GetClassPrivate() != current->save_class)
             return {nullptr, "host_save_generation_load_failed"};
-        return {loaded, {}};
+        return {snapshot, {}};
+    }
+
+    struct HostSaveSummary
+    {
+        std::int32_t seed, backpack, equipment, kept;
+        bool extraction, bone_pile, lose_slot;
+        bool operator==(const HostSaveSummary&) const = default;
+    };
+
+    std::optional<HostSaveSummary> host_summary(U::UObject* save)
+    {
+        auto* seed = field<U::FIntProperty>(save, STR("InstanceSeed"));
+        auto* backpack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
+        auto* equipment = field<U::FArrayProperty>(save, STR("PlayerEquipment"));
+        auto* rules = field<U::FStructProperty>(save, STR("GameRules"));
+        static U::FWeakObjectPtr rules_cache;
+        auto* type = loaded<U::UScriptStruct>(rules_cache,
+            STR("/Game/Classes/Libraries/Structs/GameMode_Rules_Struct.GameMode_Rules_Struct"));
+        if (!seed || !backpack || !equipment || !rules || !type || rules->GetStruct().Get() != type) return {};
+
+        auto* extraction = field<U::FBoolProperty>(type, STR("ExtractionMode_45_FC0B60E8470417127E7367B262395F41"));
+        auto* kept = field<U::FIntProperty>(type, STR("Items_KeptOnDeath_14_9602AB054254974168B43BB0C2924307"));
+        auto* bone_pile = field<U::FBoolProperty>(type, STR("Drop_BonePile_43_877E5A2C4F77E5E91CB0ED82EBC3738D"));
+        auto* lose_slot = field<U::FBoolProperty>(type, STR("LoseSlot_PerDeath_41_60DB8A134132D666D7FD9E9714F51A77"));
+        if (!extraction || !kept || !bone_pile || !lose_slot) return {};
+        U::FScriptArrayHelper packed(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        U::FScriptArrayHelper worn(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        if (packed.Num() < 0 || worn.Num() < 0) return {};
+        const auto* settings = rules->ContainerPtrToValuePtr<void>(save);
+        return HostSaveSummary{seed->GetPropertyValueInContainer(save), packed.Num(), worn.Num(),
+            kept->GetPropertyValueInContainer(settings), extraction->GetPropertyValueInContainer(settings),
+            bone_pile->GetPropertyValueInContainer(settings), lose_slot->GetPropertyValueInContainer(settings)};
+    }
+
+    std::optional<double> stock_eather_remainder(U::UObject* instance)
+    {
+        std::optional<double> value;
+        if (auto* carry = field<U::FDoubleProperty>(instance, STR("EatherRemainder")))
+            value = carry->GetPropertyValueInContainer(instance);
+        else if (auto* carry = field<U::FFloatProperty>(instance, STR("EatherRemainder")))
+            value = carry->GetPropertyValueInContainer(instance);
+        return value && std::isfinite(*value) && *value >= 0 && *value < 1 ? value : std::nullopt;
+    }
+
+    std::shared_ptr<const Route> capture_route(std::string_view id, U::UObject* instance, U::UObject* save)
+    {
+        std::scoped_lock lock{lifecycle};
+        return selected && selected->id == id && installed && host_resume && host_resume->route == selected &&
+            host_resume->instance.Get() == instance && host_resume->save.Get() == save ? selected : nullptr;
+    }
+
+    bool unused_generation(const std::wstring& path)
+    {
+        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
     }
 
     void route(U::UnrealScriptFunctionCallableContext& context, U::FStrProperty* property, bool directory)
@@ -695,6 +869,10 @@ namespace
                 property->SetPropertyValue(value, U::FString{current->directory});
             return;
         }
+
+        // An explicit native checkpoint call already carries the exact private
+        // name. Preserve that name even if a teardown changed the active route.
+        if (!explicit_capture_slot.empty() && text == explicit_capture_slot) return;
 
         // Config is the stock global settings slot. Keep it outside a campaign.
         if (std::ranges::equal(text, std::wstring_view{L"config"}, {}, lower_ascii)) return;
@@ -1025,8 +1203,8 @@ scope::GuestGenerationResult scope::bind_arrived_guest(U::UWorld* world, U::UObj
     U::AActor* expected_pawn, std::string_view id, const GuestStart& start)
 {
     if (!U::IsInGameThreadRaw() || !local_controller || !expected_pawn) return {nullptr, "guest_arrival_scope"};
-    const auto binding = arrived_guest(world);
-    if (!binding || binding->controller != local_controller || binding->pawn != expected_pawn || !guest_in_map(world, start.map))
+    const auto binding = current_local_pawn(world, false);
+    if (!binding || binding->controller != local_controller || binding->pawn != expected_pawn || !world_matches_map(world, start.map))
         return {nullptr, "guest_arrival_pawn"};
     std::scoped_lock lock{lifecycle};
     if (!selected || selected->id != id || !guest || !guest->start || !guest->start->matches(start) ||
@@ -1051,10 +1229,10 @@ scope::GuestGenerationResult scope::bind_arrived_guest(U::UWorld* world, U::UObj
 bool scope::guest_view_matches(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
 {
     if (!U::IsInGameThreadRaw() || !expected_save) return false;
-    const auto binding = arrived_guest(world);
+    const auto binding = current_local_pawn(world, false);
     if (!binding) return false;
     std::scoped_lock lock{lifecycle};
-    if (!selected || selected->id != id || !guest || !guest->start || !guest_in_map(world, guest->start->map) ||
+    if (!selected || selected->id != id || !guest || !guest->start || !world_matches_map(world, guest->start->map) ||
         guest->instance.Get() != binding->fields.instance) return false;
     auto* save = guest->save.Get();
     return save == expected_save && binding->fields.installed(save, guest->slot) && binding->current_save() == save;
@@ -1113,6 +1291,68 @@ bool scope::host_resume_installed(U::UWorld* world, std::string_view id, const U
         fields->instance != host_resume->instance.Get() || host_resume->save.Get() != expected_save ||
         fields->current_save() != expected_save) return false;
     return !fields->at_title || (!fields->current_autosave() && fields->current_slot() == host_resume->slot);
+}
+
+scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
+    std::string_view id, std::string_view generation, std::string_view expected_map)
+{
+    if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation_slot(generation) ||
+        !world_path::package(expected_map) || !controller || !expected_pawn)
+        return {{}, "host_save_capture_values"};
+    const auto binding = current_local_pawn(world, true);
+    if (!binding || binding->controller != controller || binding->pawn != expected_pawn || !world_matches_map(world, expected_map))
+        return {{}, "host_save_capture_pawn"};
+    auto* instance = binding->fields.instance;
+    auto* stock = binding->fields.current_save();
+    if (!live(stock) || stock->GetClassPrivate() != binding->fields.save_class || binding->current_save() != stock)
+        return {{}, "host_save_capture_owner"};
+    const auto lease = capture_route(id, instance, stock);
+    if (!lease) return {{}, "host_save_capture_scope"};
+
+    const auto directory = lease->directory.substr(0, lease->directory.size() - 1);
+    const auto folder = GetFileAttributesW(directory.c_str());
+    if (folder == INVALID_FILE_ATTRIBUTES || !(folder & FILE_ATTRIBUTE_DIRECTORY) || (folder & FILE_ATTRIBUTE_REPARSE_POINT))
+        return {{}, "host_save_capture_directory"};
+    const auto slot = RC::to_wstring(generation);
+    const auto file = lease->directory + slot + L".sav";
+    const auto scoped_slot = lease->prefix + slot;
+    if (!unused_generation(file)) return {{}, "host_save_capture_exists"};
+
+    const auto summary = host_summary(stock);
+    if (!summary) return {{}, "host_save_capture_summary"};
+    std::string_view reason;
+    const auto calls = stock_capture_calls(reason);
+    if (!calls) return {{}, reason};
+
+    const U::FWeakObjectPtr world_ref{world}, controller_ref{controller}, pawn_ref{expected_pawn}, instance_ref{instance}, stock_ref{stock};
+    const auto owns_save = [&] {
+        if (world_ref.Get() != world || controller_ref.Get() != controller || pawn_ref.Get() != expected_pawn ||
+            instance_ref.Get() != instance || stock_ref.Get() != stock) return false;
+        const auto current = current_local_pawn(world, true);
+        return current && current->controller == controller && current->pawn == expected_pawn &&
+            current->fields.instance == instance && current->fields.current_save() == stock && current->current_save() == stock &&
+            world_matches_map(world, expected_map) && capture_route(id, instance, stock) == lease;
+    };
+    const CaptureSlot capture_slot{scoped_slot};
+    if (calls->already_saved(scoped_slot) || !unused_generation(file)) return {{}, "host_save_capture_exists"};
+    if (!owns_save()) return {{}, "host_save_capture_scope_changed"};
+
+    // Pass the qualified private slot to stock even if teardown runs during
+    // ProcessEvent. The routing hook accepts this exact scoped argument.
+    if (!calls->write(stock, scoped_slot)) return {{}, "host_save_capture_serialization", true};
+    WIN32_FILE_ATTRIBUTE_DATA written{};
+    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &written) ||
+        (written.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !(written.nFileSizeHigh || written.nFileSizeLow) || !owns_save()) return {{}, "host_save_capture_private_file", true};
+
+    auto* loaded = calls->load.read(scoped_slot);
+    if (!live(loaded) || loaded == stock || loaded->GetClassPrivate() != binding->fields.save_class || !owns_save())
+        return {{}, "host_save_capture_readback", true};
+    if (host_summary(loaded) != summary || host_summary(stock) != summary)
+        return {{}, "host_save_capture_summary_readback", true};
+    if (!inventory_census::verify_stash_snapshot(stock, loaded)) return {{}, "host_save_capture_inventory_readback", true};
+    return {HostCapture{std::string{generation}, std::string{expected_map}, RC::to_string(expected_pawn->GetFullName()),
+        summary->seed, summary->backpack, summary->equipment, stock_eather_remainder(instance)}, {}, true};
 }
 
 scope::TitleResult scope::rollback_host_resume_at_title(U::UWorld* world, std::string_view id)

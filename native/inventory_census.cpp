@@ -827,6 +827,16 @@ namespace
         return 4;
     }
 
+    bool stash_snapshot_matches(Unreal::UObject* save, Unreal::UObject* snapshot)
+    {
+        if (!save || !snapshot) return false;
+        auto* stashes = field<Unreal::FArrayProperty>(save, STR("Stashes"));
+        auto* backpack = field<Unreal::FArrayProperty>(save, STR("PlayerBackpack"));
+        return stashes && backpack &&
+            stashes->Identical(stashes->ContainerPtrToValuePtr<void>(save), stashes->ContainerPtrToValuePtr<void>(snapshot)) &&
+            backpack->Identical(backpack->ContainerPtrToValuePtr<void>(save), backpack->ContainerPtrToValuePtr<void>(snapshot));
+    }
+
     int verify_stash_save(const Lua& lua)
     {
         bool matches = false;
@@ -837,13 +847,7 @@ namespace
             const auto loaded = static_cast<Address>(lua.get_integer());
             auto* save = live_exact(source, find<Unreal::UClass>(save_path));
             auto* snapshot = source != loaded ? isolated_snapshot(loaded) : nullptr;
-            auto* stashes = field<Unreal::FArrayProperty>(save, STR("Stashes"));
-            auto* backpack = field<Unreal::FArrayProperty>(save, STR("PlayerBackpack"));
-            matches = snapshot && stashes && backpack &&
-                stashes->Identical(stashes->ContainerPtrToValuePtr<void>(save),
-                                   stashes->ContainerPtrToValuePtr<void>(snapshot)) &&
-                backpack->Identical(backpack->ContainerPtrToValuePtr<void>(save),
-                                     backpack->ContainerPtrToValuePtr<void>(snapshot));
+            matches = stash_snapshot_matches(save, snapshot);
         }
         lua.set_bool(matches);
         return 1;
@@ -852,6 +856,14 @@ namespace
 
 namespace silverfish::inventory_census
 {
+    bool verify_stash_snapshot(Unreal::UObject* save, Unreal::UObject* loaded)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !enabled() || !live(save) || !loaded || save == loaded) return false;
+        auto* type = find<Unreal::UClass>(save_path);
+        return type && save->GetClassPrivate() == type &&
+            stash_snapshot_matches(save, isolated_snapshot(reinterpret_cast<Address>(loaded)));
+    }
+
     void register_lua(RC::LuaMadeSimple::Lua& lua)
     {
         if (!enabled()) return;

@@ -22,6 +22,22 @@ namespace silverfish::native_save_scope
         std::string_view reason;
     };
 
+    struct HostCapture
+    {
+        std::string slot, map, pawn;
+        std::int32_t seed{}, backpack_count{}, equipment_count{};
+        std::optional<double> eather_remainder;
+    };
+
+    struct HostCaptureResult
+    {
+        std::optional<HostCapture> capture;
+        std::string_view reason;
+        // Once the stock serializer was invoked, its output can exist even
+        // when verification fails. The generation remains reserved either way.
+        bool wrote{};
+    };
+
     struct GuestStart
     {
         std::string_view session, visit, map;
@@ -45,6 +61,8 @@ namespace silverfish::native_save_scope
         RC::Unreal::AActor* expected_pawn, std::string_view id, const GuestStart& start);
     bool guest_view_matches(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     HostGenerationResult prepare_host_resume(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
+    HostCaptureResult capture_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        RC::Unreal::AActor* expected_pawn, std::string_view id, std::string_view generation, std::string_view expected_map);
     bool host_resume_installed(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     TitleResult rollback_host_resume_at_title(RC::Unreal::UWorld* world, std::string_view id);
     void cleanup_retired_host_resume();

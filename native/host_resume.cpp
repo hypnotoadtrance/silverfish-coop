@@ -4,6 +4,7 @@
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <utility>
 #include <vector>
@@ -41,6 +42,7 @@ namespace
         bool load_seen{};
         std::string_view error;
         std::vector<std::pair<int, std::string>> peers;
+        std::optional<save::HostCapture> checkpoint;
     };
     thread_local std::optional<Host> host;
 
@@ -115,6 +117,20 @@ save::TitleResult resume::begin(const native_title_entry::Input& title, std::str
     const auto rollback = save::rollback_host_resume_at_title(title.world, id);
     abandon();
     return rollback.accepted ? refused("The stock host travel request was refused") : rollback;
+}
+
+save::TitleResult resume::capture(U::UWorld* world, std::string_view id, std::string_view generation)
+{
+    if (!host || host->id != id || save::selected_id() != id) return refused("The co-op save scope did not match");
+    if (host->stage != Stage::hosting || host->hosted_world.Get() != world)
+        return refused("The native host world is unavailable");
+    const auto observed = observe_host(world);
+    if (!observed) return refused("The authoritative host save is unavailable");
+    auto result = save::capture_host_generation(world, observed->controller, observed->pawns.front().actor,
+        id, generation, observed->map);
+    if (!result.capture) return {false, result.wrote, result.reason};
+    host->checkpoint = std::move(result.capture);
+    return {true, result.wrote, "canonical stock host save captured"};
 }
 
 save::TitleResult resume::leave(U::UWorld* world, std::string_view id)
@@ -231,6 +247,20 @@ std::string resume::status_rows()
         {
             row.append("native-host-peer\t").append(std::to_string(slot)).push_back('\t');
             silverfish::local_bridge::append_status_text(row, pawn);
+            row.push_back('\n');
+        }
+        if (const auto& saved = host->checkpoint)
+        {
+            row.append("native-host-save\tcaptured\t").append(saved->slot).append("\t").append(saved->map).push_back('\t');
+            silverfish::local_bridge::append_status_text(row, saved->pawn);
+            row.append("\t").append(std::to_string(saved->seed)).append("\t").append(std::to_string(saved->backpack_count));
+            row.append("\t").append(std::to_string(saved->equipment_count)).push_back('\t');
+            char remainder[32];
+            const auto converted = saved->eather_remainder
+                ? std::to_chars(remainder, remainder + sizeof remainder, *saved->eather_remainder)
+                : std::to_chars_result{remainder, std::errc::invalid_argument};
+            if (converted.ec == std::errc{}) row.append(remainder, converted.ptr);
+            else row.push_back('-');
             row.push_back('\n');
         }
     }
