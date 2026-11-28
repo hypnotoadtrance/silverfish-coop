@@ -163,6 +163,23 @@ async def verify_creator_bootstrap(client):
             "verified": True}
 
 
+def worker_events(control):
+    if control._recent_events is not None:
+        tail = control._event_tail(64)
+    else:
+        try:
+            with (control.run / "events.jsonl").open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 65_536))
+                if size > 65_536:
+                    stream.readline()
+                lines = stream.read(65_536).splitlines(keepends=True)
+        except FileNotFoundError:
+            return []
+        tail = [json.loads(line) for line in lines if line.endswith(b"\n")]
+    return [row for row in tail if row.get("generation") == control.generation]
+
+
 async def stock_pause_exit(host, pause_exit, action, before, current, *, role="host"):
     """Drive exact stock widgets, then await the ordinary checkpoint worker's receipt."""
     assert pause_exit is not None and (role, action) in {
@@ -190,22 +207,7 @@ async def stock_pause_exit(host, pause_exit, action, before, current, *, role="h
         return receipt
 
     def stock_event():
-        control = host.control
-        if control._recent_events is not None:
-            tail = control._event_tail(64)
-        else:
-            try:
-                with (control.run / "events.jsonl").open("rb") as stream:
-                    size = stream.seek(0, os.SEEK_END)
-                    stream.seek(max(0, size - 65_536))
-                    if size > 65_536:
-                        stream.readline()
-                    lines = stream.read(65_536).splitlines(keepends=True)
-            except FileNotFoundError:
-                return None
-            tail = [json.loads(line) for line in lines if line.endswith(b"\n")]
-        events = [row for row in tail if row.get("generation") == control.generation
-                  and row.get("event") == "stock_pause_exit"]
+        events = [row for row in worker_events(host.control) if row.get("event") == "stock_pause_exit"]
         assert len(events) <= 1, events
         return events[0] if events else None
 

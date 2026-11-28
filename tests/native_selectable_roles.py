@@ -18,6 +18,7 @@ from ._native_resident_host_detached_save_fixture import (
     CAMPAIGN, CREATOR_APPEARANCE, CREATOR_PROFILE, character_state, fingerprint,
     message, stock_pause_exit, wait_for, workspace,
 )
+from ._native_stock_zone_travel_fixture import STOCK_ZONE_TRAVEL_FLAG, travel_guest, travel_host
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF"
@@ -39,10 +40,10 @@ def context(work):
     return shared, replica
 
 
-def role_frame(frame, role, bridge):
+def role_frame(frame, role, bridge, *, area=OBSERVATORY):
     assert bridge.status_source == "memory" and bridge.local_bridge is not None
     assert {key for key in (*ROLE.values(), NEUTRAL) if frame.get(key) is True} == {ROLE[role]}, frame
-    assert frame["map"] == OBSERVATORY and frame["save_scope"], frame
+    assert frame["map"] == area and frame["save_scope"], frame
     assert type(frame["sequence"]) is int and frame["sequence"] > 0
     return frame["sequence"]
 
@@ -108,8 +109,13 @@ async def observe_host(work, engine, host, pause_exit):
     runtime.write_json(shared / "b-guest-bound.json", {
         **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
     })
+    if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
+        guest_pawn = await travel_host(shared, engine, host, pause_exit, evidence, character, guest_pawn,
+                                       NAME, checkpoint, bound)
+        current = checkpoint(engine)
+        pawn = host.last_game["pawns"]["local"]["name"]
     quit_receipt = await message(shared / "a-guest-quit.json", lambda row: row.get("session") == evidence["session"])
-    assert (quit_receipt["character"], quit_receipt["pawn"]) == (character, joined["pawn"])
+    assert (quit_receipt["character"], quit_receipt["visit"]) == (character, host.zone_epoch)
     await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the stock Guest Quit retirement")
     committed = checkpoint(engine)
     record = character_state(committed, character)["native_guest_save"]
@@ -143,6 +149,8 @@ async def observe_guest(client, pause_exit):
     await message(shared / "b-guest-bound.json", lambda row: (
         row.get("character"), row.get("session"), row.get("visit")) == (
             character, identity["session"], identity["visit"]))
+    if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
+        identity = await travel_guest(shared, client, pause_exit, identity, NAME, role_frame)
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"] is True, departure
