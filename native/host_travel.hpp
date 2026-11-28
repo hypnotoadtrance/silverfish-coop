@@ -62,7 +62,8 @@ namespace silverfish::native_host_travel
     bool request(const Prepared& prepared);
     std::optional<Arrival> place_overlap_arrival(const session_observation::HostRoster& roster,
         std::string_view tag, bool allow_stock_spawn, std::string_view& diagnostic);
-    // The caller verifies ownership of the outgoing connection before returning to the stock title.
+    // The caller verifies its private save and ownership of the outgoing connection.
+    bool request_guest_source_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* instance);
     bool request_local_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
 }

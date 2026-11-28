@@ -74,6 +74,7 @@ namespace
         // A rejoin does not consume its authorization until the new pawn binds.
         std::unique_ptr<Guest> held_visit;
         bool ordinary{}, ordinary_return_requested{};
+        U::FWeakObjectPtr ordinary_instance;
 
         save::GuestStart start() const
         {
@@ -405,6 +406,9 @@ static save::TitleResult begin_ordinary_guest(const title::Input& current, std::
     if (rejoining && (!join::awaiting_rejoin() || guest->source.Get() != current.world || guest->id != id ||
         guest->session != session || guest->save.Get() != held_save || staged.save != held_save))
         return {false, staged.mutated, "The private guest save changed before rejoin"};
+    const auto ownership = save::observe_ordinary_guest(current.world, id);
+    if (!ownership || ownership->save != staged.save)
+        return {false, staged.mutated, "The native guest could not retain its private GameInstance"};
     if (!silverfish::native_listener_bind::arm_guest(current.world))
         return {false, staged.mutated, "The private co-op guest socket is unavailable"};
 
@@ -415,6 +419,7 @@ static save::TitleResult begin_ordinary_guest(const title::Input& current, std::
         {map.begin(), map.end()}, std::move(clock), port, U::FWeakObjectPtr{current.world}, U::FWeakObjectPtr{staged.save}});
     guest->held_visit = std::move(previous);
     guest->ordinary = true;
+    guest->ordinary_instance = ownership->instance;
     guest->deadline = Clock::now() + ordinary_join_timeout;
     if (travel::request(*departure)) return {true, true, "client travel requested"};
     if (auto held = std::move(guest->held_visit)) guest.emplace(std::move(*held));
@@ -466,9 +471,10 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
     const auto result = request_leave(world, current);
     if (result.accepted) return acknowledge_return(result);
     const bool exact_source = guest->world.Get() == world || (guest->stage == Stage::joining && guest->source.Get() == world);
-    if (!exact_source || !owns_return_connection(world) ||
-        !travel::request_local_title(world, current->controller))
-        return result;
+    if (!exact_source) return refused("The outgoing native guest world did not match");
+    if (!owns_return_connection(world)) return refused("The outgoing native guest connection did not match");
+    if (!travel::request_guest_source_title(world, guest->ordinary_instance.Get()))
+        return refused("The outgoing native guest GameInstance could not return to title");
     if (!returning_to_title()) start_return();
     return acknowledge_return({true, true, "stock native guest return to title requested"});
 }

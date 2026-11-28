@@ -524,6 +524,14 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
     return Arrival{full_name, persistent ? "arrow" : "streamed-arrow", {local.x, local.y, local.z}};
 }
 
+bool travel::request_guest_source_title(U::UWorld* world, U::UObject* instance)
+{
+    if (!available() || !live(world) || !live(instance) || object_property(world, STR("OwningGameInstance")) != instance)
+        return false;
+    const auto call = open_level();
+    return call && invoke_open_level(*call, world, STR("/Game/Classes/Maps/MainMenu_P"), false);
+}
+
 bool travel::request_local_title(U::UWorld* world, U::UObject* controller)
 {
     if (!available() || !world || !live(controller) || local_controller_world(U::Cast<U::AActor>(controller)) != world)
