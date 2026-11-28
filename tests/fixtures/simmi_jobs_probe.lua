@@ -171,6 +171,29 @@ local function accept_job(state, id)
     return "clicked"
 end
 
+local function offer_fine_vintage(state)
+    local pawn, instance = state.local_pawn.pawn, state.world.OwningGameInstance
+    local board = StaticFindObject(level .. "BountyBoard_BP_C_0")
+    assert(valid(pawn) and pawn:HasAuthority() and pawn:IsLocallyControlled() and valid(instance)
+        and same(pawn.Save, instance.SaveSlot_Ref) and valid(board) and same(board:GetWorld(), state.world)
+        and not top(state.controller) and journal(state, "Clt_Brandy") == "-", "Fresh stock Fine Vintage offer required")
+    local xp_flag = FName("Player_Xp", EFindName.FNAME_Find)
+    local function xp()
+        local result = {}
+        instance:Check_SaveFlag(xp_flag, result, result)
+        assert(type(result.Found) == "boolean" and math.type(result.Value) == "integer",
+            "Host quest experience unavailable")
+        return result.Found and result.Value or 0
+    end
+    local before = xp()
+    assert(before >= 0, "Host quest experience unavailable")
+    if before < 3 then instance:GivePlayer_XP(3 - before) end
+    board:Configure_Stock()
+    local after = xp()
+    assert(after == math.max(3, before), "Stock XP did not qualify exactly for Fine Vintage")
+    return ("%d,%d"):format(before, after)
+end
+
 local function turn_in_crossroads(state)
     local menu, board = top(state.controller), StaticFindObject(level .. "BountyBoard_BP_C_0")
     assert(exact(menu, log_class) and same(menu.BountyBoard_Ref, board), "Expected stock Simmi jobs menu")
@@ -271,6 +294,7 @@ local function sync(state, phase)
         if operation == "journal" then return journal(state) end
         if operation == "floodjournal" then return journal(state, "Jmr_FloodPlains") end
         if operation == "deaddropjournal" then return journal(state, "DeadDrop_CrossRoads") end
+        if operation == "vintagejournal" then return journal(state, "Clt_Brandy") end
         if portable and phase == "connected" and operation == "selectpistol" then
             return select_pistol(state.local_pawn.pawn, slot)
         end
@@ -286,6 +310,8 @@ local function sync(state, phase)
             if operation == "seedpistol" then return seed_pistol(state) end
             if operation == "acceptlake" then return accept_job(state, "Jmr_Lake") end
             if operation == "acceptdeaddrop" then return accept_job(state, "DeadDrop_CrossRoads") end
+            if operation == "vintagexp" then return offer_fine_vintage(state) end
+            if operation == "acceptvintage" then return accept_job(state, "Clt_Brandy") end
             if operation == "turnincrossroads" then return turn_in_crossroads(state) end
         end
         if operation == "host" or operation == "guest" or operation == "board" then return approach(state, phase, operation) end

@@ -60,6 +60,52 @@ async def accept_crossroads_dead_drop(host, guest, probe, *, by_host=False):
     return {"quest": contract.quest_id, "board": SIMMI_BOARD, "player": "host" if by_host else "guest"}
 
 
+async def accept_fine_vintage(host, guest, probe):
+    quest = native_computer_board.BRANDY.quest_id
+    host_run, guest_run = host.campaign / "run", guest.client / "run"
+
+    async def command(seat, action):
+        return await probe(seat.bridge, "simmi-jobs", action)
+
+    assert await asyncio.gather(*(command(seat, "vintagejournal") for seat in (host, guest))) == ["-", "-"]
+    checkpoint = campaign_save_hashes(host.campaign)
+    xp_before, xp_after = map(int, (await command(host, "vintagexp")).split(","))
+    assert xp_after == max(3, xp_before)
+    position = tuple(map(float, (await command(host, "host")).split(",")))
+    await wait_resident_status(host_run, lambda frame:
+        frame.get("game", {}).get("map") == OBSERVATORY
+        and (location := frame["game"].get("pawns", {}).get("local", {}).get("location"))
+        and math.dist(location, position) < 45, timeout=8)
+    widget = await command(host, "talk")
+    try:
+        await wait_resident_status(host_run, lambda frame:
+            (menu := frame.get("game", {}).get("native_wire_board_stock", {})).get("board") == SIMMI_BOARD
+            and menu.get("state") == "visible")
+        board, actual_widget, offers = (await command(host, "read")).split(";")
+        assert (board, actual_widget) == (SIMMI_BOARD, widget) and quest in offers.split(","), (board, offers)
+        started = time.time()
+        assert await command(host, "acceptvintage") == "clicked"
+        host_started, guest_started = await asyncio.gather(*(wait_resident_status(run, lambda frame:
+            frame.get("gameplay", {}).get("native_quests", {}).get(quest, {}).get("step") == 1, timeout=12)
+            for run in (host_run, guest_run)))
+        host_quest, guest_quest = (frame["gameplay"]["native_quests"][quest] for frame in (host_started, guest_started))
+        assert host_quest == guest_quest and host_quest.get("actor") == "host", (host_quest, guest_quest)
+        async with asyncio.timeout(8):
+            while await asyncio.gather(*(command(seat, "vintagejournal") for seat in (host, guest))) != ["1", "1"]:
+                await asyncio.sleep(.1)
+        accepted = [event for event in await resident_events(host_run, host_started)
+                    if event["time_unix"] >= started and event["event"] == "native_board_contract_applied"
+                    and (event.get("board"), event.get("quest_id"), event.get("actor"), event.get("step"))
+                    == (SIMMI_BOARD, quest, "host", 1)]
+        assert len(accepted) == 1, accepted
+    finally:
+        assert await command(host, "closesimmi") == "closed"
+    assert campaign_save_hashes(host.campaign) == checkpoint, "Accepting Fine Vintage at Simmi wrote a save"
+    return {"stock_fine_vintage": {"quest": quest, "board": SIMMI_BOARD, "xp_before": xp_before,
+                                   "xp_after": xp_after, "journals": [1, 1], "receipt": accepted[0],
+                                   "campaign_unchanged": True}}
+
+
 def instrument_jammer_sampler(source):
     anchor = '    if ok and result == "pose" then\n'
     if source.count(anchor) != 1:

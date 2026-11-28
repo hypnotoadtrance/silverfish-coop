@@ -13,7 +13,7 @@ local statics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
 local last, authority_drone, authority_turret
 local shooters = {}
 local melee_aim, melee_stage
-local melee_prop
+local melee_prop, melee_prop_original
 local trace = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
 local color = {R=0, G=0, B=0, A=0}
 local pipe_path = "/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe_C"
@@ -323,6 +323,21 @@ local function aim_melee(world, pawn, center)
         end
     end)
     return true
+end
+
+local function bind_authored_melee_prop(world)
+    local path = map .. ":PersistentLevel.Prop_ToolBox01_C_7"
+    local prop = StaticFindObject(path)
+    assert(not valid(melee_prop) and valid(prop) and same(prop:GetWorld(), world) and not prop.Broken,
+        "the exact authored Observatory toolbox is unavailable")
+    local body = prop.PropMesh
+    assert(valid(body) and same(body, prop.RootComponent), "authored toolbox body unavailable")
+    melee_prop_original = {point=prop:K2_GetActorLocation(), angle=prop:K2_GetActorRotation(),
+        velocity=body:GetPhysicsLinearVelocity(FName("None")), gravity=body:IsGravityEnabled(), health=prop.Health}
+    melee_prop = prop
+    body:SetEnableGravity(false)
+    body:SetPhysicsLinearVelocity({X=0,Y=0,Z=0}, false, FName("None"))
+    return prop
 end
 
 local shooter_paths = {
@@ -2113,6 +2128,10 @@ local function run(action, actor_path)
     if action == "melee-local-arm" or action == "melee-local-read" then
         assert(not host, "first-person melee observer requires the guest")
         return observe_local_melee(action, pawn)
+    elseif action == "melee-fallback-on" or action == "melee-fallback-off" then
+        assert(not host, "the synthetic melee fallback can only be tested on the guest")
+        ModRef:SetSharedVariable("SilverfishPortableMeleeFallbackPawn", action == "melee-fallback-on" and pawn:GetAddress() or 0)
+        return "configured"
     elseif action == "melee-contact-probe-arm" then
         assert(not host and SilverfishArmGuestMeleeContactProbe(pawn:GetAddress()), "the guest melee probe could not arm")
         return "armed"
@@ -2584,26 +2603,32 @@ local function run(action, actor_path)
         assert(attempt >= 1 and attempt <= 4, "invalid stock melee fixture bearing")
         return stage_melee(world, attempt)
     elseif action == "stage-melee-prop" then
-        assert(host and not valid(melee_prop), "only one host melee prop is allowed")
-        local path = "/Game/Assets/StaticMeshes/Mesh_Props/Prop_PlasticBarrel.Prop_PlasticBarrel_C"
-        local class = StaticFindObject(path)
-        if not valid(class) then LoadAsset(path); class = StaticFindObject(path) end
-        assert(valid(class), "stock plastic barrel class unavailable")
-        local at = pawn:K2_GetActorLocation()
-        local transform = {Translation={X=at.X, Y=at.Y, Z=at.Z+150}, Rotation={X=0,Y=0,Z=0,W=1}, Scale3D={X=1,Y=1,Z=1}}
-        local prop = statics:BeginDeferredActorSpawnFromClass(pawn, class, transform, 1, nil, 0)
-        assert(valid(prop) and same(statics:FinishSpawningActor(prop, transform, 0), prop), "stock prop spawn failed")
-        melee_prop = prop
-        assert(valid(prop.PropMesh) and prop.PropMesh:IsSimulatingPhysics(FName("None")), "stock prop physics unavailable")
-        prop.PropMesh:SetEnableGravity(false)
+        assert(host, "only the host stages the authored melee prop")
+        local prop = bind_authored_melee_prop(world)
+        assert(prop.PropMesh:IsSimulatingPhysics(FName("None")), "authored toolbox is not a rigid body")
         return stage_melee(world, 1, prop)
+    elseif action == "bind-authored-melee-prop" then
+        assert(not host, "the guest must bind its own stock replica")
+        local prop = bind_authored_melee_prop(world)
+        assert(prop:K2_SetActorLocation(position(actor_path), false, {}, true), "the guest toolbox could not move to the test lane")
+        return prop:GetFullName()
+    elseif action == "melee-prop-lane" then
+        assert(valid(melee_prop), "melee fixture prop unavailable")
+        local actor = host and authoritative_guest(world) or pawn
+        local clear = melee_lane(actor, melee_prop, actor.Camera:K2_GetComponentRotation())
+        return clear and "in-view" or "out-of-view"
     elseif action == "clear-melee-prop" then
-        assert(host and valid(melee_prop) and same(melee_prop:GetWorld(), world), "stock melee fixture prop is unavailable")
-        melee_prop:K2_DestroyActor()
-        melee_prop = nil
+        assert(valid(melee_prop) and same(melee_prop:GetWorld(), world) and melee_prop_original,
+            "stock melee fixture prop is unavailable")
+        local original = melee_prop_original
+        melee_prop:K2_SetActorLocationAndRotation(original.point, original.angle, false, {}, true)
+        melee_prop.PropMesh:SetPhysicsLinearVelocity(original.velocity, false, FName("None"))
+        melee_prop.PropMesh:SetEnableGravity(original.gravity)
+        if host then melee_prop.Health = original.health end
+        melee_prop, melee_prop_original = nil, nil
         return "cleared"
     elseif action == "melee-prop-state" then
-        assert(host and valid(melee_prop), "stock melee prop disappeared")
+        assert(valid(melee_prop) and same(melee_prop:GetWorld(), world), "stock melee prop disappeared")
         local velocity = melee_prop.PropMesh:GetPhysicsLinearVelocity(FName("None"))
         local point = melee_prop.PropMesh:K2_GetComponentLocation()
         return ("%.3f;%.3f;%.3f;%.3f;%.3f"):format(melee_prop.Health,

@@ -407,6 +407,14 @@ local function run(action, argument)
         return ("%.6f;%s;%d"):format(pawn.Save.PlayerHealth,
             valid(remote) and ("%.6f"):format(remote.Save.PlayerHealth) or "-",
             pawn.CapsuleComponent:GetCollisionResponseToChannel(18))
+    elseif action == "melee-player-id" then
+        assert(not guest, "the host must read its stock target identity")
+        local state = valid(pawn.PlayerState) and pawn.PlayerState or pawn.Controller.PlayerState
+        assert(valid(state), "host PlayerState unavailable")
+        local ok, value = pcall(function() return state:GetPlayerId() end)
+        local id = math.tointeger(ok and value or state.PlayerId)
+        assert(id and id >= 0, "host PlayerId unavailable")
+        return ("player:%d"):format(id)
     end
     if action == "remote-seed" or action == "remote-ready" or action == "remote-ammo" or action == "remote-read"
         or action == "remote-worn-seed" or action == "remote-worn-stale-busy"

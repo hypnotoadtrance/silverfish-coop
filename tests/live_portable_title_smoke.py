@@ -52,6 +52,7 @@ from portable_dead_drop import (allow_resident_contract_xp, allow_resident_dead_
                                 resident_metro_seed_overlay, verify_dead_drop)
 from portable_dock_pursuit import verify_dock_pursuit
 from portable_held_mask import verify_stock_held_mask
+from portable_blueprint_read import verify_stock_blueprint_read
 from portable_eye_board import verify_stock_eye_stacks
 from portable_guest_world_start import GuestWorldStartProof, resident_events, wait_resident_status
 from portable_guest_title_recovery import verify_stock_guest_title_recovery
@@ -66,7 +67,7 @@ from portable_personal_consumable import (
 from portable_wipe_chooser import verify_stock_wipe_chooser
 from portable_save_management import defer_first_character_response, verify_save_management, with_test_profile_photo
 from portable_authored_quest_placement import apply_quest_placement_probe, verify_authored_quest_placement
-from portable_simmi_jammer import instrument_jammer_sampler, verify_stock_simmi_jammers
+from portable_simmi_jammer import accept_fine_vintage, instrument_jammer_sampler, verify_stock_simmi_jammers
 from portable_quarry_photo import verify_quarry_photo
 from portable_weather_travel import verify_weather_travel
 from portable_lightning import verify_stock_lightning
@@ -93,6 +94,7 @@ DEAD_DROP_CASES = ("crossroads", "metro", "flood-town")
 INDEPENDENT_RESIDENT_MAPS = {
     "stock_shop_lease": {OBSERVATORY}, "stock_food": {OBSERVATORY}, "stock_cooked_meal": {OBSERVATORY}, "stock_melee_edges": {OBSERVATORY},
     "stock_castaway_dialogue": {OBSERVATORY},
+    "stock_blueprint_read": {OBSERVATORY},
     "stock_avatar_tail": {OBSERVATORY}, "stock_avatar_lean": {OBSERVATORY},
     "stock_footsteps": {OBSERVATORY}, "stock_impact_cues": {OBSERVATORY},
     "stock_lockpicks": {OBSERVATORY}, "stock_observatory_tv": {OBSERVATORY},
@@ -354,6 +356,17 @@ def suppress_combat_replies(game: Path, *, melee: bool, weapon: bool, contact: b
         return script.replace(original, injected, 1)
 
     return portable_main_overlay(game, patch)
+
+
+def melee_fallback_fixture_overlay(game: Path):
+    def qualify(script):
+        mode = 'reports_melee and "reports-npc" or nil'
+        if script.count(mode) != 1:
+            raise ValueError("The replica lacks the stock melee edge report mode")
+        return script.replace(mode, 'reports_melee and ModRef:GetSharedVariable("SilverfishPortableMeleeFallbackPawn")'
+                              ' ~= address and "reports-npc" or nil', 1)
+
+    return portable_script_overlay(game, "native_guest_primary_input.lua", qualify)
 
 
 def stock_board_approach_overlay(game: Path):
@@ -1543,6 +1556,22 @@ async def stock_melee_terminal(host_run, ack):
     return proof
 
 
+async def stock_melee_reported_hits(guest_run, frame, started, target, count):
+    key = native_guest_melee.CONTACT_RESULT
+    async with asyncio.timeout(6):
+        while True:
+            observed = [event for event in await resident_events(guest_run, frame)
+                        if event["time_unix"] >= started and event["event"] in (key, key + "_rejected")]
+            assert all(event["event"] == key and event[key]["target"] == target for event in observed), observed
+            assert len(observed) <= count, observed
+            if len(observed) == count:
+                break
+            await asyncio.sleep(.05)
+    assert len({event["sequence"] for event in observed}) == count, observed
+    assert len({event["operation_id"] for event in observed}) == count, observed
+    return [event[key] for event in observed]
+
+
 async def stock_melee_charge(host_run, guest_run, guest_frame, guid, *, before_release=None, hold=.95):
     press, = await stock_melee_edge_receipts(guest_run, guest_frame, await stock_melee_edge(guest_run, guid, "press"))
     assert (press["presses"], press["releases"]) == (1, 0), press
@@ -1587,6 +1616,15 @@ async def verify_stock_melee_edges(host: Seat, guest: Seat, *, observe=None) -> 
     raise AssertionError(f"The original stock combo did not buffer a second attack: {attempts}")
 
 
+async def verify_stock_melee_fallback_edges(host: Seat, guest: Seat, *, observe=None) -> dict:
+    probe = "portable-npc-override"
+    assert await portable_probe_command(guest.bridge, probe, "melee-fallback-on") == "configured"
+    try:
+        return await verify_stock_melee_edges(host, guest, observe=observe)
+    finally:
+        assert await portable_probe_command(guest.bridge, probe, "melee-fallback-off") == "configured"
+
+
 async def verify_stock_melee_family(host: Seat, guest: Seat, _pawn: str) -> dict:
     before = campaign_save_hashes(host.campaign)
     heavy_pipe = await verify_resident_guest_melee(host, guest, heavy=True, verify_observer=True)
@@ -1597,7 +1635,7 @@ async def verify_stock_melee_family(host: Seat, guest: Seat, _pawn: str) -> dict
         motion = weapon["contact_geometry"]["host_motion_calls"]
         assert " damage " not in motion and " impulse " not in motion, motion
     assert await portable_probe_command(host.bridge, "portable-npc-override", "clear-melee-target") == "cleared"
-    edges = await verify_stock_melee_edges(host, guest)
+    edges = await verify_stock_melee_fallback_edges(host, guest)
     assert campaign_save_hashes(host.campaign) == before, "A regular melee attack wrote campaign saves"
     return {"stock_melee_family": {"heavy_pipe": heavy_pipe, "old_pipe": old_pipe, "edges": edges, "campaign_unchanged": True}}
 
@@ -1624,7 +1662,7 @@ async def verify_stock_melee_edges_only(host: Seat, guest: Seat, pawn: str) -> d
         return await portable_probe_command(guest.bridge, "portable-npc-override", action)
 
     assert await observe("melee-local-arm") == "watching"
-    edges = await verify_stock_melee_edges(host, guest, observe=observe)
+    edges = await verify_stock_melee_fallback_edges(host, guest, observe=observe)
     for edge in ("tap", "charged", "combo"):
         assert (edges[edge]["pawn"], edges[edge]["guid"]) == (pawn, guid), edges[edge]
     first_person_contacts = int(await observe("melee-local-read"))
@@ -1636,43 +1674,58 @@ async def verify_stock_melee_edges_only(host: Seat, guest: Seat, pawn: str) -> d
     async def command(seat, action):
         return await portable_probe_command(seat.bridge, "portable-npc-override", action)
 
-    async def prop_state():
-        return list(map(float, (await command(host, "melee-prop-state")).split(";")))
+    async def prop_state(seat):
+        return list(map(float, (await command(seat, "melee-prop-state")).split(";")))
 
     center, target = (await command(host, "stage-melee-prop")).split(";", 1)
-    health, speed, *position = await prop_state()
-    assert health == 250 and speed < 3, (health, speed, position)
     host_run, guest_run = host.campaign / "run", guest.client / "run"
-    guest_contact = None
-    inspect_guest_contact = os.getenv("SILVERFISH_TEST_GUEST_MELEE_CONTACT") == "1"
+    bound = [host]
     try:
+        assert await command(guest, f"bind-authored-melee-prop\t{center}") == target
+        bound.append(guest)
+        (health, speed, *position), (_, guest_speed, *guest_position) = await asyncio.gather(
+            prop_state(host), prop_state(guest))
+        assert health == 250 and max(speed, guest_speed) < 3, (health, speed, position, guest_speed, guest_position)
+        assert math.dist(position, guest_position) < 10, (position, guest_position)
         assert await command(guest, f"face-melee\t{center}") == "ready"
-        assert await command(host, f"align-melee\t{center}") == "true"
-        if inspect_guest_contact:
-            assert await command(guest, "melee-contact-probe-arm") == "armed"
+        assert await command(guest, "melee-contact-probe-arm") == "armed"
+        assert await command(host, f"face-away-melee\t{center}") == "ready"
+        assert await asyncio.gather(command(host, "melee-prop-lane"), command(guest, "melee-prop-lane")) == [
+            "out-of-view", "in-view"]
         started = time.time()
         ack, = await stock_melee_edge_receipts(guest_run, frame, await stock_melee_edge(guest_run, guid, "tap"))
         impact = await stock_melee_terminal(host_run, ack)
-        if inspect_guest_contact:
-            guest_contact = await read_guest_melee_contact(command, guest)
+        identity = target.split(" ", 1)[1]
+        guest_contact = await read_guest_melee_contact(command, guest)
+        assert (guest_contact["serial"], guest_contact["status"], guest_contact.get("identity")) == (1, "ready", identity), guest_contact
+        reported, = await stock_melee_reported_hits(guest_run, frame, started, identity, 1)
+        assert (impact["contacts"], impact["hits"]) == (1, 0), impact
+        async with asyncio.timeout(6):
+            while True:
+                (after_health, after_speed, *after_position), (_, _, *guest_after) = await asyncio.gather(
+                    prop_state(host), prop_state(guest))
+                travel = math.dist(position, after_position)
+                guest_travel = math.dist(guest_position, guest_after)
+                separation = math.dist(after_position, guest_after)
+                if (after_speed > 3 or travel > 3) and guest_travel > 3 and separation < 25:
+                    break
+                await asyncio.sleep(.05)
+        assert reported["before"] == health and math.isclose(reported["after"], after_health, abs_tol=.002), reported
+        assert reported["damage"] > 0 and not reported["lethal"], reported
+        async with asyncio.timeout(5):
+            while True:
+                sounds = [event for event in await resident_events(guest_run, frame)
+                          if event["time_unix"] >= started and event["event"] == "native_melee_impact_played"]
+                if sounds:
+                    break
+                await asyncio.sleep(.08)
     finally:
         await asyncio.gather(*(command(seat, "clear-melee-aim") for seat in (host, guest)))
-    after_health, after_speed, *after_position = await prop_state()
-    assert impact["contacts"] == impact["hits"] == 1 and after_health < health, (impact, target, after_health)
-    travel = math.dist(position, after_position)
-    assert after_speed > 3 or travel > 3, (impact, after_health, after_speed, travel)
-    async with asyncio.timeout(5):
-        while True:
-            sounds = [event for event in await resident_events(guest_run, frame)
-                      if event["time_unix"] >= started and event["event"] == "native_melee_impact_played"]
-            if sounds:
-                break
-            await asyncio.sleep(.08)
+        assert await asyncio.gather(*(command(seat, "clear-melee-prop") for seat in bound)) == ["cleared"] * len(bound)
     prop = {"target": target, "health_before": health, "health_after": after_health, "velocity_cm_s": after_speed,
-            "movement_cm": travel, "guest_sounds": sounds}
-    if guest_contact is not None:
-        prop["guest_contact"] = guest_contact
-    assert await command(host, "clear-melee-prop") == "cleared"
+            "movement_cm": travel, "guest_movement_cm": guest_travel, "peer_separation_cm": separation,
+            "guest_sounds": sounds, "guest_contact": guest_contact, "reported_contact": reported,
+            "host_camera_away": True, "host_replay_hits": impact["hits"]}
     assert campaign_save_hashes(host.campaign) == before, "A regular melee attack wrote campaign saves"
     return {"stock_melee_edges": {**edges, "first_person_contacts": first_person_contacts, "prop_impact": prop,
                                   "recovered_release": recovered[native_guest_melee.INPUT_KEY],
@@ -4401,7 +4454,8 @@ async def verify_stock_take_ammo(host: Seat, guest: Seat, pawn: str, *, shotguns
         seed_started = time.time()
         tube = profiles[kind] and profiles[kind].single_reload
         automatic = kind == "full-auto-shotgun-02"
-        starting_rounds = (profiles[kind].capacity if automatic else 4 if kind == "pump-shotgun" else 3 if tube else 1)
+        starting_rounds = (profiles[kind].capacity if automatic else
+                           4 if kind in {"pump-shotgun", "obrez"} else 3 if tube else 1)
         seeded = await host.bridge.command("fixture-stock-take-ammo-seed", pawn, kind, str(starting_rounds))
         guid = seeded["ack"]["message"]
         assert re.fullmatch(r"[0-9A-F]{32}", guid), seeded["ack"]
@@ -6284,34 +6338,86 @@ async def verify_stock_unequip(first, second, evidence):
             local_hp, guest_hp, response = value.split(";")
             return float(local_hp), float(guest_hp), int(response)
 
-        async def guest_swing(hits):
-            frame = await wait_resident_status(guest_run, lambda value:
-                value.get("game", {}).get("native_guest_primary_scope", {}).get("guid") == melee)
-            receipt, = await stock_melee_edge_receipts(guest_run, frame, await stock_melee_edge(guest_run, melee, "tap"))
+        target = await portable_probe_command(host.bridge, probe, "melee-player-id")
+        assert re.fullmatch(r"player:[0-9]+", target), target
+
+        async def guest_swing():
+            receipt, = await stock_melee_edge_receipts(guest_run, melee_frame, await stock_melee_edge(guest_run, melee, "tap"))
             proof = await stock_melee_terminal(host_run, receipt)
-            assert proof["hits"] == hits and proof["contacts"] == 1, proof
+            assert (proof["contacts"], proof["hits"]) == (1, 0), proof
+            return proof
+
+        async def observed_guest_damage(started, before, count):
+            hits = await stock_melee_reported_hits(guest_run, melee_frame, started, target, count)
+            after = await melee_health()
+            assert all(hit["damage"] > 0 and not hit["lethal"] for hit in hits), hits
+            total = sum(hit["damage"] for hit in hits)
+            assert 0 < before[0] - after[0] and math.isclose(before[0] - after[0], total, abs_tol=1.5), (before, after, hits)
+            assert after[1] >= before[1] - .5, (before, after, hits)
+            return {"before": before, "after": after, "contacts": hits}
 
         yaw = int(await portable_probe_command(host.bridge, probe, f"melee-lane\t{pawn}"))
         assert await portable_probe_command(guest.bridge, probe, f"melee-aim\t{yaw + 180}") == "aimed"
         untouched = await melee_health()
         await portable_probe_command(host.bridge, probe, "melee-press")
         await close_stock()
-        await guest_swing(0)
+        melee_frame = await wait_resident_status(guest_run, lambda value:
+            value.get("game", {}).get("native_guest_primary_scope", {}).get("guid") == melee)
+        await guest_swing()
         assert await melee_health() == untouched, "Melee did damage while Friendly Fire was disabled"
         await host.bridge.command("native-friendly-fire-rule", "1")
-        async with asyncio.timeout(4):
-            while (await melee_health())[2] != 1:
-                await asyncio.sleep(.06)
-        await portable_probe_command(host.bridge, probe, "melee-press")
-        async with asyncio.timeout(5):
-            while (after_host := await melee_health())[1] >= untouched[1]:
-                await asyncio.sleep(.06)
-        assert after_host[0] == untouched[0], after_host
-        await guest_swing(1)
-        after_guest = await melee_health()
-        assert after_guest[0] < untouched[0] and after_guest[1] >= after_host[1] - .5, (untouched, after_host, after_guest)
-        await host.bridge.command("native-friendly-fire-rule", "0")
-        evidence["melee_friendly_fire"] = {"before": untouched, "host_hit": after_host, "guest_hit": after_guest}
+        try:
+            async with asyncio.timeout(4):
+                while (await melee_health())[2] != 1:
+                    await asyncio.sleep(.06)
+            await portable_probe_command(host.bridge, probe, "melee-press")
+            async with asyncio.timeout(5):
+                while (after_host := await melee_health())[1] >= untouched[1]:
+                    await asyncio.sleep(.06)
+            assert after_host[0] == untouched[0], after_host
+            tap_started = time.time()
+            single = await guest_swing()
+            first_damage = await observed_guest_damage(tap_started, after_host, 1)
+
+            # Keep the same stock weapon selected. Another Started edge before
+            # Completed cannot open a second stock stroke or deal more damage.
+            held_before = await melee_health()
+            held_started = time.time()
+            press = await stock_melee_edge(guest_run, melee, "press")
+            duplicate = await submit(guest_run, native_guest_melee.INPUT_FIXTURE, target="press")
+            release = await stock_melee_edge(guest_run, melee, "release")
+            assert duplicate["ok"] is False and "input_busy" in duplicate.get("error", ""), duplicate
+            down, up = await stock_melee_edge_receipts(guest_run, melee_frame, press, release)
+            held = await stock_melee_terminal(host_run, up)
+            assert down["serial"] == up["serial"] != single["serial"], (down, up, single)
+            assert (held["presses"], held["releases"], held["contacts"], held["hits"]) == (1, 1, 1, 0), held
+            held_damage = await observed_guest_damage(held_started, held_before, 1)
+
+            # Two stock attacks in one actual combo are distinct contacts.
+            attempts = []
+            for spacing in (.24, .36):
+                combo_before = await melee_health()
+                combo_started = time.time()
+                first = await stock_melee_edge(guest_run, melee, "tap")
+                await asyncio.sleep(spacing)
+                second = await stock_melee_edge(guest_run, melee, "tap")
+                one, two = await stock_melee_edge_receipts(guest_run, melee_frame, first, second)
+                combo = await stock_melee_terminal(host_run, two)
+                if (one["serial"] == two["serial"] != held["serial"]
+                        and (combo["presses"], combo["releases"], combo["contacts"], combo["combo"], combo["hits"])
+                        == (2, 2, 2, 1, 0)):
+                    break
+                attempts.append({"spacing_seconds": spacing, "edges": [one, two], "terminal": combo})
+            else:
+                raise AssertionError(f"The stock Friendly Fire combo did not produce two contacts: {attempts}")
+            combo_damage = await observed_guest_damage(combo_started, combo_before, 2)
+        finally:
+            await host.bridge.command("native-friendly-fire-rule", "0")
+        evidence["melee_friendly_fire"] = {
+            "before": untouched, "host_hit": after_host, "guest_hit": first_damage["after"],
+            "single_contact": first_damage, "held_contact": held_damage, "duplicate_press_refused": True,
+            "combo": combo_damage, "combo_spacing_seconds": spacing,
+        }
 
         guest_before = unequip_seat(await portable_probe_command(guest.bridge, probe, "guest-ready\t" + ",".join(ids)))
         assert (await submit(guest_run, "native-inventory-view-fixture"))["ok"]
@@ -7907,6 +8013,27 @@ async def verify_original_crossroads_crate(host: Seat, guest: Seat, pawn: str, *
             "input_source": pressed["input_source"], "checkpoints_unchanged": True}
 
 
+HARD_SHELL_CLASS = "/Game/Classes/Items/Artifacts/Art_HardShell.Art_HardShell_C"
+
+
+def hard_shell_close_overlay(game: Path):
+    def before_worker_can_debit(script):
+        anchor = '    if pistol then return "stock pistol drop invoked with stored ammo " .. tostring(ammo) end'
+        assert script.count(anchor) == 1, "The stock host drop fixture final reply changed"
+        close = f'''    if entry == "context_menu" and class:GetFullName():match("^%S+ (.+)$") == "{HARD_SHELL_CLASS}" then
+        manager:CloseContextMenu()
+        local closed = {{}}
+        controller:CloseMenu(closed)
+        if closed.Success ~= true or controller.MenuStack:GetArrayNum() ~= 0 then
+            error("the Hard Shell fixture did not close the menu before settlement", 0)
+        end
+    end
+'''
+        return script.replace(anchor, close + anchor)
+
+    return portable_script_overlay(game, "native_host_stack_drop_fixture.lua", before_worker_can_debit)
+
+
 async def verify_stock_inventory_fall(host: Seat, guest: Seat, pawn: str) -> dict:
     host_run, guest_run = host.campaign / "run", guest.client / "run"
     before = campaign_save_hashes(host.campaign)
@@ -7924,7 +8051,17 @@ async def verify_stock_inventory_fall(host: Seat, guest: Seat, pawn: str) -> dic
         assert eligible, rows
         return next((row for row in eligible if not row["stackable"]), eligible[0])
 
-    async def drop_from_host(item):
+    async def read_trait(seat):
+        sample = await portable_probe_command(seat.bridge, "portable-hard-shell", "read")
+        effect, count, active, menus = sample.split(";")
+        return dict(effect=effect, items=int(count), instances=int(active), open_menus=int(menus))
+
+    async def trait_pair():
+        donor, recipient = await asyncio.gather(read_trait(host), read_trait(guest))
+        assert donor["effect"] == recipient["effect"], (donor, recipient)
+        return {"host": donor, "guest": recipient}
+
+    async def drop_from_host(item, *, closed_trait=None):
         await host.bridge.command(native_host_stack_drop.FIXTURE, item["guid"], str(item["quantity"]),
                                   "context_menu", timeout=5)
         while True:
@@ -7933,7 +8070,12 @@ async def verify_stock_inventory_fall(host: Seat, guest: Seat, pawn: str) -> dic
                        and event.get(native_guest_drop.RESULT, {}).get("guid") == item["guid"]]
             if matches:
                 event, = matches
-                assert event["entry"] == "context_menu" and event["refresh"] == "refreshed" and not event.get("error"), event
+                expected = "screen_closed" if closed_trait is not None else "refreshed"
+                assert event["entry"] == "context_menu" and event["refresh"] == expected and not event.get("error"), event
+                if closed_trait is not None:
+                    donor = await read_trait(host)
+                    assert (donor["items"], donor["instances"], donor["open_menus"]) == (0, 0, 0), donor
+                    closed_trait["host_after_debit"] = donor
                 return event[native_guest_drop.RESULT]
             await asyncio.sleep(.04)
 
@@ -8009,19 +8151,7 @@ async def verify_stock_inventory_fall(host: Seat, guest: Seat, pawn: str) -> dic
                           "guest_actor": next(iter(actors["guest"][identity])),
                           "guest_saw_motion": identity in guest_motion}
 
-    evidence = {}
-    for role, drop_run, press, receiver, receiver_run, receiver_pawn in (
-            ("guest", guest_run, drop_from_guest, host, host_run, host_pawn),
-            ("host", host_run, drop_from_host, guest, guest_run, pawn)):
-        item = selected(await contents(drop_run))
-        identity, proof = await fall(role, item, press)
-        if role == "host":
-            await host.bridge.command(native_host_stack_drop.CLOSE_FIXTURE, item["guid"], timeout=5)
-        else:
-            closed = await submit(guest_run, "native-inventory-view-fixture")
-            assert closed["ok"], closed
-        assert all(row["guid"] != item["guid"] for row in await contents(drop_run))
-        assert campaign_save_hashes(host.campaign) == before, f"The stock {role} drop wrote a save"
+    async def claim(identity, proof, item, receiver, receiver_run, receiver_pawn):
         prior = sum(row["quantity"] for row in await contents(receiver_run)
                     if row["class_path"] == item["class_path"] and row["source"] == "backpack")
         approached = await host.bridge.command(native_world_loot.APPROACH, identity, receiver_pawn, timeout=5)
@@ -8037,9 +8167,59 @@ async def verify_stock_inventory_fall(host: Seat, guest: Seat, pawn: str) -> dic
             timeout=8)
         updated = sum(row["quantity"] for row in await contents(receiver_run)
                       if row["class_path"] == item["class_path"] and row["source"] == "backpack")
-        assert updated - prior == item["quantity"], (role, prior, updated, item)
-        assert campaign_save_hashes(host.campaign) == before, f"Picking up the stock {role} drop wrote a save"
+        assert updated - prior == item["quantity"], (prior, updated, item)
+        assert campaign_save_hashes(host.campaign) == before, "Picking up the stock drop wrote a save"
+
+    evidence = {}
+    for role, drop_run, press, receiver, receiver_run, receiver_pawn in (
+            ("guest", guest_run, drop_from_guest, host, host_run, host_pawn),
+            ("host", host_run, drop_from_host, guest, guest_run, pawn)):
+        item = selected(await contents(drop_run))
+        identity, proof = await fall(role, item, press)
+        if role == "host":
+            await host.bridge.command(native_host_stack_drop.CLOSE_FIXTURE, item["guid"], timeout=5)
+        else:
+            closed = await submit(guest_run, "native-inventory-view-fixture")
+            assert closed["ok"], closed
+        assert all(row["guid"] != item["guid"] for row in await contents(drop_run))
+        assert campaign_save_hashes(host.campaign) == before, f"The stock {role} drop wrote a save"
+        await claim(identity, proof, item, receiver, receiver_run, receiver_pawn)
         evidence[role] = {**proof, "picked_up_by": "host" if role == "guest" else "guest", "no_save_writes": True}
+
+    hard_shell = {"before_grant": await trait_pair()}
+    assert all((part["items"], part["instances"], part["open_menus"]) == (0, 0, 0)
+               for part in hard_shell["before_grant"].values()), hard_shell
+    assert await portable_probe_command(host.bridge, "portable-hard-shell", "grant") == "granted"
+    hard_shell["on_host"] = await trait_pair()
+    assert (hard_shell["on_host"]["host"]["items"], hard_shell["on_host"]["host"]["instances"]) == (1, 1), hard_shell
+    assert hard_shell["on_host"]["guest"] == hard_shell["before_grant"]["guest"], hard_shell
+    artifact, = [row for row in await contents(host_run) if row["class_path"] == HARD_SHELL_CLASS
+                 and row["source"] == "backpack"]
+    assert artifact["quantity"] == 1 and native_guest_drop.droppable(artifact, generic=True), artifact
+    async with asyncio.timeout(12):
+        drop = await drop_from_host(artifact, closed_trait=hard_shell)
+    assert (drop["guid"], drop["class_path"], drop["quantity"], drop["state"]) == (
+        artifact["guid"], HARD_SHELL_CLASS, 1, "dropped"), drop
+    assert campaign_save_hashes(host.campaign) == before, "Dropping the Hard Shell wrote a save"
+    assert await read_trait(guest) == hard_shell["before_grant"]["guest"], hard_shell
+    identity = native_world_loot.player_drop_identity(drop["drop_id"])
+    observed = await wait_resident_status(host_run, lambda frame:
+        frame.get("gameplay", {}).get(native_guest_drop_record.STATE, {}).get(drop["drop_id"], {}).get("transform"))
+    settled = observed["gameplay"][native_guest_drop_record.STATE][drop["drop_id"]]["transform"]
+    for seat in (host, guest):
+        await seat.bridge.wait_for(lambda state: (row := state.get(native_world_loot.KEY, {}).get(identity))
+                                   and not row.get("moving"), timeout=8)
+    await claim(identity, {"drop": drop, "settled": settled}, artifact, guest, guest_run, pawn)
+    async with asyncio.timeout(8):
+        while True:
+            transferred = await trait_pair()
+            if (transferred["guest"]["items"], transferred["guest"]["instances"]) == (1, 1):
+                break
+            await asyncio.sleep(.08)
+    assert transferred["host"] == hard_shell["host_after_debit"] == hard_shell["before_grant"]["host"], transferred
+    assert sum(row["guid"] == artifact["guid"] for row in await contents(guest_run)) == 1, transferred
+    hard_shell.update(on_guest=transferred, guid=artifact["guid"], no_save_writes=True, closed_before_debit=True)
+    evidence["hard_shell_passive"] = hard_shell
     return {"stock_inventory_fall": evidence}
 
 
@@ -8725,6 +8905,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                  stock_dead_drops: bool = False, dead_drop_cases: tuple[str, ...] = DEAD_DROP_CASES,
                  stock_board_offers: bool = False, stock_streamed_board: bool = False, stock_quarry_photo: bool = False,
                  stock_host_corpse_carry: bool = False, stock_flashlights: bool = False, stock_simmi_jammers: bool = False,
+                 stock_fine_vintage: bool = False,
+                 stock_blueprint_read: bool = False,
                  stock_weather_travel: bool = False, stock_lightning: bool = False, stock_storm_ambience: bool = False,
                  crossroads_profile: bool = False, crossroads_gc_trial: bool | str = False,
                  crossroads_host_maintenance_trial: bool = False, rendered: bool = False,
@@ -8887,6 +9069,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
          lambda host, guest, pawn: verify_streamed_prop_carry(host, guest, pawn, proof.setdefault("streamed_prop_carry", {}))),
         (stock_streamed_pickup, "streamed_loose_pickup", "streamed_loose_pickup", verify_streamed_loose_pickup),
         (stock_flashlights, "observatory", "stock_flashlights", verify_stock_flashlights),
+        (stock_blueprint_read, "blueprint_read", "stock_blueprint_read",
+         lambda host, guest, pawn: verify_stock_blueprint_read(host, guest, pawn, portable_probe_command)),
         (stock_inventory_fall, "inventory_fall", "stock_inventory_fall", verify_stock_inventory_fall),
         (stock_guest_title_recovery, "observatory", "stock_guest_title_recovery",
          lambda host, guest, pawn: verify_stock_guest_title_recovery(
@@ -9001,6 +9185,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
          "stock_buried_placements", verify_stock_buried_placements),
         (stock_simmi_jammers, "simmi", "stock_simmi_jammers",
          lambda host, guest, pawn: verify_stock_simmi_jammers(host, guest, pawn, portable_probe_command)),
+        (stock_fine_vintage, "stock_fine_vintage", "stock_fine_vintage",
+         lambda host, guest, _pawn: accept_fine_vintage(host, guest, portable_probe_command)),
         (stock_acid_pool, "lab_east_wing_acid", "stock_acid_pool",
          lambda host, guest, _pawn: verify_acid_pool(host, guest, portable_probe_command, profile=crossroads_profile)),
         (stock_dock_gate, "tutorial_dock", "stock_dock_gate", check_dock_gate),
@@ -9216,6 +9402,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                                                      fixture="portable_storm_probe.lua"))
         if stock_simmi_jammers or stock_board_offers:
             proof["jammer_aim_overlays"] = [probes.enter_context(jammer_aim_overlay(game)) for game in games]
+        if stock_simmi_jammers or stock_board_offers or stock_fine_vintage:
             for game in games:
                 if stock_simmi_jammers:
                     probes.enter_context(portable_script_overlay(game, "native_flood_jammer_projection.lua",
@@ -9230,6 +9417,10 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             for game in games:
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableFlashlightProbe",
                                                      fixture="flashlight_source_probe.lua"))
+        if stock_blueprint_read:
+            for game in games:
+                probes.enter_context(installed_probe(game, mod="SilverfishPortableBlueprintReadProbe",
+                                                     fixture="portable_blueprint_read_probe.lua"))
         if resident_cabinet_archive:
             proof.update(cabinet_provenance(resident_cabinet_archive, games, qualified, resident_cabinet_candidate_sha256),
                          test_only_timing_probes=True)
@@ -9266,6 +9457,9 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
         if stock_melee_edges or rusty_pistol or contact_fault:
             proof["combat_reply_overlays"] = [probes.enter_context(suppress_combat_replies(
                 game, melee=stock_melee_edges, weapon=rusty_pistol, contact=contact_fault)) for game in games]
+        if stock_melee_edges or stock_melee_family:
+            for game in games:
+                probes.enter_context(melee_fallback_fixture_overlay(game))
         if stock_shovel or stock_buried_placements:
             proof["stock_shovel_overlays"] = [probes.enter_context(stock_shovel_overlay(game)) for game in games]
         if stock_shovel_quest or stock_dead_drops or stock_authored_quest_placement:
@@ -9276,7 +9470,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                 probes.enter_context(portable_script_overlay(game, "native_computer_board.lua", allow_resident_contract_xp))
                 for name in ("native_authored_pickup.lua", "native_authored_pickup_input_fixture.lua"):
                     probes.enter_context(portable_script_overlay(game, name, allow_resident_dead_drop_fixtures))
-                if "crossroads" in dead_drop_cases and not (stock_simmi_jammers or stock_board_offers):
+                if "crossroads" in dead_drop_cases and not (stock_simmi_jammers or stock_board_offers or stock_fine_vintage):
                     probes.enter_context(installed_probe(game, mod="SilverfishPortableSimmiJobsProbe",
                                                          fixture="simmi_jobs_probe.lua"))
             if "metro" in dead_drop_cases:
@@ -9502,6 +9696,11 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                 probes.enter_context(installed_probe(game))
         elif stock_host_creator:
             probes.enter_context(installed_probe(first_game))
+        if stock_inventory_fall:
+            for game in games:
+                probes.enter_context(installed_probe(game, mod="SilverfishPortableHardShellProbe",
+                                                     fixture="portable_hard_shell_probe.lua"))
+                probes.enter_context(hard_shell_close_overlay(game))
         if native_save_routing or native_save_lifecycle:
             from live_same_process_save_smoke import same_process_save_overlay
 
@@ -10052,6 +10251,8 @@ if __name__ == "__main__":
                         help="accept and redeem a live custom quest at a streamed stock board with a large host journal")
     parser.add_argument("--stock-simmi-jammers", action="store_true",
                         help="Complete all three stock Simmi jammer bounties through the installed title")
+    parser.add_argument("--stock-fine-vintage", action="store_true",
+                        help="Accept Fine Vintage from Simmi's stock dialogue and verify both stock journals")
     parser.add_argument("--stock-eye-stacks", action="store_true",
                         help="redeem ShopKeep's Eye contract from one of two stock guest inventory stacks")
     parser.add_argument("--stock-lingering-teleport", action="store_true",
@@ -10060,6 +10261,8 @@ if __name__ == "__main__":
                         help="verify stock authored pool damage and lifecycle in Lab East Wing")
     parser.add_argument("--stock-flashlights", action="store_true",
                         help="Observe stock handheld and offhand beams on the connected seat")
+    parser.add_argument("--stock-blueprint-read", action="store_true",
+                        help="Read stock Blueprint recipe cards by context menu and drag on the connected seat")
     parser.add_argument("--stock-host-corpse-carry", action="store_true",
                         help="Measure stock host ragdoll carry on the guest and verify physics returns on release")
     parser.add_argument("--stock-streamed-npc", action="store_true", help="check stock NPC damage in a streamed sublevel")
@@ -10287,6 +10490,7 @@ if __name__ == "__main__":
             args.compact_world_view, args.guest_shop_lease, args.resident_cabinet_archive, args.second_legacy_work)):
         parser.error("Use --stock-host-prop-observer with two fresh private replicas and no other gameplay fixtures")
     resident_check_options = {"guest_shop_lease", "stock_unequip", "stock_split", "projected_nearby", "manage_saves",
+                              "stock_blueprint_read",
                               "stock_pause_exit",
                               "stock_inventory_fall",
                               "stock_food", "stock_personal_consumable", "stock_wipe_chooser",
@@ -10305,6 +10509,7 @@ if __name__ == "__main__":
                               "stock_interaction_feedback",
                               "stock_loki_control", "stock_loki_guest",
                               "stock_host_corpse_carry", "stock_host_prop_observer", "stock_streamed_pickup", "stock_flashlights", "stock_simmi_jammers",
+                              "stock_fine_vintage",
                               "stock_weather_travel", "stock_lightning", "stock_crossroads_door", "stock_dock_gate",
                               "stock_storm_ambience",
                               "stock_melee_family", "stock_melee_edges", "stock_warehouse_switch", "stock_warehouse_board", "stock_bottle",
@@ -10356,6 +10561,7 @@ if __name__ == "__main__":
     if args.crossroads_profile:
         resident_check_options.add("stock_crate_ring")
     if any((args.stock_food, args.stock_cooked_meal, args.stock_personal_consumable, args.stock_wipe_chooser,
+            args.stock_blueprint_read,
             args.stock_campfire, args.stock_npc_override, args.stock_dock_population, args.stock_streamed_npc,
             args.stock_dead_drops, args.stock_guest_title_recovery,
             args.stock_board_offers, args.stock_streamed_board, args.stock_quarry_photo, args.tutorial_dock_melee,
@@ -10364,7 +10570,8 @@ if __name__ == "__main__":
             args.stock_impact_cues, args.stock_avatar_tail, args.stock_avatar_binoculars, args.stock_interaction_feedback,
             args.stock_avatar_lean, args.stock_footsteps,
             args.stock_loki_control, args.stock_loki_guest,
-            args.stock_host_corpse_carry, args.stock_flashlights, args.stock_simmi_jammers, args.stock_weather_travel,
+            args.stock_host_corpse_carry, args.stock_flashlights, args.stock_simmi_jammers, args.stock_fine_vintage,
+            args.stock_weather_travel,
             args.crossroads_profile, args.stock_lightning, args.stock_crossroads_door, args.stock_dock_gate,
             args.stock_crossroads_recovery, args.stock_discovered_overlap, args.stock_authored_quest_placement,
             args.stock_storm_ambience,
@@ -10428,7 +10635,9 @@ if __name__ == "__main__":
                        stock_npc_rivalry=args.stock_npc_rivalry,
                        stock_host_corpse_carry=args.stock_host_corpse_carry,
                        stock_flashlights=args.stock_flashlights,
+                       stock_blueprint_read=args.stock_blueprint_read,
                        stock_simmi_jammers=args.stock_simmi_jammers,
+                       stock_fine_vintage=args.stock_fine_vintage,
                        stock_weather_travel=args.stock_weather_travel,
                        crossroads_profile=args.crossroads_profile, crossroads_gc_trial=args.crossroads_gc_trial,
                        crossroads_host_maintenance_trial=args.crossroads_host_maintenance_trial, rendered=args.rendered,
