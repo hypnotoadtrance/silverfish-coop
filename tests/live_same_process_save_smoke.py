@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from live_multi_smoke import saved_hashes
 from tools.silverfish import native_host_save, native_title_entry, runtime, udp_ownership
 from tools.silverfish.campaign import CampaignStore
-from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from tools.silverfish.win_job import GameProcess
 
 
@@ -78,6 +78,23 @@ def same_process_save_overlay(source: str) -> str:
         return SilverfishReadSameProcessHostCapture(fields[3], fields[4])
     end
 
+    if command == "native-host-restore-route-proof" then
+        if #fields ~= 4 or role ~= "host" or current_phase ~= "hosting"
+            or type(SilverfishReadSameProcessHostRestore) ~= "function" then
+            error("Read the private host restore on its authoritative listen world", 0)
+        end
+        return SilverfishReadSameProcessHostRestore(state.world, state.controller, fields[3], fields[4])
+    end
+
+    if command == "native-session-level-route-proof" then
+        local title = role == "idle" and native_title_entry.probe(state, current_phase)
+        local resumed = role == "host" and current_phase == "hosting" and fields[4] == "listen" and fields[6] == state.map
+        if #fields ~= 6 or not (title or resumed) or type(SilverfishReadSameProcessSessionLevel) ~= "function" then
+            error("Read private session travel at its qualified stock destination", 0)
+        end
+        return SilverfishReadSameProcessSessionLevel(fields[3], fields[4], fields[5], fields[6])
+    end
+
     if command == "native-same-process-save-proof" then
         if #fields ~= 6 or role ~= "idle" or not native_title_entry.probe(state, current_phase)
             or type(SilverfishStartSameProcessSaveProof) ~= "function" then
@@ -135,6 +152,32 @@ def _proof_hashes(case):
     return hashes
 
 
+async def verify_typed_host_restore(seat, scope: str, expected: dict) -> dict:
+    """Bind the resident restore call to the exact saved GVAS and adopted host pawn."""
+    response = await seat.bridge.command("native-host-restore-route-proof", scope, expected["slot"])
+    count, slot, seed, backpack, equipment, pawn = response["ack"]["message"].split(":", 5)
+    assert count == "1" and slot == expected["slot"], response["ack"]
+    observed = {"state": "restored", "slot": slot, "map": expected["map"], "pawn": pawn, "seed": int(seed),
+                "backpack_count": int(backpack), "equipment_count": int(equipment)}
+    game = await seat.bridge.wait_for(lambda frame: frame.get("native_host_save", {}).get("state") == "restored")
+    assert game["save_scope"] == scope and game["map"] == expected["map"], game
+    assert all(game["native_host_save"].get(key) == value for key, value in observed.items()), game["native_host_save"]
+    assert pawn == game["pawns"]["local"]["name"] and seat.bridge.status_source == "memory", game
+    travel = await verify_typed_session_level(seat, scope, "listen", native_title_entry.MAP, expected["map"])
+    assert travel["port"] not in (None, seat.port, 7777), travel
+    await asyncio.to_thread(udp_ownership.verify_loopback_socket, seat.bridge.process.pid, travel["port"])
+    return {**observed, "sha256": expected["sha256"], "matching_native_preparations": int(count), "listen": travel}
+
+
+async def verify_typed_session_level(seat, scope: str, kind: str, source: str, destination: str) -> dict:
+    response = await seat.bridge.command("native-session-level-route-proof", scope, kind, source, destination)
+    count, port = response["ack"]["message"].split(":")
+    result = {"kind": kind, "source": source, "destination": destination, "count": int(count),
+              "port": None if port == "-" else int(port)}
+    assert result["count"] >= 1 and (result["port"] is None or 1 <= result["port"] <= 65535), result
+    return result
+
+
 async def verify_installed_save_lifecycle(host, guest, session) -> dict:
     """Check the C++ host checkpoint, guest save view, travel and stock Continue."""
     keys = ("guest_view_installed", "guest_restored_while_scoped", "save", "slot", "autosave",
@@ -184,10 +227,24 @@ async def verify_installed_save_lifecycle(host, guest, session) -> dict:
     response = await host.bridge.command("native-host-capture-route-proof", first["scope_id"], host_save["slot"])
     count, slot, map_name, seed, pawn = response["ack"]["message"].split(":", 4)
     assert count == "1" and slot == host_save["slot"] and map_name == host_save["map"], response["ack"]
-    assert pawn, response["ack"]
+    assert pawn and map_name == CROSSROADS, response["ack"]
+
+    menu = native_title_entry.MAP
+    host_levels = [
+        await verify_typed_session_level(host, first["scope_id"], kind, source, destination)
+        for kind, source, destination in (
+            ("listen", menu, OBSERVATORY), ("listen", OBSERVATORY, CROSSROADS), ("leave", CROSSROADS, menu))
+    ]
+    opened, traveled, left = host_levels
+    assert all(row["count"] == 1 for row in host_levels), host_levels
+    assert opened["port"] == traveled["port"] and opened["port"] not in (None, host.port, 7777), host_levels
+    assert left["port"] is None and not udp_ownership.owns_udp_port(first["pid"], opened["port"]), host_levels
+    guest_level = await verify_typed_session_level(guest, second["scope_id"], "join", menu, "loopback")
+    assert guest_level["count"] >= 2 and guest_level["port"] is not None, guest_level
+
     return {"host": first, "guest": second,
             "host_capture": {"successful_calls_for_generation": int(count), "seed": int(seed), "pawn": pawn, **host_save},
-            "paired_guest_checkpoint": guest_save}
+            "paired_guest_checkpoint": guest_save, "typed_host_levels": host_levels, "typed_guest_join": guest_level}
 
 
 async def verify_installed_save_scope(seat) -> dict:

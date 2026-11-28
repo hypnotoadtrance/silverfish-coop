@@ -39,6 +39,7 @@
 #include "session_exit_input.hpp"
 #include "session_observation.hpp"
 #include "listener_bind.hpp"
+#include "host_travel.hpp"
 #include "inventory_census.hpp"
 #include "inventory_wipe.hpp"
 #include "guest_stack_drop.hpp"
@@ -1773,6 +1774,7 @@ namespace
             silverfish::native_guest_item::register_lua(lua);
             silverfish::native_guest_armor::register_lua(lua);
             silverfish::native_listener_bind::register_lua(lua);
+            silverfish::native_host_travel::register_lua(lua);
             silverfish::native_guest_melee::register_lua(lua);
             silverfish::native_host_landmine::register_lua(lua);
             silverfish::native_host_dig::register_lua(lua);

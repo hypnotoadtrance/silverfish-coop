@@ -22,6 +22,19 @@ namespace silverfish::native_save_scope
         std::string_view reason;
     };
 
+    struct HostPreparation
+    {
+        RC::Unreal::UObject *instance{}, *save{};
+        std::int32_t seed{}, backpack_count{}, equipment_count{};
+        std::optional<double> eather_remainder;
+    };
+
+    struct HostPreparationResult
+    {
+        std::optional<HostPreparation> preparation;
+        std::string_view reason;
+    };
+
     struct HostCapture
     {
         std::string slot, map, pawn;
@@ -60,6 +73,8 @@ namespace silverfish::native_save_scope
     GuestGenerationResult bind_arrived_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* local_controller,
         RC::Unreal::AActor* expected_pawn, std::string_view id, const GuestStart& start);
     bool guest_view_matches(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
+    HostPreparationResult prepare_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        std::string_view id, std::string_view generation, std::optional<double> eather_remainder);
     HostGenerationResult prepare_host_resume(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
     HostCaptureResult capture_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
         RC::Unreal::AActor* expected_pawn, std::string_view id, std::string_view generation, std::string_view expected_map);

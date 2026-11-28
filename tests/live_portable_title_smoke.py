@@ -9582,7 +9582,9 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                     host, guest, pawn, memory_ui=guest_ui_memory)
             return evidence
         async def check_save_management(host):
-            managed = proof["save_management"] = await verify_save_management(host, second)
+            managed = proof["save_management"] = await verify_save_management(
+                host, second, native_save_lifecycle=native_save_lifecycle
+            )
             proof["sessions"].extend((managed["created"], managed["reopened"]))
 
         if manage_saves and not resident_campaigns:

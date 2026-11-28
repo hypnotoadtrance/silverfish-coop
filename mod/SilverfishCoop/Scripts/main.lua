@@ -526,6 +526,17 @@ local function phase(state)
 end
 
 local function open_level(context, level, options, listen_port)
+    local open = SilverfishOpenNativeSessionLevel
+    if type(open) == "function" then
+        local accepted, reason = open(context, level, options, listen_port)
+        if accepted ~= true then error(reason or "The stock level travel request was refused", 0) end
+        return
+    end
+    if resident_title or os.getenv("SILVERFISH_COOP_EMBEDDED_ENGINE") == "1" or native_save_scope.selected() then
+        error("The stock level travel request is unavailable", 0)
+    end
+
+    -- The unscoped source runner can stage a Lua-only game.
     if not valid(context) then
         error("No current local player controller", 0)
     end

@@ -470,6 +470,72 @@ local function install_lifecycle_witness()
         return accepted and snapshot or nil
     end
 
+
+    local host_restores, session_levels = {}, {}
+    local restore_host = SilverfishPrepareNativeHostGeneration
+    if type(restore_host) == "function" then
+        SilverfishPrepareNativeHostGeneration = function(world, controller, slot, carry)
+            local id, previous = selected(), capture(world)
+            local result = table.pack(restore_host(world, controller, slot, carry))
+            local receipt, after = result[1], capture(world)
+            if id and id == selected() and type(receipt) == "table" and receipt.slot == slot and previous and after
+                and previous.instance == receipt.instance and after.instance == receipt.instance
+                and previous.save ~= receipt.save and after.save == receipt.save and after.autosave == false then
+                local slots = host_restores[id] or {}
+                local prior = slots[slot]
+                slots[slot] = {count = prior and prior.count + 1 or 1, receipt = receipt}
+                host_restores[id] = slots
+            end
+            return table.unpack(result, 1, result.n)
+        end
+    end
+
+    function SilverfishReadSameProcessHostRestore(world, controller, id, slot)
+        local slots = host_restores[id]
+        local staged = slots and slots[slot]
+        local restored = staged and staged.receipt
+        local current = capture(world)
+        local pawn = valid(controller) and controller.Pawn
+        require_that(selected() == id and restored and current and current.instance == restored.instance
+            and current.save == restored.save and current.autosave == false and valid(pawn)
+            and pawn:HasAuthority() and address(pawn.Save) == restored.save,
+            "no matching native host restore for " .. slot)
+        return table.concat({staged.count, restored.slot, restored.seed, restored.backpack_count,
+            restored.equipment_count, pawn:GetFullName()}, ":")
+    end
+
+    local open_level = SilverfishOpenNativeSessionLevel
+    if type(open_level) == "function" then
+        SilverfishOpenNativeSessionLevel = function(controller, destination, options, port)
+            local id = selected()
+            local world = valid(controller) and controller:GetWorld()
+            local source = valid(world) and world:GetFullName():match("^World ([^%.]+)%.")
+            local result = table.pack(open_level(controller, destination, options, port))
+            if result[1] == true and id and source then
+                local guest_port = options == "" and destination:match("^127%.0%.0%.1:(%d+)$")
+                local kind = options == "listen" and "listen" or guest_port and "join"
+                    or destination == "/Game/Classes/Maps/MainMenu_P" and "leave"
+                if kind then
+                    local key = table.concat({kind, source, guest_port and "loopback" or destination}, ":")
+                    local paths = session_levels[id] or {}
+                    local prior = paths[key]
+                    paths[key] = {count = prior and prior.count + 1 or 1, port = port or guest_port or "-"}
+                    session_levels[id] = paths
+                end
+            end
+            return table.unpack(result, 1, result.n)
+        end
+    end
+
+    function SilverfishReadSameProcessSessionLevel(id, kind, source, destination)
+        local paths = session_levels[id]
+        local route = paths and paths[table.concat({kind, source, destination}, ":")]
+        local current = selected()
+        require_that((current == nil or current == id) and route,
+            "no matching native session travel from " .. source .. " to " .. destination)
+        return table.concat({route.count, route.port}, ":")
+    end
+
     local function references(world, save_address)
         local accepted, matches = pcall(function()
             local objects = world.OwningGameInstance.ReferencedObjects

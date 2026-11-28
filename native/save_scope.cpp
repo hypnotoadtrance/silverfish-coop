@@ -62,14 +62,14 @@ namespace
     std::shared_ptr<const Route> selected;
     std::uint64_t generation{};
 
-    thread_local std::wstring_view explicit_capture_slot;
+    thread_local std::wstring_view explicit_generation_slot;
 
-    struct CaptureSlot
+    struct ExplicitGenerationSlot
     {
         std::wstring_view previous;
 
-        explicit CaptureSlot(std::wstring_view slot) : previous(explicit_capture_slot) { explicit_capture_slot = slot; }
-        ~CaptureSlot() { explicit_capture_slot = previous; }
+        explicit ExplicitGenerationSlot(std::wstring_view slot) : previous(explicit_generation_slot) { explicit_generation_slot = slot; }
+        ~ExplicitGenerationSlot() { explicit_generation_slot = previous; }
     };
 
     struct GuestStartLease
@@ -330,6 +330,17 @@ namespace
         auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
         return role && role->GetPropertyValueInContainer(actor) == expected_role && destroying &&
             !destroying->GetPropertyValueInContainer(actor) && static_cast<U::AActor*>(actor)->GetWorld() == world;
+    }
+
+    std::optional<GuestFields> host_restore_fields(U::UWorld* world, U::UObject* controller)
+    {
+        const auto current = save_world(world);
+        if (!current || !current->at_title) return {};
+        static U::FWeakObjectPtr controller_type;
+        auto* type = loaded_class(controller_type, STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"));
+        if (!local_stock_actor(controller, type, world, 3) || object(controller, STR("Player")) != current->local_player ||
+            object(current->local_player, STR("PlayerController")) != controller) return {};
+        return save_fields(*current, nullptr);
     }
 
     std::optional<LocalPawn> current_local_pawn(U::UWorld* world, bool listen_host)
@@ -752,11 +763,15 @@ namespace
         return StockCaptureCalls{*load, save, save_result};
     }
 
+    bool host_route_available()
+    {
+        return installed && !guest && !creating_guest && !guest_restored && !host_resume;
+    }
+
     std::shared_ptr<const Route> host_route(std::string_view id)
     {
         std::scoped_lock lock{lifecycle};
-        return selected && selected->id == id && installed && !guest && !creating_guest && !guest_restored && !host_resume
-            ? selected : nullptr;
+        return selected && selected->id == id && host_route_available() ? selected : nullptr;
     }
 
     scope::HostGenerationResult load_generation(U::UWorld* world, std::string_view id, std::string_view generation)
@@ -780,7 +795,9 @@ namespace
         const auto load = stock_loader(reason);
         if (!load) return {nullptr, reason};
         const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
-        auto* snapshot = load->read(generation_name);
+        const auto scoped_slot = lease->prefix + generation_name;
+        const ExplicitGenerationSlot prepared_slot{scoped_slot};
+        auto* snapshot = load->read(scoped_slot);
         const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
         if (!current || !current->at_title || current->instance != instance_ref.Get() || current->save_class != fields->save_class ||
             previous_ref.Get() != previous || current->current_save() != previous || host_route(id) != lease)
@@ -790,46 +807,78 @@ namespace
         return {snapshot, {}};
     }
 
-    struct HostSaveSummary
+    struct HostInventorySummary
     {
-        std::int32_t seed, backpack, equipment, kept;
+        std::int32_t seed, backpack, equipment;
+        bool operator==(const HostInventorySummary&) const = default;
+    };
+
+    struct HostSaveSummary : HostInventorySummary
+    {
+        std::int32_t kept;
         bool extraction, bone_pile, lose_slot;
         bool operator==(const HostSaveSummary&) const = default;
     };
 
-    std::optional<HostSaveSummary> host_summary(U::UObject* save)
+    std::optional<HostInventorySummary> host_inventory_summary(U::UObject* save)
     {
         auto* seed = field<U::FIntProperty>(save, STR("InstanceSeed"));
         auto* backpack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
         auto* equipment = field<U::FArrayProperty>(save, STR("PlayerEquipment"));
+        if (!seed || !backpack || !equipment) return {};
+        U::FScriptArrayHelper packed(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        U::FScriptArrayHelper worn(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        if (packed.Num() < 0 || worn.Num() < 0) return {};
+        return HostInventorySummary{seed->GetPropertyValueInContainer(save), packed.Num(), worn.Num()};
+    }
+
+    std::optional<HostSaveSummary> host_summary(U::UObject* save)
+    {
+        const auto inventory = host_inventory_summary(save);
         auto* rules = field<U::FStructProperty>(save, STR("GameRules"));
         static U::FWeakObjectPtr rules_cache;
         auto* type = loaded<U::UScriptStruct>(rules_cache,
             STR("/Game/Classes/Libraries/Structs/GameMode_Rules_Struct.GameMode_Rules_Struct"));
-        if (!seed || !backpack || !equipment || !rules || !type || rules->GetStruct().Get() != type) return {};
+        if (!inventory || !rules || !type || rules->GetStruct().Get() != type) return {};
 
         auto* extraction = field<U::FBoolProperty>(type, STR("ExtractionMode_45_FC0B60E8470417127E7367B262395F41"));
         auto* kept = field<U::FIntProperty>(type, STR("Items_KeptOnDeath_14_9602AB054254974168B43BB0C2924307"));
         auto* bone_pile = field<U::FBoolProperty>(type, STR("Drop_BonePile_43_877E5A2C4F77E5E91CB0ED82EBC3738D"));
         auto* lose_slot = field<U::FBoolProperty>(type, STR("LoseSlot_PerDeath_41_60DB8A134132D666D7FD9E9714F51A77"));
         if (!extraction || !kept || !bone_pile || !lose_slot) return {};
-        U::FScriptArrayHelper packed(backpack, backpack->ContainerPtrToValuePtr<void>(save));
-        U::FScriptArrayHelper worn(equipment, equipment->ContainerPtrToValuePtr<void>(save));
-        if (packed.Num() < 0 || worn.Num() < 0) return {};
         const auto* settings = rules->ContainerPtrToValuePtr<void>(save);
-        return HostSaveSummary{seed->GetPropertyValueInContainer(save), packed.Num(), worn.Num(),
+        return HostSaveSummary{*inventory,
             kept->GetPropertyValueInContainer(settings), extraction->GetPropertyValueInContainer(settings),
             bone_pile->GetPropertyValueInContainer(settings), lose_slot->GetPropertyValueInContainer(settings)};
     }
 
-    std::optional<double> stock_eather_remainder(U::UObject* instance)
+    bool valid_eather_carry(double value) { return std::isfinite(value) && value >= 0 && value < 1; }
+
+    struct EatherField
     {
-        std::optional<double> value;
+        U::FDoubleProperty* wide{};
+        U::FFloatProperty* narrow{};
+
+        std::optional<double> read(U::UObject* instance) const
+        {
+            std::optional<double> value;
+            if (wide) value = wide->GetPropertyValueInContainer(instance);
+            else if (narrow) value = narrow->GetPropertyValueInContainer(instance);
+            return value && valid_eather_carry(*value) ? value : std::nullopt;
+        }
+
+        void write(U::UObject* instance, double value) const
+        {
+            if (wide) wide->SetPropertyValueInContainer(instance, value);
+            else if (narrow) narrow->SetPropertyValueInContainer(instance, static_cast<float>(value));
+        }
+    };
+
+    EatherField stock_eather_field(U::UObject* instance)
+    {
         if (auto* carry = field<U::FDoubleProperty>(instance, STR("EatherRemainder")))
-            value = carry->GetPropertyValueInContainer(instance);
-        else if (auto* carry = field<U::FFloatProperty>(instance, STR("EatherRemainder")))
-            value = carry->GetPropertyValueInContainer(instance);
-        return value && std::isfinite(*value) && *value >= 0 && *value < 1 ? value : std::nullopt;
+            return {carry};
+        return {nullptr, field<U::FFloatProperty>(instance, STR("EatherRemainder"))};
     }
 
     enum class CaptureOwner { native_resume, ordinary_host };
@@ -888,9 +937,9 @@ namespace
             return;
         }
 
-        // An explicit native checkpoint call already carries the exact private
+        // An explicit native generation call already carries the exact private
         // name. Preserve that name even if a teardown changed the active route.
-        if (!explicit_capture_slot.empty() && text == explicit_capture_slot) return;
+        if (!explicit_generation_slot.empty() && text == explicit_generation_slot) return;
 
         // Config is the stock global settings slot. Keep it outside a campaign.
         if (std::ranges::equal(text, std::wstring_view{L"config"}, {}, lower_ascii)) return;
@@ -1256,6 +1305,68 @@ bool scope::guest_view_matches(U::UWorld* world, std::string_view id, const U::U
     return save == expected_save && binding->fields.installed(save, guest->slot) && binding->current_save() == save;
 }
 
+scope::HostPreparationResult scope::prepare_host_generation(U::UWorld* world, U::UObject* controller,
+    std::string_view id, std::string_view generation, std::optional<double> carry)
+{
+    if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation_slot(generation))
+        return {{}, "host_save_generation_invalid_scope"};
+    const auto fields = host_restore_fields(world, controller);
+    auto* previous = fields ? fields->current_save() : nullptr;
+    if (!fields || !live(previous) || previous->GetClassPrivate() != fields->save_class)
+        return {{}, "The staged title menu does not have a canonical stock save"};
+    const auto lease = host_route(id);
+    if (!lease) return {{}, "host_save_generation_route_unavailable"};
+
+    auto* instance = fields->instance;
+    const std::wstring slot{fields->current_slot()};
+    const auto old_autosave = fields->current_autosave();
+    const auto old_carry = carry ? stock_eather_field(instance).read(instance) : std::nullopt;
+    if (carry && (!valid_eather_carry(*carry) || !old_carry))
+        return {{}, "The stock Eather carry from the co-op save is invalid"};
+
+    const U::FWeakObjectPtr world_ref{world}, controller_ref{controller}, instance_ref{instance}, prior_ref{previous};
+    const auto loaded = load_generation(world, id, generation);
+    if (!loaded.save) return {{}, loaded.reason};
+    if (world_ref.Get() != world || controller_ref.Get() != controller ||
+        instance_ref.Get() != instance || prior_ref.Get() != previous)
+        return {{}, "host_save_generation_scope_changed"};
+    const auto current = host_restore_fields(world, controller);
+    const auto eather = stock_eather_field(instance);
+    const auto inventory = host_inventory_summary(loaded.save);
+    if (!inventory) return {{}, "The canonical stock save summary is unavailable"};
+
+    std::scoped_lock lock{lifecycle};
+    if (!current || current->instance != instance || current->save_class != fields->save_class ||
+        !live(loaded.save) || loaded.save->GetClassPrivate() != current->save_class || loaded.save == previous ||
+        current->current_save() != previous || current->current_slot() != slot ||
+        current->current_autosave() != old_autosave || (old_carry && eather.read(instance) != old_carry) ||
+        selected != lease || !host_route_available())
+        return {{}, "host_save_generation_scope_changed"};
+
+    const auto rollback = [&](std::string_view reason) -> HostPreparationResult {
+        current->autosave->SetPropertyValueInContainer(instance, old_autosave);
+        if (old_carry) eather.write(instance, *old_carry);
+        current->set_save(previous);
+        if (current->current_save() != previous || current->current_autosave() != old_autosave ||
+            (old_carry && eather.read(instance) != old_carry))
+            return {{}, "host_save_generation_rollback_failed"};
+        return {{}, reason};
+    };
+    // GameInstance's stock property holds the SaveGame through ordinary travel.
+    current->set_save(loaded.save);
+    if (current->current_save() != loaded.save)
+        return rollback("Stock GameInstance did not retain the loaded co-op save");
+    if (carry)
+    {
+        eather.write(instance, *carry);
+        if (eather.read(instance) != carry) return rollback("The stock Eather carry did not survive restore");
+    }
+    current->autosave->SetPropertyValueInContainer(instance, false);
+    if (current->current_autosave())
+        return rollback("The isolated co-op restore could not disable stock transition autosave");
+    return {HostPreparation{instance, loaded.save, inventory->seed, inventory->backpack, inventory->equipment, carry}, {}};
+}
+
 scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::string_view id, std::string_view generation)
 {
     if (!U::IsInGameThreadRaw()) return {nullptr, "host_save_resume_title_unavailable"};
@@ -1276,7 +1387,7 @@ scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::st
     if (!current || !current->at_title || !current->travel_step || current->instance != instance_ref.Get() ||
         current->travel_step->GetPropertyValueInContainer(current->instance) != step || previous_ref.Get() != previous ||
         current->current_save() != previous || current->current_slot() != slot || current->current_autosave() != autosave ||
-        selected != lease || guest || creating_guest || guest_restored || host_resume ||
+        selected != lease || !host_route_available() ||
         !live(load.save) || load.save->GetClassPrivate() != current->save_class)
         return {nullptr, "host_save_resume_scope_changed"};
 
@@ -1359,7 +1470,7 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
 
     // Check the exact Windows path the scoped stock slot will write.
     if (const auto problem = generation_path_problem(file); !problem.empty()) return {{}, problem};
-    const CaptureSlot capture_slot{scoped_slot};
+    const ExplicitGenerationSlot capture_slot{scoped_slot};
     // Pass the qualified private slot to stock even if teardown runs during
     // ProcessEvent. The routing hook accepts this exact scoped argument.
     if (!calls->write(stock, scoped_slot)) return {{}, "host_save_capture_serialization", true};
@@ -1378,7 +1489,7 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
         !silverfish::inventory_census::verify_stash_snapshot(stock, loaded)))
         return {{}, "host_save_capture_inventory_readback", true};
     return {scope::HostCapture{std::string{generation}, std::string{expected_map}, RC::to_string(expected_pawn->GetFullName()),
-        summary->seed, summary->backpack, summary->equipment, stock_eather_remainder(instance)}, {}, true};
+        summary->seed, summary->backpack, summary->equipment, stock_eather_field(instance).read(instance)}, {}, true};
 }
 
 static int lua_capture_host_generation(const Lua& lua)
@@ -1426,6 +1537,44 @@ static int lua_capture_host_generation(const Lua& lua)
     return 1;
 }
 
+static int lua_prepare_host_generation(const Lua& lua)
+{
+    auto* stack = lua.get_lua_state();
+    if (!U::IsInGameThreadRaw() || lua_gettop(stack) != 4 || lua_type(stack, 3) != LUA_TSTRING ||
+        (!lua_isnil(stack, 4) && lua_type(stack, 4) != LUA_TNUMBER)) return 0;
+    const auto slot = stack_id(stack, 3, 4);
+    const auto carry = lua_isnil(stack, 4) ? std::nullopt : std::optional<double>{lua_tonumber(stack, 4)};
+    auto* world = wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld");
+    auto* controller = wrapped<RC::LuaType::AActor>(lua, 2, "AActor");
+    const auto prepared = scope::prepare_host_generation(world, controller, scope::selected_id(), slot, carry);
+    if (!prepared.preparation)
+    {
+        lua_pushnil(stack);
+        lua_pushlstring(stack, prepared.reason.data(), prepared.reason.size());
+        return 2;
+    }
+
+    const auto& result = *prepared.preparation;
+    lua_createtable(stack, 0, 7);
+    lua_pushlstring(stack, slot.data(), slot.size());
+    lua_setfield(stack, -2, "slot");
+    const auto integer_field = [stack](const char* name, lua_Integer value) {
+        lua_pushinteger(stack, value);
+        lua_setfield(stack, -2, name);
+    };
+    integer_field("instance", static_cast<lua_Integer>(reinterpret_cast<std::uintptr_t>(result.instance)));
+    integer_field("save", static_cast<lua_Integer>(reinterpret_cast<std::uintptr_t>(result.save)));
+    integer_field("seed", result.seed);
+    integer_field("backpack_count", result.backpack_count);
+    integer_field("equipment_count", result.equipment_count);
+    if (result.eather_remainder)
+    {
+        lua_pushnumber(stack, *result.eather_remainder);
+        lua_setfield(stack, -2, "eather_remainder");
+    }
+    return 1;
+}
+
 scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
     std::string_view id, std::string_view generation, std::string_view expected_map)
 {
@@ -1462,6 +1611,7 @@ void silverfish::native_save_scope::register_lua(Lua& lua)
     lua.register_function("SilverfishReleaseNativeSaveScope", lua_release);
     lua.register_function("SilverfishSelectedNativeSaveScope", lua_selected);
     lua.register_function("SilverfishCaptureNativeHostGeneration", lua_capture_host_generation);
+    lua.register_function("SilverfishPrepareNativeHostGeneration", lua_prepare_host_generation);
     lua.register_function("SilverfishPrepareNativeGuestSaveView", lua_prepare_guest);
     lua.register_function("SilverfishRebindNativeGuestSaveView", lua_rebind_guest);
     lua.register_function("SilverfishRememberNativeGuestTravelStep", lua_remember_travel_step);

@@ -112,7 +112,7 @@ function host_save.prepare_extraction(state, phase, keep_text, drops_text, shrin
     return "canonical stock extraction settings prepared before travel"
 end
 
-local function source_capture_allowed()
+local function unscoped_source_allowed()
     return not save_scope.selected() and os.getenv("SILVERFISH_COOP_RESIDENT_TITLE") ~= "1"
         and os.getenv("SILVERFISH_COOP_EMBEDDED_ENGINE") ~= "1"
         and (os.getenv("SILVERFISH_COOP_NATIVE_ZONE") == "1" or os.getenv("SILVERFISH_COOP_NATIVE_GUEST_SAVE") == "1")
@@ -124,7 +124,7 @@ function host_save.capture(state, phase, slot, typed_inventory)
     if not instance then error("The authoritative host does not have a canonical stock save", 0) end
     local save, map, name = instance.SaveSlot_Ref, state.map, pawn:GetFullName()
     local readback, carry
-    if source_capture_allowed() then
+    if unscoped_source_allowed() then
         -- The source runner launches with a dedicated Unreal user directory.
         local source = require("native_host_save_source")
         readback = source.capture(instance, pawn, statics, slot, typed_inventory, summary, extraction_fields)
@@ -145,18 +145,12 @@ function host_save.capture(state, phase, slot, typed_inventory)
     return "canonical stock host save captured"
 end
 
-function host_save.prepare(state, phase, slot, carry_text)
-    if not generation_slot(slot) then error("An exact co-op save generation slot is required", 0) end
-    if phase ~= "ready" or state.map ~= main_menu or state.listening then
-        error("Load the co-op save generation before leaving the staged title menu", 0)
-    end
-    local instance, statics = owner(state)
-    if not instance then error("The staged title menu does not have a canonical stock save", 0) end
+local function prepare_source(instance, statics, slot, carry)
     local previous = instance.SaveSlot_Ref
     local old_autosave = instance.SaveAfterTransition
     if type(old_autosave) ~= "boolean" then error("The stock transition autosave flag is unavailable", 0) end
-    local old_carry, carry = eather_remainder(instance), tonumber(carry_text)
-    if carry_text and (not carry or carry ~= carry or carry < 0 or carry >= 1 or old_carry == nil) then
+    local old_carry = eather_remainder(instance)
+    if carry ~= nil and old_carry == nil then
         error("The stock Eather carry from the co-op save is invalid", 0)
     end
     local loaded = statics:LoadGameFromSlot(slot, 0)
@@ -182,8 +176,38 @@ function host_save.prepare(state, phase, slot, carry_text)
         instance.SaveSlot_Ref = previous
         error("The isolated co-op restore could not disable stock transition autosave", 0)
     end
-    receipt = { kind = "prepared", slot = slot, instance = instance:GetAddress(), save = loaded:GetAddress(),
-        summary = observed, carry = carry }
+    return observed, loaded:GetAddress()
+end
+
+function host_save.prepare(state, phase, slot, carry_text)
+    if not generation_slot(slot) then error("An exact co-op save generation slot is required", 0) end
+    if phase ~= "ready" or state.map ~= main_menu or state.listening then
+        error("Load the co-op save generation before leaving the staged title menu", 0)
+    end
+    local instance, statics = owner(state)
+    if not instance then error("The staged title menu does not have a canonical stock save", 0) end
+    local carry = tonumber(carry_text)
+    if carry_text and (not carry or carry ~= carry or carry < 0 or carry >= 1) then
+        error("The stock Eather carry from the co-op save is invalid", 0)
+    end
+    local readback, address
+    if unscoped_source_allowed() then
+        readback, address = prepare_source(instance, statics, slot, carry)
+    else
+        local prepare = SilverfishPrepareNativeHostGeneration
+        if type(prepare) ~= "function" then error("The native host save preparation is unavailable", 0) end
+        local result, reason = prepare(state.world, state.controller, slot, carry)
+        if not result then error(reason or "The native host save preparation did not verify", 0) end
+        local installed = instance.SaveSlot_Ref
+        if result.slot ~= slot or result.instance ~= instance:GetAddress() or not valid(installed)
+            or result.save ~= installed:GetAddress() or result.eather_remainder ~= carry then
+            error("The native host save preparation did not match the current host", 0)
+        end
+        readback = { seed = result.seed, backpack = result.backpack_count, equipment = result.equipment_count }
+        address = result.save
+    end
+    receipt = { kind = "prepared", slot = slot, instance = instance:GetAddress(), save = address,
+        summary = readback, carry = carry }
     return "canonical stock host save prepared before travel"
 end
 

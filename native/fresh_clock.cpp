@@ -454,8 +454,9 @@ namespace
 
     int set_guest_world(const Lua& lua)
     {
+        const auto count = lua.get_stack_size();
         if (!enabled() || !opt_in("SILVERFISH_COOP_EMBEDDED_ENGINE") || !U::IsInGameThreadRaw() ||
-            lua.get_stack_size() != 5 || !lua.is_integer(1) || !lua.is_integer(2) ||
+            (count != 5 && count != 6) || !lua.is_integer(1) || !lua.is_integer(2) ||
             !lua.is_string(3) || !lua.is_integer(4) || !lua.is_integer(5))
             return reply(lua, "refused_scope");
         const auto controller = lua.get_integer();
@@ -466,11 +467,25 @@ namespace
         if (controller <= 0 || profile <= 0 || !valid_guest_start(id, milliseconds) ||
             seed < (std::numeric_limits<std::int32_t>::min)() || seed > (std::numeric_limits<std::int32_t>::max)())
             return reply(lua, "refused_values");
+        fresh::StaticSeed static_seed;
+        if (count == 6)
+        {
+            if (lua.is_integer(1))
+            {
+                const auto placement = lua.get_integer();
+                if (placement < (std::numeric_limits<std::int32_t>::min)() ||
+                    placement > (std::numeric_limits<std::int32_t>::max)())
+                    return reply(lua, "refused_static_world_seed_values");
+                static_seed.emplace(static_cast<std::int32_t>(placement));
+            }
+            else if (lua.is_string(1) && lua.get_string() == "-") static_seed.emplace(std::nullopt);
+            else return reply(lua, "refused_static_world_seed_values");
+        }
         const auto scope = guest_title(find<U::UWorld>(title));
         if (reinterpret_cast<Address>(scope.controller.Get()) != static_cast<Address>(controller) ||
             reinterpret_cast<Address>(scope.save.Get()) != static_cast<Address>(profile))
             return reply(lua, "refused_private_guest_title");
-        const auto result = stage_guest_world(scope, id, static_cast<std::int32_t>(seed), milliseconds, {});
+        const auto result = stage_guest_world(scope, id, static_cast<std::int32_t>(seed), milliseconds, static_seed);
         reply(lua, result.status);
         if (result.status != "applied" || !result.previous_step) return 1;
         lua.set_integer(seed);

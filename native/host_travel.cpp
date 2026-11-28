@@ -1,10 +1,15 @@
 #include "host_travel.hpp"
+#include "listener_bind.hpp"
 #include "session_observation.hpp"
 #include "title_entry.hpp"
 #include "world_path.hpp"
 
+#include <charconv>
 #include <cstddef>
 
+#include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <LuaType/LuaAActor.hpp>
+#include <Unreal/AActor.hpp>
 #include <Unreal/Core/Containers/FString.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
@@ -19,6 +24,8 @@ namespace
     namespace title = silverfish::native_title_entry;
     namespace travel = silverfish::native_host_travel;
     namespace session = silverfish::session_observation;
+    namespace listener = silverfish::native_listener_bind;
+    using Lua = RC::LuaMadeSimple::Lua;
 
     constexpr std::string_view title_map = "/Game/Classes/Maps/MainMenu_P";
 
@@ -97,6 +104,128 @@ namespace
         if (!context || context->GetPropertyClass().Get() != object_type || !level ||
             !absolute || !absolute->IsNativeBool() || absolute->GetByteOffset() != 0 || !options) return {};
         return OpenLevel{statics, function};
+    }
+
+    bool invoke_open_level(const OpenLevel& call, U::UObject* controller, const wchar_t* destination, bool listen)
+    {
+        const U::FName level{destination, U::FNAME_Add};
+        if (level.IsNone()) return false;
+        Parameters arguments{controller, level, true, U::FString{listen ? STR("listen") : STR("")}};
+        call.statics->ProcessEvent(call.function, &arguments);
+        return true;
+    }
+
+    // The ordinary bridge can return a disconnected guest or covered title.
+    // Qualify the local controller without requiring a ready menu or a pawn.
+    U::UWorld* local_controller_world(U::AActor* controller)
+    {
+        if (!live(controller)) return nullptr;
+        static U::FWeakObjectPtr controller_cache, world_cache, instance_cache, player_cache;
+        const auto* controller_type = loaded<U::UClass>(controller_cache,
+            STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"));
+        if (!controller_type || controller->GetClassPrivate() != controller_type) return nullptr;
+        auto* destroyed = U::CastField<U::FBoolProperty>(controller->GetPropertyByNameInChain(STR("bActorIsBeingDestroyed")));
+        auto* role = U::CastField<U::FByteProperty>(controller->GetPropertyByNameInChain(STR("Role")));
+        if (!destroyed || destroyed->GetArrayDim() != 1 || destroyed->GetPropertyValueInContainer(controller) ||
+            !role || role->GetArrayDim() != 1) return nullptr;
+        const auto local_role = role->GetPropertyValueInContainer(controller);
+        if (local_role != 2 && local_role != 3) return nullptr;
+
+        auto* world = controller->GetWorld();
+        const auto* world_type = loaded<U::UClass>(world_cache, STR("/Script/Engine.World"));
+        if (!live(world) || !world_type || world->GetClassPrivate() != world_type ||
+            !silverfish::world_path::object(std::wstring_view{world->GetPathName()})) return nullptr;
+
+        auto* player = object_property(controller, STR("Player"));
+        const auto* player_type = loaded<U::UClass>(player_cache, STR("/Script/Engine.LocalPlayer"));
+        if (!live(player) || !player_type || !player->IsA(player_type) ||
+            object_property(player, STR("PlayerController")) != controller) return nullptr;
+        auto* instance = object_property(world, STR("OwningGameInstance"));
+        const auto* instance_type = loaded<U::UClass>(instance_cache, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C"));
+        if (!live(instance) || !instance_type || instance->GetClassPrivate() != instance_type) return nullptr;
+        auto* players = U::CastField<U::FArrayProperty>(instance->GetPropertyByNameInChain(STR("LocalPlayers")));
+        auto* element = players ? U::CastField<U::FObjectProperty>(players->GetInner()) : nullptr;
+        if (!players || players->GetArrayDim() != 1 || !element || element->GetArrayDim() != 1) return nullptr;
+        U::FScriptArrayHelper locals(players, players->ContainerPtrToValuePtr<void>(instance));
+        return locals.Num() == 1 && element->GetObjectPropertyValue(locals.GetRawPtr()) == player ? world : nullptr;
+    }
+
+    U::AActor* live_controller_wrapper(const Lua& lua)
+    {
+        auto* stack = lua.get_lua_state();
+        if (!luaL_testudata(stack, 1, "AActor")) return nullptr;
+        lua_getfield(stack, 1, "IsValid");
+        if (!lua_iscfunction(stack, -1))
+        {
+            lua_pop(stack, 1);
+            return nullptr;
+        }
+        lua_pushvalue(stack, 1);
+        const bool valid = lua_pcall(stack, 1, 1, 0) == LUA_OK && lua_toboolean(stack, -1);
+        lua_pop(stack, 1);
+        return valid ? lua.get_userdata<RC::LuaType::AActor>(1, true).get_remote_cpp_object() : nullptr;
+    }
+
+    std::string_view lua_text(lua_State* stack, int index)
+    {
+        std::size_t length{};
+        const auto* value = lua_tolstring(stack, index, &length);
+        return {value, length};
+    }
+
+    bool loopback_endpoint(std::string_view level)
+    {
+        constexpr std::string_view address = "127.0.0.1:";
+        if (!level.starts_with(address)) return false;
+        const auto digits = level.substr(address.size());
+        if (digits.empty() || digits.size() > 5) return false;
+        std::uint16_t port{};
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), port);
+        return error == std::errc{} && end == digits.data() + digits.size() && port != 0;
+    }
+
+    int lua_open_session_level(const Lua& lua)
+    {
+        auto* stack = lua.get_lua_state();
+        const auto refuse = [stack](std::string_view reason) {
+            lua_pushboolean(stack, false);
+            lua_pushlstring(stack, reason.data(), reason.size());
+            return 2;
+        };
+        if (!available() || lua_gettop(stack) != 4 || lua_type(stack, 2) != LUA_TSTRING || lua_type(stack, 3) != LUA_TSTRING)
+            return refuse("The stock level travel request is unavailable");
+        auto* controller = live_controller_wrapper(lua);
+        auto* world = local_controller_world(controller);
+        if (!world) return refuse("No current local player controller");
+
+        const auto level = lua_text(stack, 2);
+        const auto options = lua_text(stack, 3);
+        const bool listen = options == "listen";
+        if (listen ? (!silverfish::world_path::package(level) || level == title_map)
+                   : (!options.empty() || (level != title_map && !loopback_endpoint(level))))
+            return refuse("The stock level travel destination is unqualified");
+        std::uint16_t port{};
+        if (!lua_isnil(stack, 4))
+        {
+            int integral{};
+            const auto requested = lua_tointegerx(stack, 4, &integral);
+            if (!listen || lua_type(stack, 4) != LUA_TNUMBER || !integral || requested < 1 || requested > 65535)
+                return refuse("Expected a private co-op listener port");
+            port = static_cast<std::uint16_t>(requested);
+        }
+
+        const auto call = open_level();
+        if (!call) return refuse("GameplayStatics is unavailable");
+        const std::wstring destination{level.begin(), level.end()};
+        if (port && !listener::arm_host(world, level, port))
+            return refuse("The game could not reserve the requested private co-op listener");
+        if (!invoke_open_level(*call, controller, destination.c_str(), listen))
+        {
+            if (port) listener::cancel_host(world, port);
+            return refuse("The stock level travel request was refused");
+        }
+        lua_pushboolean(stack, true);
+        return 1;
     }
 
     bool at_title(const title::Input& input)
@@ -240,10 +369,11 @@ bool travel::request(const Prepared& prepared)
         break;
     }
 
-    const U::FName map{prepared.destination_.c_str(), U::FNAME_Add};
-    if (map.IsNone()) return false;
     const bool listen = prepared.kind_ == Kind::host || prepared.kind_ == Kind::host_travel;
-    Parameters arguments{controller, map, true, U::FString{listen ? STR("listen") : STR("")}};
-    statics->ProcessEvent(function, &arguments);
-    return true;
+    return invoke_open_level({statics, function}, controller, prepared.destination_.c_str(), listen);
+}
+
+void travel::register_lua(Lua& lua)
+{
+    lua.register_function("SilverfishOpenNativeSessionLevel", lua_open_session_level);
 }

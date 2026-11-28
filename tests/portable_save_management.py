@@ -35,7 +35,7 @@ def defer_first_character_response(source):
 """)
 
 
-async def verify_save_management(host, guest):
+async def verify_save_management(host, guest, *, native_save_lifecycle=False):
     async def title_control(seat, action, name):
         unavailable = "title_panel_fixture_focus_unavailable" if action == "focus" else "title_panel_fixture_button_unavailable"
         command = "native-title-focus-fixture" if action == "focus" else "native-title-button-fixture"
@@ -159,7 +159,18 @@ async def verify_save_management(host, guest):
     await click("back")
     await focused("manage")
     await click("back")
-    reopened = await start_pair(host, guest, "Replacement scout", load_existing=True)
+    expected_host_save = deleted_character["world"]["native_host_save"]
+
+    async def check_typed_resume(host, _guest, _pawn):
+        from live_same_process_save_smoke import verify_typed_host_restore
+
+        assert host_slot.read_bytes() == host_bytes
+        restored = await verify_typed_host_restore(host, campaign_id, expected_host_save)
+        assert restored["listen"]["count"] == 2, restored
+        return {"typed_host_restore": restored}
+
+    reopened = await start_pair(host, guest, "Replacement scout", load_existing=True,
+                                on_join=check_typed_resume if native_save_lifecycle else None)
     assert reopened["campaign_id"] == created["campaign_id"] and reopened["character_id"] != character
     assert reopened["host_pid"] == created["host_pid"] and reopened["guest_pid"] == created["guest_pid"]
 

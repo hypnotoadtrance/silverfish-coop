@@ -1,5 +1,4 @@
 local scope = {}
-local world_seed = require("world_seed")
 
 local active
 local registered = {}
@@ -104,10 +103,13 @@ function scope.prepare_guest_world(state, phase, session, visit, map, seed_text,
         return
     end
     if type(SilverfishSetNativeGuestWorldStart) ~= "function" then return end
-    local result, observed_seed, observed_ms, previous_step =
-        SilverfishSetNativeGuestWorldStart(controller:GetAddress(), guest.save:GetAddress(), active.id, seed, milliseconds)
+    local inputs = {controller:GetAddress(), guest.save:GetAddress(), active.id, seed, milliseconds, static_seed}
+    local result, observed_seed, observed_ms, previous_step = SilverfishSetNativeGuestWorldStart(table.unpack(inputs))
     if type(result) == "string" and result:match("^mutation_unverified_") then error(result, 0) end
-    if result ~= "applied" then return end
+    if result ~= "applied" then
+        if active.native then error(result or "The private guest world start was refused", 0) end
+        return
+    end
     if type(previous_step) == "number" then
         if active.native then
             if SilverfishRememberNativeGuestTravelStep(world, guest.instance, guest.save, active.id, previous_step) ~= true then
@@ -119,9 +121,6 @@ function scope.prepare_guest_world(state, phase, session, visit, map, seed_text,
     end
     if observed_seed ~= seed or observed_ms ~= milliseconds or type(previous_step) ~= "number"
         or guest.instance.Travel_TimeStep ~= 0 then error("mutation_unverified_guest_world_receipt", 0) end
-    if static_seed ~= nil and not world_seed.set_static_placement_seed(guest.save, static_seed) then
-        error("The private guest save did not retain the host static world seed", 0)
-    end
     guest.world_start = {session = session, visit = visit, map = map, seed = observed_seed,
         milliseconds = observed_ms, static_seed = static_seed}
 end

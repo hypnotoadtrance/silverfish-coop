@@ -31,6 +31,7 @@ _REQUIRED_GAMEPLAY_BINDINGS = (
     "SilverfishSetNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement",
     "SilverfishAuthoredLootProfile", "SilverfishAuthoredLootIndices", "SilverfishAuthoredLootLayout",
     "SilverfishCaptureNativeHostGeneration",
+    "SilverfishPrepareNativeHostGeneration", "SilverfishOpenNativeSessionLevel",
     "SilverfishObserveNativeHostRoster",
 )
 

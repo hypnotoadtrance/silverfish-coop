@@ -7,6 +7,7 @@
 
 #include <Unreal/FWeakObjectPtr.hpp>
 
+namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; class UPendingNetGame; class UWorld; }
 namespace silverfish::native_title_entry { struct Input; }
 
@@ -52,4 +53,5 @@ namespace silverfish::native_host_travel
     std::optional<GuestConnection> observe_pending_guest(RC::Unreal::UPendingNetGame* pending);
     // Success means stock OpenLevel was called. Observe the new world separately.
     bool request(const Prepared& prepared);
+    void register_lua(RC::LuaMadeSimple::Lua& lua);
 }
