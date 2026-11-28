@@ -106,26 +106,32 @@ namespace
             return true;
         }
 
-        bool current(const health::ClientSeat& seat) const
+        std::string_view unavailable(const health::ClientSeat& seat) const
         {
             auto* view = save.Get();
-            auto* local_player = object(seat.controller, STR("Player"));
-            auto* viewport = object(local_player, STR("ViewportClient"));
             if (!id || pawn.Get() != seat.pawn || controller.Get() != seat.controller ||
                 world.Get() != seat.world || instance.Get() != seat.instance || !live(view) ||
-                pawn_class.Get() != seat.pawn->GetClassPrivate() || save_class.Get() != view->GetClassPrivate() ||
-                !is_false(seat.pawn, STR("Dead")) || !is_false(seat.controller, STR("Loading")) ||
-                !live(viewport) || object(viewport, STR("World")) != seat.world ||
-                object(viewport, STR("GameInstance")) != seat.instance ||
-                object(seat.pawn, STR("Save")) != view || object(seat.instance, STR("SaveSlot_Ref")) != view ||
-                !is_false(seat.instance, STR("SaveAfterTransition"))) return false;
+                pawn_class.Get() != seat.pawn->GetClassPrivate() || save_class.Get() != view->GetClassPrivate())
+                return "guest_health_bound_seat";
+            if (!is_false(seat.pawn, STR("Dead"))) return "guest_health_dead_flag";
+            if (!is_false(seat.controller, STR("Loading"))) return "guest_health_loading_flag";
+            auto* viewport = object(object(seat.controller, STR("Player")), STR("ViewportClient"));
+            if (!live(viewport) || object(viewport, STR("World")) != seat.world ||
+                object(viewport, STR("GameInstance")) != seat.instance) return "guest_health_exact_viewport";
+            if (object(seat.pawn, STR("Save")) != view) return "guest_health_pawn_save";
+            if (object(seat.instance, STR("SaveSlot_Ref")) != view) return "guest_health_game_instance_save";
+            if (!is_false(seat.instance, STR("SaveAfterTransition"))) return "guest_health_save_after_transition";
             auto* slot = field<U::FStrProperty>(seat.instance, STR("CurrentSaveSlot"));
-            if (!slot) return false;
+            if (!slot) return "guest_health_save_slot_schema";
             const auto& selected = slot->GetPropertyValueInContainer(seat.instance);
-            if (selected.Len() != slot_prefix.size() + token.size()) return false;
+            if (selected.Len() != slot_prefix.size() + token.size()) return "guest_health_save_slot_length";
             const std::wstring_view path{*selected, static_cast<std::size_t>(selected.Len())};
-            return path.starts_with(slot_prefix) && std::ranges::equal(path.substr(slot_prefix.size()), token);
+            if (!path.starts_with(slot_prefix) || !std::ranges::equal(path.substr(slot_prefix.size()), token))
+                return "guest_health_save_slot_identity";
+            return {};
         }
+
+        bool current(const health::ClientSeat& seat) const { return unavailable(seat).empty(); }
 
         double read_numeric(std::size_t index) const
         {
@@ -160,20 +166,26 @@ namespace
 
     bool bind_view(const health::ClientSeat& seat, U::UObject* view, std::string_view map,
                    std::string_view session, std::string_view epoch, std::string_view token,
-                   std::string_view name, bool ordinary)
+                   std::string_view name, bool ordinary, std::string_view* diagnostic = nullptr)
     {
+        const auto refuse = [diagnostic](std::string_view reason) {
+            if (diagnostic) *diagnostic = reason;
+            return false;
+        };
         if (!save_token(token) || !silverfish::world_path::package(map) || !name.starts_with("Player_FP_C ") ||
-            name.size() > 512 || name.find_first_of(std::string_view{"\r\n\t\0", 4}) != name.npos ||
-            !live(view)) return false;
+            name.size() > 512 || name.find_first_of(std::string_view{"\r\n\t\0", 4}) != name.npos)
+            return refuse("guest_health_requested_identity");
+        if (!live(view)) return refuse("guest_health_save_unavailable");
         if (binding.ordinary == ordinary && binding.map == map && binding.session == session &&
             binding.epoch == epoch && binding.token == token && binding.name == name &&
             binding.save.Get() == view && binding.current(seat)) return true;
         const auto path = RC::to_string(seat.world->GetPathName());
         auto* outer = view->GetOuterPrivate();
-        if (std::string_view(path).substr(0, path.find('.')) != map || RC::to_string(seat.pawn->GetFullName()) != name ||
-            !outer || outer->GetPathName() != STR("/Engine/Transient")) return false;
+        if (std::string_view(path).substr(0, path.find('.')) != map || RC::to_string(seat.pawn->GetFullName()) != name)
+            return refuse("guest_health_stock_identity");
+        if (!outer || outer->GetPathName() != STR("/Engine/Transient")) return refuse("guest_health_save_outer");
         Binding fresh;
-        if (!fresh.bind_schema(seat.pawn, view)) return false;
+        if (!fresh.bind_schema(seat.pawn, view)) return refuse("guest_health_save_schema");
         fresh.pawn = seat.pawn;
         fresh.controller = seat.controller;
         fresh.world = seat.world;
@@ -186,7 +198,7 @@ namespace
         fresh.name = name;
         fresh.id = ++next_binding;
         fresh.ordinary = ordinary;
-        if (!fresh.current(seat)) return false;
+        if (const auto failure = fresh.unavailable(seat); !failure.empty()) return refuse(failure);
         binding = std::move(fresh);
         return true;
     }
@@ -230,16 +242,28 @@ namespace
     }
 }
 
-std::optional<health::OrdinaryDamage> health::observe_ordinary(const session_observation::Snapshot& snapshot)
+std::optional<health::OrdinaryDamage> health::observe_ordinary(const session_observation::Snapshot& snapshot,
+    std::string_view* diagnostic)
 {
-    if (!U::IsInGameThreadRaw()) return {};
+    if (diagnostic) *diagnostic = {};
+    if (!U::IsInGameThreadRaw())
+    {
+        if (diagnostic) *diagnostic = "guest_health_thread";
+        return {};
+    }
     const auto visit = native_guest_join::ordinary_health_visit(snapshot);
-    if (!visit) return {};
+    if (!visit)
+    {
+        if (diagnostic) *diagnostic = "guest_health_visit";
+        return {};
+    }
     const auto& pawn = snapshot.pawns.front();
     const ClientSeat seat{pawn.actor, snapshot.controller, snapshot.world, object(snapshot.world, STR("OwningGameInstance"))};
-    const auto guard = arm_ordinary_damage(seat, snapshot.driver, snapshot.server_connection, visit->session, visit->visit);
+    const auto guard = arm_ordinary_damage(seat, snapshot.driver, snapshot.server_connection, visit->session, visit->visit,
+        diagnostic);
     if (!guard) return {};
-    if (!guard->dead && !bind_view(seat, visit->save, visit->map, visit->session, visit->visit, visit->scope, pawn.name, true))
+    if (!guard->dead && !bind_view(seat, visit->save, visit->map, visit->session, visit->visit, visit->scope, pawn.name, true,
+        diagnostic))
     {
         retire_ordinary();
         return {};

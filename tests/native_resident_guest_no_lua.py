@@ -130,7 +130,11 @@ async def verify(title, progress):
         progress["step"] = "health_" + label
         bridge = client.bridge
         identity = area, client.host_session, client.zone_epoch, scope.id, pawn
-        frame = await bridge.wait_for(lambda game: game.get("native_client_damage", {}).get("pawn") == pawn, timeout=4)
+        try:
+            frame = await bridge.wait_for(lambda game: game.get("native_client_damage", {}).get("pawn") == pawn, timeout=4)
+        except TimeoutError as error:
+            frame = bridge.snapshot() or {}
+            raise AssertionError(f"Guest health did not bind in {frame.get('state')}: {frame.get('diagnostic', bridge.status_error)}") from error
         assert frame["native_client_damage"]["dead"] is False and frame["save_scope"] == scope.id, frame
         local = frame["pawns"]["local"]
         original, maximum = local["health"], local["max_health"]

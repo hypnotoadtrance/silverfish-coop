@@ -1620,7 +1620,11 @@ namespace
         if (observation && observation->connection)
         {
             append_native_pawn_rows(frame, *observation->connection);
-            if (const auto damage = silverfish::native_guest_health::observe_ordinary(*observation->connection))
+            static const bool health_fixture = environment_enabled(L"SILVERFISH_COOP_HEADLESS") &&
+                environment_enabled(L"SILVERFISH_COOP_TITLE_FIXTURES");
+            std::string_view health_diagnostic;
+            if (const auto damage = silverfish::native_guest_health::observe_ordinary(
+                    *observation->connection, health_fixture ? &health_diagnostic : nullptr))
             {
                 frame.append("native-client-damage\t").append(observation->map).push_back('\t');
                 append_status_field(frame, observation->connection->pawns.front().name);
@@ -1628,6 +1632,10 @@ namespace
                 frame.append(std::to_string(damage->direct)).push_back('\t');
                 frame.append(std::to_string(damage->die)).push_back('\t');
                 frame.append(std::to_string(damage->faults)).push_back('\n');
+            }
+            else if (!health_diagnostic.empty())
+            {
+                frame.append("diagnostic\tnative guest health: ").append(health_diagnostic).push_back('\n');
             }
         }
         if (observation && observation->world_start)

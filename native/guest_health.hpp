@@ -30,11 +30,12 @@ namespace silverfish::native_guest_health
 
     // Used only by the Lua-disabled resident guest status owner, after stock
     // connection and private save observation on the game thread.
-    std::optional<OrdinaryDamage> observe_ordinary(const session_observation::Snapshot& snapshot);
+    std::optional<OrdinaryDamage> observe_ordinary(const session_observation::Snapshot& snapshot,
+        std::string_view* diagnostic = nullptr);
     void retire_ordinary();
     std::optional<OrdinaryDamage> arm_ordinary_damage(const ClientSeat& seat,
         RC::Unreal::UObject* driver, RC::Unreal::UObject* connection,
-        std::string_view session, std::string_view epoch);
+        std::string_view session, std::string_view epoch, std::string_view* diagnostic);
     void retire_ordinary_damage();
 
     void register_lua(RC::LuaMadeSimple::Lua& lua);

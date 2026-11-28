@@ -1286,14 +1286,16 @@ namespace
             static_cast<Unreal::AActor*>(object)->GetWorld() == world;
     }
 
-    [[nodiscard]] bool qualified_client_damage(const ClientDamageScope& scope)
+    [[nodiscard]] std::string_view client_damage_unavailable(const ClientDamageScope& scope)
     {
-        if (!client_damage_hooks_ready.load(std::memory_order_acquire)) return false;
+        if (!client_damage_hooks_ready.load(std::memory_order_acquire)) return "guest_health_guard_hooks";
         if (scope.ordinary)
         {
-            if (scope.generation != ordinary_damage_generation.load(std::memory_order_acquire)) return false;
+            if (scope.generation != ordinary_damage_generation.load(std::memory_order_acquire))
+                return "guest_health_guard_generation";
         }
-        else if (!ready() || scope.generation != bridge_generation.load(std::memory_order_acquire)) return false;
+        else if (!ready() || scope.generation != bridge_generation.load(std::memory_order_acquire))
+            return "guest_health_guard_generation";
         auto* pawn = scope.pawn.object.Get();
         auto* controller = scope.owner.controller.Get();
         auto* player = scope.owner.player.Get();
@@ -1301,37 +1303,54 @@ namespace
         auto* instance = scope.instance.Get();
         auto* driver = scope.driver.Get();
         auto* connection = scope.connection.Get();
-        return live_object(world) && live_object(instance) && live_object(driver) && live_object(connection) &&
-            live_client_actor(pawn, world) && live_client_actor(controller, world) &&
-            same_controller(scope.owner, pawn) && object_value(player, STR("PlayerController")) == controller &&
-            only_object(array_field(instance, STR("LocalPlayers")), instance) == player &&
-            object_value(world, STR("OwningGameInstance")) == instance && object_value(world, STR("NetDriver")) == driver &&
-            object_value(driver, STR("World")) == world && object_value(driver, STR("ServerConnection")) == connection &&
-            object_value(connection, STR("Driver")) == driver;
+        if (!live_object(world) || !live_object(instance) || object_value(world, STR("OwningGameInstance")) != instance)
+            return "guest_health_guard_world";
+        if (!live_client_actor(pawn, world)) return "guest_health_guard_pawn_role";
+        if (!live_client_actor(controller, world)) return "guest_health_guard_controller_role";
+        if (!same_controller(scope.owner, pawn) || object_value(player, STR("PlayerController")) != controller ||
+            only_object(array_field(instance, STR("LocalPlayers")), instance) != player)
+            return "guest_health_guard_possession";
+        if (!live_object(driver) || object_value(world, STR("NetDriver")) != driver || object_value(driver, STR("World")) != world)
+            return "guest_health_guard_driver";
+        if (!live_object(connection) || object_value(driver, STR("ServerConnection")) != connection ||
+            object_value(connection, STR("Driver")) != driver) return "guest_health_guard_connection";
+        return {};
+    }
+
+    [[nodiscard]] bool qualified_client_damage(const ClientDamageScope& scope)
+    {
+        return client_damage_unavailable(scope).empty();
     }
 
     [[nodiscard]] bool bind_client_damage(ClientDamageScope& scope, std::uintptr_t address,
-                                          Unreal::UObject* observed_pawn = nullptr)
+                                          Unreal::UObject* observed_pawn = nullptr, std::string_view* diagnostic = nullptr)
     {
+        const auto refuse = [diagnostic](std::string_view reason) {
+            if (diagnostic) *diagnostic = reason;
+            return false;
+        };
         auto* die = find_player_script(die_path, die_full_name);
         auto* direct = find_player_script(direct_damage_path, direct_damage_full_name);
         if (!die || die->GetNumParms() != 3 || !direct || direct->GetNumParms() != 4 ||
             die->GetOuterPrivate() != direct->GetOuterPrivate() ||
             !damage_argument<Unreal::FDoubleProperty>(direct, STR("Damage"), false) ||
-            !damage_argument<Unreal::FBoolProperty>(direct, STR("ForceScopeCancel"), false)) return false;
+            !damage_argument<Unreal::FBoolProperty>(direct, STR("ForceScopeCancel"), false))
+            return refuse("guest_health_guard_stock_script");
         const auto damage = find_friendly_fire();
-        if (!damage.damage || damage.damage->GetOuterPrivate() != die->GetOuterPrivate()) return false;
+        if (!damage.damage || damage.damage->GetOuterPrivate() != die->GetOuterPrivate())
+            return refuse("guest_health_guard_stock_damage");
         if (observed_pawn)
         {
             if (!live_object(observed_pawn) || observed_pawn->GetClassPrivate() != die->GetOuterPrivate())
-                return false;
+                return refuse("guest_health_guard_stock_pawn");
             scope.pawn.address = address;
             scope.pawn.object = observed_pawn;
             scope.pawn.role = reflected_field<Unreal::FByteProperty>(observed_pawn, STR("Role"));
         }
         else scope.pawn = find_scoped_pawn(address, die);
         auto* pawn = scope.pawn.object.Get();
-        if (!live_object(pawn) || !bind_controller(scope.owner, pawn, true)) return false;
+        if (!live_object(pawn)) return refuse("guest_health_guard_stock_pawn");
+        if (!bind_controller(scope.owner, pawn, true)) return refuse("guest_health_guard_controller_binding");
         auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
         auto* controller = scope.owner.controller.Get();
         auto* instance = object_value(world, STR("OwningGameInstance"));
@@ -1342,9 +1361,12 @@ namespace
         auto* instance_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, instance_path);
         auto* connection_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr,
             STR("/Script/Engine.NetConnection"));
-        if (!controller_type || !instance_type || !connection_type || controller->GetClassPrivate() != controller_type ||
-            !live_object(instance) || instance->GetClassPrivate() != instance_type ||
-            !live_object(connection) || !connection->IsA(connection_type)) return false;
+        if (!controller_type || controller->GetClassPrivate() != controller_type)
+            return refuse("guest_health_guard_controller_class");
+        if (!instance_type || !live_object(instance) || instance->GetClassPrivate() != instance_type)
+            return refuse("guest_health_guard_instance_class");
+        if (!connection_type || !live_object(connection) || !connection->IsA(connection_type))
+            return refuse("guest_health_guard_connection_class");
         scope.world = world;
         scope.instance = instance;
         scope.driver = driver;
@@ -1367,7 +1389,8 @@ namespace
         }
         scope.generation = scope.ordinary ? ordinary_damage_generation.load(std::memory_order_acquire)
                                           : bridge_generation.load(std::memory_order_acquire);
-        return qualified_client_damage(scope);
+        if (const auto failure = client_damage_unavailable(scope); !failure.empty()) return refuse(failure);
+        return true;
     }
 
     struct ClientDamageRequest
@@ -1938,10 +1961,16 @@ std::optional<silverfish::native_guest_health::ClientSeat> silverfish::native_gu
 
 std::optional<silverfish::native_guest_health::OrdinaryDamage> silverfish::native_guest_health::arm_ordinary_damage(
     const ClientSeat& seat, Unreal::UObject* driver, Unreal::UObject* connection,
-    std::string_view session, std::string_view epoch)
+    std::string_view session, std::string_view epoch, std::string_view* diagnostic)
 {
-    if (!Unreal::IsInGameThreadRaw() || !client_damage_hooks_ready.load(std::memory_order_acquire) ||
-        !seat.pawn || !client_damage_token(session) || !client_damage_token(epoch)) return {};
+    const auto refuse = [diagnostic](std::string_view reason) -> std::optional<OrdinaryDamage> {
+        if (diagnostic) *diagnostic = reason;
+        return {};
+    };
+    if (!Unreal::IsInGameThreadRaw() || !client_damage_hooks_ready.load(std::memory_order_acquire))
+        return refuse("guest_health_guard_hooks");
+    if (!seat.pawn || !client_damage_token(session) || !client_damage_token(epoch))
+        return refuse("guest_health_guard_identity");
     auto& scope = client_damage_scope;
     const auto matches = [&](const ClientDamageScope& candidate) {
         return candidate.ordinary && candidate.pawn.object.Get() == seat.pawn &&
@@ -1955,12 +1984,13 @@ std::optional<silverfish::native_guest_health::OrdinaryDamage> silverfish::nativ
         next.ordinary = true;
         next.session = session;
         next.epoch = epoch;
-        if (!bind_client_damage(next, reinterpret_cast<std::uintptr_t>(seat.pawn), seat.pawn) || !matches(next))
+        if (!bind_client_damage(next, reinterpret_cast<std::uintptr_t>(seat.pawn), seat.pawn, diagnostic))
             return {};
+        if (!matches(next)) return refuse("guest_health_guard_exact_seat");
         scope = std::move(next);
     }
     auto* dead = reflected_field<Unreal::FBoolProperty>(seat.pawn, STR("Dead"));
-    if (!dead) return {};
+    if (!dead) return refuse("guest_health_guard_dead_schema");
     return OrdinaryDamage{dead->GetPropertyValueInContainer(seat.pawn), scope.deal_blocked,
         scope.direct_blocked, scope.die_blocked, scope.output_faults};
 }
