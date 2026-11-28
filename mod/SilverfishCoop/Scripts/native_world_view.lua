@@ -1,7 +1,6 @@
 local view = {}
-local lightning_guest = require("native_weather_lightning_guest")
 local ambience_guest = require("native_storm_ambience_guest")
-local lightning_context, local_lightning_gate
+local lightning_context, local_lightning_gate, lightning_receipt
 
 local day_class = "/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C"
 local sky_class = "/Game/Assets/StaticMeshes/Mesh_SkyBox/BP_Sky_Sphere_Custom.BP_Sky_Sphere_Custom_C"
@@ -399,7 +398,10 @@ local function components_current(current)
 end
 
 function view.clear(world)
-    lightning_guest.clear(world)
+    if valid(world) and type(SilverfishClearNativeGuestLightning) == "function" then
+        SilverfishClearNativeGuestLightning(world)
+    end
+    lightning_receipt = nil
     ambience_guest.clear(world)
     if local_lightning_gate and same(local_lightning_gate.world, world) then
         weather_view.gate_local_lightning(nil, local_lightning_gate)
@@ -644,12 +646,29 @@ function view.play_lightning(state, phase, epoch, serial, position, rotation)
         or not bounded(rotation.Yaw, -360, 360) or not bounded(rotation.Roll, -360, 360) then
         error("guest_weather_lightning_scope_unavailable", 0)
     end
-    return lightning_guest.play(lease.context, epoch, serial, position, rotation)
+    if type(SilverfishPlayNativeGuestLightning) ~= "function" then
+        error("guest_weather_lightning_native_unavailable", 0)
+    end
+    local current = lease.context
+    local status, flash, bolt, blast, audio = SilverfishPlayNativeGuestLightning(current.world, current.pawn,
+        current.profile.map, epoch, serial, position.X, position.Y, position.Z, rotation.Pitch, rotation.Yaw, rotation.Roll)
+    if status == "played" then
+        lightning_receipt = {world = current.world, epoch = epoch, serial = serial, position = position,
+            rotation = rotation, flags = {flash, bolt, blast, audio}}
+    elseif status ~= "duplicate" then
+        error(flash or "guest_weather_lightning_native_unavailable", 0)
+    end
+    return status
 end
 
 function view.lightning_rows(row)
-    if not lease then return {} end
-    return lightning_guest.rows(lease.context, lease.frame.epoch, row)
+    local seen = lightning_receipt
+    if not lease or not seen or not same(seen.world, lease.context.world) or seen.epoch ~= lease.frame.epoch then
+        return {}
+    end
+    local point, rotation = seen.position, seen.rotation
+    return {row("native-weather-lightning-played", seen.epoch, seen.serial, point.X, point.Y, point.Z,
+        rotation.Pitch, rotation.Yaw, rotation.Roll, table.unpack(seen.flags))}
 end
 
 function view.apply_ambience(state, phase, epoch, report)
@@ -660,7 +679,5 @@ function view.apply_ambience(state, phase, epoch, report)
 end
 
 view.ambience_rows = ambience_guest.rows
-
-view.animate_lightning = lightning_guest.animate
 
 return view

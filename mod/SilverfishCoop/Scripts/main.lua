@@ -2692,7 +2692,6 @@ LoopInGameThreadWithDelay(25, function()
     if role == "host" and not leaving then pcall(native_zone.update_exit, observer_world) end
     if role == "host" and not leaving then pcall(native_weapon_fire_view.flush, observer_world) end
     pcall(native_weapon_fire_view.animate_bolts, (role == "client" or role == "host") and not leaving and observer_world or nil)
-    pcall(native_world_view.animate_lightning, role == "client" and not leaving and observer_world or nil)
     if not leaving then pcall(native_voice.footsteps.update, observer_world) end
     if native_avatar_lean_bridge.enabled then pcall(native_avatar_lean_bridge.update, observer_world, role, leaving) end
     if not leaving then pcall(native_player_avatar.animate_head, observer_world) end

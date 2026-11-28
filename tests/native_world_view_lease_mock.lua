@@ -100,16 +100,34 @@ assert(components() and native_checks == 2, "Native refusal allows an equivalent
 day.DLight_Sun = object(15)
 assert(not components() and native_checks == 3, "A replaced light must invalidate a refused native lease")
 
+day.DLight_Sun = light
+lease.frame = {epoch = "visit"}
+local flashes = 0
+env.SilverfishPlayNativeGuestLightning = function(received_world, received_pawn, area, visit, serial, ...)
+    assert(received_world == world and received_pawn == pawn and area == map and visit == "visit" and serial == 7)
+    assert(table.concat({...}, ",") == "1,2,3,4,5,6")
+    flashes = flashes + 1
+    if flashes == 2 then return "duplicate" end
+    return "played", 1, 1, 0, 1
+end
+local point, rotation = {X=1,Y=2,Z=3}, {Pitch=4,Yaw=5,Roll=6}
+assert(not pcall(view.play_lightning, state, "connected", "late-visit", 7, point, rotation) and flashes == 0)
+assert(view.play_lightning(state, "connected", "visit", 7, point, rotation) == "played")
+assert(view.play_lightning(state, "connected", "visit", 7, point, rotation) == "duplicate")
+local proof = view.lightning_rows(function(...) return {...} end)[1]
+assert(table.concat(proof, ":") == "native-weather-lightning-played:visit:7:1:2:3:4:5:6:1:1:0:1")
+
 local fresh_world, dropped_effects = object(16), 0
 local function clear_effects(current_world)
     assert(current_world == fresh_world)
     dropped_effects = dropped_effects + 1
 end
-upvalue(view.clear, "lightning_guest").clear = clear_effects
+env.SilverfishClearNativeGuestLightning = clear_effects
 upvalue(view.clear, "ambience_guest").clear = clear_effects
 upvalue(view.clear, "weather_view").destroy_rain = function() error("The old world was destroyed") end
 day.GetWorld = function() error("A source actor must not be opened after travel") end
 assert(view.clear(fresh_world) and dropped_effects == 2 and upvalue(view.status, "lease") == nil,
     "A different live world must drop the stale lease without opening source actors or components")
+assert(#view.lightning_rows(function() error("A retired visit cannot publish a flash") end) == 0)
 
 print("Weather lease verifies role, current scope, clock fallback, component fallback, expiration, and safe travel cleanup.")
