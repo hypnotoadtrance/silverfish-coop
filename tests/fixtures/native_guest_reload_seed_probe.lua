@@ -25,7 +25,6 @@ local factory_path = "/Game/Classes/Libraries/Fuctions_Lib/FL_Inventory.Default_
 local item_class = "Item_Class_3_2813641E42AA35FC0693029E4EE49F81"
 local item_guid = "GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"
 local item_ammo = "Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"
-local item_payload = "DataStruct_30_7A0DD7674F2FE505BF65209B6B2BCA59"
 local zero = string.rep("0", 32)
 local seeded, pending, last
 
@@ -139,12 +138,6 @@ local function fixture_reserve(save)
     if found then return backpack[found] end
 end
 
-local function owns_fixture_pistol(pawn, save, row, index, held)
-    return row and valid(held) and save.PlayerEquipIndex == index - 1 and same(held:GetClass(), row[item_class])
-        and same(held:GetWorld(), pawn:GetWorld()) and held:HasAuthority() and same(held:GetOwner(), pawn)
-        and same(held.Instigator, pawn) and same(held.User, pawn) and held.HeldByPlayer == true
-end
-
 local function seed_reserve(pawn, instance, save)
     local class = asset(reserve_path)
     local backpack = save.PlayerBackpack
@@ -185,15 +178,7 @@ local function equip_stock(pawn, instance, save)
     asset(factory_path):MakeDefaultItem(class, pawn, out)
     local row = out.Item or out
     assert(same(row[item_class], class), "stock item constructor returned the wrong class")
-    local stock_payload
-    if seeded.wanted_guid then
-        local defaults = class:GetCDO()
-        assert(valid(defaults) and type(defaults.DataStruct) == "userdata",
-            "the stock pistol has no readable typed payload")
-        stock_payload = defaults.DataStruct
-        row[item_guid] = guid_parts(seeded.wanted_guid)
-        row[item_payload] = stock_payload
-    end
+    if seeded.wanted_guid then row[item_guid] = guid_parts(seeded.wanted_guid) end
     local identity = guid(row)
     assert(identity ~= zero, "stock item constructor returned an empty GUID")
     local rounds = seeded.wanted_guid and 7 or 0
@@ -205,14 +190,6 @@ local function equip_stock(pawn, instance, save)
     assert(result.EquippedSuccessfully == true or result[1] == true,
         "stock loadout refused the pistol")
     assert(saved and index <= 8 and saved[item_ammo] == rounds, "stock loadout did not store the fixture pistol")
-    if stock_payload then
-        local held = pawn.EquipedItem
-        assert(owns_fixture_pistol(pawn, save, saved, index, held),
-            "canonical fixture payload requires the exact local stock pistol")
-        -- UE4SS out tables do not retain native InstancedStruct storage on their own.
-        save.PlayerEquipment[index][item_payload] = stock_payload
-        held.DataStruct = stock_payload
-    end
     if seeded.wanted_reserve then seed_reserve(pawn, instance, save) end
 end
 
@@ -221,7 +198,9 @@ local function remove_stock()
     local row, index = fixture_slot(save)
     local held = pawn.EquipedItem
     if valid(held) then
-        assert(owns_fixture_pistol(pawn, save, row, index, held),
+        assert(row and save.PlayerEquipIndex == index - 1 and same(held:GetClass(), row[item_class])
+            and same(held:GetWorld(), pawn:GetWorld()) and held:HasAuthority() and same(held:GetOwner(), pawn)
+            and same(held.Instigator, pawn) and same(held.User, pawn) and held.HeldByPlayer == true,
             "refusing to clear a held actor without the exact local fixture row")
     end
     if row then instance:RemoveItemFromLoadout(row) end
