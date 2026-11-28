@@ -539,7 +539,7 @@ std::optional<creator::Observation> creator::observe(U::UWorld* world, const std
         const auto owned = save::observe_creator_save(world, attempt.scope);
         if (owned && owned->save == attempt.working_save.Get())
         {
-            connection = session::observe(world, session::Seat::host, attempt.map, false);
+            connection = session::observe(world, session::Seat::host, attempt.map, true);
             if (connection && connection->driver && !connection->server_connection && !connection->pawns.empty() &&
                 connection->pawns.front().guest_slot == 0 && connection->pawns.front().save == owned->save &&
                 (attempt.stage != Stage::verified || (attempt.hosted_world.Get() == world &&
