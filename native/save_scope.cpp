@@ -136,6 +136,24 @@ namespace
     std::optional<HostResume> host_resume;
     std::atomic<bool> retired_host_resume{};
 
+    struct CreatorSave
+    {
+        std::shared_ptr<const Route> route;
+        U::FWeakObjectPtr instance, source, save, previous_save;
+        std::wstring slot, previous_slot;
+        bool previous_autosave{}, owns_previous_reference{}, owns_save_reference{};
+        scope::CreatorMode mode;
+        bool host_adopted{};
+
+        bool owns(const std::shared_ptr<const Route>& expected_route, U::UObject* expected_instance,
+            const U::UObject* expected_save) const
+        {
+            return route == expected_route && instance.Get() == expected_instance && save.Get() == expected_save;
+        }
+    };
+
+    std::optional<CreatorSave> creator_save;
+
     struct Target
     {
         const U::TCHAR* path;
@@ -257,7 +275,8 @@ namespace
         U::UObject* server{};
     };
 
-    std::optional<SaveWorld> save_world(U::UWorld* world, std::string_view* reason = nullptr, bool listen_host = false)
+    std::optional<SaveWorld> save_world(U::UWorld* world, std::string_view* reason = nullptr, bool listen_host = false,
+        bool allow_stock_editor = false)
     {
         const auto refuse = [reason](std::string_view error) -> std::optional<SaveWorld> {
             if (reason) *reason = error;
@@ -288,6 +307,9 @@ namespace
         const bool at_title = world->GetPathName() == STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P");
         if (at_title) return driver == nullptr ? std::optional{SaveWorld{instance, true, local}}
             : refuse("guest_save_net_driver_scope");
+        if (allow_stock_editor && world->GetPathName() ==
+            STR("/Game/Classes/Maps/CharacterSelect_Map_P.CharacterSelect_Map_P"))
+            return !driver ? std::optional{SaveWorld{instance, false, local}} : refuse("creator_save_editor_driver");
         if (!live(driver) || object(driver, STR("World")) != world) return refuse("guest_save_net_driver_scope");
         auto* connection = field<U::FObjectProperty>(driver, STR("ServerConnection"));
         if (!connection) return refuse("guest_save_net_driver_scope");
@@ -489,6 +511,39 @@ namespace
         return true;
     }
 
+    bool restore_creator_view_locked(U::UObject* instance, bool& mutated)
+    {
+        if (!creator_save) return true;
+        if (!U::IsInGameThreadRaw()) return false;
+        auto& creator = *creator_save;
+        auto* owner = creator.instance.Get();
+        if (instance && instance != owner) return false;
+        if (live(owner))
+        {
+            const auto fields = save_fields({owner, false}, nullptr);
+            if (!fields) return false;
+            auto* previous = creator.previous_save.Get();
+            auto* current = fields->current_save();
+            auto* save = creator.save.Get();
+            // Repair only the view and working slot that this creator installed.
+            const bool restore_save = save && current == save;
+            const bool restore_slot = fields->current_slot() == creator.slot;
+            if (restore_save) fields->set_save(previous);
+            if (restore_slot) fields->slot->SetPropertyValueInContainer(owner, U::FString{creator.previous_slot});
+            if (restore_save || restore_slot)
+                fields->autosave->SetPropertyValueInContainer(owner, creator.previous_autosave);
+            if ((restore_save && fields->current_save() != previous) ||
+                (restore_slot && fields->current_slot() != creator.previous_slot) ||
+                ((restore_save || restore_slot) && fields->current_autosave() != creator.previous_autosave)) return false;
+            if (creator.owns_save_reference && !reference_save(owner, save, false)) return false;
+            creator.owns_save_reference = false;
+            if (creator.owns_previous_reference && !reference_save(owner, previous, false)) return false;
+        }
+        creator_save.reset();
+        mutated = true;
+        return true;
+    }
+
     void retire_guest()
     {
         if (guest)
@@ -592,7 +647,7 @@ namespace
         std::shared_ptr<const Route> lease;
         {
             std::scoped_lock lock{lifecycle};
-            if (!selected || selected->id != id || creating_guest || guest_restored || host_resume)
+            if (!selected || selected->id != id || creating_guest || guest_restored || host_resume || creator_save)
                 return refuse("guest_save_route_unavailable");
             if (guest)
             {
@@ -894,7 +949,7 @@ namespace
 
     bool host_route_available()
     {
-        return installed && !guest && !creating_guest && !guest_restored && !host_resume;
+        return installed && !guest && !creating_guest && !guest_restored && !host_resume && !creator_save;
     }
 
     std::shared_ptr<const Route> host_route(std::string_view id)
@@ -988,6 +1043,9 @@ namespace
     {
         std::scoped_lock lock{lifecycle};
         if (!selected || selected->id != id || !installed || guest || creating_guest || guest_restored) return nullptr;
+        if (creator_save)
+            return owner == CaptureOwner::ordinary_host && creator_save->host_adopted &&
+                creator_save->owns(selected, instance, save) ? selected : nullptr;
         if (!host_resume) return owner == CaptureOwner::ordinary_host ? selected : nullptr;
         const auto resume_owner = owner == CaptureOwner::ordinary_host ? HostResumeOwner::ordinary_host : HostResumeOwner::private_proof;
         return host_resume->owner == resume_owner && host_resume->owns(selected, instance, save) ? selected : nullptr;
@@ -1014,6 +1072,37 @@ namespace
     {
         if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return "host_save_capture_exists";
         return GetLastError() == ERROR_FILE_NOT_FOUND ? std::string_view{} : "host_save_capture_path_unavailable";
+    }
+
+    std::wstring creator_file(const CreatorSave& creator)
+    {
+        return attribute_path(creator.route->directory + creator.slot + L".sav");
+    }
+
+    bool regular_save_file(const std::wstring& path)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA written{};
+        return GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &written) &&
+            !(written.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+            (written.nFileSizeHigh || written.nFileSizeLow);
+    }
+
+    bool delete_creator_slot(const std::shared_ptr<const Route>& route, const std::wstring& slot)
+    {
+        struct DeleteArguments { U::FString slot; std::int32_t user{}; std::uint8_t success{}; };
+        static U::FWeakObjectPtr receiver_cache, function_cache;
+        auto* receiver = loaded<U::UObject>(receiver_cache, statics_path);
+        auto* function = loaded<U::UFunction>(function_cache, STR("/Script/Engine.GameplayStatics:DeleteGameInSlot"));
+        constexpr auto minimum = offsetof(DeleteArguments, success) + sizeof(std::uint8_t);
+        if (!stock_function(receiver, function, 3, minimum, sizeof(DeleteArguments)) ||
+            !slot_arguments(function, 0, offsetof(DeleteArguments, slot), offsetof(DeleteArguments, user))) return false;
+        auto* result = stock_bool_result(function, offsetof(DeleteArguments, success));
+        if (!result) return false;
+        const auto exact_slot = route->prefix + slot;
+        const ExplicitGenerationSlot explicit_slot{exact_slot};
+        DeleteArguments arguments{U::FString{exact_slot}};
+        receiver->ProcessEvent(function, &arguments);
+        return result->GetPropertyValueInContainer(&arguments);
     }
 
     void route(U::UnrealScriptFunctionCallableContext& context, U::FStrProperty* property, bool directory)
@@ -1323,6 +1412,7 @@ namespace
             if (!release_retired_guest()) return "The previous co-op guest save could not be released";
             bool restored{};
             if (!restore_host_locked(nullptr, restored)) return "The previous co-op host save could not be released";
+            if (!restore_creator_view_locked(nullptr, restored)) return "The previous co-op creator save could not be released";
             before = generation;
         }
 
@@ -1358,7 +1448,7 @@ namespace
 
     bool release_locked(std::string_view id)
     {
-        if (!selected || selected->id != id || creating_guest || guest || host_resume) return false;
+        if (!selected || selected->id != id || creating_guest || guest || host_resume || creator_save) return false;
         selected.reset();
         ++generation;
         return true;
@@ -1420,11 +1510,145 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
             if (!fields || host_resume->route != selected || !restore_host_locked(fields->instance, mutated))
                 return {false, mutated, "The co-op host save could not be restored"};
         }
+        if (creator_save)
+        {
+            const auto fields = guest_fields(world);
+            // A guest creator must clean its exact transient file while it
+            // still owns the editor. A direct scope release cannot skip that.
+            if (!fields || creator_save->route != selected || creator_save->mode != CreatorMode::host ||
+                !restore_creator_view_locked(fields->instance, mutated))
+                return {false, mutated, "The co-op creator save could not be restored"};
+        }
         if (!release_locked(id)) return {false, mutated, scope_mismatch};
     }
 
     const auto error = title::refresh_singleplayer(input);
     return error.empty() ? TitleResult{true, true, "released co-op save scope"} : TitleResult{false, true, error};
+}
+
+scope::TitleResult scope::prepare_creator_save(U::UWorld* world, U::UObject* controller, std::string_view id,
+    std::string_view slot, CreatorMode mode)
+{
+    const auto refused = [](std::string_view reason) { return TitleResult{false, false, reason}; };
+    const std::string_view prefix = mode == CreatorMode::host ? "SFCoopLive_" : "SFCoopGuestCreator_";
+    if (!U::IsInGameThreadRaw() || !scope_id(id) || !slot.starts_with(prefix) || !hex_token(slot.substr(prefix.size())))
+        return refused("creator_save_request");
+    const auto observed = title::observe(title::Input{world, controller, title::Phase::ready});
+    const auto fields = guest_fields(world);
+    if (!observed || !observed->ready() || !fields || !fields->at_title) return refused("creator_save_title");
+    auto* previous = fields->current_save();
+    if (previous && (!live(previous) || previous->GetClassPrivate() != fields->save_class))
+        return refused("creator_save_previous_view");
+
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !host_route_available()) return refused("creator_save_scope");
+    const auto directory = attribute_path(selected->directory.substr(0, selected->directory.size() - 1));
+    const auto attributes = GetFileAttributesW(directory.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return refused("creator_save_private_directory");
+
+    auto prepared = CreatorSave{selected, fields->instance, world, {}, previous,
+        RC::to_wstring(slot), std::wstring{fields->current_slot()}, fields->current_autosave(), false, false, mode};
+    if (!generation_path_problem(creator_file(prepared)).empty()) return refused("creator_save_working_slot_exists");
+    if (previous && !reference_save(fields->instance, previous, true, &prepared.owns_previous_reference))
+        return refused("creator_save_previous_reference");
+    creator_save.emplace(std::move(prepared));
+    return {true, true, "creator save reserved"};
+}
+
+std::optional<scope::CreatorView> scope::claim_creator_save(U::UWorld* source, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw()) return {};
+    const auto fields = guest_fields(source);
+    if (!fields || !fields->at_title) return {};
+    auto* save = fields->current_save();
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !creator_save || creator_save->route != selected ||
+        creator_save->source.Get() != source || creator_save->instance.Get() != fields->instance ||
+        creator_save->save.Get() || !live(save) || save->GetClassPrivate() != fields->save_class ||
+        save == creator_save->previous_save.Get()) return {};
+    creator_save->save = save;
+    if (!reference_save(fields->instance, save, true, &creator_save->owns_save_reference)) return {};
+    fields->slot->SetPropertyValueInContainer(fields->instance, U::FString{creator_save->slot});
+    if (fields->current_save() != save || fields->current_slot() != creator_save->slot) return {};
+    return CreatorView{fields->instance, save};
+}
+
+std::optional<scope::CreatorView> scope::observe_creator_save(U::UWorld* world, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw()) return {};
+    const auto stock = save_world(world, nullptr, true, true);
+    const auto fields = stock ? save_fields(*stock, nullptr) : std::nullopt;
+    if (!fields) return {};
+    std::scoped_lock lock{lifecycle};
+    auto* save = creator_save ? creator_save->save.Get() : nullptr;
+    if (!selected || selected->id != id || !creator_save || creator_save->route != selected ||
+        creator_save->instance.Get() != fields->instance || !live(save) || fields->current_save() != save ||
+        fields->current_slot() != creator_save->slot) return {};
+    return CreatorView{fields->instance, save};
+}
+
+bool scope::creator_save_written(U::UWorld* world, std::string_view id, std::string_view level)
+{
+    const auto observed = observe_creator_save(world, id);
+    if (!observed) return false;
+    auto* field_level = field<U::FStrProperty>(observed->save, STR("Level"));
+    if (!field_level || RC::to_string(view(field_level->GetPropertyValueInContainer(observed->save))) != level) return false;
+    std::scoped_lock lock{lifecycle};
+    return creator_save && creator_save->route == selected && creator_save->save.Get() == observed->save &&
+        regular_save_file(creator_file(*creator_save));
+}
+
+std::optional<scope::CreatorView> scope::adopt_creator_host_save(U::UWorld* world, U::UObject* controller,
+    U::AActor* pawn, std::string_view id, std::string_view slot, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !controller || !pawn || !expected_save) return {};
+    const auto local = current_local_pawn(world, true);
+    if (!local || local->controller != controller || local->pawn != pawn ||
+        local->fields.current_save() != expected_save || local->current_save() != expected_save) return {};
+
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !creator_save || creator_save->mode != CreatorMode::host ||
+        creator_save->host_adopted || !creator_save->owns(selected, local->fields.instance, expected_save) ||
+        creator_save->slot != RC::to_wstring(slot) || local->fields.current_slot() != creator_save->slot ||
+        !regular_save_file(creator_file(*creator_save))) return {};
+
+    // Transfer use of the same save and its references. The existing route
+    // holds the prior stock view until the host returns to the title.
+    creator_save->host_adopted = true;
+    return CreatorView{local->fields.instance, local->fields.current_save()};
+}
+
+scope::TitleResult scope::restore_creator_save(U::UWorld* world, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw()) return {false, false, "creator_save_thread"};
+    const auto current = save_world(world, nullptr, false, true);
+    if (!current || (!current->at_title && current->driver)) return {false, false, "creator_save_return_world"};
+    std::shared_ptr<const Route> route;
+    std::wstring slot, file;
+    {
+        std::scoped_lock lock{lifecycle};
+        if (!selected || selected->id != id || !creator_save || creator_save->route != selected ||
+            creator_save->instance.Get() != current->instance || (!current->at_title && creator_save->mode != CreatorMode::guest))
+            return {false, false, "creator_save_return_scope"};
+        route = selected;
+        if (creator_save->mode == CreatorMode::guest)
+        {
+            slot = creator_save->slot;
+            file = creator_file(*creator_save);
+        }
+    }
+    bool mutated{};
+    if (!file.empty() && !generation_path_problem(file).empty())
+    {
+        if (!regular_save_file(file) || !delete_creator_slot(route, slot) || !generation_path_problem(file).empty())
+            return {false, false, "creator_save_transient_delete"};
+        mutated = true;
+    }
+    std::scoped_lock lock{lifecycle};
+    if (selected != route || !creator_save || creator_save->route != route ||
+        !restore_creator_view_locked(current->instance, mutated)) return {false, mutated, "creator_save_restore"};
+    return {true, mutated, "creator save restored"};
 }
 
 scope::GuestGenerationResult scope::prepare_guest_start(U::UWorld* world, U::UObject* title_controller,
@@ -1661,8 +1885,11 @@ bool scope::host_resume_installed(U::UWorld* world, std::string_view id, const U
     const auto fields = guest_fields(world, nullptr, true);
     if (!fields) return false;
     std::scoped_lock lock{lifecycle};
-    if (!selected || selected->id != id || !host_resume || !host_resume->owns(selected, fields->instance, expected_save) ||
-        fields->current_save() != expected_save) return false;
+    if (!selected || selected->id != id || fields->current_save() != expected_save) return false;
+    if (creator_save)
+        return !fields->at_title && creator_save->host_adopted && creator_save->owns(selected, fields->instance, expected_save) &&
+            fields->current_slot() == creator_save->slot;
+    if (!host_resume || !host_resume->owns(selected, fields->instance, expected_save)) return false;
     return !fields->at_title || (!fields->current_autosave() && fields->current_slot() == host_resume->slot);
 }
 
@@ -1737,10 +1964,7 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
     // Pass the qualified private slot to stock even if teardown runs during
     // ProcessEvent. The routing hook accepts this exact scoped argument.
     if (!calls->write(stock, scoped_slot)) return {{}, "host_save_capture_serialization", true};
-    WIN32_FILE_ATTRIBUTE_DATA written{};
-    if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &written) ||
-        (written.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        !(written.nFileSizeHigh || written.nFileSizeLow) || !owns_save()) return {{}, "host_save_capture_private_file", true};
+    if (!regular_save_file(file) || !owns_save()) return {{}, "host_save_capture_private_file", true};
 
     auto* loaded = calls->load.read(scoped_slot);
     if (!live(loaded) || loaded == stock || loaded->GetClassPrivate() != binding->fields.save_class || !owns_save())
@@ -1901,6 +2125,8 @@ void silverfish::native_save_scope::clear()
     selected.reset();
     retire_guest();
     retire_host_resume();
+    bool restored{};
+    restore_creator_view_locked(nullptr, restored);
     ++generation;
 }
 
@@ -1910,6 +2136,8 @@ void silverfish::native_save_scope::uninstall_hooks()
     selected.reset();
     retire_guest();
     retire_host_resume();
+    bool restored{};
+    restore_creator_view_locked(nullptr, restored);
     ++generation;
     remove_hooks();
 }

@@ -8,6 +8,8 @@
 #include "session_observation.hpp"
 #include "title_startup.hpp"
 #include "title_menu.hpp"
+#include "stock_creator.hpp"
+#include "stock_creator_fixture.hpp"
 #include "world_path.hpp"
 #include "world_scene.hpp"
 #include "zone_exit.hpp"
@@ -88,7 +90,8 @@ namespace
         none, clock, health, title_select, title_release, title_menu_fixture,
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
-        resident_host_select, resident_host_resume, resident_host_return, resident_host_release
+        resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
+        resident_host_creator_open, resident_host_creator_fixture
     };
     constexpr std::array resident_guest_actions{
         std::pair{"native-resident-guest-select", NativeCommand::resident_guest_select},
@@ -100,7 +103,9 @@ namespace
         std::pair{"native-resident-host-select", NativeCommand::resident_host_select},
         std::pair{"native-resident-host-resume", NativeCommand::resident_host_resume},
         std::pair{"native-resident-host-return", NativeCommand::resident_host_return},
-        std::pair{"native-resident-host-release", NativeCommand::resident_host_release}
+        std::pair{"native-resident-host-release", NativeCommand::resident_host_release},
+        std::pair{"native-resident-host-creator-open", NativeCommand::resident_host_creator_open},
+        std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture}
     };
     enum class ResidentOwner { none, guest, host };
     struct ResidentGuestEvent
@@ -1166,6 +1171,12 @@ namespace
         return name.starts_with(prefix) && native_scope_id(name.substr(prefix.size()));
     }
 
+    bool stock_creator_slot(std::string_view name)
+    {
+        constexpr std::string_view prefix = "SFCoopLive_";
+        return name.starts_with(prefix) && native_scope_id(name.substr(prefix.size()));
+    }
+
     template <typename Integer>
     std::optional<Integer> title_number(std::string_view field)
     {
@@ -1555,6 +1566,7 @@ namespace
     bool tick_native_resident_host(RC::Unreal::UEngine* engine)
     {
         namespace host = silverfish::native_host_resume;
+        namespace creator = silverfish::native_stock_creator;
         namespace save = silverfish::native_save_scope;
         namespace startup = silverfish::native_title_startup;
         namespace title = silverfish::native_title_entry;
@@ -1575,10 +1587,23 @@ namespace
 
         const auto current = startup::command_context(engine);
         auto* world = current ? current->world : startup::command_world(engine);
+        auto creation = creator::observe(world, current);
+        if (creation && creation->stage == creator::Stage::verified &&
+            host::adopt_creator_host(world, *creation).accepted)
+            creation.reset();
         auto observation = host::observe_ordinary(world, current);
         const auto scope = save::selected_id();
         if (retiring)
         {
+            if (creator::active())
+            {
+                if (!current)
+                {
+                    creator::cancel(world, scope);
+                    return true;
+                }
+                if (!creator::finish(*current, scope).accepted) return true;
+            }
             if (host::ordinary_active())
             {
                 if (!observation || observation->phase != session::Phase::ready || !current)
@@ -1608,12 +1633,26 @@ namespace
         if (ready) frame.append("session\tidle\tready\t");
         else if (hosting) frame.append("session\thost\thosting\t");
         else if (observation && observation->phase == session::Phase::leaving) frame.append("session\thost\tleaving\t");
-        else frame.append(observation ? "session\thost\topening\t" : "session\tidle\topening\t");
+        else frame.append(observation || creation ? "session\thost\topening\t" : "session\tidle\topening\t");
         frame.append(observation ? observation->map : session::world_package(world)).push_back('\t');
         frame.append(std::to_string(hosting ? observation->connection->clients : 0)).append("\t0\n");
         frame.append("native-save-scope\t").append(scope.empty() ? "-" : scope).push_back('\n');
         frame.append("native-resident-host-status\t1\n");
         if (ready) frame.append(rows->title).append("\n").append(*rows->startup).push_back('\n');
+        if (creation)
+        {
+            constexpr std::array stages{"opening", "creating", "travelling", "travelling",
+                "opening", "failed", "cancelled", "failed"};
+            frame.append("native-stock-creator\t").append(stages[static_cast<std::size_t>(creation->stage)]).push_back('\t');
+            frame.append(creation->map.empty() ? "-" : creation->map).push_back('\t');
+            frame.append(creation->slot).push_back('\n');
+            if (!creation->diagnostic.empty())
+            {
+                frame.append("diagnostic\t");
+                append_status_field(frame, creation->diagnostic);
+                frame.push_back('\n');
+            }
+        }
         if (observation && !observation->diagnostic.empty())
         {
             frame.append("diagnostic\t");
@@ -1624,6 +1663,11 @@ namespace
         {
             const auto& connection = *observation->connection;
             append_native_pawn_rows(frame, connection);
+            if (!observation->creator_working_slot.empty())
+            {
+                frame.append("native-stock-creator\tverified\t").append(observation->map).push_back('\t');
+                frame.append(observation->creator_working_slot).push_back('\n');
+            }
             if (observation->restored && !connection.pawns.empty() && connection.pawns.front().guest_slot == 0)
             {
                 const auto& restored = *observation->restored;
@@ -1664,23 +1708,40 @@ namespace
         namespace host = silverfish::native_host_resume;
         namespace save = silverfish::native_save_scope;
         namespace startup = silverfish::native_title_startup;
+        namespace creator = silverfish::native_stock_creator;
         const auto reject = [](std::string_view message) { return save::TitleResult{false, false, message}; };
         const auto& value = fields.values;
         if (fields.count < 3 || !native_scope_id(value[2])) return reject("The co-op save scope did not match");
         const auto input = startup::command_context(engine);
         const auto scope = value[2];
+        if (action == NativeCommand::resident_host_creator_fixture && fields.count == 4)
+        {
+            if (!environment_enabled(L"SILVERFISH_COOP_HEADLESS") ||
+                !environment_enabled(L"SILVERFISH_COOP_TITLE_FIXTURES"))
+                return reject("The private stock Creator controls are unavailable");
+            return silverfish::native_stock_creator_fixture::run(startup::command_world(engine), scope, value[3]);
+        }
         if (action == NativeCommand::resident_host_return && fields.count == 3)
         {
             auto* world = input ? input->world : startup::command_world(engine);
+            if (creator::active() && !input) return creator::cancel(world, scope);
             if (!host::ordinary_active() && input && save::selected_id() == scope)
                 return {true, false, "The stock title is already available"};
             return host::return_ordinary(world, input, scope);
         }
         if (!input) return reject("The stock host title is unavailable");
+        if (action == NativeCommand::resident_host_creator_open && fields.count == 5)
+        {
+            const auto port = loopback_port(value[4]);
+            if (!stock_creator_slot(value[3]) || !port || save::selected_id() != scope || creator::active() ||
+                host::ordinary_active() || host::active() || silverfish::native_guest_join::active())
+                return reject("The stock Creator needs an idle title and private campaign scope");
+            return creator::begin_host(*input, scope, value[3], *port, silverfish::native_zone::creator_destination);
+        }
         if (action == NativeCommand::resident_host_resume && (fields.count == 6 || fields.count == 7))
         {
             const auto port = loopback_port(value[5]);
-            if (!stock_generation(value[3]) || !silverfish::world_path::package(value[4]) || !port)
+            if (creator::active() || !stock_generation(value[3]) || !silverfish::world_path::package(value[4]) || !port)
                 return reject("The stock host generation and map did not match");
             std::optional<double> carry;
             if (fields.count == 7)
@@ -1699,11 +1760,16 @@ namespace
         switch (action)
         {
             case NativeCommand::resident_host_select:
-                if (!host::ordinary_active() && !host::active() && !silverfish::native_guest_join::active())
+                if (!creator::active() && !host::ordinary_active() && !host::active() && !silverfish::native_guest_join::active())
                     return save::select_at_title(input->world, scope);
                 break;
             case NativeCommand::resident_host_release:
                 if (host::ordinary_active()) return host::finish_ordinary(*input, scope);
+                if (creator::active())
+                {
+                    const auto finished = creator::finish(*input, scope);
+                    if (!finished.accepted) return finished;
+                }
                 return save::release_at_title(input->world, input->controller, scope);
             default:
                 break;
@@ -2832,6 +2898,8 @@ namespace silverfish::local_bridge
             return native_host_resume::preserve_load(source, map, listen, pending || !host.empty());
         if (game_thread && native_host_resume::ordinary_active())
             return native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty());
+        if (game_thread && native_stock_creator::active())
+            return native_stock_creator::accept_load(source, map, listen, pending || !host.empty());
         {
             std::scoped_lock lock(mutex, status_mutex);
             if (native_resident_requested() != ResidentOwner::none)
@@ -2890,6 +2958,7 @@ namespace silverfish::local_bridge
         }
         if (native_dispatch_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(native_dispatch_hook);
         native_dispatch_hook = Hooks::ERROR_ID;
+        native_stock_creator::uninstall_hooks();
     }
 
     bool queue_input(std::string record)

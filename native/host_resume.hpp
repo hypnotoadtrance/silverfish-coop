@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+namespace silverfish::native_stock_creator { struct Observation; }
+
 namespace silverfish::native_host_resume
 {
     // Called only by the native command owner on the game thread.
@@ -35,11 +37,14 @@ namespace silverfish::native_host_resume
         std::optional<session_observation::Snapshot> connection;
         std::optional<native_save_scope::HostPreparation> restored;
         std::string_view diagnostic;
+        std::string_view creator_working_slot;
     };
 
     bool ordinary_active();
     native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
         std::string_view generation, std::string_view map, std::uint16_t port, std::optional<double> carry);
+    native_save_scope::TitleResult adopt_creator_host(RC::Unreal::UWorld* world,
+        const native_stock_creator::Observation& observed);
     bool accept_ordinary_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);
     // The snapshot and its engine pointers are borrowed for the synchronous game-thread caller.
     std::optional<OrdinaryObservation> observe_ordinary(RC::Unreal::UWorld* world,

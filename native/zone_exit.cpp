@@ -2007,6 +2007,68 @@ namespace silverfish::native_zone
         return map_package_status(RC::to_wstring(package)) == "world";
     }
 
+    std::optional<std::string> creator_destination(std::string_view target)
+    {
+        constexpr std::string_view editor = "/Game/Classes/Maps/CharacterSelect_Map_P";
+        if (!Unreal::IsInGameThreadRaw() || target.empty() || target == editor) return {};
+        if (world_path::package(target))
+            return cooked_campaign_world(target) ? std::optional{std::string{target}} : std::nullopt;
+        if (target.size() > 96 || !std::ranges::all_of(target, [](char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        })) return {};
+
+        auto* query = find<Unreal::UFunction>(STR("/Script/AssetRegistry.AssetRegistry:GetAssetsByPath"));
+        auto* registry = Unreal::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        auto* registry_class = find<Unreal::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl"));
+        auto* path = field<Unreal::FNameProperty>(query, STR("PackagePath"));
+        auto* out = field<Unreal::FArrayProperty>(query, STR("OutAssetData"));
+        auto* recursive = field<Unreal::FBoolProperty>(query, STR("bRecursive"));
+        auto* on_disk = field<Unreal::FBoolProperty>(query, STR("bIncludeOnlyOnDiskAssets"));
+        auto* found = query ? Unreal::CastField<Unreal::FBoolProperty>(query->GetReturnProperty()) : nullptr;
+        auto* row = out ? Unreal::CastField<Unreal::FStructProperty>(out->GetInner()) : nullptr;
+        auto* asset = find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.AssetData"));
+        auto* class_path = find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.TopLevelAssetPath"));
+        auto* name = field<Unreal::FNameProperty>(asset, STR("AssetName"));
+        auto* package = field<Unreal::FNameProperty>(asset, STR("PackageName"));
+        auto* type = field<Unreal::FStructProperty>(asset, STR("AssetClassPath"));
+        alignas(16) std::array<std::byte, 48> storage{};
+        if (!query || !registry || !registry_class || !registry->IsA(registry_class) || registry->IsUnreachable() ||
+            registry->HasAnyFlags(static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed)) ||
+            query->GetNumParms() != 5 || query->GetParmsSize() > storage.size() ||
+            !path || !out || !recursive || !on_disk || !found || !row || !asset || row->GetStruct().Get() != asset ||
+            !name || !package || !type || !class_path || type->GetStruct().Get() != class_path ||
+            type->GetSize() != sizeof(Unreal::FTopLevelAssetPath)) return {};
+
+        const auto expected = Unreal::FName{RC::to_wstring(target).c_str(), Unreal::FNAME_Find};
+        if (expected.IsNone()) return {};
+        *path->ContainerPtrToValuePtr<Unreal::FName>(storage.data()) = Unreal::FName{STR("/Game/Classes/Maps")};
+        recursive->SetPropertyValueInContainer(storage.data(), true);
+        on_disk->SetPropertyValueInContainer(storage.data(), true);
+        out->InitializeValue_InContainer(storage.data());
+        const auto destroy = [out](std::byte* buffer) { out->DestroyValue_InContainer(buffer); };
+        const std::unique_ptr<std::byte, decltype(destroy)> cleanup{storage.data(), destroy};
+        registry->ProcessEvent(query, storage.data());
+        if (!found->GetPropertyValueInContainer(storage.data())) return {};
+
+        Unreal::FScriptArrayHelper assets(out, out->ContainerPtrToValuePtr<void>(storage.data()));
+        const auto engine = Unreal::FName{STR("/Script/Engine")};
+        const auto world = Unreal::FName{STR("World")};
+        std::optional<std::string> destination;
+        for (int index = 0; index < assets.Num(); ++index)
+        {
+            const auto* data = assets.GetRawPtr(index);
+            if (*name->ContainerPtrToValuePtr<Unreal::FName>(data) != expected) continue;
+            const auto& asset_type = *type->ContainerPtrToValuePtr<Unreal::FTopLevelAssetPath>(data);
+            if (asset_type.GetPackageName() != engine || asset_type.GetAssetName() != world) continue;
+            auto candidate = RC::to_string(package->ContainerPtrToValuePtr<Unreal::FName>(data)->ToString());
+            if (!world_path::package(std::string_view{candidate}) || candidate == editor ||
+                candidate == "/Game/Classes/Maps/MainMenu_P") continue;
+            if (destination && *destination != candidate) return {};
+            destination = std::move(candidate);
+        }
+        return destination;
+    }
+
     bool visible_actor_level(Unreal::AActor* actor, Unreal::UWorld* world)
     {
         return active_exit_level(actor, world);

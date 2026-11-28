@@ -118,6 +118,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-return", "native-resident-guest-release",
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
+    "native-resident-host-creator-open", "native-resident-host-creator-fixture",
 }
 GUEST_UI_PROJECTION_BYTES = "native_guest_ui_projection_reply_bytes"
 GUEST_UI_MAX_BYTES = 20_000

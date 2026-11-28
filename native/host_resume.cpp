@@ -1,4 +1,5 @@
 #include "host_resume.hpp"
+#include "stock_creator.hpp"
 #include "fresh_clock.hpp"
 #include "host_travel.hpp"
 #include "listener_bind.hpp"
@@ -97,6 +98,8 @@ namespace
         bool load_seen{};
         std::optional<RestoredSummary> restored;
         std::string_view diagnostic;
+        std::string creator_working_slot;
+        U::FWeakObjectPtr creator_arrival_driver;
     };
     thread_local std::optional<OrdinaryHost> ordinary;
 
@@ -534,6 +537,39 @@ save::TitleResult resume::begin_ordinary(const title::Input& input, std::string_
     return {false, true, rollback.message};
 }
 
+save::TitleResult resume::adopt_creator_host(U::UWorld* world, const native_stock_creator::Observation& observed)
+{
+    if (!U::IsInGameThreadRaw() || ordinary || host || !world || !observed.port ||
+        observed.mode != save::CreatorMode::host || observed.stage != native_stock_creator::Stage::verified ||
+        !observed.connection || observed.connection->world != world || !observed.connection->driver ||
+        observed.connection->server_connection || observed.connection->pawns.empty() || observed.slot.empty())
+        return refused("The stock host creator has not adopted its private world");
+
+    const auto& connection = *observed.connection;
+    const auto roster = session::observe_host_roster(world, observed.map, connection.controller, connection.pawns.front().actor);
+    const auto phase = session::observe_phase({observed.map, true, true, false, true, true});
+    if (!roster.roster || roster.roster->driver != connection.driver || !phase ||
+        phase->phase != session::Phase::hosting || phase->scope.role != session::Role::host ||
+        phase->scope.expected_map != observed.map || phase->scope.listen_port != observed.port)
+        return refused("The authoritative stock host listener did not match");
+
+    OrdinaryHost adopted;
+    adopted.id = observed.scope;
+    adopted.map = observed.map;
+    adopted.port = observed.port;
+    adopted.source = world;
+    adopted.arrival_world = world;
+    adopted.stage = OrdinaryStage::hosting;
+    adopted.creator_working_slot = observed.slot;
+    adopted.creator_arrival_driver = connection.driver;
+    const auto anchor = native_stock_creator::complete_host_adoption(observed, *roster.roster);
+    if (!anchor) return refused("The private working save did not match the authoritative host pawn");
+    adopted.instance = anchor->instance;
+    adopted.save = anchor->save;
+    ordinary.emplace(std::move(adopted));
+    return {true, true, "the stock creator campaign was adopted"};
+}
+
 bool resume::accept_ordinary_load(U::UWorld* source, std::wstring_view map, bool listen, bool remote)
 {
     if (!ordinary || ordinary->stage == OrdinaryStage::hosting) return true;
@@ -600,6 +636,9 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             if (const auto& summary = ordinary->restored; summary && world == ordinary->arrival_world.Get())
                 result.restored.emplace(save::HostPreparation{ordinary->instance.Get(), ordinary->save.Get(),
                     summary->seed, summary->backpack_count, summary->equipment_count, summary->eather_remainder});
+            if (world == ordinary->arrival_world.Get() &&
+                result.connection->driver == ordinary->creator_arrival_driver.Get())
+                result.creator_working_slot = ordinary->creator_working_slot;
         }
         else if (result.map == title_map && current_stock_title(world, current)) hold_ordinary_title();
     }

@@ -74,6 +74,19 @@ namespace silverfish::native_save_scope
 
     TitleResult select_at_title(RC::Unreal::UWorld* world, std::string_view id);
     TitleResult release_at_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller, std::string_view id);
+    enum class CreatorMode { host, guest };
+    struct CreatorView
+    {
+        RC::Unreal::UObject *instance{}, *save{};
+    };
+    TitleResult prepare_creator_save(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        std::string_view id, std::string_view slot, CreatorMode mode);
+    std::optional<CreatorView> claim_creator_save(RC::Unreal::UWorld* source, std::string_view id);
+    std::optional<CreatorView> observe_creator_save(RC::Unreal::UWorld* world, std::string_view id);
+    bool creator_save_written(RC::Unreal::UWorld* world, std::string_view id, std::string_view level);
+    std::optional<CreatorView> adopt_creator_host_save(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        RC::Unreal::AActor* pawn, std::string_view id, std::string_view slot, const RC::Unreal::UObject* expected_save);
+    TitleResult restore_creator_save(RC::Unreal::UWorld* world, std::string_view id);
     GuestGenerationResult prepare_guest_start(RC::Unreal::UWorld* world, RC::Unreal::UObject* title_controller,
         std::string_view id, const GuestStart& start);
     // The selected route remains owned by the caller, including after a refused preparation.
