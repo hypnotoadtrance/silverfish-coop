@@ -18,6 +18,7 @@ CAMPAIGN = "native-detached-save-proof"
 HOST_RESULT = "native-host-detached-save-proof.json"
 GUEST_RESULT = "native-guest-detached-save-proof.json"
 HOST_TITLE_RESULT = "native-host-detached-save-title.json"
+HOST_STARTUP_ERROR = "native-host-detached-save-startup-error.json"
 SETTINGS = "native-host-detached-save-settings.json"
 STARTING_HEALTH = 83
 REJOIN_CHALLENGE = 173
@@ -192,34 +193,51 @@ async def observe_host(work, engine, host):
 async def run_host_plan(work, mailbox, saved, title_directory, host_plan):
     """Submit the same typed Load Game selection used by the resident title."""
     shared = workspace(work, "host")
-    title = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=title_directory)
-    assert_private_saved_tree(title.profile)
-    options = await message(shared / SETTINGS)
-    port = options["port"]
-    assert options == {"port": port, "campaign": CAMPAIGN} and type(port) is int and 1 <= port <= 65535
-    selection = Selection("host", host_settings=(CAMPAIGN, "127.0.0.1", str(port)), stock_resume=True)
-    returned = []
+    pid = os.getpid()
+    stage = "settings"
 
     async def title_ready():
-        await title.observe_title()
+        baseline = await title.observe_native_startup(command_baseline=True)
         frame = title.bridge.snapshot()
         assert _isolated_stock_title(frame, saved) and frame["save_scope"] is None, frame
         assert frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True
-        assert "native_guest_save_members" not in frame
+        assert type(baseline) is int and frame["sequence"] >= baseline
+        assert "native_guest_save_members" not in frame and title.bridge.local_bridge is None
         return frame["sequence"]
 
-    await title.observe_native_startup()
-    initial = await title_ready()
-    for label in ("first", "reopen"):
-        plan = host_plan.resolve_claim(selection)
-        await plan.start()
-        sequence = await title_ready()
-        assert sequence > (returned[-1] if returned else initial)
-        returned.append(sequence)
-        runtime.write_json(shared / HOST_TITLE_RESULT, {
-            "pid": title.pid, "phase": label, "initial": initial, "returns": returned,
-            "capture_reopened_without_relaunch": len(returned) == 2, "stock_title_scope_clear": True,
+    try:
+        options = await message(shared / SETTINGS)
+        port = options["port"]
+        assert options == {"port": port, "campaign": CAMPAIGN} and type(port) is int and 1 <= port <= 65535
+        private_port = runtime.spare_udp_port()
+        if private_port == port:
+            private_port = runtime.spare_udp_port()
+        assert 1 <= private_port <= 65535 and private_port != port
+        title = EmbeddedEngine(pid, mailbox, saved, private_port, session_directory=title_directory)
+        assert_private_saved_tree(title.profile)
+        selection = Selection("host", host_settings=(CAMPAIGN, "127.0.0.1", str(port)), stock_resume=True)
+        returned = []
+
+        stage = "initial_title"
+        initial = await title_ready()
+        for label in ("first", "reopen"):
+            stage = label + "_start"
+            plan = host_plan.resolve_claim(selection)
+            await plan.start()
+            stage = label + "_title_return"
+            sequence = await title_ready()
+            assert sequence > (returned[-1] if returned else initial)
+            returned.append(sequence)
+            runtime.write_json(shared / HOST_TITLE_RESULT, {
+                "pid": pid, "phase": label, "initial": initial, "returns": returned,
+                "capture_reopened_without_relaunch": len(returned) == 2, "stock_title_scope_clear": True,
+            })
+    except Exception as error:
+        runtime.write_json(shared / HOST_STARTUP_ERROR, {
+            "pid": pid, "stage": stage, "error_type": type(error).__name__,
+            "message": str(error)[:1024],
         })
+        raise
 
 
 async def verify_guest(title):
