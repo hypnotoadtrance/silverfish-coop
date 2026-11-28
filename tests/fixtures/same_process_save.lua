@@ -409,6 +409,9 @@ local function install_lifecycle_witness()
             local scope = selected()
             local result = table.pack(capture_host(world, controller, pawn, slot, map, typed_inventory))
             local receipt = result[1]
+            if not receipt then
+                print("[SilverfishCoop test] Native checkpoint refused: " .. tostring(result[2]))
+            end
             if scope and selected() == scope and type(receipt) == "table" and receipt.slot == slot
                 and receipt.map == map then
                 local slots = host_captures[scope] or {}

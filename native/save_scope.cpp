@@ -610,6 +610,14 @@ namespace
         return result;
     }
 
+    std::wstring attribute_path(std::wstring path)
+    {
+        // Save routing qualifies an absolute drive path through Unreal.
+        // Win32's extended syntax needs backslashes and also covers long profiles.
+        std::ranges::replace(path, L'/', L'\\');
+        return L"\\\\?\\" + path;
+    }
+
     bool invalid_slot(std::wstring_view value)
     {
         return value.empty() || value == L"." || value == L".." ||
@@ -778,7 +786,7 @@ namespace
         const auto lease = host_route(id);
         if (!lease) return {nullptr, "host_save_generation_route_unavailable"};
         const auto generation_name = RC::to_wstring(generation);
-        const auto filename = lease->directory + generation_name + L".sav";
+        const auto filename = attribute_path(lease->directory + generation_name + L".sav");
         const auto attributes = GetFileAttributesW(filename.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
             return {nullptr, "host_save_generation_load_failed"};
@@ -868,9 +876,10 @@ namespace
         return count >= 0 ? std::optional<bool>{count > 0} : std::nullopt;
     }
 
-    bool unused_generation(const std::wstring& path)
+    std::string_view generation_path_problem(const std::wstring& path)
     {
-        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return "host_save_capture_exists";
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? std::string_view{} : "host_save_capture_path_unavailable";
     }
 
     void route(U::UnrealScriptFunctionCallableContext& context, U::FStrProperty* property, bool directory)
@@ -1334,14 +1343,14 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
     const auto lease = capture_route(id, instance, stock, owner);
     if (!lease) return {{}, "host_save_capture_scope"};
 
-    const auto directory = lease->directory.substr(0, lease->directory.size() - 1);
+    const auto directory = attribute_path(lease->directory.substr(0, lease->directory.size() - 1));
     const auto folder = GetFileAttributesW(directory.c_str());
     if (folder == INVALID_FILE_ATTRIBUTES || !(folder & FILE_ATTRIBUTE_DIRECTORY) || (folder & FILE_ATTRIBUTE_REPARSE_POINT))
         return {{}, "host_save_capture_directory"};
     const auto slot = RC::to_wstring(generation);
-    const auto file = lease->directory + slot + L".sav";
+    const auto file = attribute_path(lease->directory + slot + L".sav");
     const auto scoped_slot = lease->prefix + slot;
-    if (!unused_generation(file)) return {{}, "host_save_capture_exists"};
+    if (const auto problem = generation_path_problem(file); !problem.empty()) return {{}, problem};
 
     const auto summary = host_summary(stock);
     if (!summary) return {{}, "host_save_capture_summary"};
@@ -1362,7 +1371,8 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
             capture_route(id, instance, stock, owner) == lease;
     };
     const CaptureSlot capture_slot{scoped_slot};
-    if (calls->already_saved(scoped_slot) || !unused_generation(file)) return {{}, "host_save_capture_exists"};
+    if (calls->already_saved(scoped_slot)) return {{}, "host_save_capture_stock_exists"};
+    if (const auto problem = generation_path_problem(file); !problem.empty()) return {{}, problem};
     if (!owns_save()) return {{}, "host_save_capture_scope_changed"};
 
     // Pass the qualified private slot to stock even if teardown runs during
