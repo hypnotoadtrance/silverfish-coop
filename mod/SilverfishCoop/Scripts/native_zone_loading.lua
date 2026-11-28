@@ -73,24 +73,33 @@ local function finish_loading(state, phase, checking_cover)
     end
 end
 
-local function remove(cover)
-    if not cover then return end
-    local widget = cover.widget
-    cover.widget, cover.shown = nil, false
-    if valid(widget) then pcall(function() widget:RemoveFromParent() end) end
+local function widget_in_world(cover, world)
+    if not valid(world) or cover.world ~= world:GetAddress() or not same(world, cover.widget_world) then return false end
+    local instance = world.OwningGameInstance
+    return valid(instance) and instance:GetAddress() == cover.instance
 end
 
-function loading.clear(destination)
+local function remove(cover, world)
+    if not cover then return end
+    local widget = cover.widget
+    local owned = widget_in_world(cover, world)
+    cover.widget, cover.widget_world, cover.world, cover.shown = nil, nil, nil, false
+    -- Unreal removes source-world widgets during travel. Only call the widget
+    -- when its owning world is still the live world supplied by the caller.
+    if owned and valid(widget) then pcall(function() widget:RemoveFromParent() end) end
+end
+
+function loading.clear(destination, world)
     if not current or destination and destination ~= current.destination then return false end
     local previous = current
     current = nil
-    remove(previous)
+    remove(previous, world)
     return true
 end
 
-local function active_cover()
+local function active_cover(world)
     if current and os.time() >= current.expires then
-        loading.clear()
+        loading.clear(nil, world)
     end
     return current
 end
@@ -100,8 +109,8 @@ local function mount(cover, world, controller)
     local instance = world.OwningGameInstance
     if not valid(instance) or instance:GetAddress() ~= cover.instance then return end
     local address = world:GetAddress()
-    if cover.world == address and valid(cover.widget) and cover.widget:IsInViewport() then return end
-    remove(cover)
+    if widget_in_world(cover, world) and valid(cover.widget) and cover.widget:IsInViewport() then return end
+    remove(cover, world)
     local api, class = StaticFindObject(widgets), asset(fade_class)
     if not valid(api) or not valid(class) then return end
     if not valid(controller) or not controller:IsLocalController() or not same(controller:GetWorld(), world) then
@@ -115,11 +124,11 @@ local function mount(cover, world, controller)
     -- A world-context widget can cover the viewport during that interval.
     local widget = api:Create(world, class, controller)
     if not valid(widget) or not valid(widget.Image_0) then return end
-    cover.widget, cover.world = widget, address
+    cover.widget, cover.widget_world, cover.world = widget, world, address
     widget:SetVisibility(3)
     widget:AddToViewport(15000)
     if not widget:IsInViewport() then
-        remove(cover)
+        remove(cover, world)
         return
     end
     if cover.opaque_start or cover.animated or cover.source ~= address then
@@ -135,8 +144,12 @@ end
 local function register_load_hook()
     if load_hook_registered or type(RegisterLoadMapPostHook) ~= "function" then return end
     load_hook_registered = pcall(RegisterLoadMapPostHook, function(_, loaded)
-        local cover = active_cover()
-        if cover then pcall(function() mount(cover, loaded:get()) end) end
+        if not current then return end
+        pcall(function()
+            local world = loaded:get()
+            local cover = active_cover(world)
+            if cover then mount(cover, world) end
+        end)
     end)
 end
 
@@ -154,18 +167,19 @@ local function play_cue(cover, world)
 end
 
 function loading.refresh(get_world)
-    local cover = active_cover()
-    if not cover then return end
-    mount(cover, get_world())
+    if not current then return end
+    local world = get_world()
+    local cover = active_cover(world)
+    if cover then mount(cover, world) end
 end
 
 function loading.sync(state, phase)
-    local cover = active_cover()
+    local cover = active_cover(state.world)
     local checking_cover = cover and cover.seat == "guest" and state.map == cover.destination
     local ready = finish_loading(state, phase, checking_cover)
     if not cover then return end
     if checking_cover and ready then
-        loading.clear(cover.destination)
+        loading.clear(cover.destination, state.world)
         return
     end
     if not valid(state.world) then return end
@@ -177,13 +191,13 @@ function loading.begin(state, phase, destination)
     local seat = seats[phase]
     if not seat or not world_path.leaf(destination)
         or not valid(state.world) then return false end
-    local previous = active_cover()
+    local previous = active_cover(state.world)
     if previous and previous.destination == destination and previous.seat == seat then
         pcall(loading.sync, state, phase)
         return true
     end
     if not valid(state.world.OwningGameInstance) then return false end
-    loading.clear()
+    loading.clear(nil, state.world)
     current = {destination = destination, seat = seat, expires = os.time() + 45,
         opaque_start = seat == "guest" and (phase == "ready" or phase == "leaving"),
         source = state.world:GetAddress(), instance = state.world.OwningGameInstance:GetAddress()}

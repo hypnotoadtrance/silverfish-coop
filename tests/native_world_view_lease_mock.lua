@@ -100,4 +100,16 @@ assert(components() and native_checks == 2, "Native refusal allows an equivalent
 day.DLight_Sun = object(15)
 assert(not components() and native_checks == 3, "A replaced light must invalidate a refused native lease")
 
-print("Weather lease verifies role, current scope, clock fallback, component fallback, and expiration.")
+local fresh_world, dropped_effects = object(16), 0
+local function clear_effects(current_world)
+    assert(current_world == fresh_world)
+    dropped_effects = dropped_effects + 1
+end
+upvalue(view.clear, "lightning_guest").clear = clear_effects
+upvalue(view.clear, "ambience_guest").clear = clear_effects
+upvalue(view.clear, "weather_view").destroy_rain = function() error("The old world was destroyed") end
+day.GetWorld = function() error("A source actor must not be opened after travel") end
+assert(view.clear(fresh_world) and dropped_effects == 2 and upvalue(view.status, "lease") == nil,
+    "A different live world must drop the stale lease without opening source actors or components")
+
+print("Weather lease verifies role, current scope, clock fallback, component fallback, expiration, and safe travel cleanup.")

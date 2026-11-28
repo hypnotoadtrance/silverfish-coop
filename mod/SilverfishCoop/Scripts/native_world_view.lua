@@ -398,12 +398,16 @@ local function components_current(current)
         and same(current.light:GetAttachParent(), current.sun) and same(current.sun:GetAttachParent(), current.north)
 end
 
-function view.clear()
-    lightning_guest.clear()
-    ambience_guest.clear()
+function view.clear(world)
+    lightning_guest.clear(world)
+    ambience_guest.clear(world)
+    if local_lightning_gate and same(local_lightning_gate.world, world) then
+        weather_view.gate_local_lightning(nil, local_lightning_gate)
+    end
+    lightning_context, local_lightning_gate = nil, nil
     local previous = lease
     lease = nil
-    if not previous then return true end
+    if not previous or not same(previous.context.world, world) then return true end
     local current = previous.context
     local rain_ok, rain_failure = pcall(weather_view.destroy_rain, previous.rain)
     local stock_rain_ok, stock_rain_failure = pcall(weather_view.restore_local_rain, current, previous.local_rain)
@@ -467,7 +471,7 @@ function view.sync(state, phase)
     pcall(lightning_host.sync, state, phase)
     if not lease then return true end
     local ok, current = pcall(lease_current, state, phase)
-    if not ok or not current then return view.clear() end
+    if not ok or not current then return view.clear(state.world) end
     ambience_guest.sync(lease.context, lease.frame.epoch)
     return true
 end
@@ -566,7 +570,7 @@ function view.apply(state, phase, frame)
         return actual
     end)
     if not ok then
-        local restored = view.clear()
+        local restored = view.clear(current.world)
         error(restored and report or "native_world_projection_restore_unverified", 0)
     end
     lease.status_report, lease.status_recheck = report, now + status_recheck_seconds
@@ -628,6 +632,7 @@ function view.sync_lightning(state, phase)
         current = ok and scope or nil
     end
     lightning_context = current
+    if local_lightning_gate and not same(local_lightning_gate.world, state.world) then local_lightning_gate = nil end
     local_lightning_gate = weather_view.gate_local_lightning(current, local_lightning_gate)
 end
 

@@ -5830,9 +5830,8 @@ class Client:
         if state.get("state") != "ready" or cover is not None:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
-                if cover is not None and state.get("native_zone_loading_cover") != cover:
-                    source = (state["map"],) if state.get("state") == "disconnected" and state.get("map") != MENU else ()
-                    await self.bridge.command("native-zone-loading-start", cover, *source)
+                presentation = (cover,) if cover is not None else ()
+                await self.bridge.command("native-guest-return-presentation", scope, *presentation)
                 arguments = ("covered",) if cover is not None else ()
                 left = await self.bridge.command("native-resident-guest-return", scope, *arguments)
             else:

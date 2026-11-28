@@ -376,6 +376,7 @@ class EmbeddedEngine:
                 assert_private_saved_tree(self._saved_directory.parent)
                 resident_guest = getattr(self.bridge, "resident_guest_lifecycle", False) and self._save_scope is not None
                 if resident_guest:
+                    await self.bridge.command("native-guest-return-presentation", self._save_scope, timeout=timeout)
                     status = await self.bridge.command("native-resident-guest-return", self._save_scope, timeout=timeout)
                 else:
                     status = await self.bridge.command("leave", timeout=timeout)

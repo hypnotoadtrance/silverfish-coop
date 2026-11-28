@@ -94,10 +94,10 @@ local function clear_projection(entry)
     entry.particle_attempts, entry.sound_attempts = nil, nil
 end
 
-function ambience.clear()
+function ambience.clear(world)
     local previous = active
     active = nil
-    if not previous then return end
+    if not previous or not same(previous.scope.world, world) then return end
     pcall(clear_projection, previous)
     pcall(restore_stock, previous.stock)
 end
@@ -214,7 +214,7 @@ function ambience.apply(scope, epoch, report)
     local profile = profiles[report.variant or ""]
     if not valid_report(report, profile) then error("guest_weather_ambience_payload_unavailable", 0) end
     if not current(active, scope, epoch) then
-        ambience.clear()
+        ambience.clear(scope.world)
         active = {scope = scope, epoch = epoch}
     end
     local previous = active.report
@@ -238,7 +238,7 @@ end
 function ambience.sync(scope, epoch)
     if not active then return end
     if not current(active, scope, epoch) or scope.statics:GetRealTimeSeconds(scope.world) >= active.expires then
-        ambience.clear()
+        ambience.clear(scope and scope.world)
     else
         pcall(suppress_stock, active)
     end

@@ -115,7 +115,7 @@ function scope.begin_resident_guest(state, phase, port, session, visit, map, see
     local accepted, reason = begin(state.world, state.controller, guest.save, active.id, session, visit, map, port,
         guest.world_start ~= nil)
     if accepted ~= true then error(reason or "The native co-op guest join was refused", 0) end
-    guest.resident = true
+    guest.resident, guest.map = true, map
 end
 
 function scope.return_resident_guest(state)
@@ -136,9 +136,7 @@ function scope.observe_resident_lifecycle(receipt)
     if kind == "selected" then
         active = active or {id = id, native = true}
     elseif kind == "released" then
-        local guest = active and active.guest
         active = nil
-        return guest and guest.resident and not guest.return_observed
     elseif kind == "joined" then
         if not active or not valid(receipt.instance) or not valid(receipt.save) then
             error("The observed co-op guest save was unavailable", 0)
@@ -148,17 +146,32 @@ function scope.observe_resident_lifecycle(receipt)
             error("The isolated co-op guest view changed identity", 0)
         end
         guest = guest or {instance = receipt.instance, save = receipt.save, slot = "SFCoopGuest_" .. id}
-        guest.resident, guest.return_observed = true, nil
+        guest.resident, guest.map = true, receipt.map
         guest.world_start = receipt.seed ~= nil and {session = receipt.session, visit = receipt.visit, map = receipt.map,
             seed = receipt.seed, milliseconds = receipt.milliseconds, static_seed = receipt.static_seed} or nil
         active.guest = guest
-    elseif kind == "returning" then
-        local guest = active and active.guest
-        if not guest or not guest.resident then error("The returning co-op guest save was unavailable", 0) end
-        guest.return_observed = true
-    else
+    elseif kind ~= "returning" then
         error("Unknown co-op guest lifecycle observation", 0)
     end
+end
+
+function scope.resident_return_presentation(state, id, at_title)
+    if type(id) ~= "string" or #id ~= 32 or not id:match("^[a-f0-9]+$") or not id:find("[1-9a-f]") then return end
+    local selected = scope.selected()
+    if not active then
+        if at_title and (not selected or selected == id) then return "empty" end
+        return
+    end
+    if not active.native or active.id ~= id or selected ~= id then return end
+    local guest = active.guest
+    if not guest then
+        if at_title then return "empty" end
+        return
+    end
+    if not guest.resident or not valid(guest.save) or not valid(state.world)
+        or not same(state.world.OwningGameInstance, guest.instance) then return end
+    if at_title then return "title" end
+    if state.map == guest.map then return "world" end
 end
 
 function scope.resident_guest_at_title(state)

@@ -46,8 +46,10 @@ local function finish(entry)
     if valid(entry.audio) then pcall(entry.audio.Stop, entry.audio) end
 end
 
-function lightning.clear()
-    for _, entry in ipairs(active) do finish(entry) end
+function lightning.clear(world)
+    for _, entry in ipairs(active) do
+        if same(entry.world, world) then finish(entry) end
+    end
     active = {}
 end
 
@@ -129,13 +131,15 @@ end
 
 function lightning.animate(world)
     if #active == 0 then return end
-    if not valid(world) then lightning.clear(); return end
+    if not valid(world) then lightning.clear(nil); return end
     local api = StaticFindObject(statics_path)
-    if not valid(api) then lightning.clear(); return end
+    if not valid(api) then lightning.clear(world); return end
     local now = api:GetRealTimeSeconds(world)
     for index = #active, 1, -1 do
         local entry = active[index]
-        if not same(entry.world, world) or now >= entry.until_time or not valid(entry.pawn) then
+        if not same(entry.world, world) then
+            table.remove(active, index)
+        elseif now >= entry.until_time or not valid(entry.pawn) then
             finish(entry)
             table.remove(active, index)
         elseif entry.light and now >= entry.flash_until then

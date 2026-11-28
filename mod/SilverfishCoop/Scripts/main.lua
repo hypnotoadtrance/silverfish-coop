@@ -641,7 +641,7 @@ local function restore_pawn(fields, state, current_phase)
     return "pawn restored"
 end
 
-function status_publication.clear_session_presentation(command, argument)
+function status_publication.clear_session_presentation(command, argument, world)
     local joining, leaving_session = command == "join", command == "leave"
     local departing = leaving_session or command == "travel"
     local changing = departing or joining
@@ -680,7 +680,7 @@ function status_publication.clear_session_presentation(command, argument)
         native_host_stack_drop.clear()
     end
     if joining or leaving_session then
-        native_world_view.clear()
+        native_world_view.clear(world)
         native_inventory_view.clear()
         native_stash_view.clear()
         native_bag_projection.clear()
@@ -702,7 +702,11 @@ end
 function status_publication.clear_guest_departure(state, current_phase, destination, keep_cover)
     native_death.clear_client()
     if not keep_cover then
-        if destination then native_zone_loading.begin(state, current_phase, destination) else native_zone_loading.clear() end
+        if destination then
+            native_zone_loading.begin(state, current_phase, destination)
+        else
+            native_zone_loading.clear(nil, state.world)
+        end
     end
     native_anomaly_fields.guest(false)
     native_loot_actions.release_pending()
@@ -719,17 +723,15 @@ function status_publication.clear_released_scope(context)
 end
 
 function status_publication.apply_resident_lifecycle(receipt)
-    local needs_guest_cleanup = native_save_scope.observe_resident_lifecycle(receipt)
+    native_save_scope.observe_resident_lifecycle(receipt)
     if receipt.kind == "joined" then
         role, leaving, was_connected = "client", false, false
-        status_publication.clear_session_presentation("join")
+        status_publication.clear_session_presentation("join", nil, current_world())
         native_death.clear_client()
         native_death.admit_client(receipt.session, receipt.visit, receipt.map)
         native_anomaly_fields.guest(true)
-    elseif receipt.kind == "returning" or needs_guest_cleanup then
-        if receipt.kind == "returning" then leaving = true end
-        status_publication.clear_session_presentation("leave")
-        status_publication.clear_guest_departure(nil, nil, nil, receipt.covered == true)
+    elseif receipt.kind == "returning" then
+        leaving = true
     end
     if receipt.kind == "released" then status_publication.clear_released_scope() end
 end
@@ -757,6 +759,34 @@ end
 local function run_command(fields, state, current_phase)
     local command = fields[2]
     local argument = fields[3]
+
+    if command == "native-guest-return-presentation" then
+        local destination = fields[4]
+        if not resident_title or role == "host" or (#fields ~= 3 and #fields ~= 4)
+            or (destination and not supported_map(destination)) then
+            error("Expected a scoped co-op guest return presentation", 0)
+        end
+        local at_title = state.map == main_menu and not state.listening and state.server == false
+            and not state.local_pawn and valid(state.world)
+            and state.world:GetFullName() == "World " .. main_menu .. ".MainMenu_P"
+        local source = native_save_scope.resident_return_presentation(state, argument, at_title)
+        if source == "world" and role == "client" then
+            status_publication.clear_session_presentation("leave", nil, state.world)
+            status_publication.clear_guest_departure(state, current_phase, destination, false)
+        elseif source == "title" then
+            -- An ejection may already have retired the playable world. Only
+            -- handle the cover and clear weather caches qualified by this title.
+            native_world_view.clear(state.world)
+            if destination then
+                native_zone_loading.begin(state, "ready", destination)
+            else
+                native_zone_loading.clear(nil, state.world)
+            end
+        elseif source ~= "empty" then
+            error("The guest return presentation did not match its save scope", 0)
+        end
+        return "guest return presentation prepared"
+    end
 
     if command == "native-save-scope-select" or command == "native-save-scope-release" then
         local context = native_title_entry.probe(state, current_phase)
@@ -845,7 +875,7 @@ local function run_command(fields, state, current_phase)
         and not native_host_dig_live.capture_allowed(state, current_phase) then
         error("stock_live_dig_checkpoint_pending", 0)
     end
-    status_publication.clear_session_presentation(command, argument)
+    status_publication.clear_session_presentation(command, argument, state.world)
     if command == "native-fresh-campaign-prepare" then
         if not authored_routes or role ~= "idle" or (#fields ~= 5 and #fields ~= 6) then
             error("The stock start preset requires a fresh authored co-op campaign", 0)
@@ -1288,7 +1318,7 @@ local function run_command(fields, state, current_phase)
         end
         if command == "native-zone-loading-clear" then
             if source then error("Expected a destination for transition cleanup", 0) end
-            native_zone_loading.clear(argument)
+            native_zone_loading.clear(argument, state.world)
             return "zone transition presentation cleared"
         end
         local disconnected_source = source and current_phase == "disconnected"
@@ -2099,6 +2129,19 @@ local function tick(fields, pending, periodic, fast_only)
     end
     local state, current_phase = observe_session()
     if not state then return end
+    if fields and fields[2] == "native-guest-return-presentation" then
+        if pending then
+            if not SilverfishClaimLocalBridgeCommand(pending.ticket) then return true end
+            pending.dispatched = true
+        else
+            seen_commands[fields[1]] = true
+        end
+        local accepted, message = pcall(run_command, fields, state, current_phase)
+        acknowledged_id = fields[1]
+        acknowledged_result, acknowledged_message = accepted and "accepted" or "error", message
+        write_status(state, current_phase, nil, fields, pending)
+        return true
+    end
     if fields and pending and status_publication.prop_carry_actions[fields[2]] == current_phase then
         if not SilverfishClaimLocalBridgeCommand(pending.ticket) then return true end
         pending.dispatched = true
