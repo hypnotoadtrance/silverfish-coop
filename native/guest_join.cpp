@@ -259,9 +259,13 @@ std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
 
     if (guest->stage == Stage::connected && guest->world.Get() == world)
     {
-        auto connection = observe(world, true);
-        if (connection && guest_view_matches(world) && connection->pawns.front().save == guest->save.Get())
+        // The all-pawn census hides shared save references. Verify the possessed pawn's private save directly.
+        auto connection = observe(world, false);
+        census::Pawn local;
+        if (connection && guest_view_matches(world) &&
+            census::read_pawn(world, connection->pawns.front().actor, true, local) && local.save == guest->save.Get())
         {
+            connection->pawns.front().health = local.health;
             result.phase = census::Phase::connected;
             result.clients = connection->clients;
             result.server = true;
@@ -270,6 +274,7 @@ std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
             census::observe_phase({result.map, true, true, true, true, true});
             return result;
         }
+        result.diagnostic = "The scoped native guest connection or pawn save is unavailable";
     }
 
     if (guest->stage != Stage::joining)

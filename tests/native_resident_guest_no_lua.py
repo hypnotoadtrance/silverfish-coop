@@ -68,7 +68,14 @@ async def verify(title, progress):
 
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
-        await client.open_game_link(timeout=20, renew_endpoint=renew)
+        try:
+            await client.open_game_link(timeout=20, renew_endpoint=renew)
+        except TimeoutError:
+            bridge = client.bridge
+            progress["received_status"] = (bridge.local_bridge.read_status() or "")[:4096]
+            progress["game_packets"] = [client.transport.game_packets_sent, client.transport.game_packets_received]
+            progress["commands"] = commands
+            raise
         frame = client.last_game
         local = frame.get("pawns", {}).get("local", {}).get("name")
         start = frame.get(native_guest_clock.WORLD_START, {})
