@@ -5,6 +5,8 @@ local controls = require("native_menu_controls")
 local resident = os.getenv("SILVERFISH_COOP_RESIDENT_TITLE") == "1"
 local installed = os.getenv("SILVERFISH_COOP_INSTALLED_TITLE") == "1"
 local direct_join = os.getenv("SILVERFISH_COOP_TITLE_DIRECT_JOIN") == "1"
+local native_forms = resident and installed and os.getenv("SILVERFISH_COOP_UNIFIED_TITLE") == "1"
+    and os.getenv("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1"
 
 local actions = {
     ["host"] = {host = true}, ["join"] = {join = true}, ["host,join"] = {host = true, join = true},
@@ -1207,7 +1209,7 @@ dispatch = function(action)
 end
 
 function panel.sync(state, phase)
-    if os.getenv("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1" then return end
+    if native_forms then return end
     current = nil
     if not session_path then return end
     for path, retry in pairs(steam_cancel_retries) do
@@ -1326,7 +1328,7 @@ function panel.rows(state, phase, status_row)
 end
 
 function panel.start(bridge)
-    if os.getenv("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1" then return end
+    if native_forms then return end
     if loop or type(bridge) ~= "string" or bridge == "" then return end
     bridge_path = bridge
     session_path = bridge .. "/title-handoff-session.tsv"

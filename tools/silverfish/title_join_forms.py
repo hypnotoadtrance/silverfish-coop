@@ -91,9 +91,9 @@ class JoinForms:
                               note="This Steam invitation is no longer available.", focus="back")
         return await self._connect()
 
-    async def close(self) -> None:
+    async def close(self, *, discard_selection=False) -> None:
         try:
-            if not self._transferred:
+            if discard_selection or not self._transferred:
                 await self._cancel_steam_route()
         finally:
             self._offer = self._action = self._page = None

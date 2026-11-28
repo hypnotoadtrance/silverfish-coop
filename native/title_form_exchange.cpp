@@ -124,7 +124,8 @@ namespace
 bool forms::enabled()
 {
     wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"SILVERFISH_COOP_NATIVE_TITLE_FORMS", value, 2) == 1 && value[0] == L'1';
+    return GetEnvironmentVariableW(L"SILVERFISH_COOP_NATIVE_TITLE_FORMS", value, 2) == 1 && value[0] == L'1' &&
+        GetEnvironmentVariableW(L"SILVERFISH_COOP_UNIFIED_TITLE", value, 2) == 1 && value[0] == L'1';
 }
 
 void forms::mount()

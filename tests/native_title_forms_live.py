@@ -8,6 +8,7 @@ from tools.silverfish import native_title_entry, runtime
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
 from tools.silverfish.local_bridge import LocalBridge
 from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
+from tools.silverfish.steam_transport import PublicLobby, SteamRoute
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
 from tools.silverfish.title_host_forms import HostForms
@@ -18,6 +19,8 @@ from tools.silverfish.title_session import SessionPlan, TitleSession
 CHARACTER = "0be6c472-da34-4420-9370-d09f159cf93e"
 CAMPAIGN = "29b8bc6c-8130-4746-bb33-5169c586abb0"
 DRAFT = "74e90140f83e451b8c877688740c8a23"
+STEAM_DRAFT = "f9a8352efd6a4b9cab86c753a7092371"
+FINGERPRINT = "a" * 64
 
 
 class Catalog:
@@ -33,9 +36,41 @@ class Catalog:
 
     async def connect_native(self, generation, address, port, password, fingerprint):
         assert generation == self.generation
-        assert (address, port, password, fingerprint) == ("127.0.0.1", "31959", "", None)
-        self.requests.append((address, port))
-        return NativeJoinCatalog(DRAFT, ((CHARACTER, "Guest Example"),), "Fixture Steam User", None)
+        assert address == "127.0.0.1" and password == ""
+        assert (port, fingerprint) in (("31959", None), ("31960", FINGERPRINT))
+        self.requests.append((address, port, fingerprint is not None))
+        draft = STEAM_DRAFT if fingerprint else DRAFT
+        return NativeJoinCatalog(draft, ((CHARACTER, "Guest Example"),), "Fixture Steam User", None)
+
+
+class Steam:
+    def __init__(self):
+        self.invited = False
+        self.route = None
+        self.cancelled = []
+
+    def poll_invite(self):
+        return self.invited
+
+    async def public_lobbies(self):
+        return (PublicLobby(11, "Fixture Public Host", "fixture-build", True),
+                PublicLobby(12, "Other Build", "other-build", False))
+
+    async def open_lobby(self, lobby):
+        assert lobby == 11 and self.route is None
+        self.route = SteamRoute(lobby, 99, "127.0.0.1", 31960, FINGERPRINT)
+        return self.route
+
+    async def take_invite(self):
+        assert self.invited and self.route is None
+        self.invited = False
+        self.route = SteamRoute(13, 99, "127.0.0.1", 31960, FINGERPRINT)
+        return self.route
+
+    async def cancel_title_route(self, route):
+        assert self.route is route
+        self.cancelled.append(route.lobby)
+        self.route = None
 
 
 async def verify(engine, progress):
@@ -77,8 +112,9 @@ async def verify(engine, progress):
             assert claim.direct_password == "fixture-only-password"
             requests.append({"role": "host", "campaign": claim.host_settings[0], "creator": True, "password_transferred": True})
         else:
-            assert claim.join_settings == (DRAFT, "", CHARACTER)
-            requests.append({"role": "join", "character_selected": True})
+            draft, profile, character = claim.join_settings
+            assert draft in {DRAFT, STEAM_DRAFT} and profile == "" and character == CHARACTER
+            requests.append({"role": "join", "character_selected": True, "steam": draft == STEAM_DRAFT})
         # The proof stops at the real resident plan boundary. No test starts a network session.
         raise ValueError("The fixture validated the title choice")
 
@@ -89,16 +125,17 @@ async def verify(engine, progress):
     defaults = HostDefaults("FixtureCampaign", "127.0.0.1", 7777)
     host = HostForms(defaults, lambda: tuple(campaigns), manage)
     catalogue = Catalog()
+    steam = Steam()
     wire = NativeTitleFormWire.connect(boot.image)
     assert wire is not None and wire.lease
-    forms = NativeTitleForms(wire, engine.read_native_title, saved, host=host, settings=catalogue)
+    forms = NativeTitleForms(wire, engine.read_native_title, saved, host=host, settings=catalogue, steam=steam)
     owner = TitleSession(bridge, {"host": dummy, "join": dummy}, title_saved_directory=saved,
                          on_title_ready=ready.set, resident=True, host_defaults=defaults, native_forms=forms)
     task = asyncio.create_task(owner.run())
     lane = None
     visited = []
 
-    async def wait_menu(page, *, keys=(), focus=None):
+    async def wait_menu(page, *, keys=(), focus=None, after=0):
         current = None
         try:
             async with asyncio.timeout(12):
@@ -107,7 +144,7 @@ async def verify(engine, progress):
                         await task
                         raise AssertionError("The native title supervisor exited")
                     raw = engine.read_native_title()
-                    if raw:
+                    if raw and raw[0] > after and wire.action(wire.lease) is None:
                         frame = native_title_entry.parse_native_startup(*raw)
                         current = frame.get(native_title_entry.MENU_KEY)
                         if (current and current.get("name", current["page"]) == page
@@ -128,15 +165,16 @@ async def verify(engine, progress):
             operation, key, frame["ack"]["message"])
 
     async def click(key, page, **options):
+        raw = engine.read_native_title()
         await command("click", key)
-        return await wait_menu(page, **options)
+        return await wait_menu(page, after=raw[0] if raw else 0, **options)
 
     try:
         await asyncio.wait_for(ready.wait(), 15)
         lane = LocalBridge.connect_native_title(boot.image)
         assert lane is not None
         await wait_menu("modes", focus="singleplayer")
-        await click("multiplayer", "multiplayer", keys=("host", "join", "modes"))
+        await click("multiplayer", "multiplayer", keys=("host", "join", "steam-public", "modes"))
 
         progress["step"] = "manage"
         await click("host", "host-menu", keys=("manage",))
@@ -176,7 +214,22 @@ async def verify(engine, progress):
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer", keys=("host", "join"))
         assert requests and requests[-1]["role"] == "join" and len(requests) == 2, requests
-        assert catalogue.requests == [("127.0.0.1", "31959")]
+        assert catalogue.requests == [("127.0.0.1", "31959", False)]
+
+        progress["step"] = "steam"
+        await click("steam-public", "join-steam-public", keys=("lobby-11", "lobby-12"))
+        await click("lobby-12", "join-steam-public", keys=("lobby-11",))
+        assert steam.route is None
+        await click("lobby-11", "join-catalogue", keys=("character-" + CHARACTER,))
+        await click("back", "join-steam-public")
+        await click("back", "multiplayer", keys=("steam-public",))
+        assert steam.cancelled == [11]
+        steam.invited = True
+        await wait_menu("join-catalogue", keys=("character-" + CHARACTER,))
+        await click("character-" + CHARACTER, "join-confirm")
+        await click("confirm", "multiplayer", keys=("steam-public",))
+        assert requests[-1]["steam"] is True and steam.cancelled == [11, 13]
+        assert catalogue.requests[-2:] == [("127.0.0.1", "31960", True)] * 2
 
         progress["step"] = "singleplayer"
         await click("modes", "modes")
@@ -190,6 +243,7 @@ async def verify(engine, progress):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
+            "mock_public_and_invite": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True, "copied_saves_unchanged": True}
 
 

@@ -168,7 +168,7 @@ class NativeTitleForms:
         if self._host is not None:
             await self._host.close()
         if self._join is not None:
-            await self._join.close()
+            await self._join.close(discard_selection=True)
             self._settings.disarm_native()
 
     async def close(self):
