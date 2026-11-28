@@ -57,6 +57,15 @@ def pawn_matches(area, pawn):
     return named_actor(area, pawn, "Player_FP_C")
 
 
+def resident_scope(value, area):
+    fields = value.split("@") if isinstance(value, str) else ()
+    if len(fields) == 4 and all(party.REQUEST_ID.fullmatch(token) and token != "0" * 32 for token in fields[:3]):
+        pawn = fields[3]
+        if len(pawn.encode("utf-8")) <= 512 and pawn_matches(area, pawn):
+            return tuple(fields)
+    return None
+
+
 def parse(fields, phase, area):
     if (len(fields) not in {8, 9} or phase not in {"hosting", "connected"}
             or (len(fields) == 9 and (phase != "connected" or fields[8] != "moving"))):
@@ -113,7 +122,13 @@ def parse_frame_reply(raw: str, request: tuple[str, ...]) -> dict:
     readers = {ROW: (KEY, parse), ERROR_ROW: (ERROR_KEY, parse_projection_error), PHYSICS_ROW: (PHYSICS, parse_physics)}
     observed = {KEY: {}, ERROR_KEY: {}, PHYSICS: {}}
     try:
-        expected = {identity: item_class for identity, item_class, _ in (value.split("|", 2) for value in request[4:])}
+        requested = request[4:]
+        if requested and "|" not in requested[0]:
+            metadata = resident_scope(requested[0], area)
+            if phase != "connected" or not metadata or metadata[3] != pawn:
+                raise ValueError("Unexpected resident stock world loot seat")
+            requested = requested[1:]
+        expected = {identity: item_class for identity, item_class, _ in (value.split("|", 2) for value in requested)}
         for line in rows[1:]:
             key, read = readers[line[0]]
             item = read(line, phase, area)
@@ -409,7 +424,7 @@ class Projection:
 
     async def sync(self, bridge, game, rolls, generation, zone, *, active, enemy_frame=None, enemy_rolls=None,
                    player_drops=None, stock_enemy_drops=None, mushroom_frame=None, enemy_motion=None, carried=None,
-                   quest_package=None, preview_visit=None, timing=None):
+                   quest_package=None, preview_visit=None, timing=None, resident=None):
         phase = game.get("state")
         if phase not in {"hosting", "connected"} or not isinstance(zone, str):
             self.previous = None
@@ -421,6 +436,11 @@ class Projection:
             self._drop_previews.clear()
             return game
         area = game.get("map")
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        if resident is not None:
+            metadata = resident_scope(resident, area)
+            if phase != "connected" or not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
+                return game
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
             self.retired.clear()
@@ -460,20 +480,23 @@ class Projection:
             return "|".join((identity, item.class_path, *mode, *pose, str(item.stack_count)))
 
         args = tuple(encode(identity, item) for identity, item in sorted(self.items.items()))
-        seat = (phase, area, game.get("pawns", {}).get("local", {}).get("name"))
-        signature = (epoch, seat, args)
+        seat = (phase, area, pawn)
+        signature = (epoch, seat, args if resident is None else (resident, *args))
         if not args and not game.get(KEY) and self.previous in (None, signature):
             return game
         if signature == self.previous and now < self.next_sync:
             return game
         self.next_sync = now + .65
         self.previous = signature
+        request = (area, epoch, *args) if resident is None else (area, epoch, resident, *args)
         if timing is None:
-            snapshot = await bridge.command(FRAME, area, epoch, *args, timeout=3)
+            snapshot = await bridge.command(FRAME, *request, timeout=3)
         else:
             timing["crate_items"] = [identity for identity, item in self.items.items() if item.claim_action == CRATE_CLAIM]
             timing["worker_frame_ready_us"] = time.monotonic_ns() // 1000
-            snapshot = await bridge.command(FRAME, area, epoch, *args, timeout=3, timing=timing)
+            snapshot = await bridge.command(FRAME, *request, timeout=3, timing=timing)
+        if resident is not None and FRAME_REPLY not in snapshot:
+            raise RuntimeError("The stock world loot reply did not verify the resident guest")
         if FRAME_REPLY in snapshot:
             if snapshot[FRAME_REPLY] != seat:
                 raise RuntimeError("The stock world loot reply belonged to a different game seat")
@@ -526,16 +549,20 @@ class Projection:
             return snapshot
         return {**game, KEY: {key: item for key, item in game.get(KEY, {}).items() if key != identity}}
 
-    async def retire_claim(self, bridge, game, target):
+    async def retire_claim(self, bridge, game, target, *, resident=None):
         epoch, identity = target[:2]
         if epoch != self.epoch:
             return game
-        self._remember_retirement(identity)
-        snapshot = await bridge.command(RETIRE, epoch, identity, timeout=3)
+        if resident is None:
+            self._remember_retirement(identity)
+        args = (epoch, identity) if resident is None else (epoch, identity, game["map"], resident)
+        snapshot = await bridge.command(RETIRE, *args, timeout=3)
         if "state" not in snapshot and snapshot.get("ack", {}).get("message") != "stock world loot retired":
             raise RuntimeError("The claimed stock world item did not verify retirement")
         if identity in snapshot.get(KEY, {}):
             raise RuntimeError("The claimed stock world item did not retire")
+        if resident is not None:
+            self._remember_retirement(identity)
         return self._after_retirement(game, snapshot, identity)
 
     async def present_host_claim(self, host, bridge, target, operation, result):
@@ -552,16 +579,30 @@ class Projection:
         presented = await self.present_claim(host, bridge, target, operation, cue, generation=host.control.generation)
         return await self.retire_claim(bridge, game, target) if presented is None else presented
 
-    async def present_claim(self, seat, bridge, target, operation, cue, *, generation, inventory=(), source=None):
-        game, playback, control, audio_epoch = seat.last_game, seat.pickup_playback, seat.control, seat.zone_epoch
+    async def present_claim(self, seat, bridge, target, operation, cue, *, generation, inventory=(), source=None,
+                            resident=None):
+        game, audio_epoch = seat.last_game, seat.zone_epoch
         epoch, identity = target[:2]
         # A snapshot can remove the replica while this guest's claim reply is still in flight.
         item = self.items.get(identity)
         if item is None and inventory and source is not None and source.identity == identity:
             item = source
-        if (bridge.local_bridge is None or game.get(PRESENTATION) is not True or epoch != self.epoch
+        if (bridge.local_bridge is None or (resident is None and game.get(PRESENTATION) is not True) or epoch != self.epoch
                 or not item or identity in self.moving or (not isinstance(cue, dict) and not inventory)):
             return None
+        if resident is not None:
+            if len(inventory) != 4 or inventory[1] != item.class_path:
+                return None
+            snapshot = await bridge.command(
+                PRESENT_CLAIM, epoch, identity, game["map"], audio_epoch, resident, "-", *inventory, timeout=3,
+            )
+            before, _, outcome = snapshot.get("ack", {}).get("message", "").partition("||")
+            if before != "retired" or outcome not in ("added", "present", "merged"):
+                raise RuntimeError("The resident stock pickup inventory and actor did not verify")
+            self._remember_retirement(identity)
+            return {**self._after_retirement(game, snapshot, identity), "pickup_inventory_result": outcome}
+
+        playback, control = seat.pickup_playback, seat.control
         args, asked = playback.prepare(game, cue, audio_epoch, generation) if isinstance(cue, dict) else ((), {})
         audible = len(args) == 1 and asked.keys() == {operation} and args[0].split("|", 2)[1] == item.class_path
         if not audible and not inventory:

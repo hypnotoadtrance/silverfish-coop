@@ -4,7 +4,7 @@ import asyncio
 import time
 import uuid
 
-from . import native_host_save, native_pickup_audio, native_stock_door, party
+from . import native_host_save, native_inventory_grant, native_pickup_audio, native_stock_door, party
 from .authored_cash import CASH_RANGES
 from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container, loot_capacity, random_lid, runtime_crate,
                             valid_lid_angle, valid_loot_trait_calls)
@@ -904,7 +904,7 @@ def verified_stack_merge(proof: dict, source_guid: str, source_count: int | None
 
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,
                   fixture_nonempty: bool = False, pried: bool = False, tool_receipt=None,
-                  power_sequence: int | None = None, defer_save: bool = False) -> dict:
+                  power_sequence: int | None = None, defer_save: bool = False, resident: bool = False) -> dict:
     area = host.last_game.get("map")
     epoch = getattr(host, "zone_epoch", None)
     if (not host.native_zones or not (host.fixtures or host.native_loot_input) or host.native_profile is None
@@ -917,6 +917,9 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     if (action not in ("claim", "inspect", "approach", "seed", "open") or not isinstance(target, str)
             or not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id)):
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
+    if resident and (action != "claim" or character == "host" or not defer_save
+                     or host.last_game.get("native_guest_save_retention") is not True or bridge.local_bridge is None):
+        raise party.RuleError("native_loot_scope_unavailable")
     pawn = _scope(host, character)
     if not pawn or character not in host.party["players"]:
         raise party.RuleError("native_loot_opener_unavailable")
@@ -930,10 +933,14 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         crate, dependent, origin = crate.partition("@")
         if dependent:
             origin, visit_separator, visit = origin.partition("@")
-            if (not visit_separator or not party.REQUEST_ID.fullmatch(origin)
+            if (not visit_separator or not (resident and origin == "-" or party.REQUEST_ID.fullmatch(origin))
                     or visit != epoch or not party.REQUEST_ID.fullmatch(visit)):
                 raise party.RuleError("native_loot_claim_visit_unavailable")
+            if origin == "-":
+                origin = None
         else:
+            if resident:
+                raise party.RuleError("native_loot_claim_visit_unavailable")
             origin = None
         receipt = next((entry for entry in host.party["receipts"].get(character, []) if entry["id"] == operation_id), None)
         if receipt and not separator:
@@ -950,6 +957,11 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             crate, = matches
     if crate_area(crate) != area:
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
+    if resident:
+        from .native_crate_outcome import supported
+
+        if not supported(crate, area, resident=True):
+            raise party.RuleError("native_loot_scope_unavailable")
     if pried and (action != "open" or (character != "host" and tool_receipt is None) or fixture_nonempty or not lockable_container(crate, area)):
         raise party.RuleError("native_loot_pry_receipt_unavailable")
     if power_sequence is not None:
@@ -999,7 +1011,8 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         if receipt:
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
-            return receipt["result"]
+            typed = getattr(host, "resident_loot_claim_replays", {}).get((epoch, character, operation_id)) if resident else None
+            return {**receipt["result"], native_inventory_grant.PICKUP: typed} if typed else receipt["result"]
         if origin is not None:
             if (origin in retired or runtime_ended(host, crate, saved)
                     or saved and (saved["id"], saved.get("opener")) != (origin, character)):
@@ -1026,6 +1039,10 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             arguments += tuple(str(axis) for axis in transform["position"])
         if defer_save and character != "host" and host.last_game.get("native_guest_save_retention"):
             arguments += ("defer-save",)
+        if resident:
+            if transform is None:
+                raise party.RuleError("native_loot_claim_visit_unavailable")
+            arguments += (character,)
     elif action == "open":
         arguments = (native_host_save.new_slot(),)
         capability = SPECIAL_MEMORY_CAPABILITY if pried or power_sequence is not None else "native_guest_save_retention"
@@ -1148,6 +1165,8 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         if action == "claim":
             if not proof["invoked"] or proof["escrow_slot"] != arguments[1]:
                 raise RuntimeError("The exact stock crate item transfer did not verify")
+            if resident and proof.get("retained") is not True:
+                raise RuntimeError("The stock crate item transfer did not retain the guest save")
             credit, merge = None, {}
             if item["class_path"] in CASH_RANGES:
                 credit = _verified_cash_credit(proof, item, snapshot.get("native_wallet"))
@@ -1155,6 +1174,12 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
                 merge = verified_stack_merge(proof.get("merge", {}), guid, item.get("ammo"))
             elif proof["status"] not in ("claimed", "already_claimed") or "cash" in proof or "merge" in proof:
                 raise RuntimeError("The exact stock crate item transfer did not verify")
+            inventory_guid = merge.get("inventory_guid", guid)
+            if resident and credit is None:
+                row = snapshot.get(native_inventory_grant.PICKUP, {})
+                if row.get("guid") != inventory_guid:
+                    raise RuntimeError("The resident stock crate pickup did not return its exact item")
+                native_inventory_grant.parse_item(f"{inventory_guid}@{item['class_path']}@{row.get('text')}")
             remember_claim_snapshot(host, bridge, snapshot)
 
             deferred = defer_save and (character == "host" or proof.get("retained") is True)
@@ -1178,7 +1203,8 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
                 if character == "host":
                     host.pending_host_save = bool(host.pending_host_save or merge)
                 else:
-                    host.queue_guest_save(character, pawn, game=snapshot)
+                    observed = host.last_game if resident and not snapshot.get("pawns") else snapshot
+                    host.queue_guest_save(character, pawn, game=observed)
             else:
                 revision = await host.checkpoint_native(bridge, candidate, require_guest_frames=frozenset({character} - {"host"}),
                                                         typed_inventory=bool(merge))
@@ -1191,10 +1217,16 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
                 host.control.event("native_loot_claim_committed", revision=revision, **result["native_loot_claim"])
             native_pickup_audio.committed(host, pawn, operation_id, claimed["class_path"], credit=credit)
             if credit is None:
-                from .native_inventory_grant import with_pickup_row
-
-                row = snapshot if deferred and proof["status"] in ("claimed", "merged") else {}
-                return with_pickup_row(host, row, result, character, area, merge.get("inventory_guid", guid))
+                row = snapshot if resident or deferred and proof["status"] in ("claimed", "merged") else {}
+                reply = native_inventory_grant.with_pickup_row(host, row, result, character, area, inventory_guid)
+                if resident:
+                    replays = getattr(host, "resident_loot_claim_replays", None)
+                    if replays is None:
+                        replays = host.resident_loot_claim_replays = {}
+                    replays[epoch, character, operation_id] = reply[native_inventory_grant.PICKUP]
+                    if len(replays) > party.RECENT_ACTIONS * 4:
+                        del replays[next(iter(replays))]
+                return reply
             return result
         if action == "seed":
             if not proof["lucky_looter"]:

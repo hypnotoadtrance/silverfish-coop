@@ -1,8 +1,15 @@
 #pragma once
 
+#include "shared_loot.hpp"
+
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace RC::Unreal { class UObject; class UClass; class FStructProperty; }
 
@@ -13,6 +20,39 @@ namespace RC::LuaMadeSimple
 
 namespace silverfish::loot_escrow
 {
+    struct StockRow
+    {
+        std::string guid, class_path, text;
+    };
+
+    struct RollRow
+    {
+        RC::Unreal::UObject* actor{}; // Borrowed for the current game-thread call only.
+        StockRow row;
+        std::string actor_name;
+        int ammo{};
+        std::array<double, 9> transform{}; // XYZ, pitch/yaw/roll, XYZ scale.
+    };
+
+    struct ClaimResult
+    {
+        bool accepted{};
+        std::string_view status;
+        int amount{}, before{}, after{};
+        std::string inventory_guid;
+        std::optional<StockRow> inventory;
+    };
+
+    // These calls operate on a verified live roll or a detached stock scratch save.
+    // An empty result is success. Output, and the one-use roll, are committed together.
+    std::string_view export_stock_roll(RC::Unreal::UObject* crate, const shared_loot::ContainerAddresses& outputs,
+                                      std::size_t slots, std::vector<RollRow>& rows);
+    std::string_view import_stock_rows(RC::Unreal::UObject* scratch, std::size_t capacity,
+                                       std::span<const StockRow> rows);
+    ClaimResult claim_stock_row(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+                                RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
+                                RC::Unreal::UObject* crate, std::string_view guid);
+
     bool convert_stock_item(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor, void* initialized_row);
     bool stock_stack_matches(RC::Unreal::UObject* pawn, RC::Unreal::FStructProperty* row,
                              const void* previous, const void* expected, int difference);

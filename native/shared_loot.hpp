@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace RC::LuaMadeSimple
@@ -22,6 +24,8 @@ namespace silverfish::authored_loot
     struct Profile;
 }
 
+namespace silverfish::native_interaction_input { struct ResidentPress; }
+
 namespace silverfish::shared_loot
 {
     inline constexpr std::size_t max_container_slots = 7;
@@ -35,8 +39,24 @@ namespace silverfish::shared_loot
         RC::Unreal::UObject* save{};
         RC::Unreal::UObject* stock{};
     };
+    struct ResidentRoll
+    {
+        RC::Unreal::UObject* crate{};
+        std::string name, error;
+        ContainerActors items{};
+        std::size_t slots{};
+        std::string_view trait;
+        int trait_calls{};
+    };
 
     const authored_loot::Profile* authored_profile(RC::Unreal::UObject* crate);
+    std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
+    RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name);
+    std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
+        const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save);
+    bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
+    std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
+        RC::Unreal::UObject* pawn);
     const authored_loot::Profile* bind_runtime_crate(RC::Unreal::UObject* crate, RC::Unreal::UWorld* world,
                                                     std::uint16_t id);
     std::size_t profile_index(const authored_loot::Profile& profile);

@@ -32,7 +32,8 @@ from . import native_map_preflight
 from .control import Control
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
-                           GUEST_INTERACTION_SHOP, LocalCommandDeferred)
+                           GUEST_INTERACTION_SHOP, LocalCommandDeferred, LocalCommandNotSubmitted,
+                           LocalCommandReplyUnavailable)
 from .native_cube_draw import SOURCES as RANDOM_CUBE_SOURCES
 from .native_pickup import NativePickup, STAGED_SHOPS
 from . import native_guest_drop, native_guest_drop_projection, native_guest_drop_record
@@ -416,6 +417,7 @@ class Host:
         self.guest_inventory_grants = {}
         self.guest_inventory_snapshots = native_guest_inventory.HostSnapshots()
         self.guest_pickup_revisions = {}
+        self.resident_loot_claim_replays = {}
         self.transitioning = False
         self.stock_photo_in_progress = False
         self.loading_zone: str | None = None
@@ -2490,7 +2492,9 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
-        if self.resident_native_host and action not in (native_guest_inventory.ACTION, native_stock_door.ACTION):
+        if self.resident_native_host and action not in (
+            native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
+        ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
             try:
@@ -2659,9 +2663,12 @@ class Host:
                 result = await native_guest_consumable.use(self, bridge, character, target, request["operation_id"], action=action)
             elif action in ("native-loot-inspect", "native-loot-open", "native-loot-claim"):
                 result = await native_loot.perform(self, bridge, character, action.removeprefix("native-loot-"),
-                                                   target, request["operation_id"], defer_save=True)
+                                                   target, request["operation_id"], defer_save=True,
+                                                   resident=self.resident_native_host)
             elif action == native_crate_outcome.REPORT:
-                result = await native_crate_outcome.accept(self, bridge, character, target, request["operation_id"])
+                result = await native_crate_outcome.accept(
+                    self, bridge, character, target, request["operation_id"], resident=self.resident_native_host,
+                )
             elif action == native_loot.LOCKPICK:
                 result = await native_loot.settle_lockpick(self, bridge, character, target, request["operation_id"])
             elif action in native_loot.PRY_TOOL_ACTIONS.values():
@@ -3091,7 +3098,8 @@ class Host:
 
     def guest_features(self) -> dict:
         if self.resident_native_host:
-            return {"native_zones": self.native_zones, "expanded_zones": self.expanded_zones}
+            return {"native_zones": self.native_zones, "expanded_zones": self.expanded_zones,
+                    "native_loot_input": self.native_loot_input}
         return {
             "native_zones": self.native_zones, "native_zone_walls": self.native_zone_walls,
             "native_guest_controls": self.native_guest_controls,
@@ -6248,10 +6256,16 @@ class Client:
         area, epoch, session = self.last_game.get("map"), self.zone_epoch, self.host_session
         authored_visit = None
         door_visit = None
-        if action == native_stock_door.ACTION and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
-            door_visit = self.stock_interaction_scope()
-            if door_visit is None:
-                raise RuntimeError("stock_door_scope_unavailable")
+        crate_visit = None
+        if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            if action == native_stock_door.ACTION:
+                door_visit = self.stock_interaction_scope()
+                if door_visit is None:
+                    raise RuntimeError("stock_door_scope_unavailable")
+            elif action in (native_crate_outcome.REPORT, native_loot.CLAIM):
+                crate_visit = self.stock_interaction_scope()
+                if crate_visit is None:
+                    raise RuntimeError("native_loot_outcome_scope_unavailable")
         if action == native_authored_pickup.ACTION:
             if pawn := self.last_game.get("pawns", {}).get("local", {}).get("name"):
                 authored_visit = session, epoch, area, pawn
@@ -6322,8 +6336,9 @@ class Client:
                     else:
                         if clip := local_view.get("ack", {}).get("message"):
                             self.control.event("native_guest_reload_view_played", operation_id=operation_id, clip=clip)
-            if action in ("native-loot-open", native_crate_outcome.REPORT) and self.crate_roll_view.accept(
-                    self.gameplay, (session, epoch, area), reply):
+            if (action in ("native-loot-open", native_crate_outcome.REPORT)
+                    and (crate_visit is None or self.stock_interaction_scope() == crate_visit)
+                    and self.crate_roll_view.accept(self.gameplay, (session, epoch, area), reply)):
                 self.world_loot_wake.set()
             placed = reply.get("native_authored_pickup_claim")
             if (authored_visit is not None and isinstance(placed, dict)
@@ -6617,11 +6632,19 @@ class Client:
         if not self.invite.get("native_loot_input"):
             return
         session, epoch = self.host_session, self.zone_epoch
-        inputs = self.bridge.native_crate_inputs()
         drained_us = time.monotonic_ns() // 1000 if self.trace_crate_timing else None
-        inputs, local_outcomes = split_crate_input_outcomes(self.last_game, inputs)
-        await self.service_lockpick_results(scope, inputs, schedule=schedule_lockpick)
-        intents = self.crate_intents.take(self.last_game, inputs)
+        if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            save_scope = self.last_game.get("save_scope")
+            intents = [(sequence, crate, "stock", "resident_stock_input")
+                       for host_session, visit, selected, area, pawn, sequence, crate
+                       in self.bridge.resident_crate_presses()
+                       if scope == (host_session, visit, area, pawn) and selected == save_scope
+                       and native_crate_outcome.supported(crate, area, resident=True)]
+            local_outcomes = {}
+        else:
+            inputs, local_outcomes = split_crate_input_outcomes(self.last_game, self.bridge.native_crate_inputs())
+            await self.service_lockpick_results(scope, inputs, schedule=schedule_lockpick)
+            intents = self.crate_intents.take(self.last_game, inputs)
         for sequence, crate, _, source in intents:
             if scope is None or self.stock_interaction_scope() != scope:
                 continue
@@ -6639,6 +6662,7 @@ class Client:
     async def finish_crate_interaction(self, scope, operation, crate, sequence, source, outcome):
         if self.stock_interaction_scope() != scope:
             return
+        resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         try:
             result = await self.open_stock_crate(scope, operation, crate, sequence, outcome)
             self.control.event("native_stock_crate_interaction", sequence=sequence, operation_id=operation,
@@ -6646,20 +6670,27 @@ class Client:
         except (ValueError, OSError, RuntimeError) as error:
             self.control.event("native_stock_crate_interaction_rejected", sequence=sequence, operation_id=operation,
                                crate=crate, input_source=source, reason=str(error))
-            if self.bridge.local_bridge is not None and self.stock_interaction_scope() == scope:
+            if not resident and self.bridge.local_bridge is not None and self.stock_interaction_scope() == scope:
                 with contextlib.suppress(OSError, RuntimeError, TimeoutError):
                     await self.bridge.command("native-loot-crate-preview-cancel", crate, str(sequence),
                                               timeout=.3, update_status=False)
         else:
             roll = self.gameplay.get(native_loot.STATE_KEY, {}).get(crate)
-            if (self.bridge.local_bridge is not None and self.stock_interaction_scope() == scope
+            if (not resident and self.bridge.local_bridge is not None and self.stock_interaction_scope() == scope
                     and roll is not None and roll == result.get("native_loot_roll")):
                 self.crate_lids.prioritize(crate, scope)
 
     async def open_stock_crate(self, scope, operation, crate, sequence, local_outcome=None):
         area, epoch = scope[2], scope[1]
-        if self.bridge.local_bridge is None or not native_crate_outcome.supported(crate, area):
+        resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+
+        async def unavailable():
+            if resident:
+                raise party.RuleError("native_loot_outcome_unavailable")
             return await self.gameplay_action("native-loot-open", operation, crate)
+
+        if self.bridge.local_bridge is None or not native_crate_outcome.supported(crate, area, resident=resident):
+            return await unavailable()
         if isinstance(local_outcome, native_crate_outcome.Refused):
             raise local_outcome
         frame = local_outcome
@@ -6670,15 +6701,15 @@ class Client:
             raise ValueError("The stock crate visit changed")
         outcome = frame.get("outcome")
         if outcome is None:
-            return await self.gameplay_action("native-loot-open", operation, crate)
+            return await unavailable()
         report = native_crate_outcome.report_body(epoch, crate, outcome)
         if len(report.encode("utf-8")) > native_crate_outcome.MAX_REPORT_BYTES:
-            return await self.gameplay_action("native-loot-open", operation, crate)
+            return await unavailable()
         try:
             native_crate_outcome.decode_report(report, area)
         except party.RuleError as error:
             self.control.event("native_loot_outcome_local_payload_unavailable", crate=crate, reason=str(error))
-            return await self.gameplay_action("native-loot-open", operation, crate)
+            return await unavailable()
         local_roll = native_crate_outcome.observed_roll(crate, area, self.invite["character_id"], operation, outcome)
         settlement = asyncio.get_running_loop().create_future()
         self.provisional_crate_rolls[crate] = scope, local_roll, settlement
@@ -6692,7 +6723,7 @@ class Client:
             try:
                 result = await self.gameplay_action(native_crate_outcome.REPORT, operation, report)
             except ValueError as error:
-                if (not str(error).startswith("native_loot_import_") or self.stock_interaction_scope() != scope):
+                if (resident or not str(error).startswith("native_loot_import_") or self.stock_interaction_scope() != scope):
                     raise
                 result = await self.gameplay_action("native-loot-open", operation, crate)
             accepted = result.get("native_loot_roll")
@@ -7678,6 +7709,21 @@ class Client:
                 operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
                 yield operation, target
 
+    def resident_world_loot_metadata(self, visit):
+        scope = self.last_game.get("save_scope")
+        if visit is None or not isinstance(scope, str):
+            return None
+        session, epoch, area, pawn = visit
+        metadata = "@".join((session, epoch, scope, pawn))
+        return metadata if native_world_loot.resident_scope(metadata, area) is not None else None
+
+    def resident_world_loot_inputs(self, visit):
+        scope = self.last_game.get("save_scope")
+        for session, epoch, selected, area, pawn, projection, identity, sequence in self.bridge.resident_world_loot_presses():
+            if visit == (session, epoch, area, pawn) and selected == scope:
+                operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:stock-loot:{projection}:{identity}:{sequence}")
+                yield operation.hex, f"world-loot:{projection}:{identity}:{sequence}"
+
     async def run_stock_interactions(self) -> None:
         interact = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         controls = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
@@ -7726,8 +7772,10 @@ class Client:
                 self.prop_carry.poll_local_edges(scope)
                 inputs = self.bridge.interactions() if self.bridge.stock_interaction_ready(crates=False) else ()
                 if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
-                    inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])]
+                    inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])
+                              and not native_world_loot.target_parts(edge[1])]
                     inputs.extend(self.resident_stock_door_inputs(scope))
+                    inputs.extend(self.resident_world_loot_inputs(scope))
                 if scope is not None:
                     for operation, target in inputs:
                         loot = native_world_loot.target_parts(target)
@@ -7785,6 +7833,11 @@ class Client:
         timing = {"worker_frame_start_us": time.monotonic_ns() // 1000} if self.trace_crate_timing else None
         game = self.last_game
         area, session, zone = game.get("map"), self.host_session, self.zone_epoch
+        resident = game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        scope = self.stock_interaction_scope() if resident else None
+        metadata = self.resident_world_loot_metadata(scope) if resident else None
+        if resident and not metadata:
+            return
         version = game.get(native_world_loot.CAPABILITY, 0)
         motion_packets = self.transport.take_loot_motion()
         if not self.invite.get("native_loot_input") and version < 1:
@@ -7803,29 +7856,37 @@ class Client:
             motion_packets, area, zone, active=active and version >= 1, now=time.monotonic(),
         )
         try:
-            snapshot = await self.world_loot.sync(
-                self.bridge, game, rolls,
-                f"{session}:{self.stack_drop_projection.admission}", zone, active=fresh,
-                enemy_frame=gameplay.get(native_enemy_shells.FRAME_KEY) if fresh and version >= 1
-                and area in native_enemy_loot.BY_MAP else None,
-                enemy_rolls=gameplay.get(native_enemy_loot.STATE_KEY),
-                stock_enemy_drops=gameplay.get(native_stock_enemy_drops.STATE),
-                enemy_motion=motion,
-                carried=gameplay.get(native_world_loot.MOVING),
-                player_drops=gameplay.get(native_guest_drop_record.STATE)
-                if version >= native_world_loot.SHARED_PICKUPS_VERSION else None,
-                mushroom_frame=gameplay.get(native_mushrooms.KEY),
-                quest_package=gameplay.get(native_host_dig_live.PACKAGE_FRAME),
-                preview_visit=self.stock_interaction_scope() if active else None,
-                timing=timing,
-            )
-        except (OSError, RuntimeError, TimeoutError) as error:
+            generation = f"{session}:{self.stack_drop_projection.admission}"
+            if resident:
+                stock = {crate: roll for crate, roll in rolls.items()
+                         if native_crate_outcome.supported(crate, area, resident=True)}
+                snapshot = await self.world_loot.sync(self.bridge, game, stock, generation, zone, active=fresh,
+                                                      timing=timing, resident=metadata)
+            else:
+                snapshot = await self.world_loot.sync(
+                    self.bridge, game, rolls, generation, zone, active=fresh,
+                    enemy_frame=gameplay.get(native_enemy_shells.FRAME_KEY) if fresh and version >= 1
+                    and area in native_enemy_loot.BY_MAP else None,
+                    enemy_rolls=gameplay.get(native_enemy_loot.STATE_KEY),
+                    stock_enemy_drops=gameplay.get(native_stock_enemy_drops.STATE),
+                    enemy_motion=motion,
+                    carried=gameplay.get(native_world_loot.MOVING),
+                    player_drops=gameplay.get(native_guest_drop_record.STATE)
+                    if version >= native_world_loot.SHARED_PICKUPS_VERSION else None,
+                    mushroom_frame=gameplay.get(native_mushrooms.KEY),
+                    quest_package=gameplay.get(native_host_dig_live.PACKAGE_FRAME),
+                    preview_visit=self.stock_interaction_scope() if active else None,
+                    timing=timing,
+                )
+        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
             if self.world_loot.last_error != str(error):
                 self.world_loot.last_error = str(error)
                 self.control.event("world_loot_projection_unavailable", reason=str(error))
         else:
             current = self.last_game
             if ((self.host_session, self.zone_epoch) == (session, zone)
+                    and (not resident or self.stock_interaction_scope() == scope
+                         and self.resident_world_loot_metadata(scope) == metadata)
                     and (current.get("map"), current.get("state")) == (area, game.get("state"))
                     and current.get("pawns", {}).get("local", {}).get("name")
                     == game.get("pawns", {}).get("local", {}).get("name")
@@ -7917,7 +7978,8 @@ class Client:
                         del pending[crate]
                         await request
                 # Read new results before releasing any delayed open for that locker.
-                if self.bridge.stock_interaction_ready(crates=True):
+                if (self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                        or self.bridge.stock_interaction_ready(crates=True)):
                     await self.service_crate_interaction(scope, schedule=schedule, schedule_lockpick=queue_lockpick)
                 for crate, request in tuple(deferred.items()):
                     if not waiting_for_lockpick(crate):
@@ -7966,8 +8028,11 @@ class Client:
     async def claim_world_loot(self, scope, operation, loot, action, claim):
         target = claim
         settlement = origin = None
+        resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         if action == native_loot.CLAIM:
             guid, _, crate = claim.partition("@")
+            if resident:
+                target = f"{claim}@-@{scope[1]}"
             pending = self.provisional_crate_rolls.get(crate)
             if pending and pending[0] == scope:
                 _, local_roll, acknowledgement = pending
@@ -7984,6 +8049,10 @@ class Client:
 
         try:
             return await send()
+        except link.LinkError:
+            if resident and action == native_loot.CLAIM and self.stock_interaction_scope() == scope:
+                return await send()
+            raise
         except ValueError as error:
             if settlement is None or str(error) != native_loot.CLAIM_ORIGIN_PENDING:
                 raise
@@ -7993,16 +8062,53 @@ class Client:
             raise ValueError("The party accepted a different stock crate roll")
         return await send()
 
+    async def present_resident_crate_pickup(self, scope, operation, loot, claim, source, metadata, inventory, result):
+        claimed = result.get("native_loot_claim", {})
+        guid = claimed.get("guid")
+        if (source is None or f"{guid}@{result.get('native_loot_crate')}" != claim
+                or claimed.get("class_path") != source.class_path
+                or claimed.get("claimed_by") != self.invite["character_id"]):
+            raise RuntimeError("The confirmed pickup did not match the requested stock crate item")
+        game = self.last_game
+        if isinstance(inventory, dict):
+            present = partial(self.world_loot.present_claim, self, self.bridge, loot, operation, None,
+                              generation=scope[0], source=source, resident=metadata)
+            try:
+                projected, applied = await self.guest_ui.present_pickup(self, scope, operation, claimed, inventory, present)
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
+                if self.stock_interaction_scope() != scope or self.resident_world_loot_metadata(scope) != metadata:
+                    return result
+                projected, applied = await self.guest_ui.present_pickup(self, scope, operation, claimed, inventory, present)
+            if not applied:
+                if self.stock_interaction_scope() != scope:
+                    return result
+                raise RuntimeError("The resident stock crate pickup did not apply to the private inventory")
+        elif claimed.get("wallet_credit"):
+            projected = await self.world_loot.retire_claim(self.bridge, game, loot, resident=metadata)
+        else:
+            raise RuntimeError("The resident stock crate pickup did not return its exact item")
+        if (projected is not None and self.last_game is game and self.stock_interaction_scope() == scope
+                and self.resident_world_loot_metadata(scope) == metadata):
+            self.last_game = projected
+        return result
+
     async def apply_stock_interaction(self, scope, operation, target):
         if loot := native_world_loot.target_parts(target):
             action, claim = self.world_loot.claim_target(self.last_game, loot)
             source = self.world_loot.items.get(loot[1])
+            resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+            metadata = self.resident_world_loot_metadata(scope) if resident else None
+            if resident and (not metadata or action != native_loot.CLAIM):
+                raise ValueError("native_world_loot_intent_stale")
             if target.endswith(":heard"):
                 self.pickup_playback.remember_preview(self.control, scope[2], scope[1], scope[0], operation)
             result = await self.claim_world_loot(scope, operation, loot, action, claim)
             cue = result.pop(native_pickup_audio.KEY, None)
-            if self.stock_interaction_scope() == scope:
+            if self.stock_interaction_scope() == scope and (not resident or self.resident_world_loot_metadata(scope) == metadata):
                 inventory = result.pop(native_inventory_grant.PICKUP, None)
+                if resident:
+                    return await self.present_resident_crate_pickup(scope, operation, loot, claim, source,
+                                                                   metadata, inventory, result)
                 applied = False
                 try:
                     game = self.last_game
@@ -8181,7 +8287,8 @@ class Client:
         interact = asyncio.create_task(self.run_stock_interactions()) if resident else None
         crates = (asyncio.create_task(self.run_stock_crates())
                   if resident and self.invite.get("native_loot_input") else None)
-        crate_lids = asyncio.create_task(self.crate_lids.run(self)) if crates is not None else None
+        crate_lids = (asyncio.create_task(self.crate_lids.run(self))
+                      if crates is not None and self.bridge.resident_guest_native_status is not True else None)
         combat = (asyncio.create_task(self.run_stock_combat_inputs())
                   if resident and (self.guest_primary_input or self.bridge.resident_guest_native_status is True) else None)
         cues = asyncio.create_task(self.run_weapon_cues()) if resident else None

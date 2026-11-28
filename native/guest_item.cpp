@@ -3830,6 +3830,110 @@ namespace
         return result(lua, !!weapon_data(target, inventory.item).data, "stock weapon payload copied");
     }
 
+    template <typename Current>
+    std::string_view apply_inventory_addition(Context& context, std::string_view class_path, std::string_view reported,
+                                              std::optional<int> before, const Current& current_owner)
+    {
+        if (!silverfish::content_paths::item_class(std::string_view{class_path}, 512) ||
+            reported.empty() || reported.size() > max_inventory_item_text || reported.front() != '(' ||
+            reported.back() != ')' || reported.find_first_of("\t\r\n") != std::string::npos ||
+            reported.find('\0') != std::string::npos)
+            return "native_inventory_grant_refused_encoding";
+        if (!current_owner()) return "native_inventory_grant_refused_owner";
+
+        Inventory inventory;
+        auto* expected = find<Unreal::UClass>(RC::to_wstring(class_path).c_str());
+        if (!bind_inventory(context, inventory).empty())
+            return "native_inventory_grant_refused_guid";
+        auto* base = inventory.item_class->GetMetaClass().Get();
+        if (!live(expected) || !base || expected == base || !expected->IsChildOf(base))
+            return "native_inventory_grant_refused_class";
+
+        using Value = std::unique_ptr<void, PropertyDeleter>;
+        Value row(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+        if (!row) return "native_inventory_grant_refused_storage";
+        std::wstring text;
+        try
+        {
+            text = RC::to_wstring(reported);
+        }
+        catch (const std::exception&)
+        {
+            return "native_inventory_grant_refused_encoding";
+        }
+        const auto* tail = inventory.type->ImportText_Direct(text.c_str(), row.get(), context.save,
+                                                             Unreal::PPF_Delimited, nullptr);
+        auto* payload = field<Unreal::FStructProperty>(inventory.type->GetStruct().Get(), payload_name);
+        auto* weight = field<Unreal::FDoubleProperty>(inventory.type->GetStruct().Get(), weight_name);
+        if (tail != text.data() + text.size() || inventory.row_class(row.get()) != expected ||
+            inventory.identity(row.get()) != context.guid || !payload || !weight ||
+            !std::isfinite(weight->GetPropertyValueInContainer(row.get())) ||
+            inventory.ammo->GetPropertyValueInContainer(row.get()) < -1 ||
+            payload->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/StructUtils.InstancedStruct")) ||
+            inventory_item_text(context, inventory, row.get()) != reported)
+            return "native_inventory_grant_refused_serialization";
+        if (!current_owner()) return "native_inventory_grant_refused_owner";
+        if (!locate(context, inventory, expected).empty()) return "native_inventory_grant_refused_guid";
+
+        const auto identical = [&](const void* target) {
+            return inventory.type->Identical(row.get(), target) &&
+                payload->Identical(payload->ContainerPtrToValuePtr<void>(row.get()), payload->ContainerPtrToValuePtr<void>(target));
+        };
+        if (before)
+        {
+            const auto after = inventory.ammo->GetPropertyValueInContainer(row.get());
+            if (!inventory.item || inventory.backpack_index < 0 || *before <= 0 || *before >= after)
+                return "native_inventory_grant_refused_stack";
+            if (!identical(inventory.item))
+            {
+                if (inventory.ammo->GetPropertyValueInContainer(inventory.item) != *before)
+                    return "native_inventory_grant_refused_stack";
+                Value previous(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+                if (!previous) return "native_inventory_grant_refused_storage";
+                inventory.type->CopyCompleteValue(previous.get(), inventory.item);
+                if (!silverfish::loot_escrow::stock_stack_matches(context.pawn, inventory.type,
+                        previous.get(), row.get(), after - *before) || !current_owner())
+                    return "native_inventory_grant_refused_stack";
+                Inventory current;
+                if (!locate(context, current, expected).empty() || current.backpack_index != inventory.backpack_index ||
+                    !inventory.type->Identical(previous.get(), current.item) ||
+                    !payload->Identical(payload->ContainerPtrToValuePtr<void>(previous.get()),
+                                        payload->ContainerPtrToValuePtr<void>(current.item)))
+                    return "native_inventory_grant_refused_stack";
+                inventory.type->CopyCompleteValue(current.item, row.get());
+                if (!identical(current.item))
+                {
+                    inventory.type->CopyCompleteValue(current.item, previous.get());
+                    return "native_inventory_grant_refused_readback";
+                }
+            }
+        }
+        else if (inventory.item)
+        {
+            if (!identical(inventory.item)) return "native_inventory_grant_refused_guid";
+        }
+        else
+        {
+            auto* bag = inventory.backpack->ContainerPtrToValuePtr<void>(context.save);
+            Unreal::FScriptArrayHelper current(inventory.backpack, bag);
+            if (current.Num() >= max_inventory || !current_owner())
+                return "native_inventory_grant_refused_backpack";
+            const auto position = current.AddValue();
+            inventory.type->CopyCompleteValue(current.GetRawPtr(position), row.get());
+            if (!current_owner() || !identical(current.GetRawPtr(position)))
+            {
+                current.RemoveValues(position, 1);
+                return "native_inventory_grant_refused_readback";
+            }
+        }
+        return before ? "merged" : inventory.item ? "present" : "added";
+    }
+
+    bool inventory_addition_succeeded(std::string_view outcome)
+    {
+        return outcome == "added" || outcome == "present" || outcome == "merged";
+    }
+
     template <bool local = false>
     int import_inventory_addition(const Lua& lua)
     {
@@ -3842,13 +3946,15 @@ namespace
         const auto pawn = lua.get_integer(), save = lua.get_integer();
         if (pawn <= 0 || save <= 0 || !parse_guid(lua.get_string(), context.guid))
             return result(lua, false, "native_inventory_grant_refused_arguments");
-        const auto class_path = lua.get_string();
-        const auto reported = lua.get_string();
-        if (!silverfish::content_paths::item_class(std::string_view{class_path}, 512) ||
-            reported.empty() || reported.size() > max_inventory_item_text || reported.front() != '(' ||
-            reported.back() != ')' || reported.find_first_of("\t\r\n") != std::string::npos ||
-            reported.find('\0') != std::string::npos)
-            return result(lua, false, "native_inventory_grant_refused_encoding");
+        const std::string class_path{lua.get_string()}, reported{lua.get_string()};
+        std::optional<int> before;
+        if (argc == 6)
+        {
+            const auto count = lua.get_integer();
+            if (count <= 0 || count > (std::numeric_limits<int>::max)())
+                return result(lua, false, "native_inventory_grant_refused_stack");
+            before = static_cast<int>(count);
+        }
         if constexpr (local)
         {
             if (!bind_local_inventory(context, pawn, save, false) || grant_scope.save.Get() != context.save ||
@@ -3857,93 +3963,13 @@ namespace
         }
         else if (!resolve_owner(context, pawn, save).empty())
             return result(lua, false, "native_inventory_grant_refused_owner");
-
-        Inventory inventory;
-        auto* expected = find<Unreal::UClass>(RC::to_wstring(class_path).c_str());
-        if (!locate(context, inventory, expected).empty())
-            return result(lua, false, "native_inventory_grant_refused_guid");
-        auto* base = inventory.item_class->GetMetaClass().Get();
-        if (!live(expected) || !base || expected == base || !expected->IsChildOf(base))
-            return result(lua, false, "native_inventory_grant_refused_class");
-
-        using Value = std::unique_ptr<void, PropertyDeleter>;
-        Value row(inventory.type->AllocateAndInitializeValue(), {inventory.type});
-        if (!row) return result(lua, false, "native_inventory_grant_refused_storage");
-        std::wstring text;
-        try
-        {
-            text = RC::to_wstring(reported);
-        }
-        catch (const std::exception&)
-        {
-            return result(lua, false, "native_inventory_grant_refused_encoding");
-        }
-        const auto* tail = inventory.type->ImportText_Direct(text.c_str(), row.get(), context.save,
-                                                             Unreal::PPF_Delimited, nullptr);
-        auto* payload = field<Unreal::FStructProperty>(inventory.type->GetStruct().Get(), payload_name);
-        auto* weight = field<Unreal::FDoubleProperty>(inventory.type->GetStruct().Get(), weight_name);
-        if (tail != text.data() + text.size() || inventory.row_class(row.get()) != expected ||
-            inventory.identity(row.get()) != context.guid || !payload || !weight ||
-            !std::isfinite(weight->GetPropertyValueInContainer(row.get())) ||
-            inventory.ammo->GetPropertyValueInContainer(row.get()) < -1 ||
-            payload->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/StructUtils.InstancedStruct")) ||
-            inventory_item_text(context, inventory, row.get()) != reported)
-            return result(lua, false, "native_inventory_grant_refused_serialization");
-
-        const auto identical = [&](const void* target) {
-            return inventory.type->Identical(row.get(), target) &&
-                payload->Identical(payload->ContainerPtrToValuePtr<void>(row.get()), payload->ContainerPtrToValuePtr<void>(target));
-        };
-        if (argc == 6)
-        {
-            const auto before = lua.get_integer();
-            const auto after = inventory.ammo->GetPropertyValueInContainer(row.get());
-            if (!inventory.item || inventory.backpack_index < 0 || before <= 0 || before >= after)
-                return result(lua, false, "native_inventory_grant_refused_stack");
-            if (!identical(inventory.item))
-            {
-                if (inventory.ammo->GetPropertyValueInContainer(inventory.item) != before)
-                    return result(lua, false, "native_inventory_grant_refused_stack");
-                Value previous(inventory.type->AllocateAndInitializeValue(), {inventory.type});
-                if (!previous) return result(lua, false, "native_inventory_grant_refused_storage");
-                inventory.type->CopyCompleteValue(previous.get(), inventory.item);
-                if (!silverfish::loot_escrow::stock_stack_matches(context.pawn, inventory.type,
-                        previous.get(), row.get(), after - static_cast<int>(before)) || !inventory_current<local>(context))
-                    return result(lua, false, "native_inventory_grant_refused_stack");
-                Inventory current;
-                if (!locate(context, current, expected).empty() || current.backpack_index != inventory.backpack_index ||
-                    !inventory.type->Identical(previous.get(), current.item) ||
-                    !payload->Identical(payload->ContainerPtrToValuePtr<void>(previous.get()),
-                                        payload->ContainerPtrToValuePtr<void>(current.item)))
-                    return result(lua, false, "native_inventory_grant_refused_stack");
-                inventory.type->CopyCompleteValue(current.item, row.get());
-                if (!identical(current.item))
-                {
-                    inventory.type->CopyCompleteValue(current.item, previous.get());
-                    return result(lua, false, "native_inventory_grant_refused_readback");
-                }
-            }
-        }
-        else if (inventory.item)
-        {
-            if (!identical(inventory.item)) return result(lua, false, "native_inventory_grant_refused_guid");
-        }
-        else
-        {
-            auto* bag = inventory.backpack->ContainerPtrToValuePtr<void>(context.save);
-            Unreal::FScriptArrayHelper current(inventory.backpack, bag);
-            if (current.Num() >= max_inventory || !inventory_current<local>(context))
-                return result(lua, false, "native_inventory_grant_refused_backpack");
-            const auto position = current.AddValue();
-            inventory.type->CopyCompleteValue(current.GetRawPtr(position), row.get());
-            if (!inventory_current<local>(context) || !identical(current.GetRawPtr(position)))
-            {
-                current.RemoveValues(position, 1);
-                return result(lua, false, "native_inventory_grant_refused_readback");
-            }
-        }
-        if constexpr (local) grant_scope.granted.insert(context.guid);
-        return result(lua, true, argc == 6 ? "merged" : inventory.item ? "present" : "added");
+        const auto outcome = apply_inventory_addition(context, class_path, reported, before, [&] {
+            return inventory_current<local>(context);
+        });
+        const bool accepted = inventory_addition_succeeded(outcome);
+        if constexpr (local)
+            if (accepted) grant_scope.granted.insert(context.guid);
+        return result(lua, accepted, outcome);
     }
 
     int increase_inventory_stack(const Lua& lua)
@@ -5244,6 +5270,55 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
 bool silverfish::native_guest_item::inventory_bootstrap_ready(const Unreal::UObject* save)
 {
     return Unreal::IsInGameThreadRaw() && save && bootstrapped_inventory.save.Get() == save;
+}
+
+std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
+    Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view guid,
+    std::string_view item_class, std::string_view text, std::optional<int> previous)
+{
+    constexpr auto owner_error = "native_inventory_grant_refused_owner";
+    const auto current_visit = [&] {
+        return native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope);
+    };
+    if (!current_visit()) return owner_error;
+    const auto seat = native_guest_join::clock_seat(world, visit.visit, visit.map);
+    if (!seat || !inventory_bootstrap_ready(seat->save) ||
+        RC::to_utf8_string(seat->pawn->GetFullName()) != visit.pawn) return owner_error;
+    Context context;
+    context.world = world;
+    context.pawn = seat->pawn;
+    context.save = seat->save;
+    context.controller = seat->controller;
+    context.connection = seat->connection;
+    context.instance = object(world, STR("OwningGameInstance"));
+    if (!parse_guid(guid, context.guid)) return "native_inventory_grant_refused_arguments";
+    const auto owner_current = [&] {
+        return current_visit() && inventory_bootstrap_ready(context.save) &&
+            live(context.pawn) && live(context.save) && live(context.controller) && live(context.connection) &&
+            live(context.instance) && object(world, STR("OwningGameInstance")) == context.instance &&
+            object(world, STR("NetDriver")) == seat->driver &&
+            object(seat->driver, STR("ServerConnection")) == context.connection &&
+            static_cast<Unreal::AActor*>(context.pawn)->GetWorld() == world &&
+            object(context.pawn, STR("Controller")) == context.controller &&
+            object(context.controller, STR("Pawn")) == context.pawn &&
+            object(context.pawn, STR("Save")) == context.save && object(context.instance, STR("SaveSlot_Ref")) == context.save;
+    };
+    if (!owner_current()) return owner_error;
+    constexpr auto function_name = STR("Calc_CarryWeight");
+    auto* update = find<Unreal::UFunction>(
+        STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
+    auto* weight = field<Unreal::FDoubleProperty>(context.pawn, STR("Inventory_CarryWeight"));
+    if (!weight || !update || context.instance->GetFunctionByNameInChain(Unreal::FName{function_name}) != update ||
+        update->GetOuterPrivate() != context.instance->GetClassPrivate() || update->GetNumParms() ||
+        update->GetParmsSize() || update->GetReturnProperty() ||
+        update->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
+        return "guest_pickup_stock_carry_schema_unavailable";
+    const auto result = apply_inventory_addition(context, item_class, text, previous, owner_current);
+    if (!inventory_addition_succeeded(result)) return result;
+    context.instance->ProcessEvent(update, nullptr);
+    if (!owner_current()) return "mutation_unverified_guest_pickup_owner_changed";
+    const auto mass = weight->GetPropertyValueInContainer(context.pawn);
+    return std::isfinite(mass) && mass >= 0 ? result : "mutation_unverified_guest_pickup_carry_readback";
 }
 
 std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(

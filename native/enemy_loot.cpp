@@ -158,6 +158,7 @@ namespace
     struct BountyCounts
     {
         int permanent{}, timed{}, gear{};
+        unsigned gear_sources{};
         int total() const { return permanent + timed + gear; }
     };
 
@@ -253,7 +254,8 @@ namespace
                 return false;
         }
 
-        const auto visit = [&](const void* row, bool backpack, const U::TCHAR* worn_type = nullptr) {
+        const auto visit = [&](const void* row, unsigned source, const U::TCHAR* worn_type = nullptr) {
+            const bool backpack = source == 0;
             auto* object_class = item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(row));
             if (!object_class) return true;
             auto* klass = U::Cast<U::UClass>(object_class);
@@ -291,28 +293,35 @@ namespace
             {
                 const auto& authored = text->GetPropertyValue(effects.GetRawPtr(index));
                 if (authored.Len() < 0 || authored.Len() > 256) return false;
-                if (!authored.IsEmpty()) count_effect(sought, U::FName{*authored, U::FNAME_Find}, &BountyCounts::gear);
+                if (authored.IsEmpty()) continue;
+                const U::FName name{*authored, U::FNAME_Find};
+                for (auto& effect : sought)
+                    if (effect.name == name)
+                    {
+                        ++effect.counts.gear;
+                        effect.counts.gear_sources |= 1u << source;
+                    }
             }
             return true;
         };
 
         const auto exact = [&](U::FStructProperty* prop) { return prop && prop->GetStruct().Get() == type; };
-        constexpr std::array stores{std::pair{STR("PlayerBackpack"), true}, std::pair{STR("PlayerEquipment"), false}};
-        for (const auto& [store, backpack] : stores)
+        constexpr std::array stores{std::pair{STR("PlayerBackpack"), 0u}, std::pair{STR("PlayerEquipment"), 3u}};
+        for (const auto& [store, source] : stores)
         {
             auto* property = field<U::FArrayProperty>(save, store);
             if (!property || !exact(U::CastField<U::FStructProperty>(property->GetInner()))) return false;
             U::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(save));
             if (rows.Num() < 0 || rows.Num() > max_inventory) return false;
             for (int index = 0; index < rows.Num(); ++index)
-                if (!visit(rows.GetRawPtr(index), backpack)) return false;
+                if (!visit(rows.GetRawPtr(index), source)) return false;
         }
         auto* armor = field<U::FStructProperty>(save, STR("PlayerArmor"));
         auto* helmet = field<U::FStructProperty>(save, STR("PlayerHelmet"));
         return exact(armor) && exact(helmet) &&
-            visit(armor->ContainerPtrToValuePtr<void>(save), false,
+            visit(armor->ContainerPtrToValuePtr<void>(save), 1,
                   STR("/Game/Classes/Armor_Items/Item_ArmorMaster_BP.Item_ArmorMaster_BP_C")) &&
-            visit(helmet->ContainerPtrToValuePtr<void>(save), false,
+            visit(helmet->ContainerPtrToValuePtr<void>(save), 2,
                   STR("/Game/Classes/Armor_Items/Item_HelmetMaster_BP.Item_HelmetMaster_BP_C"));
     }
 
@@ -1253,6 +1262,19 @@ namespace
 
 namespace silverfish::native_enemy_loot
 {
+    std::string_view save_passive_source(U::UObject* save, const U::FName& name)
+    {
+        BountyCounts counts;
+        if (!U::IsInGameThreadRaw() || !live(save) || save->GetClassPrivate() != find<U::UClass>(save_path) ||
+            !count_bounty(save, name, counts)) return {};
+        if (counts.timed) return "temporary";
+        if (counts.permanent) return "permanent";
+        constexpr std::array sources{"backpack", "armor", "helmet", "equipment"};
+        for (unsigned i = 0; i < sources.size(); ++i)
+            if (counts.gear_sources & (1u << i)) return sources[i];
+        return "none";
+    }
+
     bool count_save_passive(U::UObject* save, const U::FName& name, std::int32_t& count)
     {
         BountyCounts counts;

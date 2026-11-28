@@ -1012,6 +1012,8 @@ class Bridge:
                                    (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view")}
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
+        self._local_resident_crate_presses: deque[bytes] = deque()
+        self._local_resident_loot_presses: deque[bytes] = deque()
         self._local_door_confirmations: deque[bytes] = deque()
         self._local_door_presses: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
@@ -1101,7 +1103,8 @@ class Bridge:
     def _take_local_inputs(self, pending: deque[bytes]) -> list[bytes]:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
         room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
-                        len(self._local_door_presses),
+                        len(self._local_door_presses), len(self._local_resident_crate_presses),
+                        len(self._local_resident_loot_presses),
                         len(self._local_primary_records), len(self._local_reload_records), len(self._local_held_fire_records),
                         len(self._local_host_camera_records),
                         len(self._local_death_records), len(self._local_zone_records),
@@ -1115,6 +1118,10 @@ class Bridge:
                     self.wake_guest_update()
                 elif record.startswith((b"loot-crate-open\t", b"loot-lockpick\t")):
                     self._local_crate_records.append(record)
+                elif record.startswith(b"native-resident-crate-press\t"):
+                    self._local_resident_crate_presses.append(record)
+                elif record.startswith(b"native-resident-world-loot-press\t"):
+                    self._local_resident_loot_presses.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
                     self._local_door_confirmations.append(record)
                 elif record.startswith(b"native-stock-door-press\t"):
@@ -1178,9 +1185,43 @@ class Bridge:
     def native_crate_inputs(self) -> list[bytes]:
         return self._take_local_inputs(self._local_crate_records)
 
+    @staticmethod
+    def _resident_loot_press(raw: bytes, count: int) -> tuple[str, ...] | None:
+        try:
+            fields = tuple(raw.decode("ascii").split("\t"))
+        except UnicodeError:
+            return None
+        if len(fields) != count:
+            return None
+        session, visit, scope, area, pawn = fields[1:6]
+        if native_world_loot.resident_scope("@".join((session, visit, scope, pawn)), area) is None:
+            return None
+        return fields
+
+    def resident_crate_presses(self) -> list[tuple[str, str, str, str, str, int, str]]:
+        presses = []
+        for raw in self._take_local_inputs(self._local_resident_crate_presses):
+            row = self._resident_loot_press(raw, 8)
+            if row:
+                _, session, visit, scope, area, pawn, sequence, crate = row
+                if (press := _held_input_sequence(sequence)) and native_crate_outcome.supported(crate, area, resident=True):
+                    presses.append((session, visit, scope, area, pawn, press, crate))
+        return presses
+
+    def resident_world_loot_presses(self) -> list[tuple[str, str, str, str, str, str, str, int]]:
+        presses = []
+        for raw in self._take_local_inputs(self._local_resident_loot_presses):
+            row = self._resident_loot_press(raw, 9)
+            if row:
+                _, session, visit, scope, area, pawn, projection, identity, sequence = row
+                if target := native_world_loot.target_parts(f"world-loot:{projection}:{identity}:{sequence}"):
+                    presses.append((session, visit, scope, area, pawn, *target))
+        return presses
+
     def stock_interaction_ready(self, *, crates=False) -> bool:
-        pending = self._local_crate_records if crates else self._local_interaction_records
-        return bool(pending or not crates and self._local_door_presses
+        pending = ((self._local_crate_records, self._local_resident_crate_presses) if crates else
+                   (self._local_interaction_records, self._local_door_presses, self._local_resident_loot_presses))
+        return bool(any(pending)
                     or self.local_bridge is not None and self.local_bridge.input_ready())
 
     def native_melee_input_requests(self):
@@ -4356,11 +4397,13 @@ class Bridge:
         fields = (uuid.uuid4().hex, action, *arguments)
         if timing is not None:
             timing["bridge_ticket"] = fields[0]
-        long_fields = (range(7, len(fields), 3) if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
+        long_fields = (range(8 if self.resident_host_native_status else 7, len(fields), 3)
+                       if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
                        (5, 6) if action == native_board_contract.MENU_OPEN else
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
                        (16,) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
-                       (9,) if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)
+                       (10 if self.resident_guest_native_status and action == native_world_loot.PRESENT_CLAIM else 9,)
+                       if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)
                        and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
         if any(len(value) > (8192 if index in long_fields else 1024)

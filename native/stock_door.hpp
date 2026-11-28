@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace RC::Unreal { class UObject; class UWorld; }
 
@@ -30,6 +31,12 @@ namespace silverfish::native_stock_door
         std::uint8_t collision{};
     };
 
+    struct LocalOutcome
+    {
+        std::string actor;
+        Outcome outcome;
+    };
+
     enum class Stage { refused, pending, settled };
     struct Dispatch
     {
@@ -40,6 +47,8 @@ namespace silverfish::native_stock_door
 
     // The input owner supplies the exact component captured by the stock press.
     std::optional<Intent> from_press(const Seat& seat, RC::Unreal::UObject* knob);
+    // Refresh the exact native host lease and take newly settled stock motions.
+    std::vector<LocalOutcome> observe_host(const Seat& seat);
     std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr);
     Dispatch dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
         RC::Unreal::UObject* exact_detached_save, std::string_view actor, bool open);

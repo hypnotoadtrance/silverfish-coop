@@ -5,11 +5,12 @@ namespace silverfish::stock_door_fixture
 {
     namespace U = RC::Unreal;
 
-    std::string_view press(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target)
+    std::string_view press(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                          const char* private_flag)
     {
         auto& binding = resident.binding;
         const auto now = Clock::now();
-        if (!env_flag("SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF") || !fixture_enabled() ||
+        if (!env_flag(private_flag) || !fixture_enabled() ||
             !available() || now >= binding.expires || binding.pawn.Get() != pawn ||
             !live_scope(binding) || !resident_visit_matches() || !standing(pawn) || !live(knob))
             return "door_fixture_guest_input_not_ready";

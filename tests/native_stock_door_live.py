@@ -33,14 +33,15 @@ def same_visit(row, identity):
         identity["session"], identity["visit"], CROSSROADS)
 
 
-async def run_optional(shared, identity, side, run):
+async def run_optional(shared, identity, side, run, *, name="door", area=CROSSROADS):
     """Record an independent result, then let both seats resume the zone proof."""
     other = {"a": "b", "b": "a"}[side]
-    path = shared / f"{side}-stock-door-outcome.json"
-    peer_path = shared / f"{other}-stock-door-outcome.json"
+    path = shared / f"{side}-stock-{name}-outcome.json"
+    peer_path = shared / f"{other}-stock-{name}-outcome.json"
 
     def matches(row):
-        return same_visit(row, identity)
+        return (row.get("session"), row.get("visit"), row.get("map")) == (
+            identity["session"], identity["visit"], area)
 
     own = asyncio.create_task(run)
     peer = asyncio.create_task(message(peer_path, lambda row: matches(row) and not row["verified"], timeout=65))

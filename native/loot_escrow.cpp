@@ -446,6 +446,15 @@ namespace
         return encoded;
     }
 
+    bool export_row(const Inventory& inventory, Unreal::UObject* context, const void* row,
+                    silverfish::loot_escrow::StockRow& item)
+    {
+        item.guid = print_guid(inventory.identity(row));
+        item.class_path = RC::to_utf8_string(inventory.klass(row)->GetPathName());
+        item.text = item_text(inventory, context, row);
+        return !item.text.empty() && silverfish::content_paths::item_class(std::string_view{item.class_path});
+    }
+
     int export_escrow(const Lua& lua)
     {
         if (!enabled() || !Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 1 || !lua.is_integer(1))
@@ -467,19 +476,12 @@ namespace
         Unreal::FScriptArrayHelper rows(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(escrow));
         if (!qualified_escrow(inventory, escrow, rows, max_container_slots))
             return result(lua, false, "native_loot_export_escrow_unqualified");
-        struct Item
-        {
-            std::string guid, class_path, text;
-        };
-        std::array<Item, max_container_slots> items;
+        std::array<silverfish::loot_escrow::StockRow, max_container_slots> items;
         for (int index = 0; index < rows.Num(); ++index)
         {
             const auto* row = rows.GetRawPtr(index);
             auto& item = items[index];
-            item.guid = print_guid(inventory.identity(row));
-            item.class_path = RC::to_utf8_string(inventory.klass(row)->GetPathName());
-            item.text = item_text(inventory, escrow, row);
-            if (item.text.empty() || !silverfish::content_paths::item_class(std::string_view{item.class_path}))
+            if (!export_row(inventory, escrow, row, item))
                 return result(lua, false, "native_loot_export_payload_unavailable");
         }
         result(lua, true, "exported");
@@ -511,32 +513,44 @@ namespace
         const auto count = (argc - 2) / 3;
         if (capacity < 1 || capacity > max_container_slots || count > capacity)
             return result(lua, false, "native_loot_import_capacity");
-        Inventory inventory;
-        if (!inventory.bind()) return result(lua, false, "native_loot_inventory_schema_unavailable");
-        std::string_view failure;
-        auto* scratch = isolated_save(arguments[0], inventory, failure);
-        if (!scratch) return result(lua, false, failure);
-        Unreal::FScriptArrayHelper rows(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(scratch));
-        if (rows.Num() != 0 || !qualified_escrow(inventory, scratch, rows, static_cast<int>(capacity)))
-            return result(lua, false, "native_loot_blank_escrow_required");
-        AddedRows append{rows};
+        std::array<silverfish::loot_escrow::StockRow, max_container_slots> items;
         for (int index = 0; index < count; ++index)
         {
             if (!lua.is_string(1) || !lua.is_string(2) || !lua.is_string(3))
                 return result(lua, false, "native_loot_import_arguments");
-            const auto guid = parse_guid(lua.get_string());
-            const auto class_path = lua.get_string();
-            const auto text = lua.get_string();
+            items[index] = {std::string(lua.get_string()), std::string(lua.get_string()), std::string(lua.get_string())};
+        }
+        const auto failure = silverfish::loot_escrow::import_stock_rows(
+            reinterpret_cast<Unreal::UObject*>(arguments[0]), static_cast<std::size_t>(capacity),
+            std::span{items}.first(static_cast<std::size_t>(count)));
+        return result(lua, failure.empty(), failure.empty() ? "imported" : failure);
+    }
+
+    std::string_view import_rows(Address requested, std::size_t capacity,
+                                 std::span<const silverfish::loot_escrow::StockRow> items)
+    {
+        Inventory inventory;
+        if (!inventory.bind()) return "native_loot_inventory_schema_unavailable";
+        std::string_view failure;
+        auto* scratch = isolated_save(requested, inventory, failure);
+        if (!scratch) return failure;
+        Unreal::FScriptArrayHelper rows(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(scratch));
+        if (rows.Num() || !qualified_escrow(inventory, scratch, rows, static_cast<int>(capacity)))
+            return "native_loot_blank_escrow_required";
+        AddedRows append{rows};
+        for (const auto& [identity, class_path, text] : items)
+        {
+            const auto guid = parse_guid(identity);
             if (guid == Guid{} || class_path.size() > 512 ||
                 !silverfish::content_paths::item_class(std::string_view{class_path}) ||
                 text.empty() || text.size() > max_item_text || !text.starts_with('(') || !text.ends_with(')') ||
                 std::ranges::any_of(text, [](unsigned char value) { return value < 32; }))
-                return result(lua, false, "native_loot_import_payload_unqualified");
+                return "native_loot_import_payload_unqualified";
             try
             {
                 auto* expected = find<Unreal::UClass>(RC::to_wstring(class_path).c_str());
                 if (!live(expected) || !expected->IsChildOf(inventory.item_base))
-                    return result(lua, false, "native_loot_import_class_unavailable");
+                    return "native_loot_import_class_unavailable";
                 const auto target = rows.AddValue();
                 auto* row = rows.GetRawPtr(target);
                 const auto decoded = RC::to_wstring(text);
@@ -544,17 +558,18 @@ namespace
                 if (tail != decoded.data() + decoded.size() || inventory.klass(row) != expected ||
                     inventory.identity(row) != guid || !std::isfinite(inventory.weight->GetPropertyValueInContainer(row)) ||
                     inventory.ammo->GetPropertyValueInContainer(row) < -1 || item_text(inventory, scratch, row) != text)
-                    return result(lua, false, "native_loot_import_payload_mismatch");
+                    return "native_loot_import_payload_mismatch";
             }
             catch (const std::exception&)
             {
-                return result(lua, false, "native_loot_import_encoding");
+                return "native_loot_import_encoding";
             }
         }
-        if (rows.Num() != count || !qualified_escrow(inventory, scratch, rows, static_cast<int>(capacity)))
-            return result(lua, false, "native_loot_import_identity_conflict");
+        if (rows.Num() != static_cast<int>(items.size()) ||
+            !qualified_escrow(inventory, scratch, rows, static_cast<int>(capacity)))
+            return "native_loot_import_identity_conflict";
         append.committed = true;
-        return result(lua, true, "imported");
+        return {};
     }
 
     bool sealed_package_row(const Inventory& inventory, const void* row)
@@ -979,75 +994,67 @@ namespace
         return instance;
     }
 
-    template <bool enemy, bool merge_only = false>
-    int claim(const Lua& lua)
+    template <bool enemy, bool merge_only, typename Qualify>
+    silverfish::loot_escrow::ClaimResult claim_row(const Qualify& qualify, Address scratch, Address container,
+                                                 const Guid& guid, bool include_row)
     {
-        std::array<Address, 4> arguments{};
-        const auto argc = lua.get_stack_size();
-        if (!enabled() || !Unreal::IsInGameThreadRaw() || (argc != 5 && (enemy || merge_only || argc != 6)) || !lua.is_string(5) ||
-            !read_addresses(lua, arguments, 4)) return result(lua, false, "native_loot_escrow_claim_unavailable");
-        const auto guid = parse_guid(lua.get_string());
-        if (guid == Guid{}) return result(lua, false, "native_loot_exact_escrow_guid_required");
-        const auto qualify = [&](Owner& context) {
-            if constexpr (enemy)
-                return silverfish::native_enemy_loot::qualify_escrow_claimant(arguments[0], arguments[1], arguments[2], context);
-            return silverfish::shared_loot::qualify_escrow_owner(arguments[0], arguments[1], arguments[2], context);
+        using silverfish::loot_escrow::ClaimResult;
+        const auto refuse = [](std::string_view status) -> ClaimResult {
+            return {false, status};
         };
         Owner owner;
-        if (!qualify(owner))
-            return result(lua, false, "native_loot_exact_claimant_unavailable");
-        int capacity = max_escrow;
-        if (argc == 6)
-        {
-            std::array<Address, 1> container{};
-            if (read_addresses(lua, container, 1)) capacity = silverfish::shared_loot::qualified_container_capacity(container[0], owner.world);
-            else capacity = 0;
-            if (!capacity) return result(lua, false, "native_loot_escrow_container_source_unqualified");
-        }
+        if (!qualify(owner)) return refuse("native_loot_exact_claimant_unavailable");
+        const int capacity = container
+            ? silverfish::shared_loot::qualified_container_capacity(container, owner.world) : max_escrow;
+        if (!capacity) return refuse("native_loot_escrow_container_source_unqualified");
         Inventory inventory;
-        if (!inventory.bind()) return result(lua, false, "native_loot_inventory_schema_unavailable");
+        if (!inventory.bind()) return refuse("native_loot_inventory_schema_unavailable");
         std::array<Unreal::UObject*, max_party> protected_saves{};
-        if (!other_saves(owner, inventory, protected_saves)) return result(lua, false, "native_loot_save_ownership_conflict");
+        if (!other_saves(owner, inventory, protected_saves)) return refuse("native_loot_save_ownership_conflict");
         std::string_view failure;
-        auto* escrow = claim_escrow(arguments[3], inventory, owner, protected_saves, failure);
-        if (!escrow) return result(lua, false, failure);
+        auto* escrow = claim_escrow(scratch, inventory, owner, protected_saves, failure);
+        if (!escrow) return refuse(failure);
         Unreal::FScriptArrayHelper source(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(escrow));
-        if (!qualified_escrow(inventory, escrow, source, capacity)) return result(lua, false, "native_loot_escrow_shape_changed");
+        if (!qualified_escrow(inventory, escrow, source, capacity)) return refuse("native_loot_escrow_shape_changed");
         const void* item = nullptr;
         for (int index = 0; index < source.Num(); ++index)
         {
             const void* row = source.GetRawPtr(index);
             if (inventory.identity(row) == guid) item = row;
         }
-        if (!item) return result(lua, false, "native_loot_escrow_item_unavailable");
+        if (!item) return refuse("native_loot_escrow_item_unavailable");
         if constexpr (enemy)
         {
             auto* shell = find<Unreal::UClass>(STR("/Game/Classes/Items/Ammo_ShotgunShells_BP.Ammo_ShotgunShells_BP_C"));
             const auto count = inventory.ammo->GetPropertyValueInContainer(item);
             if (!shell || source.Num() != 1 || inventory.klass(item) != shell || count < 3 || count > 9)
-                return result(lua, false, "native_enemy_escrow_ammunition_unqualified");
+                return refuse("native_enemy_escrow_ammunition_unqualified");
         }
 
         auto* item_type = Unreal::Cast<Unreal::UClass>(inventory.klass(item));
         const bool cash = !enemy && silverfish::stock_cash::is_family(item_type);
         const int amount = cash ? inventory.value->GetPropertyValueInContainer(item) : 0;
         if (cash && !silverfish::stock_cash::qualified_value(item_type, amount))
-            return result(lua, false, "native_loot_cash_payload_unqualified");
+            return refuse("native_loot_cash_payload_unqualified");
+
+        const auto capture = [&](ClaimResult& receipt, const void* row) {
+            return !include_row || export_row(inventory, owner.save, row, receipt.inventory.emplace());
+        };
 
         Match recipient;
         if (!inspect_owner(inventory, owner.save, guid, recipient) || recipient.count > 1 ||
             (recipient.row && !inventory.identical(item, recipient.row)))
-            return result(lua, false, "native_loot_claimant_guid_conflict");
+            return refuse("native_loot_claimant_guid_conflict");
         auto* backpack = inventory.backpack;
         auto* target = backpack->ContainerPtrToValuePtr<void>(owner.save);
         Unreal::FScriptArrayHelper destination(backpack, target);
         if (destination.Num() && source.GetRawPtr(0) == destination.GetRawPtr(0))
-            return result(lua, false, "native_loot_escrow_backpack_alias");
+            return refuse("native_loot_escrow_backpack_alias");
         auto stack = cash || recipient.row ? StackPickup{} : propose_stack(inventory, item_type, item, destination);
         if constexpr (merge_only)
         {
-            if (cash || recipient.row) return result(lua, false, "native_loot_ground_merge_already_owned_or_cash");
-            if (!stack.row) return result(lua, true, "append");
+            if (cash || recipient.row) return refuse("native_loot_ground_merge_already_owned_or_cash");
+            if (!stack.row) return {true, "append"};
         }
         std::array<Value, max_party> protected_backpacks;
         for (std::size_t index = 0; index < protected_saves.size() && protected_saves[index]; ++index)
@@ -1055,19 +1062,23 @@ namespace
             auto* save = protected_saves[index];
             Match other;
             if (!inspect_owner(inventory, save, guid, other) || other.count)
-                return result(lua, false, "native_loot_other_owner_guid_conflict");
+                return refuse("native_loot_other_owner_guid_conflict");
             auto* data = backpack->ContainerPtrToValuePtr<void>(save);
             Unreal::FScriptArrayHelper rows(backpack, data);
             if (data == target || (rows.Num() && destination.Num() && rows.GetRawPtr(0) == destination.GetRawPtr(0)))
-                return result(lua, false, "native_loot_save_backpack_alias");
+                return refuse("native_loot_save_backpack_alias");
             if (!recipient.row) protected_backpacks[index] = copy_value(backpack, data);
-            if (!recipient.row && !protected_backpacks[index]) return result(lua, false, "native_loot_save_snapshot_unavailable");
+            if (!recipient.row && !protected_backpacks[index]) return refuse("native_loot_save_snapshot_unavailable");
         }
         if (recipient.row)
-            return cash ? result(lua, false, "native_loot_cash_inventory_conflict") : result(lua, true, "already_claimed");
+        {
+            if (cash) return refuse("native_loot_cash_inventory_conflict");
+            ClaimResult receipt{true, "already_claimed"};
+            return capture(receipt, recipient.row) ? std::move(receipt) : refuse("native_loot_claim_payload_unavailable");
+        }
         auto before = copy_value(backpack, target);
         auto escrow_before = copy_value(backpack, backpack->ContainerPtrToValuePtr<void>(escrow));
-        if (!before || !escrow_before) return result(lua, false, "native_loot_save_snapshot_unavailable");
+        if (!before || !escrow_before) return refuse("native_loot_save_snapshot_unavailable");
 
         const auto same_owner_and_escrow = [&] {
             Owner current;
@@ -1087,10 +1098,10 @@ namespace
         {
             auto* instance = canonical_game_instance(owner);
             silverfish::stock_wallet::Wallet wallet;
-            if (!instance || !wallet.bind(instance)) return result(lua, false, "native_loot_cash_schema_unavailable");
+            if (!instance || !wallet.bind(instance)) return refuse("native_loot_cash_schema_unavailable");
             const auto balance = wallet.amount(instance);
             if (balance < 0 || balance > (std::numeric_limits<int>::max)() - amount)
-                return result(lua, false, "native_loot_cash_wallet_out_of_range");
+                return refuse("native_loot_cash_wallet_out_of_range");
 
             // Give_PlayerCash is the same stock call used by Money_Master's Interact.
             wallet.change(instance, amount, false);
@@ -1098,14 +1109,8 @@ namespace
             if (!found || updated != balance + amount || !same_owner_and_escrow() ||
                 canonical_game_instance(owner) != instance || !backpack->Identical(before.get(), target) ||
                 !protected_inventories_unchanged())
-                return result(lua, false, "mutation_unverified_native_loot_cash_readback");
-
-            lua.set_bool(true);
-            lua.set_string("cash_credited");
-            lua.set_integer(amount);
-            lua.set_integer(balance);
-            lua.set_integer(updated);
-            return 5;
+                return refuse("mutation_unverified_native_loot_cash_readback");
+            return {true, "cash_credited", amount, balance, updated};
         }
 
         if (stack.row)
@@ -1113,20 +1118,20 @@ namespace
             const auto* current = destination.GetRawPtr(stack.index);
             Match existing;
             if (!inspect_owner(inventory, owner.save, stack.guid, existing) || existing.count != 1 || existing.row != current)
-                return result(lua, false, "native_loot_claimant_stack_guid_conflict");
+                return refuse("native_loot_claimant_stack_guid_conflict");
             for (auto* save : protected_saves)
             {
                 if (!save) break;
                 Match other;
                 if (!inspect_owner(inventory, save, stack.guid, other) || other.count)
-                    return result(lua, false, "native_loot_other_owner_stack_guid_conflict");
+                    return refuse("native_loot_other_owner_stack_guid_conflict");
             }
             const std::array<Unreal::FProperty*, 3> gear{inventory.equipment, inventory.armor, inventory.helmet};
             std::array<Value, gear.size()> gear_before;
             for (std::size_t index = 0; index < gear.size(); ++index)
             {
                 gear_before[index] = copy_value(gear[index], gear[index]->ContainerPtrToValuePtr<void>(owner.save));
-                if (!gear_before[index]) return result(lua, false, "native_loot_save_snapshot_unavailable");
+                if (!gear_before[index]) return refuse("native_loot_save_snapshot_unavailable");
             }
             const auto gear_unchanged = [&] {
                 for (std::size_t index = 0; index < gear.size(); ++index)
@@ -1138,11 +1143,14 @@ namespace
                 owner.pawn, inventory.row, current, stack.row.get(), stack.units);
             if (!same_owner_and_escrow() || !backpack->Identical(before.get(), target) ||
                 !gear_unchanged() || !protected_inventories_unchanged())
-                return result(lua, false, "mutation_unverified_native_loot_stock_stack_calculation");
+                return refuse("mutation_unverified_native_loot_stock_stack_calculation");
             if (stock_agrees)
             {
+                ClaimResult receipt{true, "merged", stack.units, stack.before, stack.before + stack.units,
+                                    print_guid(stack.guid)};
+                if (!capture(receipt, stack.row.get())) return refuse("native_loot_claim_payload_unavailable");
                 auto proposed = copy_value(backpack, before.get());
-                if (!proposed) return result(lua, false, "native_loot_save_snapshot_unavailable");
+                if (!proposed) return refuse("native_loot_save_snapshot_unavailable");
                 Unreal::FScriptArrayHelper staged(backpack, proposed.get());
                 inventory.row->CopyCompleteValue(staged.GetRawPtr(stack.index), stack.row.get());
                 backpack->CopyCompleteValue(target, proposed.get());
@@ -1151,42 +1159,152 @@ namespace
                     !inventory.identical(destination.GetRawPtr(stack.index), stack.row.get()))
                 {
                     if (same_owner_and_escrow()) backpack->CopyCompleteValue(target, before.get());
-                    return result(lua, false, "mutation_unverified_native_loot_stack_readback");
+                    return refuse("mutation_unverified_native_loot_stack_readback");
                 }
-                result(lua, true, "merged");
-                lua.set_integer(stack.units);
-                lua.set_integer(stack.before);
-                lua.set_integer(stack.before + stack.units);
-                lua.set_string(print_guid(stack.guid));
-                return 6;
+                return receipt;
             }
         }
-        if constexpr (merge_only) return result(lua, true, "append");
+        if constexpr (merge_only) return {true, "append"};
 
-        if (destination.Num() >= max_inventory) return result(lua, false, "native_loot_claimant_backpack_full");
+        if (destination.Num() >= max_inventory) return refuse("native_loot_claimant_backpack_full");
+        ClaimResult receipt{true, "claimed"};
+        if (!capture(receipt, item)) return refuse("native_loot_claim_payload_unavailable");
         AddedRows append{destination};
         const auto index = destination.AddValue();
         if (index != append.before || destination.Num() != append.before + 1)
-            return result(lua, false, "native_loot_claim_append_unverified");
+            return refuse("native_loot_claim_append_unverified");
         auto* new_row = destination.GetRawPtr(index);
         inventory.row->CopyCompleteValue(new_row, item);
         if (!inventory.identical(new_row, item) || !same_owner_and_escrow())
-            return result(lua, false, "native_loot_claim_payload_or_owner_unverified");
+            return refuse("native_loot_claim_payload_or_owner_unverified");
         Unreal::FScriptArrayHelper old(backpack, before.get());
         for (int i = 0; i < append.before; ++i)
         {
             if (!inventory.identical(old.GetRawPtr(i), destination.GetRawPtr(i)))
-                return result(lua, false, "native_loot_claim_backpack_changed");
+                return refuse("native_loot_claim_backpack_changed");
         }
         if (!protected_inventories_unchanged())
-            return result(lua, false, "native_loot_other_owner_backpack_changed");
+            return refuse("native_loot_other_owner_backpack_changed");
         append.committed = true;
-        return result(lua, true, "claimed");
+        return receipt;
+    }
+
+    template <bool enemy, bool merge_only = false>
+    int claim(const Lua& lua)
+    {
+        std::array<Address, 4> arguments{};
+        const auto argc = lua.get_stack_size();
+        if (!enabled() || !Unreal::IsInGameThreadRaw() || (argc != 5 && (enemy || merge_only || argc != 6)) ||
+            !lua.is_string(5) || !read_addresses(lua, arguments, 4))
+            return result(lua, false, "native_loot_escrow_claim_unavailable");
+        const auto guid = parse_guid(lua.get_string());
+        if (guid == Guid{}) return result(lua, false, "native_loot_exact_escrow_guid_required");
+        std::array<Address, 1> container{};
+        if (argc == 6 && !read_addresses(lua, container, 1))
+            return result(lua, false, "native_loot_escrow_container_source_unqualified");
+        const auto qualify = [&](Owner& owner) {
+            if constexpr (enemy)
+                return silverfish::native_enemy_loot::qualify_escrow_claimant(arguments[0], arguments[1], arguments[2], owner);
+            return silverfish::shared_loot::qualify_escrow_owner(arguments[0], arguments[1], arguments[2], owner);
+        };
+        const auto receipt = claim_row<enemy, merge_only>(qualify, arguments[3], container[0], guid, false);
+        result(lua, receipt.accepted, receipt.status);
+        if (receipt.status != "cash_credited" && receipt.status != "merged") return 2;
+        lua.set_integer(receipt.amount);
+        lua.set_integer(receipt.before);
+        lua.set_integer(receipt.after);
+        if (receipt.status == "cash_credited") return 5;
+        lua.set_string(receipt.inventory_guid);
+        return 6;
     }
 }
 
 namespace silverfish::loot_escrow
 {
+    std::string_view export_stock_roll(Unreal::UObject* crate, const ContainerAddresses& outputs,
+                                      std::size_t slots, std::vector<RollRow>& rows)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !crate || !slots || slots > max_container_slots)
+            return "native_loot_escrow_capture_unavailable";
+        const auto requested = reinterpret_cast<Address>(crate);
+        Owner owner;
+        ContainerActors actors{};
+        if (!shared_loot::verified_escrow_roll(requested, outputs, slots, owner, actors, false))
+            return "native_loot_verified_roll_unavailable";
+        Inventory inventory;
+        if (!inventory.bind()) return "native_loot_inventory_schema_unavailable";
+        std::vector<RollRow> candidate;
+        try
+        {
+            candidate.reserve(slots);
+            for (auto* actor : std::span{actors}.first(slots))
+            {
+                if (!actor) continue;
+                if (!live(actor) || !actor->IsA(inventory.item_base))
+                    return "native_loot_stock_actor_conversion_unverified";
+                const auto stock = convert(inventory, owner.pawn, actor);
+                if (!stock) return "native_loot_stock_actor_conversion_unverified";
+                RollRow item{actor};
+                if (!export_row(inventory, owner.save, stock.get(), item.row))
+                    return "native_loot_export_payload_unavailable";
+                if (std::ranges::any_of(candidate, [&](const RollRow& prior) {
+                        return prior.row.guid == item.row.guid;
+                    })) return "native_loot_escrow_guid_conflict";
+                auto* placed = static_cast<Unreal::AActor*>(actor);
+                const auto location = placed->K2_GetActorLocation();
+                const auto rotation = placed->K2_GetActorRotation();
+                const auto scale = placed->GetActorScale3D();
+                item.transform = {location.X(), location.Y(), location.Z(), rotation.GetPitch(), rotation.GetYaw(),
+                                  rotation.GetRoll(), scale.X(), scale.Y(), scale.Z()};
+                item.actor_name = RC::to_utf8_string(actor->GetFullName());
+                item.ammo = inventory.ammo->GetPropertyValueInContainer(stock.get());
+                if (item.actor_name.empty() || item.actor_name.size() > 512 || item.ammo < -1 ||
+                    !std::ranges::all_of(item.transform, [](double value) { return std::isfinite(value); }))
+                    return "native_loot_result_item_unavailable";
+                candidate.push_back(std::move(item));
+            }
+        }
+        catch (const std::exception&)
+        {
+            return "native_loot_export_payload_unavailable";
+        }
+        // Consume only after every typed row and stock pose is verified.
+        if (!shared_loot::verified_escrow_roll(requested, outputs, slots, owner, actors, true))
+            return "native_loot_escrow_roll_changed";
+        rows = std::move(candidate);
+        return {};
+    }
+
+    std::string_view import_stock_rows(Unreal::UObject* scratch, std::size_t capacity, std::span<const StockRow> rows)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !scratch) return "native_loot_import_arguments";
+        if (!capacity || capacity > max_container_slots || rows.size() > capacity) return "native_loot_import_capacity";
+        return import_rows(reinterpret_cast<Address>(scratch), capacity, rows);
+    }
+
+    ClaimResult claim_stock_row(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
+                                Unreal::UObject* stock, Unreal::UObject* scratch, Unreal::UObject* crate,
+                                std::string_view identity)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !world || !pawn || !save || !stock || !scratch || !crate)
+            return {false, "native_loot_escrow_claim_unavailable"};
+        const auto guid = parse_guid(identity);
+        if (guid == Guid{}) return {false, "native_loot_exact_escrow_guid_required"};
+        const auto qualify = [&](Owner& owner) {
+            return shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
+                reinterpret_cast<Address>(save), reinterpret_cast<Address>(stock), owner);
+        };
+        try
+        {
+            return claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch),
+                                          reinterpret_cast<Address>(crate), guid, true);
+        }
+        catch (const std::exception&)
+        {
+            return {false, "native_loot_claim_payload_unavailable"};
+        }
+    }
+
     template <typename Receive>
     static bool with_stock_stack(Unreal::UObject* pawn, Unreal::FStructProperty* row,
                                  const void* previous, int difference, Receive receive)

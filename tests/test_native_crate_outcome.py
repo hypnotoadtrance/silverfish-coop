@@ -1,10 +1,14 @@
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock
+import uuid
 
-from tools.silverfish import native_crate_outcome as transfer, native_loot, party
-from tools.silverfish.runtime import _read_crate_state, split_crate_input_outcomes
+from tools.silverfish import link, native_crate_outcome as transfer, native_guest_ui, native_inventory_grant
+from tools.silverfish import native_loot, native_world_loot, party, runtime, service
+from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_state, split_crate_input_outcomes
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -64,6 +68,171 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
             await transfer.accept(self.host, self.bridge, "guest", body, "a" * 32)
         self.bridge.command.assert_not_awaited()
+
+    async def test_resident_crate_adoption_and_claim_settle_once_in_memory(self):
+        character = str(uuid.UUID(int=1))
+        operation = "a" * 32
+        party.add_player(self.host.party, character)
+        self.host.native_recipients = lambda: {character: {"connected": True, "pawn": "guest pawn"},
+                                              "friend": {"connected": True, "pawn": "friend pawn"}}
+        self.host.native_zones = True
+        self.host.fixtures = False
+        self.host.last_seen = time.monotonic()
+        self.host.last_game.update(native_guest_save_retention=True, pawns={"guest": {"name": "guest pawn"}})
+        self.host.checkpoint_native = AsyncMock()
+        self.host.queue_guest_save = MagicMock()
+
+        async def command(action, pawn, crate, *arguments, **options):
+            self.assertEqual((pawn, crate), ("guest pawn", self.crate))
+            if action == transfer.ADOPT:
+                slot, owner, guid, class_path, text = arguments
+                self.assertEqual((owner, guid, class_path, text),
+                                 (character, self.item["guid"], self.item["class_path"], "(Ammo=1)"))
+                return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+            guid, slot, x, y, z, mode, owner = arguments
+            self.assertEqual((action, owner, guid, x, y, z, mode),
+                             (native_loot.CLAIM, character, self.item["guid"], "12", "30", "50", "defer-save"))
+            return {"map": OBSERVATORY, "state": "hosting", native_loot.CLAIM_REPLY_BYTES: 1,
+                    native_inventory_grant.PICKUP: {"guid": guid, "text": "(Ammo=1)"},
+                    "native_loot": {"action": "claim", "map": OBSERVATORY, "pawn": pawn, "crate": crate,
+                                    "escrow_slot": slot, "ok": True, "invoked": True, "status": "claimed",
+                                    "retained": True}}
+
+        self.bridge.command.side_effect = command
+        body = transfer.report_body(self.epoch, self.crate, self.outcome)
+        accepted = await transfer.accept(self.host, self.bridge, character, body, operation, resident=True)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, character, body, operation, resident=True), accepted)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", body, "c" * 32, resident=True), accepted)
+        target = f"{self.item['guid']}@{self.crate}@-@{self.epoch}"
+        for wrong in (target[:-32] + "f" * 32, target.rsplit("@", 2)[0]):
+            with self.assertRaisesRegex(party.RuleError, "native_loot_claim_visit_unavailable"):
+                await native_loot.perform(self.host, self.bridge, character, "claim", wrong, "d" * 32,
+                                          defer_save=True, resident=True)
+        claimed = await native_loot.perform(self.host, self.bridge, character, "claim", target, "d" * 32,
+                                            defer_save=True, resident=True)
+        self.assertEqual(claimed["native_loot_claim"]["claimed_by"], character)
+        self.assertEqual(await native_loot.perform(self.host, self.bridge, character, "claim", target, "d" * 32,
+                                                   defer_save=True, resident=True), claimed)
+        typed = claimed[native_inventory_grant.PICKUP]
+        self.assertEqual((typed["guid"], typed["text"], typed["owner"], typed["epoch"]),
+                         (self.item["guid"], "(Ammo=1)", character, self.epoch))
+        self.assertNotIn(native_inventory_grant.PICKUP, self.host.party["receipts"][character][-1]["result"])
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.host.checkpoint_native.assert_not_awaited()
+        self.host.queue_guest_save.assert_called_once_with(character, "guest pawn", game=self.host.last_game)
+
+    async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
+        session, character = "d" * 32, uuid.UUID(int=1)
+        scope = session, self.epoch, OBSERVATORY, "guest pawn"
+        client = service.Client.__new__(service.Client)
+        client.invite = {"native_loot_input": True, "character_id": str(character)}
+        client.host_session, client.zone_epoch = session, self.epoch
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": character.hex,
+                            NATIVE_RESIDENT_GUEST_STATUS: True}
+        client.control = MagicMock()
+        client.trace_crate_timing = False
+        client.stock_interaction_scope = lambda: scope
+        client.provisional_crate_rolls = {}
+        client.world_loot_wake = asyncio.Event()
+        client.gameplay = {}
+        current = session, self.epoch, character.hex, OBSERVATORY, "guest pawn", 7, self.crate
+        client.bridge = SimpleNamespace(local_bridge=object(), input_namespace=uuid.UUID(int=2),
+                                        resident_crate_presses=lambda: [
+                                            (*current[:1], "f" * 32, *current[2:]),
+                                            (*current[:2], "c" * 32, *current[3:]),
+                                            (*current[:4], "old pawn", *current[5:]), current,
+                                        ],
+                                        command=AsyncMock(return_value={"outcome": self.outcome}))
+
+        async def report(action, operation, body):
+            self.assertEqual((action, transfer.decode_report(body, OBSERVATORY)["epoch"]),
+                             (transfer.REPORT, self.epoch))
+            return {"native_loot_roll": transfer.observed_roll(self.crate, OBSERVATORY, str(character),
+                                                              operation, self.outcome)}
+
+        client.gameplay_action = AsyncMock(side_effect=report)
+        await client.service_crate_interaction(scope)
+        client.bridge.command.assert_awaited_once_with(transfer.LOCAL_ROLL, self.crate, "7",
+                                                      timeout=3, update_status=False)
+        client.gameplay_action.assert_awaited_once()
+        self.assertEqual(client.provisional_crate_rolls, {})
+        client.gameplay_action.reset_mock()
+        client.bridge.command.return_value = {"message": "unavailable"}
+        with self.assertRaisesRegex(party.RuleError, "native_loot_outcome_unavailable"):
+            await client.open_stock_crate(scope, "b" * 32, self.crate, 8)
+        client.gameplay_action.assert_not_awaited()
+
+    def test_resident_crate_and_pickup_inputs_keep_separate_scoped_queues(self):
+        bridge = runtime.Bridge(None, None)
+        session, scope, projection, identity = "c" * 32, "d" * 32, "1" * 32, "2" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        owner = (session, self.epoch, scope, OBSERVATORY, pawn)
+        body = "\t".join(owner)
+        crate = f"native-resident-crate-press\t{body}\t7\t{self.crate}".encode()
+        pickup = f"native-resident-world-loot-press\t{body}\t{projection}\t{identity}\t8".encode()
+        records = [crate, pickup, crate.replace(b"Pawn", b"Wrong").replace(b"_FP_", b"_AI_"),
+                   pickup.replace(b"\t8", b"\t0"), b"interact\t3"]
+        bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records),
+                                             read_input=lambda limit: [records.pop(0) for _ in range(min(limit, len(records)))])
+        self.assertEqual(bridge.resident_crate_presses(), [(*owner, 7, self.crate)])
+        self.assertTrue(bridge.stock_interaction_ready())
+        self.assertEqual(bridge.resident_world_loot_presses(), [(*owner, projection, identity, 8)])
+        self.assertEqual(len(bridge.interactions()), 1)
+        self.assertFalse(bridge.stock_interaction_ready())
+
+    async def test_resident_projected_pickup_reuses_exact_typed_claim_after_link_timeout(self):
+        session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = session, self.epoch, OBSERVATORY, pawn
+        metadata = "@".join((session, self.epoch, owner.hex, pawn))
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": owner.hex, "sequence": 4,
+                "pawns": {"local": {"name": pawn, "location": [12, 30, 50]}}, NATIVE_RESIDENT_GUEST_STATUS: True}
+        roll = transfer.observed_roll(self.crate, OBSERVATORY, str(owner), operation, self.outcome)
+        guid = self.item["guid"]
+        identity = native_world_loot.crate_identity(operation, guid)
+        bridge = runtime.Bridge(None, None)
+        bridge.resident_guest_native_status = True
+
+        async def command(payload, timeout):
+            nonce, action, *arguments = payload.decode().strip().split("\t")
+            if action == native_world_loot.FRAME:
+                area, projected, scoped, row = arguments
+                self.assertEqual((area, scoped), (OBSERVATORY, metadata))
+                self.assertEqual(row.split("|")[:3], [identity, self.item["class_path"], "carry"])
+                return (f"{native_world_loot.FRAME_REPLY}\t1\t{nonce}\tconnected\t{area}\t{pawn}\t{projected}\t"
+                        f"accepted\tstock world loot synchronized\n{native_world_loot.ROW}\t{area}\t{projected}\t{identity}\t"
+                        f"{pawn}\t{self.item['actor']}\t0\t{self.item['class_path']}\n")
+            self.assertEqual(action, native_world_loot.PRESENT_CLAIM)
+            self.assertEqual(arguments, [projection.epoch, identity, OBSERVATORY, self.epoch, metadata, "-",
+                                         guid, self.item["class_path"], "(Ammo=1)", "-"])
+            return f"pickup-presentation-ack\t{nonce}\taccepted\tretired||added\n"
+
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        projection = native_world_loot.Projection()
+        projected = await projection.sync(bridge, game, {self.crate: roll}, session, self.epoch, active=True,
+                                          resident=metadata)
+        self.assertIn(identity, projected[native_world_loot.KEY])
+        client = service.Client.__new__(service.Client)
+        client.last_game = projected
+        client.host_session, client.zone_epoch, client.expected_zone = session, self.epoch, OBSERVATORY
+        client.invite = {"character_id": str(owner)}
+        client.control = MagicMock()
+        client.bridge, client.world_loot, client.guest_ui = bridge, projection, native_guest_ui.GuestView()
+        client.stock_interaction_scope = lambda: scope
+        client.provisional_crate_rolls = {}
+        client.stock_pickup_slots = asyncio.Semaphore(1)
+        result = {"native_loot_claim": {**self.item, "claimed_by": str(owner)}, "native_loot_crate": self.crate,
+                  native_inventory_grant.PICKUP: {"guid": guid, "text": "(Ammo=1)", "owner": str(owner),
+                                                  "epoch": self.epoch, "map": OBSERVATORY, "revision": 1}}
+        client.gameplay_action = AsyncMock(side_effect=[link.LinkError("lost response"), result])
+        target = f"world-loot:{projection.epoch}:{identity}:1"
+        applied = await client.apply_stock_interaction(scope, operation, target)
+        self.assertEqual(applied["native_loot_claim"]["guid"], guid)
+        self.assertEqual(client.gameplay_action.await_count, 2)
+        self.assertEqual(client.gameplay_action.await_args_list[0], client.gameplay_action.await_args_list[1])
+        self.assertIn(identity, projection.retired)
+        self.assertNotIn(identity, client.last_game[native_world_loot.KEY])
+        self.assertEqual(client.guest_ui.pickup_revisions[guid], 1)
 
     def test_early_outcome_belongs_to_its_press_and_local_pawn(self):
         game = {"map": OBSERVATORY, "state": "connected", "pawns": {"local": {"name": "guest pawn"}}}

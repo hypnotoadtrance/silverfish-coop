@@ -3,7 +3,7 @@
 
 namespace silverfish::stock_door_fixture
 {
-    std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&);
+    std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
 }
 
 namespace
@@ -107,7 +107,8 @@ namespace
         if (!live(knob) || !live(panel) || knob->GetOuterPrivate() != door || panel->GetOuterPrivate() != door)
             return "door_fixture_exact_components_unavailable";
         if (request.action == 6 && role == Role::client)
-            return std::string(silverfish::stock_door_fixture::press(pawn, knob, pose->knob_location));
+            return std::string(silverfish::stock_door_fixture::press(pawn, knob, pose->knob_location,
+                                                                     "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
         if ((request.action == 5 || request.action == 8) && role == Role::host)
         {
             const auto roster = session::observe_host_roster(world, stock_door_map, stock.controller, pawn, 1);

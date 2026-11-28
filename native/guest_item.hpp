@@ -61,6 +61,9 @@ namespace silverfish::native_guest_item
     // Empty status means the complete private inventory was verified.
     std::string_view apply_inventory_bootstrap(RC::Unreal::UWorld* world,
         const InventoryBootstrapVisit& visit, std::string_view body);
+    // Apply one authenticated typed pickup to the exact current stock backpack.
+    std::string_view apply_ordinary_pickup(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
+        std::string_view guid, std::string_view item_class, std::string_view text, std::optional<int> previous = {});
     bool inventory_bootstrap_ready(const RC::Unreal::UObject* save);
     // Restore the selected stock item only for an already hydrated local save.
     std::string_view restore_inventory_selection(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);

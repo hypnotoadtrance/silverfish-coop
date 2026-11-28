@@ -330,8 +330,59 @@ namespace
     // Match the worker's bound outstanding operations, with no world census.
     thread_local std::array<Motion, 8> motions;
     thread_local Motion* dispatching{};
+    struct LocalMotion
+    {
+        U::FWeakObjectPtr actor, hinge;
+        Clock::time_point expires;
+        Door::Outcome goal;
+    };
+
+    struct LocalHost
+    {
+        U::FWeakObjectPtr world, driver, controller, pawn, save;
+        std::array<LocalMotion, 8> motions;
+
+        Door::Seat seat() const
+        {
+            return {static_cast<U::UWorld*>(world.Get()), driver.Get(), nullptr, controller.Get(), pawn.Get(), save.Get()};
+        }
+
+        bool matches(const Door::Seat& current) const
+        {
+            return world.Get() == current.world && driver.Get() == current.driver && controller.Get() == current.controller &&
+                pawn.Get() == current.pawn && save.Get() == current.save;
+        }
+    };
+
+    thread_local LocalHost local_host;
     U::FWeakObjectPtr move_hook_function;
     U::CallbackId move_hook = U::InvalidCallbackId;
+
+    void capture_host_motion(U::UObject* actor, U::UObject* component, Door::Outcome goal, double seconds)
+    {
+        const auto seat = local_host.seat();
+        if (!own_seat(seat)) return;
+        const auto door = qualify(seat, actor);
+        if (!door || door->arrow != component || door->locked->GetPropertyValueInContainer(actor) ||
+            !position_matches(goal.location, door->pivot)) return;
+
+        const auto now = Clock::now();
+        LocalMotion* slot{};
+        for (auto& motion : local_host.motions)
+        {
+            auto* current = motion.actor.Get();
+            if (current == actor)
+            {
+                slot = &motion;
+                break;
+            }
+            if (!slot && (!current || now >= motion.expires)) slot = &motion;
+        }
+        if (!slot) return;
+        goal.broken = door->broken->GetPropertyValueInContainer(actor);
+        const auto deadline = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>{seconds + .5});
+        *slot = {actor, component, now + deadline, goal};
+    }
 
     bool observe_stock_motion()
     {
@@ -359,24 +410,30 @@ namespace
             move_hook = fn->RegisterPreHook(
                 [fn, component, location, rotation, duration, action, latent, link, target](
                     U::UnrealScriptFunctionCallableContext& call, void*) {
-                    if (!U::IsInGameThreadRaw() || !dispatching ||
+                    if (!U::IsInGameThreadRaw() || (!dispatching && !local_host.world.Get()) ||
                         (call.TheStack.Node() != fn && call.TheStack.CurrentNativeFunction() != fn)) return;
                     const auto* parameters = call.TheStack.Locals();
-                    auto& motion = *dispatching;
-                    if (!parameters || !motion.actor.Get() || !motion.hinge.Get() ||
-                        read_object(component, parameters) != motion.hinge.Get() ||
-                        *action->ContainerPtrToValuePtr<std::uint8_t>(parameters) != 0) return;
+                    if (!parameters || *action->ContainerPtrToValuePtr<std::uint8_t>(parameters) != 0) return;
                     const auto* continuation = latent->ContainerPtrToValuePtr<void>(parameters);
                     // Cooked BasicDoor_Master open/close MoveComponentTo continuations.
-                    if (read_object(target, continuation) != motion.actor.Get() ||
-                        link->GetPropertyValueInContainer(continuation) != (motion.open ? 163 : 15)) return;
+                    const auto linkage = link->GetPropertyValueInContainer(continuation);
+                    if (linkage != 163 && linkage != 15) return;
+                    const bool open = linkage == 163;
+                    auto* actor = read_object(target, continuation);
+                    auto* hinge = read_object(component, parameters);
+                    if (!actor || !hinge || (dispatching && (dispatching->actor.Get() != actor ||
+                        dispatching->hinge.Get() != hinge || dispatching->open != open))) return;
                     const auto seconds = duration->GetPropertyValue(duration->ContainerPtrToValuePtr<float>(parameters));
                     const auto destination = vector(location, parameters);
                     const auto angles = vector(rotation, parameters);
                     if (!std::isfinite(seconds) || seconds < .06 || seconds > 3 ||
-                        !bounded(destination, 10000) || !position_matches(destination, motion.pivot) ||
-                        !bounded(angles, 360)) return;
-                    motion.goal = Door::Outcome{false, motion.broken, motion.open, angles, destination};
+                        !bounded(destination, 10000) || !bounded(angles, 360)) return;
+                    if (dispatching)
+                    {
+                        if (position_matches(destination, dispatching->pivot))
+                            dispatching->goal = Door::Outcome{false, dispatching->broken, open, angles, destination};
+                    }
+                    else capture_host_motion(actor, hinge, Door::Outcome{false, false, open, angles, destination}, seconds);
                 });
         }
         catch (const std::exception&)
@@ -445,6 +502,44 @@ namespace
 
 namespace silverfish::native_stock_door
 {
+    std::vector<LocalOutcome> observe_host(const Seat& seat)
+    {
+        if (!U::IsInGameThreadRaw()) return {};
+        if (seat.server || !own_seat(seat) || !observe_stock_motion())
+        {
+            local_host = {};
+            return {};
+        }
+        if (!local_host.matches(seat))
+            local_host = {seat.world, seat.driver, seat.controller, seat.pawn, seat.save};
+
+        const auto now = Clock::now();
+        std::vector<LocalOutcome> outcomes;
+        for (auto& motion : local_host.motions)
+        {
+            auto* actor = motion.actor.Get();
+            if (!actor || now >= motion.expires)
+            {
+                motion = {};
+                continue;
+            }
+            const auto door = qualify(seat, actor);
+            if (!door || door->arrow != motion.hinge.Get())
+            {
+                motion = {};
+                continue;
+            }
+            const auto current = pose(*door);
+            if (!current || !pose_matches(*current, motion.goal)) continue;
+            if (auto actual = observe(*door))
+            {
+                outcomes.push_back({RC::to_utf8_string(actor->GetFullName()), *actual});
+                motion = {};
+            }
+        }
+        return outcomes;
+    }
+
     std::optional<Intent> from_press(const Seat& seat, U::UObject* knob)
     {
         if (!seat.server || !own_seat(seat) || !standing(seat.pawn) ||
@@ -555,6 +650,7 @@ namespace silverfish::native_stock_door
         if (!U::IsInGameThreadRaw()) return;
         dispatching = nullptr;
         motions = {};
+        local_host = {};
     }
 
     void shutdown()

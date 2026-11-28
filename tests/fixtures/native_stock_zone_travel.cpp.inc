@@ -227,6 +227,11 @@ namespace
     std::string stock_door_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
 #endif
 
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+    bool stock_crate_fixture_enabled();
+    std::string stock_crate_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+#endif
+
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
@@ -242,8 +247,13 @@ namespace
         if (native_scene && lease && lease->native_scene && lease->token == request->token &&
             native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
         {
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+            if (request->action >= 9 && stock_crate_fixture_enabled())
+                result = stock_crate_fixture_run(native_scene->seat, *request, lease->role);
+            else
+#endif
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
-            if (request->action > 4 && stock_door_fixture_enabled())
+            if (request->action > 4 && request->action < 9 && stock_door_fixture_enabled())
                 result = stock_door_fixture_run(native_scene->seat, *request, lease->role);
             else
 #endif
@@ -262,14 +272,17 @@ namespace
 extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmitV1(
     const char* token, unsigned action, const char* pawn)
 {
-    unsigned last = 4;
+    bool action_enabled = action >= 1 && action <= 4;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
-    if (stock_door_fixture_enabled()) last = 8;
+    action_enabled |= action >= 5 && action <= 8 && stock_door_fixture_enabled();
 #endif
-    if (!zone_fixture_enabled() || !installed.load(std::memory_order_acquire) || !token ||
-        strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || action < 1 || action > last ||
-        !pawn || strnlen_s(pawn, 513) > 512 ||
-        (action != 1 && action != 6 && action != 7 && !std::string_view{pawn}.starts_with("Player_FP_C ")))
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+    action_enabled |= action >= 9 && action <= 14 && stock_crate_fixture_enabled();
+#endif
+    if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
+        strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
+        strnlen_s(pawn, 513) > 512 || ((action >= 2 && action <= 5 || action == 8 || action == 10 || action == 11) &&
+            !std::string_view{pawn}.starts_with("Player_FP_C ")))
         return 0;
     std::lock_guard lock(zone_fixture_mutex);
     if (zone_fixture_request || zone_fixture_busy) return 0;

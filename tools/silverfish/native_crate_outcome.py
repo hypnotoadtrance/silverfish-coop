@@ -7,6 +7,7 @@ from hashlib import sha256
 from . import native_host_save, native_inventory_grant, native_loot, party
 from .authored_loot import crate_area, valid_item_transform
 from .content_paths import item_class_name
+from .local_bridge import LocalCommandNotSubmitted
 
 
 LOCAL_ROLL = "native-loot-roll-local"
@@ -21,8 +22,9 @@ class Refused(RuntimeError):
     """The local bridge returned an explicit refusal for the exact command."""
 
 
-def supported(crate, area):
+def supported(crate, area, *, resident=False):
     return (isinstance(crate, str) and isinstance(area, str) and crate_area(crate) == area
+            and (not resident or crate in native_loot.CRATES)
             and not native_loot.lockable_container(crate, area) and not native_loot.random_lid(crate)
             and not crate.startswith("ElectronicLocker_01_BP_C "))
 
@@ -79,12 +81,13 @@ def observed_roll(crate, area, character, operation, outcome):
             **{key: outcome[key] for key in ("lucky_looter", "trait_source", "trait_calls", "items")}}
 
 
-async def accept(host, bridge, character, target, operation):
+async def accept(host, bridge, character, target, operation, *, resident=False):
     area = host.last_game.get("map")
     outcome = decode_report(target, area)
     crate = outcome["crate"]
     pawn = native_loot._scope(host, character)
     if (outcome["epoch"] != host.zone_epoch or character == "host" or not pawn or not host.native_loot_input
+            or resident and not supported(crate, area, resident=True)
             or bridge.local_bridge is None or not host.native_profile or host.last_game.get("state") != "hosting"
             or not isinstance(operation, str) or not party.REQUEST_ID.fullmatch(operation) or host.stopping or host.transitioning
             or host.native_checkpoint_unsafe or host.party["wipe"] or character in host.party["pending_spawns"]
@@ -110,10 +113,15 @@ async def accept(host, bridge, character, target, operation):
     slot = native_host_save.new_slot()
     arguments = tuple(value for item, text in zip(outcome["items"], outcome["typed"], strict=True)
                       for value in (item["guid"], item["class_path"], text))
+    if resident:
+        arguments = (character, *arguments)
     host.native_checkpoint_unsafe = True
     try:
         try:
             proof = await bridge.command(ADOPT, pawn, crate, slot, *arguments, timeout=2, update_status=False)
+        except LocalCommandNotSubmitted as error:
+            host.native_checkpoint_unsafe = False
+            raise party.RuleError("native_loot_bridge_busy") from error
         except TimeoutError:
             proof = await bridge.command(ADOPT, pawn, crate, slot, *arguments, timeout=2, update_status=False)
     except Refused as error:

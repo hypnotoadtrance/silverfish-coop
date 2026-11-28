@@ -19,6 +19,7 @@ from ._native_resident_host_detached_save_fixture import (
 
 STOCK_ZONE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"
 STOCK_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
+STOCK_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
                     (route.source, route.destination, route.entrance, route.kind) == (*leg, "Obsv_Etr", "overlap"))
                for leg in ((OBSERVATORY, CROSSROADS), (CROSSROADS, OBSERVATORY)))
@@ -91,6 +92,15 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
     runtime.write_json(shared / "a-travel-0.json", {**identity, "map": OBSERVATORY, "inventory": before})
+    if os.environ.get(STOCK_CRATE_FLAG) == "1":
+        from . import _native_stock_crate_live_fixture as crates
+
+        initial = {**identity, "map": OBSERVATORY}
+        await crates.run_optional(shared, initial, "a", crates.guest(shared, fixture, client, initial),
+                                  name="crate", area=OBSERVATORY)
+        if os.environ.get(crates.CLAIM_FLAG) == "1":
+            await crates.run_optional(shared, initial, "a", crates.guest_claim(shared, fixture, client, initial),
+                                      name="crate-claim", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
 
@@ -126,6 +136,16 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
+    if os.environ.get(STOCK_CRATE_FLAG) == "1":
+        from . import _native_stock_crate_live_fixture as crates
+
+        await crates.run_optional(shared, guest, "b", crates.host(shared, fixture, engine, host, guest,
+                                                                    character, pawn, checkpoint),
+                                  name="crate", area=OBSERVATORY)
+        if os.environ.get(crates.CLAIM_FLAG) == "1":
+            await crates.run_optional(shared, guest, "b", crates.host_claim(shared, fixture, engine, host, guest,
+                                                                            character, pawn, checkpoint),
+                                      name="crate-claim", area=OBSERVATORY)
     old_driver = None
     legs = []
 
