@@ -18,6 +18,16 @@ python -m bootstrap.resident_boot_config --game $game --work $workspace
 
 The helper verifies the stock executable and packages, checks the installed runtime, and writes the native startup descriptor. The workspace holds the co-op session records and must be separate from the game. The default mode retains the normal Windows player profile. The `--isolated` option is for headless replicas with a dedicated Unreal user directory. The older installer-based resident ZIP uses `bootstrap.resident_release` and `bootstrap.resident_install` for labs that still exercise that installation path.
 
+### Private native-only replicas
+
+Add `--native-only` to the portable build command for a private ZIP that omits the co-op Lua module. Extract it into a clean private stock replica with the pinned UE4SS loader. The archive starts inert until the matching checkout configures its private title.
+
+```powershell
+python -m bootstrap.resident_boot_config --native-only --isolated --bind 127.0.0.1 --game $replica --work $workspace
+```
+
+Use `-SilverfishCoopIsolated -RenderOffScreen -NoSteam` and the exact private `-userdir` under `$workspace/titles/local/game-user` unless you configure another seat. Both seats use loopback and need the private package. The configurator verifies the stock game files, C++ modules, and embedded runtime. It rejects old co-op modules, enabled UE4SS Lua modules, and existing portable startup. Optional test flags are selected when building the archive with `--native-proof`.
+
 ## Historical F7 coordinator fixtures
 
 Use the following tools when reproducing a staged coordinator or F7 handoff test. This opt-in UE4SS Lua mod presents **Open Co-op** on the stock Project Silverfish title. It needs the exact standalone title with its normal menu mounted and in front. On a packaged coordinator offer, a fresh F7 press submits a one-use request. The title shows **Coordinator unavailable** until a compatible coordinator supplies a valid offer.

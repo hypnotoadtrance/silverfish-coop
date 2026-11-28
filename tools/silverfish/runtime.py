@@ -334,6 +334,22 @@ def content_root(work: Path) -> Path:
     return installed[1] if installed is not None and installed[0] == work else work / "stage"
 
 
+PRIVATE_NATIVE_DESCRIPTOR = "resident-native-only.json"
+PRIVATE_NATIVE_MOD = "SilverfishCoopEmbeddedRuntime"
+PRIVATE_NATIVE_TITLE_FLAGS = {
+    "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE": "1",
+    "SILVERFISH_COOP_NATIVE_TITLE_FORMS": "1",
+}
+PRIVATE_NATIVE_PROOFS = frozenset(
+    "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
+        "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
+        "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE",
+    )
+)
+PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
+_PRIVATE_NATIVE_LUA_MODULES = frozenset(("silverfishcoop", "silverfishcoopbootstrap"))
+
+
 STAGE_MANIFEST = Path("silverfish-coop-stage.json")
 PORTABLE_STAGE_MANIFEST = Path("SilverFish") / STAGE_MANIFEST
 
@@ -441,9 +457,123 @@ def _code_fingerprint(directory: Path, extension: str, inventory: dict | None = 
     return digest.hexdigest()
 
 
-def verify_installed_lua(work: Path) -> None:
+def private_native_stage(work: Path, metadata: dict | None = None) -> bool:
+    if metadata is None:
+        try:
+            metadata = read_json(stage_manifest(content_root(work)))
+        except FileNotFoundError:
+            return False
+    if "private_native" not in metadata:
+        return False
+    if (metadata["private_native"] is not True or type(metadata.get("schema")) is not int
+            or metadata["schema"] != 1 or metadata.get("lua_files") != {}):
+        raise ValueError("The private native-only stage manifest is invalid")
+    return True
+
+
+def _ordinary_private_path(path: Path, *, directory: bool = False) -> None:
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or path.resolve(strict=True) != path):
+        raise ValueError(f"The private native runtime requires an ordinary local path at {path}")
+
+
+def _verify_native_only_modules(mods: Path) -> None:
+    _ordinary_private_path(mods, directory=True)
+    activation = mods / "mods.txt"
+    entries: dict[str, list[str]] = {}
+    if os.path.lexists(activation):
+        _ordinary_private_path(activation)
+        with activation.open("rb") as source:
+            data = source.read(1024**2 + 1)
+        if len(data) > 1024**2:
+            raise ValueError("The private native runtime activation list is too large")
+        for line in data.decode("utf-8-sig").splitlines():
+            name, separator, enabled = line.partition(";")[0].partition(":")
+            if separator:
+                entries.setdefault(name.strip().casefold(), []).append(enabled.strip())
+    for module in (CPP_MOD_NAME, PRIVATE_NATIVE_MOD):
+        if entries.get(module.casefold(), ["1"]) != ["1"]:
+            raise ValueError(f"The private native runtime requires the {module} module enabled")
+        _ordinary_private_path(mods / module / "enabled.txt")
+    if any("1" in entries.get(name, ()) for name in _PRIVATE_NATIVE_LUA_MODULES):
+        raise ValueError("The private native runtime refuses enabled co-op Lua modules")
+    for path in mods.iterdir():
+        name = path.name.casefold()
+        if name in _PRIVATE_NATIVE_LUA_MODULES:
+            raise ValueError("The private native runtime requires a clean installation without old co-op Lua modules")
+        if not path.is_dir():
+            continue
+        _ordinary_private_path(path, directory=True)
+        script = path / "Scripts" / "main.lua"
+        if os.path.lexists(script) and (os.path.lexists(path / "enabled.txt") or "1" in entries.get(name, ())):
+            raise ValueError(f"The private native runtime refuses enabled UE4SS Lua in {path.name}")
+
+
+def private_native_boot(work: Path, metadata: dict | None = None) -> dict:
+    """Read the inactive archive descriptor after qualifying its exact private installation."""
+    game = content_root(work)
+    protected = []
+    if local := os.environ.get("LOCALAPPDATA"):
+        protected = [Path(local) / "SilverFish", Path(local) / "SilverfishCoop" / "Resident"]
+    if (game.is_relative_to(work) or work.is_relative_to(game)
+            or any("steamapps" in {part.casefold() for part in path.parts} for path in (game, work))
+            or any(path.is_relative_to(root) or root.is_relative_to(path)
+                   for root in protected for path in (game, work))):
+        raise ValueError("The native-only package requires a separate private replica and workspace")
+    for path in (game, work):
+        _ordinary_private_path(path, directory=True)
+    marker = game / PORTABLE_STAGE_MANIFEST
+    _ordinary_private_path(marker)
+    if metadata is None:
+        metadata = read_json(marker)
+    if not private_native_stage(work, metadata):
+        raise ValueError("Expected a private native-only stage manifest")
+    mods = (game / SHIPPING).parent / "ue4ss" / "Mods"
+    _verify_native_only_modules(mods)
+    embedded = mods / PRIVATE_NATIVE_MOD
+    if os.path.lexists(embedded / "resident-portable.json"):
+        raise ValueError("Remove the existing portable bootstrap before configuring the private native package")
+    descriptor = embedded / PRIVATE_NATIVE_DESCRIPTOR
+    _ordinary_private_path(descriptor)
+    boot = read_json(descriptor, limit=8192)
+    pins = {
+        "shipping_sha256": game / SHIPPING,
+        "stage_sha256": marker,
+        "runtime_manifest_sha256": embedded / "runtime" / "runtime-manifest.json",
+        "embedded_addon_sha256": embedded / "dlls" / "main.dll",
+    }
+    if (boot.keys() != {"schema", "features", *pins} or type(boot["schema"]) is not int or boot["schema"] != 1
+            or not isinstance(boot["features"], dict) or not 1 <= len(boot["features"]) <= 64
+            or any(not re.fullmatch(r"SILVERFISH_COOP_[A-Z0-9_]{1,81}", key) or value not in ("1", "cpp", "notdeer")
+                   for key, value in boot["features"].items())
+            or any(not isinstance(boot[key], str) or not re.fullmatch(r"[0-9a-f]{64}", boot[key]) for key in pins)):
+        raise ValueError("The private native runtime descriptor is invalid")
+    for key, path in pins.items():
+        _ordinary_private_path(path)
+        if _file_sha256(path) != boot[key]:
+            raise ValueError(f"The private native runtime does not match its pin for {path.name}")
+    for relative in (CPP_RUNTIME_DLL, CPP_ADDON_DLL):
+        _ordinary_private_path((game / SHIPPING).parent / relative)
+    if native_death_backend(work, metadata) != "cpp":
+        raise ValueError("The private native runtime requires qualified C++ gameplay")
+    return boot
+
+
+def verify_installed_lua(work: Path, *, argv: tuple[str, ...] = ()) -> None:
     stage = content_root(work)
     metadata = read_json(stage_manifest(stage))
+    if private_native_stage(work, metadata):
+        if not PRIVATE_NATIVE_LAUNCH_FLAGS <= {argument.casefold() for argument in argv[1:]}:
+            raise ValueError("The private native runtime requires the isolated offline launch")
+        boot = private_native_boot(work, metadata)
+        automatic = {"SILVERFISH_COOP_BRIDGE", "SILVERFISH_COOP_EMBEDDED_STARTUP", "SILVERFISH_COOP_INSTALLED_TITLE"}
+        features = {key: value for key, value in os.environ.items()
+                    if key.startswith("SILVERFISH_COOP_") and key not in automatic}
+        if features != boot["features"]:
+            raise ValueError("The private native runtime was started with different feature flags")
+        return
     if "lua_files" in metadata:
         if not isinstance(metadata["lua_files"], dict):
             raise ValueError("The co-op Lua file list is invalid")
@@ -468,10 +598,15 @@ def staged_build(work: Path) -> str:
     if not isinstance(game_build, str) or len(game_build) != 64:
         raise ValueError("Stage game fingerprint is invalid")
     scripts = (stage / SHIPPING).parent / MOD_SCRIPTS
-    if not (scripts / "main.lua").is_file():
-        raise ValueError("Stage is missing the Silverfish co-op scripts")
-    parts = ["silverfish-coop-content-v1", game_build, _code_fingerprint(scripts, ".lua", metadata.get("lua_files")),
-             _code_fingerprint(REPO / "tools/silverfish", ".py")]
+    if private_native_stage(work, metadata):
+        if os.path.lexists(scripts.parent):
+            raise ValueError("The private native runtime requires a clean installation without co-op Lua")
+        parts = ["silverfish-coop-private-native-v1", game_build, _code_fingerprint(REPO / "tools/silverfish", ".py")]
+    else:
+        if not (scripts / "main.lua").is_file():
+            raise ValueError("Stage is missing the Silverfish co-op scripts")
+        parts = ["silverfish-coop-content-v1", game_build, _code_fingerprint(scripts, ".lua", metadata.get("lua_files")),
+                 _code_fingerprint(REPO / "tools/silverfish", ".py")]
     if (version := release_version(metadata)) is not None:
         parts.extend(("release", version))
     backend = native_death_backend(work, metadata)

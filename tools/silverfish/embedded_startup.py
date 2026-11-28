@@ -347,7 +347,7 @@ async def _run_qualified(startup, work, directory, bridge, role, nonce, headless
             required.update({UNIFIED_ENV: "1", DIRECT_JOIN_ENV: "1"})
         if startup.environment.get(INSTALLED_ENV) == "1":
             required[INSTALLED_ENV] = "1"
-            runtime.verify_installed_lua(work)
+            runtime.verify_installed_lua(work, argv=startup.argv)
         saved, _ = _qualify(startup, work, directory, role, required)
         resident = {"title": _resident_unified, "host": _resident_host, "client": _resident_join}[role]
         await resident(work, directory, bridge, saved, headless)
@@ -440,10 +440,15 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
     from .title_host_campaigns import saved_campaign
     from .title_session import SessionPlan
 
+    private_native = runtime.private_native_stage(work)
+
     def endpoint(bind, port):
         if type(bind) is not str or "%" in bind or type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Host requires a valid UDP port and a numeric local address")
-        return str(ip_address(bind)), port
+        address = ip_address(bind)
+        if private_native and (not headless or not address.is_loopback):
+            raise ValueError("The private native host requires an isolated loopback listener")
+        return str(address), port
 
     default_bind, default_port = endpoint(default_bind, default_port)
     if host_options is None:
@@ -457,7 +462,9 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
                       else service.menu_host_start(selected, profile=saved.parent))
         if creator_requested and mode == "resume":
             raise ValueError("The requested campaign already has a save")
-        use_creator = mode != "resume" and (creator_requested or os.environ.get(INSTALLED_ENV) == "1" and not headless)
+        use_creator = mode != "resume" and (
+            creator_requested or os.environ.get(INSTALLED_ENV) == "1" and (not headless or private_native)
+        )
         engine = None
 
         async def start():
@@ -609,9 +616,14 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
     def status():
         return control_status(directory / "run")
 
+    def local_endpoint(address, _port):
+        if not headless or not ip_address(address).is_loopback:
+            raise ValueError("The private native guest requires an isolated loopback host")
+
+    fingerprint = (local_endpoint if runtime.private_native_stage(work) else
+                   steam.fingerprint_for if steam is not None else None)
     settings = TitleJoinSettings(work, mailbox, direct_profile=directory, qualify_connection=qualify,
-                                 timeout=18, saved=saved, native_title=native_title,
-                                 endpoint_fingerprint=steam.fingerprint_for if steam is not None else None,
+                                 timeout=18, saved=saved, native_title=native_title, endpoint_fingerprint=fingerprint,
                                  profile_avatars=steam.profile_avatars if steam is not None else None)
 
     def resolve(claim):

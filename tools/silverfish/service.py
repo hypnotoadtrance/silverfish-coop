@@ -70,7 +70,7 @@ from . import native_dead_drop, native_savlo_locker, native_subway_valve
 from .travel import (AUTHORED_EXITS, AUTHORED_MAPS, BLACK_OCEAN, BOROUGH, CISTERN, CROSSROADS, DEAD_BRIDGE, GOLD_NEXUS,
                      NOTHING, OBSERVATORY, PLAYTEST_MAPS, SLATE, travel_decision)
 from .runtime import (Bridge, MAP, MENU, NATIVE_RESIDENT_GUEST_STATUS, NATIVE_RESIDENT_HOST_STATUS, WORLD_WEATHER_FIELDS, game_environment, launch, native_death_backend, qualified_authored_routes, read_json, spare_udp_port, staged_build,
-                      split_crate_input_outcomes, staged_guest_controls,
+                      private_native_stage, split_crate_input_outcomes, staged_guest_controls,
                       staged_script, stop_game, verify_loopback_socket, write_json, write_text)
 from .udp_ownership import owns_udp_port
 
@@ -5165,7 +5165,7 @@ async def _stop_session_game(transport, process, embedded: EmbeddedEngine | None
 
 def _host_stage_options(work: Path, native_guest: bool, native_zones: bool) -> dict:
     scoped = native_guest and native_zones
-    return dict(native_loot_input=scoped and staged_script(work, "native_loot_crate_input.lua"),
+    return dict(native_loot_input=scoped and (private_native_stage(work) or staged_script(work, "native_loot_crate_input.lua")),
                 native_wipe_view=scoped and staged_script(work, "native_wipe_view.lua"),
                 host_camera_input=scoped and staged_script(work, "native_host_camera.lua"))
 
@@ -8534,6 +8534,9 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
     """Resolve the staged guest's startup options from the exact authenticated invitation."""
     native_zones = native_zones or invite.get("native_zones", False)
     native_zone_walls = native_zone_walls or invite.get("native_zone_walls", False)
+    private_native = private_native_stage(work)
+    if private_native and native_zones:
+        guest_reload_input = guest_inventory_view = True
     if invite.get("native_guest_controls"):
         if not staged_guest_controls(work):
             raise ValueError("Restage the native client for the host's stock inventory, primary, and reload controls")
@@ -8563,7 +8566,7 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
         raise ValueError("Restage the native client for the Sewer Thing's stock dialogue")
     if invite.get("native_guest_mre") and not staged_script(work, "native_guest_mre.lua", "SilverfishUseNativeGuestMeal"):
         raise ValueError("Restage the native client for stock guest MRE use")
-    if native_loot_input and not staged_script(work, "native_loot_crate_input.lua"):
+    if native_loot_input and not (private_native or staged_script(work, "native_loot_crate_input.lua")):
         raise ValueError("Restage the native client for stock crate interaction")
     if guest_primary_input and not staged_script(work, "native_guest_primary_input.lua"):
         raise ValueError("Restage the native client to route stock primary attack input")
@@ -8584,6 +8587,9 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
 
 def unified_host_options(work: Path) -> dict:
     """Select qualified features for a campaign opened from the in-game title."""
+    if private_native_stage(work):
+        return MENU_HOST_OPTIONS | dict(expanded_zones=False, native_shop_view=False, guest_regen=False,
+                                        guest_sickness=False, guest_mre=False, guest_held_fire=False)
     return MENU_HOST_OPTIONS | {
         "native_shop_view": staged_script(work, "native_shop_view.lua"),
         "guest_regen": staged_script(work, "native_guest_regen.lua"),
@@ -8601,7 +8607,7 @@ def unified_title_options(work: Path, *, host_options: dict | None = None) -> di
     if host_options is None:
         host_options = unified_host_options(work)
     guest = guest_engine_options(work, {
-        "native_zones": True, "native_zone_walls": True, "expanded_zones": True,
+        "native_zones": True, "native_zone_walls": True, "expanded_zones": not private_native_stage(work),
         "native_guest_controls": staged_guest_controls(work),
         "native_shop_view": host_options["native_shop_view"],
         "native_guest_held_fire": host_options["guest_held_fire"],

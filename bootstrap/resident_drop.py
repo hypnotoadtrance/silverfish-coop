@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from tools.silverfish import runtime, service
 from tools.silverfish.steam_session import STEAM_DLL, STEAM_DLL_SHA256
 
-from . import install_stage, install_stock, release_bundle, release_setup as layout
+from . import install_stage, install_stock, release_bundle, release_setup as layout, resident_boot_config
 from .resident_install import _GAME_BUILD
 
 
@@ -76,6 +76,16 @@ _STEAM_TRIAL = (
 _FULL_INSTALL = ("Use this ZIP for a first install or an update. It includes the pinned\n"
                  "UE4SS v4.0.0 loader. Updating with this\n"
                  "ZIP replaces bundled UE4SS files, including UE4SS-settings.ini.")
+_PRIVATE_NATIVE = """Project Silverfish Co-op | Private native-only test {version}
+
+Extract the SilverFish folder into a clean private stock replica.
+From the matching source checkout, activate the isolated profile with
+
+python -m bootstrap.resident_boot_config --native-only --isolated --bind 127.0.0.1 --game <replica> --work <separate-workspace>
+
+Use -SilverfishCoopIsolated -RenderOffScreen -NoSteam and the configured
+private -userdir to start the replica. Both local seats need this package.
+"""
 _UPDATE = ("This archive is for a game with the supported UE4SS v4.0.0 loader\n"
            "already in place. For a first install, use the matching archive\n"
            "that includes UE4SS.")
@@ -94,7 +104,8 @@ def _shipping_hash(shipping: Path) -> str:
     return digest
 
 
-def _features(work: Path, stage: dict, payload: dict[Path, bytes], loader: bytes) -> tuple[dict[str, str], dict[str, str]]:
+def _features(work: Path, stage: dict, payload: dict[Path, bytes], loader: bytes,
+              private_proofs: tuple[str, ...] = ()) -> tuple[dict[str, str], dict[str, str]]:
     root = work / "stage"
     inputs = {
         _STAGE: _json(stage),
@@ -108,6 +119,8 @@ def _features(work: Path, stage: dict, payload: dict[Path, bytes], loader: bytes
         path.write_bytes(data)
     if not runtime.qualified_authored_routes(work):
         raise ValueError("The packaged native gameplay files do not qualify for resident co-op")
+    if runtime.private_native_stage(work, stage):
+        return resident_boot_config.private_features(work, private_proofs), {}
     options = service.unified_title_options(work)
 
     def environment(headless: bool) -> dict[str, str]:
@@ -128,12 +141,18 @@ def _features(work: Path, stage: dict, payload: dict[Path, bytes], loader: bytes
 
 def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_addon: Path,
              embedded_addon: Path, embedded_runtime: Path, ue4ss: Path, signatures: Path | None = None,
-             include_loader: bool = False, cpp_addon_sha256: str | None = None, steam_api: Path | None = None) -> dict:
-    """Package an exact committed Lua and embedded runtime pair for a qualified stock executable.
+             include_loader: bool = False, cpp_addon_sha256: str | None = None, steam_api: Path | None = None,
+             native_only: bool = False, native_proof: tuple[str, ...] = ()) -> dict:
+    """Package a committed gameplay and embedded runtime pair for a qualified stock executable.
 
     Accept the retired signatures argument for existing build commands. The pinned loader uses
     stock Kismet text conversion, so the old FText constructor signature is omitted.
     """
+    if type(native_only) is not bool or (native_only and steam_api is not None) or (native_proof and not native_only):
+        raise ValueError("Native-only proof options require the private package without the Steam redistributable")
+    proofs = tuple(f"SILVERFISH_COOP_NATIVE_{name}_PROOF" for name in native_proof)
+    if not set(proofs) <= runtime.PRIVATE_NATIVE_PROOFS:
+        raise ValueError("Unknown private native runtime proof flag")
     if not layout.VERSION.fullmatch(version) or version.endswith("."):
         raise ValueError("Supply a version made from letters, numbers, dots, underscores, or hyphens")
     output = Path(os.path.abspath(output))
@@ -145,12 +164,17 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         return Path(os.path.abspath(path))
 
     shipping_sha = _shipping_hash(absolute(shipping))
-    sources = release_bundle._sources(release_bundle.REPO, revision, fixed_sources=layout.GAMEPLAY_SOURCES)
+    fixed_sources = layout.GAMEPLAY_SOURCES
+    if native_only:
+        fixed_sources = frozenset(name for name in fixed_sources if not name.startswith(_SCRIPT_SOURCE))
+    sources = release_bundle._sources(release_bundle.REPO, revision, fixed_sources=fixed_sources, include_lua=not native_only)
     package, embedded = release_bundle._runtime(absolute(embedded_runtime), absolute(embedded_addon), sources)
-    if _PORTABLE.encode("utf-16-le") not in embedded:
-        raise ValueError("The embedded add-on does not support portable startup")
+    startup = resident_boot_config.DESCRIPTOR if native_only else _PORTABLE
+    if startup.encode("utf-16-le") not in embedded:
+        mode = "the explicit installed startup" if native_only else "portable startup"
+        raise ValueError(f"The embedded add-on does not support {mode}")
     manifest_sha = sha256(package[_RUNTIME_MANIFEST]).hexdigest()
-    runtime_folder = _EMBEDDED / f"runtime-{manifest_sha[:16]}"
+    runtime_folder = _EMBEDDED / ("runtime" if native_only else f"runtime-{manifest_sha[:16]}")
     gameplay = release_bundle._read(absolute(cpp_addon), layout.FILE_LIMIT)
     release_bundle._pe(gameplay, dll=True, name="gameplay add-on")
     missing = [name for name in _REQUIRED_GAMEPLAY_BINDINGS if name.encode("ascii") + b"\0" not in gameplay]
@@ -162,8 +186,10 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
     ue4ss = absolute(ue4ss)
     loader = install_stock._pinned(ue4ss / runtime.CPP_RUNTIME_DLL, install_stock.UE4SS_OFFICIAL[runtime.CPP_RUNTIME_DLL])
 
-    scripts = {Path(name.removeprefix(_SCRIPT_SOURCE)): data for name, data in sources.items()
-               if name.startswith(_SCRIPT_SOURCE) and name.removeprefix(_SCRIPT_SOURCE) not in _SOURCE_ONLY_SCRIPTS}
+    scripts = {} if native_only else {
+        Path(name.removeprefix(_SCRIPT_SOURCE)): data for name, data in sources.items()
+        if name.startswith(_SCRIPT_SOURCE) and name.removeprefix(_SCRIPT_SOURCE) not in _SOURCE_ONLY_SCRIPTS
+    }
     stage = {
         "schema": 1, "game_build": _GAME_BUILD, "stock_files": 1 + len(runtime.STOCK_PACKAGES),
         "mod_version": version,
@@ -171,20 +197,27 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         "lua_files": {name.as_posix(): sha256(release_bundle._normalized(data)).hexdigest()
                       for name, data in scripts.items()},
     }
+    if native_only:
+        stage["private_native"] = True
+    instructions = (_PRIVATE_NATIVE.format(version=version) if native_only else
+                    _START.format(version=version, variant=_FULL_INSTALL if include_loader else _UPDATE,
+                                  steam=_STEAM_TRIAL if steam_api is not None else ""))
     payload = {_SCRIPTS / name: data for name, data in scripts.items()}
     payload.update((runtime_folder / name.removeprefix(_RUNTIME_SOURCE), data) for name, data in package.items())
     payload.update({
         _BINARIES / runtime.CPP_ADDON_DLL: gameplay,
         _EMBEDDED / "dlls" / "main.dll": embedded,
         _STAGE: _json(stage),
-        _README: _START.format(version=version, variant=_FULL_INSTALL if include_loader else _UPDATE,
-                              steam=_STEAM_TRIAL if steam_api is not None else "").encode("ascii"),
+        _README: instructions.encode("ascii"),
     })
     if steam_api is not None:
         redistributable = install_stock._pinned(absolute(steam_api), STEAM_DLL_SHA256)
         release_bundle._pe(redistributable, dll=True, name="Steamworks redistributable")
         payload[STEAM_DLL] = redistributable
-    for module in ("SilverfishCoop", runtime.CPP_MOD_NAME, install_stage.MOD):
+    modules = (runtime.CPP_MOD_NAME, install_stage.MOD)
+    if not native_only:
+        modules = ("SilverfishCoop", *modules)
+    for module in modules:
         payload[_MODS / module / "enabled.txt"] = b""
     if include_loader:
         proxy, license_name = install_stock.PROXY, Path("ue4ss/LICENSE")
@@ -198,9 +231,16 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
 
     with TemporaryDirectory(prefix=".resident-drop-", dir=output.parent) as temporary:
         scratch = Path(temporary)
-        features, isolated = _features(scratch, stage, payload, loader)
-        payload[_EMBEDDED / _PORTABLE] = _json({"schema": 1, "shipping_sha256": shipping_sha,
-                                                "features": features, "isolated_features": isolated})
+        features, isolated = _features(scratch, stage, payload, loader, proofs)
+        if native_only:
+            payload[_EMBEDDED / runtime.PRIVATE_NATIVE_DESCRIPTOR] = _json({
+                "schema": 1, "shipping_sha256": shipping_sha, "runtime_manifest_sha256": manifest_sha,
+                "embedded_addon_sha256": sha256(embedded).hexdigest(), "stage_sha256": sha256(payload[_STAGE]).hexdigest(),
+                "features": features,
+            })
+        else:
+            payload[_EMBEDDED / _PORTABLE] = _json({"schema": 1, "shipping_sha256": shipping_sha,
+                                                   "features": features, "isolated_features": isolated})
         archive = scratch / "release.zip"
         layout.write_zip(archive, {path.as_posix(): data for path, data in payload.items()})
         with archive.open("rb") as stream:
@@ -224,6 +264,10 @@ def main() -> None:
     parser.add_argument("--include-loader", action="store_true", help="include the pinned UE4SS loader")
     parser.add_argument("--cpp-addon-sha256")
     parser.add_argument("--steam-api", type=Path, help="include the pinned Windows x64 Valve Steamworks redistributable")
+    parser.add_argument("--native-only", action="store_true", help="build an inert native-only ZIP for private replicas")
+    proof_names = sorted(flag.removeprefix("SILVERFISH_COOP_NATIVE_").removesuffix("_PROOF")
+                         for flag in runtime.PRIVATE_NATIVE_PROOFS)
+    parser.add_argument("--native-proof", choices=proof_names, action="append", default=[])
     try:
         result = assemble(**vars(parser.parse_args()))
     except (CalledProcessError, OSError, ValueError) as error:

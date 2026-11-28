@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from bootstrap import install_stage, install_stock, release_bundle, release_setup, resident_drop
+from bootstrap import install_stage, install_stock, release_bundle, release_setup, resident_boot_config, resident_drop
 from tools.silverfish import runtime
 
 
@@ -48,12 +48,12 @@ class ResidentDropTests(unittest.TestCase):
         sources["mod/SilverfishCoop/Scripts/authored_loot_registry.lua"] = b"return {}\n"
         sources["mod/SilverfishCoop/Scripts/native_host_save_source.lua"] = b"return {}\n"
         sources["mod/SilverfishCoop/Scripts/native_roster_source.lua"] = b"return {}\n"
-        self.enterContext(patch.object(release_bundle, "_sources", return_value=sources))
+        self.sources = self.enterContext(patch.object(release_bundle, "_sources", return_value=sources))
         manifest = b'{"schema":1}'
         self.runtime_folder = "runtime-" + sha256(manifest).hexdigest()[:16]
         self.runtime = {f"{release_setup.RUNTIME}/{install_stage.MANIFEST}": manifest,
                         f"{release_setup.RUNTIME}/python314.dll": b"python dll"}
-        self.embedded = b"MZ" + "resident-portable.json".encode("utf-16-le")
+        self.embedded = b"MZ" + "resident-portable.json\0resident-install.json".encode("utf-16-le")
         self.packed = self.enterContext(patch.object(release_bundle, "_runtime",
                                                     return_value=(self.runtime, self.embedded)))
 
@@ -62,13 +62,124 @@ class ResidentDropTests(unittest.TestCase):
         path.write_bytes(contents)
         return path
 
-    def assemble(self, filename, *, include_loader=False, steam_api=None, signatures=None):
+    def assemble(self, filename, *, include_loader=False, steam_api=None, signatures=None, **options):
         return resident_drop.assemble(
             self.root / filename, version="fixture-1", revision="a" * 40, shipping=self.shipping,
             cpp_addon=self.gameplay, embedded_addon=self.root / "embedded.dll",
             embedded_runtime=self.root / "runtime", ue4ss=self.ue4ss,
-            signatures=signatures, include_loader=include_loader, steam_api=steam_api,
+            signatures=signatures, include_loader=include_loader, steam_api=steam_api, **options,
         )
+
+    def private_replica(self, name="private-stock"):
+        game, work = self.root / name, self.root / "private-work"
+        stock = sha256(sha256(self.shipping.read_bytes()).digest())
+        self.write(game / runtime.SHIPPING, self.shipping.read_bytes())
+        for filename in runtime.STOCK_PACKAGES:
+            body = filename.encode()
+            self.write(game / runtime.PAKS / filename, body)
+            stock.update(sha256(body).digest())
+        self.enterContext(patch.object(resident_drop, "_GAME_BUILD", stock.hexdigest()))
+        self.enterContext(patch.object(runtime, "qualified_authored_routes", return_value=True))
+        self.enterContext(patch.object(install_stage, "_verify"))
+        result = self.assemble("private.zip", include_loader=True, native_only=True,
+                               native_proof=("SELECTABLE_ROLE", "STOCK_INVENTORY"))
+        with ZipFile(result["file"]) as archive:
+            archive.extractall(game)
+        work.mkdir()
+        mods = game / runtime.SHIPPING.parent / "ue4ss" / "Mods"
+        return result, game, work, mods
+
+    def test_private_native_archive_and_activation_consume_pinned_isolated_profile(self):
+        result, game, work, mods = self.private_replica()
+        embedded = mods / install_stage.MOD
+        stage = runtime.read_json(game / runtime.PORTABLE_STAGE_MANIFEST)
+        boot = runtime.read_json(embedded / runtime.PRIVATE_NATIVE_DESCRIPTOR)
+        self.assertTrue(stage["private_native"])
+        self.assertEqual(stage["lua_files"], {})
+        self.assertEqual(boot["runtime_manifest_sha256"], result["runtime_manifest_sha256"])
+        self.assertFalse((embedded / "resident-portable.json").exists())
+        self.assertFalse((embedded / resident_boot_config.DESCRIPTOR).exists())
+        self.assertFalse((mods / "SilverfishCoop").exists())
+        self.assertTrue((embedded / "runtime/python314.dll").is_file())
+        self.assertNotIn("mod/SilverfishCoop/Scripts/main.lua", self.sources.call_args.kwargs["fixed_sources"])
+        self.assertIs(self.sources.call_args.kwargs["include_lua"], False)
+        with ZipFile(result["file"]) as archive:
+            self.assertFalse(any(name.casefold().endswith(".lua") for name in archive.namelist()))
+
+        with self.assertRaisesRegex(ValueError, "matches the installed stage"):
+            resident_boot_config.configure(game, work, isolated=True, bind="127.0.0.1")
+        with self.assertRaisesRegex(ValueError, "isolated loopback"):
+            resident_boot_config.configure(game, work, native_only=True, isolated=True)
+        self.assertFalse((work / "titles").exists())
+        destination = resident_boot_config.configure(game, work, native_only=True, isolated=True, bind="127.0.0.1")
+        configured = runtime.read_json(destination)
+        self.assertEqual(set(configured), {"schema", "work", "seat", "campaign", "shipping_sha256",
+                                           "bind", "port", "isolated", "features"})
+        self.assertEqual(configured["features"], boot["features"])
+        for name in ("HEADLESS", "NATIVE_SELECTABLE_ROLE", "NATIVE_TITLE_FORMS", "NATIVE_LOOT",
+                     "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF"):
+            self.assertEqual(configured["features"]["SILVERFISH_COOP_" + name], "1")
+        self.assertNotIn("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES", configured["features"])
+        self.assertNotIn("SILVERFISH_COOP_NATIVE_GUEST_PRIMARY_INPUT", configured["features"])
+        self.assertTrue((work / "titles/local/game-user").is_dir())
+        self.assertTrue((work / "titles/local/run/game-bridge").is_dir())
+
+        arguments = ("SilverFish-Win64-Shipping.exe", "-SilverfishCoopIsolated", "-RenderOffScreen", "-NoSteam")
+        with runtime.installed_content(work, game):
+            with patch.dict(os.environ, boot["features"], clear=True):
+                runtime.verify_installed_lua(work, argv=arguments)
+                self.assertRegex(runtime.staged_build(work), r"^[0-9a-f]{64}$")
+                with self.assertRaisesRegex(ValueError, "isolated offline"):
+                    runtime.verify_installed_lua(work, argv=arguments[:-1])
+                with patch.dict(os.environ, {"SILVERFISH_COOP_NATIVE_HOST_STATUS": "1"}):
+                    with self.assertRaisesRegex(ValueError, "different feature flags"):
+                        runtime.verify_installed_lua(work, argv=arguments)
+
+    def test_private_native_refuses_leftover_script_or_descriptor_before_activation(self):
+        _, game, work, mods = self.private_replica()
+        def configure_private():
+            return resident_boot_config.configure(game, work, native_only=True, isolated=True, bind="127.0.0.1")
+
+        activation = self.write(mods / "mods.txt", b"SilverfishCoop : 1 ; previous activation\n")
+        with self.assertRaisesRegex(ValueError, "enabled co-op Lua"):
+            configure_private()
+        activation.unlink()
+        script = self.write(mods / "ScriptMod/Scripts/main.lua", b"return true")
+        self.write(mods / "ScriptMod/enabled.txt", b"")
+        with self.assertRaisesRegex(ValueError, "enabled UE4SS Lua"):
+            configure_private()
+        (script.parent.parent / "enabled.txt").unlink()
+        portable = self.write(mods / install_stage.MOD / "resident-portable.json", b"{}")
+        with self.assertRaisesRegex(ValueError, "existing portable bootstrap"):
+            configure_private()
+        portable.unlink()
+        descriptor = mods / install_stage.MOD / runtime.PRIVATE_NATIVE_DESCRIPTOR
+        boot = runtime.read_json(descriptor)
+        boot["features"]["SILVERFISH_COOP_NATIVE_HOST_STATUS"] = "1"
+        runtime.write_json(descriptor, boot)
+        with self.assertRaisesRegex(ValueError, "pinned feature flags"):
+            configure_private()
+        self.assertFalse((work / "titles").exists())
+
+    def test_private_native_refuses_changed_pins_before_activation(self):
+        _, game, work, mods = self.private_replica()
+        embedded = mods / install_stage.MOD
+        paths = (game / runtime.SHIPPING, game / runtime.PORTABLE_STAGE_MANIFEST,
+                 embedded / "runtime" / install_stage.MANIFEST, embedded / "dlls/main.dll")
+        for path in paths:
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                with self.assertRaisesRegex(ValueError, "does not match its pin"):
+                    resident_boot_config.configure(game, work, native_only=True, isolated=True, bind="127.0.0.1")
+                path.write_bytes(original)
+        self.assertFalse((work / "titles").exists())
+
+    def test_private_native_refuses_steam_path(self):
+        _, game, work, mods = self.private_replica("steamapps/common/replica")
+        with self.assertRaisesRegex(ValueError, "separate private replica"):
+            resident_boot_config.configure(game, work, native_only=True, isolated=True, bind="127.0.0.1")
+        self.assertFalse((mods / install_stage.MOD / resident_boot_config.DESCRIPTOR).exists())
 
     def test_update_contains_only_mod_files_and_versioned_runtime(self):
         with patch.dict(os.environ, {"SILVERFISH_COOP_BRIDGE": "private-path", "SILVERFISH_COOP_HEADLESS": "1"}):
@@ -112,6 +223,23 @@ class ResidentDropTests(unittest.TestCase):
             self.assertEqual(descriptor["isolated_features"]["SILVERFISH_COOP_HEADLESS"], "1")
             self.assertEqual(descriptor["isolated_features"]["SILVERFISH_COOP_TITLE_FIXTURES"], "1")
             self.assertFalse(features.keys() & descriptor["isolated_features"].keys())
+
+        game = self.root / "legacy-install"
+        work = self.root / "legacy-work"
+        self.write(game / runtime.SHIPPING, self.shipping.read_bytes())
+        self.write(game / binary / runtime.CPP_RUNTIME_DLL, (self.ue4ss / runtime.CPP_RUNTIME_DLL).read_bytes())
+        with ZipFile(result["file"]) as archive:
+            archive.extractall(game)
+        lua_hasher = sha256()
+        for name in sorted(self.scripts):
+            lua_hasher.update(name.encode() + b"\0" + bytes.fromhex(stage["lua_files"][name]))
+        worker_hash = runtime._code_fingerprint(runtime.REPO / "tools/silverfish", ".py")
+        native = stage["cpp_death_lab"]
+        expected = ":".join(("silverfish-coop-content-v1", stage["game_build"], lua_hasher.hexdigest(),
+                             worker_hash, "release", stage["mod_version"], "native-death-cpp",
+                             native["runtime"], native["addon"]))
+        with runtime.installed_content(work, game):
+            self.assertEqual(runtime.staged_build(work), sha256(expected.encode()).hexdigest())
 
     def test_first_time_variant_adds_only_approved_loader_files(self):
         update = self.assemble("update.zip")

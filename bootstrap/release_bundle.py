@@ -88,10 +88,12 @@ def _read(path: Path, maximum: int) -> bytes:
     return payload
 
 
-def _sources(repo: Path, revision: str, *, fixed_sources: frozenset[str] = layout.FIXED_SOURCES) -> dict[str, bytes]:
+def _sources(repo: Path, revision: str, *, fixed_sources: frozenset[str] = layout.FIXED_SOURCES,
+             include_lua: bool = True) -> dict[str, bytes]:
     if not layout.REVISION.fullmatch(revision) or git(repo, "cat-file", "-t", revision).strip() != b"commit":
         raise ValueError("Supply the full Git commit for the release sources")
-    tree = git(repo, "ls-tree", "--full-tree", "-r", "-z", revision, "--", "bootstrap", "tools", "mod/SilverfishCoop")
+    roots = ("bootstrap", "tools", "mod/SilverfishCoop") if include_lua else ("bootstrap", "tools")
+    tree = git(repo, "ls-tree", "--full-tree", "-r", "-z", revision, "--", *roots)
     sources = {}
     for row in tree.rstrip(b"\0").split(b"\0"):
         if not row:
