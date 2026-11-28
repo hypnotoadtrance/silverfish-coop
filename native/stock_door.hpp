@@ -40,7 +40,7 @@ namespace silverfish::native_stock_door
 
     // The input owner supplies the exact component captured by the stock press.
     std::optional<Intent> from_press(const Seat& seat, RC::Unreal::UObject* knob);
-    std::optional<Outcome> read(const Seat& seat, std::string_view actor);
+    std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr);
     Dispatch dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
         RC::Unreal::UObject* exact_detached_save, std::string_view actor, bool open);
     std::optional<Outcome> settled(const Seat& seat, std::string_view actor, bool open);

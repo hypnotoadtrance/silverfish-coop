@@ -91,11 +91,17 @@ namespace
             return "door_fixture_wrong_stock_world";
         const silverfish::native_stock_door::Seat stock{
             world, seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
-        const auto pose = silverfish::native_stock_door::read(stock, stock_door_actor);
         const auto path = world->GetPathName() + STR(":PersistentLevel.Door_Metal_01_Window_BP_C_1");
         auto* door = find<U::UObject>(path.c_str());
-        if (!pose || !live(door) || pose->locked || pose->broken || !pose->collision)
-            return "door_fixture_exact_unlocked_hinge_unavailable";
+        if (!live(door)) return "door_fixture_placed_actor_absent";
+        const auto full_name = RC::to_utf8_string(door->GetFullName());
+        if (full_name != stock_door_actor) return "door_fixture_placed_actor_name:" + full_name;
+        std::string_view diagnostic;
+        const auto pose = silverfish::native_stock_door::read(stock, stock_door_actor, &diagnostic);
+        if (!pose) return "door_fixture_native_read:" + std::string(diagnostic);
+        if (pose->locked) return "door_fixture_stock_hinge_locked";
+        if (pose->broken) return "door_fixture_stock_lock_broken";
+        if (!pose->collision) return "door_fixture_stock_hinge_no_collision";
         auto* knob = object_field(door, STR("Box_Knob"));
         auto* panel = object_field(door, STR("DoorMesh"));
         if (!live(knob) || !live(panel) || knob->GetOuterPrivate() != door || panel->GetOuterPrivate() != door)

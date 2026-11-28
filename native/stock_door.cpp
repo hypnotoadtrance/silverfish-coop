@@ -180,8 +180,9 @@ namespace
         return {transform.Translation.X, transform.Translation.Y, transform.Translation.Z};
     }
 
-    std::optional<Hinge> qualify(const Door::Seat& seat, U::UObject* actor)
+    std::optional<Hinge> qualify(const Door::Seat& seat, U::UObject* actor, std::string_view* diagnostic = nullptr)
     {
+        if (diagnostic) *diagnostic = "stock_door_actor_owner_unavailable";
         auto* type = find<U::UClass>(base_path);
         if (!type || !live(actor) || !actor->IsA(type) ||
             !(actor_in_world(actor, seat.world, 3) || (seat.server && actor_in_world(actor, seat.world, 1))) ||
@@ -194,15 +195,19 @@ namespace
         auto* damage = field<U::FBoolProperty>(actor, STR("Broken"));
         auto* powered = field<U::FBoolProperty>(actor, STR("UnlockWhenPowered"));
         auto* sister = field<U::FObjectProperty>(actor, STR("SisterDoor"));
+        if (diagnostic) *diagnostic = "stock_door_hinge_components_unavailable";
         if (!live(root) || !exact(arrow, STR("/Script/Engine.ArrowComponent")) ||
             !exact(panel, STR("/Script/Engine.StaticMeshComponent")) || !exact(knob, STR("/Script/Engine.BoxComponent")) ||
             arrow->GetOuterPrivate() != actor || panel->GetOuterPrivate() != actor || knob->GetOuterPrivate() != actor ||
             object(arrow, STR("AttachParent")) != root || object(panel, STR("AttachParent")) != arrow ||
-            object(knob, STR("AttachParent")) != panel || !damage || damage->GetPropertyValueInContainer(actor) ||
-            !powered || powered->GetPropertyValueInContainer(actor) || !sister || read_object(sister, actor)) return {};
+            object(knob, STR("AttachParent")) != panel) return {};
+        if (diagnostic) *diagnostic = "stock_door_standalone_hinge_unavailable";
+        if (!damage || damage->GetPropertyValueInContainer(actor) || !powered || powered->GetPropertyValueInContainer(actor) ||
+            !sister || read_object(sister, actor)) return {};
         const auto* open = door_transform(actor, STR("OpenTransform"));
         const auto* closed = door_transform(actor, STR("CloseTransform"));
         // Sliding doors have different stock endpoint translations.
+        if (diagnostic) *diagnostic = "stock_door_stock_endpoints_unavailable";
         if (!open || !closed || !bounded(position(*open), 10000) || !position_matches(position(*open), position(*closed)))
             return {};
         const auto& a = open->Rotation;
@@ -213,6 +218,7 @@ namespace
             field<U::FBoolProperty>(actor, STR("LockBroken")), field<U::FBoolProperty>(actor, STR("Open")),
             field<U::FStructProperty>(arrow, STR("RelativeRotation")),
             field<U::FStructProperty>(arrow, STR("RelativeLocation")), position(*closed)};
+        if (diagnostic) *diagnostic = "stock_door_hinge_pose_schema_unavailable";
         if (!hinge.locked || !hinge.broken || !hinge.open || !structure(hinge.rotation, rotator_path, sizeof(Vector)) ||
             !structure(hinge.location, vector_path, sizeof(Vector))) return {};
         return hinge;
@@ -225,8 +231,9 @@ namespace
         });
     }
 
-    std::optional<Hinge> locate(const Door::Seat& seat, std::string_view actor)
+    std::optional<Hinge> locate(const Door::Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr)
     {
+        if (diagnostic) *diagnostic = "stock_door_actor_not_found";
         const auto split = actor.find(' ');
         if (actor.size() > 384 || split == actor.npos || !name_token(actor.substr(0, split))) return {};
         const auto source = actor.substr(split + 1);
@@ -236,7 +243,7 @@ namespace
         const auto target = RC::to_wstring(source);
         auto* found = find<U::UObject>(target.c_str());
         if (!found || RC::to_utf8_string(found->GetFullName()) != actor) return {};
-        return qualify(seat, found);
+        return qualify(seat, found, diagnostic);
     }
 
     std::optional<Door::Outcome> pose(const Hinge& hinge)
@@ -269,12 +276,14 @@ namespace
         return enumeration && enumeration->GetPathName() == type;
     }
 
-    std::optional<Door::Outcome> observe(const Hinge& hinge)
+    std::optional<Door::Outcome> observe(const Hinge& hinge, std::string_view* diagnostic = nullptr)
     {
+        if (diagnostic) *diagnostic = "stock_door_current_hinge_pose_unavailable";
         auto current = pose(hinge);
         if (!current) return {};
         const auto panel = world_position(hinge.panel);
         const auto knob = world_position(hinge.knob);
+        if (diagnostic) *diagnostic = "stock_door_collision_query_unavailable";
         auto* collision = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"));
         auto* result = collision ? collision->GetReturnProperty() : nullptr;
         if (!panel || !knob || !byte_enum(result, STR("/Script/Engine.ECollisionEnabled")) ||
@@ -445,10 +454,13 @@ namespace silverfish::native_stock_door
         return Intent{std::move(name), !state->open};
     }
 
-    std::optional<Outcome> read(const Seat& seat, std::string_view actor)
+    std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic)
     {
-        const auto door = own_seat(seat) ? locate(seat, actor) : std::nullopt;
-        return door ? observe(*door) : std::nullopt;
+        if (diagnostic) *diagnostic = "stock_door_local_seat_unavailable";
+        const auto door = own_seat(seat) ? locate(seat, actor, diagnostic) : std::nullopt;
+        auto observed = door ? observe(*door, diagnostic) : std::nullopt;
+        if (observed && diagnostic) *diagnostic = {};
+        return observed;
     }
 
     Dispatch dispatch(const Seat& seat, U::UObject* guest_pawn,

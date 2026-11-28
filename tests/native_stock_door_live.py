@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import traceback
 
 from tools.silverfish import native_stock_door, runtime
 from tools.silverfish.travel import CROSSROADS
@@ -30,6 +31,37 @@ RETRY = {
 def same_visit(row, identity):
     return (row.get("session"), row.get("visit"), row.get("map")) == (
         identity["session"], identity["visit"], CROSSROADS)
+
+
+async def run_optional(shared, identity, side, run):
+    """Record an independent result, then let both seats resume the zone proof."""
+    other = {"a": "b", "b": "a"}[side]
+    path = shared / f"{side}-stock-door-outcome.json"
+    peer_path = shared / f"{other}-stock-door-outcome.json"
+
+    def matches(row):
+        return same_visit(row, identity)
+
+    own = asyncio.create_task(run)
+    peer = asyncio.create_task(message(peer_path, lambda row: matches(row) and not row["verified"], timeout=65))
+    try:
+        async with asyncio.timeout(57):
+            done, _ = await asyncio.wait((own, peer), return_when=asyncio.FIRST_COMPLETED)
+            if own in done:
+                own.result()
+                outcome = {"verified": True}
+            else:
+                outcome = {"verified": False, "stopped_after_peer_failure": other}
+    except Exception as error:
+        outcome = {"verified": False, "error": repr(error),
+                   "traceback": "".join(traceback.format_exception(error))[-4000:]}
+    finally:
+        for task in (own, peer):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(own, peer, return_exceptions=True)
+    runtime.write_json(path, {**identity, **outcome})
+    await message(peer_path, matches, timeout=12)
 
 
 def status_door(worker, opens, newer_than=None):
