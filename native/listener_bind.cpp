@@ -188,10 +188,26 @@ namespace
         return {path.begin(), path.end()};
     }
 
+    bool bind_available()
+    {
+        return U::IsInGameThreadRaw() && import_slot && *import_slot == reinterpret_cast<PVOID>(system_bind);
+    }
+
     bool host_arm_ready()
     {
-        return U::IsInGameThreadRaw() && pre != H::ERROR_ID && post != H::ERROR_ID
-            && import_slot && *import_slot == reinterpret_cast<PVOID>(system_bind) && !load.context;
+        return bind_available() && pre != H::ERROR_ID && post != H::ERROR_ID && !load.context;
+    }
+
+    bool guest_arm_ready()
+    {
+        return bind_available() && construct != H::ERROR_ID && tick_end != H::ERROR_ID;
+    }
+
+    U::UWorld* source_world(const std::wstring& path, std::uintptr_t address)
+    {
+        if (path.empty()) return nullptr;
+        auto* world = U::UObjectGlobals::StaticFindObject<U::UWorld*>(nullptr, nullptr, path.c_str());
+        return world && reinterpret_cast<std::uintptr_t>(world) == address && world->GetPathName() == path ? world : nullptr;
     }
 
     int arm(const Lua& lua)
@@ -205,8 +221,7 @@ namespace
         const auto port = lua.get_integer(1);
         if (port < 1 || port > 65535 || source_name.empty() || !silverfish::world_path::package(std::string_view{destination}))
             return 0;
-        auto* world = U::UObjectGlobals::StaticFindObject<U::UWorld*>(nullptr, nullptr, source_name.c_str());
-        if (!world || reinterpret_cast<std::uintptr_t>(world) != address || world->GetPathName() != source_name) return 0;
+        auto* world = source_world(source_name, address);
         if (!silverfish::native_listener_bind::arm_host(world, destination, static_cast<std::uint16_t>(port))) return 0;
         lua.set_bool(true);
         return 1;
@@ -231,22 +246,10 @@ namespace
 
     int arm_client(const Lua& lua)
     {
-        if (!U::IsInGameThreadRaw() || lua.get_stack_size() != 2 || !lua.is_integer(1) || !lua.is_string(2)
-            || construct == H::ERROR_ID || tick_end == H::ERROR_ID || !import_slot
-            || *import_slot != reinterpret_cast<PVOID>(system_bind)) return 0;
+        if (!guest_arm_ready() || lua.get_stack_size() != 2 || !lua.is_integer(1) || !lua.is_string(2)) return 0;
         const auto source_name = package(lua.get_string(2), true);
         const auto address = static_cast<std::uintptr_t>(lua.get_integer(1));
-        if (source_name.empty()) return 0;
-        auto* world = U::UObjectGlobals::StaticFindObject<U::UWorld*>(nullptr, nullptr, source_name.c_str());
-        if (!world || reinterpret_cast<std::uintptr_t>(world) != address || world->GetPathName() != source_name) return 0;
-        auto* pending_class = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, STR("/Script/Engine.PendingNetGame"));
-        auto* driver_class = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, STR("/Script/OnlineSubsystemUtils.IpNetDriver"));
-        if (!pending_class || !driver_class) return 0;
-        client = {};
-        client.world = world;
-        client.pending_class = pending_class;
-        client.driver_class = driver_class;
-        client.expires = GetTickCount64() + 5000;
+        if (!silverfish::native_listener_bind::arm_guest(source_world(source_name, address))) return 0;
         lua.set_bool(true);
         return 1;
     }
@@ -273,6 +276,19 @@ bool silverfish::native_listener_bind::arm_host(U::UWorld* world, std::string_vi
 void silverfish::native_listener_bind::cancel_host(U::UWorld* world, std::uint16_t port)
 {
     if (U::IsInGameThreadRaw() && port && pending.port == port && pending.source.Get() == world) pending = {};
+}
+
+bool silverfish::native_listener_bind::arm_guest(U::UWorld* world)
+{
+    if (!guest_arm_ready() || !world) return false;
+    const U::FWeakObjectPtr source{world};
+    if (source.Get() != world || !world_path::object(std::wstring_view{world->GetPathName()})) return false;
+    auto* pending_class = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, STR("/Script/Engine.PendingNetGame"));
+    auto* driver_class = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr,
+        STR("/Script/OnlineSubsystemUtils.IpNetDriver"));
+    if (!pending_class || !driver_class) return false;
+    client = {source, {}, pending_class, driver_class, GetTickCount64() + 5000};
+    return true;
 }
 
 void silverfish::native_listener_bind::install_hooks()
