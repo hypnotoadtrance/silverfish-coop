@@ -4468,7 +4468,16 @@ class Bridge:
                 return self._local_guest_clock_reply(raw, fields)
             status = self._parse_status(raw)
             if not status or status.get("ack", {}).get("id") != fields[0]:
-                raise RuntimeError("The local co-op command receipt did not match the request")
+                if action not in {"leave", "native-save-scope-release"}:
+                    raise RuntimeError("The local co-op command receipt did not match the request")
+                # A later title frame can confirm the same acknowledgement after an unusable reply.
+                # Do not resubmit a command that may already have changed the active save scope.
+                failure = self.status_error or "missing acknowledgement"
+                try:
+                    status = await self.wait_for(lambda frame: frame.get("ack", {}).get("id") == fields[0],
+                                                 min(timeout, 1), interval=.025)
+                except TimeoutError as error:
+                    raise RuntimeError(f"The local {action} receipt did not match the request ({failure})") from error
             if update_status:
                 self._local_status = status
         ack = status["ack"]

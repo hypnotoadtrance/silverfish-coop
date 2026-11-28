@@ -182,6 +182,30 @@ class BridgeWalkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_title_cleanup_recovers_only_the_exact_acknowledgement_without_resubmitting(self):
+        bridge = runtime.Bridge(Path("unused"), Mock(poll=Mock(return_value=None)))
+        area = runtime.native_title_entry.MAP
+
+        def title(nonce, sequence, result="accepted"):
+            return (f"schema\t1\nseq\t{sequence}\nack\t{nonce}\t{result}\tstock title cleanup\n"
+                    f"session\tidle\tready\t{area}\t0\t0\nnative-save-scope\t-\n")
+
+        async def reply(payload, timeout):
+            nonce, *_ = payload.decode().strip().split("\t")
+            bridge.local_bridge.read_status.side_effect = [title("a" * 32, 4), title(nonce, 5, result)]
+            return title("a" * 32, 3)
+
+        bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply))
+        result = "accepted"
+        status = await bridge.command("leave", timeout=.1)
+        self.assertEqual((status["sequence"], status["state"], status["save_scope"]), (5, "ready", None))
+        bridge.local_bridge.command.assert_awaited_once()
+
+        result = "error"
+        with self.assertRaisesRegex(RuntimeError, "stock title cleanup"):
+            await bridge.command("native-save-scope-release", "b" * 32, timeout=.1)
+        self.assertEqual(bridge.local_bridge.command.await_count, 2)
+
     async def test_compact_guest_health_changes_only_its_current_live_view(self):
         bridge = runtime.Bridge(Path("unused"), None)
         area = "/Game/Maps/Camp"
@@ -715,14 +739,15 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_embedded_receipt_does_not_fall_back_to_replay(self):
         with TemporaryDirectory() as temporary:
-            bridge = runtime.Bridge(Path(temporary), None)
-            bridge.local_bridge = AsyncMock()
-            bridge.local_bridge.command.return_value = (
+            bridge = runtime.Bridge(Path(temporary), Mock(poll=Mock(return_value=None)))
+            wrong_receipt = (
                 "schema\t1\nseq\t42\nack\tother-request\taccepted\n"
                 "session\tclient\tconnected\tObservatory\t1\t0\n"
             )
+            bridge.local_bridge = Mock(command=AsyncMock(return_value=wrong_receipt),
+                                       read_status=Mock(return_value=wrong_receipt))
             with self.assertRaisesRegex(RuntimeError, "did not match"):
-                await bridge.command("leave")
+                await bridge.command("leave", timeout=.05)
             bridge.local_bridge.command.assert_awaited_once()
             self.assertEqual(list(bridge.directory.iterdir()), [])
 
