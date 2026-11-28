@@ -454,9 +454,14 @@ function inventory_view.accept_layout_projection(pawn, sequence)
     return #stock_layout <= 1 and pending.sequence == tonumber(sequence)
 end
 
-local function update_local_worn_slot(current, slot)
+local function refresh_local_equipment(current, slot)
     local instance = current.world.OwningGameInstance
-    if slot == 8 then instance:UpdateHelmet() else instance:UpdateArmor() end
+    if slot == 8 then
+        instance:UpdateHelmet()
+    elseif slot == 9 then
+        instance:UpdateArmor()
+    end
+    -- Stock compiles gear passives as part of updating the local carry weight.
     instance:Calc_CarryWeight()
 end
 
@@ -518,8 +523,7 @@ preview_stock_layout = function(action)
         local widget = widget_at(screen.ItemManager.EquipSlots, refresh_slot + 1)
         if valid(widget) then widget:FullRefresh() end
     end
-    if slot and slot >= 8 then update_local_worn_slot(action.context, slot) end
-    if receipt == "dropped" then action.context.world.OwningGameInstance:Calc_CarryWeight() end
+    if slot or receipt == "dropped" then refresh_local_equipment(action.context, slot) end
 end
 
 local function apply_stock_merge(pawn, pending)
@@ -669,7 +673,7 @@ local function finish_stock_drop(fields, current, state, phase)
             error("The stock inventory settlement lost its isolated backpack", 0)
         end
         if fields[5] == "refused" and pending.layout_preview and (pending.expected or 0) >= 9 then
-            update_local_worn_slot(current, pending.expected - 1)
+            refresh_local_equipment(current, pending.expected - 1)
         end
         local finished, status
         if unequipped then

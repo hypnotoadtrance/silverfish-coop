@@ -23,6 +23,7 @@ local worn_classes = {
     "/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C",
     "/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C",
 }
+local shark_hat_class = "/Game/Classes/Armor_Items/Helm_SharkHat.Helm_SharkHat_C"
 local melee_class = "/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe_C"
 local stored_rounds, live_rounds = 5, 3
 local seed, remote_seed, last
@@ -265,7 +266,13 @@ local function run(action, argument)
         and valid(pawn) and pawn:IsLocallyControlled() and pawn:HasAuthority() ~= guest and pawn.Dead == false
         and valid(control) and control:IsLocalController() and same(control.Pawn, pawn)
         and same(pawn.Save, world.OwningGameInstance.SaveSlot_Ref), "fixture exact private player scope unavailable")
-    if action == "guest-prepare-stock-grant" then
+    if action == "stock-weird-luck" then
+        local passives = world.OwningGameInstance.PassiveEffects
+        for index = 1, passives:GetArrayNum() do
+            if passives[index]:ToString() == "WeirdLuck" then return "present" end
+        end
+        return "absent"
+    elseif action == "guest-prepare-stock-grant" then
         assert(guest)
         asset("/Game/Classes/GUI/Menu_Cheats_Widget.Menu_Cheats_Widget_C")
         asset(grant_class)
@@ -479,7 +486,10 @@ local function run(action, argument)
             assert(not remote_seed.worn, "fixture worn items already seeded")
             local save, ids = remote.Save, {}
             assert(worn_state(remote) == "-,-", "fixture expected unoccupied worn slots")
-            local classes = {worn_classes[1], worn_classes[2], worn_classes[1],
+            local hat = asset(shark_hat_class):GetCDO()
+            assert(valid(hat) and hat.ItemType == 6 and hat.ForcePassives_InBackPack == false,
+                "fixture expects a Shark Hat that grants Weird Luck only when worn")
+            local classes = {worn_classes[1], worn_classes[2], shark_hat_class,
                 "/Game/Classes/Armor_Items/Armor_ExpiditionLight.Armor_ExpiditionLight_C"}
             for index, name in ipairs(classes) do
                 local class, out = asset(name), {}

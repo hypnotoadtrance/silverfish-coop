@@ -352,18 +352,24 @@ namespace
             type->GetNameByValue(state_faction).ToString() == STR("Factions_Enum::NewEnumerator4");
     }
 
-    bool matches_passive(U::UObject* defaults, std::basic_string_view<U::TCHAR> expected)
+    bool qualifies_passives(U::UObject* defaults, const ArmorProfile& profile)
     {
         auto* effects = field<U::FArrayProperty>(defaults, STR("PassiveEffects"));
-        if (!effects) return false;
+        auto* text = effects ? U::CastField<U::FStrProperty>(effects->GetInner()) : nullptr;
+        if (!text || text->GetArrayDim() != 1 || text->GetOffset_Internal() != 0) return false;
         U::FScriptArrayHelper passives(effects, effects->ContainerPtrToValuePtr<void>(defaults));
-        if (expected.empty()) return passives.Num() == 0;
-        auto* text = U::CastField<U::FStrProperty>(effects->GetInner());
-        if (passives.Num() != 1 || !text || text->GetArrayDim() != 1 || text->GetOffset_Internal() != 0)
-            return false;
-        const auto& passive = text->GetPropertyValue(passives.GetRawPtr(0));
-        return passive.Len() == static_cast<int>(expected.size()) &&
-            std::basic_string_view<U::TCHAR>{*passive, expected.size()} == expected;
+        const int count = passives.Num();
+        if (count < 0 || count > 256) return false;
+        if (!profile.name.empty() && count != (profile.passive.empty() ? 0 : 1)) return false;
+        for (int index = 0; index < count; ++index)
+        {
+            const auto& passive = text->GetPropertyValue(passives.GetRawPtr(index));
+            if (passive.Len() < 0 || passive.Len() > 256) return false;
+            if (!profile.name.empty() && (passive.Len() != static_cast<int>(profile.passive.size()) ||
+                std::basic_string_view<U::TCHAR>{*passive, profile.passive.size()} != profile.passive))
+                return false;
+        }
+        return true;
     }
 
     U::UObject* armor_defaults(const ArmorProfile& profile)
@@ -410,7 +416,7 @@ namespace
                     faction->GetPropertyValueInContainer(list.GetRawPtr()) != profile.disguise_faction)) return nullptr;
             }
         }
-        return matches_passive(cdo, profile.passive) ? cdo : nullptr;
+        return qualifies_passives(cdo, profile) ? cdo : nullptr;
     }
 
 
@@ -420,8 +426,8 @@ namespace
         ArmorProfile profile{};
     };
 
-    // This is the stock stat projection for ordinary clothing and helmets. Gear with
-    // dedicated behavior must have a matching projection before it can be equipped.
+    // The worn row supplies its class passives to the owner's stock trait readers.
+    // The host projection updates only the detached pawn's stats and worn rows.
     const ArmorProfile* qualify_profile(U::UObject* item_class, bool head, RuntimeGear& storage)
     {
         if (const auto* named = profile_for(item_class)) return named->helmet == head ? named : nullptr;
@@ -433,8 +439,6 @@ namespace
         profile.helmet = head;
         storage.path = klass->GetPathName();
         profile.path = storage.path.c_str();
-        if (!head && matches_passive(defaults, STR("HeavyHolster")))
-            profile.passive = STR("HeavyHolster");
         auto* value = field<U::FIntProperty>(defaults, STR("Value"));
         if (!value) return nullptr;
         profile.value = value->GetPropertyValueInContainer(defaults);

@@ -6408,6 +6408,9 @@ async def verify_stock_unequip(first, second, evidence):
             evidence["guest_worn_equip"].append({"receipt": receipt, "worn_row": rows[0],
                                                  "local_move": await local_move(receipt, "equip", guid, slot)})
         evidence["guest_worn_swap"] = []
+        before_traits = await asyncio.gather(*(portable_probe_command(seat.bridge, probe, "stock-weird-luck")
+                                              for seat in (host, guest)))
+        assert before_traits[1] == "absent", before_traits
         local_pair = await portable_probe_command(guest.bridge, probe, f"guest-swap-worn-pair\t{','.join(replacements)}")
         assert local_pair.split(",") == replacements, local_pair
         evidence["guest_worn_swaps_before_host_receipt"] = local_pair.split(",")
@@ -6416,7 +6419,9 @@ async def verify_stock_unequip(first, second, evidence):
             receipt = await witness("native_stock_inventory_action", key, guid)
             assert receipt["stock_inventory_proof"] == f"verified stock equipment slot {slot}", receipt
             assert receipt[key]["replaced_guid"] == displaced and receipt[key].get("reported") is True, receipt
-            if slot == 9:
+            if slot == 8:
+                assert receipt[key]["class_path"].endswith("/Helm_SharkHat.Helm_SharkHat_C"), receipt
+            else:
                 assert receipt[key]["class_path"].endswith("/Armor_ExpiditionLight.Armor_ExpiditionLight_C"), receipt
             assert (await portable_probe_command(guest.bridge, probe, "guest-worn-state")).split(",") == replacements
             inventory = (await submit(guest_run, "native-inventory-list"))["native_inventory"]["items"]
@@ -6427,6 +6432,9 @@ async def verify_stock_unequip(first, second, evidence):
             evidence["guest_worn_swap"].append(dict(receipt, local_move=preview))
         first_swap, second_swap = evidence["guest_worn_swap"]
         assert first_swap["time_unix"] <= second_swap["time_unix"], evidence["guest_worn_swap"]
+        worn_traits = await asyncio.gather(*(portable_probe_command(seat.bridge, probe, "stock-weird-luck")
+                                            for seat in (host, guest)))
+        assert worn_traits == [before_traits[0], "present"], worn_traits
         current_worn = replacements.copy()
         evidence["guest_worn"] = []
         for index, ((_, slot, _, action), guid) in enumerate(zip(worn, replacements, strict=True)):
@@ -6443,6 +6451,11 @@ async def verify_stock_unequip(first, second, evidence):
             assert len(rows) == 1 and rows[0]["source"] == "backpack", authoritative
             evidence["guest_worn"].append({"receipt": receipt, "backpack_row": rows[0],
                                            "local_move": await local_move(receipt, "unequip", guid, slot)})
+
+        removed_traits = await asyncio.gather(*(portable_probe_command(seat.bridge, probe, "stock-weird-luck")
+                                               for seat in (host, guest)))
+        assert removed_traits == before_traits, removed_traits
+        evidence["shark_hat_traits"] = {"before": before_traits, "worn": worn_traits, "removed": removed_traits}
 
         mirrored = int(await portable_probe_command(host.bridge, probe, f"remote-equipment-clear-busy\t{pawn}"))
         assert mirrored == 6, mirrored
