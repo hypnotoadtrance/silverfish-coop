@@ -1,6 +1,7 @@
 #include "local_bridge.hpp"
 #include "guest_clock.hpp"
 #include "guest_health.hpp"
+#include "guest_item.hpp"
 #include "guest_join.hpp"
 #include "guest_reload_input.hpp"
 #include "local_catalog_ticket.hpp"
@@ -1628,11 +1629,22 @@ namespace
         }
         if (observation && observation->connection)
         {
-            append_native_pawn_rows(frame, *observation->connection);
-            if (const auto intent = silverfish::native_guest_reload_input::observe_ordinary(*observation->connection))
+            const auto& connection = *observation->connection;
+            append_native_pawn_rows(frame, connection);
+            if (const auto visit = guest::ordinary_visit(connection))
+            {
+                const auto& pawn = connection.pawns.front();
+                if (const auto selected = silverfish::native_guest_item::observe_local_equipment_selection(pawn.actor, visit->save))
+                {
+                    frame.append("native-guest-equipment-selection\t").append(observation->map).push_back('\t');
+                    append_status_field(frame, pawn.name);
+                    frame.append("\t").append(std::to_string(selected->sequence)).append("\t").append(selected->guid).push_back('\n');
+                }
+            }
+            if (const auto intent = silverfish::native_guest_reload_input::observe_ordinary(connection))
             {
                 frame.append("native-guest-reload-intent\t").append(observation->map).push_back('\t');
-                append_status_field(frame, observation->connection->pawns.front().name);
+                append_status_field(frame, connection.pawns.front().name);
                 frame.append("\t").append(std::to_string(intent->sequence)).append("\t").append(intent->guid);
                 frame.append(intent->underbarrel ? "\tloki" : "\tprimary");
                 if (!intent->ammo.empty()) frame.append("\t").append(intent->ammo);
@@ -1642,10 +1654,10 @@ namespace
                 environment_enabled(L"SILVERFISH_COOP_TITLE_FIXTURES");
             std::string_view health_diagnostic;
             if (const auto damage = silverfish::native_guest_health::observe_ordinary(
-                    *observation->connection, health_fixture ? &health_diagnostic : nullptr))
+                    connection, health_fixture ? &health_diagnostic : nullptr))
             {
                 frame.append("native-client-damage\t").append(observation->map).push_back('\t');
-                append_status_field(frame, observation->connection->pawns.front().name);
+                append_status_field(frame, connection.pawns.front().name);
                 frame.append(damage->dead ? "\t1\t" : "\t0\t").append(std::to_string(damage->deal)).push_back('\t');
                 frame.append(std::to_string(damage->direct)).push_back('\t');
                 frame.append(std::to_string(damage->die)).push_back('\t');

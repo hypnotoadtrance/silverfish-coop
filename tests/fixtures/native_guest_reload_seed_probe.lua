@@ -156,32 +156,13 @@ local function readback(request)
     local pawn, instance, save = current()
     local held = pawn.EquipedItem
     if request.action ~= "seed" then
-        if valid(held) and not held:IsActorBeingDestroyed() then return end
+        if valid(held) and held:IsActorBeingDestroyed() ~= true then return end
         save.PlayerEquipIndex = seeded.original_index
         return seeded.guid or zero
     end
-    local can_equip = pawn:Check_CanUseEquipment()
-    if not seeded.guid then
-        if can_equip ~= true then return end
-        equip_stock(pawn, instance, save)
-        request.equipped_at = request.ticks
-        held = pawn.EquipedItem
-    end
-    if not valid(held) then
-        if not request.selected and request.ticks >= request.equipped_at + 3 and can_equip == true then
-            local row, index = fixture_slot(save)
-            assert(row and index == seeded.index, "fixture slot changed before stock selection")
-            request.selected = true
-            pawn:Equip_NextItem(index - 1, false)
-        end
-        return
-    end
-    if not exact(held, pistol_path) or held:IsActorBeingDestroyed() or held.HeldByPlayer ~= true then return end
-    local row, index = fixture_slot(save)
-    assert(row and index == seeded.index and save.PlayerEquipIndex == index - 1 and held:HasAuthority()
-        and same(held:GetWorld(), pawn:GetWorld()) and same(held.User, pawn) and same(held:GetOwner(), pawn)
-        and same(held.Instigator, pawn) and held.Ammo == 0 and row[item_ammo] == 0,
-        "stock pistol equipped to a different pawn or inventory row")
+    if pawn:Check_CanUseEquipment() ~= true then return end
+    equip_stock(pawn, instance, save)
+    -- The native status observer independently confirms the exact equipped GUID.
     return seeded.guid
 end
 

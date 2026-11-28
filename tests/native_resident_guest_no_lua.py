@@ -198,6 +198,12 @@ async def verify(title, progress):
         seed = await reload_test_item(bridge, "seed")
         assert re.fullmatch(r"[a-fA-F0-9]{32}", seed), seed
         try:
+            def selected(game):
+                equipment = game.get("native_guest_equipment_selection", {})
+                return (equipment.get("map"), equipment.get("pawn"), equipment.get("guid", "").casefold()) == (
+                    area, pawn, seed.casefold())
+
+            equipped = await bridge.wait_for(selected, timeout=3)
             try:
                 await bridge.command(RELOAD_FIXTURE, pawn + "_other", timeout=2)
             except RuntimeError as error:
@@ -219,9 +225,11 @@ async def verify(title, progress):
         finally:
             await reload_test_item(bridge, "clear")
         after = await bridge.wait_for(lambda game: game.get("sequence", 0) > receipt["sequence"]
-                                      and "native_guest_reload_intent" not in game, timeout=2)
+                                      and "native_guest_reload_intent" not in game
+                                      and "native_guest_equipment_selection" not in game, timeout=2)
         assert after["pawns"]["local"]["name"] == pawn
-        return {"wrappers": status["stock_wrappers"], "intent": queued, "cleared_on_holster": True}
+        return {"wrappers": status["stock_wrappers"], "intent": queued, "cleared_on_holster": True,
+                "equipment": equipped["native_guest_equipment_selection"]}
 
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
@@ -265,6 +273,7 @@ async def verify(title, progress):
         assert frame["native_resident_guest_status"] is True, frame
         assert native_guest_clock.KEY not in frame, frame
         assert "native_client_damage" not in frame, frame
+        assert "native_guest_equipment_selection" not in frame, frame
         assert "native_guest_reload_intent" not in frame, frame
         return frame["sequence"]
 

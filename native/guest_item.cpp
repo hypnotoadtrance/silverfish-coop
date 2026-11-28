@@ -3234,39 +3234,10 @@ namespace
         if (!Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 1 || !lua.is_integer(1)) return 0;
         const auto address = lua.get_integer();
         auto* pawn = address > 0 ? silverfish::native_interaction_input::current_guest_pawn(address) : nullptr;
-        if (!pawn) return 0;
-        auto* actor = object(pawn, STR("EquipedItem"));
-        if (!authority(actor)) return 0;
-        Context context;
-        context.pawn = pawn;
-        context.save = object(pawn, STR("Save"));
-        context.world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
-        context.instance = object(context.world, STR("OwningGameInstance"));
-        if (!live(context.save) || object(context.instance, STR("SaveSlot_Ref")) != context.save ||
-            static_cast<Unreal::AActor*>(actor)->GetWorld() != context.world ||
-            object(actor, STR("Owner")) != pawn || object(actor, STR("Instigator")) != pawn ||
-            object(actor, STR("User")) != pawn || !boolean(actor, STR("HeldByPlayer"), true)) return 0;
-
-        // Travel and reconnect can restore the held actor before the co-op pawn
-        // is scoped. Read the current stock slot when its pawn or actor changes.
-        if (local_selection.pawn.Get() != pawn || local_selection.save.Get() != context.save ||
-            local_selection.actor.Get() != actor)
-        {
-            if (selection_sequence >= (1ULL << 53) - 1) return 0;
-            Inventory inventory;
-            if (!bind_inventory(context, inventory).empty()) return 0;
-            const auto index = inventory.selected->GetPropertyValueInContainer(context.save);
-            Unreal::FScriptArrayHelper slots(
-                inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
-            if (index < 0 || index >= quick_slots || slots.Num() < quick_slots || slots.Num() > max_inventory) return 0;
-            auto* row = slots.GetRawPtr(index);
-            const auto guid = inventory.identity(row);
-            if (guid == Guid{} || inventory.row_class(row) != actor->GetClassPrivate()) return 0;
-            local_selection = {pawn, context.save, actor, guid, ++selection_sequence};
-        }
-        const auto& guid = local_selection.guid;
-        lua.set_integer(local_selection.sequence);
-        lua.set_string(std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]));
+        const auto selected = silverfish::native_guest_item::observe_local_equipment_selection(pawn, object(pawn, STR("Save")));
+        if (!selected) return 0;
+        lua.set_integer(selected->sequence);
+        lua.set_string(selected->guid);
         return 2;
     }
 
@@ -4964,6 +4935,47 @@ namespace
         if constexpr (operation == Operation::Reload) return reload(lua, context, inventory, underbarrel, reload_round);
         return fire(lua, context, inventory, operation == Operation::Disarm, shot_view, underbarrel);
     }
+}
+
+std::optional<silverfish::native_guest_item::EquipmentSelection> silverfish::native_guest_item::observe_local_equipment_selection(
+    Unreal::UObject* pawn, const Unreal::UObject* expected_save)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(pawn) || !expected_save) return {};
+    auto* role = field<Unreal::FByteProperty>(pawn, STR("Role"));
+    if (!role || role->GetPropertyValueInContainer(pawn) != 2) return {};
+    auto* actor = object(pawn, STR("EquipedItem"));
+    if (!authority(actor)) return {};
+    Context context;
+    context.pawn = pawn;
+    context.save = object(pawn, STR("Save"));
+    context.world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
+    context.instance = object(context.world, STR("OwningGameInstance"));
+    if (context.save != expected_save || !live(context.save) || !live(context.world) ||
+        object(context.instance, STR("SaveSlot_Ref")) != context.save ||
+        static_cast<Unreal::AActor*>(actor)->GetWorld() != context.world ||
+        object(actor, STR("Owner")) != pawn || object(actor, STR("Instigator")) != pawn ||
+        object(actor, STR("User")) != pawn || !boolean(actor, STR("HeldByPlayer"), true)) return {};
+
+    // Travel and reconnect can restore the held actor before the co-op pawn
+    // is scoped. Read the current stock slot when its pawn or actor changes.
+    if (local_selection.pawn.Get() != pawn || local_selection.save.Get() != context.save ||
+        local_selection.actor.Get() != actor)
+    {
+        if (selection_sequence >= (1ULL << 53) - 1) return {};
+        Inventory inventory;
+        if (!bind_inventory(context, inventory).empty()) return {};
+        const auto index = inventory.selected->GetPropertyValueInContainer(context.save);
+        Unreal::FScriptArrayHelper slots(
+            inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
+        if (index < 0 || index >= quick_slots || slots.Num() < quick_slots || slots.Num() > max_inventory) return {};
+        auto* row = slots.GetRawPtr(index);
+        const auto guid = inventory.identity(row);
+        if (guid == Guid{} || inventory.row_class(row) != actor->GetClassPrivate()) return {};
+        local_selection = {pawn, context.save, actor, guid, ++selection_sequence};
+    }
+    const auto& guid = local_selection.guid;
+    return EquipmentSelection{
+        local_selection.sequence, std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]), actor};
 }
 
 Unreal::UObject* silverfish::native_guest_item::active_loki_barrel(Unreal::UObject* pawn, Unreal::UObject* receiver)

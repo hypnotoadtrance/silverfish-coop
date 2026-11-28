@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,6 +29,17 @@ namespace silverfish::native_guest_item
         std::optional<ShotVector> contact;
     };
 
+    struct EquipmentSelection
+    {
+        std::uint64_t sequence;
+        std::string guid;
+        RC::Unreal::UObject* receiver;
+    };
+
+    // The caller qualifies the local guest seat and keeps its current save
+    // alive for this game-thread read. The receiver is borrowed.
+    std::optional<EquipmentSelection> observe_local_equipment_selection(RC::Unreal::UObject* pawn,
+        const RC::Unreal::UObject* expected_save);
     RC::Unreal::UObject* active_loki_barrel(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     std::string shared_contact_identity(RC::Unreal::UObject* target);
     RC::Unreal::UObject* shared_npc_target(std::string_view identity, RC::Unreal::UWorld* world);
