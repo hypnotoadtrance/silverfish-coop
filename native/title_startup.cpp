@@ -232,13 +232,19 @@ void silverfish::native_title_startup::install_hooks()
     if (installed.load(std::memory_order_relaxed) || !qualified_boot()) return;
     next_sample = {};
     travel_hook = Hooks::RegisterLoadMapPreCallback(
-        [](auto&, U::UEngine*, U::FWorldContext& context, U::FURL url, U::UPendingNetGame* pending, U::FString&) {
+        [](auto& iteration, U::UEngine*, U::FWorldContext& context, U::FURL url, U::UPendingNetGame* pending, U::FString& error) {
             retire();
+            if (iteration.OriginalFunctionCallPrevented()) return;
             const bool listen = std::ranges::any_of(url.Op, [](const auto& option) {
                 return std::wstring_view{*option} == L"listen";
             });
-            local_bridge::native_title_load(context.GetThisCurrentWorld().Get(), *url.Map,
-                listen, pending || !url.Host.IsEmpty());
+            if (!local_bridge::native_title_load(context.GetThisCurrentWorld().Get(), *url.Map,
+                listen, *url.Host, url.Port, pending))
+            {
+                error = U::FString{STR("The stock load did not match the scoped co-op guest visit")};
+                iteration.PreventOriginalFunctionCall();
+                (void)iteration.TrySetReturnValue(false);
+            }
         },
         {false, true, mod_name, STR("Retire native startup title before travel")});
     if (travel_hook == Hooks::ERROR_ID) return;

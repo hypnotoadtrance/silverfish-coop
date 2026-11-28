@@ -24,6 +24,7 @@
 namespace
 {
     namespace U = RC::Unreal;
+    namespace fresh = silverfish::native_fresh_clock;
     using Lua = RC::LuaMadeSimple::Lua;
     using Address = std::uintptr_t;
     constexpr auto title = STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P");
@@ -40,6 +41,8 @@ namespace
     constexpr std::int64_t ticks_per_millisecond = 10'000;
     constexpr std::int64_t game_ticks = 1'107'000'000'000LL;
     constexpr std::int64_t storm_ticks = 2'268'000'000'000LL;
+    constexpr int flag_limit = 1024;
+    constexpr int sparse_flag_limit = 4096;
 
     bool opt_in(const char* name)
     {
@@ -178,9 +181,9 @@ namespace
         }
     };
 
-    Context guest_title(Address controller_address, Address save_address)
+    Context guest_title(U::UWorld* world)
     {
-        auto* world = find<U::UWorld>(title);
+        if (!live(world)) return {};
         auto* instance = object(world, STR("OwningGameInstance"));
         auto* locals = field<U::FArrayProperty>(instance, STR("LocalPlayers"));
         auto* entry = locals ? U::CastField<U::FObjectProperty>(locals->GetInner()) : nullptr;
@@ -190,9 +193,6 @@ namespace
         auto* local = entry->GetObjectPropertyValue(seats.GetRawPtr());
         auto* controller = object(local, STR("PlayerController"));
         auto* save = object(instance, STR("SaveSlot_Ref"));
-        if (reinterpret_cast<Address>(controller) != controller_address ||
-            reinterpret_cast<Address>(save) != save_address) return {};
-
         Context scope;
         scope.world = world;
         scope.instance = instance;
@@ -270,6 +270,128 @@ namespace
         return value;
     }
 
+    struct StaticPlacement
+    {
+        U::FScriptMap* flags{};
+        U::FNameProperty* key{};
+        U::FIntProperty* value{};
+        U::FScriptMapLayout layout{};
+        U::FName name;
+
+        bool bind(U::UObject* save, bool write_value)
+        {
+            auto* map = field<U::FMapProperty>(save, STR("Flags"));
+            key = map ? U::CastField<U::FNameProperty>(map->GetKeyProp()) : nullptr;
+            value = map ? U::CastField<U::FIntProperty>(map->GetValueProp()) : nullptr;
+            if (!key || !value || key->GetArrayDim() != 1 || value->GetArrayDim() != 1 ||
+                key->GetSize() != sizeof(U::FName) || key->GetOffset_Internal() != 0 ||
+                value->GetSize() != sizeof(std::int32_t) || !key->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash))
+                return false;
+            layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+                value->GetSize(), value->GetMinAlignment());
+            if (value->GetOffset_Internal() != layout.ValueOffset) return false;
+            flags = map->ContainerPtrToValuePtr<U::FScriptMap>(save);
+            if (!flags || flags->Num() < 0 || flags->Num() > flag_limit || flags->GetMaxIndex() < flags->Num() ||
+                flags->GetMaxIndex() > sparse_flag_limit) return false;
+            name = U::FName{STR("Static_WorldSeed"), write_value ? U::FNAME_Add : U::FNAME_Find};
+            return !write_value || !name.IsNone();
+        }
+
+        int index() const
+        {
+            if (name.IsNone()) return U::INDEX_NONE;
+            return flags->FindPairIndex(&name, layout,
+                [this](const void* ptr) { return key->GetValueTypeHash(ptr); },
+                [this](const void* first, const void* second) { return key->Identical(first, second); });
+        }
+
+        std::optional<std::int32_t> read() const
+        {
+            const auto match = index();
+            if (match == U::INDEX_NONE) return {};
+            return value->GetPropertyValueInContainer(flags->GetData(match, layout));
+        }
+
+        bool write(std::optional<std::int32_t> next) const
+        {
+            const auto match = index();
+            if (!next)
+            {
+                if (match != U::INDEX_NONE) flags->RemoveAt(match, layout);
+            }
+            else if (match != U::INDEX_NONE)
+                value->SetPropertyValueInContainer(flags->GetData(match, layout), *next);
+            else
+            {
+                if (flags->Num() >= flag_limit || name.IsNone()) return false;
+                flags->FindOrAdd(&name, layout,
+                    [this](const void* ptr) { return key->GetValueTypeHash(ptr); },
+                    [this](const void* first, const void* second) { return key->Identical(first, second); },
+                    [this, next](void* new_key, void* new_value) {
+                        key->InitializeValue(new_key);
+                        value->InitializeValue(new_value);
+                        key->SetPropertyValue(new_key, name);
+                        value->SetPropertyValue(new_value, *next);
+                    });
+            }
+            return read() == next;
+        }
+    };
+
+    bool valid_guest_start(std::string_view id, std::int64_t milliseconds)
+    {
+        return id.size() == 32 && id.find_first_not_of('0') != id.npos &&
+            std::ranges::all_of(id, [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); }) &&
+            milliseconds > 0 && milliseconds <= fresh::max_guest_milliseconds;
+    }
+
+    fresh::GuestWorldResult stage_guest_world(const Context& scope, std::string_view id, std::int32_t seed,
+        std::int64_t milliseconds, fresh::StaticSeed static_seed)
+    {
+        if (!valid_guest_start(id, milliseconds)) return {"refused_values", {}};
+        auto* save = scope.save.Get();
+        auto* instance = scope.instance.Get();
+        const auto slot = RC::StringType(guest_slot_prefix) + RC::to_wstring(id);
+        const auto staged = [&scope, instance, &slot] {
+            return scope.current_title() && stock_text(instance, STR("CurrentSaveSlot"), slot);
+        };
+        if (!staged()) return {"refused_private_guest_title", {}};
+        auto* game = field<U::FStructProperty>(save, STR("GameTime"));
+        auto* seed_field = field<U::FIntProperty>(save, STR("InstanceSeed"));
+        auto* step = field<U::FDoubleProperty>(instance, STR("Travel_TimeStep"));
+        auto* type = find<U::UScriptStruct>(timespan_type);
+        if (!type || !game || !seed_field || !step || game->GetStruct().Get() != type ||
+            game->GetSize() != sizeof(std::int64_t)) return {"refused_world_schema", {}};
+        StaticPlacement placement;
+        if (static_seed && !placement.bind(save, static_seed->has_value())) return {"refused_static_world_seed_schema", {}};
+
+        auto* address = game->ContainerPtrToValuePtr<void>(save);
+        const auto prior_time = ticks(address);
+        const auto prior_seed = seed_field->GetPropertyValueInContainer(save);
+        const auto prior_step = step->GetPropertyValueInContainer(instance);
+        if (!std::isfinite(prior_step)) return {"refused_world_schema", {}};
+        const auto prior_static = static_seed ? placement.read() : std::nullopt;
+        const std::int64_t requested_time = milliseconds * ticks_per_millisecond;
+        game->CopyCompleteValue(address, &requested_time);
+        seed_field->SetPropertyValueInContainer(save, seed);
+        // The host's destination clock already includes the authored travel advance.
+        step->SetPropertyValueInContainer(instance, 0);
+        const bool static_applied = !static_seed || prior_static == *static_seed || placement.write(*static_seed);
+
+        if (static_applied && seed_field->GetPropertyValueInContainer(save) == seed && ticks(address) == requested_time &&
+            step->GetPropertyValueInContainer(instance) == 0 && staged()) return {"applied", prior_step};
+        if (scope.save.Get() != save || scope.instance.Get() != instance)
+            return {"mutation_unverified_guest_world_scope", prior_step};
+        game->CopyCompleteValue(address, &prior_time);
+        seed_field->SetPropertyValueInContainer(save, prior_seed);
+        step->SetPropertyValueInContainer(instance, prior_step);
+        const bool static_restored = !static_seed || placement.read() == prior_static || placement.write(prior_static);
+        if (ticks(address) == prior_time && seed_field->GetPropertyValueInContainer(save) == prior_seed &&
+            step->GetPropertyValueInContainer(instance) == prior_step && static_restored)
+            return {"rolled_back_guest_world_readback", {}};
+        return {"mutation_unverified_guest_world_readback", prior_step};
+    }
+
     int reply(const Lua& lua, std::string_view status)
     {
         lua.set_string(status);
@@ -327,58 +449,31 @@ namespace
         const auto id = lua.get_string();
         const auto seed = lua.get_integer();
         const auto milliseconds = lua.get_integer();
-        if (controller <= 0 || profile <= 0 || id.size() != 32 ||
-            !std::ranges::all_of(id, [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); }) ||
-            id.find_first_not_of('0') == std::string::npos ||
-            seed < (std::numeric_limits<std::int32_t>::min)() || seed > (std::numeric_limits<std::int32_t>::max)() ||
-            milliseconds <= 0 || milliseconds > (std::numeric_limits<std::int64_t>::max)() / ticks_per_millisecond)
+        if (controller <= 0 || profile <= 0 || !valid_guest_start(id, milliseconds) ||
+            seed < (std::numeric_limits<std::int32_t>::min)() || seed > (std::numeric_limits<std::int32_t>::max)())
             return reply(lua, "refused_values");
-
-        const auto scope = guest_title(controller, profile);
-        auto* save = scope.save.Get();
-        auto* instance = scope.instance.Get();
-        const auto slot = RC::StringType(guest_slot_prefix) + RC::to_wstring(id);
-        if (!scope.current_title() || !stock_text(instance, STR("CurrentSaveSlot"), slot))
+        const auto scope = guest_title(find<U::UWorld>(title));
+        if (reinterpret_cast<Address>(scope.controller.Get()) != static_cast<Address>(controller) ||
+            reinterpret_cast<Address>(scope.save.Get()) != static_cast<Address>(profile))
             return reply(lua, "refused_private_guest_title");
-        auto* game = field<U::FStructProperty>(save, STR("GameTime"));
-        auto* seed_field = field<U::FIntProperty>(save, STR("InstanceSeed"));
-        auto* step = field<U::FDoubleProperty>(instance, STR("Travel_TimeStep"));
-        auto* type = find<U::UScriptStruct>(timespan_type);
-        if (!type || !game || !seed_field || !step || game->GetStruct().Get() != type ||
-            game->GetSize() != sizeof(std::int64_t))
-            return reply(lua, "refused_world_schema");
-
-        auto* address = game->ContainerPtrToValuePtr<void>(save);
-        const auto prior_time = ticks(address);
-        const auto prior_seed = seed_field->GetPropertyValueInContainer(save);
-        const auto prior_step = step->GetPropertyValueInContainer(instance);
-        if (!std::isfinite(prior_step)) return reply(lua, "refused_world_schema");
-        const std::int64_t requested_time = milliseconds * ticks_per_millisecond;
-        game->CopyCompleteValue(address, &requested_time);
-        seed_field->SetPropertyValueInContainer(save, static_cast<std::int32_t>(seed));
-        // The host's destination clock already includes the authored travel advance.
-        step->SetPropertyValueInContainer(instance, 0);
-
-        const auto applied_seed = seed_field->GetPropertyValueInContainer(save);
-        const auto applied_time = ticks(address);
-        if (applied_seed != seed || applied_time != requested_time || step->GetPropertyValueInContainer(instance) != 0 ||
-            !scope.current_title() || !stock_text(instance, STR("CurrentSaveSlot"), slot))
-        {
-            if (scope.save.Get() != save || scope.instance.Get() != instance)
-                return reply(lua, "mutation_unverified_guest_world_scope");
-            game->CopyCompleteValue(address, &prior_time);
-            seed_field->SetPropertyValueInContainer(save, prior_seed);
-            step->SetPropertyValueInContainer(instance, prior_step);
-            return reply(lua, ticks(address) == prior_time && seed_field->GetPropertyValueInContainer(save) == prior_seed &&
-                step->GetPropertyValueInContainer(instance) == prior_step
-                ? "rolled_back_guest_world_readback" : "mutation_unverified_guest_world_readback");
-        }
-        reply(lua, "applied");
-        lua.set_integer(applied_seed);
-        lua.set_integer(applied_time / ticks_per_millisecond);
-        lua.set_number(prior_step);
+        const auto result = stage_guest_world(scope, id, static_cast<std::int32_t>(seed), milliseconds, {});
+        reply(lua, result.status);
+        if (result.status != "applied" || !result.previous_step) return 1;
+        lua.set_integer(seed);
+        lua.set_integer(milliseconds);
+        lua.set_number(*result.previous_step);
         return 4;
     }
+}
+
+fresh::GuestWorldResult fresh::prepare_guest_world(U::UWorld* world, U::UObject* controller, U::UObject* save,
+    std::string_view id, std::int32_t seed, std::int64_t milliseconds, StaticSeed static_seed)
+{
+    if (!U::IsInGameThreadRaw() || !enabled() || !opt_in("SILVERFISH_COOP_EMBEDDED_ENGINE")) return {"refused_scope", {}};
+    const auto scope = guest_title(world);
+    if (!controller || scope.controller.Get() != controller || !save || scope.save.Get() != save)
+        return {"refused_private_guest_title", {}};
+    return stage_guest_world(scope, id, seed, milliseconds, static_seed);
 }
 
 void silverfish::native_fresh_clock::register_lua(RC::LuaMadeSimple::Lua& lua)

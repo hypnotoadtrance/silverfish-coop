@@ -1,5 +1,6 @@
 #include "save_scope.hpp"
 #include "title_entry.hpp"
+#include "world_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaUObject.hpp>
 #include <LuaType/LuaUWorld.hpp>
+#include <Unreal/AActor.hpp>
 #include <Unreal/Core/Containers/FString.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
@@ -35,6 +37,7 @@ namespace
     namespace U = RC::Unreal;
     namespace title = silverfish::native_title_entry;
     namespace scope = silverfish::native_save_scope;
+    namespace fresh = silverfish::native_fresh_clock;
     using Lua = RC::LuaMadeSimple::Lua;
     constexpr auto title_required = "Switch co-op save scope at the stock title";
     constexpr auto scope_mismatch = "The co-op save scope did not match";
@@ -54,12 +57,31 @@ namespace
     std::shared_ptr<const Route> selected;
     std::uint64_t generation{};
 
+    struct GuestStartLease
+    {
+        std::string session, visit, map;
+        std::int32_t seed;
+        std::int64_t milliseconds;
+        fresh::StaticSeed static_seed;
+
+        explicit GuestStartLease(const scope::GuestStart& start)
+            : session(start.session), visit(start.visit), map(start.map), seed(start.seed),
+              milliseconds(start.milliseconds), static_seed(start.static_seed) {}
+
+        bool matches(const scope::GuestStart& start) const
+        {
+            return session == start.session && visit == start.visit && map == start.map && seed == start.seed &&
+                milliseconds == start.milliseconds && static_seed == start.static_seed;
+        }
+    };
+
     struct GuestView
     {
         U::FWeakObjectPtr instance, save, previous_save;
         std::wstring slot, previous_slot;
         bool previous_autosave{};
         std::optional<double> previous_travel_step;
+        std::optional<GuestStartLease> start;
     };
 
     std::optional<GuestView> guest;
@@ -200,6 +222,9 @@ namespace
     {
         U::UObject* instance{};
         bool at_title{};
+        U::UObject* local_player{};
+        U::UObject* driver{};
+        U::UObject* server{};
     };
 
     std::optional<SaveWorld> save_world(U::UWorld* world, std::string_view* reason = nullptr, bool listen_host = false)
@@ -231,14 +256,14 @@ namespace
         if (!driver_field) return refuse("guest_save_net_driver_schema");
         auto* driver = driver_field->GetObjectPropertyValue(driver_field->ContainerPtrToValuePtr<void>(world));
         const bool at_title = world->GetPathName() == STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P");
-        if (at_title) return driver == nullptr ? std::optional{SaveWorld{instance, true}}
+        if (at_title) return driver == nullptr ? std::optional{SaveWorld{instance, true, local}}
             : refuse("guest_save_net_driver_scope");
         if (!live(driver) || object(driver, STR("World")) != world) return refuse("guest_save_net_driver_scope");
         auto* connection = field<U::FObjectProperty>(driver, STR("ServerConnection"));
         if (!connection) return refuse("guest_save_net_driver_scope");
         auto* server = connection->GetObjectPropertyValue(connection->ContainerPtrToValuePtr<void>(driver));
         if (listen_host ? server != nullptr : !live(server)) return refuse("guest_save_net_driver_scope");
-        return SaveWorld{instance, false};
+        return SaveWorld{instance, false, local, driver, server};
     }
 
     std::optional<GuestFields> save_fields(const SaveWorld& current, std::string_view* reason)
@@ -263,6 +288,59 @@ namespace
     {
         const auto current = save_world(world, reason, listen_host);
         return current ? save_fields(*current, reason) : std::nullopt;
+    }
+
+    struct GuestPawn
+    {
+        GuestFields fields;
+        U::UObject* controller;
+        U::AActor* pawn;
+        U::FObjectProperty* pawn_save;
+
+        U::UObject* current_save() const
+        {
+            return pawn_save->GetObjectPropertyValue(pawn_save->ContainerPtrToValuePtr<void>(pawn));
+        }
+
+        void set_save(U::UObject* save) const
+        {
+            pawn_save->SetObjectPropertyValue(pawn_save->ContainerPtrToValuePtr<void>(pawn), save);
+        }
+    };
+
+    bool local_guest_actor(U::UObject* actor, U::UClass* type, U::UWorld* world)
+    {
+        if (!type || !live(actor) || actor->GetClassPrivate() != type) return false;
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+        return role && role->GetPropertyValueInContainer(actor) == 2 && destroying &&
+            !destroying->GetPropertyValueInContainer(actor) && static_cast<U::AActor*>(actor)->GetWorld() == world;
+    }
+
+    std::optional<GuestPawn> arrived_guest(U::UWorld* world)
+    {
+        const auto current = save_world(world);
+        if (!current || current->at_title || object(current->server, STR("Driver")) != current->driver) return {};
+        const auto fields = save_fields(*current, nullptr);
+        if (!fields) return {};
+        static U::FWeakObjectPtr controller_type, pawn_type;
+        auto* controller = object(current->local_player, STR("PlayerController"));
+        auto* controller_class = loaded_class(controller_type, STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"));
+        if (!local_guest_actor(controller, controller_class, world) || object(controller, STR("Player")) != current->local_player)
+            return {};
+        auto* pawn = object(controller, STR("Pawn"));
+        auto* pawn_class = loaded_class(pawn_type, STR("/Game/Classes/Player/Player_FP.Player_FP_C"));
+        if (!local_guest_actor(pawn, pawn_class, world) || object(pawn, STR("Controller")) != controller) return {};
+        auto* pawn_save = field<U::FObjectProperty>(pawn, STR("Save"));
+        if (!pawn_save || pawn_save->GetPropertyClass().Get() != fields->save_class) return {};
+        return GuestPawn{*fields, controller, static_cast<U::AActor*>(pawn), pawn_save};
+    }
+
+    bool guest_in_map(U::UWorld* world, std::string_view map)
+    {
+        const auto name = world->GetPathName();
+        const std::wstring_view path{name};
+        return silverfish::world_path::object(path) && std::ranges::equal(path.substr(0, path.find('.')), map);
     }
 
     U::UObject* create_guest_save(U::UClass* save_class, std::string_view& reason)
@@ -899,6 +977,87 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
 
     const auto error = title::refresh_singleplayer(input);
     return error.empty() ? TitleResult{true, true, "released co-op save scope"} : TitleResult{false, true, error};
+}
+
+scope::GuestGenerationResult scope::prepare_guest_start(U::UWorld* world, U::UObject* title_controller,
+    std::string_view id, const GuestStart& start)
+{
+    if (!U::IsInGameThreadRaw() || !scope_id(id) || !scope_id(start.session) || !scope_id(start.visit) ||
+        !world_path::package(start.map) || start.map == "/Game/Classes/Maps/MainMenu_P" ||
+        start.milliseconds <= 0 || start.milliseconds > fresh::max_guest_milliseconds)
+        return {nullptr, "guest_world_start_values"};
+    const auto report = title::observe({world, title_controller, title::Phase::ready});
+    if (!report || !report->ready()) return {nullptr, "guest_world_start_title"};
+    std::shared_ptr<const Route> lease;
+    {
+        std::scoped_lock lock{lifecycle};
+        if (!selected || selected->id != id || (guest && (!guest->start || guest->start->session != start.session)))
+            return {nullptr, "guest_world_start_scope"};
+        lease = selected;
+    }
+
+    std::string_view reason;
+    bool created{};
+    auto* save = prepare_guest(world, id, reason, created);
+    if (!save)
+    {
+        std::scoped_lock lock{lifecycle};
+        return {nullptr, reason, selected == lease && guest.has_value()};
+    }
+    const auto projected = fresh::prepare_guest_world(world, title_controller, save, id,
+        start.seed, start.milliseconds, start.static_seed);
+    const auto fields = guest_fields(world);
+    std::scoped_lock lock{lifecycle};
+    if (selected != lease || !guest || guest->save.Get() != save) return {nullptr, "guest_world_start_scope_changed", true};
+    // Keep the step from before the first departure. A refreshed host clock
+    // on reconnect still suppresses the local step for that new visit.
+    if (projected.previous_step && !guest->previous_travel_step) guest->previous_travel_step = projected.previous_step;
+    if (projected.status != "applied") return {nullptr, projected.status, true};
+    if (!fields || !fields->at_title || fields->instance != guest->instance.Get() ||
+        !fields->installed(save, guest->slot) || !fields->travel_step ||
+        fields->travel_step->GetPropertyValueInContainer(fields->instance) != 0 || !projected.previous_step)
+        return {nullptr, "guest_world_start_readback", true};
+    guest->start.emplace(start);
+    return {save, {}, true};
+}
+
+scope::GuestGenerationResult scope::bind_arrived_guest(U::UWorld* world, U::UObject* local_controller,
+    U::AActor* expected_pawn, std::string_view id, const GuestStart& start)
+{
+    if (!U::IsInGameThreadRaw() || !local_controller || !expected_pawn) return {nullptr, "guest_arrival_scope"};
+    const auto binding = arrived_guest(world);
+    if (!binding || binding->controller != local_controller || binding->pawn != expected_pawn || !guest_in_map(world, start.map))
+        return {nullptr, "guest_arrival_pawn"};
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !guest || !guest->start || !guest->start->matches(start) ||
+        guest->instance.Get() != binding->fields.instance) return {nullptr, "guest_arrival_start"};
+    auto* save = guest->save.Get();
+    if (!live(save) || save->GetClassPrivate() != binding->fields.save_class) return {nullptr, "guest_arrival_save"};
+    bool changed{};
+    if (!binding->fields.installed(save, guest->slot))
+    {
+        if (!install_guest(binding->fields)) return {nullptr, "guest_arrival_instance_readback", true};
+        changed = true;
+    }
+    if (binding->current_save() != save)
+    {
+        binding->set_save(save);
+        if (binding->current_save() != save) return {nullptr, "guest_arrival_pawn_readback", true};
+        changed = true;
+    }
+    return {save, {}, changed};
+}
+
+bool scope::guest_view_matches(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !expected_save) return false;
+    const auto binding = arrived_guest(world);
+    if (!binding) return false;
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !guest || !guest->start || !guest_in_map(world, guest->start->map) ||
+        guest->instance.Get() != binding->fields.instance) return false;
+    auto* save = guest->save.Get();
+    return save == expected_save && binding->fields.installed(save, guest->slot) && binding->current_save() == save;
 }
 
 scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::string_view id, std::string_view generation)

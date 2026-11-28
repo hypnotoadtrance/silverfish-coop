@@ -1,6 +1,7 @@
 #include "local_bridge.hpp"
 #include "guest_clock.hpp"
 #include "guest_health.hpp"
+#include "guest_join.hpp"
 #include "local_catalog_ticket.hpp"
 #include "host_resume.hpp"
 #include "save_scope.hpp"
@@ -77,7 +78,7 @@ namespace
     constexpr std::string_view guest_health_action = "native-guest-health-project";
 
     enum class State { idle, queued, taken, running, replied, too_large };
-    enum class NativeCommand { none, clock, health, title_select, title_release, host_resume, host_leave };
+    enum class NativeCommand { none, clock, health, title_select, title_release, host_resume, host_leave, guest_join, guest_leave };
     std::mutex mutex;
     std::mutex status_mutex;
     std::condition_variable changed;
@@ -1072,7 +1073,8 @@ namespace
     bool title_command(NativeCommand action)
     {
         return action == NativeCommand::title_select || action == NativeCommand::title_release ||
-            action == NativeCommand::host_resume || action == NativeCommand::host_leave;
+            action == NativeCommand::host_resume || action == NativeCommand::host_leave ||
+            action == NativeCommand::guest_join || action == NativeCommand::guest_leave;
     }
 
     bool native_scope_id(std::string_view id)
@@ -1082,13 +1084,49 @@ namespace
         });
     }
 
-    std::optional<std::uint16_t> host_port(std::string_view field)
+    template <typename Integer>
+    std::optional<Integer> title_number(std::string_view field)
     {
-        std::uint16_t port{};
+        if (field.empty()) return {};
+        Integer value{};
         const auto end = field.data() + field.size();
-        const auto result = std::from_chars(field.data(), end, port);
-        if (result.ec != std::errc{} || result.ptr != end || port == 0) return {};
-        return port;
+        const auto result = std::from_chars(field.data(), end, value);
+        if (result.ec != std::errc{} || result.ptr != end) return {};
+        return value;
+    }
+
+    std::optional<std::uint16_t> loopback_port(std::string_view field)
+    {
+        const auto port = title_number<std::uint16_t>(field);
+        return port && *port ? port : std::nullopt;
+    }
+
+    constexpr std::string_view native_proof_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+
+    struct NativeGuestPlan
+    {
+        silverfish::native_save_scope::GuestStart start;
+        std::uint16_t port;
+    };
+
+    std::optional<NativeGuestPlan> parse_native_guest_plan(const NativeFields& fields)
+    {
+        const auto& value = fields.values;
+        if ((fields.count != 9 && fields.count != 10) || !native_scope_id(value[3]) || !native_scope_id(value[4]) ||
+            value[5] != native_proof_map) return {};
+        const auto port = loopback_port(value[6]);
+        const auto seed = title_number<std::int32_t>(value[7]);
+        const auto milliseconds = title_number<std::int64_t>(value[8]);
+        constexpr auto max_ms = (std::numeric_limits<std::int64_t>::max)() / 10000;
+        if (!port || !seed || !milliseconds || *milliseconds <= 0 || *milliseconds > max_ms) return {};
+        std::optional<std::optional<std::int32_t>> static_seed;
+        if (fields.count == 10)
+        {
+            if (value[9] == "-") static_seed.emplace();
+            else if (const auto parsed = title_number<std::int32_t>(value[9])) static_seed.emplace(*parsed);
+            else return {};
+        }
+        return NativeGuestPlan{{value[3], value[4], value[5], *seed, *milliseconds, static_seed}, *port};
     }
 
     NativeCommand classify_title_command(std::string_view payload)
@@ -1103,9 +1141,12 @@ namespace
             const auto name = fields->values[3];
             const auto map = fields->values[4];
             if (name.starts_with(prefix) && native_scope_id(name.substr(prefix.size())) &&
-                map == "/Game/Classes/Maps/Maps_OverWorld/Observitory_P" && host_port(fields->values[5]))
+                map == native_proof_map && loopback_port(fields->values[5]))
                 return NativeCommand::host_resume;
         }
+        if (action == "native-guest-join" && parse_native_guest_plan(*fields)) return NativeCommand::guest_join;
+        if (action == "native-guest-leave" && fields->count == 5 && native_scope_id(fields->values[3]) &&
+            native_scope_id(fields->values[4])) return NativeCommand::guest_leave;
         if (fields->count != 3) return NativeCommand::none;
         if (action == "native-save-scope-select") return NativeCommand::title_select;
         if (action == "native-save-scope-release") return NativeCommand::title_release;
@@ -1123,6 +1164,11 @@ namespace
         if (silverfish::native_host_resume::active())
         {
             body = silverfish::native_host_resume::status_rows();
+            body.append("native-save-scope\t").append(scope.empty() ? "-" : scope).append("\n");
+        }
+        else if (silverfish::native_guest_join::active())
+        {
+            body = silverfish::native_guest_join::status_rows();
             body.append("native-save-scope\t").append(scope.empty() ? "-" : scope).append("\n");
         }
         else if (rows && rows->startup)
@@ -2054,13 +2100,22 @@ namespace silverfish::local_bridge
         namespace title_startup = native_title_startup;
         namespace save = native_save_scope;
         namespace host = native_host_resume;
+        namespace guest = native_guest_join;
         if (!RC::Unreal::IsInGameThreadRaw()) return;
         save::cleanup_retired_host_resume();
         const bool retiring = native_title_retiring.load(std::memory_order_acquire);
         if (!retiring && !native_title_needs_status.load(std::memory_order_acquire) &&
-            !title_command(native_queued.load(std::memory_order_acquire)) && !host::observation_due()) return;
+            !title_command(native_queued.load(std::memory_order_acquire)) && !host::observation_due() &&
+            !guest::observation_due()) return;
         if (retiring)
         {
+            if (guest::active())
+            {
+                guest::close();
+                const auto title = title_startup::command_context(engine);
+                guest::poll(title ? title->world : title_startup::command_world(engine), title);
+                if (guest::active()) return;
+            }
             if (host::active())
             {
                 const auto title = title_startup::command_context(engine);
@@ -2093,13 +2148,14 @@ namespace silverfish::local_bridge
             }
         }
         const auto input = title_startup::command_context(engine);
-        auto* world = input ? input->world : host::active() ? title_startup::command_world(engine) : nullptr;
+        auto* world = input ? input->world : (host::active() || guest::active()) ? title_startup::command_world(engine) : nullptr;
         const bool host_changed = host::poll(world, input);
+        const bool guest_changed = guest::poll(world, input);
         const auto next_sequence = native_title_sequence + 1;
         const auto rows = input ? native_title_entry::rows(*input, next_sequence) : std::nullopt;
         if (!ticket)
         {
-            if (host_changed || (rows && rows->startup && native_title_needs_status.load(std::memory_order_relaxed)))
+            if (host_changed || guest_changed || (rows && rows->startup && native_title_needs_status.load(std::memory_order_relaxed)))
                 publish_native_title_status(0, ++native_title_sequence, {}, rows, {});
             return;
         }
@@ -2110,29 +2166,39 @@ namespace silverfish::local_bridge
         const auto scope = fields->values[2];
         if (action == NativeCommand::host_leave)
             result = host::leave(world, scope);
-        else if (input && rows && rows->startup && !host::active())
+        else if (action == NativeCommand::guest_leave)
+            result = guest::leave(world, input, scope, fields->values[3], fields->values[4]);
+        else if (input && rows && rows->startup && !host::active() && !guest::active())
         {
             if (action == NativeCommand::host_resume)
-                result = host::begin(*input, scope, fields->values[3], fields->values[4], host_port(fields->values[5]).value());
+                result = host::begin(*input, scope, fields->values[3], fields->values[4], loopback_port(fields->values[5]).value());
+            else if (action == NativeCommand::guest_join)
+            {
+                if (const auto plan = parse_native_guest_plan(*fields)) result = guest::begin(*input, scope, plan->start, plan->port);
+            }
             else result = action == NativeCommand::title_select ? save::select_at_title(input->world, scope)
                 : save::release_at_title(input->world, input->controller, scope);
         }
         publish_native_title_status(ticket, ++native_title_sequence, fields->values[0], rows, result);
     }
 
-    void native_title_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote)
+    bool native_title_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen,
+        std::wstring_view host, int port, RC::Unreal::UPendingNetGame* pending)
     {
         const bool game_thread = RC::Unreal::IsInGameThreadRaw();
-        if (game_thread && native_host_resume::preserve_load(source, map, listen, remote)) return;
+        if (game_thread && native_guest_join::active())
+            return native_guest_join::accept_load(source, map, listen, host, port, pending);
+        if (game_thread && native_host_resume::preserve_load(source, map, listen, pending || !host.empty())) return true;
         {
             std::scoped_lock lock(mutex, status_mutex);
-            if (!native_title_attached && !native_title_retiring.load(std::memory_order_relaxed)) return;
+            if (!native_title_attached && !native_title_retiring.load(std::memory_order_relaxed)) return true;
             detach_worker();
         }
-        if (!game_thread) return;
+        if (!game_thread) return true;
         native_host_resume::abandon();
         native_save_scope::clear();
         native_title_retiring.store(false, std::memory_order_release);
+        return true;
     }
 
     void initialize()

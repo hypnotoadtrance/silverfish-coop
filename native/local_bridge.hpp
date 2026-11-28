@@ -4,7 +4,7 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UEngine; class UWorld; }
+namespace RC::Unreal { class UEngine; class UPendingNetGame; class UWorld; }
 
 namespace silverfish::local_bridge
 {
@@ -15,7 +15,8 @@ namespace silverfish::local_bridge
     void install_native_dispatch();
     void uninstall_native_dispatch();
     void tick_native_title(RC::Unreal::UEngine* engine);
-    void native_title_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);
+    bool native_title_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen,
+        std::wstring_view host, int port, RC::Unreal::UPendingNetGame* pending);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
     void release_script_driver();
     void stop();

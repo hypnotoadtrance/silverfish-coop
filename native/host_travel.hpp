@@ -1,33 +1,51 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include <Unreal/FWeakObjectPtr.hpp>
 
-namespace RC::Unreal { class UObject; class UWorld; }
+namespace RC::Unreal { class UObject; class UPendingNetGame; class UWorld; }
 namespace silverfish::native_title_entry { struct Input; }
 
 namespace silverfish::native_host_travel
 {
+    struct GuestConnection
+    {
+        RC::Unreal::UObject *driver{}, *server{};
+    };
+
     class Prepared
     {
+        enum class Kind { host, guest, host_return, guest_return, pending_guest_return };
         Prepared(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
-                 RC::Unreal::UObject* statics, RC::Unreal::UObject* function, std::string_view map, bool listen);
+                 RC::Unreal::UObject* statics, RC::Unreal::UObject* function, std::string_view destination,
+                 Kind kind, const GuestConnection& connection = {});
 
         RC::Unreal::FWeakObjectPtr world_, controller_, statics_, function_;
-        std::wstring map_;
-        bool listen_;
+        RC::Unreal::FWeakObjectPtr driver_, server_;
+        std::wstring destination_;
+        Kind kind_;
 
         friend std::optional<Prepared> prepare(const native_title_entry::Input&, std::string_view);
+        friend std::optional<Prepared> prepare_guest(const native_title_entry::Input&, std::uint16_t);
+        friend std::optional<Prepared> prepare_pending_guest_return(const native_title_entry::Input&);
         friend std::optional<Prepared> prepare_return(RC::Unreal::UWorld*, RC::Unreal::UObject*);
+        friend std::optional<Prepared> prepare_guest_return(RC::Unreal::UWorld*, RC::Unreal::UObject*, const GuestConnection&);
         friend bool request(const Prepared&);
     };
 
     // The caller qualifies the destination and owns the listener and save scope.
     std::optional<Prepared> prepare(const native_title_entry::Input& input, std::string_view map);
+    std::optional<Prepared> prepare_guest(const native_title_entry::Input& input, std::uint16_t loopback_port);
+    std::optional<Prepared> prepare_pending_guest_return(const native_title_entry::Input& input);
     std::optional<Prepared> prepare_return(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller);
+    std::optional<Prepared> prepare_guest_return(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+                                                 const GuestConnection& expected);
+    // The result is valid for the current game-thread observation.
+    std::optional<GuestConnection> observe_pending_guest(RC::Unreal::UPendingNetGame* pending);
     // Success means stock OpenLevel was called. Observe the new world separately.
     bool request(const Prepared& prepared);
 }

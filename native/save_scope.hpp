@@ -1,10 +1,12 @@
 #pragma once
 
+#include "fresh_clock.hpp"
+
 #include <string>
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UObject; class UWorld; }
+namespace RC::Unreal { class AActor; class UObject; class UWorld; }
 
 namespace silverfish::native_save_scope
 {
@@ -20,8 +22,28 @@ namespace silverfish::native_save_scope
         std::string_view reason;
     };
 
+    struct GuestStart
+    {
+        std::string_view session, visit, map;
+        std::int32_t seed{};
+        std::int64_t milliseconds{};
+        native_fresh_clock::StaticSeed static_seed;
+    };
+
+    struct GuestGenerationResult
+    {
+        RC::Unreal::UObject* save{};
+        std::string_view reason;
+        bool mutated{};
+    };
+
     TitleResult select_at_title(RC::Unreal::UWorld* world, std::string_view id);
     TitleResult release_at_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller, std::string_view id);
+    GuestGenerationResult prepare_guest_start(RC::Unreal::UWorld* world, RC::Unreal::UObject* title_controller,
+        std::string_view id, const GuestStart& start);
+    GuestGenerationResult bind_arrived_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* local_controller,
+        RC::Unreal::AActor* expected_pawn, std::string_view id, const GuestStart& start);
+    bool guest_view_matches(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     HostGenerationResult prepare_host_resume(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
     bool host_resume_installed(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     TitleResult rollback_host_resume_at_title(RC::Unreal::UWorld* world, std::string_view id);

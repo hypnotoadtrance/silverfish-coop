@@ -291,6 +291,11 @@ bool silverfish::native_listener_bind::arm_guest(U::UWorld* world)
     return true;
 }
 
+void silverfish::native_listener_bind::cancel_guest(U::UWorld* world)
+{
+    if (U::IsInGameThreadRaw() && world && client.world.Get() == world) client = {};
+}
+
 void silverfish::native_listener_bind::install_hooks()
 {
     const auto game = GetModuleHandleW(nullptr);

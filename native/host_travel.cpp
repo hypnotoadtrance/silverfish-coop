@@ -41,6 +41,20 @@ namespace
         return U::IsInGameThreadRaw() && U::UnrealInitializer::ShouldUseHashTables();
     }
 
+    bool live(U::UObject* object)
+    {
+        constexpr auto excluded = static_cast<U::EObjectFlags>(U::RF_ClassDefaultObject | U::RF_ArchetypeObject |
+            U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        return object && !object->HasAnyFlags(excluded) && !object->IsUnreachable();
+    }
+
+    U::UObject* object_property(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* property = owner ? U::CastField<U::FObjectProperty>(owner->GetPropertyByNameInChain(name)) : nullptr;
+        return property && property->GetArrayDim() == 1
+            ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(owner)) : nullptr;
+    }
+
     template <typename T>
     T* loaded(U::FWeakObjectPtr& cache, const U::TCHAR* path)
     {
@@ -91,21 +105,29 @@ namespace
         return observation && observation->ready() && observation->controller == input.controller;
     }
 
-    bool hosting(U::UWorld* world, U::UObject* controller)
+    std::optional<session::Snapshot> current_session(U::UWorld* world, U::UObject* controller, session::Seat seat)
     {
-        if (!world || !controller) return false;
+        if (!live(world) || !live(controller)) return {};
         const auto path = world->GetPathName();
-        if (!silverfish::world_path::object(std::wstring_view{path})) return false;
+        if (!silverfish::world_path::object(std::wstring_view{path})) return {};
         const auto map = RC::to_string(path.substr(0, path.find('.')));
-        const auto observation = session::observe(world, session::Seat::host, map, false);
-        return observation && observation->controller == controller;
+        auto observation = session::observe(world, seat, map, false);
+        if (!observation || observation->controller != controller) return {};
+        return observation;
+    }
+
+    bool connected_guest(U::UWorld* world, U::UObject* controller, const travel::GuestConnection& expected)
+    {
+        if (!live(expected.driver) || !live(expected.server)) return false;
+        const auto observation = current_session(world, controller, session::Seat::guest);
+        return observation && observation->driver == expected.driver && observation->server_connection == expected.server;
     }
 }
 
 travel::Prepared::Prepared(U::UWorld* world, U::UObject* controller, U::UObject* statics,
-                           U::UObject* function, std::string_view map, bool listen)
+                           U::UObject* function, std::string_view destination, Kind kind, const GuestConnection& connection)
     : world_{world}, controller_{controller}, statics_{statics}, function_{function},
-      map_{map.begin(), map.end()}, listen_{listen}
+      driver_{connection.driver}, server_{connection.server}, destination_{destination.begin(), destination.end()}, kind_{kind}
 {}
 
 std::optional<travel::Prepared> travel::prepare(const title::Input& input, std::string_view map)
@@ -113,15 +135,58 @@ std::optional<travel::Prepared> travel::prepare(const title::Input& input, std::
     if (!available() || !world_path::package(map) || map == title_map || !at_title(input)) return {};
     const auto call = open_level();
     if (!call) return {};
-    return Prepared{input.world, input.controller, call->statics, call->function, map, true};
+    return Prepared{input.world, input.controller, call->statics, call->function, map, Prepared::Kind::host};
+}
+
+std::optional<travel::Prepared> travel::prepare_guest(const title::Input& input, std::uint16_t loopback_port)
+{
+    if (!available() || !loopback_port || !at_title(input)) return {};
+    const auto call = open_level();
+    if (!call) return {};
+    const auto endpoint = "127.0.0.1:" + std::to_string(loopback_port);
+    return Prepared{input.world, input.controller, call->statics, call->function, endpoint, Prepared::Kind::guest};
+}
+
+std::optional<travel::Prepared> travel::prepare_pending_guest_return(const title::Input& input)
+{
+    if (!available() || !at_title(input)) return {};
+    const auto call = open_level();
+    if (!call) return {};
+    return Prepared{input.world, input.controller, call->statics, call->function, title_map, Prepared::Kind::pending_guest_return};
 }
 
 std::optional<travel::Prepared> travel::prepare_return(U::UWorld* world, U::UObject* controller)
 {
-    if (!available() || !hosting(world, controller)) return {};
+    if (!available() || !current_session(world, controller, session::Seat::host)) return {};
     const auto call = open_level();
     if (!call) return {};
-    return Prepared{world, controller, call->statics, call->function, title_map, false};
+    return Prepared{world, controller, call->statics, call->function, title_map, Prepared::Kind::host_return};
+}
+
+std::optional<travel::Prepared> travel::prepare_guest_return(U::UWorld* world, U::UObject* controller,
+                                                            const GuestConnection& expected)
+{
+    if (!available() || !connected_guest(world, controller, expected)) return {};
+    const auto call = open_level();
+    if (!call) return {};
+    return Prepared{world, controller, call->statics, call->function, title_map, Prepared::Kind::guest_return, expected};
+}
+
+std::optional<travel::GuestConnection> travel::observe_pending_guest(U::UPendingNetGame* pending)
+{
+    if (!available() || !pending) return {};
+    auto* request = reinterpret_cast<U::UObject*>(pending);
+    static U::FWeakObjectPtr pending_cache, driver_cache, connection_cache;
+    const auto* pending_type = loaded<U::UClass>(pending_cache, STR("/Script/Engine.PendingNetGame"));
+    const auto* driver_type = loaded<U::UClass>(driver_cache, STR("/Script/OnlineSubsystemUtils.IpNetDriver"));
+    const auto* connection_type = loaded<U::UClass>(connection_cache, STR("/Script/Engine.NetConnection"));
+    if (!live(request) || !pending_type || request->GetClassPrivate() != pending_type || !driver_type || !connection_type)
+        return {};
+    auto* driver = object_property(request, STR("NetDriver"));
+    if (!live(driver) || driver->GetClassPrivate() != driver_type) return {};
+    auto* server = object_property(driver, STR("ServerConnection"));
+    if (!live(server) || !server->IsA(connection_type) || object_property(server, STR("Driver")) != driver) return {};
+    return GuestConnection{driver, server};
 }
 
 bool travel::request(const Prepared& prepared)
@@ -131,12 +196,27 @@ bool travel::request(const Prepared& prepared)
     auto* controller = prepared.controller_.Get();
     auto* statics = prepared.statics_.Get();
     auto* function = U::Cast<U::UFunction>(prepared.function_.Get());
-    if (!world || !controller || !statics || !function ||
-        !(prepared.listen_ ? at_title({world, controller, title::Phase::ready}) : hosting(world, controller))) return false;
+    if (!world || !controller || !statics || !function) return false;
 
-    const U::FName map{prepared.map_.c_str(), U::FNAME_Add};
+    using Kind = Prepared::Kind;
+    switch (prepared.kind_)
+    {
+    case Kind::host:
+    case Kind::guest:
+    case Kind::pending_guest_return:
+        if (!at_title({world, controller, title::Phase::ready})) return false;
+        break;
+    case Kind::host_return:
+        if (!current_session(world, controller, session::Seat::host)) return false;
+        break;
+    case Kind::guest_return:
+        if (!connected_guest(world, controller, {prepared.driver_.Get(), prepared.server_.Get()})) return false;
+        break;
+    }
+
+    const U::FName map{prepared.destination_.c_str(), U::FNAME_Add};
     if (map.IsNone()) return false;
-    Parameters arguments{controller, map, true, U::FString{prepared.listen_ ? STR("listen") : STR("")}};
+    Parameters arguments{controller, map, true, U::FString{prepared.kind_ == Kind::host ? STR("listen") : STR("")}};
     statics->ProcessEvent(function, &arguments);
     return true;
 }

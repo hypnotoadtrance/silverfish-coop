@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <utility>
+#include <vector>
 
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -24,7 +25,8 @@ namespace
     constexpr std::string_view title_map = "/Game/Classes/Maps/MainMenu_P";
     constexpr std::wstring_view title_package = L"/Game/Classes/Maps/MainMenu_P";
     constexpr auto transition_timeout = std::chrono::seconds{15};
-    constexpr auto poll_period = std::chrono::milliseconds{50};
+    constexpr auto startup_poll_period = std::chrono::milliseconds{50};
+    constexpr auto peer_poll_period = std::chrono::milliseconds{250};
 
     enum class Stage { opening, hosting, leaving };
     struct Host
@@ -38,6 +40,7 @@ namespace
         Clock::time_point deadline{}, next_poll{};
         bool load_seen{};
         std::string_view error;
+        std::vector<std::pair<int, std::string>> peers;
     };
     thread_local std::optional<Host> host;
 
@@ -62,13 +65,24 @@ namespace
         host->error = {};
         session::update_phase(session::PhaseAction::leave);
     }
+
+    bool refresh_peers(const session::Snapshot& observed)
+    {
+        std::vector<std::pair<int, std::string>> current;
+        for (const auto& pawn : observed.pawns)
+            if (pawn.guest_slot != 0) current.emplace_back(pawn.guest_slot, pawn.name);
+        if (host->clients == observed.clients && host->peers == current) return false;
+        host->clients = observed.clients;
+        host->peers = std::move(current);
+        return true;
+    }
 }
 
 bool resume::active() { return host.has_value(); }
 
 bool resume::observation_due()
 {
-    return host && host->stage != Stage::hosting && Clock::now() >= host->next_poll;
+    return host && Clock::now() >= host->next_poll;
 }
 
 save::TitleResult resume::begin(const native_title_entry::Input& title, std::string_view id,
@@ -137,8 +151,15 @@ bool resume::preserve_load(U::UWorld* source, std::wstring_view map, bool listen
 bool resume::poll(U::UWorld* world, const std::optional<native_title_entry::Input>& title)
 {
     const auto now = Clock::now();
-    if (!host || host->stage == Stage::hosting || now < host->next_poll) return false;
-    host->next_poll = now + poll_period;
+    if (!host || now < host->next_poll) return false;
+    if (host->stage == Stage::hosting)
+    {
+        host->next_poll = now + peer_poll_period;
+        if (host->hosted_world.Get() != world) return false;
+        const auto observed = observe_host(world);
+        return observed && refresh_peers(*observed);
+    }
+    host->next_poll = now + startup_poll_period;
     if (host->stage == Stage::opening && host->load_seen)
     {
         if (const auto observed = observe_host(world))
@@ -148,7 +169,7 @@ bool resume::poll(U::UWorld* world, const std::optional<native_title_entry::Inpu
             host->hosted_world = world;
             host->stage = Stage::hosting;
             host->pawn = observed->pawns.front().name;
-            host->clients = observed->clients;
+            refresh_peers(*observed);
             host->error = {};
             return true;
         }
@@ -201,6 +222,12 @@ std::string resume::status_rows()
         row.append(host->map).append("\t").append(std::to_string(host->port)).append("\t");
         silverfish::local_bridge::append_status_text(row, host->pawn);
         row.push_back('\n');
+        for (const auto& [slot, pawn] : host->peers)
+        {
+            row.append("native-host-peer\t").append(std::to_string(slot)).push_back('\t');
+            silverfish::local_bridge::append_status_text(row, pawn);
+            row.push_back('\n');
+        }
     }
     else
     {

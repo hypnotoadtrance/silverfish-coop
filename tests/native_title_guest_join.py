@@ -1,0 +1,295 @@
+"""Group Lua-free stock host and guest travel through the private co-op transport."""
+
+import asyncio
+from contextlib import AsyncExitStack
+from pathlib import Path
+import re
+import secrets
+import uuid
+
+from tools.silverfish import link, native_host_save, native_title_entry, runtime, udp_ownership
+from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
+from tools.silverfish.local_bridge import LocalBridge, NativeTitleStartup
+from tools.silverfish.title_handoff import _isolated_stock_title
+from tools.silverfish.travel import OBSERVATORY
+
+
+PROTOCOL_VERSION = 1
+INSTANCE_SEED = 162252
+GAME_MILLISECONDS = 110910139
+STOCK_PORT = 7777
+LOOPBACK = "127.0.0.1"
+UUID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def fixture_pair_directory(mailbox: Path, role: str) -> Path:
+    case = mailbox.parents[4]
+    pair = case.parent.parent
+    shared = pair / "native-pair"
+    if (case.name != "native-title-cold" or case.parent.name != role
+            or not re.fullmatch(r"portable-title-[0-9a-f]{8}", pair.name)
+            or shared.resolve(strict=True) != shared or not shared.is_dir()):
+        raise ValueError("Use the paired isolated native title fixture")
+    return shared
+
+
+def build_id(image: Path) -> str:
+    version = runtime.read_json(image.parents[3] / runtime.PORTABLE_STAGE_MANIFEST, limit=65536)["mod_version"]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", version):
+        raise ValueError("Invalid staged co-op build version")
+    return version
+
+
+def read_rows(lane, tag):
+    raw = lane.read_status()
+    assert raw is not None, "The native pair command lane has no status publication"
+    return [row.split("\t")[1:] for row in raw.splitlines() if row.startswith(tag + "\t")]
+
+
+def pawn_name(value):
+    return isinstance(value, str) and value.startswith(f"Player_FP_C {OBSERVATORY}.") and ":PersistentLevel." in value
+
+
+async def wait_json(path, timeout):
+    async with asyncio.timeout(timeout):
+        while True:
+            try:
+                return runtime.read_json(path, limit=8192)
+            except (FileNotFoundError, PermissionError):
+                await asyncio.sleep(.05)
+
+
+async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
+    """Keep the host's proven stock world active while the guest uses its native title lane."""
+    boot = _current_startup(())
+    assert boot.pid == engine.pid
+    game = engine.bridge
+    lane = game.local_bridge
+    assert lane is not None and hosted["map"] == OBSERVATORY
+    shared = fixture_pair_directory(game.directory, "host")
+    port = hosted["loopback_port"]
+    session, epoch, scope, guest_id = (uuid.uuid4().hex for _ in range(4))
+    admission = {"guest_id": guest_id, "character_id": scope, "credential": secrets.token_urlsafe(32),
+                 "protocol_version": PROTOCOL_VERSION, "game_build": build_id(boot.image)}
+    descriptor = {"session": session, "epoch": epoch, "scope": scope, "map": OBSERVATORY,
+                  "seed": INSTANCE_SEED, "clock_ms": GAME_MILLISECONDS, "protocol_version": PROTOCOL_VERSION,
+                  "game_build": admission["game_build"]}
+    disconnected = asyncio.Event()
+    proof = {}
+
+    def admit(candidate):
+        values = {key: value for key, value in candidate.items() if key != "runtime_id"}
+        if values != admission or not UUID.fullmatch(candidate.get("runtime_id", "")):
+            return {"accepted": False, "reason": "invalid_fixture_credential"}
+        return {"accepted": True, "character_id": scope, "native_guest_world": descriptor}
+
+    def retired(peer):
+        if peer == guest_id:
+            disconnected.set()
+
+    def host_state(frame, count):
+        return (frame.get("sequence", 0) >= hosted["sequence"]
+                and (frame.get("mode"), frame.get("state"), frame.get("map"), frame.get("save_scope"),
+                     frame.get("remote_clients"), frame.get("server_connection"))
+                == ("host", "hosting", OBSERVATORY, hosted["scope"], count, False))
+
+    async def on_request(peer, request):
+        if (peer != guest_id or (request.get("session"), request.get("epoch"), request.get("scope"))
+                != (session, epoch, scope)):
+            return {"accepted": False, "reason": "native_pair_scope_mismatch"}
+        if request.get("action") == "native-pair-connected" and "host_peer" not in proof:
+            connected = await game.wait_for(lambda frame: host_state(frame, 1), timeout, interval=.025)
+            rows = read_rows(lane, "native-host-peer")
+            assert len(rows) == 1 and len(rows[0]) == 2 and rows[0][0] == "1" and pawn_name(rows[0][1]), rows
+            assert rows[0][1] != hosted["pawn"] and game.status_source == "memory"
+            route = relay.guest_endpoint(guest_id)
+            assert route and route[0] == LOOPBACK and relay.connected(guest_id)
+            udp_ownership.verify_loopback_socket(engine.pid, route[1])
+            stats = relay.statistics()
+            assert stats["game_packets_queued"] > 0 and stats["game_packets_delivered"] > 0, stats
+            proof.update(host_peer={"slot": 1, "pawn": rows[0][1], "sequence": connected["sequence"],
+                                   "loopback_relay_port": route[1]},
+                         game_packets={"to_guest": stats["game_packets_queued"], "from_guest": stats["game_packets_delivered"]})
+            return {"accepted": True, "host_peer": proof["host_peer"]}
+        if request.get("action") == "native-pair-same-peer" and "host_peer" in proof:
+            await game.wait_for(lambda frame: host_state(frame, 1), timeout, interval=.025)
+            prior = proof["host_peer"]
+            assert read_rows(lane, "native-host-peer") == [[str(prior["slot"]), prior["pawn"]]]
+            assert relay.guest_endpoint(guest_id) == (LOOPBACK, prior["loopback_relay_port"])
+            proof["same_peer"] = True
+            return {"accepted": True, "host_peer": prior}
+        if request.get("action") == "native-pair-left" and proof.get("same_peer") and "host_peer_retired" not in proof:
+            left = await game.wait_for(lambda frame: host_state(frame, 0)
+                                       and frame["sequence"] > proof["host_peer"]["sequence"], timeout, interval=.025)
+            assert not read_rows(lane, "native-host-peer")
+            proof["host_peer_retired"] = left["sequence"]
+            return {"accepted": True, "host_peer_retired": left["sequence"]}
+        return {"accepted": False, "reason": "unexpected_native_pair_action"}
+
+    initial = await game.wait_for(lambda frame: host_state(frame, 0), timeout, interval=.025)
+    assert not read_rows(lane, "native-host-peer")
+    identity = link.make_server_identity()
+    async with AsyncExitStack() as stack:
+        relay = await link.start_host(LOOPBACK, 0, LOOPBACK, port, identity, admit, retired, on_request=on_request)
+        stack.push_async_callback(relay.close)
+        assert relay.address[0] == LOOPBACK and relay.address[1] not in (port, STOCK_PORT)
+        udp_ownership.verify_loopback_socket(engine.pid, relay.address[1])
+        runtime.write_json(shared / "rendezvous.json", {"port": relay.address[1], "certificate": identity.certificate_pem,
+                                                        "admission": admission})
+        async with asyncio.timeout(timeout * 2):
+            await disconnected.wait()
+        assert set(proof) == {"host_peer", "game_packets", "same_peer", "host_peer_retired"}, proof
+        assert proof["host_peer_retired"] > proof["host_peer"]["sequence"] >= initial["sequence"]
+    return {"verified": True, "pid": engine.pid, "session": session, "epoch": epoch, "scope": scope,
+            "initial_clients": 0, "connected_clients": 1, "final_clients": 0, **proof}
+
+
+async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
+    """Use the real admitted loopback relay to enter and leave the native host world."""
+    boot = _current_startup(())
+    assert boot.pid == engine.pid
+    game = engine.bridge
+    assert game.local_bridge is None
+    profile = engine.profile
+    saved = profile / "Saved"
+    assert_private_saved_tree(profile)
+    shared = fixture_pair_directory(game.directory, "guest")
+    assert profile.is_relative_to(game.directory.parents[4])
+
+    def save_hashes():
+        return {path.relative_to(saved).as_posix(): runtime._file_sha256(path)
+                for path in (saved / "SaveGames").rglob("*") if path.is_file()}
+
+    before = save_hashes()
+    assert before, "The native guest proof requires copied stock saves"
+    startup = NativeTitleStartup.connect(boot.image)
+    assert startup is not None
+
+    async def wait_startup(after=0):
+        async with asyncio.timeout(timeout):
+            while True:
+                raw = startup.read()
+                frame = native_title_entry.parse_native_startup(*raw) if raw else None
+                title = _isolated_stock_title(frame, saved)
+                if title and title[0] > after:
+                    return title[0]
+                await asyncio.sleep(.025)
+
+    initial_startup = await wait_startup()
+    ordinary = LocalBridge.connect(boot.image)
+    if ordinary is not None:
+        ordinary.close()
+        raise AssertionError("The ordinary Lua command lane opened on the native guest")
+
+    rendezvous = await wait_json(shared / "rendezvous.json", timeout)
+    admission = rendezvous["admission"]
+    assert (admission["protocol_version"], admission["game_build"]) == (PROTOCOL_VERSION, build_id(boot.image))
+    assert type(rendezvous["port"]) is int and 1 <= rendezvous["port"] <= 65535
+    async with AsyncExitStack() as stack:
+        client = await link.start_client(game_pid=engine.pid)
+        stack.push_async_callback(client.close)
+        request = {**admission, "runtime_id": client.runtime_id}
+        denied = await client.connect(LOOPBACK, rendezvous["port"], rendezvous["certificate"],
+                                      {**request, "credential": "wrong-fixture-credential"})
+        assert denied == {"accepted": False, "reason": "invalid_fixture_credential"} and not client.game_access
+        accepted = await client.connect(LOOPBACK, rendezvous["port"], rendezvous["certificate"], request)
+        descriptor = accepted.get("native_guest_world", {})
+        scope = descriptor.get("scope")
+        session = descriptor.get("session")
+        epoch = descriptor.get("epoch")
+        assert accepted["accepted"] and client.game_access and accepted["character_id"] == scope == admission["character_id"]
+        assert all(isinstance(value, str) and UUID.fullmatch(value) for value in (scope, session, epoch))
+        assert (descriptor["protocol_version"], descriptor["game_build"], descriptor["map"],
+                descriptor["seed"], descriptor["clock_ms"]) == (PROTOCOL_VERSION, admission["game_build"], OBSERVATORY,
+                                                               INSTANCE_SEED, GAME_MILLISECONDS)
+        assert client.address[0] == LOOPBACK and client.address[1] not in (STOCK_PORT, rendezvous["port"])
+        port = client.address[1]
+        udp_ownership.verify_loopback_socket(engine.pid, port)
+        private = native_host_save.SaveScope(profile, scope)
+        slot_directory = native_host_save.directory(private)
+        slot_directory.mkdir(parents=True, exist_ok=False)
+        assert native_host_save.directory(private) == slot_directory
+
+        async with asyncio.timeout(timeout):
+            while (lane := LocalBridge.connect_native_title(boot.image)) is None:
+                await asyncio.sleep(.025)
+        game.local_bridge = lane
+        receipts = {}
+        sequence = 0
+        progress = game.directory / "native-title-guest-join-progress.json"
+
+        async def command(label, action, *arguments, expected="accepted"):
+            nonlocal sequence
+            runtime.write_json(progress, {"step": label, "stage": "submit", "receipts": receipts})
+            ticket = uuid.uuid4().hex
+            raw = await lane.command(("\t".join((ticket, action, *arguments)) + "\n").encode("ascii"), timeout)
+            frame = game._parse_status(raw, cache=False)
+            assert frame is not None and frame["sequence"] > sequence, raw
+            ack = frame.get("ack", {})
+            assert (ack.get("id"), ack.get("result")) == (ticket, expected), raw
+            sequence = frame["sequence"]
+            receipts[label] = {"sequence": sequence, "result": ack["result"], "message": ack["message"]}
+            runtime.write_json(progress, {"step": label, "stage": "received", "receipts": receipts})
+            return sequence
+
+        async def idle(expected_scope, after=0):
+            return await game.wait_for(lambda frame: _isolated_stock_title(frame, saved)
+                                       and frame["sequence"] >= after and "save_scope" in frame
+                                       and frame["save_scope"] == expected_scope, timeout, interval=.025)
+
+        def connected(frame):
+            return (frame.get("sequence", 0) > receipts["join"]["sequence"]
+                    and (frame.get("mode"), frame.get("state"), frame.get("map"), frame.get("save_scope"),
+                         frame.get("server_connection")) == ("client", "connected", OBSERVATORY, scope, True))
+
+        try:
+            sequence = (await idle(None))["sequence"]
+            selected = await command("select", "native-save-scope-select", scope)
+            await idle(scope, selected)
+            joined = await command("join", "native-guest-join", scope, session, epoch, OBSERVATORY, str(port),
+                                   str(descriptor["seed"]), str(descriptor["clock_ms"]))
+            current = await game.wait_for(connected, timeout, interval=.025)
+            assert current["sequence"] > joined and game.status_source == "memory"
+            rows = read_rows(lane, "native-guest-join")
+            prefix = [scope, session, epoch, OBSERVATORY, str(port), str(INSTANCE_SEED), str(GAME_MILLISECONDS), "~"]
+            assert len(rows) == 1 and len(rows[0]) == 10 and rows[0][:8] == prefix, rows
+            pawn, server_connection = rows[0][8:]
+            assert pawn_name(pawn) and server_connection.startswith("IpConnection "), rows
+            assert startup.read() is None
+            sent, received = client.game_packets_sent, client.game_packets_received
+            assert sent > 0 and received > 0
+            stock_route = client._game_endpoint
+            assert stock_route and stock_route[0] == LOOPBACK and stock_route[1] not in (port, STOCK_PORT)
+            udp_ownership.verify_loopback_socket(engine.pid, stock_route[1])
+            common = {"scope": scope, "session": session, "epoch": epoch}
+            paired = await client.request({"action": "native-pair-connected", **common}, timeout=timeout)
+            assert paired["accepted"] and paired["host_peer"]["slot"] == 1 and pawn_name(paired["host_peer"]["pawn"])
+
+            for label, scope_id, session_id in (("wrong_leave_scope", uuid.uuid4().hex, session),
+                                                ("wrong_leave_session", scope, uuid.uuid4().hex)):
+                refused = await command(label, "native-guest-leave", scope_id, session_id, epoch, expected="error")
+                await game.wait_for(lambda frame: connected(frame) and frame["sequence"] >= refused,
+                                    timeout, interval=.025)
+                assert read_rows(lane, "native-guest-join") == rows, "A refused leave changed the stock guest identity"
+            same_peer = await client.request({"action": "native-pair-same-peer", **common}, timeout=timeout)
+            assert same_peer["accepted"] and same_peer["host_peer"] == paired["host_peer"]
+            left = await command("leave", "native-guest-leave", scope, session, epoch)
+            returned = await idle(None, left + 1)
+            assert not read_rows(lane, "native-guest-join")
+            final_startup = await wait_startup(initial_startup)
+            async with asyncio.timeout(timeout):
+                while udp_ownership.owns_udp_port(engine.pid, stock_route[1]):
+                    await asyncio.sleep(.025)
+            retired = await client.request({"action": "native-pair-left", **common}, timeout=timeout)
+            assert retired["accepted"] and retired["host_peer_retired"] > paired["host_peer"]["sequence"]
+        finally:
+            game.local_bridge = None
+            lane.close()
+    assert_private_saved_tree(profile)
+    assert save_hashes() == before, "Lua-free guest travel changed the copied stock save tree"
+    return {"verified": True, "pid": engine.pid, **common, "pawn": pawn, "server_connection": server_connection,
+            "game_packets": {"sent": sent, "received": received}, "wrong_credential_denied": True,
+            "initial_startup_sequence": initial_startup, "final_startup_sequence": final_startup,
+            "title_return_sequence": returned["sequence"], "receipts": receipts, "copied_saves_unchanged": True,
+            "stock_connection_closed": True, "host_peer": paired["host_peer"],
+            "host_peer_retired": retired["host_peer_retired"]}
