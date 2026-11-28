@@ -92,6 +92,12 @@ def bootstrap_stock_rows(body, weapon, reserve):
     tag, backpack_count, equipment_count, selector, populated = header.split("\t")
     backpack_count, equipment_count, selector, populated = map(int, (
         backpack_count, equipment_count, selector, populated))
+    character_digest = None
+    if items and items[0].startswith("character-profile\t"):
+        _, version, encoded = items.pop(0).split("\t")
+        character = bytes.fromhex(encoded)
+        assert version == "1" and character.decode("utf-8").startswith("(") and character.endswith(b")")
+        character_digest = sha256(character).hexdigest()
     assert tag == "inventory-layout" and populated == len(items) and 0 <= selector < equipment_count, header
     matched = {}
     for item in items:
@@ -108,7 +114,8 @@ def bootstrap_stock_rows(body, weapon, reserve):
     source, index, class_path, ammo = matched[reserve]
     assert source == "backpack" and class_path == NINE_MM_BALL.item_path and 0 <= index < backpack_count
     assert re.search(r"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=9\b", ammo)
-    return {"weapon_guid": weapon, "weapon_index": selector, "reserve_guid": reserve, "reserve_index": index}
+    return {"weapon_guid": weapon, "weapon_index": selector, "reserve_guid": reserve, "reserve_index": index,
+            "character_profile_sha256": character_digest}
 
 
 def save_fingerprint(profile, campaign=None):

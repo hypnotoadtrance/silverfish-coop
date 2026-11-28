@@ -1,6 +1,8 @@
 """Proof for a detached stock guest save on an ordinary native listen host."""
 
 import asyncio
+import ctypes
+from hashlib import sha256
 import os
 import re
 import traceback
@@ -9,7 +11,8 @@ import uuid
 from tools.silverfish import direct_ip, link, native_host_save, native_inventory, runtime, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control
-from tools.silverfish.embedded_engine import EmbeddedEngine, assert_private_saved_tree
+from tools.silverfish.embedded_engine import EmbeddedEngine, _current_startup, assert_private_saved_tree
+from tools.silverfish.local_bridge import _loaded_bridge_library
 from tools.silverfish.title_form_model import Selection
 from tools.silverfish.title_handoff import _isolated_stock_title
 from tools.silverfish.travel import OBSERVATORY
@@ -21,8 +24,22 @@ GUEST_RESULT = "native-guest-detached-save-proof.json"
 HOST_TITLE_RESULT = "native-host-detached-save-title.json"
 HOST_STARTUP_ERROR = "native-host-detached-save-startup-error.json"
 SETTINGS = "native-host-detached-save-settings.json"
+STOCK_PAUSE_FLAG = "SILVERFISH_COOP_NATIVE_HOST_PAUSE_PROOF"
 STARTING_HEALTH = 83
 REJOIN_CHALLENGE = 173
+CREATOR_NAME = "Juniper Étoile"
+# Appearance captured from the stock editor. Use the stock random starter bag
+# and a stock trait, while this proof drives the authenticated catalogue.
+CREATOR_APPEARANCE = (
+    "/Game/Classes/Player/PlayerAssets/HelmetMeshes/SM_Head_UV_01.SM_Head_UV_01|"
+    "/Game/Classes/Player/PlayerAssets/HelmetMeshes/PlayerHair_01.PlayerHair_01|"
+    "/Game/Classes/NPCs/NPC_Assets/CharacterModels/Player_NoArmor.Player_NoArmor|-|"
+    "/Game/Classes/NPCs/NPC_Assets/NPC_Tails/SK_Tail_01.SK_Tail_01|"
+    "/Game/Classes/NPCs/NPC_Assets/NPC_Materials/NPC_Textures/Skin_00.Skin_00|"
+    "0.49804,0.44706,0.30980,1.00000|0.16667,0.01183,0.00686,1.00000|0.82353,0.00000,0.00000,1.00000|0"
+)
+CREATOR_PROFILE = "kit2|Fem_02|1.0000|Looking_Around_Slow|-|Patch_RedStar|WeirdLuck|M_NPC_Freelancer"
+STARTER_BAG = b"Random_GearBag_Starter.Random_GearBag_Starter_C"
 
 
 def fingerprint(profile, campaign=None):
@@ -78,7 +95,89 @@ def character_state(checkpoint, character):
     return next(entry["state"] for entry in characters if entry["character_id"] == character)
 
 
-async def observe_host(work, engine, host):
+async def verify_creator_bootstrap(client):
+    bootstrap = client.guest_inventory_bootstrap
+    bridge = client.bridge
+    apply = bridge.project_guest_inventory
+    projected = []
+
+    async def observe(*fields):
+        result = await apply(*fields)
+        projected.append((fields[-1], result))
+        return result
+
+    bridge.project_guest_inventory = observe
+    try:
+        async with asyncio.timeout(12):
+            while not bootstrap.ready(client):
+                await bootstrap.sync(client)
+                await asyncio.sleep(.025)
+    except TimeoutError as error:
+        raise AssertionError(f"The stock profile did not hydrate: {bootstrap.last_error}") from error
+    finally:
+        await bootstrap.close()
+        bridge.project_guest_inventory = apply
+    assert len(projected) == 1, len(projected)
+    body, result = projected[0]
+    assert result["state"] == "applied", result
+    _, row, *items = body.splitlines()
+    tag, version, encoded = row.split(b"\t")
+    assert (tag, version) == (b"character-profile", b"1"), (tag, version)
+    profile = bytes.fromhex(encoded.decode("ascii"))
+    assert all(expected in profile for expected in (
+        CREATOR_NAME.encode(), b"WeirdLuck", b"Fem_02", b"SM_Head_UV_01",
+    )), profile[:1024]
+    bags = [item for item in items if STARTER_BAG in item]
+    assert len(bags) == 1 and bags[0].startswith(b"item\tbackpack\t"), bags
+    return {"profile_sha256": sha256(profile).hexdigest(), "starter_row_sha256": sha256(bags[0]).hexdigest(),
+            "verified": True}
+
+
+async def stock_pause_exit(host, pause_exit, action, before, current):
+    """Drive exact stock widgets, then await the ordinary checkpoint worker's receipt."""
+    assert pause_exit is not None and action in ("save_and_quit", "quit_to_menu")
+    library = _loaded_bridge_library(_current_startup(()).image)
+    assert library is not None, "The private stock Pause add-on is not loaded"
+    submit = library.SilverfishHostPauseFixtureSubmitV1
+    submit.argtypes, submit.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_uint64
+    result = library.SilverfishHostPauseFixtureResultV1
+    result.argtypes, result.restype = [ctypes.c_uint64], ctypes.c_char_p
+
+    async def perform(step, receipt):
+        def ready():
+            armed = host.last_game.get("stock_pause_exit", {})
+            if (armed.get("role"), armed.get("state"), armed.get("press")) == ("host", "armed", 0):
+                return pause_exit.active_token()
+            return None
+
+        token = await wait_for(ready, "the stock Pause lease", timeout=8)
+        serial = submit(token.encode("ascii"), step)
+        assert serial, f"The private Pause fixture refused {receipt}"
+        actual = await wait_for(lambda: result(serial), f"the exact stock Pause {receipt}", timeout=6)
+        assert actual == receipt.encode("ascii"), (receipt, actual)
+        return receipt
+
+    def stock_event():
+        events = [row for row in host.control._event_tail(64) if row["event"] == "stock_pause_exit"]
+        assert len(events) <= 1, events
+        return events[0] if events else None
+
+    steps = [await perform(1, "opened"), await perform(2, "running")]
+    if action == "save_and_quit":
+        assert current() == before and stock_event() is None
+        steps.append(await perform(6, "save_pressed"))
+    else:
+        steps.extend((await perform(3, "prompted"), await perform(4, "cancelled"), await perform(2, "running")))
+        assert not host.stopping and current() == before and stock_event() is None
+        steps.append(await perform(3, "prompted"))
+        steps.append(await perform(5, "quit_confirmed"))
+    event = await wait_for(stock_event, "the stock Pause end-session event", timeout=18)
+    assert (event["generation"], event["reason"], event["result"]) == (host.control.generation, action, "ok"), event
+    assert re.fullmatch(r"[0-9a-f]{32}", event["operation_id"]), event
+    return event["receipt"], {"reason": action, "steps": steps, "operation_id": event["operation_id"]}
+
+
+async def observe_host(work, engine, host, *, pause_exit=None):
     """Observe the real host worker without replacing admission or checkpoint handlers."""
     shared = workspace(work, "host")
     profile, campaign = engine.profile, engine.session_directory
@@ -129,6 +228,7 @@ async def observe_host(work, engine, host):
             status = host.store.status()
             state = character_state(status, character)
             assert not state.get("native_guest_save") and not status["leases"], status["leases"]
+            assert (state.get("creator_appearance"), state.get("creator_profile")) == (CREATOR_APPEARANCE, CREATOR_PROFILE)
             await host.store.checkpoint_async(status["world"], {},
                                              unleased_states={character: dict(state, health=STARTING_HEALTH)})
             baseline = fingerprint(profile, campaign)
@@ -184,7 +284,12 @@ async def observe_host(work, engine, host):
                      checkpoint_revision=checkpoint["revision"])
         reply("released-ready")
         await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the final native connection to retire")
-        final = await host.end_session(engine.bridge, host.relay)
+        if os.environ.get(STOCK_PAUSE_FLAG) == "1":
+            action = "save_and_quit" if label == "first" else "quit_to_menu"
+            current = lambda: fingerprint(profile, campaign)
+            final, proof["stock_pause"] = await stock_pause_exit(host, pause_exit, action, current(), current)
+        else:
+            final = await host.end_session(engine.bridge, host.relay)
         checkpoint = CampaignStore.read_existing(campaign / "save", verify_world=service.verify_travel_checkpoint)
         assert checkpoint["revision"] == final["revision"] > released["revision"], final
         final_record = character_state(checkpoint, character)["native_guest_save"]
@@ -244,6 +349,7 @@ async def run_host_plan(work, mailbox, saved, title_directory, host_plan):
         runtime.write_json(shared / HOST_STARTUP_ERROR, {
             "pid": pid, "stage": stage, "error_type": type(error).__name__,
             "message": str(error)[:1024],
+            "traceback": traceback.format_exc(limit=8)[-4096:],
         })
         raise
 
@@ -266,8 +372,11 @@ async def verify_guest(title):
         offer = await message(shared / f"host-{label}-offer.json")
         connection = await direct_ip.connect(directory, "127.0.0.1", offer["port"], "", build, service.PROTOCOL)
         if label == "first":
-            created = await service._character_catalog(connection.session(), "Native detached guest", uuid.uuid4().hex)
-            assert created["ok"], created
+            created = await service._character_catalog(
+                connection.session(), CREATOR_NAME, uuid.uuid4().hex,
+                appearance=CREATOR_APPEARANCE, profile=CREATOR_PROFILE,
+            )
+            assert created["ok"] and created["character"]["name"] == CREATOR_NAME, created
             character = created["character"]["character_id"]
         scope = native_host_save.SaveScope(title.profile, uuid.UUID(character).hex)
         identity = {"pid": title.pid, "session": offer["session"], "visit": offer["visit"]}
@@ -305,6 +414,7 @@ async def verify_guest(title):
                     initial = await watch("joined", pawn=first)
                     assert "detached" in initial and expected_health(initial["detached"]["health"])
                     evidence = {"joined": first, "host": initial["detached"], "scope": scope.id, **identity}
+                    evidence["creator"] = await verify_creator_bootstrap(client)
                     if label == "first":
                         await client.leave_for_rejoin(client.last_game)
                         observe_title(client.last_game, scope.id)
@@ -316,6 +426,7 @@ async def verify_guest(title):
                         assert replacement != first
                         rebound = await watch("rejoined", pawn=replacement)
                         assert expected_health(rebound["detached"]["health"])
+                        assert client.guest_inventory_bootstrap.ready(client), "The reconnect replaced the hydrated profile"
                         evidence.update(rejoined=replacement, rebound=rebound["detached"])
                     assert fingerprint(title.profile) == baseline
                     departure = await client.leave_session()
@@ -332,6 +443,7 @@ async def verify_guest(title):
                 engine.bridge.local_bridge.close()
     assert result["first"]["scope"] == result["reopen"]["scope"]
     assert result["first"]["session"] != result["reopen"]["session"]
+    assert result["first"]["creator"] == result["reopen"]["creator"], result
     assert fingerprint(title.profile) == baseline
     return {"pid": title.pid, "verified": True, "guest_saves_unchanged": True, **result}
 
