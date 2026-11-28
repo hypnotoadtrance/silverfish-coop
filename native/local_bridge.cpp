@@ -1787,7 +1787,7 @@ namespace
         std::string session, visit, crate, receipt, error;
         std::uint64_t sequence{};
         BridgeClock::time_point expiry;
-        bool sent{};
+        bool sent{}, delivered{};
     };
     thread_local std::deque<ResidentCrateRoll> resident_crate_rolls;
 
@@ -1930,6 +1930,8 @@ namespace
             stored.error = escrow::export_stock_roll(roll.crate, outputs, roll.slots, rows);
             if (stored.error.empty()) stored.receipt = resident_roll_receipt(roll, rows);
         }
+        if (roll.invoked && !stored.error.empty())
+            stored.error.insert(0, "mutation_unverified_native_loot_local_roll: ");
         if (!loot::retire_resident_roll(seat.world, roll))
             stored.error = "mutation_unverified_native_loot_local_cleanup";
         publish_resident_crate_roll(resident_crate_rolls.emplace_back(std::move(stored)), visit, pawn);
@@ -1966,6 +1968,9 @@ namespace
                         !door_input::consume_resident_interaction(press->sequence)) return;
                     continue;
                 }
+                if (resident_crate_rolls.size() == 8)
+                    if (const auto old = std::ranges::find(resident_crate_rolls, true, &ResidentCrateRoll::delivered);
+                        old != resident_crate_rolls.end()) resident_crate_rolls.erase(old);
                 if (resident_crate_rolls.size() < 8)
                     if (const auto roll = loot::open_resident_crate(seat.world, *press, seat.save))
                     {
@@ -3457,6 +3462,7 @@ namespace
         const auto scope = save::selected_id();
         const bool active = world && sequence > 0 && native_scope_id(scope);
         std::string output;
+        ResidentCrateRoll* delivered{};
         if (rolling)
         {
             std::string_view state = "unavailable";
@@ -3478,6 +3484,7 @@ namespace
                         state = "rolled";
                         body = result->receipt;
                         error = result->error;
+                        delivered = &*result;
                     }
             }
             append_loot_columns(output, {"native-loot-outcome-reply", "1", fields[0], "connected", area,
@@ -3540,7 +3547,8 @@ namespace
                 output.append(tail);
             }
         }
-        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+        if (publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output))) && delivered)
+            delivered->delivered = true;
     }
 
     std::optional<world_loot::ResidentItem> parse_resident_loot_item(std::string_view raw)

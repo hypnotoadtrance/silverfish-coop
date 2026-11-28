@@ -47,6 +47,7 @@ namespace silverfish::shared_loot
         std::size_t slots{};
         std::string_view trait;
         int trait_calls{};
+        bool invoked{};
     };
 
     const authored_loot::Profile* authored_profile(RC::Unreal::UObject* crate);

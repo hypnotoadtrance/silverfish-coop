@@ -136,10 +136,19 @@ async def guest_claim(shared, fixture, client, identity):
     roll = runtime.read_json(shared / "a-stock-crate-adopted.json")["roll"]
     item, projected = select_claim(roll)
     original = fingerprint(client.bridge.process.profile)
+    scope = (identity["session"], identity["visit"], OBSERVATORY, identity["pawn"])
+    seat = ("connected", OBSERVATORY, identity["pawn"])
+
+    def current_scope():
+        return (client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == identity["scope"]
+                and client.world_loot.seat == seat)
+
     replica = await wait_for(lambda: client.last_game.get(native_world_loot.KEY, {}).get(projected),
                              "the actual guest stock crate item", timeout=12)
+    projection_epoch = client.world_loot.epoch
+    assert current_scope() and party.REQUEST_ID.fullmatch(projection_epoch or ""), (scope, projection_epoch)
     assert (replica["map"], replica["epoch"], replica["pawn"], replica["class_path"], replica["id"]) == (
-        OBSERVATORY, identity["visit"], identity["pawn"], item["class_path"], projected), replica
+        OBSERVATORY, projection_epoch, identity["pawn"], item["class_path"], projected), replica
     pressed = await fixture.action(13, replica["actor"])
     assert pressed == PRESSED, pressed
     applied = await wait_message(shared, "b-stock-crate-claim-accepted.json", identity, timeout=12)
@@ -147,6 +156,7 @@ async def guest_claim(shared, fixture, client, identity):
     assert claim["guid"] == item["guid"] and claim["claimed_by"] == identity["character"]
 
     def retired():
+        assert current_scope() and client.world_loot.epoch == projection_epoch, (scope, projection_epoch)
         current = client.gameplay.get(native_loot.STATE_KEY, {}).get(CRATE, {})
         if projected not in client.last_game.get(native_world_loot.KEY, {}) and any(
                 row["guid"] == item["guid"] and row.get("claimed_by") == identity["character"]
@@ -155,7 +165,7 @@ async def guest_claim(shared, fixture, client, identity):
         return None
 
     await wait_for(retired, "the claimed stock item retired on the guest", timeout=12)
-    evidence = {"projected_actor": replica["actor"], "retired": True}
+    evidence = {"projected_actor": replica["actor"], "projection_epoch": projection_epoch, "retired": True}
     if guid := applied.get("inventory_guid"):
         def pickup_event():
             return next((row for row in worker_events(client.control)

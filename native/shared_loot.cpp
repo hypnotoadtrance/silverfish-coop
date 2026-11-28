@@ -1726,6 +1726,7 @@ namespace silverfish::shared_loot
         report.items = result.items;
         report.slots = result.slots;
         report.trait_calls = result.trait_calls;
+        report.invoked = result.invoked;
         if (!result.ok) report.error = result.detail;
         return report;
     }
