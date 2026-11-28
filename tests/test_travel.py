@@ -398,6 +398,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_resident_crossing_keeps_source_visit_until_destination_checkpoint(self):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
+        host.expanded_zones = False
         character = guest_frame["character_id"]
         source_visit = host.zone_epoch
         source_pawn = source(1)["pawns"]["guest"]["name"]
@@ -467,6 +468,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_refused_resident_crossing_releases_that_crossing_without_retiring_the_roster(self):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
+        host.expanded_zones = False
 
         async def checkpoint(_bridge, *, require_guest_frames):
             self.assertEqual(require_guest_frames, {guest_frame["character_id"]})

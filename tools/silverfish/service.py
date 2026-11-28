@@ -1677,7 +1677,8 @@ class Host:
 
     async def travel_authored(self, bridge: Bridge, transport, route: AuthoredRoute,
                               *, exit_crossing: int | None = None) -> dict:
-        if (not self.expanded_zones or self.stopping or self.transitioning or self.item_travel_pending()
+        resident_travel = self.resident_native_host
+        if (not (self.expanded_zones or resident_travel) or self.stopping or self.transitioning or self.item_travel_pending()
                 or self.last_game.get("state") != "hosting" or self.last_game.get("map") != route.source):
             return {"ok": False, "error": "authored_route_unavailable"}
         if ((route.discovered and exit_crossing is None)
@@ -1685,11 +1686,10 @@ class Host:
                     (route.discovered or route.kind == "overlap") and self.last_game.get("native_zone_party_guard"))):
             return {"ok": False, "error": "exit_crossing_unavailable"}
         roles = self.roles()
-        resident_travel = self.resident_native_host
         if resident_travel:
             if (getattr(self, "native_checkpoint_unsafe", False) or route.kind != "overlap"
                     or exit_crossing is None or route.destination not in self.allowed_maps
-                    or (route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS)
+                    or (route.discovered and (not self.expanded_zones or route.destination not in AUTHORED_MAPS | EXPANDED_MAPS))
                     or (not route.discovered and route not in AUTHORED_ROUTES)):
                 return {"ok": False, "error": "authored_route_unavailable"}
         elif route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS:
@@ -4564,7 +4564,7 @@ class Host:
             await bridge.command(command, *arguments, timeout=3)
 
     async def service_authored_zone_requests(self, bridge: Bridge, transport) -> None:
-        if not self.expanded_zones:
+        if not (self.expanded_zones or self.resident_native_host):
             return
         for sequence, route, crossing in bridge.authored_zone_requests():
             try:

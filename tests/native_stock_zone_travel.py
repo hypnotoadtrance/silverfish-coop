@@ -360,6 +360,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         if os.environ.get(crates.CLAIM_FLAG) == "1":
             await crates.run_optional(shared, initial, "a", crates.guest_claim(shared, fixture, client, initial),
                                       name="crate-claim", area=OBSERVATORY)
+    if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_personal_use(shared, fixture, client, identity),
+                           name="use", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
 
@@ -401,11 +406,6 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_reload(shared, fixture, client, identity),
                            name="reload", area=OBSERVATORY)
-    if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
-        from ._native_stock_door_live_fixture import run_optional
-
-        await run_optional(shared, identity, "a", prove_guest_personal_use(shared, fixture, client, identity),
-                           name="use", area=OBSERVATORY)
     return identity
 
 
@@ -431,6 +431,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await crates.run_optional(shared, guest, "b", crates.host_claim(shared, fixture, engine, host, guest,
                                                                             character, pawn, checkpoint),
                                       name="crate-claim", area=OBSERVATORY)
+    if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_personal_use(shared, fixture, engine, host, guest,
+                                                                        character, pawn, checkpoint),
+                           name="use", area=OBSERVATORY)
     old_driver = None
     legs = []
 
@@ -512,10 +518,4 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_reload(shared, fixture, engine, host, guest,
                                                                   character, pawn, checkpoint),
                            name="reload", area=OBSERVATORY)
-    if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
-        from ._native_stock_door_live_fixture import run_optional
-
-        await run_optional(shared, guest, "b", prove_host_personal_use(shared, fixture, engine, host, guest,
-                                                                        character, pawn, checkpoint),
-                           name="use", area=OBSERVATORY)
     return pawn
