@@ -239,8 +239,11 @@ std::optional<health::OrdinaryDamage> health::observe_ordinary(const session_obs
     const ClientSeat seat{pawn.actor, snapshot.controller, snapshot.world, object(snapshot.world, STR("OwningGameInstance"))};
     const auto guard = arm_ordinary_damage(seat, snapshot.driver, snapshot.server_connection, visit->session, visit->visit);
     if (!guard) return {};
-    if (!guard->dead)
-        bind_view(seat, visit->save, visit->map, visit->session, visit->visit, visit->scope, pawn.name, true);
+    if (!guard->dead && !bind_view(seat, visit->save, visit->map, visit->session, visit->visit, visit->scope, pawn.name, true))
+    {
+        retire_ordinary();
+        return {};
+    }
     return guard;
 }
 
