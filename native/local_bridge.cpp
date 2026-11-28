@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -90,13 +91,16 @@ namespace
     constexpr std::string_view guest_health_action = "native-guest-health-project";
     constexpr std::string_view guest_reload_fixture_action = "native-guest-reload-input-fixture";
     constexpr std::string_view guest_reload_project_action = "native-guest-reload-project";
+    constexpr std::string_view guest_inventory_capture_action = "native-guest-inventory-bootstrap-capture";
+    constexpr std::string_view guest_inventory_apply_action = "native-guest-inventory-bootstrap-apply";
     constexpr std::string_view host_capture_action = "native-host-save-capture";
     constexpr std::string_view typed_host_capture_action = "native-host-save-capture-typed";
 
     enum class State { idle, queued, taken, running, replied, too_large };
     enum class NativeCommand
     {
-        none, clock, clock_fixture, health, reload_fixture, reload_project, title_select, title_release, title_menu_fixture,
+        none, clock, clock_fixture, health, reload_fixture, reload_project, inventory_capture, inventory_apply,
+        title_select, title_release, title_menu_fixture,
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
@@ -151,6 +155,7 @@ namespace
     std::int64_t active_ticket{};
     State state{State::idle};
     std::string command;
+    std::shared_ptr<const std::string> inventory_command_body;
     struct FastHeader
     {
         std::size_t length{};
@@ -239,6 +244,8 @@ namespace
         const auto action = payload.substr(0, action_end);
         if (owner == ResidentOwner::guest && action == guest_reload_project_action) return NativeCommand::reload_project;
         if (id_end + 1 + payload.size() > native_command_limit) return NativeCommand::none;
+        if (owner != ResidentOwner::guest && action == guest_inventory_capture_action) return NativeCommand::inventory_capture;
+        if (owner == ResidentOwner::guest && action == guest_inventory_apply_action) return NativeCommand::inventory_apply;
         if (action == guest_clock_action) return NativeCommand::clock;
         if (owner == ResidentOwner::guest && action == guest_clock_fixture_action) return NativeCommand::clock_fixture;
         if (owner == ResidentOwner::guest && action == guest_reload_fixture_action) return NativeCommand::reload_fixture;
@@ -558,6 +565,7 @@ namespace
         fast_queued.store(false, std::memory_order_release);
         native_queued.store(NativeCommand::none, std::memory_order_release);
         command.clear();
+        inventory_command_body.reset();
         reply.reset();
         changed.notify_all();
     }
@@ -1638,8 +1646,40 @@ namespace
             append_native_pawn_rows(frame, connection);
             if (const auto visit = guest::ordinary_visit(connection))
             {
+                namespace items = silverfish::native_guest_item;
                 const auto& pawn = connection.pawns.front();
-                if (const auto selected = silverfish::native_guest_item::observe_local_equipment_selection(pawn.actor, visit->save))
+                struct InventorySelection
+                {
+                    RC::Unreal::FWeakObjectPtr pawn, save;
+                    BridgeClock::time_point retry;
+                    bool stats_complete{}, selection_complete{};
+                };
+                static InventorySelection inventory_selection;
+                if (items::inventory_bootstrap_ready(visit->save))
+                {
+                    if (inventory_selection.pawn.Get() != pawn.actor || inventory_selection.save.Get() != visit->save)
+                        inventory_selection = {pawn.actor, visit->save, now};
+                    if ((!inventory_selection.stats_complete || !inventory_selection.selection_complete) &&
+                        now >= inventory_selection.retry)
+                    {
+                        inventory_selection.retry = now + std::chrono::milliseconds{250};
+                        if (!inventory_selection.stats_complete)
+                        {
+                            const auto result = items::refresh_inventory_bootstrap_stats(pawn.actor, visit->save);
+                            inventory_selection.stats_complete = result != "guest_inventory_bootstrap_stats_not_ready";
+                            if (inventory_selection.stats_complete && !result.empty())
+                                frame.append("diagnostic\t").append(result).push_back('\n');
+                        }
+                        if (!inventory_selection.selection_complete)
+                        {
+                            const auto result = items::restore_inventory_selection(pawn.actor, visit->save);
+                            inventory_selection.selection_complete = result != "guest_inventory_selection_not_ready";
+                            if (inventory_selection.selection_complete && !result.empty())
+                                frame.append("diagnostic\t").append(result).push_back('\n');
+                        }
+                    }
+                }
+                if (const auto selected = items::observe_local_equipment_selection(pawn.actor, visit->save))
                 {
                     frame.append("native-guest-equipment-selection\t").append(observation->map).push_back('\t');
                     append_status_field(frame, pawn.name);
@@ -1991,6 +2031,74 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
 
+    void dispatch_guest_inventory(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, std::string_view snapshot, RC::Unreal::UEngine* engine,
+        const std::shared_ptr<const std::string>& body)
+    {
+        namespace items = silverfish::native_guest_item;
+        namespace census = silverfish::session_observation;
+        const bool capture = action == NativeCommand::inventory_capture;
+        if (!claim_native_command(ticket, action, fields.size() == (capture ? 7 : 8))) return;
+
+        std::string_view failure = "guest_inventory_bootstrap_scope_unavailable";
+        std::string_view outcome = "error";
+        std::string captured;
+        const auto revision = capture ? std::nullopt : title_number<std::uint64_t>(fields[7]);
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        if (resident_status_sequence(snapshot) && world && native_scope_id(fields[2]) &&
+            native_scope_id(fields[3]) && native_scope_id(fields[5]) &&
+            !fields[4].empty() && fields[4].size() <= guest_interaction_area_limit &&
+            !fields[6].empty() && fields[6].size() <= guest_interaction_pawn_limit)
+        {
+            try
+            {
+                if (capture)
+                {
+                    const auto observed = census::observe_host_roster(world, fields[4]);
+                    if (observed.roster)
+                    {
+                        const auto& guests = observed.roster->guests;
+                        const auto owner = std::ranges::find(guests, fields[6], &census::RosterMember::pawn_name);
+                        census::Pawn pawn;
+                        if (owner != guests.end() && owner->state == census::RosterMemberState::ready &&
+                            census::read_pawn(world, owner->pawn, true, pawn) && pawn.save)
+                        {
+                            auto result = items::capture_inventory_bootstrap(pawn.actor, pawn.save);
+                            failure = result.reason;
+                            captured = std::move(result.body);
+                            if (failure.empty() && !captured.empty() && captured.size() <= items::inventory_bootstrap_max_bytes)
+                                outcome = "captured";
+                            else if (failure.empty()) failure = "guest_inventory_bootstrap_body_unavailable";
+                        }
+                    }
+                }
+                else if (revision && *revision > 0 && *revision < (1ULL << 53) && body && !body->empty())
+                {
+                    failure = items::apply_inventory_bootstrap(world,
+                        {fields[2], fields[3], fields[4], fields[5], fields[6]}, *body);
+                    if (failure == "guest_inventory_bootstrap_already_applied") outcome = "already_applied";
+                    else if (failure.empty()) outcome = "applied";
+                }
+            }
+            catch (const std::exception&)
+            {
+                failure = "guest_inventory_bootstrap_native_failure";
+            }
+        }
+
+        std::string receipt{"native-guest-inventory-bootstrap-reply\t1"};
+        for (const auto field : fields.first(7))
+        {
+            receipt.push_back('\t');
+            append_status_field(receipt, field);
+        }
+        receipt.append("\t").append(capture ? "-" : fields[7]).append("\t").append(outcome).push_back('\t');
+        append_status_field(receipt, failure.empty() ? "-" : failure);
+        receipt.push_back('\n');
+        if (outcome == "captured") receipt.append(captured);
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(receipt)));
+    }
+
     silverfish::native_save_scope::TitleResult run_resident_host(NativeCommand action,
         const NativeFields& fields, RC::Unreal::UEngine* engine)
     {
@@ -2293,6 +2401,7 @@ namespace
         std::int64_t ticket{};
         NativeCommand action{};
         ResidentOwner native_owner{};
+        std::shared_ptr<const std::string> inventory_body;
         {
             std::unique_lock lock(mutex, std::try_to_lock);
             if (!lock || !attached || native_title_attached || state != State::queued || command.size() > buffer.size()) return;
@@ -2302,6 +2411,7 @@ namespace
             std::memcpy(buffer.data(), command.data(), length);
             ticket = active_ticket;
             native_owner = native_resident_owner;
+            if (action == NativeCommand::inventory_apply) inventory_body = inventory_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
         {
@@ -2321,6 +2431,8 @@ namespace
         else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot, native_owner == ResidentOwner::guest);
         else if (action == NativeCommand::reload_fixture) dispatch_reload_fixture(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::reload_project) dispatch_reload_projection(ticket, fields, *snapshot, engine);
+        else if (action == NativeCommand::inventory_capture || action == NativeCommand::inventory_apply)
+            dispatch_guest_inventory(ticket, action, fields, *snapshot, engine, inventory_body);
         else if (resident_guest_command(action))
             dispatch_resident_guest(ticket, action, *command_fields, *snapshot, engine, native_owner == ResidentOwner::guest);
         else dispatch_resident_host(ticket, action, *command_fields, *snapshot, engine);
@@ -3014,18 +3126,38 @@ extern "C" __declspec(dllexport) std::uint32_t SilverfishBridgeStashBodyLimitV1(
 extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const char* data, std::uint32_t size)
 {
     if (!data || !size) return 0;
+    const std::string_view request{data, size};
+    const auto line_end = request.substr(0, native_command_limit).find('\n');
+    const auto header = request.substr(0, line_end == request.npos ? size : line_end + 1);
+    constexpr std::size_t request_id_size = 32;
+    const auto inventory_verb = guest_inventory_apply_action.size();
+    const bool inventory_ticket = header.size() > request_id_size + inventory_verb + 2 &&
+        header[request_id_size] == '\t' &&
+        header.substr(request_id_size + 1, inventory_verb) == guest_inventory_apply_action &&
+        header[request_id_size + inventory_verb + 1] == '\t';
+    std::shared_ptr<const std::string> inventory_body;
     std::string large_catalog;
-    if (size > command_limit)
+    if (inventory_ticket)
     {
-        if (!silverfish::local_catalog_ticket::accepts({data, size})) return 0;
-        large_catalog.assign(data, size);
+        namespace items = silverfish::native_guest_item;
+        const auto body = request.substr(header.size());
+        if (line_end == request.npos || body.empty() || body.back() != '\n' ||
+            body.size() > items::inventory_bootstrap_max_bytes) return 0;
+        try { inventory_body = std::make_shared<const std::string>(body); }
+        catch (const std::exception&) { return 0; }
+    }
+    else if (size > command_limit)
+    {
+        if (!silverfish::local_catalog_ticket::accepts(request)) return 0;
+        large_catalog.assign(request);
     }
     std::lock_guard lock(mutex);
     if (!attached || state != State::idle || last_ticket == std::numeric_limits<std::int64_t>::max()) return 0;
-    const auto native_title_action = native_title_attached ? classify_title_command({data, size}) : NativeCommand::none;
+    const auto native_title_action = native_title_attached ? classify_title_command(request) : NativeCommand::none;
     if (native_title_attached && !title_command(native_title_action)) return 0;
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
-    const auto native_action = native_title_attached ? native_title_action : classify_native_command({data, size}, native_resident_owner);
+    const auto native_action = native_title_attached ? native_title_action :
+        classify_native_command(inventory_ticket ? header : request, native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
     if (clock_fixture && !silverfish::native_guest_clock::ordinary_fixture_enabled()) return 0;
     const bool reload_fixture = native_action == NativeCommand::reload_fixture;
@@ -3034,19 +3166,28 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_clock = resident_guest && (native_action == NativeCommand::clock || clock_fixture);
     const bool resident_health = resident_guest && native_action == NativeCommand::health;
     const bool reload_project = native_action == NativeCommand::reload_project;
+    const bool inventory_apply = native_action == NativeCommand::inventory_apply;
+    const bool inventory_capture = native_action == NativeCommand::inventory_capture;
+    if (inventory_ticket != inventory_apply) return 0;
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
-                          && !reload_fixture && !reload_project) ||
-        (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action))) return 0;
+                          && !reload_fixture && !reload_project && !inventory_apply) ||
+        (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) && !inventory_capture)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
-    if (native_resident_owner != ResidentOwner::none)
+    if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
-        const auto parsed = parse_native_command({data, size});
+        const auto parsed = parse_native_command(inventory_apply ? header : request);
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
             (resident_health && parsed->count < 9) ||
             (reload_fixture && parsed->count != 3 && (parsed->count != 4 || parsed->values[3].empty())) ||
-            (reload_project && parsed->count != 17)) return 0;
+            (reload_project && parsed->count != 17) ||
+            (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
-    if (large_catalog.empty()) command.assign(data, size);
+    if (inventory_apply)
+    {
+        command.assign(header);
+        inventory_command_body = std::move(inventory_body);
+    }
+    else if (large_catalog.empty()) command.assign(request);
     else command = std::move(large_catalog);
     active_ticket = ++last_ticket;
     state = State::queued;

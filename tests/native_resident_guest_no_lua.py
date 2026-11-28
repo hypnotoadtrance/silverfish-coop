@@ -1,7 +1,8 @@
 """Exercise the ordinary resident guest lane with the co-op Lua module disabled."""
 
 import asyncio
-from hashlib import file_digest
+from contextlib import asynccontextmanager
+from hashlib import file_digest, sha256
 import os
 import re
 import uuid
@@ -9,6 +10,7 @@ import uuid
 from tools.silverfish import direct_ip, link, native_guest_clock, native_host_save, runtime, service
 from tools.silverfish.control import Control
 from tools.silverfish.embedded_engine import EmbeddedEngine, assert_private_saved_tree
+from tools.silverfish.guest_weapon_profiles import FIREARMS, NINE_MM_BALL
 from tools.silverfish.title_handoff import _isolated_stock_title
 from tools.silverfish.travel import OBSERVATORY
 
@@ -26,6 +28,81 @@ RELOAD_FIXTURE = "native-guest-reload-input-fixture"
 RELOAD_ACTION = "native-guest-weapon-reload"
 RELOAD_PROJECTION = "native_guest_reload_projection"
 RELOAD_STEPS = ("reload_seed", "reload_armed", "reload_checked")
+INVENTORY_STEPS = ("inventory_seed", "inventory_armed", "inventory_checked", "inventory_rejoin_checked")
+INVENTORY_EVENT = "native_guest_inventory_bootstrapped"
+RUSTY_PISTOL = next(profile.path for profile in FIREARMS if profile.kind == "rusty-pistol")
+
+
+@asynccontextmanager
+async def running_client(client):
+    task = asyncio.create_task(client.run())
+    failure = None
+    try:
+        yield task
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            if failure is None:
+                raise
+            if error is not failure:
+                failure.add_note(f"The ordinary guest worker also failed: {error}")
+
+
+async def wait_worker(worker, read, label):
+    async with asyncio.timeout(6):
+        while True:
+            if worker.done():
+                worker.result()
+                raise AssertionError(f"The ordinary guest worker stopped before {label}")
+            if result := read():
+                return result
+            await asyncio.sleep(.025)
+
+
+async def stock_reload_event(client, worker, area, pawn):
+    press = await client.bridge.command(RELOAD_FIXTURE, pawn, timeout=2)
+    stock = press["native_guest_reload_fixture"]
+    assert (stock["map"], stock["pawn"], stock["stock_wrappers"]) == (area, pawn, 2), stock
+    sequence = stock["sequence"]
+
+    def reload_receipt():
+        return next((row for row in client.control._event_tail(64) if row.get("sequence") == sequence
+                     and row["event"] in ("native_guest_reload_input", "native_guest_reload_input_rejected")), None)
+
+    event = await wait_worker(worker, reload_receipt, "the reload receipt")
+    assert event["event"] == "native_guest_reload_input" and event["input_source"] == "memory_input", event
+    return stock, event
+
+
+def bootstrap_stock_rows(body, weapon, reserve):
+    header, *items = body.decode("utf-8").splitlines()
+    tag, backpack_count, equipment_count, selector, populated = header.split("\t")
+    backpack_count, equipment_count, selector, populated = map(int, (
+        backpack_count, equipment_count, selector, populated))
+    assert tag == "inventory-layout" and populated == len(items) and 0 <= selector < equipment_count, header
+    matched = {}
+    for item in items:
+        kind, source, index, guid, class_path, serialized = item.split("\t", 5)
+        assert kind == "item", kind
+        if guid in (weapon, reserve):
+            assert guid not in matched, guid
+            matched[guid] = source, int(index), class_path, serialized
+    assert set(matched) == {weapon, reserve}, list(matched)
+    source, slot, class_path, pistol = matched[weapon]
+    assert (source, slot, class_path) == ("equipment", selector, RUSTY_PISTOL)
+    assert "DataStruct_30_7A0DD7674F2FE505BF65209B6B2BCA59" in pistol and "WeaponData_Struct" in pistol
+    assert "9mm_Ball" in pistol and re.search(r"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=7\b", pistol)
+    source, index, class_path, ammo = matched[reserve]
+    assert source == "backpack" and class_path == NINE_MM_BALL.item_path and 0 <= index < backpack_count
+    assert re.search(r"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=9\b", ammo)
+    return {"weapon_guid": weapon, "weapon_index": selector, "reserve_guid": reserve, "reserve_index": index}
 
 
 def save_fingerprint(profile, campaign=None):
@@ -83,16 +160,18 @@ async def verify(title, progress):
     guest_directory.mkdir(parents=True, exist_ok=True)
     assert guest_directory.resolve(strict=True) == guest_directory
     request = await read_event(shared / REQUEST, lambda row: True, timeout=45)
-    assert set(request) in ({"port"}, {"port", "reload_workflow"}), request
+    assert set(request) in ({"port"}, {"port", "reload_workflow"}, {"port", "inventory_bootstrap"}), request
     assert type(request["port"]) is int and 1 <= request["port"] <= 65535, request
     full_reload = request.get("reload_workflow", False)
-    assert type(full_reload) is bool, request
+    inventory_bootstrap = request.get("inventory_bootstrap", False)
+    assert type(full_reload) is bool and type(inventory_bootstrap) is bool, request
     build = service.staged_build(work)
     connection = await direct_ip.connect(guest_directory, "127.0.0.1", request["port"], "", build, service.PROTOCOL)
     profile = connection.session()
     assert profile["native_zones"] is True
     check_errors = {}
     progress["check_errors"] = check_errors
+    inventory_proof = {}
 
     def record_check_error(key, error):
         detail = "\n".join((str(error), *getattr(error, "__notes__", ())))
@@ -321,22 +400,8 @@ async def verify(title, progress):
                         raise AssertionError("The guest worker stopped before the reload")
                     await asyncio.sleep(.02)
 
-            press = await bridge.command(RELOAD_FIXTURE, pawn, timeout=2)
-            stock = press["native_guest_reload_fixture"]
-            assert (stock["map"], stock["pawn"], stock["stock_wrappers"]) == (area, pawn, 2), stock
+            stock, match = await stock_reload_event(client, worker, area, pawn)
             sequence = stock["sequence"]
-            async with asyncio.timeout(6):
-                while True:
-                    if worker.done():
-                        worker.result()
-                        raise AssertionError("The guest worker stopped before the reload receipt")
-                    match = next((row for row in client.control._event_tail(64) if row.get("sequence") == sequence
-                                  and row["event"] in ("native_guest_reload_input", "native_guest_reload_input_rejected")),
-                                 None)
-                    if match:
-                        break
-                    await asyncio.sleep(.025)
-            assert match["event"] == "native_guest_reload_input" and match["input_source"] == "memory_input", match
             receipt = match["native_guest_weapon"]
             assert (receipt["map"], receipt["pawn"], receipt["guid"], receipt["before"], receipt["after"],
                     receipt["reserve_before"], receipt["reserve_after"]) == (area, host_pawn, guid, 7, 8, 9, 8), receipt
@@ -399,6 +464,104 @@ async def verify(title, progress):
                         if worker_error is not failure:
                             failure.add_note(f"The ordinary guest worker also failed: {worker_error}")
 
+    async def verify_inventory(client, scope, label, area, pawn):
+        bridge = client.bridge
+        session, epoch = client.host_session, client.zone_epoch
+        identity = {"scope": scope.id, "session": session, "visit": epoch, "map": area, "pawn": pawn}
+        if label == "initial":
+            prepared = await watch(INVENTORY_STEPS[0], **identity)
+            guid, reserve, host_pawn = (prepared[field] for field in ("weapon_guid", "reserve_guid", "host_pawn"))
+            assert all(re.fullmatch(r"[0-9A-F]{32}", value) for value in (guid, reserve)) and guid != reserve, prepared
+            assert host_pawn.startswith(f"Player_FP_C {area}.") and host_pawn != pawn, prepared
+            assert (prepared["scope"], prepared["rounds"], prepared["reserve"]) == (scope.id, 7, 9), prepared
+            equipped = (await client.gameplay_action("native-guest-weapon-equip", uuid.uuid4().hex, guid))[
+                "native_guest_weapon"]
+            assert (equipped["map"], equipped["pawn"], equipped["guid"], equipped["actor_ammo"],
+                    equipped["stored_ammo"]) == (area, host_pawn, guid, 7, 7), equipped
+            inventory_proof.update(guid=guid, reserve=reserve)
+            await watch(INVENTORY_STEPS[1], **identity)
+
+        guid, reserve = (inventory_proof[field] for field in ("guid", "reserve"))
+        original = bridge.project_guest_inventory
+        applications = []
+
+        async def observe_projection(*fields, **kwargs):
+            reply = await original(*fields, **kwargs)
+            applications.append((fields, reply))
+            return reply
+
+        def selected(frame):
+            held = frame.get("native_guest_equipment_selection", {})
+            return (held.get("map"), held.get("pawn"), held.get("guid")) == (area, pawn, guid)
+
+        save_before = save_fingerprint(title.profile)
+        bridge.project_guest_inventory = observe_projection
+        try:
+            async with running_client(client) as worker:
+                if label == "initial":
+                    def bootstrapped():
+                        return next((row for row in client.control._event_tail(64)
+                                     if row["event"] == INVENTORY_EVENT), None)
+
+                    event = await wait_worker(worker, bootstrapped, "the authoritative inventory receipt")
+                    assert len(applications) == 1, applications
+                    fields, receipt = applications[0]
+                    assert fields[:5] == (session, epoch, area, scope.id, pawn), fields[:5]
+                    revision, body = fields[5:]
+                    assert type(revision) is int and revision > 0 and type(body) is bytes and body, event
+                    rows = bootstrap_stock_rows(body, guid, reserve)
+                    assert (receipt["revision"], receipt["state"]) == (revision, "applied"), receipt
+                    assert (event["session"], event["epoch"], event["area"], event["pawn"],
+                            event["revision"], event["state"]) == (session, epoch, area, pawn, revision, "applied"), event
+                    inventory_proof["first_apply"] = fields
+                    actor = (await bridge.wait_for(selected, timeout=4))["native_guest_equipment_selection"]
+                    replay = await original(*fields)
+                    assert (replay["revision"], replay["state"]) == (revision, "already_applied"), replay
+                    assert selected(bridge.snapshot()), receipt
+                    checked = await watch(INVENTORY_STEPS[2], **identity, body_sha256=sha256(body).hexdigest(), **rows)
+                    assert checked["no_save_writes"] is True, checked
+                    assert save_fingerprint(title.profile) == save_before, "Initial inventory bootstrap wrote a guest save"
+                    return {"receipt": receipt, "stock_equipment": actor, "typed_rows": rows, "body_sha256": sha256(body).hexdigest(),
+                            "duplicate": replay, "no_guest_save_writes": True}
+
+                fields = inventory_proof["first_apply"]
+                assert fields[:4] == (session, epoch, area, scope.id) and fields[4] != pawn, fields[:5]
+                try:
+                    await original(*fields)
+                except RuntimeError as error:
+                    assert str(error) == "guest_inventory_bootstrap_guest_owner", error
+                    stale_refusal = str(error)
+                else:
+                    raise AssertionError("An inventory reply for the retired guest pawn was accepted")
+                actor = (await bridge.wait_for(selected, timeout=4))["native_guest_equipment_selection"]
+                equipment = await wait_worker(worker, lambda: (
+                    observed if (observed := client.gameplay.get("native_equipped_weapon", {})).get("guid") == guid
+                    else None), "the retained host weapon")
+                stock, event = await stock_reload_event(client, worker, area, pawn)
+                canonical, projected = event["native_guest_weapon"], event[RELOAD_PROJECTION]
+                assert (canonical["map"], canonical["pawn"], canonical["guid"], canonical["before"], canonical["after"],
+                        canonical["reserve_before"], canonical["reserve_after"]) == (
+                    area, equipment["pawn"], guid, 7, 8, 9, 8), canonical
+                assert (projected["operation"], projected["guid"], projected["rounds"], projected["reserve"]) == (
+                    event["operation_id"], guid, 8, 8), projected
+                assert isinstance(projected["clip"], str) and projected["clip"].startswith("/Game/"), projected
+                assert not applications, "The worker bootstrapped a second time on the retained save"
+                checked = await watch(INVENTORY_STEPS[3], **identity, operation=event["operation_id"])
+                assert (checked["no_save_writes"], checked["reserve_guid"], checked["reserve"]) == (True, reserve, 8), checked
+                assert save_fingerprint(title.profile) == save_before, "Reconnect inventory or reload wrote a guest save"
+                return {"stock_equipment": actor, "stock_reload": stock, "canonical_reload": canonical,
+                        "guest_reload": projected, "old_pawn_refusal": stale_refusal, "same_save_retained": True,
+                        "no_guest_save_writes": True}
+        except Exception:
+            events = client.control._event_tail(64)
+            progress["inventory_diagnostic"] = {"identity": identity, "applications": len(applications),
+                "inventory_event": next((entry for entry in reversed(events) if entry["event"] in (
+                    INVENTORY_EVENT, "native_guest_inventory_bootstrap_unavailable")), None),
+                "equipment": (bridge.snapshot() or {}).get("native_guest_equipment_selection")}
+            raise
+        finally:
+            bridge.project_guest_inventory = original
+
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
         try:
@@ -425,13 +588,18 @@ async def verify(title, progress):
                  "world_start": start, "packets": list(packets), "relay_port": client.transport.address[1],
                  "stock_port": client.transport.unreal_local_port}
         await watch(label, **proof)
-        reload = ((reload_stock_workflow, (client, frame, scope, local)) if full_reload and label == "second"
-                  else (project_reload, (client.bridge, frame, label, local)))
-        for check, verify, args in (
+        checks = [
             ("clock", project_clock, (client.bridge, frame, scope, client.zone_epoch, local, label)),
             ("health", project_health, (client, scope, label, OBSERVATORY, local)),
-            ("reload", *reload),
-        ):
+        ]
+        if inventory_bootstrap:
+            if label in ("initial", "rejoin"):
+                checks.append(("inventory", verify_inventory, (client, scope, label, OBSERVATORY, local)))
+        elif full_reload and label == "second":
+            checks.append(("reload", reload_stock_workflow, (client, frame, scope, local)))
+        else:
+            checks.append(("reload", project_reload, (client.bridge, frame, label, local)))
+        for check, verify, args in checks:
             try:
                 proof[check] = await verify(*args)
             except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
@@ -489,7 +657,7 @@ async def verify(title, progress):
                 transport = await link.start_client(game_pid=engine.pid)
                 client = service.Client(control, transport, invite, engine.bridge,
                                         allowed_maps=frozenset({OBSERVATORY}),
-                                        guest_primary_input=full_reload and label == "second")
+                                        guest_primary_input=inventory_bootstrap or full_reload and label == "second")
                 await client.connect(queue=True)
                 evidence[label] = await visit(client, scope, label)
                 if index == 0:

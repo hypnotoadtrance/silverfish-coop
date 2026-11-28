@@ -38,7 +38,7 @@ from .native_pickup import NativePickup, STAGED_SHOPS
 from . import native_guest_drop, native_guest_drop_projection, native_guest_drop_record
 from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
-from . import native_guest_ui, native_wallet, native_inventory_grant
+from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -109,7 +109,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         native_inventory.TAKE_AMMO, native_inventory.SORT,
                         native_inventory.STORE_EQUIPMENT, native_inventory.UNEQUIP,
                         native_stash.LIST, native_stash.MOVE,
-                        native_guest_ui.ACTION, native_wallet.REPORT, native_inventory_grant.REPORT,
+                        native_guest_ui.ACTION, native_guest_inventory.ACTION, native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
                         native_stock_door.ACTION, *native_stock_door.PRY_ACTIONS.values(), *native_stock_switch.ACTIONS,
@@ -412,6 +412,7 @@ class Host:
         self.guest_wallet_receipts = {}
         self.cooked_meal_outcomes = self.zone_epoch, {}
         self.guest_inventory_grants = {}
+        self.guest_inventory_snapshots = native_guest_inventory.HostSnapshots()
         self.guest_pickup_revisions = {}
         self.transitioning = False
         self.stock_photo_in_progress = False
@@ -2566,6 +2567,9 @@ class Host:
                 result = await native_flare.perform(self, bridge, character, target, request["operation_id"])
             elif action == native_guest_ui.ACTION:
                 result = await native_guest_ui.capture(self, bridge, character, target)
+            elif action == native_guest_inventory.ACTION:
+                result = await self.guest_inventory_snapshots.read(
+                    self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_wallet.REPORT:
                 result = await native_wallet.settle(self, bridge, character, target, request["operation_id"])
             elif action == native_inventory_grant.REPORT:
@@ -4648,6 +4652,8 @@ class Host:
                     await native_loot.restore_key_unlocks(self, bridge)
                 except (OSError, ValueError, RuntimeError) as error:
                     self.control.event("native_loot_key_restore_unavailable", reason=str(error))
+            if self.guest_inventory_snapshots.transfers:
+                self.guest_inventory_snapshots.expire()
             await self.service_guest_native_batch(bridge)
             if not self.stopping:
                 if not self.transitioning:
@@ -5608,6 +5614,7 @@ class Client:
         self.last_stock_inventory_action = 0
         self.stock_inventory_job = None
         self.guest_ui = native_guest_ui.GuestView()
+        self.guest_inventory_bootstrap = native_guest_inventory.GuestBootstrap()
         self.guest_wallet = native_wallet.GuestWallet()
         self.guest_grants = native_inventory_grant.GuestGrants()
         self.crate_intents = native_loot.OpenIntents()
@@ -7382,7 +7389,8 @@ class Client:
         area = game.get("map")
         if (not self.stopping and self.transport.connected and game.get("state") == "connected"
                 and not self.needs_travel and not self.server_transitioning and area == self.expected_zone
-                and self.host_session and self.zone_epoch and pawn):
+                and self.host_session and self.zone_epoch and pawn
+                and (game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True or self.guest_inventory_bootstrap.ready(self))):
             return self.host_session, self.zone_epoch, area, pawn
         return None
 
@@ -7909,6 +7917,7 @@ class Client:
                         await task
             await self.cancel_gameplay_snapshot()
             await self.cancel_stock_inventory()
+            await self.guest_inventory_bootstrap.close()
             await self.cooked_meals.close()
             await self.guest_ui.close()
             await self.guest_wallet.close()
@@ -7960,6 +7969,8 @@ class Client:
                     self.next_retry = time.monotonic() + self.auto_delay
             active = (self.transport.connected and self.last_game.get("state") == "connected"
                       and not self.needs_travel and not self.server_transitioning)
+            await self.guest_inventory_bootstrap.sync(self)
+            inventory_ready = self.guest_inventory_bootstrap.ready(self)
             if self.bridge.local_bridge is not None:
                 self.world_loot_wake.set()
             else:
@@ -7986,7 +7997,7 @@ class Client:
                     break
             # The held-item report or shot can already refer to a newly moved slot.
             if not await self.poll_stock_inventory(active, previews_only=True):
-                await native_guest_weapon.service_equipment_selection(self, active)
+                await native_guest_weapon.service_equipment_selection(self, active and inventory_ready)
             if self.mindcore_carry:
                 await self.mindcore_carry.poll(active)
             self.prop_carry.poll(active)

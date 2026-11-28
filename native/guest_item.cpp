@@ -40,6 +40,8 @@
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
@@ -340,7 +342,7 @@ namespace
         return matched;
     }
 
-    std::string_view resolve_owner(Context& context, std::int64_t pawn_address, std::int64_t save_address)
+    std::string_view bind_detached_owner(Context& context, Unreal::UObject* pawn, const Unreal::UObject* expected_save)
     {
         auto* pawn_class = find<Unreal::UClass>(pawn_path);
         auto* save_class = find<Unreal::UClass>(save_path);
@@ -350,16 +352,12 @@ namespace
         if (!pawn_class || !save_class || !instance_class || !controller_class || !connection_class)
             return "stock_guest_weapon_class_unavailable";
 
-        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
-            if (reinterpret_cast<std::uintptr_t>(candidate) != static_cast<std::uintptr_t>(pawn_address))
-                return RC::LoopAction::Continue;
-            if (candidate->GetClassPrivate() == pawn_class && authority(candidate)) context.pawn = candidate;
-            return RC::LoopAction::Break;
-        });
-        if (!context.pawn) return "authoritative_guest_pawn_required";
+        if (!live(pawn) || pawn->GetClassPrivate() != pawn_class || !authority(pawn))
+            return "authoritative_guest_pawn_required";
+        context.pawn = pawn;
         context.save = object(context.pawn, STR("Save"));
         if (!live(context.save) || context.save->GetClassPrivate() != save_class ||
-            reinterpret_cast<std::uintptr_t>(context.save) != static_cast<std::uintptr_t>(save_address))
+            context.save != expected_save)
             return "detached_guest_save_required";
 
         context.world = static_cast<Unreal::AActor*>(context.pawn)->GetWorld();
@@ -373,6 +371,19 @@ namespace
             !live(context.connection) || !context.connection->IsA(connection_class) || !ownership_current(context))
             return "authenticated_guest_detached_save_required";
         return {};
+    }
+
+    std::string_view resolve_owner(Context& context, std::int64_t pawn_address, std::int64_t save_address)
+    {
+        Unreal::UObject* pawn{};
+        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
+            if (reinterpret_cast<std::uintptr_t>(candidate) != static_cast<std::uintptr_t>(pawn_address))
+                return RC::LoopAction::Continue;
+            pawn = candidate;
+            return RC::LoopAction::Break;
+        });
+        const auto* expected_save = reinterpret_cast<const Unreal::UObject*>(static_cast<std::uintptr_t>(save_address));
+        return bind_detached_owner(context, pawn, expected_save);
     }
 
     unsigned contact_number(std::string_view name)
@@ -3318,6 +3329,110 @@ namespace
         return encoded;
     }
 
+    constexpr int max_bootstrap_equipment = 64;
+    constexpr std::array<std::string_view, 4> bootstrap_stores{"backpack", "equipment", "armor", "helmet"};
+    thread_local Unreal::FWeakObjectPtr bootstrapped_inventory;
+
+    bool inventory_row_text(std::string_view text)
+    {
+        return text.size() <= max_inventory_item_text && text.starts_with('(') && text.ends_with(')') &&
+            std::ranges::none_of(text, [](unsigned char value) { return value < ' ' || value == 127; });
+    }
+
+    template <std::size_t count>
+    bool inventory_fields(std::string_view line, std::array<std::string_view, count>& fields)
+    {
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            const auto separator = line.find('\t');
+            if ((separator == line.npos) != (index == count - 1)) return false;
+            fields[index] = line.substr(0, separator);
+            if (fields[index].empty()) return false;
+            if (separator != line.npos) line.remove_prefix(separator + 1);
+        }
+        return true;
+    }
+
+    bool inventory_integer(std::string_view text, int& value)
+    {
+        const auto* end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    }
+
+    Unreal::UClass* load_inventory_class(std::string_view name, Unreal::UClass* base)
+    {
+        if (!base || !silverfish::content_paths::item_class(name, 512)) return nullptr;
+        const auto path = RC::to_wstring(name);
+        auto* type = find<Unreal::UClass>(path.c_str());
+        if (!type)
+        {
+            auto* object = Unreal::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+            auto* registry_type = find<Unreal::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl"));
+            auto* default_registry = find<Unreal::UObject>(STR("/Script/AssetRegistry.Default__AssetRegistryImpl"));
+            constexpr auto destroying = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+            if (!object || !registry_type || object->GetClassPrivate() != registry_type ||
+                (!live(object) && !(object == default_registry && !object->IsUnreachable() &&
+                    object->HasAnyFlags(Unreal::RF_ClassDefaultObject) && !object->HasAnyFlags(destroying)))) return nullptr;
+            auto* registry = static_cast<Unreal::UAssetRegistry*>(object);
+            auto asset = registry->GetAssetByObjectPath(Unreal::FName{path.c_str(), Unreal::FNAME_Add});
+            if (asset.PackageName().IsNone())
+            {
+                const auto blueprint = path.substr(0, path.size() - 2);
+                asset = registry->GetAssetByObjectPath(Unreal::FName{blueprint.c_str(), Unreal::FNAME_Add});
+            }
+            if (asset.PackageName().IsNone()) return nullptr;
+            Unreal::UAssetRegistryHelpers::GetAsset(asset);
+            type = find<Unreal::UClass>(path.c_str());
+        }
+        return live(type) && type != base && type->IsChildOf(base) && type->GetPathName() == path ? type : nullptr;
+    }
+
+    bool import_bootstrap_row(const Context& context, const Inventory& inventory,
+        void* row, const Guid& guid, Unreal::UClass* type, std::string_view encoded)
+    {
+        if (!inventory_row_text(encoded)) return false;
+        auto* row_type = inventory.type->GetStruct().Get();
+        auto* payload = field<Unreal::FStructProperty>(row_type, payload_name);
+        auto* weight = field<Unreal::FDoubleProperty>(row_type, weight_name);
+        if (!payload || !weight ||
+            payload->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/StructUtils.InstancedStruct"))) return false;
+        std::wstring text;
+        try
+        {
+            text = RC::to_wstring(encoded);
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+        const auto* tail = inventory.type->ImportText_Direct(text.c_str(), row, context.save, Unreal::PPF_Delimited, nullptr);
+        const auto mass = weight->GetPropertyValueInContainer(row);
+        return tail == text.data() + text.size() && inventory.row_class(row) == type && inventory.identity(row) == guid &&
+            std::isfinite(mass) && mass >= 0 && inventory.ammo->GetPropertyValueInContainer(row) >= -1 &&
+            inventory_item_text(context, inventory, row) == encoded;
+    }
+
+    bool bind_hydrated_inventory_owner(Context& context, Unreal::UObject* pawn, Unreal::UObject* save)
+    {
+        if (!silverfish::native_guest_item::inventory_bootstrap_ready(save) || !live(pawn) ||
+            pawn->GetClassPrivate() != find<Unreal::UClass>(pawn_path) || !live(save) || object(pawn, STR("Save")) != save)
+            return false;
+        context.pawn = pawn;
+        context.save = save;
+        context.world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
+        context.instance = object(context.world, STR("OwningGameInstance"));
+        namespace session = silverfish::session_observation;
+        const auto map = session::world_package(context.world);
+        const auto snapshot = session::observe(context.world, session::Seat::guest, map, false);
+        const auto visit = snapshot ? silverfish::native_guest_join::ordinary_visit(*snapshot) : std::nullopt;
+        if (!visit || visit->save != save || snapshot->pawns.front().actor != pawn ||
+            object(context.instance, STR("SaveSlot_Ref")) != save) return false;
+        context.controller = snapshot->controller;
+        context.connection = snapshot->server_connection;
+        return true;
+    }
+
     template <bool local>
     int export_inventory_item(const Lua& lua)
     {
@@ -5012,6 +5127,301 @@ std::optional<silverfish::native_guest_item::EquipmentSelection> silverfish::nat
         local_selection.sequence, std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]), actor};
 }
 
+silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_guest_item::capture_inventory_bootstrap(
+    Unreal::UObject* pawn, Unreal::UObject* expected_detached_save)
+{
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !expected_detached_save)
+        return {{}, "guest_inventory_bootstrap_host_owner"};
+    Context context;
+    if (!bind_detached_owner(context, pawn, expected_detached_save).empty())
+        return {{}, "guest_inventory_bootstrap_host_owner"};
+    Inventory inventory;
+    if (!bind_inventory(context, inventory).empty()) return {{}, "guest_inventory_bootstrap_schema"};
+    Unreal::FScriptArrayHelper backpack(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(context.save));
+    Unreal::FScriptArrayHelper equipment(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
+    const int selected = inventory.selected->GetPropertyValueInContainer(context.save);
+    if (backpack.Num() > max_inventory || equipment.Num() < quick_slots || equipment.Num() > max_bootstrap_equipment ||
+        selected < -1 || selected >= equipment.Num())
+        return {{}, "guest_inventory_bootstrap_layout"};
+    std::set<Guid> identities;
+    std::string rows;
+    auto* base = inventory.item_class->GetMetaClass().Get();
+    const auto append = [&](std::size_t store, int index, const void* row) {
+        const auto guid = inventory.identity(row);
+        auto* type = Unreal::Cast<Unreal::UClass>(inventory.row_class(row));
+        if (!type) return !inventory.row_class(row) && guid == Guid{};
+        if (!live(type) || !base || type == base || !type->IsChildOf(base) || guid == Guid{} ||
+            !identities.insert(guid).second) return false;
+        const auto name = RC::to_utf8_string(type->GetPathName());
+        const auto text = inventory_item_text(context, inventory, row);
+        if (!silverfish::content_paths::item_class(std::string_view{name}, 512) || !inventory_row_text(text)) return false;
+        auto line = std::format("item\t{}\t{}\t{:08X}{:08X}{:08X}{:08X}\t{}\t{}\n",
+            bootstrap_stores[store], index, guid[0], guid[1], guid[2], guid[3], name, text);
+        if (line.size() + rows.size() > inventory_bootstrap_max_bytes) return false;
+        rows.append(line);
+        return true;
+    };
+    for (int index = 0; index < backpack.Num(); ++index)
+        if (!append(0, index, backpack.GetRawPtr(index))) return {{}, "guest_inventory_bootstrap_backpack_row"};
+    for (int index = 0; index < equipment.Num(); ++index)
+        if (!append(1, index, equipment.GetRawPtr(index))) return {{}, "guest_inventory_bootstrap_equipment_row"};
+    if (!append(2, 0, inventory.armor->ContainerPtrToValuePtr<void>(context.save)) ||
+        !append(3, 0, inventory.helmet->ContainerPtrToValuePtr<void>(context.save)))
+        return {{}, "guest_inventory_bootstrap_worn_row"};
+    if (!ownership_current(context)) return {{}, "guest_inventory_bootstrap_host_owner"};
+    const auto header = std::format("inventory-layout\t{}\t{}\t{}\t{}\n", backpack.Num(), equipment.Num(), selected, identities.size());
+    if (header.size() + rows.size() > inventory_bootstrap_max_bytes) return {{}, "guest_inventory_bootstrap_bounds"};
+    rows.insert(0, header);
+    return {std::move(rows), {}};
+}
+
+bool silverfish::native_guest_item::inventory_bootstrap_ready(const Unreal::UObject* save)
+{
+    return Unreal::IsInGameThreadRaw() && save && bootstrapped_inventory.Get() == save;
+}
+
+std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
+    Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view body)
+{
+    constexpr std::string_view wrong_owner = "guest_inventory_bootstrap_guest_owner";
+    constexpr std::string_view bad_layout = "guest_inventory_bootstrap_layout";
+    constexpr std::string_view bad_row = "guest_inventory_bootstrap_item_row";
+    if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope))
+        return wrong_owner;
+    const auto seat = native_guest_join::clock_seat(world, visit.visit, visit.map);
+    if (!seat || RC::to_utf8_string(seat->pawn->GetFullName()) != visit.pawn) return wrong_owner;
+    if (inventory_bootstrap_ready(seat->save)) return "guest_inventory_bootstrap_already_applied";
+    if (body.empty() || body.size() > inventory_bootstrap_max_bytes || !body.ends_with('\n'))
+        return "guest_inventory_bootstrap_bounds";
+
+    Context context;
+    context.world = world;
+    context.pawn = seat->pawn;
+    context.save = seat->save;
+    context.instance = object(world, STR("OwningGameInstance"));
+    context.controller = seat->controller;
+    if (!live(context.save) || context.save->GetClassPrivate() != find<Unreal::UClass>(save_path) ||
+        object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save)
+        return wrong_owner;
+    Inventory inventory;
+    if (!bind_inventory(context, inventory).empty()) return "guest_inventory_bootstrap_schema";
+    const std::array<Unreal::FProperty*, 4> stores{inventory.backpack, inventory.equipment, inventory.armor, inventory.helmet};
+    auto* defaults = context.save->GetClassPrivate()->GetClassDefaultObject().Get();
+    if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject)) return "guest_inventory_bootstrap_schema";
+    const auto empty = [&](const void* row) {
+        return !inventory.row_class(row) && inventory.identity(row) == Guid{};
+    };
+    const auto seed_inventory = [&] {
+        if (live(object(context.pawn, STR("EquipedItem")))) return false;
+        for (auto* property : {inventory.backpack, inventory.equipment})
+        {
+            if (property->Identical_InContainer(context.save, defaults)) continue;
+            Unreal::FScriptArrayHelper current(property, property->ContainerPtrToValuePtr<void>(context.save));
+            if (current.Num() > max_inventory) return false;
+            for (int index = 0; index < current.Num(); ++index)
+                if (!empty(current.GetRawPtr(index))) return false;
+        }
+        return (empty(inventory.armor->ContainerPtrToValuePtr<void>(context.save)) ||
+                inventory.armor->Identical_InContainer(context.save, defaults)) &&
+               (empty(inventory.helmet->ContainerPtrToValuePtr<void>(context.save)) ||
+                inventory.helmet->Identical_InContainer(context.save, defaults));
+    };
+    if (!seed_inventory()) return "guest_inventory_bootstrap_local_inventory_changed";
+
+    const auto line = [&]() -> std::string_view {
+        const auto end = body.find('\n');
+        if (end == body.npos) return {};
+        const auto row = body.substr(0, end);
+        body.remove_prefix(end + 1);
+        return row;
+    };
+    std::array<std::string_view, 5> layout;
+    std::array<int, 4> sizes{0, 0, 1, 1};
+    int selected{}, populated{};
+    if (!inventory_fields(line(), layout) || layout[0] != "inventory-layout" ||
+        !inventory_integer(layout[1], sizes[0]) || sizes[0] < 0 || sizes[0] > max_inventory ||
+        !inventory_integer(layout[2], sizes[1]) || sizes[1] < quick_slots || sizes[1] > max_bootstrap_equipment ||
+        !inventory_integer(layout[3], selected) || selected < -1 || selected >= sizes[1] ||
+        !inventory_integer(layout[4], populated) || populated < 0 || populated > sizes[0] + sizes[1] + 2)
+        return bad_layout;
+
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    std::array<Value, 4> staged;
+    for (std::size_t store = 0; store < stores.size(); ++store)
+    {
+        auto* property = stores[store];
+        staged[store] = Value(property->AllocateAndInitializeValue(), {property});
+        if (!staged[store]) return "guest_inventory_bootstrap_staging";
+    }
+    Unreal::FScriptArrayHelper backpack(inventory.backpack, staged[0].get());
+    Unreal::FScriptArrayHelper equipment(inventory.equipment, staged[1].get());
+    if (sizes[0] > 0) backpack.AddValues(sizes[0]);
+    equipment.AddValues(sizes[1]);
+    if (backpack.Num() != sizes[0] || equipment.Num() != sizes[1]) return "guest_inventory_bootstrap_staging";
+
+    auto* base = inventory.item_class->GetMetaClass().Get();
+    std::set<Guid> identities;
+    const Unreal::FWeakObjectPtr saved{context.save}, pawn_ref{context.pawn};
+    for (int index = 0; index < populated; ++index)
+    {
+        std::array<std::string_view, 6> fields;
+        if (!inventory_fields(line(), fields) || fields[0] != "item") return bad_row;
+        const auto store = static_cast<std::size_t>(std::ranges::find(bootstrap_stores, fields[1]) - bootstrap_stores.begin());
+        int slot{};
+        Guid guid{};
+        if (store >= sizes.size() || !inventory_integer(fields[2], slot) || slot < 0 || slot >= sizes[store] ||
+            !parse_guid(fields[3], guid) || !identities.insert(guid).second) return bad_row;
+        void* item = store == 0 ? backpack.GetRawPtr(slot) : store == 1 ? equipment.GetRawPtr(slot) : staged[store].get();
+        if (!empty(item)) return bad_row;
+        auto* type = load_inventory_class(fields[4], base);
+        if (!type) return "guest_inventory_bootstrap_item_class";
+        if (saved.Get() != context.save || pawn_ref.Get() != context.pawn) return wrong_owner;
+        if (!import_bootstrap_row(context, inventory, item, guid, type, fields[5])) return bad_row;
+    }
+    if (!body.empty()) return bad_layout;
+    if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope) ||
+        saved.Get() != context.save || pawn_ref.Get() != context.pawn || object(context.controller, STR("Pawn")) != context.pawn ||
+        object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save)
+        return wrong_owner;
+    if (!seed_inventory()) return "guest_inventory_bootstrap_local_inventory_changed";
+
+    std::array<Value, 4> previous;
+    for (std::size_t store = 0; store < stores.size(); ++store)
+    {
+        auto* property = stores[store];
+        previous[store] = Value(property->AllocateAndInitializeValue(), {property});
+        if (!previous[store]) return "guest_inventory_bootstrap_staging";
+        property->CopyCompleteValue(previous[store].get(), property->ContainerPtrToValuePtr<void>(context.save));
+    }
+    const auto old_selection = inventory.selected->GetPropertyValueInContainer(context.save);
+    for (std::size_t store = 0; store < stores.size(); ++store)
+        stores[store]->CopyCompleteValue(stores[store]->ContainerPtrToValuePtr<void>(context.save), staged[store].get());
+    inventory.selected->SetPropertyValueInContainer(context.save, selected);
+
+    bool verified = inventory.selected->GetPropertyValueInContainer(context.save) == selected;
+    for (std::size_t store = 0; store < stores.size(); ++store)
+        verified = verified && stores[store]->Identical(stores[store]->ContainerPtrToValuePtr<void>(context.save), staged[store].get());
+    if (!verified)
+    {
+        for (std::size_t store = 0; store < stores.size(); ++store)
+            stores[store]->CopyCompleteValue(stores[store]->ContainerPtrToValuePtr<void>(context.save), previous[store].get());
+        inventory.selected->SetPropertyValueInContainer(context.save, old_selection);
+        return "guest_inventory_bootstrap_readback";
+    }
+    bootstrapped_inventory = saved;
+    return {};
+}
+
+std::string_view silverfish::native_guest_item::restore_inventory_selection(Unreal::UObject* pawn, Unreal::UObject* save)
+{
+    constexpr std::string_view wrong_owner = "guest_inventory_selection_owner";
+    constexpr std::string_view bad_slot = "guest_inventory_selection_slot";
+    Context context;
+    if (!bind_hydrated_inventory_owner(context, pawn, save)) return wrong_owner;
+
+    Inventory item;
+    if (!bind_inventory(context, item).empty()) return "guest_inventory_selection_schema";
+    const auto selected = item.selected->GetPropertyValueInContainer(save);
+    Unreal::FScriptArrayHelper slots(item.equipment, item.equipment->ContainerPtrToValuePtr<void>(save));
+    if (selected < -1 || selected >= slots.Num()) return bad_slot;
+    if (selected == -1) return {};
+    auto* row = slots.GetRawPtr(selected);
+    auto* target = item.row_class(row);
+    if (!target) return item.identity(row) == Guid{} ? "" : bad_slot;
+    auto* base = find<Unreal::UClass>(equipment_base_path);
+    context.weapon = Unreal::Cast<Unreal::UClass>(target);
+    context.guid = item.identity(row);
+    if (selected >= quick_slots || !base || !live(context.weapon) || !context.weapon->IsChildOf(base) ||
+        context.guid == Guid{} || !locate(context, item).empty() || item.equipment_index != selected) return bad_slot;
+
+    if (auto* held = object(pawn, STR("EquipedItem")))
+        return equipped(context, item) == held ? "" : "guest_inventory_selection_already_held";
+    if (!ready_pawn(context)) return "guest_inventory_selection_not_ready";
+    EquipCall call;
+    if (!call.valid(pawn)) return "guest_inventory_selection_stock_equip_unavailable";
+    const Unreal::FWeakObjectPtr pawn_ref{pawn}, save_ref{save};
+    call.invoke(pawn, selected);
+
+    Inventory after;
+    if (pawn_ref.Get() != pawn || save_ref.Get() != save || object(pawn, STR("Save")) != save ||
+        object(context.instance, STR("SaveSlot_Ref")) != save) return wrong_owner;
+    if (!locate(context, after).empty() || after.equipment_index != selected || !equipped(context, after))
+        return "guest_inventory_selection_not_ready";
+    return {};
+}
+
+std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stats(Unreal::UObject* pawn, Unreal::UObject* save)
+{
+    constexpr std::string_view wrong_owner = "guest_inventory_bootstrap_stats_owner";
+    constexpr std::string_view bad_schema = "guest_inventory_bootstrap_stats_schema";
+    Context context;
+    if (!bind_hydrated_inventory_owner(context, pawn, save)) return wrong_owner;
+    Inventory inventory;
+    if (!bind_inventory(context, inventory).empty()) return bad_schema;
+    auto* defaults = pawn->GetClassPrivate()->GetClassDefaultObject().Get();
+    auto* head = field<Unreal::FStructProperty>(pawn, STR("Helm_Struct"));
+    auto* torso = field<Unreal::FStructProperty>(pawn, STR("Armor_Struct"));
+    auto* disguise = field<Unreal::FByteProperty>(pawn, STR("Disguise"));
+    auto* carry = field<Unreal::FDoubleProperty>(pawn, STR("Inventory_CarryWeight"));
+    if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) || !head || !torso || !disguise || !carry)
+        return bad_schema;
+
+    const bool helmet = inventory.row_class(inventory.helmet->ContainerPtrToValuePtr<void>(save)) != nullptr;
+    const bool armor = inventory.row_class(inventory.armor->ContainerPtrToValuePtr<void>(save)) != nullptr;
+    const bool update_disguise = armor || disguise->GetPropertyValueInContainer(pawn) != 0;
+    if (armor && object(pawn, STR("As Game Instance FP")) != context.instance)
+        return "guest_inventory_bootstrap_stats_not_ready";
+
+    struct Refresh
+    {
+        Unreal::UObject* owner;
+        const Unreal::TCHAR* path;
+        const Unreal::TCHAR* name;
+        bool needed;
+        Unreal::UFunction* function{};
+    };
+    std::array actions{
+        Refresh{context.instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:UpdateHelmet"),
+            STR("UpdateHelmet"), helmet || !head->Identical_InContainer(pawn, defaults)},
+        Refresh{context.instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:UpdateArmor"),
+            STR("UpdateArmor"), armor || !torso->Identical_InContainer(pawn, defaults)},
+        Refresh{pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Configure_Disguise"),
+            STR("Configure_Disguise"), update_disguise},
+        // Stock Calc_CarryWeight also recompiles passives and applies dynamic stats.
+        Refresh{context.instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"),
+            STR("Calc_CarryWeight"), true},
+    };
+    for (auto& action : actions)
+    {
+        if (!action.needed) continue;
+        auto* function = find<Unreal::UFunction>(action.path);
+        if (!function || action.owner->GetFunctionByNameInChain(Unreal::FName{action.name}) != function ||
+            function->GetOuterPrivate() != action.owner->GetClassPrivate() ||
+            function->GetNumParms() != 0 || function->GetParmsSize() != 0 || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return bad_schema;
+        action.function = function;
+    }
+    const Unreal::FWeakObjectPtr pawn_ref{pawn}, controller_ref{context.controller}, instance_ref{context.instance},
+        world_ref{context.world}, connection_ref{context.connection};
+    const auto still_current = [&] {
+        return inventory_bootstrap_ready(save) && pawn_ref.Get() == pawn && controller_ref.Get() == context.controller &&
+            instance_ref.Get() == context.instance && world_ref.Get() == context.world && connection_ref.Get() == context.connection &&
+            static_cast<Unreal::AActor*>(pawn)->GetWorld() == context.world &&
+            object(pawn, STR("Controller")) == context.controller && object(context.controller, STR("Pawn")) == pawn &&
+            object(object(context.world, STR("NetDriver")), STR("ServerConnection")) == context.connection &&
+            object(context.world, STR("OwningGameInstance")) == context.instance &&
+            object(pawn, STR("Save")) == save && object(context.instance, STR("SaveSlot_Ref")) == save;
+    };
+    for (const auto& action : actions)
+    {
+        if (!action.function) continue;
+        action.owner->ProcessEvent(action.function, nullptr);
+        if (!still_current()) return wrong_owner;
+    }
+    const auto weight = carry->GetPropertyValueInContainer(pawn);
+    return std::isfinite(weight) && weight >= 0.0 ? "" : "guest_inventory_bootstrap_stats_readback";
+}
+
 std::string_view silverfish::native_guest_item::prepare_reload_fixture(
     Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid)
 {
@@ -5501,6 +5911,7 @@ void silverfish::native_guest_item::shutdown()
     if (tap_birth_hook != Hook::ERROR_ID) Hook::UnregisterCallback(tap_birth_hook);
     tap_birth_hook = Hook::ERROR_ID;
     local_selection = {};
+    bootstrapped_inventory = Unreal::FWeakObjectPtr{};
     projected_reload = {};
     for (auto& callback : flare_hooks)
     {

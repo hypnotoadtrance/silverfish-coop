@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -41,6 +42,29 @@ namespace silverfish::native_guest_item
     // alive for this game-thread read. The receiver is borrowed.
     std::optional<EquipmentSelection> observe_local_equipment_selection(RC::Unreal::UObject* pawn,
         const RC::Unreal::UObject* expected_save);
+
+    struct InventoryBootstrapCapture
+    {
+        std::string body;
+        std::string_view reason;
+    };
+    inline constexpr std::size_t inventory_bootstrap_max_bytes = 36 * 1024 * 1024;
+
+    struct InventoryBootstrapVisit
+    {
+        std::string_view session, visit, map, scope, pawn;
+    };
+
+    // The host caller supplies the authenticated guest pawn and detached save.
+    InventoryBootstrapCapture capture_inventory_bootstrap(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* expected_detached_save);
+    // Empty status means the complete private inventory was verified.
+    std::string_view apply_inventory_bootstrap(RC::Unreal::UWorld* world,
+        const InventoryBootstrapVisit& visit, std::string_view body);
+    bool inventory_bootstrap_ready(const RC::Unreal::UObject* save);
+    // Restore the selected stock item only for an already hydrated local save.
+    std::string_view restore_inventory_selection(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    std::string_view refresh_inventory_bootstrap_stats(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
 
     struct ReloadAmmoDebit
     {

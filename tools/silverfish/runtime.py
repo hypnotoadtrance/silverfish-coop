@@ -122,6 +122,10 @@ _NATIVE_RESIDENT_ACTIONS = {
 }
 GUEST_UI_PROJECTION_BYTES = "native_guest_ui_projection_reply_bytes"
 GUEST_UI_MAX_BYTES = 20_000
+GUEST_INVENTORY_BOOTSTRAP_MAX_BYTES = 36 * 1024 * 1024
+_GUEST_INVENTORY_CAPTURE = "native-guest-inventory-bootstrap-capture"
+_GUEST_INVENTORY_APPLY = "native-guest-inventory-bootstrap-apply"
+_GUEST_INVENTORY_REPLY = "native-guest-inventory-bootstrap-reply"
 GUEST_HEALTH_PROJECT = "native-guest-health-project"
 GUEST_HEALTH_REPLY = "native-guest-health-reply"
 GUEST_HEALTH_PROJECTED = "stock co-op guest health projected"
@@ -4484,6 +4488,51 @@ class Bridge:
         if ack["result"] != "accepted":
             raise RuntimeError(ack["message"] or f"The game declined the {action} command")
         return status
+
+    async def _guest_inventory_bootstrap(self, action, session, epoch, area, scope, pawn, revision="-", body=b""):
+        if (self.local_bridge is None or not all(isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token)
+                                                 for token in (session, epoch, scope))
+                or not valid_campaign_package(area) or not isinstance(pawn, str)
+                or not pawn.startswith(f"Player_FP_C {area}.") or len(pawn.encode("utf-8")) > 512
+                or any(separator in pawn for separator in ("\t", "\r", "\n", "\0"))):
+            raise RuntimeError("The native guest inventory requires the exact in-memory visit and stock pawn")
+        nonce = uuid.uuid4().hex
+        identity = (nonce, action, session, epoch, area, scope, pawn)
+        capture = action == _GUEST_INVENTORY_CAPTURE
+        request = identity if capture else (*identity, revision)
+        reply = await self.local_bridge.command(("\t".join(request) + "\n").encode("utf-8") + body, 4)
+        header, separator, contents = reply.partition("\n")
+        fields = header.split("\t")
+        if (not separator or len(fields) != 12 or tuple(fields[:10]) != (_GUEST_INVENTORY_REPLY, "1", *identity, revision)):
+            raise RuntimeError("The native guest inventory receipt did not match the request")
+        state, reason = fields[10:]
+        if state == "error" and not contents:
+            raise RuntimeError(reason)
+        if capture and state == "captured" and reason == "-":
+            data = contents.encode("utf-8")
+            if (data.startswith(b"inventory-layout\t") and data.endswith(b"\n")
+                    and len(data) <= GUEST_INVENTORY_BOOTSTRAP_MAX_BYTES):
+                return data
+        if not capture and not contents and (state, reason) in (
+            ("applied", "-"), ("already_applied", "guest_inventory_bootstrap_already_applied")
+        ):
+            return {"scope": scope, "session": session, "epoch": epoch, "map": area,
+                    "pawn": pawn, "revision": int(revision), "state": state}
+        raise RuntimeError("The native guest inventory receipt was incomplete")
+
+    async def capture_guest_inventory(self, session: str, epoch: str, area: str,
+                                      character: str, host_pawn: str) -> bytes:
+        return await self._guest_inventory_bootstrap(
+            _GUEST_INVENTORY_CAPTURE, session, epoch, area, uuid.UUID(character).hex, host_pawn)
+
+    async def project_guest_inventory(self, session: str, epoch: str, area: str, scope: str, pawn: str,
+                                      revision: int, body: bytes) -> dict:
+        if (type(revision) is not int or not 0 < revision < 2**53 or not isinstance(body, bytes)
+                or not 0 < len(body) <= GUEST_INVENTORY_BOOTSTRAP_MAX_BYTES
+                or not body.startswith(b"inventory-layout\t") or not body.endswith(b"\n")):
+            raise ValueError("The native guest inventory has invalid bounds")
+        return await self._guest_inventory_bootstrap(_GUEST_INVENTORY_APPLY, session, epoch, area,
+                                                     scope, pawn, str(revision), body)
 
     async def guest_ui_command(self, target: str, *, payload: bytes | None = None,
                                layout_sequence: str | None = None, refresh_epoch: str | None = None,

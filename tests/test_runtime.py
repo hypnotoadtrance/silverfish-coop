@@ -182,6 +182,39 @@ class BridgeWalkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inventory_bootstrap_keeps_the_typed_body_and_exact_visit(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        session, epoch, scope = "1" * 32, "2" * 32, "3" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_42"
+        body = "inventory-layout\t1\t8\t0\t1\nitem\tbackpack\t0\tname with café\n".encode()
+
+        async def reply(payload, _timeout):
+            header, _, uploaded = payload.partition(b"\n")
+            request = header.decode().split("\t")
+            nonce, action, *identity = request
+            self.assertEqual(identity[:5], [session, epoch, OBSERVATORY, scope, pawn])
+            capture = action == runtime._GUEST_INVENTORY_CAPTURE
+            self.assertEqual(uploaded, b"" if capture else body)
+            if foreign_pawn:
+                identity[4] += "_old"
+            response = [runtime._GUEST_INVENTORY_REPLY, "1", nonce, action, *identity[:5],
+                        "-" if capture else identity[5], "captured" if capture else outcome, reason]
+            return "\t".join(response) + "\n" + (body.decode() if capture else "")
+
+        bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply))
+        foreign_pawn, outcome, reason = False, "applied", "-"
+        self.assertEqual(await bridge.capture_guest_inventory(session, epoch, OBSERVATORY,
+                                                               str(uuid.UUID(scope)), pawn), body)
+        result = await bridge.project_guest_inventory(session, epoch, OBSERVATORY, scope, pawn, 2, body)
+        self.assertEqual(result, {"session": session, "epoch": epoch, "map": OBSERVATORY, "scope": scope,
+                                  "pawn": pawn, "revision": 2, "state": "applied"})
+        outcome, reason = "already_applied", "guest_inventory_bootstrap_already_applied"
+        duplicate = await bridge.project_guest_inventory(session, epoch, OBSERVATORY, scope, pawn, 2, body)
+        self.assertEqual(duplicate["state"], "already_applied")
+        foreign_pawn = True
+        with self.assertRaisesRegex(RuntimeError, "did not match"):
+            await bridge.project_guest_inventory(session, epoch, OBSERVATORY, scope, pawn, 2, body)
+
     async def test_title_cleanup_recovers_only_the_exact_acknowledgement_without_resubmitting(self):
         bridge = runtime.Bridge(Path("unused"), Mock(poll=Mock(return_value=None)))
         area = runtime.native_title_entry.MAP

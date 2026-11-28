@@ -408,11 +408,13 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
                 client = self.guest(AsyncMock(side_effect=request))
                 client.invite["character_id"] = str(character)
-                client.transport.connected = True
+                client.transport.connected = client.transport.game_access = True
                 client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
                 client.last_game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": pawn}},
+                                    "save_scope": character.hex,
                                     runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "native_guest_reload_intent": edge,
                                     "native_guest_equipment_selection": dict(edge, sequence=1)}
+                client.guest_inventory_bootstrap.hydrated = session, str(character)
                 client.gameplay = {"native_equipped_weapon": {"guid": guid, "kind": "rusty-pistol"}}
                 client.bridge.input_namespace = uuid.NAMESPACE_OID
                 operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{pawn}:reload:3").hex
