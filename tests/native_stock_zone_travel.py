@@ -102,7 +102,8 @@ def quick_slot_match(identity, row):
 def quick_slot_row(reply, guid, selected=True):
     tag, identity, index, selection, actor = reply.decode("ascii").split("\t")
     assert (tag, identity, index) == ("quick-slot", guid, "1"), reply
-    assert (selection == index) == selected and actor.startswith("Wep_RustyPistol_C ") == selected, reply
+    if selected is not None:
+        assert (selection == index) == selected and actor.startswith("Wep_RustyPistol_C ") == selected, reply
     return {"guid": guid, "slot": int(index), "selected": int(selection), "actor": actor}
 
 
@@ -237,11 +238,16 @@ async def prove_guest_quick_slot(shared, fixture, client, identity):
     expected = await message(shared / "b-stock-quick-slot-stage.json", lambda row: quick_slot_match(identity, row), timeout=12)
     guid = expected["guid"]
     quick_slot_row(await fixture.action(15, guid), guid, selected=False)
+    source = "sidearm_input"
     if os.environ.get(STOCK_INVENTORY_FLAG) == "1":
         await prove_guest_inventory(shared, fixture, client, identity, guid)
-    pressed = await fixture.action(16, guid)
-    assert pressed == b"stock_sidearm_started", pressed
-    local = await observe_guest_sidearm(fixture, client, identity, guid)
+        current = quick_slot_row(await fixture.action(17, guid), guid, selected=None)
+        if current["selected"] == 1 and current["actor"].startswith("Wep_RustyPistol_C "):
+            source = "stock_inventory_selection"
+    if source == "sidearm_input":
+        pressed = await fixture.action(16, guid)
+        assert pressed == b"stock_sidearm_started", pressed
+    local = {**await observe_guest_sidearm(fixture, client, identity, guid), "source": source}
 
     def settled():
         return next((entry for entry in worker_events(client.control)
