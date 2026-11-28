@@ -17,7 +17,6 @@
 #include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
-#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/NameTypes.hpp>
@@ -33,7 +32,6 @@ namespace
     using Address = std::uintptr_t;
 
     constexpr int max_guests = 4;
-    constexpr int max_effects = 256;
     constexpr double max_gap = 0.5;
     constexpr double max_step = 1.0 / 30.0;
     constexpr auto pawn_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
@@ -385,104 +383,26 @@ namespace
         return params.result;
     }
 
-    struct Passives
+    struct PassiveInputs
     {
-        U::FName regen{STR("RegenBoost"), U::FNAME_Find};
-        U::FName hunger{STR("Hunger"), U::FNAME_Find};
-        U::FName attuned{STR("AttunedMadness"), U::FNAME_Find};
-        int regen_count{}, hunger_count{};
-        bool attuned_present{};
+        std::int32_t regen_count{}, hunger_count{}, amplification{};
 
-        void add(const U::FName& name)
+        bool read(U::UObject* save)
         {
-            regen_count += name == regen;
-            hunger_count += name == hunger;
-            attuned_present |= name == attuned;
-        }
-
-        bool own_traits(U::UObject* save)
-        {
-            auto* type = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/PlayerCharacter_Struct.PlayerCharacter_Struct"));
-            auto* character = field<U::FStructProperty>(save, STR("Character"));
-            auto* effects = field<U::FArrayProperty>(type, STR("PermanentEffects_42_E298D351429CF6DCAE0911A4D1EEDB00"));
-            auto* name = effects ? U::CastField<U::FNameProperty>(effects->GetInner()) : nullptr;
-            if (!type || !character || character->GetStruct().Get() != type || !name ||
-                name->GetArrayDim() != 1 || name->GetOffset_Internal() != 0 || regen.IsNone() || hunger.IsNone() || attuned.IsNone())
-                return false;
-            U::FScriptArrayHelper permanent(effects, effects->ContainerPtrToValuePtr<void>(character->ContainerPtrToValuePtr<void>(save)));
-            if (permanent.Num() < 0 || permanent.Num() > max_effects) return false;
-            for (int i = 0; i < permanent.Num(); ++i) add(name->GetPropertyValue(permanent.GetRawPtr(i)));
-
-            auto* temporary = field<U::FMapProperty>(save, STR("PlayerTempEffects"));
-            auto* key = temporary ? U::CastField<U::FNameProperty>(temporary->GetKeyProp()) : nullptr;
-            auto* value = temporary ? U::CastField<U::FStructProperty>(temporary->GetValueProp()) : nullptr;
-            auto* timespan = find<U::UScriptStruct>(STR("/Script/CoreUObject.Timespan"));
-            if (!key || key->GetSize() != sizeof(U::FName) || key->GetOffset_Internal() != 0 ||
-                !value || !timespan || value->GetStruct().Get() != timespan) return false;
-            const auto layout = U::FScriptMap::GetScriptLayout(
-                key->GetSize(), key->GetMinAlignment(), value->GetSize(), value->GetMinAlignment());
-            if (value->GetOffset_Internal() != layout.ValueOffset) return false;
-            const auto* map = temporary->ContainerPtrToValuePtr<U::FScriptMap>(save);
-            const int extent = map->GetMaxIndex();
-            if (map->Num() < 0 || map->Num() > extent || extent > max_effects) return false;
-            for (int i = 0; i < extent; ++i)
-            {
-                if (!map->IsValidIndex(i)) continue;
-                const auto* entry = map->GetData(i, layout);
-                if (!entry) return false;
-                add(key->GetPropertyValue(entry));
-            }
-            return !attuned_present;
-        }
-
-        bool gear_has_no_relevant_effect(U::UObject* save) const
-        {
-            auto* type = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct"));
-            auto* base = find<U::UClass>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C"));
-            auto* cls = field<U::FClassProperty>(type, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
-            if (!type || !base || !cls || cls->GetMetaClass().Get() != base) return false;
-            const auto safe_row = [&](const void* row) {
-                auto* entry = cls->GetObjectPropertyValue(cls->ContainerPtrToValuePtr<void>(row));
-                if (!entry) return true;
-                auto* item = U::Cast<U::UClass>(entry);
-                if (!live(item) || !item->IsChildOf(base)) return false;
-                auto* defaults = item->GetClassDefaultObject().Get();
-                auto* property = field<U::FArrayProperty>(defaults, STR("PassiveEffects"));
-                auto* effect = property ? U::CastField<U::FStrProperty>(property->GetInner()) : nullptr;
-                if (!defaults || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) || defaults->GetClassPrivate() != item ||
-                    !effect || effect->GetArrayDim() != 1 || effect->GetOffset_Internal() != 0) return false;
-                U::FScriptArrayHelper names(property, property->ContainerPtrToValuePtr<void>(defaults));
-                if (names.Num() < 0 || names.Num() > max_effects) return false;
-                for (int i = 0; i < names.Num(); ++i)
-                {
-                    const auto& text = effect->GetPropertyValue(names.GetRawPtr(i));
-                    if (text.Len() < 0 || text.Len() > 256) return false;
-                    if (text.IsEmpty()) continue;
-                    const U::FName name{*text, U::FNAME_Find};
-                    if (name == regen || name == hunger || name == attuned) return false;
-                }
-                return true;
-            };
-            const auto exact_row = [&](U::FStructProperty* property) {
-                return property && property->GetStruct().Get() == type;
-            };
-            // Inspect all four stores. Refusing matching CDO effects even in dormant Backpack rows avoids
-            // assuming the stock backpack-category predicate for newly supported gear.
-            for (auto* part : {STR("PlayerBackpack"), STR("PlayerEquipment")})
-            {
-                auto* property = field<U::FArrayProperty>(save, part);
-                if (!property || !exact_row(U::CastField<U::FStructProperty>(property->GetInner()))) return false;
-                U::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(save));
-                if (rows.Num() < 0 || rows.Num() > 4096) return false;
-                for (int i = 0; i < rows.Num(); ++i) if (!safe_row(rows.GetRawPtr(i))) return false;
-            }
-            for (auto* part : {STR("PlayerArmor"), STR("PlayerHelmet")})
-            {
-                auto* property = field<U::FStructProperty>(save, part);
-                if (!exact_row(property) || !safe_row(property->ContainerPtrToValuePtr<void>(save))) return false;
-            }
+            const std::array names{U::FName{STR("RegenBoost"), U::FNAME_Find},
+                                   U::FName{STR("Hunger"), U::FNAME_Find}};
+            std::array<std::int32_t, names.size()> counts{};
+            if (!silverfish::native_enemy_loot::count_save_passives(save, names, counts) ||
+                !silverfish::native_guest_sickness::read_passive_amplification(save, amplification)) return false;
+            regen_count = counts[0];
+            hunger_count = counts[1];
             return true;
         }
+
+        // ApplyDynamicStats uses the amplified stock count for both inputs.
+        int effective_count(int count) const { return count > 0 ? count + amplification : 0; }
+        double boost() const { return 1.0 + effective_count(regen_count) * 0.3; }
+        int hunger() const { return effective_count(hunger_count); }
     };
 
     struct Vitals
@@ -639,13 +559,11 @@ namespace
         const auto stock_boost = boost->GetPropertyValueInContainer(local.actor);
         const auto stock_hunger = hunger->GetPropertyValueInContainer(local.actor);
         const auto stock_delta = delta->GetPropertyValueInContainer(local.actor);
-        std::int32_t regen_count{}, hunger_count{}, attuned_count{}, amplification{};
-        using silverfish::native_enemy_loot::count_save_passive;
-        if (!std::isfinite(stock_boost) || !std::isfinite(stock_delta) ||
-            !count_save_passive(save, U::FName{STR("RegenBoost"), U::FNAME_Find}, regen_count) ||
-            !count_save_passive(save, U::FName{STR("Hunger"), U::FNAME_Find}, hunger_count) ||
-            !count_save_passive(save, U::FName{STR("AttunedMadness"), U::FNAME_Find}, attuned_count) ||
-            !silverfish::native_guest_sickness::read_passive_amplification(save, amplification)) return 0;
+        PassiveInputs owned;
+        std::int32_t attuned_count{};
+        if (!std::isfinite(stock_boost) || !std::isfinite(stock_delta) || !owned.read(save) ||
+            !silverfish::native_enemy_loot::count_save_passive(
+                save, U::FName{STR("AttunedMadness"), U::FNAME_Find}, attuned_count)) return 0;
 
         lua_createtable(stack, 0, 8);
         lua.set_string(local.name);
@@ -661,10 +579,10 @@ namespace
         number("boost", stock_boost);
         integer("hunger", stock_hunger);
         number("delta", stock_delta);
-        integer("regen_count", regen_count);
-        integer("hunger_count", hunger_count);
+        integer("regen_count", owned.regen_count);
+        integer("hunger_count", owned.hunger_count);
         integer("attuned_count", attuned_count);
-        integer("amplification", amplification);
+        integer("amplification", owned.amplification);
         return 1;
     }
 
@@ -800,8 +718,8 @@ namespace
 
         const double elapsed = now - prior;
         const double seconds = elapsed * dilation;
-        Passives owned;
-        if (!owned.own_traits(health.save) || !owned.gear_has_no_relevant_effect(health.save))
+        PassiveInputs owned;
+        if (!owned.read(health.save))
         {
             entry->last = -1.0;
             return reply(lua, "refused_unqualified_passives");
@@ -810,13 +728,14 @@ namespace
             return reply(lua, "anchored", *entry, before, before, 0.0);
         if (seconds <= 0.0) return reply(lua, "paused_game_clock", *entry, before, before, 0.0);
 
-        const double boost = 1.0 + owned.regen_count * 0.3;
+        const double boost = owned.boost();
+        const int hunger = owned.hunger();
         const int steps = static_cast<int>(std::ceil(seconds / max_step));
         const double step = seconds / steps;
         auto previous = before;
         for (int i = 0; i < steps; ++i)
         {
-            health.step(step, boost, owned.hunger_count);
+            health.step(step, boost, hunger);
             const bool exact_scope = entry->scope.current(fields);
             const bool host_unchanged = exact_scope && health.read(health.stock) == host;
             if (host_unchanged && health.maximum->GetPropertyValueInContainer(pawn) == maximum)

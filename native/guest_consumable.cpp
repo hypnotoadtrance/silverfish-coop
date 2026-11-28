@@ -55,11 +55,15 @@ namespace
     constexpr auto mail_path = STR("/Game/Classes/Items/Package_Mail.Package_Mail_C");
     constexpr auto small_mail_path = STR("/Game/Classes/Items/Package_Mail_Small.Package_Mail_Small_C");
     constexpr auto missing_contact_path = STR("/Game/Classes/Items/Key_Items/Package_Item_FarmHouse.Package_Item_FarmHouse_C");
+    constexpr auto stock_container_path = STR("/Game/Classes/Items/Container_Item_Master.Container_Item_Master_C");
+    constexpr auto stock_container_effects =
+        STR("/Game/Classes/Items/Container_Item_Master.Container_Item_Master_C:ApplyItemEffects");
     constexpr auto boost_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:GiveRegenBoost");
     constexpr auto intox_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:Apply_PlayerIntox");
     constexpr std::array guid_component{STR("A"), STR("B"), STR("C"), STR("D")};
     constexpr int max_clients = 4;
     constexpr int max_inventory = 4096;
+    constexpr int max_package_rewards = 16;
     using silverfish::native_guest_consumable::Consumable;
     constexpr Consumable bandage{bandage_path, 15, 0.05, 45.0, 0.0};
 
@@ -921,14 +925,53 @@ namespace
         return 10;
     }
 
-    enum class Package { starter, mail, missing_contact };
+    Unreal::UObject* stock_container_defaults(Unreal::UClass* type)
+    {
+        auto* base = find<Unreal::UClass>(stock_container_path);
+        auto* item = find<Unreal::UClass>(item_base_path);
+        if (!base || !item || !live(type) || type == base || !type->IsChildOf(base) ||
+            silverfish::native_guest_consumable::qualifies_mail_package(type) ||
+            silverfish::native_guest_consumable::qualifies_missing_contact_package(type)) return nullptr;
+        const auto path = type->GetPathName();
+        if (path == starter_bag_path || path == hyper_bag_path) return nullptr;
+
+        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* stock = find<Unreal::UFunction>(stock_container_effects);
+        auto* effects = type->GetFunctionByNameInChain(Unreal::FName{STR("ApplyItemEffects"), Unreal::FNAME_Find});
+        auto* contents = field<Unreal::FArrayProperty>(type, STR("Contents"));
+        auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
+        if (!exact(defaults, type) || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+            !stock || effects != stock || stock->GetOuterPrivate() != base || stock->GetNumParms() ||
+            stock->GetParmsSize() || stock->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            !entry || entry->GetMetaClass().Get() != item || entry->GetOffset_Internal() != 0 ||
+            !read_bool(defaults, STR("AddToInventory"), true) || !read_bool(defaults, STR("Important"), false) ||
+            !read_bool(defaults, STR("Stacks"), false)) return nullptr;
+
+        Unreal::FScriptArrayHelper choices(contents, contents->ContainerPtrToValuePtr<void>(defaults));
+        return choices.Num() > 0 && choices.Num() <= max_package_rewards ? defaults : nullptr;
+    }
+
+    struct PackageReward
+    {
+        Guid guid{};
+        int before{}, after{};
+    };
+
+    bool matching_reward_payload(const RowLayout& row, const void* left, const void* right)
+    {
+        return row.tag->Identical(row.tag->ContainerPtrToValuePtr<void>(left), row.tag->ContainerPtrToValuePtr<void>(right)) &&
+            row.data->Identical(row.data->ContainerPtrToValuePtr<void>(left), row.data->ContainerPtrToValuePtr<void>(right));
+    }
+
+    enum class Package { starter, mail, missing_contact, stock_container };
 
     int open_stock_package(const Lua& lua, Package package)
     {
-        constexpr int max_rewards = 16;
+        const bool container = package == Package::stock_container;
         const bool mail = package == Package::mail;
         const bool sealed = package == Package::missing_contact;
-        const auto* kind = mail ? "guest_mail_package" : sealed ? "guest_missing_contact_package" : "guest_starter_bag";
+        const auto* kind = container ? "guest_stock_container" : mail ? "guest_mail_package" :
+            sealed ? "guest_missing_contact_package" : "guest_starter_bag";
         const auto refuse = [&](std::string_view reason) {
             return result(lua, false, std::format("{}_refused_{}", kind, reason));
         };
@@ -987,7 +1030,9 @@ namespace
             type = Unreal::Cast<Unreal::UClass>(row.read_class(item));
         }
         const auto bag_path = type ? type->GetPathName() : RC::StringType{};
-        const bool supported = sealed ? bag_path == missing_contact_path : mail ? bag_path == mail_path || bag_path == small_mail_path :
+        auto* container_defaults = container ? stock_container_defaults(type) : nullptr;
+        const bool supported = container ? container_defaults != nullptr :
+            sealed ? bag_path == missing_contact_path : mail ? bag_path == mail_path || bag_path == small_mail_path :
             bag_path == starter_bag_path || bag_path == hyper_bag_path;
         if (selected == -1 || !supported ||
             !type->IsChildOf(row.item_base) || rows_contain(host, source) || gear_contains(scope.guest, source) ||
@@ -995,8 +1040,11 @@ namespace
             return refuse("exact_bag");
         const auto* selected_row = guest.GetRawPtr(selected);
         const auto quantity = row.quantity->GetPropertyValueInContainer(selected_row);
-        if ((mail || sealed) && (quantity < -1 || quantity > 1))
+        if ((container || mail || sealed) && (quantity < -1 || quantity > 1))
             return refuse("quantity");
+        auto* never_drop = container ? field<Unreal::FBoolProperty>(row.type, STR("NeverDrop_21_57B44A714ED0B2B1776A5DA7627B4A8D")) : nullptr;
+        if (container && (!never_drop || never_drop->GetPropertyValueInContainer(selected_row)))
+            return refuse("stock_container_row");
 
         auto* contents = field<Unreal::FArrayProperty>(type, STR("Contents"));
         auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
@@ -1115,8 +1163,8 @@ namespace
             return retire(actor) ? generation_failed("stock_contents") : uncertain("retire_bag");
         };
         bool bag_ready{};
-        auto* bag = spawn(type, bag_ready);
-        if (!bag_ready) return refused_bag(bag);
+        auto* bag = container ? nullptr : spawn(type, bag_ready);
+        if (!container && !bag_ready) return refused_bag(bag);
         Unreal::UFunction* effects{};
         if (mail || sealed)
         {
@@ -1162,10 +1210,11 @@ namespace
             lua.set_string(bag_path == mail_path ? "regular" : "small");
             return 3;
         }
-        Unreal::FScriptArrayHelper stock_contents(contents, contents->ContainerPtrToValuePtr<void>(bag));
-        std::array<Unreal::UClass*, max_rewards> rewards{};
+        auto* contents_owner = container ? container_defaults : bag;
+        Unreal::FScriptArrayHelper stock_contents(contents, contents->ContainerPtrToValuePtr<void>(contents_owner));
+        std::array<Unreal::UClass*, max_package_rewards> rewards{};
         int reward_count = 0;
-        if (stock_contents.Num() < 1 || stock_contents.Num() > max_rewards) return refused_bag(bag);
+        if (stock_contents.Num() < 1 || stock_contents.Num() > max_package_rewards) return refused_bag(bag);
         for (int index = 0; index < stock_contents.Num(); ++index)
         {
             auto* value = entry->GetObjectPropertyValue(stock_contents.GetRawPtr(index));
@@ -1183,12 +1232,14 @@ namespace
         const auto reward_failed = [&](std::string_view reason) {
             return retire(bag) ? generation_failed(reason) : uncertain("retire_bag");
         };
-        if (reward_count == 0 || guest.Num() - 1 + reward_count > max_inventory)
+        if (reward_count == 0 || (!container && guest.Num() - 1 + reward_count > max_inventory))
             return reward_failed("stock_contents");
 
         Unreal::FScriptArrayHelper destination(backpack, prepared.get());
         destination.RemoveValues(selected);
         std::string awarded;
+        std::array<PackageReward, max_package_rewards> changed{};
+        std::size_t changed_count = 0;
         for (int index = 0; index < reward_count; ++index)
         {
             bool reward_ready{};
@@ -1202,14 +1253,80 @@ namespace
                 return uncertain("retire_reward");
             }
             if (!valid_row) return reward_failed("stock_reward");
-            const auto guid = row.identity(converted.get());
+            auto guid = row.identity(converted.get());
             if (guid == Guid{} || guid == source || rows_contain(destination, guid) || rows_contain(host, guid) ||
                 gear_contains(scope.guest, guid) || gear_contains(scope.stock, guid))
                 return reward_failed("reward_identity");
-            const int inserted = destination.AddValue();
-            row_property->CopyCompleteValue(destination.GetRawPtr(inserted), converted.get());
-            if (!awarded.empty()) awarded.push_back(',');
-            awarded += std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]);
+            void* stack{};
+            int before_units = 0;
+            int reward_units = 1;
+            if (container)
+            {
+                auto* reward = rewards[index];
+                auto* defaults = reward->GetClassDefaultObject().Get();
+                auto* stackable = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
+                if (row.read_class(converted.get()) != reward || !stackable)
+                    return reward_failed("stock_reward");
+                if (stackable->GetPropertyValueInContainer(defaults))
+                {
+                    reward_units = row.quantity->GetPropertyValueInContainer(converted.get());
+                    if (reward_units < 1) return reward_failed("stock_reward_units");
+                    for (int item = 0; item < destination.Num(); ++item)
+                    {
+                        auto* candidate = destination.GetRawPtr(item);
+                        if (row.read_class(candidate) == reward &&
+                            !never_drop->GetPropertyValueInContainer(candidate) &&
+                            !never_drop->GetPropertyValueInContainer(converted.get()) &&
+                            matching_reward_payload(row, candidate, converted.get()))
+                        {
+                            stack = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (stack)
+            {
+                guid = row.identity(stack);
+                before_units = row.quantity->GetPropertyValueInContainer(stack);
+                if (before_units <= 0 || before_units > INT32_MAX - reward_units ||
+                    guid == Guid{} || guid == source || rows_contain(host, guid) ||
+                    gear_contains(scope.guest, guid) || gear_contains(scope.stock, guid))
+                    return reward_failed("stock_reward_stack");
+                for (int item = 0; item < destination.Num(); ++item)
+                {
+                    const auto* candidate = destination.GetRawPtr(item);
+                    if (candidate != stack && row.identity(candidate) == guid)
+                        return reward_failed("reward_identity");
+                }
+                if (!silverfish::loot_escrow::calculate_stock_stack(scope.pawn, row_property, stack, converted.get(), reward_units) ||
+                    row.identity(converted.get()) != guid || row.read_class(converted.get()) != row.read_class(stack) ||
+                    row.quantity->GetPropertyValueInContainer(converted.get()) != before_units + reward_units ||
+                    !matching_reward_payload(row, stack, converted.get()) ||
+                    !std::isfinite(row.weight->GetPropertyValueInContainer(converted.get())) ||
+                    row.weight->GetPropertyValueInContainer(converted.get()) < 0.0 ||
+                    row.value->GetPropertyValueInContainer(converted.get()) < 0)
+                    return reward_failed("stock_reward_stack");
+            }
+            else
+            {
+                if (destination.Num() >= max_inventory) return reward_failed("stock_contents");
+                stack = destination.GetRawPtr(destination.AddValue());
+            }
+            row_property->CopyCompleteValue(stack, converted.get());
+            if (container)
+            {
+                auto outcome = std::ranges::find(changed, guid, &PackageReward::guid);
+                if (outcome == changed.end())
+                    changed[changed_count++] = {guid, before_units, before_units + reward_units};
+                else
+                    outcome->after = before_units + reward_units;
+            }
+            else
+            {
+                if (!awarded.empty()) awarded.push_back(',');
+                awarded += std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]);
+            }
         }
         if (!unchanged() || !backpack->Identical(guest_rows, before.get()))
             return reward_failed("stock_contents");
@@ -1233,8 +1350,19 @@ namespace
             if (!retire(bag) || !scope.current() || !backpack->Identical(stock_rows, host_before.get()) ||
                 !backpack->Identical(guest_rows, prepared.get())) return uncertain("effect");
         }
+        if (container)
+        {
+            for (std::size_t index = 0; index < changed_count; ++index)
+            {
+                const auto& [guid, before_units, after_units] = changed[index];
+                if (!awarded.empty()) awarded.push_back(',');
+                awarded += std::format("{:08X}{:08X}{:08X}{:08X}:{}:{}", guid[0], guid[1], guid[2], guid[3],
+                    before_units, after_units);
+            }
+        }
         result(lua, true, "used");
-        lua.set_string(sealed ? "sealed" : bag_path == starter_bag_path ? "random" : "hyperrandom");
+        if (container) lua.set_string(RC::to_utf8_string(bag_path));
+        else lua.set_string(sealed ? "sealed" : bag_path == starter_bag_path ? "random" : "hyperrandom");
         lua.set_string(awarded);
         return 4;
     }
@@ -1242,6 +1370,7 @@ namespace
     int open_starter_bag(const Lua& lua) { return open_stock_package(lua, Package::starter); }
     int open_mail_package(const Lua& lua) { return open_stock_package(lua, Package::mail); }
     int open_missing_contact_package(const Lua& lua) { return open_stock_package(lua, Package::missing_contact); }
+    int open_stock_container(const Lua& lua) { return open_stock_package(lua, Package::stock_container); }
 
     struct CookingEffect
     {
@@ -1853,6 +1982,11 @@ bool silverfish::native_guest_consumable::qualifies_missing_contact_package(Unre
     return live(type) && type->GetPathName() == missing_contact_path;
 }
 
+bool silverfish::native_guest_consumable::qualifies_stock_container(Unreal::UClass* type)
+{
+    return Unreal::IsInGameThreadRaw() && stock_container_defaults(type);
+}
+
 void silverfish::native_guest_consumable::install_hooks()
 {
     if (enabled() && cooking_pre == Hook::ERROR_ID && cooking_post == Hook::ERROR_ID)
@@ -1887,6 +2021,7 @@ void silverfish::native_guest_consumable::register_lua(RC::LuaMadeSimple::Lua& l
         lua.register_function("SilverfishOpenNativeGuestStarterBag", open_starter_bag);
         lua.register_function("SilverfishOpenNativeGuestMailPackage", open_mail_package);
         lua.register_function("SilverfishOpenNativeGuestMissingContactPackage", open_missing_contact_package);
+        lua.register_function("SilverfishOpenNativeGuestStockContainer", open_stock_container);
         lua.register_function("SilverfishSettleNativeGuestPersonalConsumable", settle_personal_consumable);
         lua.register_function("SilverfishPollNativeGuestCookedMeal", poll_cooking);
         lua.register_function("SilverfishSettleNativeGuestCookedMeal", settle_cooking);

@@ -7,6 +7,7 @@ local enabled = os.getenv("SILVERFISH_COOP_NATIVE_GUEST_SAVE") == "1"
 local starter_bag = "native-guest-starter-bag"
 local mail_package = "native-guest-mail-package"
 local missing_contact_package = "native-guest-missing-contact-package"
+local stock_container = "native-guest-stock-container"
 local mail_classes = {
     regular = "/Game/Classes/Items/Package_Mail.Package_Mail_C",
     small = "/Game/Classes/Items/Package_Mail_Small.Package_Mail_Small_C",
@@ -109,6 +110,26 @@ local function settle_personal(fields, state, pawn, detached, stock)
     return "native guest personal consumable used"
 end
 
+local function settle_stock_container(fields, state, pawn, detached, stock)
+    if type(SilverfishOpenNativeGuestStockContainer) ~= "function" then
+        error("guest_stock_container_refused_addon_unavailable", 0)
+    end
+    local guid = fields[4]
+    local called, used, status, class, rewards = pcall(SilverfishOpenNativeGuestStockContainer,
+        pawn:GetAddress(), detached:GetAddress(), stock:GetAddress(), guid)
+    if called and used == false and type(status) == "string"
+        and (status:match("^guest_stock_container_refused_[a-z0-9_]+$")
+            or status:match("^mutation_unverified_guest_stock_container_[a-z0-9_]+$")) then error(status, 0) end
+    if not called or used ~= true or status ~= "used" or type(class) ~= "string"
+        or #class > 256 or not class:match("^/[%w_/%-]+%.[%w_%-]+_C$")
+        or type(rewards) ~= "string" or #rewards < 36 or #rewards > 879 or rewards:find("[^0-9A-F:,]") then
+        error("mutation_unverified_guest_stock_container_proof", 0)
+    end
+    observation = {map = state.map, pawn = fields[3], guid = guid, container_class = class, container_rewards = rewards}
+    pcall(use_presentation.consumed, pawn, class, false)
+    return "native guest stock container opened"
+end
+
 function consumable.command(fields, state, phase)
     local action = fields[2]
     if action == cooked_meal then
@@ -125,16 +146,18 @@ function consumable.command(fields, state, phase)
         return ("cooked meal %.17g %.17g %.17g %d %d"):format(food, health, regen, fatigue, intox)
     end
     if action ~= "native-guest-bandage" and action ~= starter_bag and action ~= mail_package and action ~= missing_contact_package
-        and action ~= personal_consumable then return end
+        and action ~= personal_consumable and action ~= stock_container then return end
     observation = nil
     local name, guid = fields[3], fields[4]
     local bag = action == starter_bag
     local mail = action == mail_package
     local sealed = action == missing_contact_package
     local personal = action == personal_consumable
+    local container = action == stock_container
     local prefix = personal and "guest_personal_consumable_refused_"
         or bag and "guest_starter_bag_refused_" or mail and "guest_mail_package_refused_"
-        or sealed and "guest_missing_contact_package_refused_" or "guest_bandage_refused_"
+        or sealed and "guest_missing_contact_package_refused_" or container and "guest_stock_container_refused_"
+        or "guest_bandage_refused_"
     local valid_count = personal and (#fields == 10 or #fields == 12 or #fields == 13)
         or sealed and #fields == 5 or not personal and not sealed and #fields == 4
     if not enabled or not valid_count or phase ~= "hosting" or not state.listening or not exact_guid(guid) then
@@ -150,6 +173,7 @@ function consumable.command(fields, state, phase)
     end
     if personal then return settle_personal(fields, state, pawn, detached, stock) end
     if sealed then return settle_missing_contact(fields, state, pawn, detached, stock) end
+    if container then return settle_stock_container(fields, state, pawn, detached, stock) end
     if mail then
         if type(SilverfishOpenNativeGuestMailPackage) ~= "function" then error(prefix .. "addon_unavailable", 0) end
         local called, used, status, kind = pcall(SilverfishOpenNativeGuestMailPackage,
@@ -250,6 +274,9 @@ function consumable.rows(state, phase, status_row)
     if row.sealed then
         return {status_row(missing_contact_package, "used", row.map, row.pawn, row.guid, row.awards,
             row.step_before, row.wallet_before, row.wallet_after, row.reputation_before, row.reputation_after)}
+    end
+    if row.container_class then
+        return {status_row(stock_container, "used", row.map, row.pawn, row.guid, row.container_class, row.container_rewards)}
     end
     return {
         status_row("native-guest-bandage", "used", row.map, row.pawn, row.guid, row.before, row.after,

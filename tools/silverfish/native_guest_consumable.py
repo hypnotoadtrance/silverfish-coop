@@ -9,6 +9,7 @@ import time
 import uuid
 
 from . import party
+from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
 from .native_host_dig import PACKAGE_CLASS as MISSING_CONTACT_CLASS
@@ -28,6 +29,7 @@ STARTER_BAG = "native-guest-starter-bag"
 MAIL_PACKAGE = "native-guest-mail-package"
 MISSING_CONTACT = "native-guest-missing-contact-package"
 MISSING_CONTACT_ENTRY = "use-missing-contact-package"
+STOCK_CONTAINER = "native-guest-stock-container"
 MISSING_CONTACT_QUEST = "Note_Farmhouse"
 MAIL_CLASSES = frozenset({
     "/Game/Classes/Items/Package_Mail.Package_Mail_C",
@@ -103,7 +105,7 @@ STOCK_CONSUMABLES = MEALS | MEDICINE
 COMMANDS = {BANDAGE_CLASS: ACTION, **{profile.class_path: action for action, profile in STOCK_CONSUMABLES.items()},
             **dict.fromkeys(STARTER_BAGS.values(), STARTER_BAG), **dict.fromkeys(MAIL_CLASSES, MAIL_PACKAGE)}
 RESULT = {**{action: action.replace("-", "_") for action in COMMANDS.values()}, PERSONAL: PERSONAL_KEY,
-          MISSING_CONTACT: MISSING_CONTACT.replace("-", "_")}
+          MISSING_CONTACT: MISSING_CONTACT.replace("-", "_"), STOCK_CONTAINER: STOCK_CONTAINER.replace("-", "_")}
 
 
 def _personal_identity(guid, item_class, quantity):
@@ -540,6 +542,43 @@ def parse_mail_package(fields: list[str]) -> dict:
             "quantity_before": 1, "quantity_after": 0}
 
 
+def stock_container_rewards(source, rewards) -> bool:
+    if type(rewards) is not list or not 1 <= len(rewards) <= 16:
+        return False
+    seen = {source}
+    for reward in rewards:
+        if type(reward) is not dict or reward.keys() != {"guid", "quantity_before", "quantity_after"}:
+            return False
+        guid, before, after = (reward[key] for key in ("guid", "quantity_before", "quantity_after"))
+        if (not valid_guid(guid) or guid in seen or type(before) is not int or type(after) is not int
+                or not 0 <= before < after < 2**31):
+            return False
+        seen.add(guid)
+    return True
+
+
+def parse_stock_container(fields: list[str]) -> dict:
+    if len(fields) != 7:
+        raise ValueError("Invalid stock container report size")
+    action, state, area, pawn, guid, item_class, serialized = fields
+    if (action != STOCK_CONTAINER or state != "used" or not valid_guid(guid) or not item_class_name(item_class)
+            or len(pawn) > 512 or not pawn.startswith("Player_FP_C " + area + ".") or not 36 <= len(serialized) <= 879):
+        raise ValueError("Invalid stock container receipt scope")
+    rewards = []
+    for row in serialized.split(","):
+        cells = row.split(":")
+        if len(cells) != 3:
+            raise ValueError("Invalid stock container reward row")
+        reward, before, after = cells
+        if any(len(value) > 10 or _INTEGER.fullmatch(value) is None or value.startswith("-") for value in (before, after)):
+            raise ValueError("Invalid stock container reward quantity")
+        rewards.append({"guid": reward, "quantity_before": int(before), "quantity_after": int(after)})
+    if not stock_container_rewards(guid, rewards):
+        raise ValueError("Invalid stock container rewards")
+    return {"state": state, "map": area, "pawn": pawn, "guid": guid, "class_path": item_class,
+            "quantity_before": 1, "quantity_after": 0, "rewards": rewards}
+
+
 def parse_missing_contact_package(fields: list[str]) -> dict:
     if len(fields) != 11:
         raise ValueError("Invalid Missing Contact package report size")
@@ -572,6 +611,7 @@ async def use(host, bridge, character: str, target: str, operation_id: str, *, a
     starter = action == STARTER_BAG
     mail = action == MAIL_PACKAGE
     sealed = action == MISSING_CONTACT
+    container = action == STOCK_CONTAINER
     guid, separator, confirmed = target.partition("|") if sealed and isinstance(target, str) else (target, "", "")
     if not valid_guid(guid) or sealed and (not separator or confirmed not in ("0", "1")):
         raise party.RuleError(f"invalid_{kind}_guid")
@@ -600,7 +640,7 @@ async def use(host, bridge, character: str, target: str, operation_id: str, *, a
     area, pawn = host.last_game["map"], owner["pawn"]
     deferred = await retain_guest_save(host, bridge, character, pawn)
     if not deferred:
-        if action in MEDICINE or mail or sealed:
+        if action in MEDICINE or mail or sealed or container:
             raise party.RuleError(f"guest_{kind}_refused_working_save_unavailable")
         await host.checkpoint_native(bridge)
     host.native_checkpoint_unsafe = True
@@ -627,6 +667,10 @@ async def use(host, bridge, character: str, target: str, operation_id: str, *, a
         elif mail:
             if before != 1 or proof.get("class_path") not in MAIL_CLASSES:
                 raise RuntimeError("The native mail package did not verify its stock class")
+        elif container:
+            if (before != 1 or not item_class_name(proof.get("class_path"))
+                    or not stock_container_rewards(guid, proof.get("rewards"))):
+                raise RuntimeError("The native stock container did not verify its scoped backpack rewards")
         elif sealed:
             if (before != 1 or proof.get("class_path") != MISSING_CONTACT_CLASS
                     or not starter_awards(guid, proof.get("awarded_guids")) or proof.get("step") != -7
@@ -677,7 +721,12 @@ async def use(host, bridge, character: str, target: str, operation_id: str, *, a
     if meal is None or after == 0:
         host.native_pickup.forget_committed_row(character, guid)
     host.native_checkpoint_unsafe = False
-    details = {"awarded_guids": proof["awarded_guids"]} if starter or sealed else {} if mail else {"regen": regen}
+    if container:
+        details = {"rewards": proof["rewards"]}
+    elif starter or sealed:
+        details = {"awarded_guids": proof["awarded_guids"]}
+    else:
+        details = {} if mail else {"regen": regen}
     if meal is not None:
         details.update(food=proof["food_after"], intoxication=proof["intox_after"])
     host.control.event(f"{key}_{'accepted' if deferred else 'committed'}", character_id=character, operation_id=operation_id,

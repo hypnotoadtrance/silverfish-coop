@@ -11,6 +11,7 @@ from . import native_guest_drop_record as record
 from . import native_guest_armor, native_guest_consumable
 from . import native_guest_stack_drop as probe
 from . import native_host_save, native_inventory, native_inventory_death, native_loot, native_pickup_audio, party
+from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
 
@@ -273,7 +274,14 @@ async def settle_stock_action(client, area, epoch, operation, mode, entry, guid,
                 receipt = await native_guest_consumable.settle_personal_preview(client, area, epoch, operation, guid, sequence)
             else:
                 target = f"{guid}|{expected}" if action == native_guest_consumable.MISSING_CONTACT else guid
-                receipt = (await client.gameplay_action(action, operation, target)).get(key)
+                try:
+                    reply = await client.gameplay_action(action, operation, target)
+                except TimeoutError:
+                    if action != native_guest_consumable.STOCK_CONTAINER:
+                        raise
+                    check_visit()
+                    reply = await client.gameplay_action(action, operation, target)
+                receipt = reply.get(key)
             if not isinstance(receipt, dict):
                 raise RuntimeError("The host did not return a stock consumable receipt")
             remaining, before = receipt.get("quantity_after"), receipt.get("quantity_before")
@@ -282,6 +290,9 @@ async def settle_stock_action(client, area, epoch, operation, mode, entry, guid,
                     or meal is not None and receipt.get("class_path") != meal.class_path
                     or action == native_guest_consumable.MAIL_PACKAGE
                     and (before != 1 or receipt.get("class_path") not in native_guest_consumable.MAIL_CLASSES)
+                    or action == native_guest_consumable.STOCK_CONTAINER
+                    and (before != 1 or not item_class_name(receipt.get("class_path"))
+                         or not native_guest_consumable.stock_container_rewards(guid, receipt.get("rewards")))
                     or action == native_guest_consumable.MISSING_CONTACT
                     and (before != 1 or receipt.get("class_path") != native_guest_consumable.MISSING_CONTACT_CLASS
                          or receipt.get("step") != -7 or not native_guest_consumable.starter_awards(guid, receipt.get("awarded_guids")))

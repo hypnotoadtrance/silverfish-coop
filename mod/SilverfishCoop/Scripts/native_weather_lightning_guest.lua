@@ -34,9 +34,27 @@ local function destroy_component(component, owner)
     end
 end
 
+local function extinguish(entry)
+    local light, pawn = entry.light, entry.pawn
+    if valid(light) and valid(pawn) and not pawn:IsActorBeingDestroyed()
+        and same(pawn:GetWorld(), entry.world) and same(light:GetOwner(), pawn) then
+        -- Turning off the light does not depend on component destruction succeeding.
+        pcall(light.SetVisibility, light, false, false)
+        pcall(light.SetIntensity, light, 0)
+        destroy_component(light, pawn)
+        local checked, dark = pcall(function()
+            return not valid(light) or not light:IsVisible() or light.Intensity == 0
+        end)
+        if not checked or not dark then return false end
+    end
+    entry.light = nil
+    return true
+end
+
 local function finish(entry)
-    destroy_component(entry.light, entry.pawn)
-    for _, component in pairs(entry.particles) do
+    local dark = extinguish(entry)
+    for index, component in pairs(entry.particles) do
+        entry.particles[index] = nil
         if valid(component) then
             pcall(component.Deactivate, component)
             local owner = component:GetOwner()
@@ -44,13 +62,17 @@ local function finish(entry)
         end
     end
     if valid(entry.audio) then pcall(entry.audio.Stop, entry.audio) end
+    entry.audio = nil
+    return dark
 end
 
 function lightning.clear(world)
-    for _, entry in ipairs(active) do
-        if same(entry.world, world) then finish(entry) end
+    if not valid(world) then return end
+    for index = #active, 1, -1 do
+        local entry = active[index]
+        entry.until_time = 0
+        if not same(entry.world, world) or finish(entry) then table.remove(active, index) end
     end
-    active = {}
 end
 
 local function add_flash(entry, position, rotation, class)
@@ -79,7 +101,7 @@ end
 
 function lightning.play(current, epoch, serial, position, rotation)
     if not receipt or not same(receipt.world, current.world) or receipt.epoch ~= epoch then
-        lightning.clear()
+        lightning.clear(current.world)
         receipt = {world = current.world, epoch = epoch, serial = 0}
     end
     if serial <= receipt.serial then return "duplicate" end
@@ -94,19 +116,20 @@ function lightning.play(current, epoch, serial, position, rotation)
     local pawn, api = current.pawn, current.statics
     local now = api:GetRealTimeSeconds(current.world)
     local entry = {world = current.world, pawn = pawn, particles = {}, flash_until = now + .125, until_time = now + 8}
-    if #active >= 8 then finish(table.remove(active, 1)) end
-    active[#active + 1] = entry
+    if #active >= 8 and finish(active[1]) then table.remove(active, 1) end
 
     -- Each cue is attempted once per authoritative serial, including when
     -- NullRHI or a muted audio device cannot create a corresponding component.
     receipt.serial, receipt.position, receipt.rotation = serial, position, rotation
     receipt.flags = {0, 0, 0, 0}
-    local flash_ok, flash = pcall(add_flash, entry, position, rotation, light_class)
-    if flash_ok and flash then
-        receipt.flags[1] = 1
-    else
-        destroy_component(entry.light, pawn)
-        entry.light = nil
+    if #active < 8 then
+        active[#active + 1] = entry
+        local flash_ok, flash = pcall(add_flash, entry, position, rotation, light_class)
+        if flash_ok and flash then
+            receipt.flags[1] = 1
+        else
+            extinguish(entry)
+        end
     end
     for index, particle in ipairs({strike, blast}) do
         local ok, component = pcall(niagara.SpawnSystemAtLocation, niagara, pawn, particle, position, zero_rotation,
@@ -131,7 +154,9 @@ end
 
 function lightning.animate(world)
     if #active == 0 then return end
-    if not valid(world) then lightning.clear(nil); return end
+    -- The shared observer resolves the viewport synchronously when a cue is active.
+    if type(world) == "function" then world = world() end
+    if not valid(world) then return end
     local api = StaticFindObject(statics_path)
     if not valid(api) then lightning.clear(world); return end
     local now = api:GetRealTimeSeconds(world)
@@ -140,11 +165,9 @@ function lightning.animate(world)
         if not same(entry.world, world) then
             table.remove(active, index)
         elseif now >= entry.until_time or not valid(entry.pawn) then
-            finish(entry)
-            table.remove(active, index)
+            if finish(entry) then table.remove(active, index) end
         elseif entry.light and now >= entry.flash_until then
-            destroy_component(entry.light, entry.pawn)
-            entry.light = nil
+            extinguish(entry)
         end
     end
 end

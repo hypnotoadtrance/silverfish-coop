@@ -300,6 +300,12 @@ namespace
         int expected{};
     };
 
+    struct ShopUnload
+    {
+        Guid guid;
+        int rounds;
+    };
+
     struct StashScreen
     {
         Unreal::FWeakObjectPtr screen, actor, manager, backpack, storage;
@@ -319,6 +325,7 @@ namespace
         std::optional<Guid> reorder_before;
         StashSplit dragged_split;
         int split_expected{};
+        std::optional<ShopUnload> unload;
     };
 
     struct GuestUseCursor
@@ -1069,6 +1076,21 @@ namespace
         return 4;
     }
 
+    int lua_take_shop_unload(const Lua& lua)
+    {
+        if (!Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 1 || !lua.is_integer(1) ||
+            !stash_screen.merchant || !stash_screen.unload) return 0;
+        const auto address = lua.get_integer();
+        auto* screen = stash_screen.screen.Get();
+        if (address <= 0 || reinterpret_cast<std::uintptr_t>(screen) != static_cast<std::uintptr_t>(address) ||
+            stash_screen.generation != scope.generation || !stash_seat() || top_stock_menu() != screen) return 0;
+        const auto selected = *std::exchange(stash_screen.unload, std::nullopt);
+        const auto guid = format_guid(selected.guid);
+        lua.set_string({guid.data(), guid.size()});
+        lua.set_integer(selected.rounds);
+        return 2;
+    }
+
     bool local_preview(Unreal::UObject* candidate)
     {
         auto* outer = candidate ? candidate->GetOuterPrivate() : nullptr;
@@ -1560,6 +1582,8 @@ namespace
             return "use-mail-package";
         if (silverfish::native_guest_consumable::qualifies_missing_contact_package(Unreal::Cast<Unreal::UClass>(item_class)))
             return missing_contact_use;
+        if (silverfish::native_guest_consumable::qualifies_stock_container(Unreal::Cast<Unreal::UClass>(item_class)))
+            return "use-stock-container";
         for (const auto& consumable : silverfish::native_guest_consumable::consumables)
             if (path == consumable.path) return consumable.entry;
         return silverfish::native_guest_consumable::qualifies_personal_consumable(Unreal::Cast<Unreal::UClass>(item_class))
@@ -2022,6 +2046,25 @@ namespace
                !function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net);
     }
 
+    bool queue_shop_unload(Iteration& call, Unreal::UObject* manager, const StashCard& selected)
+    {
+        if (!stash_screen.merchant || selected.item.panel != stash_screen.backpack.Get() ||
+            stash_screen.taking_item != Guid{} || stash_screen.item != Guid{} || stash_screen.unload) return false;
+        auto* save = canonical_host_save();
+        auto* type = object_value(field<Unreal::FClassProperty>(selected.item.structure, item_class_name), selected.item.value);
+        auto* quantity = field<Unreal::FIntProperty>(selected.item.structure, item_ammo_name);
+        const int rounds = quantity ? quantity->GetPropertyValueInContainer(selected.item.value) : 0;
+        auto* close = stock_no_args(manager, Unreal::FName(STR("CloseContextMenu")));
+        if (!close || !save || !silverfish::native_guest_item::take_ammo_supported(type, rounds) ||
+            !exact_canonical_drop_row(save, selected.item, selected.guid, rounds, type, {}, false)) return false;
+        call.PreventOriginalFunctionCall();
+        if (!call.OriginalFunctionCallPrevented()) return true;
+        stash_screen.accepting = false;
+        stash_screen.unload = ShopUnload{selected.guid, rounds};
+        manager->ProcessEvent(close, nullptr);
+        return true;
+    }
+
     void clear_stash_cursor(Unreal::UObject* manager)
     {
         if (auto* clear = stock_no_args(manager, entries->clear_held)) manager->ProcessEvent(clear, nullptr);
@@ -2232,10 +2275,16 @@ namespace
             if (qualified_stash_action(screen, manager, function, 0) && splitting &&
                 !splitting->GetPropertyValueInContainer(manager) &&
                 stash_screen.drag_item == Guid{} && selected &&
-                (!stash_screen.merchant || selected->item.panel == stash_screen.storage.Get()) &&
                 exact_class(menu, context_menu_path) && same_widget_player(menu) &&
-                object_field(menu, STR("ItemManager")) == manager && shop_quantity_card(card, *selected))
+                object_field(menu, STR("ItemManager")) == manager)
             {
+                if (queue_shop_unload(call, manager, *selected)) return true;
+                if ((stash_screen.merchant && selected->item.panel != stash_screen.storage.Get()) ||
+                    !shop_quantity_card(card, *selected))
+                {
+                    call.PreventOriginalFunctionCall();
+                    return true;
+                }
                 stash_screen.popup_item = selected->guid;
                 std::array<char, 2> flag{};
                 std::size_t size{};
@@ -4540,6 +4589,7 @@ void silverfish::native_transport::register_lua(RC::LuaMadeSimple::Lua& lua)
         lua.register_function("SilverfishSetNativeStashScreen", lua_set_stash_screen<false>);
         lua.register_function("SilverfishSetNativeShopScreen", lua_set_stash_screen<true>);
         lua.register_function("SilverfishTakeNativeStashMove", lua_take_stash_move);
+        lua.register_function("SilverfishTakeNativeShopUnload", lua_take_shop_unload);
         lua.register_function("SilverfishReplaceNativeStashPreview", lua_replace_stash_preview);
         lua.register_function("SilverfishReplaceNativeShopPreview", lua_replace_shop_preview);
         lua.register_function("SilverfishClearNativeStashScreen", lua_clear_stash);

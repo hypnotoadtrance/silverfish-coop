@@ -2,6 +2,7 @@
 #include "enemy_loot_registry.hpp"
 #include "shared_loot.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -160,6 +161,18 @@ namespace
         int total() const { return permanent + timed + gear; }
     };
 
+    struct PassiveCount
+    {
+        U::FName name;
+        BountyCounts counts{};
+    };
+
+    void count_effect(std::span<PassiveCount> effects, const U::FName& name, int BountyCounts::*source)
+    {
+        for (auto& effect : effects)
+            if (effect.name == name) ++(effect.counts.*source);
+    }
+
     struct BountyState
     {
         U::FName name{};
@@ -185,16 +198,16 @@ namespace
         return effects;
     }
 
-    bool count_owned_effects(U::UObject* save, const U::FName& sought, BountyCounts& counts)
+    bool count_owned_effects(U::UObject* save, std::span<PassiveCount> sought)
     {
         void* data{};
         auto* effects = permanent_effects(save, data);
-        if (!effects || sought.IsNone()) return false;
+        if (!effects) return false;
         auto* names = name_entries(effects);
         U::FScriptArrayHelper permanent(effects, data);
         if (permanent.Num() < 0 || permanent.Num() > max_effects) return false;
         for (int index = 0; index < permanent.Num(); ++index)
-            counts.permanent += names->GetPropertyValue(permanent.GetRawPtr(index)) == sought;
+            count_effect(sought, names->GetPropertyValue(permanent.GetRawPtr(index)), &BountyCounts::permanent);
 
         auto* temporary = field<U::FMapProperty>(save, STR("PlayerTempEffects"));
         auto* key = temporary ? U::CastField<U::FNameProperty>(temporary->GetKeyProp()) : nullptr;
@@ -215,14 +228,14 @@ namespace
             if (!map->IsValidIndex(index)) continue;
             const auto* entry = map->GetData(index, layout);
             if (!entry) return false;
-            counts.timed += key->GetPropertyValue(entry) == sought;
+            count_effect(sought, key->GetPropertyValue(entry), &BountyCounts::timed);
             ++seen;
         }
         // Compile_PassiveEffects takes each currently present map key once.
-        return seen == count && counts.timed <= 1;
+        return seen == count && std::ranges::all_of(sought, [](const auto& effect) { return effect.counts.timed <= 1; });
     }
 
-    bool count_inventory_effects(U::UObject* save, const U::FName& sought, BountyCounts& counts)
+    bool count_inventory_effects(U::UObject* save, std::span<PassiveCount> sought)
     {
         auto* type = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct"));
         auto* item = find<U::UClass>(item_path);
@@ -278,7 +291,7 @@ namespace
             {
                 const auto& authored = text->GetPropertyValue(effects.GetRawPtr(index));
                 if (authored.Len() < 0 || authored.Len() > 256) return false;
-                if (!authored.IsEmpty()) counts.gear += U::FName{*authored, U::FNAME_Find} == sought;
+                if (!authored.IsEmpty()) count_effect(sought, U::FName{*authored, U::FNAME_Find}, &BountyCounts::gear);
             }
             return true;
         };
@@ -303,10 +316,19 @@ namespace
                   STR("/Game/Classes/Armor_Items/Item_HelmetMaster_BP.Item_HelmetMaster_BP_C"));
     }
 
+    bool count_effects(U::UObject* save, std::span<PassiveCount> sought)
+    {
+        return std::ranges::none_of(sought, [](const auto& effect) { return effect.name.IsNone(); }) &&
+            count_owned_effects(save, sought) && count_inventory_effects(save, sought) &&
+            std::ranges::all_of(sought, [](const auto& effect) { return effect.counts.total() <= max_cache_effects; });
+    }
+
     bool count_bounty(U::UObject* save, const U::FName& name, BountyCounts& counts)
     {
-        return count_owned_effects(save, name, counts) && count_inventory_effects(save, name, counts) &&
-            counts.total() <= max_cache_effects;
+        PassiveCount effect{name, counts};
+        const bool verified = count_effects(save, std::span{&effect, 1});
+        counts = effect.counts;
+        return verified;
     }
 
     bool cache_snapshot(U::UObject* instance, BountyState& state, bool compare)
@@ -1237,6 +1259,17 @@ namespace silverfish::native_enemy_loot
         if (!U::IsInGameThreadRaw() || !live(save) || save->GetClassPrivate() != find<U::UClass>(save_path)
             || !count_bounty(save, name, counts)) return false;
         count = counts.total();
+        return true;
+    }
+
+    bool count_save_passives(U::UObject* save, std::span<const U::FName> names, std::span<std::int32_t> counts)
+    {
+        std::array<PassiveCount, 8> requested{};
+        if (!U::IsInGameThreadRaw() || !live(save) || save->GetClassPrivate() != find<U::UClass>(save_path) ||
+            names.empty() || names.size() > requested.size() || counts.size() != names.size()) return false;
+        for (std::size_t index = 0; index < names.size(); ++index) requested[index].name = names[index];
+        if (!count_effects(save, std::span{requested}.first(names.size()))) return false;
+        for (std::size_t index = 0; index < counts.size(); ++index) counts[index] = requested[index].counts.total();
         return true;
     }
 

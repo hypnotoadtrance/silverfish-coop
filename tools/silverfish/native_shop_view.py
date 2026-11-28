@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 
+from . import native_inventory
 from .content_paths import item_class_name
 from .native_finite_shop import CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, merchant_in_map, valid_stock_revision
 from .native_gold import valid_guid
@@ -17,9 +18,10 @@ RENDER_STOCK = "native-shop-view-render-stock"
 CATALOG_BODY_MAX_BYTES = 90_000
 CATALOG_HEADER_MAX_BYTES = 1_024
 STOCK_RECHECK_INTERVAL = 4
-WAITING = {"open": "pending", "buy": "buying", "sell": "selling"}
+WAITING = {"open": "pending", "buy": "buying", "sell": "selling", "unload": "unloading"}
 _CARD = re.compile(r"stock:(shelf|limited|buyback|backpack):([0-9A-F]{32})\Z")
 _QUANTITY_CARD = re.compile(r"stock-(open|cancel|amount):(shelf|limited|buyback):([0-9A-F]{32})(?::([1-9][0-9]{0,9}))?\Z")
+_UNLOAD_CARD = re.compile(r"stock-unload:([0-9A-F]{32})\Z")
 _REFRESH_AFTER_REFUSAL = {
     "native_finite_shop_quote_changed", "native_finite_shop_item_unavailable", "insufficient_funds",
     "insufficient_merchant_funds", "finite_shop_refused_shop_quote_changed",
@@ -36,8 +38,10 @@ def valid_fixture(target):
         return False
     match = _CARD.fullmatch(target)
     quantity = _QUANTITY_CARD.fullmatch(target)
+    unload = _UNLOAD_CARD.fullmatch(target)
     return (target in {"open", "back"}
             or match is not None and valid_guid(match[2])
+            or unload is not None and valid_guid(unload[1])
             or quantity is not None and valid_guid(quantity[3])
             and ((quantity[1] == "amount") == (quantity[4] is not None))
             and (quantity[4] is None or int(quantity[4]) <= MAX_PRICE))
@@ -153,6 +157,9 @@ class ShopView:
         operation = uuid.uuid5(client.bridge.input_namespace, identifier).hex
         try:
             self._validate_selection(kind, scope, guid, price, view)
+            if kind == "unload":
+                await self._settle_unload(client, scope, operation, event, guid, view["rounds"])
+                return
             if kind in {"buy", "sell"}:
                 try:
                     options = {"merchant": actor} if actor == CASTAWAY_ACTOR else {}
@@ -177,6 +184,12 @@ class ShopView:
             return
         if not self.rendered or self.rendered[0] != scope:
             raise ValueError("The merchant view has no current rendered quotes")
+        if kind == "unload":
+            selection = native_inventory.take_ammo_target(f"{guid}|{raw}")
+            if (selection is None or guid in self.rendered[1] or view.get("guid") != guid
+                    or view.get("rounds") != selection[1]):
+                raise ValueError("The merchant Take Ammo action did not match the guest backpack")
+            return
         raw_price, slash, raw_quantity = raw.partition("/")
         amount = decimal(raw_price, MAX_PRICE)
         quantity = decimal(raw_quantity, MAX_PRICE) if slash else None
@@ -186,6 +199,42 @@ class ShopView:
         if (amount is None or not valid_guid(guid) or view.get("guid") != guid or view.get("price") != amount
                 or kind == "buy" and (guid not in quotes or not slash and quotes[guid] != amount)):
             raise ValueError("The stock merchant selection did not match the displayed quote")
+
+    async def _settle_unload(self, client, scope, operation, event, guid, rounds):
+        session, visit, sequence, area, pawn, actor = scope
+        expected_scope = (session, visit, area, pawn)
+        target = f"{guid}|{rounds}"
+        try:
+            try:
+                result = await client.gameplay_action(native_inventory.TAKE_AMMO, operation, target)
+            except TimeoutError:
+                if client.stock_interaction_scope() != expected_scope:
+                    raise
+                result = await client.gameplay_action(native_inventory.TAKE_AMMO, operation, target)
+        except ValueError as error:
+            result, ammo = None, "-"
+            client.control.event("native_shop_view_unload_refused", operation_id=operation, reason=str(error))
+        else:
+            proof = result.get(native_inventory.TAKE_AMMO_KEY)
+            if (not isinstance(proof, dict)
+                    or tuple(proof.get(key) for key in ("state", "owner", "map", "source_guid", "quantity_before", "split", "remaining"))
+                    != ("unloaded", client.invite["character_id"], area, guid, rounds, rounds, 0)
+                    or not valid_guid(ammo := proof.get("new_guid")) or ammo == guid
+                    or not native_inventory.valid_take_ammo_result(proof.get("weapon_class"), proof.get("class_path"), rounds)):
+                raise RuntimeError("The host did not verify Take Ammo in the guest backpack")
+        if client.stock_interaction_scope() != expected_scope:
+            raise ValueError("The merchant Take Ammo action belongs to another visit")
+        await client.guest_ui.refresh(client)
+        if client.stock_interaction_scope() != expected_scope:
+            raise ValueError("The merchant Take Ammo action belongs to another visit")
+        snapshot = await client.bridge.command("native-shop-view-finish-unload", str(sequence), str(event), area, ammo, timeout=3)
+        row = snapshot.get("native_shop_view", {})
+        if tuple(row.get(key) for key in ("sequence", "map", "pawn", "actor", "state", "stock")) != (
+                sequence, area, pawn, actor, "ready", True):
+            raise RuntimeError("The merchant backpack could not verify Take Ammo")
+        client.last_game = snapshot
+        if result is not None:
+            client.control.event("native_shop_view_unloaded", operation_id=operation, **result)
 
     async def _listing(self, client, scope, operation):
         _, _, _, area, _, actor = scope

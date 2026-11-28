@@ -2132,6 +2132,10 @@ local function run(action, actor_path)
         assert(not host, "the synthetic melee fallback can only be tested on the guest")
         ModRef:SetSharedVariable("SilverfishPortableMeleeFallbackPawn", action == "melee-fallback-on" and pawn:GetAddress() or 0)
         return "configured"
+    elseif action == "melee-arm-release-loss" then
+        assert(host, "only the host can inject a missing melee reply")
+        ModRef:SetSharedVariable("SilverfishPortableMeleeReleaseLoss", true)
+        return "armed"
     elseif action == "melee-contact-probe-arm" then
         assert(not host and SilverfishArmGuestMeleeContactProbe(pawn:GetAddress()), "the guest melee probe could not arm")
         return "armed"

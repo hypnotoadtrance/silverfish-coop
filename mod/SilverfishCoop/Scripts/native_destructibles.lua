@@ -90,7 +90,7 @@ function props.update(current_world)
         local level = live(actor) and world_path.visible_actor_level(actor, current.world)
         -- Client copies of authored non-replicating actors can have a simulated role.
         if level and actor.bReplicates == false and (guest or actor:HasAuthority()) then
-            local placed, remote = SilverfishQualifyNativePlacedDestructible(path, current.world:GetAddress())
+            local placed, remote, can_play_break = SilverfishQualifyNativePlacedDestructible(path, current.world:GetAddress())
             if placed and remote == guest then
                 local scope = not same(level, current.world.PersistentLevel) and actor_stream(path) or nil
                 local id
@@ -105,7 +105,8 @@ function props.update(current_world)
                     local entry = current.actors[id]
                     if not entry or not same(entry.actor, actor) then
                         entry = {actor = actor, scope = scope, hidden = actor.bHidden == true,
-                            collision = actor:GetActorEnableCollision(), ticking = actor:IsActorTickEnabled()}
+                            collision = actor:GetActorEnableCollision(), ticking = actor:IsActorTickEnabled(),
+                            can_play_break = can_play_break == true}
                     end
                     scan.actors[id], scan.addresses[actor:GetAddress()] = entry, entry
                 end
@@ -171,7 +172,7 @@ function props.command(args, state, phase)
         local show = not covered or intact[id] == true
         if live(entry.actor) and (entry.retired == true) == show then
             visible(entry, show)
-            if not show and entry.epoch == epoch then
+            if not show and entry.epoch == epoch and entry.can_play_break then
                 local sound = entry.actor.Sound_Break
                 local pawn = state.local_pawn and state.local_pawn.pawn
                 if valid(sound) and valid(pawn) then

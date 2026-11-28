@@ -700,18 +700,26 @@ namespace
         if (entry == std::ranges::end(bases) || !silverfish::world_path::object(RC::StringViewType{world_path})) return 0;
         auto* world = find<Unreal::UWorld>(world_path.c_str());
         auto* base = find<Unreal::UClass>(entry->second);
-        if (!live_object(world) || address(world) != address_expected || world->GetPathName() != world_path || !base) return 0;
+        auto* mine = kind == "destructible"
+            ? find<Unreal::UClass>(STR("/Game/Classes/Equipment/Eqp_LandMine.Eqp_LandMine_C")) : nullptr;
+        if (!live_object(world) || address(world) != address_expected || world->GetPathName() != world_path ||
+            (!base && !mine)) return 0;
 
-        std::vector<Unreal::AActor*> actors;
-        Unreal::UGameplayStatics::GetAllActorsOfClass(world, base, actors);
         std::string paths;
-        for (auto* actor : actors)
+        for (auto* family : {base, mine})
         {
-            if (!live_object(actor)) continue;
-            const auto path = RC::to_utf8_string(actor->GetPathName());
-            if (path.empty() || path.find_first_of("\r\n\t") != std::string::npos) continue;
-            paths.append(path);
-            paths.push_back('\n');
+            if (!family) continue;
+            std::vector<Unreal::AActor*> actors;
+            Unreal::UGameplayStatics::GetAllActorsOfClass(world, family, actors);
+            for (auto* actor : actors)
+            {
+                if (!live_object(actor) || (family == mine && (!actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
+                    actor->GetClassPrivate() != mine))) continue;
+                const auto path = RC::to_utf8_string(actor->GetPathName());
+                if (path.empty() || path.find_first_of("\r\n\t") != std::string::npos) continue;
+                paths.append(path);
+                paths.push_back('\n');
+            }
         }
         lua.set_string(paths);
         return 1;

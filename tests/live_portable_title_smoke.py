@@ -56,6 +56,7 @@ from portable_blueprint_read import verify_stock_blueprint_read
 from portable_eye_board import verify_stock_eye_stacks
 from portable_guest_world_start import GuestWorldStartProof, resident_events, wait_resident_status
 from portable_guest_title_recovery import verify_stock_guest_title_recovery
+from portable_guest_regen_traits import verify_stock_guest_regen_traits
 from portable_acid_pool import acid_pool_overlay, verify_acid_pool
 from portable_alternate_ammo import verify_alternate_ammo
 from portable_light_ar import verify_fire_mode_reopen, verify_stock_light_ar
@@ -71,6 +72,7 @@ from portable_simmi_jammer import accept_fine_vintage, instrument_jammer_sampler
 from portable_quarry_photo import verify_quarry_photo
 from portable_weather_travel import verify_weather_travel
 from portable_lightning import verify_stock_lightning
+from portable_stock_shop_unload import verify_stock_shop_unload_and_kit
 from portable_storm import StockStormTrial
 from portable_stock_door import verify_stock_crossroads_door, verify_stock_crossroads_latch, verify_stock_dock_gate
 from portable_stock_shovel import verify_stock_buried_placements, verify_stock_shovel, verify_stock_shovel_reconnect
@@ -341,12 +343,14 @@ def suppress_combat_replies(game: Path, *, melee: bool, weapon: bool, contact: b
         injected = '''        local reply = guest_combat(fields, state, current_phase, sequence, status_row, players.is_standing_guest)
         local action = fields[2]
         local release = TEST_MELEE and action == "native-guest-melee-input-edge" and fields[4] == "release"
+            and ModRef:GetSharedVariable("SilverfishPortableMeleeReleaseLoss") == true
         local weapon = TEST_WEAPON and (action == "native-guest-weapon-select"
             or action == "native-guest-weapon-fire" or action == "native-guest-weapon-reload")
         status_publication.test_combat_replies_dropped = status_publication.test_combat_replies_dropped or {}
         local contact = TEST_CONTACT and action == "native-guest-melee-contact"
-        if (release or weapon or contact) and fields[#fields]:match("^op:")
-            and not status_publication.test_combat_replies_dropped[action] and reply:find("\\taccepted\\t", 1, true) then
+        if (release or (weapon or contact) and not status_publication.test_combat_replies_dropped[action])
+            and fields[#fields]:match("^op:") and reply:find("\\taccepted\\t", 1, true) then
+            if release then ModRef:SetSharedVariable("SilverfishPortableMeleeReleaseLoss", false) end
             status_publication.test_combat_replies_dropped[action] = true
         else
             SilverfishPublishLocalBridgeReply(pending.ticket, reply)
@@ -1600,7 +1604,19 @@ async def verify_stock_melee_edges(host: Seat, guest: Seat, *, observe=None) -> 
         repeat = await stock_melee_terminal(host_run, repeat)
         assert repeat["serial"] != tap["serial"] and repeat["contacts"] == 1, repeat
         assert int(await observe("melee-local-read")) == 2, "The repeat swing did not reach the same stock animator"
-    charged = await stock_melee_charge(host_run, guest_run, guest_frame, guid)
+
+    async def arm_release_loss():
+        assert await portable_probe_command(host.bridge, "portable-npc-override", "melee-arm-release-loss") == "armed"
+
+    charged = await stock_melee_charge(host_run, guest_run, guest_frame, guid,
+                                      before_release=arm_release_loss if observe else None)
+    loss = {}
+    if observe:
+        recovered, = [event for event in await resident_events(guest_run, guest_frame)
+                      if event["event"] == "native_guest_melee_edge" and event.get(native_guest_melee.REPLY_RECOVERED)
+                      and event[native_guest_melee.INPUT_KEY]["serial"] == charged["serial"]]
+        assert recovered["edge"] == "release", recovered
+        loss["recovered_release"] = recovered[native_guest_melee.INPUT_KEY]
 
     attempts = []
     for spacing in (.24, .12, .36, .48, .60):
@@ -1611,7 +1627,7 @@ async def verify_stock_melee_edges(host: Seat, guest: Seat, *, observe=None) -> 
         combo = await stock_melee_terminal(host_run, two)
         if (one["serial"] == two["serial"] and
                 (combo["presses"], combo["releases"], combo["contacts"], combo["combo"]) == (2, 2, 2, 1)):
-            return {"tap": tap, "charged": charged, "combo": combo, "spacing_seconds": spacing}
+            return {"tap": tap, "charged": charged, "combo": combo, "spacing_seconds": spacing, **loss}
         attempts.append((spacing, one, two, combo))
     raise AssertionError(f"The original stock combo did not buffer a second attack: {attempts}")
 
@@ -1655,7 +1671,6 @@ async def read_guest_melee_contact(command, guest: Seat) -> dict:
 
 async def verify_stock_melee_edges_only(host: Seat, guest: Seat, pawn: str) -> dict:
     before = campaign_save_hashes(host.campaign)
-    started = time.time()
     frame = await equip_stock_guest_melee(host, guest, "seed-melee-edges", "old-pipe")
     guid = frame["game"]["native_guest_primary_scope"]["guid"]
     async def observe(action):
@@ -1667,10 +1682,6 @@ async def verify_stock_melee_edges_only(host: Seat, guest: Seat, pawn: str) -> d
         assert (edges[edge]["pawn"], edges[edge]["guid"]) == (pawn, guid), edges[edge]
     first_person_contacts = int(await observe("melee-local-read"))
     assert first_person_contacts >= 5, (first_person_contacts, edges)
-    recovered, = [event for event in await resident_events(guest.client / "run", frame)
-                  if event["time_unix"] >= started and event["event"] == "native_guest_melee_edge"
-                  and event.get(native_guest_melee.REPLY_RECOVERED)]
-    assert recovered["event"] == "native_guest_melee_edge" and recovered["edge"] == "release", recovered
     async def command(seat, action):
         return await portable_probe_command(seat.bridge, "portable-npc-override", action)
 
@@ -1728,7 +1739,6 @@ async def verify_stock_melee_edges_only(host: Seat, guest: Seat, pawn: str) -> d
             "host_camera_away": True, "host_replay_hits": impact["hits"]}
     assert campaign_save_hashes(host.campaign) == before, "A regular melee attack wrote campaign saves"
     return {"stock_melee_edges": {**edges, "first_person_contacts": first_person_contacts, "prop_impact": prop,
-                                  "recovered_release": recovered[native_guest_melee.INPUT_KEY],
                                   "campaign_unchanged": True}}
 
 
@@ -8906,7 +8916,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                  stock_board_offers: bool = False, stock_streamed_board: bool = False, stock_quarry_photo: bool = False,
                  stock_host_corpse_carry: bool = False, stock_flashlights: bool = False, stock_simmi_jammers: bool = False,
                  stock_fine_vintage: bool = False,
-                 stock_blueprint_read: bool = False,
+                 stock_blueprint_read: bool = False, stock_guest_regen_traits: bool = False,
                  stock_weather_travel: bool = False, stock_lightning: bool = False, stock_storm_ambience: bool = False,
                  crossroads_profile: bool = False, crossroads_gc_trial: bool | str = False,
                  crossroads_host_maintenance_trial: bool = False, rendered: bool = False,
@@ -8930,7 +8940,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                  stock_bandage_revisit: bool = False, stock_shovel: bool = False, stock_shovel_loot: bool = False,
                  stock_shovel_quest: bool = False, stock_shovel_host_quest: bool = False,
                  stock_buried_placements: bool = False,
-                 stock_take_ammo: bool = False, stock_shotguns: bool = False, stock_alternate_ammo: bool = False,
+                 stock_take_ammo: bool = False, stock_shop_unload_kit: bool = False,
+                 stock_shotguns: bool = False, stock_alternate_ammo: bool = False,
                  stock_impact_cues: bool = False,
                  stock_avatar_tail: bool = False, stock_avatar_binoculars: bool = False,
                  stock_avatar_lean: bool = False, stock_footsteps: bool = False,
@@ -9116,7 +9127,10 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
          lambda host, guest, pawn: verify_stock_wipe_chooser(host, guest, pawn, portable_probe_command, first="guest")),
         (stock_wipe_chooser, "wipe_chooser_host_first", "stock_wipe_chooser_host_first",
          lambda host, guest, pawn: verify_stock_wipe_chooser(host, guest, pawn, portable_probe_command, first="host")),
-        (stock_take_ammo, "observatory", "stock_take_ammo", verify_stock_take_ammo),
+        (stock_take_ammo, "take_ammo", "stock_take_ammo", verify_stock_take_ammo),
+        (stock_shop_unload_kit, "shop_unload_kit", "stock_shop_unload_kit", verify_stock_shop_unload_and_kit),
+        (stock_guest_regen_traits, "stock_guest_regen_traits", "stock_guest_regen_traits",
+         lambda host, guest, pawn: verify_stock_guest_regen_traits(host, guest, pawn, portable_probe_command)),
         (stock_shotguns, "observatory", "stock_shotguns",
          lambda host, guest, pawn: verify_stock_take_ammo(host, guest, pawn, shotguns=True)),
         (stock_impact_cues, "observatory", "stock_impact_cues",
@@ -9392,6 +9406,10 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             for game in games:
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableWeatherTravelProbe",
                                                      fixture="portable_weather_travel_probe.lua"))
+        if stock_guest_regen_traits:
+            for game in games:
+                probes.enter_context(installed_probe(game, mod="SilverfishPortableGuestRegenTraitsProbe",
+                                                     fixture="portable_guest_regen_traits_probe.lua"))
         if stock_lightning:
             for game in games:
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableLightningProbe",
@@ -9489,7 +9507,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             proof["stock_split_refusal_overlays"] = [
                 probes.enter_context(stock_split_refusal_overlay(game)) for game in games
             ]
-        if (stock_take_ammo or stock_shotguns or stock_impact_cues or stock_loki_guest or resident_held_queue
+        if (stock_take_ammo or stock_shop_unload_kit or stock_shotguns or stock_impact_cues or stock_loki_guest
+                or resident_held_queue
                 or stock_interaction_feedback or stock_wipe_chooser):
             proof["stock_take_ammo_overlays"] = [
                 probes.enter_context(guest_weapon_fixture_overlay(game, "portable_take_ammo_probe.lua")) for game in games
@@ -10400,6 +10419,10 @@ if __name__ == "__main__":
                         help="compare Lua collection schedules or briefly stop host collection while walking")
     parser.add_argument("--crossroads-host-maintenance-trial", action="store_true",
                         help="compare Crossroads walks with host Lua maintenance running and briefly suspended")
+    parser.add_argument("--stock-guest-regen-traits", action="store_true",
+                        help="verify personal artifact effects on stock regeneration for both players")
+    parser.add_argument("--stock-shop-unload-kit", action="store_true",
+                        help="verify unloading in the stock shop and opening a stock ammo kit")
     parser.add_argument("--stock-lightning", action="store_true",
                         help="verify one stock lightning strike and thunder across a private Crossroads pair")
     parser.add_argument("--stock-storm-ambience", action="store_true",
@@ -10509,7 +10532,7 @@ if __name__ == "__main__":
                               "stock_interaction_feedback",
                               "stock_loki_control", "stock_loki_guest",
                               "stock_host_corpse_carry", "stock_host_prop_observer", "stock_streamed_pickup", "stock_flashlights", "stock_simmi_jammers",
-                              "stock_fine_vintage",
+                              "stock_fine_vintage", "stock_guest_regen_traits", "stock_shop_unload_kit",
                               "stock_weather_travel", "stock_lightning", "stock_crossroads_door", "stock_dock_gate",
                               "stock_storm_ambience",
                               "stock_melee_family", "stock_melee_edges", "stock_warehouse_switch", "stock_warehouse_board", "stock_bottle",
@@ -10566,7 +10589,7 @@ if __name__ == "__main__":
             args.stock_dead_drops, args.stock_guest_title_recovery,
             args.stock_board_offers, args.stock_streamed_board, args.stock_quarry_photo, args.tutorial_dock_melee,
             args.stock_npc_rivalry, args.stock_bandage_revisit, args.stock_shovel, args.stock_buried_placements,
-            args.stock_take_ammo, args.stock_shotguns,
+            args.stock_take_ammo, args.stock_shop_unload_kit, args.stock_guest_regen_traits, args.stock_shotguns,
             args.stock_impact_cues, args.stock_avatar_tail, args.stock_avatar_binoculars, args.stock_interaction_feedback,
             args.stock_avatar_lean, args.stock_footsteps,
             args.stock_loki_control, args.stock_loki_guest,
@@ -10671,7 +10694,8 @@ if __name__ == "__main__":
                        stock_shovel=args.stock_shovel, stock_buried_placements=args.stock_buried_placements,
                        stock_shovel_loot=args.stock_shovel_loot,
                        stock_shovel_quest=args.stock_shovel_quest, stock_shovel_host_quest=args.stock_shovel_host_quest,
-                       stock_take_ammo=args.stock_take_ammo, stock_shotguns=args.stock_shotguns,
+                       stock_take_ammo=args.stock_take_ammo, stock_shop_unload_kit=args.stock_shop_unload_kit,
+                       stock_guest_regen_traits=args.stock_guest_regen_traits, stock_shotguns=args.stock_shotguns,
                        stock_impact_cues=args.stock_impact_cues,
                        stock_avatar_tail=args.stock_avatar_tail, stock_avatar_binoculars=args.stock_avatar_binoculars,
                        stock_avatar_lean=args.stock_avatar_lean, stock_footsteps=args.stock_footsteps,

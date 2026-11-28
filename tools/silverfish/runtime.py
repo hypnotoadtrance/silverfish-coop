@@ -1305,7 +1305,7 @@ class Bridge:
         events = []
         for line in records:
             fields = line.decode("utf-8", errors="replace").split("\t")
-            if (len(fields) == 9 and fields[0] == "shop-view" and fields[3] in ("open", "close", "buy", "sell")
+            if (len(fields) == 9 and fields[0] == "shop-view" and fields[3] in ("open", "close", "buy", "sell", "unload")
                     and all(value.isascii() and value.isdigit() and len(value) <= 16 and 0 < int(value) < 2**53
                             for value in fields[1:3])
                     and all(len(value) <= 512 for value in fields[4:])):
@@ -2602,7 +2602,8 @@ class Bridge:
                                                    "health_before": _finite(fields[9]), "health_after": _finite(fields[10]),
                                                    "max_health": _finite(fields[11]), "hemophilia": fields[12] == "1"}
                 elif fields[0] in STOCK_CONSUMABLES or fields[0] in (
-                    STARTER_BAG, native_guest_consumable.MAIL_PACKAGE, native_guest_consumable.MISSING_CONTACT
+                    STARTER_BAG, native_guest_consumable.MAIL_PACKAGE, native_guest_consumable.MISSING_CONTACT,
+                    native_guest_consumable.STOCK_CONTAINER,
                 ):
                     if fields[0] == STARTER_BAG:
                         proof = parse_starter_bag(fields)
@@ -2610,6 +2611,8 @@ class Bridge:
                         proof = native_guest_consumable.parse_mail_package(fields)
                     elif fields[0] == native_guest_consumable.MISSING_CONTACT:
                         proof = native_guest_consumable.parse_missing_contact_package(fields)
+                    elif fields[0] == native_guest_consumable.STOCK_CONTAINER:
+                        proof = native_guest_consumable.parse_stock_container(fields)
                     else:
                         proof = parse_meal(fields)
                     key = CONSUMABLE_RESULT[fields[0]]
@@ -2861,12 +2864,19 @@ class Bridge:
                 elif fields[0] == "native-finite-shop-item" and len(fields) in {11, 12} and "native_finite_shop" in data:
                     data["native_finite_shop"]["offers"].append(parse_finite_shop_item(fields))
                 elif fields[0] == "native-shop-view" and len(fields) in {12, 13}:
+                    unloading = fields[1] == "unloading"
                     data["native_shop_view"] = {
                         "state": fields[1], "sequence": int(fields[2]), "map": fields[3], "pawn": fields[4], "actor": fields[5],
                         "wallet": None if fields[6] == "-" else int(fields[6]), "total": int(fields[7]),
                         "visible": int(fields[8]), "selection": int(fields[9]),
-                        "guid": None if fields[10] == "-" else fields[10], "price": None if fields[11] == "-" else int(fields[11]),
+                        "guid": None if fields[10] == "-" else fields[10],
+                        "price": None if unloading or fields[11] == "-" else int(fields[11]),
                     }
+                    if unloading:
+                        turns = native_inventory.take_ammo_target(f"{fields[10]}|{fields[11]}")
+                        if turns is None:
+                            raise ValueError("Invalid merchant backpack Take Ammo status")
+                        data["native_shop_view"]["rounds"] = turns[1]
                     if len(fields) == 13:
                         if fields[12] not in {"stock", "list"}:
                             raise ValueError("Invalid merchant screen type")

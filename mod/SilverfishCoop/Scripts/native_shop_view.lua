@@ -230,6 +230,15 @@ end
 
 local function stock_action()
     if not session or not session.screen or session.state ~= "ready" or not stock.present(session, true) then return end
+    if type(SilverfishTakeNativeShopUnload) == "function" then
+        local source, rounds = SilverfishTakeNativeShopUnload(session.screen:GetAddress())
+        if source then
+            session.unload = {guid = source, rounds = rounds}
+            request("unload", "unloading", source, rounds)
+            if not session.pending_event then close() end
+            return
+        end
+    end
     local guid, sell, value, quantity = stock.take(session)
     if not guid then return end
     local quote = session.stock_offers[guid]
@@ -307,6 +316,13 @@ local function fixture(current, action)
         if action == "back" then
             close()
         else
+            local unload = action:match("^stock%-unload:([0-9A-F]+)$")
+            if unload and #unload == 32 then
+                stock.unload_fixture(session, unload)
+                stock_action()
+                if session.state ~= "unloading" then error("The stock merchant did not queue Take Ammo", 0) end
+                return "qualified stock merchant Take Ammo observed"
+            end
             local source, guid = action:match("^stock:(%l+):([0-9A-F]+)$")
             local gesture, amount
             if not source then gesture, source, guid = action:match("^stock%-(%l+):(%l+):([0-9A-F]+)$") end
@@ -333,8 +349,9 @@ function view.command(fields, state, phase)
     local operation = fields[2]
     local stock_render = operation == view.stock_render
     local stock_refresh = operation == "native-shop-view-refresh-stock"
+    local finish_unload = operation == "native-shop-view-finish-unload"
     local unavailable = operation == "native-shop-view-unavailable"
-    if not stock_render and not stock_refresh and not unavailable
+    if not stock_render and not stock_refresh and not finish_unload and not unavailable
         and operation ~= "native-shop-view-fixture" then return end
     local catalog = fields.catalog_body
     fields.catalog_body = nil
@@ -359,7 +376,8 @@ function view.command(fields, state, phase)
     end
     local event = integer(fields[4], max_sequence)
     if not same_context(current, session and session.context) or sequence ~= session.sequence or fields[5] ~= current.profile.map
-        or (session.state ~= "pending" and session.state ~= "buying" and session.state ~= "selling")
+        or (session.state ~= "pending" and session.state ~= "buying" and session.state ~= "selling"
+            and session.state ~= "unloading")
         or not event or event ~= session.pending_event then
         error("The authenticated merchant view has expired", 0)
     end
@@ -367,7 +385,18 @@ function view.command(fields, state, phase)
         close()
         return "stock shop closed after rejected trade"
     end
-    if stock_render then
+    if finish_unload and session.state == "unloading" and session.unload and #fields == 6 then
+        local pending, ammo = session.unload, fields[6]
+        if ammo ~= "-" and (#ammo ~= 32 or not ammo:match("^[0-9A-F]+$") or ammo == pending.guid) then
+            error("The stock merchant received invalid unloaded ammo", 0)
+        end
+        if not stock.finish_unload(session, pending.guid, ammo ~= "-" and ammo or nil, pending.rounds) then
+            error("The stock merchant backpack did not reflect Take Ammo", 0)
+        end
+        session.state, session.unload, session.pending_event = "ready", nil, nil
+        return "verified stock merchant Take Ammo"
+    end
+    if stock_render and session.state ~= "unloading" then
         local balance, total = integer(fields[7], max_money), integer(fields[8], max_offers)
         if not stock.available() or #fields ~= 8 or fields[6] ~= current.profile.actor_name or not balance or not total
             or type(catalog) ~= "string" or #catalog > view.catalog_body_limit then
@@ -387,10 +416,10 @@ function view.rows(state, phase, status_row)
     local current = session and session.context
     if not current or phase ~= "connected" or state.map ~= current.profile.map
         or not same(state.world, current.world) then return {} end
-    local offer = session.stock_selection
+    local offer = session.stock_selection or session.unload
     return {status_row("native-shop-view", session.state, session.sequence, current.profile.map, current.name, current.profile.actor_name,
         session.wallet or "-", session.total, session.screen and session.total or 0, 0,
-        offer and offer.guid or "-", offer and offer.price or "-", "stock"),
+        offer and offer.guid or "-", offer and (offer.price or offer.rounds) or "-", "stock"),
         status_row("native-shop-view-request", session.sequence, current.profile.map, current.name, current.profile.actor_name,
             session.pending_event or 0, session.render_event or 0)}
 end

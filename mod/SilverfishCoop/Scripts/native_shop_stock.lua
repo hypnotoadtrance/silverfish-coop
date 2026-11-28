@@ -218,6 +218,48 @@ function stock.take(session)
     return SilverfishTakeNativeStashMove(session.screen:GetAddress())
 end
 
+function stock.finish_unload(session, source, ammo, rounds)
+    if not stock.present(session, true) then return false end
+    local screen = session.screen
+    screen.BackpackPanel:FullRefresh()
+    if ammo then
+        local cards = screen.BackpackPanel.Cards
+        local weapon_rows, ammo_rows = 0, 0
+        for index = 1, cards:GetArrayNum() do
+            local card = cards[index]
+            local item = valid(card) and card.Item
+            local guid = item and identity(item)
+            if guid == source then
+                if item[item_ammo] ~= 0 then return false end
+                weapon_rows = weapon_rows + 1
+            elseif guid == ammo then
+                if item[item_ammo] ~= rounds then return false end
+                ammo_rows = ammo_rows + 1
+            end
+        end
+        if weapon_rows ~= 1 or ammo_rows ~= 1 then return false end
+    end
+    return SilverfishSetNativeShopScreen(screen:GetAddress(), true) == true
+end
+
+function stock.unload_fixture(session, wanted)
+    local screen = session.screen
+    local cards, manager = screen.BackpackPanel.Cards, screen.ItemManager
+    for index = 1, cards:GetArrayNum() do
+        local card = cards[index]
+        if valid(card) and identity(card.Item) == wanted then
+            manager:OpenContextMenu(card)
+            local menu = manager.ItemContextMenu
+            if not valid(menu) or not same(menu["Item Card"], card) then
+                error("The stock merchant Take Ammo menu did not select the guest's card", 0)
+            end
+            manager:ActionSplitStack()
+            return
+        end
+    end
+    error("The stock merchant backpack did not show the loaded weapon", 0)
+end
+
 function stock.move_fixture(session, side, wanted, gesture, amount)
     local screen, group = session.screen, cards[side]
     local rows = group and screen.ShopPanel[group] or screen.BackpackPanel.Cards

@@ -60,6 +60,7 @@ async def verify_stock_lightning(host, guest, pawn, probe):
         return (await probe(seat.bridge, "portable-lightning", action)).strip()
 
     assert await asyncio.gather(lightning(host, "arm"), lightning(guest, "arm")) == ["armed", "armed"]
+    baseline_lights = int(await lightning(guest, "light"))
     # Arming may load the stock effect library. Give the host detector a chance to bind the loaded graph.
     await asyncio.sleep(1.1)
     prior_serials = {row["serial"] for row in authority["game"].get("native_weather_lightning", [])}
@@ -83,6 +84,8 @@ async def verify_stock_lightning(host, guest, pawn, probe):
     assert same_point(displayed["position"], captured["position"]) and same_rotation(displayed["rotation"], captured["rotation"]), displayed
 
     await wait_resident_status(host_run, lambda frame: host_ready(frame) and not host_strike(frame), timeout=6)
+    retired_lights = int(await lightning(guest, "light"))
+    assert retired_lights == baseline_lights, (baseline_lights, retired_lights)
     host_report, guest_report = map(parse_witness, await asyncio.gather(lightning(host, "read"), lightning(guest, "read")))
     assert await asyncio.gather(lightning(host, "disarm"), lightning(guest, "disarm")) == ["cleared", "cleared"]
     assert (host_report["stock_bolts"], host_report["stock_explosions"], host_report["stock_thunder"],
@@ -104,4 +107,5 @@ async def verify_stock_lightning(host, guest, pawn, probe):
     assert campaign_save_hashes(host.campaign) == checkpoint, "Lightning projection wrote a campaign save"
     return {"stock_lightning": {"host_capture": captured, "guest_playback": displayed,
                                 "host_stock_dispatch": host_report, "guest_stock_effect_calls": guest_report,
-                                "guest_service_event": played[0], "campaign_unchanged": True}}
+                                "guest_service_event": played[0], "campaign_unchanged": True,
+                                "guest_visible_lights": {"before": baseline_lights, "after": retired_lights}}}

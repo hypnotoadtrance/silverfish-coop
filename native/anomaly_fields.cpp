@@ -72,6 +72,7 @@ namespace
     constexpr auto fixed_prop = STR("/Game/Assets/StaticMeshes/Destructable/Explosive_Prop_Master_BP.Explosive_Prop_Master_BP_C");
     constexpr auto standing_tank_class = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Standing_FuelTank.Prop_Standing_FuelTank_C");
     constexpr auto destructible = STR("/Game/Assets/StaticMeshes/Destructable/Static_DestructableObject_Master_BP.Static_DestructableObject_Master_BP_C");
+    constexpr auto landmine_class = STR("/Game/Classes/Equipment/Eqp_LandMine.Eqp_LandMine_C");
     constexpr auto drum_fire_class = STR("/Game/Classes/Anomalies/Fire_Molotov.Fire_Molotov_C");
     constexpr std::array<std::wstring_view, 4> canister_classes{
         STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_PropaneTank_Small.Prop_PropaneTank_Small_C"),
@@ -117,7 +118,7 @@ namespace
     U::FName fuel_drum, fuel_drum_graph, prop_broken, receive_tick, drum_fire_name, standing_tank_name;
     U::FName user_construction_script, scrap_wood_post_name;
     std::array<U::FName, 5> fixed_prop_events;
-    U::FName destructible_name;
+    U::FName destructible_name, landmine_name, detonate_mine;
     U::FName acid_pool_name, acid_dot_name, acid_fizzle, acid_extinguish, acid_actor_damage, dot_damage, receive_begin;
     std::array<U::FName, 8> destructible_events;
     thread_local bool guest_session{};
@@ -879,6 +880,11 @@ namespace
         return type && base && static_cast<U::UClass*>(type)->IsChildOf(base);
     }
 
+    bool placed_landmine_class(U::UObject* type)
+    {
+        return type && type->GetFName() == landmine_name && type->GetPathName() == landmine_class;
+    }
+
     U::UWorld* destructible_world(U::AActor* actor)
     {
         auto* world = actor->GetWorld();
@@ -1592,10 +1598,11 @@ namespace
         const bool prop_event = name == receive_tick || std::ranges::find(canister_events, name) != canister_events.end();
         const bool fixed_event = !field && std::find(fixed_prop_events.begin(), fixed_prop_events.end(), name) != fixed_prop_events.end();
         const bool destructible_event = !field && std::ranges::find(destructible_events, name) != destructible_events.end();
+        const bool mine_event = name == detonate_mine;
         const bool patch_event = std::ranges::find(patch_events, name) != patch_events.end();
         if ((!field && !trap && !roaming_event && !gravity_event && !pyrogeist_event && !fire_event &&
             !shadow_event && !angler_event && !observer_event && !prop_event && !fixed_event && !destructible_event &&
-            !patch_event && !radiation_event) || !U::IsInGameThreadRaw() ||
+            !patch_event && !radiation_event && !mine_event) || !U::IsInGameThreadRaw() ||
             call.OriginalFunctionCallPrevented() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
         auto* type = actor->GetClassPrivate();
         if (!type) return;
@@ -1625,9 +1632,11 @@ namespace
         auto* binding = function->GetOuterPrivate();
         const bool ball_radiation = radiation_event && binding == type && function->GetNumParms() == 1 &&
             !function->GetReturnProperty() && spinning_radiation(actor, type);
-        if (destructible_event && binding && binding->GetFName() == destructible_name &&
-            binding->GetPathName() == destructible && type->IsChildOf(static_cast<U::UClass*>(binding)) &&
-            actor->HasAnyFlags(U::RF_WasLoaded))
+        const bool stock_destructible = destructible_event && binding && binding->GetFName() == destructible_name &&
+            binding->GetPathName() == destructible && type->IsChildOf(static_cast<U::UClass*>(binding));
+        const bool stock_placed_mine = mine_event && binding == type && placed_landmine_class(type) &&
+            function->GetNumParms() == 0 && !function->GetReturnProperty();
+        if ((stock_destructible || stock_placed_mine) && actor->HasAnyFlags(U::RF_WasLoaded))
         {
             auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
             if (replicates && !replicates->GetPropertyValueInContainer(actor) &&
@@ -1880,6 +1889,8 @@ namespace silverfish::native_anomaly_fields
             U::FName{STR("ExecuteUbergraph_Explosive_Prop_Master_BP"), U::FNAME_Add},
         };
         destructible_name = U::FName{STR("Static_DestructableObject_Master_BP_C"), U::FNAME_Add};
+        landmine_name = U::FName{STR("Eqp_LandMine_C"), U::FNAME_Add};
+        detonate_mine = U::FName{STR("Detonate"), U::FNAME_Add};
         destructible_events = {
             U::FName{STR("DealDamage"), U::FNAME_Add},
             U::FName{STR("Damage_Feedback"), U::FNAME_Add},
@@ -2063,12 +2074,15 @@ namespace silverfish::native_anomaly_fields
                 auto* actor = dot != path.npos && path.size() <= 384 &&
                     silverfish::world_path::package(RC::StringViewType{path}.substr(0, dot))
                     ? U::UObjectGlobals::StaticFindObject<U::AActor*>(nullptr, nullptr, path.c_str()) : nullptr;
-                auto* world = actor && !actor->IsUnreachable() && actor->HasAnyFlags(U::RF_WasLoaded) &&
-                    destructible_class(actor->GetClassPrivate()) ? destructible_world(actor) : nullptr;
+                auto* type = actor && !actor->IsUnreachable() && actor->HasAnyFlags(U::RF_WasLoaded)
+                    ? actor->GetClassPrivate() : nullptr;
+                const bool breakable = type && destructible_class(type);
+                auto* world = breakable || placed_landmine_class(type) ? destructible_world(actor) : nullptr;
                 const bool scoped = address && reinterpret_cast<std::uintptr_t>(world) == address;
                 current.set_bool(scoped);
                 current.set_bool(scoped && guest_world(world));
-                return 2;
+                current.set_bool(scoped && breakable && property<U::FObjectProperty>(actor, STR("Sound_Break")));
+                return 3;
             });
     }
 }

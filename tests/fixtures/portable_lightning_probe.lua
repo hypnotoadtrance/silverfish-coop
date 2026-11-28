@@ -140,6 +140,15 @@ local function command(action)
         return "armed"
     end
     assert(observing(pawn) and not sample.error, sample and sample.error)
+    if action == "light" then
+        local light_class = find("/Script/Engine.DirectionalLightComponent")
+        local visible = 0
+        for _, light in ipairs(pawn:K2_GetComponentsByClass(light_class) or {}) do
+            if valid(light) and same(light:GetOwner(), pawn)
+                and light:IsVisible() and light.Intensity > 0 then visible = visible + 1 end
+        end
+        return tostring(visible)
+    end
     if action == "read" then
         return table.concat({sample.stock_bolts, sample.explosions, sample.damage, sample.thunder,
             sample.strike_fx, sample.blast_fx, sample.explosion_position or "-", sample.explosion_rotation or "-",

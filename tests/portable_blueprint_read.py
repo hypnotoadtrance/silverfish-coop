@@ -33,7 +33,8 @@ async def verify_stock_blueprint_read(host, guest, pawn, probe):
             while await command(guest, f"guest-item\t{guid}") != count:
                 await asyncio.sleep(.15)
 
-    assert (await submit(guest_run, "native-inventory-view-fixture", target="stock"))["ok"]
+    opened = await submit(guest_run, "native-inventory-view-fixture")
+    assert opened["ok"], opened
     await wait_resident_status(guest_run, lambda frame: inventory_state(frame) == "stock")
     save_hashes = checkpoints()
     started = time.time()
