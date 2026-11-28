@@ -2163,12 +2163,27 @@ namespace
                         if (owner != guests.end() && owner->state == census::RosterMemberState::ready &&
                             census::read_pawn(world, owner->pawn, true, pawn) && pawn.save)
                         {
-                            auto result = items::capture_inventory_bootstrap(pawn.actor, pawn.save);
-                            failure = result.reason;
-                            captured = std::move(result.body);
-                            if (failure.empty() && !captured.empty() && captured.size() <= items::inventory_bootstrap_max_bytes)
-                                outcome = "captured";
-                            else if (failure.empty()) failure = "guest_inventory_bootstrap_body_unavailable";
+                            auto* detached = pawn.save;
+                            if (snapshot.contains("\nnative-resident-host-status\t1\n"))
+                            {
+                                const auto id = fields[5];
+                                std::string character{id};
+                                for (const auto offset : {20, 16, 12, 8}) character.insert(offset, 1, '-');
+                                census::Pawn host;
+                                detached = census::read_pawn(world, observed.roster->pawn, true, host)
+                                    ? silverfish::native_host_guest_save::find_live(*observed.roster, host.save,
+                                        silverfish::native_save_scope::selected_id(), character, fields[6])
+                                    : nullptr;
+                            }
+                            if (detached == pawn.save)
+                            {
+                                auto result = items::capture_inventory_bootstrap(pawn.actor, detached);
+                                failure = result.reason;
+                                captured = std::move(result.body);
+                                if (failure.empty() && !captured.empty() && captured.size() <= items::inventory_bootstrap_max_bytes)
+                                    outcome = "captured";
+                                else if (failure.empty()) failure = "guest_inventory_bootstrap_body_unavailable";
+                            }
                         }
                     }
                 }
@@ -2212,8 +2227,18 @@ namespace
         const auto scope = observation.scope;
         const auto& value = fields.values;
 
-        if (action == NativeCommand::host_guest_bind && (fields.count == 7 || fields.count == 8))
+        if (action == NativeCommand::host_guest_bind)
         {
+            std::optional<guests::CreatorProfile> creator;
+            std::string_view generation;
+            if (fields.count == 11 && value[7] == "creator" && !value[8].empty() && value[8].size() <= 256 &&
+                !value[9].empty() && value[9].size() <= 1280 && !value[10].empty() && value[10].size() <= 1000)
+                creator = guests::CreatorProfile{value[8], value[9], value[10]};
+            else if (fields.count == 8 && stock_generation(value[7]))
+                generation = value[7];
+            else if (fields.count != 7 && !(fields.count == 8 && value[7] == "-"))
+                return refuse("The native guest save generation or creator profile did not match");
+
             std::optional<double> health;
             if (value[6] != "-")
             {
@@ -2224,10 +2249,8 @@ namespace
                     return refuse("The saved guest health did not match");
                 health = amount;
             }
-            const auto generation = fields.count == 8 && value[7] != "-" ? value[7] : std::string_view{};
-            if (!generation.empty() && !stock_generation(generation)) return refuse("The guest generation did not match");
             const auto bound = guests::bind(roster, stock,
-                {scope, value[5], value[2], value[3], value[4], generation, health});
+                {scope, value[5], value[2], value[3], value[4], generation, health, creator});
             return bound.save ? save::TitleResult{true, true, "native guest save bound"} : refuse(bound.reason);
         }
         if (action == NativeCommand::host_guest_retain && fields.count == 4)

@@ -1,4 +1,5 @@
 #include "host_guest_save.hpp"
+#include "stock_guest_profile.hpp"
 #include "host_resume.hpp"
 
 #include <algorithm>
@@ -245,6 +246,7 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
     auto* instance = exact_host(roster, stock, request.scope);
     const auto character = character_id(request.character);
     if (!instance || character.empty() || (!request.generation.empty() && !valid_generation(request.generation)) ||
+        (request.creator && !request.generation.empty()) ||
         (request.health && (!std::isfinite(*request.health) || *request.health < 0)))
         return reject("The native guest binding values are unavailable");
     const auto current = observe(roster);
@@ -303,6 +305,26 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
         if (!prepared.save) return reject(prepared.reason);
         detached = prepared.save;
     }
+    const bool fresh = !prior && request.generation.empty();
+    if (fresh)
+    {
+        const auto summary = personal_summary(detached);
+        const auto defaults = personal_summary(stock->GetClassPrivate()->GetClassDefaultObject().Get());
+        if (!summary || !defaults || defaults->backpack != summary->backpack || defaults->equipment != summary->equipment)
+            return reject("The fresh native guest save differs from stock inventory defaults");
+    }
+    if (!prior && !save::reference_detached_guest_save(instance, detached, true))
+        return reject("The detached native guest save reference is unavailable");
+    const auto discard = [&] {
+        if (!prior) save::reference_detached_guest_save(instance, detached, false);
+    };
+    if (fresh && request.creator &&
+        !silverfish::native_stock_guest_profile::install_fresh(
+            detached, instance, request.creator->name, request.creator->appearance, request.creator->profile))
+    {
+        discard();
+        return reject("The stock guest creator profile could not be applied");
+    }
     const auto checked = observe(roster);
     if (!checked.roster || exact_host(*checked.roster, stock, request.scope) != instance ||
         !exact_campaign(instance, stock, request.scope) || !unique_save(*checked.roster, detached, nullptr) ||
@@ -311,25 +333,22 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
                 value.pawn_name == request.pawn && value.controller_name == request.controller &&
                 value.connection_name == request.connection && ready_member(*checked.roster, value);
         }) || object(pawn, STR("Save")) != stock)
+    {
+        discard();
         return reject("The exact native guest connection changed while preparing the save");
+    }
 
     const auto summary = personal_summary(detached);
     auto* health = field<U::FDoubleProperty>(detached, STR("PlayerHealth"));
     if (!summary || !health || detached->GetClassPrivate() != stock->GetClassPrivate())
-        return reject("The detached native guest save schema is unavailable");
-    if (!prior && request.generation.empty())
     {
-        const auto defaults = personal_summary(detached->GetClassPrivate()->GetClassDefaultObject().Get());
-        if (!defaults || defaults->backpack != summary->backpack || defaults->equipment != summary->equipment)
-            return reject("The fresh native guest save differs from stock inventory defaults");
+        discard();
+        return reject("The detached native guest save schema is unavailable");
     }
-    const bool fresh = !prior && request.generation.empty();
     auto points = prior ? summary->health : request.health.value_or(fresh ? max_health : summary->health);
     points = std::min(points, max_health);
     const bool downed = points <= 0 || (prior && prior->downed && points <= 1);
     if (downed) points = std::min(1.0, max_health);
-    if (!prior && !save::reference_detached_guest_save(instance, detached, true))
-        return reject("The detached native guest save reference is unavailable");
     auto* target = slot->ContainerPtrToValuePtr<void>(pawn);
     health->SetPropertyValueInContainer(detached, points);
     slot->SetObjectPropertyValue(target, detached);
@@ -338,7 +357,7 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
     {
         if (slot->GetObjectPropertyValue(target) == detached) slot->SetObjectPropertyValue(target, stock);
         health->SetPropertyValueInContainer(detached, summary->health);
-        if (!prior) save::reference_detached_guest_save(instance, detached, false);
+        discard();
         return reject("The detached native guest save binding did not verify");
     }
 

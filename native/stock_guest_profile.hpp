@@ -18,4 +18,8 @@ namespace silverfish::native_stock_guest_profile
     // owns the editor and its temporary SaveGame through this observation.
     std::optional<native_stock_creator::GuestChoice> capture(RC::Unreal::UObject* editor,
         RC::Unreal::UObject* save, Route route = Route::stock, std::string_view confirmed_name = {});
+
+    // Materialize the authenticated stock creation choices in a fresh, detached save.
+    bool install_fresh(RC::Unreal::UObject* save, RC::Unreal::UObject* game_instance, std::string_view name,
+        std::string_view appearance, std::string_view profile);
 }

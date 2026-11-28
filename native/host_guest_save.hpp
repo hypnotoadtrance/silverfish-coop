@@ -10,10 +10,16 @@
 
 namespace silverfish::native_host_guest_save
 {
+    struct CreatorProfile
+    {
+        std::string_view name, appearance, profile;
+    };
+
     struct BindRequest
     {
         std::string_view scope, character, pawn, controller, connection, generation;
         std::optional<double> health;
+        std::optional<CreatorProfile> creator;
     };
 
     struct BindResult

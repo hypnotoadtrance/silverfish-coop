@@ -29,6 +29,10 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _INDEX = re.compile(r"(?:0|[1-9][0-9]{0,3})")
 _NATIVE_STATUS = "native_resident_guest_status"
 _HEADER = b"inventory-layout\t"
+_CHARACTER = b"character-profile\t"
+_CHARACTER_VERSION = b"1\t"
+_MAX_CHARACTER_TEXT = 8192
+_HEX_TEXT = re.compile(rb"[0-9A-F]+")
 
 
 def _token(value):
@@ -36,8 +40,19 @@ def _token(value):
 
 
 def _valid_body(body):
-    return (type(body) is bytes and 0 < len(body) <= MAX_BODY
-            and body.startswith(_HEADER) and body.endswith(b"\n"))
+    if (type(body) is not bytes or not 0 < len(body) <= MAX_BODY
+            or not body.startswith(_HEADER) or not body.endswith(b"\n")):
+        return False
+    first_row = body.find(b"\n") + 1
+    if not body.startswith(_CHARACTER, first_row):
+        return True
+    start = first_row + len(_CHARACTER)
+    if not body.startswith(_CHARACTER_VERSION, start):
+        return False
+    start += len(_CHARACTER_VERSION)
+    end = body.find(b"\n", start, start + 2 * _MAX_CHARACTER_TEXT + 1)
+    size = end - start
+    return 4 <= size <= 2 * _MAX_CHARACTER_TEXT and size % 2 == 0 and _HEX_TEXT.fullmatch(body, start, end) is not None
 
 
 @dataclass(frozen=True)

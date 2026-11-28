@@ -128,6 +128,7 @@ namespace
     constexpr auto sort_path = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_Inventory.FL_Inventory_C:SortItemArray");
     constexpr auto library_path = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_Inventory.Default__FL_Inventory_C");
     constexpr auto item_path = STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct");
+    constexpr auto character_path = STR("/Game/Classes/Libraries/Structs/PlayerCharacter_Struct.PlayerCharacter_Struct");
     constexpr auto guid_path = STR("/Script/CoreUObject.Guid");
     constexpr auto class_name = STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81");
     constexpr auto ammo_name = STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788");
@@ -3331,7 +3332,71 @@ namespace
 
     constexpr int max_bootstrap_equipment = 64;
     constexpr std::array<std::string_view, 4> bootstrap_stores{"backpack", "equipment", "armor", "helmet"};
-    thread_local Unreal::FWeakObjectPtr bootstrapped_inventory;
+    constexpr std::size_t max_bootstrap_character_text = 8192;
+    constexpr std::string_view bootstrap_character_prefix = "character-profile\t";
+    constexpr std::string_view bootstrap_character_hex = "0123456789ABCDEF";
+    struct BootstrappedInventory
+    {
+        Unreal::FWeakObjectPtr save;
+        bool character{};
+    };
+    thread_local BootstrappedInventory bootstrapped_inventory;
+
+    Unreal::FStructProperty* bootstrap_character_property(Unreal::UObject* save)
+    {
+        auto* type = find<Unreal::UScriptStruct>(character_path);
+        auto* property = field<Unreal::FStructProperty>(save, STR("Character"));
+        return type && property && property->GetStruct().Get() == type &&
+            property->GetSize() == type->GetStructureSize() ? property : nullptr;
+    }
+
+    std::string bootstrap_character_text(Unreal::UObject* save, Unreal::FStructProperty* property, const void* value)
+    {
+        Unreal::FString decoded;
+        property->ExportTextItem_Direct(decoded, value, nullptr, save, Unreal::PPF_Delimited);
+        if (decoded.Len() < 2 || static_cast<std::size_t>(decoded.Len()) > max_bootstrap_character_text) return {};
+        const std::wstring_view text{*decoded, static_cast<std::size_t>(decoded.Len())};
+        if (!text.starts_with(L'(') || !text.ends_with(L')') || text.find(L'\0') != text.npos) return {};
+        auto encoded = RC::to_utf8_string(text);
+        return encoded.size() <= max_bootstrap_character_text ? std::move(encoded) : std::string{};
+    }
+
+    std::string bootstrap_character_record(Unreal::UObject* save)
+    {
+        auto* property = bootstrap_character_property(save);
+        if (!property) return {};
+        const auto text = bootstrap_character_text(save, property, property->ContainerPtrToValuePtr<void>(save));
+        if (text.empty()) return {};
+        std::string record{bootstrap_character_prefix};
+        record.append("1\t");
+        record.reserve(record.size() + 2 * text.size() + 1);
+        for (const unsigned char byte : text)
+        {
+            record.push_back(bootstrap_character_hex[byte >> 4]);
+            record.push_back(bootstrap_character_hex[byte & 15]);
+        }
+        record.push_back('\n');
+        return record;
+    }
+
+    bool import_bootstrap_character(Unreal::UObject* save, Unreal::FStructProperty* property, void* value,
+        std::string_view encoded)
+    {
+        if (encoded.size() < 4 || encoded.size() % 2 || encoded.size() > 2 * max_bootstrap_character_text) return false;
+        std::string decoded;
+        decoded.reserve(encoded.size() / 2);
+        for (std::size_t index = 0; index < encoded.size(); index += 2)
+        {
+            const auto high = bootstrap_character_hex.find(encoded[index]);
+            const auto low = bootstrap_character_hex.find(encoded[index + 1]);
+            if (high == encoded.npos || low == encoded.npos || (high == 0 && low == 0)) return false;
+            decoded.push_back(static_cast<char>((high << 4) | low));
+        }
+        if (!decoded.starts_with('(') || !decoded.ends_with(')')) return false;
+        const auto text = RC::to_wstring(decoded);
+        const auto* tail = property->ImportText_Direct(text.c_str(), value, save, Unreal::PPF_Delimited, nullptr);
+        return tail == text.data() + text.size() && bootstrap_character_text(save, property, value) == decoded;
+    }
 
     bool inventory_row_text(std::string_view text)
     {
@@ -5144,7 +5209,8 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
         selected < -1 || selected >= equipment.Num())
         return {{}, "guest_inventory_bootstrap_layout"};
     std::set<Guid> identities;
-    std::string rows;
+    auto rows = bootstrap_character_record(context.save);
+    if (rows.empty()) return {{}, "guest_inventory_bootstrap_character_capture"};
     auto* base = inventory.item_class->GetMetaClass().Get();
     const auto append = [&](std::size_t store, int index, const void* row) {
         const auto guid = inventory.identity(row);
@@ -5177,7 +5243,7 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
 
 bool silverfish::native_guest_item::inventory_bootstrap_ready(const Unreal::UObject* save)
 {
-    return Unreal::IsInGameThreadRaw() && save && bootstrapped_inventory.Get() == save;
+    return Unreal::IsInGameThreadRaw() && save && bootstrapped_inventory.save.Get() == save;
 }
 
 std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
@@ -5205,7 +5271,6 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         return wrong_owner;
     Inventory inventory;
     if (!bind_inventory(context, inventory).empty()) return "guest_inventory_bootstrap_schema";
-    const std::array<Unreal::FProperty*, 4> stores{inventory.backpack, inventory.equipment, inventory.armor, inventory.helmet};
     auto* defaults = context.save->GetClassPrivate()->GetClassDefaultObject().Get();
     if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject)) return "guest_inventory_bootstrap_schema";
     const auto empty = [&](const void* row) {
@@ -5245,8 +5310,20 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         !inventory_integer(layout[4], populated) || populated < 0 || populated > sizes[0] + sizes[1] + 2)
         return bad_layout;
 
+    Unreal::FStructProperty* character{};
+    std::array<std::string_view, 3> character_record{};
+    if (body.starts_with(bootstrap_character_prefix))
+    {
+        if (!inventory_fields(line(), character_record) || character_record[1] != "1" ||
+            !(character = bootstrap_character_property(context.save)))
+            return "guest_inventory_bootstrap_character_schema";
+    }
+    constexpr std::size_t character_store = bootstrap_stores.size();
+    const std::array<Unreal::FProperty*, character_store + 1> properties{
+        inventory.backpack, inventory.equipment, inventory.armor, inventory.helmet, character};
+    const auto stores = std::span{properties}.first(character ? properties.size() : character_store);
     using Value = std::unique_ptr<void, PropertyDeleter>;
-    std::array<Value, 4> staged;
+    std::array<Value, character_store + 1> staged;
     for (std::size_t store = 0; store < stores.size(); ++store)
     {
         auto* property = stores[store];
@@ -5279,13 +5356,16 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         if (!import_bootstrap_row(context, inventory, item, guid, type, fields[5])) return bad_row;
     }
     if (!body.empty()) return bad_layout;
+    if (saved.Get() != context.save || pawn_ref.Get() != context.pawn) return wrong_owner;
+    if (character && !import_bootstrap_character(context.save, character, staged[character_store].get(), character_record[2]))
+        return "guest_inventory_bootstrap_character_text";
     if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope) ||
         saved.Get() != context.save || pawn_ref.Get() != context.pawn || object(context.controller, STR("Pawn")) != context.pawn ||
         object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save)
         return wrong_owner;
     if (!seed_inventory()) return "guest_inventory_bootstrap_local_inventory_changed";
 
-    std::array<Value, 4> previous;
+    std::array<Value, character_store + 1> previous;
     for (std::size_t store = 0; store < stores.size(); ++store)
     {
         auto* property = stores[store];
@@ -5308,7 +5388,7 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         inventory.selected->SetPropertyValueInContainer(context.save, old_selection);
         return "guest_inventory_bootstrap_readback";
     }
-    bootstrapped_inventory = saved;
+    bootstrapped_inventory = {saved, character != nullptr};
     return {};
 }
 
@@ -5381,6 +5461,8 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
         Unreal::UFunction* function{};
     };
     std::array actions{
+        Refresh{pawn, STR("/Game/Classes/Player/Player_FP.Player_FP_C:Compile_VoxSetup"),
+            STR("Compile_VoxSetup"), bootstrapped_inventory.character},
         Refresh{context.instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:UpdateHelmet"),
             STR("UpdateHelmet"), helmet || !head->Identical_InContainer(pawn, defaults)},
         Refresh{context.instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:UpdateArmor"),
@@ -5845,7 +5927,7 @@ void silverfish::native_guest_item::shutdown()
     if (tap_birth_hook != Hook::ERROR_ID) Hook::UnregisterCallback(tap_birth_hook);
     tap_birth_hook = Hook::ERROR_ID;
     local_selection = {};
-    bootstrapped_inventory = Unreal::FWeakObjectPtr{};
+    bootstrapped_inventory = {};
     projected_reload = {};
     for (auto& callback : flare_hooks)
     {

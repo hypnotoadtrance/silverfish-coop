@@ -15,6 +15,9 @@ PAWN = f"Player_FP_C {AREA}.Observitory_P:PersistentLevel.Player_FP_C_1"
 BODY = b"inventory-layout\t1\t8\t-1\t1\nitem\tbackpack\t0\t" + (
     b";".join(sha256(str(value).encode()).hexdigest().encode() for value in range(30))
 ) + b"\n"
+CHARACTER_TEXT = '(Character_Name="Sølv\tScout\n雪",VoxRef=Scout,Traits=(Bounty))'.encode("utf-8")
+CHARACTER_ROW = b"character-profile\t1\t" + CHARACTER_TEXT.hex().upper().encode("ascii") + b"\n"
+BODY_WITH_CHARACTER = BODY.replace(b"\n", b"\n" + CHARACTER_ROW, 1)
 
 
 class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
@@ -48,6 +51,7 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chunked_snapshot_is_captured_once_and_preserved_on_rejoin(self):
         client, boot = self.client(self.request), inventory.GuestBootstrap()
+        self.host_bridge.capture_guest_inventory.return_value = BODY_WITH_CHARACTER
         with patch.object(inventory, "CHUNK_BYTES", 256):
             self.assertFalse(boot.ready(client))
             await boot.sync(client)
@@ -56,13 +60,22 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(client.transport.request.await_count, 1)
         self.host_bridge.capture_guest_inventory.assert_awaited_once_with(SESSION, EPOCH, AREA, OWNER, PAWN)
         client.bridge.project_guest_inventory.assert_awaited_once_with(
-            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 1, BODY)
+            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 1, BODY_WITH_CHARACTER)
 
         client.last_game["pawns"]["local"]["name"] = PAWN + "3"
         await boot.sync(client)
         self.assertTrue(boot.ready(client))
         self.assertEqual(client.bridge.project_guest_inventory.await_count, 1)
         await boot.close()
+
+    async def test_unknown_or_unbounded_character_record_is_refused_before_transfer(self):
+        for row in (b"character-profile\t2\t2829\n", b"character-profile\t1\t282\n",
+                    b"character-profile\t1\t" + b"A0" * 8193 + b"\n"):
+            with self.subTest(length=len(row)):
+                self.host_bridge.capture_guest_inventory.return_value = BODY.replace(b"\n", b"\n" + row, 1)
+                with self.assertRaisesRegex(RuntimeError, "native_guest_inventory_capture_invalid"):
+                    await self.request({"target": f"{SESSION}@{EPOCH}@0", "operation_id": "4" * 32}, timeout=5)
+                self.assertFalse(self.source.transfers)
 
     async def test_stale_visit_and_bad_digest_do_not_reach_the_game(self):
         async def incorrect_reply(payload, *, timeout):

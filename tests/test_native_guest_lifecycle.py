@@ -192,6 +192,17 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
             await host.bind_guest_save(bridge, pawn, character, {"creator_profile": "custom"}, "-", binding=binding)
         self.assertEqual(bridge.command.await_count, 1)
 
+        appearance = "-|-|-|-|-|-|-|-|-|-"
+        profile = "kit0|-|1.0000|-|-|-||-"
+        host.store = Mock()
+        host.store.character_names.return_value = {character: "Custom guest"}
+        bridge.command.reset_mock()
+        await host.bind_guest_save(bridge, pawn, character, {
+            "creator_appearance": appearance, "creator_profile": profile,
+        }, "-", binding=binding)
+        bridge.command.assert_awaited_once_with("native-guest-bind-exact", pawn, controller, connection, character,
+                                              "-", "creator", "Custom guest", appearance, profile, timeout=7)
+
     def test_stock_pawn_departure_queues_only_the_last_exact_private_save(self):
         host = object.__new__(Host)
         host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True}

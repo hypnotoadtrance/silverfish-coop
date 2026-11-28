@@ -2432,8 +2432,8 @@ class Host:
         await self.store.wait_for_checkpoint()
         if self.stopping:
             return {"ok": False, "error": "host_stopping"}
-        if self.resident_native_host and ({"appearance", "profile"} & request.keys()):
-            return {"ok": False, "error": "native_host_custom_guest_profile_unavailable"}
+        if self.resident_native_host and ("appearance" in request) != ("profile" in request):
+            return {"ok": False, "error": "native_host_incomplete_guest_profile"}
         try:
             created = self.store.create_linked_character(guest_id, request["name"], request["operation_id"],
                                                          appearance=request.get("appearance"), profile=request.get("profile"))
@@ -3163,16 +3163,20 @@ class Host:
                 raise RuntimeError("This guest character requires the staged native save bridge")
             verified = await asyncio.to_thread(native_host_save.guest_record, self.native_profile, frame, character)
             arguments = (verified["slot"],)
-        elif self.resident_native_host and (saved.get("creator_appearance") or saved.get("creator_profile")):
-            raise RuntimeError("The native Host cannot yet create a detached save from a custom guest profile")
         if binding is not None:
             if (binding.pawn, binding.character_id) != (pawn, character):
                 raise RuntimeError("The authenticated native guest save scope is unavailable")
-            if not frame and (appearance := saved.get("creator_appearance")):
-                arguments = ("-", *appearance.split("|"))
-                if profile := saved.get("creator_profile"):
+            appearance, profile = saved.get("creator_appearance"), saved.get("creator_profile")
+            if not frame and self.resident_native_host:
+                if bool(appearance) != bool(profile):
+                    raise RuntimeError("The native Host requires a complete custom guest profile")
+                if appearance:
                     name = self.store.character_names({character})[character]
-                    arguments += (profile, name)
+                    arguments = ("creator", name, appearance, profile)
+            elif not frame and appearance:
+                arguments = ("-", *appearance.split("|"))
+                if profile:
+                    arguments += (profile, self.store.character_names({character})[character])
             snapshot = await bridge.command("native-guest-bind-exact", pawn, binding.controller,
                                             binding.connection, character, health, *arguments, timeout=7)
         elif self.resident_native_host:
