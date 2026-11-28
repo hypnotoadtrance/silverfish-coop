@@ -140,11 +140,21 @@ end
 
 local function remove_stock()
     local pawn, instance, save = current()
-    local row = fixture_slot(save)
-    assert(not valid(pawn.EquipedItem) or exact(pawn.EquipedItem, pistol_path),
-        "refusing to clear while another item is held")
+    local row, index = fixture_slot(save)
+    local held = pawn.EquipedItem
+    if valid(held) then
+        assert(row and save.PlayerEquipIndex == index - 1 and same(held:GetClass(), row[item_class])
+            and same(held:GetWorld(), pawn:GetWorld()) and held:HasAuthority() and same(held:GetOwner(), pawn)
+            and same(held.Instigator, pawn) and same(held.User, pawn) and held.HeldByPlayer == true,
+            "refusing to clear a held actor without the exact local fixture row")
+    end
     if row then instance:RemoveItemFromLoadout(row) end
     assert(not fixture_slot(save), "stock loadout did not remove the fixture GUID")
+    if same(pawn.EquipedItem, held) then
+        -- Stock loadout removal can leave the local first-person actor in hand.
+        pawn.EquipedItem = nil
+        held:K2_DestroyActor()
+    end
 end
 
 local function clear(id)
@@ -194,7 +204,7 @@ LoopInGameThreadWithDelay(40, function()
             finish(request.id, request.action ~= "rollback", request.failure or result)
             return
         end
-        local failure = result or "stock equipment did not settle"
+        local failure = result or ("stock reload fixture " .. request.action .. " did not settle")
         local qualified, state = pcall(diagnostic)
         if qualified then failure = tostring(failure) .. " [" .. state .. "]" end
         if request.action == "seed" and seeded then
