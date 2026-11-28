@@ -410,11 +410,11 @@ local function save_lifecycle_failure(name, rows)
 end
 
 local function install_lifecycle_witness()
-    local prepare, rebind, remember, restore = SilverfishPrepareNativeGuestSaveView,
-        SilverfishRebindNativeGuestSaveView, SilverfishRememberNativeGuestTravelStep, SilverfishRestoreNativeGuestSaveView
+    local prepare, rebind, stage_world, restore = SilverfishPrepareNativeGuestSaveView,
+        SilverfishRebindNativeGuestSaveView, SilverfishStageNativeGuestWorldStart, SilverfishRestoreNativeGuestSaveView
     local release, refresh, selected = SilverfishReleaseNativeSaveScope,
         SilverfishRefreshNativeTitleSingleplayer, SilverfishSelectedNativeSaveScope
-    if type(prepare) ~= "function" or type(rebind) ~= "function" or type(remember) ~= "function" or type(restore) ~= "function"
+    if type(prepare) ~= "function" or type(rebind) ~= "function" or type(stage_world) ~= "function" or type(restore) ~= "function"
         or type(release) ~= "function" or type(refresh) ~= "function" or type(selected) ~= "function" then return end
 
     local capture_host = SilverfishCaptureNativeHostGeneration
@@ -590,9 +590,9 @@ local function install_lifecycle_witness()
         return table.unpack(result, 2, result.n)
     end
 
-    SilverfishRebindNativeGuestSaveView = function(world, id)
-        local accepted = rebind(world, id)
-        if accepted ~= true or not pending_guest or pending_guest.id ~= id then return accepted end
+    SilverfishRebindNativeGuestSaveView = function(world, id, pawn_address, controller_address, save_address)
+        local accepted, reason = rebind(world, id, pawn_address, controller_address, save_address)
+        if accepted ~= true or not pending_guest or pending_guest.id ~= id then return accepted, reason end
         local guest = pending_guest
         guest.rebindings = guest.rebindings + 1
         local world_address = address(world)
@@ -600,9 +600,13 @@ local function install_lifecycle_witness()
 
         guest.world = world_address
         local after = capture(world)
+        local controller = world.OwningGameInstance.LocalPlayers[1].PlayerController
+        local pawn = valid(controller) and controller.Pawn
         local installed = after and guest.isolated and after.instance == guest.isolated.instance
             and after.save == guest.view and after.save_class == save_type and after.slot == guest.isolated.slot
             and after.autosave == false and selected() == id
+            and address(controller) == controller_address and address(pawn) == pawn_address
+            and address(pawn.Save) == save_address and save_address == guest.view
         guest.same_view = guest.same_view and installed
         local name = world:GetFullName()
         if installed and name == destination_world then
@@ -614,12 +618,12 @@ local function install_lifecycle_witness()
         return accepted
     end
 
-    SilverfishRememberNativeGuestTravelStep = function(world, instance, save, id, previous)
-        local accepted = remember(world, instance, save, id, previous)
-        if accepted == true and pending_guest and pending_guest.id == id and pending_guest.travel_before == nil then
+    SilverfishStageNativeGuestWorldStart = function(world, controller, save, id, ...)
+        local accepted, previous = stage_world(world, controller, save, id, ...)
+        if accepted == "applied" and pending_guest and pending_guest.id == id and pending_guest.travel_before == nil then
             pending_guest.travel_before = previous
         end
-        return accepted
+        return accepted, previous
     end
 
     SilverfishRestoreNativeGuestSaveView = function(world, id)

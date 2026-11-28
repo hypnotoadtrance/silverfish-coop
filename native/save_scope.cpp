@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -506,6 +507,23 @@ namespace
         return fields.installed(save, guest->slot) ? save : nullptr;
     }
 
+    scope::GuestGenerationResult bind_guest_locked(const LocalPawn& binding)
+    {
+        auto* save = guest->save.Get();
+        if (!live(save) || save->GetClassPrivate() != binding.fields.save_class)
+            return {nullptr, "guest_arrival_save"};
+        const bool install = !binding.fields.installed(save, guest->slot);
+        if (install && !install_guest(binding.fields))
+            return {nullptr, "guest_arrival_instance_readback", true};
+        const bool rebind = binding.current_save() != save;
+        if (rebind)
+        {
+            binding.set_save(save);
+            if (binding.current_save() != save) return {nullptr, "guest_arrival_pawn_readback", true};
+        }
+        return {save, {}, install || rebind};
+    }
+
     U::UObject* prepare_guest(U::UWorld* world, std::string_view id, std::string_view& reason, bool& created)
     {
         const auto refuse = [&reason](std::string_view error) -> U::UObject* { reason = error; return nullptr; };
@@ -558,15 +576,25 @@ namespace
         return save;
     }
 
-    bool remember_travel_step(const GuestFields& fields, U::UObject* save, std::string_view id, double step)
+    fresh::GuestWorldResult project_guest_start(U::UWorld* world, U::UObject* controller,
+        U::UObject* save, const std::shared_ptr<const Route>& lease, const scope::GuestStart& start)
     {
-        if (!fields.at_title || !fields.travel_step || !std::isfinite(step)) return false;
+        const auto projected = fresh::prepare_guest_world(world, controller, save, lease->id,
+            start.seed, start.milliseconds, start.static_seed);
+        const auto fields = guest_fields(world);
         std::scoped_lock lock{lifecycle};
-        if (!selected || selected->id != id || !guest || guest->instance.Get() != fields.instance ||
-            guest->save.Get() != save || !fields.installed(save, guest->slot) ||
-            fields.travel_step->GetPropertyValueInContainer(fields.instance) != 0) return false;
-        if (!guest->previous_travel_step) guest->previous_travel_step = step;
-        return true;
+        if (selected != lease || !guest || guest->save.Get() != save)
+            return {"guest_world_start_scope_changed", {}};
+        // Keep the step from before the first departure when the same guest
+        // save is staged again for reconnect or travel.
+        if (projected.previous_step && !guest->previous_travel_step) guest->previous_travel_step = projected.previous_step;
+        if (projected.status != "applied") return projected;
+        if (!fields || !fields->at_title || fields->instance != guest->instance.Get() ||
+            !fields->installed(save, guest->slot) || !fields->travel_step ||
+            fields->travel_step->GetPropertyValueInContainer(fields->instance) != 0 || !projected.previous_step)
+            return {"guest_world_start_readback", {}};
+        guest->start.emplace(start);
+        return projected;
     }
 
     bool restore_guest_locked(const GuestFields& fields, std::string_view id, std::string_view& reason, bool& mutated)
@@ -1051,37 +1079,81 @@ namespace
 
     int lua_rebind_guest(const Lua& lua)
     {
-        if (!U::IsInGameThreadRaw()) return 0;
         auto* stack = lua.get_lua_state();
-        const auto id = stack_id(stack, 2, 2);
-        const auto fields = scope_id(id) ? guest_fields(wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld")) : std::nullopt;
-        bool accepted{};
-        if (fields)
+        if (!U::IsInGameThreadRaw() || lua_gettop(stack) != 5 ||
+            !lua_isinteger(stack, 3) || !lua_isinteger(stack, 4) || !lua_isinteger(stack, 5)) return 0;
+        const auto id = stack_id(stack, 2, 5);
+        const auto pawn = static_cast<std::uintptr_t>(lua_tointeger(stack, 3));
+        const auto controller = static_cast<std::uintptr_t>(lua_tointeger(stack, 4));
+        const auto save = static_cast<std::uintptr_t>(lua_tointeger(stack, 5));
+        const auto binding = scope_id(id) && pawn && controller && save
+            ? current_local_pawn(wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld"), false) : std::nullopt;
+        scope::GuestGenerationResult result{nullptr, "guest_arrival_pawn"};
+        if (binding && reinterpret_cast<std::uintptr_t>(binding->pawn) == pawn &&
+            reinterpret_cast<std::uintptr_t>(binding->controller) == controller)
         {
             std::scoped_lock lock{lifecycle};
-            accepted = selected && selected->id == id && guest && install_guest(*fields);
+            if (selected && selected->id == id && guest && guest->instance.Get() == binding->fields.instance &&
+                reinterpret_cast<std::uintptr_t>(guest->save.Get()) == save)
+                result = bind_guest_locked(*binding);
+            else result.reason = "guest_save_route_unavailable";
         }
-        lua_pushboolean(stack, accepted);
-        return 1;
+        lua_pushboolean(stack, result.save != nullptr);
+        if (result.save) return 1;
+        lua_pushlstring(stack, result.reason.data(), result.reason.size());
+        return 2;
     }
 
-    int lua_remember_travel_step(const Lua& lua)
+    int lua_stage_guest_world(const Lua& lua)
     {
-        if (!U::IsInGameThreadRaw()) return 0;
         auto* stack = lua.get_lua_state();
-        const auto id = stack_id(stack, 4, 5);
-        bool accepted{};
-        if (scope_id(id) && lua_type(stack, 5) == LUA_TNUMBER)
+        const auto reply = [stack](std::string_view status) {
+            lua_pushlstring(stack, status.data(), status.size());
+            return 1;
+        };
+        if (!U::IsInGameThreadRaw() || lua_gettop(stack) != 10 || !lua_isinteger(stack, 8) ||
+            !lua_isinteger(stack, 9))
+            return reply("guest_world_start_values");
+        const auto id = stack_id(stack, 4, 10);
+        const auto session = stack_id(stack, 5, 10);
+        const auto visit = stack_id(stack, 6, 10);
+        const auto map = stack_id(stack, 7, 10);
+        const auto seed = lua_tointeger(stack, 8);
+        const auto milliseconds = lua_tointeger(stack, 9);
+        const auto int32 = [](lua_Integer value) {
+            return value >= (std::numeric_limits<std::int32_t>::min)() &&
+                value <= (std::numeric_limits<std::int32_t>::max)();
+        };
+        if (!scope_id(id) || !scope_id(session) || !scope_id(visit) || !silverfish::world_path::package(map) ||
+            map == "/Game/Classes/Maps/MainMenu_P" || !int32(seed) ||
+            milliseconds <= 0 || milliseconds > fresh::max_guest_milliseconds)
+            return reply("guest_world_start_values");
+        fresh::StaticSeed static_seed;
+        if (lua_isinteger(stack, 10))
         {
-            auto* world = wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld");
-            auto* instance = wrapped<RC::LuaType::UObject>(lua, 2, "UObject");
-            auto* save = wrapped<RC::LuaType::UObject>(lua, 3, "UObject");
-            const auto fields = guest_fields(world);
-            if (fields && instance == fields->instance && save)
-                accepted = remember_travel_step(*fields, save, id, lua_tonumber(stack, 5));
+            const auto value = lua_tointeger(stack, 10);
+            if (!int32(value)) return reply("guest_world_start_static_seed");
+            static_seed.emplace(static_cast<std::int32_t>(value));
         }
-        lua_pushboolean(stack, accepted);
-        return 1;
+        else if (stack_id(stack, 10, 10) == "-") static_seed.emplace(std::nullopt);
+        else if (!lua_isnil(stack, 10)) return reply("guest_world_start_static_seed");
+        auto* world = wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld");
+        auto* controller = wrapped<RC::LuaType::AActor>(lua, 2, "AActor");
+        auto* save = wrapped<RC::LuaType::UObject>(lua, 3, "UObject");
+        if (!world || !controller || !save) return reply("guest_world_start_title");
+        std::shared_ptr<const Route> lease;
+        {
+            std::scoped_lock lock{lifecycle};
+            if (!selected || selected->id != id || !guest || guest->save.Get() != save)
+                return reply("guest_world_start_scope");
+            lease = selected;
+        }
+        const scope::GuestStart start{session, visit, map, static_cast<std::int32_t>(seed), milliseconds, static_seed};
+        const auto result = project_guest_start(world, controller, save, lease, start);
+        reply(result.status);
+        if (result.status != "applied" || !result.previous_step) return 1;
+        lua_pushnumber(stack, *result.previous_step);
+        return 2;
     }
 
     int lua_restore_guest(const Lua& lua)
@@ -1249,20 +1321,8 @@ scope::GuestGenerationResult scope::prepare_guest_start(U::UWorld* world, U::UOb
         std::scoped_lock lock{lifecycle};
         return {nullptr, reason, selected == lease && guest.has_value()};
     }
-    const auto projected = fresh::prepare_guest_world(world, title_controller, save, id,
-        start.seed, start.milliseconds, start.static_seed);
-    const auto fields = guest_fields(world);
-    std::scoped_lock lock{lifecycle};
-    if (selected != lease || !guest || guest->save.Get() != save) return {nullptr, "guest_world_start_scope_changed", true};
-    // Keep the step from before the first departure. A refreshed host clock
-    // on reconnect still suppresses the local step for that new visit.
-    if (projected.previous_step && !guest->previous_travel_step) guest->previous_travel_step = projected.previous_step;
+    const auto projected = project_guest_start(world, title_controller, save, lease, start);
     if (projected.status != "applied") return {nullptr, projected.status, true};
-    if (!fields || !fields->at_title || fields->instance != guest->instance.Get() ||
-        !fields->installed(save, guest->slot) || !fields->travel_step ||
-        fields->travel_step->GetPropertyValueInContainer(fields->instance) != 0 || !projected.previous_step)
-        return {nullptr, "guest_world_start_readback", true};
-    guest->start.emplace(start);
     return {save, {}, true};
 }
 
@@ -1276,21 +1336,7 @@ scope::GuestGenerationResult scope::bind_arrived_guest(U::UWorld* world, U::UObj
     std::scoped_lock lock{lifecycle};
     if (!selected || selected->id != id || !guest || !guest->start || !guest->start->matches(start) ||
         guest->instance.Get() != binding->fields.instance) return {nullptr, "guest_arrival_start"};
-    auto* save = guest->save.Get();
-    if (!live(save) || save->GetClassPrivate() != binding->fields.save_class) return {nullptr, "guest_arrival_save"};
-    bool changed{};
-    if (!binding->fields.installed(save, guest->slot))
-    {
-        if (!install_guest(binding->fields)) return {nullptr, "guest_arrival_instance_readback", true};
-        changed = true;
-    }
-    if (binding->current_save() != save)
-    {
-        binding->set_save(save);
-        if (binding->current_save() != save) return {nullptr, "guest_arrival_pawn_readback", true};
-        changed = true;
-    }
-    return {save, {}, changed};
+    return bind_guest_locked(*binding);
 }
 
 bool scope::guest_view_matches(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
@@ -1614,7 +1660,7 @@ void silverfish::native_save_scope::register_lua(Lua& lua)
     lua.register_function("SilverfishPrepareNativeHostGeneration", lua_prepare_host_generation);
     lua.register_function("SilverfishPrepareNativeGuestSaveView", lua_prepare_guest);
     lua.register_function("SilverfishRebindNativeGuestSaveView", lua_rebind_guest);
-    lua.register_function("SilverfishRememberNativeGuestTravelStep", lua_remember_travel_step);
+    lua.register_function("SilverfishStageNativeGuestWorldStart", lua_stage_guest_world);
     lua.register_function("SilverfishRestoreNativeGuestSaveView", lua_restore_guest);
 }
 

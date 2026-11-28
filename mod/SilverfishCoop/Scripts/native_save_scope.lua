@@ -7,7 +7,6 @@ local async = "/Script/Engine.AsyncActionHandleSaveGame:"
 local find_files = "/Script/BlueprintFileUtils.BlueprintFileUtilsBPLibrary:FindFiles"
 local save_class = "/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C"
 local instance_class = "/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C"
-local title_world = "World /Game/Classes/Maps/MainMenu_P.MainMenu_P"
 local max_ms = 922337203685477
 
 local function text(value)
@@ -94,35 +93,15 @@ function scope.prepare_guest_world(state, phase, session, visit, map, seed_text,
     local milliseconds = bounded_integer(time_text, 1, max_ms)
     local static_seed = static_text == "-" and "-" or bounded_integer(static_text, -2147483648, 2147483647)
     if static_text ~= nil and static_seed == nil then error("Invalid host static world seed", 0) end
-    local world, controller = state.world, state.controller
-    if not seed or not milliseconds or not guest or phase ~= "ready" or state.listening or state.server
-        or not valid(world) or world:GetFullName() ~= title_world or not valid(controller)
-        or not same(controller:GetWorld(), world) or not same(world.OwningGameInstance, guest.instance)
-        or not same(guest.instance.SaveSlot_Ref, guest.save) or same(guest.save, guest.previous_save)
-        or text(guest.instance.CurrentSaveSlot) ~= guest.slot or guest.instance.SaveAfterTransition ~= false then
-        return
-    end
-    if type(SilverfishSetNativeGuestWorldStart) ~= "function" then return end
-    local inputs = {controller:GetAddress(), guest.save:GetAddress(), active.id, seed, milliseconds, static_seed}
-    local result, observed_seed, observed_ms, previous_step = SilverfishSetNativeGuestWorldStart(table.unpack(inputs))
-    if type(result) == "string" and result:match("^mutation_unverified_") then error(result, 0) end
-    if result ~= "applied" then
-        if active.native then error(result or "The private guest world start was refused", 0) end
-        return
-    end
-    if type(previous_step) == "number" then
-        if active.native then
-            if SilverfishRememberNativeGuestTravelStep(world, guest.instance, guest.save, active.id, previous_step) ~= true then
-                error("mutation_unverified_guest_world_receipt", 0)
-            end
-        elseif guest.previous_travel_step == nil then
-            guest.previous_travel_step = previous_step
-        end
-    end
-    if observed_seed ~= seed or observed_ms ~= milliseconds or type(previous_step) ~= "number"
-        or guest.instance.Travel_TimeStep ~= 0 then error("mutation_unverified_guest_world_receipt", 0) end
-    guest.world_start = {session = session, visit = visit, map = map, seed = observed_seed,
-        milliseconds = observed_ms, static_seed = static_seed}
+    if not seed or not milliseconds or not guest or not active.native or phase ~= "ready"
+        or state.listening or state.server then return end
+    local stage = SilverfishStageNativeGuestWorldStart
+    if type(stage) ~= "function" then error("The private guest world start is unavailable", 0) end
+    local result = stage(state.world, state.controller, guest.save, active.id, session, visit, map, seed,
+        milliseconds, static_seed)
+    if result ~= "applied" then error(result or "The private guest world start was refused", 0) end
+    guest.world_start = {session = session, visit = visit, map = map, seed = seed,
+        milliseconds = milliseconds, static_seed = static_seed}
 end
 
 function scope.guest_world_start_row(state, phase, status_row)
@@ -138,18 +117,23 @@ function scope.guest_world_start_row(state, phase, status_row)
 end
 
 function scope.bind_guest(state, phase)
-    if not active or not active.guest or phase ~= "connected" or state.server ~= true
-        or not valid(state.world) or not same(state.world.OwningGameInstance, active.guest.instance) then return end
+    if not active or not active.guest or phase ~= "connected" or state.server ~= true then return end
+    local guest = active.guest
     local pawn = state.local_pawn and state.local_pawn.pawn
+    if active.native then
+        if not pawn or not state.controller then return end
+        local rebind = SilverfishRebindNativeGuestSaveView
+        if type(rebind) ~= "function" then error("The game did not retain the isolated co-op guest view", 0) end
+        local accepted, reason = rebind(state.world, active.id, pawn:GetAddress(), state.controller:GetAddress(),
+            guest.save:GetAddress())
+        if reason == "guest_arrival_pawn" then return end
+        if accepted ~= true then error(reason or "The game did not retain the isolated co-op guest view", 0) end
+        return guest.save, pawn, active.id
+    end
+    if not valid(state.world) or not same(state.world.OwningGameInstance, guest.instance) then return end
     if not valid(pawn) or pawn:HasAuthority() or not pawn:IsLocallyControlled()
         or not same(pawn:GetWorld(), state.world) or not same(pawn.Controller, state.controller) then return end
-    local guest = active.guest
-    if active.native then
-        local rebind = SilverfishRebindNativeGuestSaveView
-        if type(rebind) ~= "function" or rebind(state.world, active.id) ~= true then
-            error("The game did not retain the isolated co-op guest view", 0)
-        end
-    elseif not same(guest.instance.SaveSlot_Ref, guest.save) or text(guest.instance.CurrentSaveSlot) ~= guest.slot
+    if not same(guest.instance.SaveSlot_Ref, guest.save) or text(guest.instance.CurrentSaveSlot) ~= guest.slot
         or guest.instance.SaveAfterTransition ~= false then
         install_guest(guest)
     end
@@ -286,9 +270,6 @@ function scope.release(id, world)
         end
         if text(instance.CurrentSaveSlot) == guest.slot then instance.CurrentSaveSlot = guest.previous_slot end
         instance.SaveAfterTransition = guest.previous_autosave
-        if guest.previous_travel_step ~= nil and instance.Travel_TimeStep == 0 then
-            instance.Travel_TimeStep = guest.previous_travel_step
-        end
     end
     if active.native and SilverfishReleaseNativeSaveScope(id) ~= true then
         error("The co-op save scope did not match", 0)

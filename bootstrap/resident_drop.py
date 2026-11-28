@@ -28,7 +28,7 @@ _SOURCE_ONLY_SCRIPTS = {"authored_loot_registry.lua", "native_host_save_source.l
 _RUNTIME_SOURCE = layout.RUNTIME + "/"
 _RUNTIME_MANIFEST = _RUNTIME_SOURCE + install_stage.MANIFEST
 _REQUIRED_GAMEPLAY_BINDINGS = (
-    "SilverfishSetNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement",
+    "SilverfishStageNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement",
     "SilverfishAuthoredLootProfile", "SilverfishAuthoredLootIndices", "SilverfishAuthoredLootLayout",
     "SilverfishCaptureNativeHostGeneration",
     "SilverfishPrepareNativeHostGeneration", "SilverfishOpenNativeSessionLevel",
