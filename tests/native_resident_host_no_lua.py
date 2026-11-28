@@ -7,7 +7,7 @@ import re
 import socket
 import uuid
 
-from tools.silverfish import native_host_save, native_title_entry, runtime, udp_ownership
+from tools.silverfish import native_guest_clock, native_host_save, native_title_entry, runtime, udp_ownership
 from tools.silverfish.embedded_engine import EmbeddedEngine, _current_startup, assert_private_saved_tree
 from tools.silverfish.title_handoff import _isolated_stock_title
 from tools.silverfish.travel import OBSERVATORY
@@ -18,6 +18,13 @@ GENERATION = "SFCoop_5397f2853ba94f13bc51ef46c15b50c6"
 CHECKPOINT_SIZE = 145462
 CHECKPOINT_SHA256 = "32f65c8e9b0e9a0536037956539626649a23d3fc533266b4906550edb84deac9"
 CHECKPOINT_SEED = 162252
+CHECKPOINT_SECONDS = 110911.017
+CHECKPOINT_STATIC_SEED = 1389622498
+CHECKPOINT_REPUTATION = {"Rep_Fae": -400, "Rep_State": -800, "Rep_Zombies": -1000, "Rep_Loner": -1000}
+SCENE_KEYS = {"native_scene", "native_rules", "native_reputation", native_guest_clock.STATIC_WORLD_SEED}
+RULE_KEYS = {"extraction_mode", "permadeath", "replenish_loot", "save_on_level_transition", "can_save_in_menu",
+             "fail_contracts_on_death", "items_kept_on_death", "lose_slot_per_death", "randomize_loot", "randomize_npcs",
+             "drop_bone_pile"}
 # Eather carry lives in the campaign record, outside the stock GVAS.
 TEST_EATHER_CARRY = 0.375
 STOCK_PORT = 7777
@@ -86,6 +93,7 @@ async def verify(title, progress):
         result = _isolated_stock_title(frame, saved)
         assert (result and frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True and frame["save_scope"] == scope_id
                 and engine.bridge.status_source == "memory"), frame
+        assert SCENE_KEYS.isdisjoint(frame), frame
         return result[0]
 
     try:
@@ -123,12 +131,42 @@ async def verify(title, progress):
         assert engine.initial_host_world is not None and engine.initial_host_world.sequence == hosted["sequence"]
         udp_ownership.verify_loopback_socket(title.pid, port)
         assert not udp_ownership.owns_udp_port(title.pid, STOCK_PORT)
+
+        progress["step"] = "reading_host_scene"
+
+        def observed_scene(frame):
+            return (frame["sequence"] >= hosted["sequence"]
+                    and frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True
+                    and (frame["mode"], frame["state"], frame["map"], frame["save_scope"]) ==
+                    ("host", "hosting", OBSERVATORY, scope.id)
+                    and frame["pawns"].get("local", {}).get("name") == pawn["name"] and SCENE_KEYS <= frame.keys())
+
+        try:
+            scene_frame = await engine.bridge.wait_for(observed_scene, timeout=6)
+        except TimeoutError:
+            latest = engine.bridge.snapshot() or {}
+            progress["last_scene_rows"] = sorted(SCENE_KEYS & latest.keys())
+            progress["scene_status_error"] = engine.bridge.status_error
+            raise
+        assert engine.bridge.status_source == "memory"
+        scene = scene_frame["native_scene"]
+        assert (scene["active_map"], scene["saved_level"], scene["rest_level"], scene["instance_seed"], scene["status"]) == (
+            OBSERVATORY, OBSERVATORY.rsplit("/", 1)[-1], OBSERVATORY.rsplit("/", 1)[-1], CHECKPOINT_SEED, "ok"), scene
+        # The stock day cycle may already have advanced the restored checkpoint time.
+        assert CHECKPOINT_SECONDS <= scene["game_seconds"] < CHECKPOINT_SECONDS + 3600, scene
+        assert scene_frame[native_guest_clock.STATIC_WORLD_SEED] == {
+            "map": OBSERVATORY, "value": CHECKPOINT_STATIC_SEED}, scene_frame
+        rules = scene_frame["native_rules"]
+        assert set(rules) == RULE_KEYS and all(type(value) is int for value in rules.values()), rules
+        assert rules["replenish_loot"] == rules["save_on_level_transition"] == 1, rules
+        assert all(value == scene_frame["native_reputation"].get(flag) for flag, value in CHECKPOINT_REPUTATION.items()), (
+            scene_frame["native_reputation"])
         assert save_hashes() == expected_saves
 
         progress["step"] = "returning"
         ready = await engine.release()
         returned = isolated(ready, None)
-        assert returned > hosted["sequence"] and engine.returncode == 0 and engine.bridge.local_bridge is None
+        assert returned > scene_frame["sequence"] and engine.returncode == 0 and engine.bridge.local_bridge is None
         assert ready[native_title_entry.KEY]["visible"] is True
         async with asyncio.timeout(6):
             while udp_ownership.owns_udp_port(title.pid, port):
@@ -147,6 +185,8 @@ async def verify(title, progress):
     return {"verified": True, "pid": title.pid, "ordinary_attachment": True, "commands": commands,
             "scope": scope.id, "initial_sequence": initial, "host_sequence": hosted["sequence"],
             "solo_title_sequence": returned, "host_save": restored, "source_sha256": CHECKPOINT_SHA256,
+            "host_scene_sequence": scene_frame["sequence"], "host_scene": {key: scene_frame[key] for key in sorted(SCENE_KEYS)},
+            "solo_title_scene_absent": True,
             "loopback_port": port, "private_listener_closed": True, "copied_saves_unchanged": True}
 
 
