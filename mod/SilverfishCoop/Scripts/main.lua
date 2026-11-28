@@ -721,11 +721,13 @@ end
 function status_publication.apply_resident_lifecycle(receipt)
     local needs_guest_cleanup = native_save_scope.observe_resident_lifecycle(receipt)
     if receipt.kind == "joined" then
+        role, leaving, was_connected = "client", false, false
         status_publication.clear_session_presentation("join")
         native_death.clear_client()
         native_death.admit_client(receipt.session, receipt.visit, receipt.map)
         native_anomaly_fields.guest(true)
     elseif receipt.kind == "returning" or needs_guest_cleanup then
+        if receipt.kind == "returning" then leaving = true end
         status_publication.clear_session_presentation("leave")
         status_publication.clear_guest_departure(nil, nil, nil, receipt.covered == true)
     end
