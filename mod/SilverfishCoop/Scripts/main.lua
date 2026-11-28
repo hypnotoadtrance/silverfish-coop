@@ -564,9 +564,9 @@ local function supported_map(map)
     return route.entrance == nil or authored_routes
 end
 
-local function loopback_endpoint(endpoint)
-    local port = endpoint and endpoint:match("^127%.0%.0%.1:(%d%d?%d?%d?%d?)$")
-    return port ~= nil and tonumber(port) >= 1 and tonumber(port) <= 65535
+local function loopback_port(endpoint)
+    local port = endpoint and tonumber(endpoint:match("^127%.0%.0%.1:(%d%d?%d?%d?%d?)$"))
+    return port and port >= 1 and port <= 65535 and port or nil
 end
 
 local function restore_pawn(fields, state, current_phase)
@@ -655,7 +655,7 @@ local function run_command(fields, state, current_phase)
             return "selected co-op save scope"
         end
         if native_stock_creator.guest_busy() then error("Finish returning from the co-op guest creator first", 0) end
-        native_save_scope.release(argument, context.world)
+        native_save_scope.release(argument, context.world, context.controller)
         wallet.release()
         if type(SilverfishClearInventoryGrants) == "function" then SilverfishClearInventoryGrants() end
         native_title_entry.refresh_singleplayer(context)
@@ -1181,17 +1181,20 @@ local function run_command(fields, state, current_phase)
         })
         return "authenticated host sun and sky projected", proof
     elseif command == "join" then
-        if (#fields ~= 3 and #fields ~= 6 and #fields ~= 8 and #fields ~= 9) or not loopback_endpoint(argument) then
+        local port = loopback_port(argument)
+        if (#fields ~= 3 and #fields ~= 6 and #fields ~= 8 and #fields ~= 9) or not port then
             error("Expected the local relay endpoint 127.0.0.1:port", 0)
         end
         if role == "host" or state.server or leaving or native_stock_creator.guest_busy() then
             error("Leave the current session before joining", 0)
         end
-        if #fields >= 8 and (not native_save_scope.selected() or current_phase ~= "ready"
+        local private_scope = native_save_scope.selected()
+        local resident_join = resident_title and private_scope and #fields >= 6
+        if (#fields >= 8 or resident_join) and (not private_scope or current_phase ~= "ready"
             or state.map ~= main_menu or not supported_map(fields[6])) then
             error("The host world start requires the private guest title", 0)
         end
-        if resident_title then
+        if resident_title and not resident_join then
             local world = state.world
             local source = valid(world) and world:GetFullName():match("^World (.+)$")
             if not source or type(SilverfishArmNativeGuestSocket) ~= "function"
@@ -1201,12 +1204,17 @@ local function run_command(fields, state, current_phase)
         end
         native_death.clear_client()
         if #fields >= 6 then native_death.admit_client(fields[4], fields[5], fields[6]) end
-        if native_save_scope.selected() then
-            native_save_scope.prepare_guest(state)
-            native_save_scope.prepare_guest_world(state, current_phase, fields[4], fields[5], fields[6],
+        if resident_join then
+            native_save_scope.begin_resident_guest(state, current_phase, port, fields[4], fields[5], fields[6],
                 fields[7], fields[8], fields[9])
+        else
+            if private_scope then
+                native_save_scope.prepare_guest(state)
+                native_save_scope.prepare_guest_world(state, current_phase, fields[4], fields[5], fields[6],
+                    fields[7], fields[8], fields[9])
+            end
+            open_level(state.controller, argument, "")
         end
-        open_level(state.controller, argument, "")
         native_anomaly_fields.guest(true)
         status_publication.update_session_phase("join")
         return "client travel requested"
@@ -1242,7 +1250,7 @@ local function run_command(fields, state, current_phase)
         guest_save.clear()
         vitals.reset()
         if state.map ~= main_menu or state.listening or role == "client" then
-            open_level(state.controller, main_menu, "")
+            if not native_save_scope.return_resident_guest(state) then open_level(state.controller, main_menu, "") end
             status_publication.update_session_phase("leave")
         else
             status_publication.update_session_phase("title_idle")

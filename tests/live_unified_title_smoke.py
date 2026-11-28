@@ -21,7 +21,7 @@ from live_ai_smoke import wait
 from live_multi_smoke import saved_hashes
 from live_resident_host_smoke import stock_profile, stock_save_hashes
 from live_same_process_listener_smoke import choose_ports
-from live_stock_pause_exit_smoke import stock_pause
+from live_stock_pause_exit_smoke import paired_checkpoint, stock_pause
 from portable_guest_world_start import resident_events
 
 
@@ -59,7 +59,7 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
                      before_join=None, after_reconnect=None, wait_status=wait,
                      host_exit_actions=("save_and_quit",), after_exit=None, load_existing=False,
                      wait_for_host_pause=None, resume_character=None, guest_stock_exit=False,
-                     initial_map=OBSERVATORY, friendly_fire=False):
+                     initial_map=OBSERVATORY, friendly_fire=False, native_guest_owner=False):
     if resume_character is not None and (not load_existing or create_character is not None):
         raise ValueError("Rejoining a saved character requires an existing campaign")
     host_run, guest_run = host.campaign / "run", guest.client / "run"
@@ -139,16 +139,36 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
         await guest.bridge.wait_for(lambda game: game.get("stock_pause_exit", {}).get("state") == "armed")
         for action in ("open", "running", "prompt", "cancel"):
             await stock_pause(guest.bridge, action)
-        await wait_status(guest_run, lambda frame: frame.get("state") == "connected")
+        before_quit = await wait_status(guest_run, lambda frame: frame.get("state") == "connected"
+                                        and frame.get("gameplay_fresh") is True)
+        guest_port = before_quit["unreal_local_port"]
+        verify_loopback_socket(guest_pid, guest_port)
         for action in ("prompt", "confirm"):
             await stock_pause(guest.bridge, action)
         left = await wait_status(guest_run, lambda frame: frame.get("state") == "stopped")
-        assert left["stop_reason"] == "guest_left", left
+        assert (left["stop_reason"], left["pid"], left["generation"]) == (
+            "guest_left", guest_pid, before_quit["generation"]), left
+        guest_events = await resident_events(guest_run, left)
         assert sum(event["event"] == "stock_pause_exit" and event.get("reason") == "quit_to_menu"
-                   and event.get("result") == "ok" for event in await resident_events(guest_run, left)) == 1
-        await offered(guest)
-        assert not owns_udp_port(guest_pid, joined["unreal_local_port"])
-        assert (await wait_status(host_run, lambda frame: frame.get("state") == "hosting"))["pid"] == host_pid
+                   and event.get("result") == "ok" for event in guest_events) == 1
+        guest_left, = [event for event in guest_events if event["event"] == "guest_left"]
+        title = await offered(guest)
+        assert title["save_scope"] is None and title["sequence"] > before_quit["game"]["sequence"], title
+        assert not owns_udp_port(guest_pid, guest_port)
+        detached_host = await wait_status(
+            host_run, lambda frame: frame.get("state") == "hosting" and not any(
+                row["character_id"] == character for row in frame["campaign"]["leases"]
+            ),
+        )
+        assert (detached_host["pid"], detached_host["generation"]) == (host_pid, current["generation"]), detached_host
+        detached = paired_checkpoint(host.campaign, character, profile=host.profile)
+        assert detached["revision"] == guest_left["revision"] > current["campaign"]["revision"], detached
+        if native_guest_owner:
+            from live_same_process_save_smoke import verify_resident_guest_operation
+
+            quit_finish = await verify_resident_guest_operation(guest, uuid.UUID(character).hex, "finish", runtime.MENU)
+            assert quit_finish == 1, quit_finish
+
         reconnect_started = time.time()
         await join("open")
         await join("address", "127.0.0.1")
@@ -160,9 +180,11 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
         await join("select", character)
         await join("submit")
         joined = await wait_status(guest_run, lambda frame: frame.get("state") == "connected"
-                                   and frame.get("generation") != left.get("generation"))
-        assert joined["pid"] == guest_pid and joined["character_id"] == character
-        gameplay["guest_stock_leave_rejoined_same_character"] = True
+                                   and frame.get("generation") != left["generation"] and frame.get("gameplay_fresh") is True)
+        assert (joined["pid"], joined["character_id"], joined["host_session"], joined["zone_epoch"]) == (
+            guest_pid, character, before_quit["host_session"], before_quit["zone_epoch"]), joined
+        assert joined["game"]["save_scope"] == uuid.UUID(character).hex and joined["game"]["map"] == before_quit["game"]["map"], joined
+        verify_loopback_socket(guest_pid, joined["unreal_local_port"])
     else:
         assert (await submit(guest_run, "drop-link"))["ok"]
         await wait_status(host_run, lambda frame: any(row["character_id"] == character and row["state"] == "reserved"
@@ -171,7 +193,19 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
         assert (await submit(guest_run, "reconnect"))["resumed"]
     recovered = await wait_status(host_run, lambda frame: bound_pawn(frame, character) and any(
         row["character_id"] == character and row["state"] == "active" for row in frame.get("campaign", {}).get("leases", ())))
-    if not guest_stock_exit:
+    if guest_stock_exit:
+        restored, = [event for event in await resident_events(host_run, recovered)
+                     if event["event"] == "native_guest_save_restored" and event.get("character_id") == character
+                     and event.get("slot") == detached["guest_save"]["slot"]]
+        assert restored["pawn"] == bound_pawn(recovered, character), restored
+        gameplay["guest_stock_leave_rejoined_same_character"] = True
+        gameplay["guest_stock_pause_quit"] = {
+            "guest_pid": guest_pid, "previous_guest_session": left["generation"], "new_guest_session": joined["generation"],
+            "host_session": recovered["generation"], "character_id": character, "unscoped_title_sequence": title["sequence"],
+            "previous_stock_port": guest_port, "rejoined_stock_port": joined["unreal_local_port"],
+            "detached_checkpoint": detached, "restored_pawn": restored["pawn"],
+        }
+    else:
         assert bound_pawn(recovered, character) == pawn
     if after_reconnect:
         await after_reconnect(guest, reconnect_started)
@@ -207,6 +241,14 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
         )
         assert not any((seat.bridge.directory / name).exists() for seat in (host, guest) for name in removed_mailboxes)
         gameplay["stock_pause_file_mailboxes_absent"] = True
+        if native_guest_owner:
+            finish_after_host = await verify_resident_guest_operation(guest, uuid.UUID(character).hex, "finish", runtime.MENU)
+            fallback = await verify_resident_guest_operation(guest, uuid.UUID(character).hex, "fallback", runtime.MENU)
+            assert finish_after_host == quit_finish + 1 and fallback == 0, (finish_after_host, fallback)
+            gameplay["guest_stock_pause_quit"]["resident_guest_owner"] = {
+                "finish_after_guest_quit": quit_finish, "finish_after_host_save_and_quit": finish_after_host,
+                "fallback_calls": fallback,
+            }
     reconnect_evidence = {} if guest_stock_exit else {"same_pawn_after_reconnect": True}
     return {"host_pid": host_pid, "guest_pid": guest_pid, "campaign_id": saved["campaign_id"],
             "revision": saved["revision"], "character_id": character, **reconnect_evidence,

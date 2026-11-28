@@ -10,7 +10,7 @@ from tools.silverfish.runtime import MENU
 from tools.silverfish.travel import OBSERVATORY
 
 
-async def verify_stock_guest_title_recovery(host, guest, pawn, *, probe=None):
+async def verify_stock_guest_title_recovery(host, guest, pawn, *, probe=None, native_guest_owner=False):
     host_run, guest_run = host.campaign / "run", guest.client / "run"
     host_before, guest_before = await asyncio.gather(
         wait_resident_status(host_run, lambda frame: frame.get("state") == "hosting"),
@@ -79,10 +79,21 @@ async def verify_stock_guest_title_recovery(host, guest, pawn, *, probe=None):
                                             "guest_title": await read_session_title(guest, probe, watched=True),
                                             "rejoined": await read_session_census(host, guest, probe, OBSERVATORY)}}
         assert all(census["native_session_census"].values()), census
+    owner = {}
+    if native_guest_owner:
+        from live_same_process_save_smoke import verify_resident_guest_operation
+
+        began = await verify_resident_guest_operation(guest, scope, "begin", OBSERVATORY)
+        returned = await verify_resident_guest_operation(guest, scope, "return", OBSERVATORY)
+        finished = await verify_resident_guest_operation(guest, scope, "finish", MENU)
+        assert (began["count"], began["session"], began["visit"], began["same_save"]) == (2, host_id, epoch, True), began
+        fallback = await verify_resident_guest_operation(guest, scope, "fallback", MENU)
+        assert returned == 1 and finished == 0 and fallback == 0, (returned, finished, fallback)
+        owner["resident_guest_owner"] = {"begin": began, "returns": returned, "finishes": finished, "fallback_calls": fallback}
     return {"stock_guest_title_recovery": {
         "character_id": character, "host_session": host_id, "guest_generation": guest_id, "zone_epoch": epoch,
         "map": OBSERVATORY, "title_sequence": title["sequence"], "rejoined_sequence": guest_after["game"]["sequence"],
         "host_pawn_before": pawn, "host_pawn_after": bound_pawn(host_after, character),
         "guest_pawn_after": guest_after["game"]["pawns"]["local"]["name"],
-        "revision": revision, "checkpoint_hashes_match": True, "elapsed_seconds": elapsed, **census,
+        "revision": revision, "checkpoint_hashes_match": True, "elapsed_seconds": elapsed, **census, **owner,
     }}

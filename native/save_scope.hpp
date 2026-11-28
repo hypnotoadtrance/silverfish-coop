@@ -73,6 +73,11 @@ namespace silverfish::native_save_scope
     GuestGenerationResult bind_arrived_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* local_controller,
         RC::Unreal::AActor* expected_pawn, std::string_view id, const GuestStart& start);
     bool guest_view_matches(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
+    bool guest_prepared_at_title(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
+    bool guest_owned_at_title(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
+    GuestGenerationResult bind_prepared_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        RC::Unreal::AActor* pawn, std::string_view id, const RC::Unreal::UObject* expected_save);
+    bool prepared_guest_matches(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     HostPreparationResult prepare_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
         std::string_view id, std::string_view generation, std::optional<double> eather_remainder);
     HostGenerationResult prepare_host_resume(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);

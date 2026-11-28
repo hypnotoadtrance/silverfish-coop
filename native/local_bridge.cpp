@@ -2122,6 +2122,15 @@ namespace silverfish::local_bridge
         namespace guest = native_guest_join;
         if (!RC::Unreal::IsInGameThreadRaw()) return;
         save::cleanup_retired_host_resume();
+        if (guest::ordinary_active())
+        {
+            if (guest::observation_due())
+            {
+                const auto title = title_startup::command_context(engine);
+                guest::poll(title ? title->world : title_startup::command_world(engine), title);
+            }
+            return;
+        }
         const bool retiring = native_title_retiring.load(std::memory_order_acquire);
         if (!retiring && !native_title_needs_status.load(std::memory_order_acquire) &&
             !title_command(native_queued.load(std::memory_order_acquire)) && !host::observation_due() &&

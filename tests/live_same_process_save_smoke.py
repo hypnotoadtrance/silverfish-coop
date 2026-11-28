@@ -95,6 +95,15 @@ def same_process_save_overlay(source: str) -> str:
         return SilverfishReadSameProcessSessionLevel(fields[3], fields[4], fields[5], fields[6])
     end
 
+    if command == "native-resident-guest-owner-proof" then
+        local title = role == "idle" and native_title_entry.probe(state, current_phase)
+        local connected = role == "client" and current_phase == "connected" and native_save_scope.selected() == fields[3]
+        if #fields ~= 5 or not (title or connected) or type(SilverfishReadSameProcessResidentGuest) ~= "function" then
+            error("Read the private resident guest owner at stock title or in its scoped world", 0)
+        end
+        return SilverfishReadSameProcessResidentGuest(fields[3], fields[4], fields[5])
+    end
+
     if command == "native-same-process-save-proof" then
         if #fields ~= 6 or role ~= "idle" or not native_title_entry.probe(state, current_phase)
             or type(SilverfishStartSameProcessSaveProof) ~= "function" then
@@ -178,6 +187,18 @@ async def verify_typed_session_level(seat, scope: str, kind: str, source: str, d
     return result
 
 
+async def verify_resident_guest_operation(seat, scope: str, operation: str, map_name: str):
+    response = await seat.bridge.command("native-resident-guest-owner-proof", scope, operation, map_name)
+    message = response["ack"]["message"]
+    if operation != "begin":
+        return int(message)
+    count, title, session, visit, port, staged, same_save, world_start = message.split(":")
+    assert title == native_title_entry.MAP and 1 <= int(port) <= 65535, response["ack"]
+    assert int(count) >= 1 and staged == "1" and world_start in {"0", "1"}, response["ack"]
+    return {"count": int(count), "source": title, "map": map_name, "session": session, "visit": visit,
+            "relay_port": int(port), "same_save": same_save == "1", "staged_world_start": world_start == "1"}
+
+
 async def verify_installed_save_lifecycle(host, guest, session) -> dict:
     """Check the C++ host checkpoint, guest save view, travel and stock Continue."""
     keys = ("guest_view_installed", "guest_restored_while_scoped", "save", "slot", "autosave",
@@ -239,12 +260,22 @@ async def verify_installed_save_lifecycle(host, guest, session) -> dict:
     assert all(row["count"] == 1 for row in host_levels), host_levels
     assert opened["port"] == traveled["port"] and opened["port"] not in (None, host.port, 7777), host_levels
     assert left["port"] is None and not udp_ownership.owns_udp_port(first["pid"], opened["port"]), host_levels
-    guest_level = await verify_typed_session_level(guest, second["scope_id"], "join", menu, "loopback")
-    assert guest_level["count"] >= 2 and guest_level["port"] is not None, guest_level
+    guest_scope = second["scope_id"]
+    observatory_guest = await verify_resident_guest_operation(guest, guest_scope, "begin", OBSERVATORY)
+    crossroads_guest = await verify_resident_guest_operation(guest, guest_scope, "begin", CROSSROADS)
+    guest_returns = {map_name: await verify_resident_guest_operation(guest, guest_scope, "return", map_name)
+                     for map_name in (OBSERVATORY, menu)}
+    guest_finished = await verify_resident_guest_operation(guest, guest_scope, "finish", menu)
+    fallback = await verify_resident_guest_operation(guest, guest_scope, "fallback", menu)
+    assert observatory_guest["session"] == crossroads_guest["session"] and observatory_guest["visit"] != crossroads_guest["visit"]
+    assert crossroads_guest["same_save"] and guest_finished == 1 and fallback == 0, (
+        observatory_guest, crossroads_guest, guest_returns, guest_finished, fallback)
 
     return {"host": first, "guest": second,
             "host_capture": {"successful_calls_for_generation": int(count), "seed": int(seed), "pawn": pawn, **host_save},
-            "paired_guest_checkpoint": guest_save, "typed_host_levels": host_levels, "typed_guest_join": guest_level}
+            "paired_guest_checkpoint": guest_save, "typed_host_levels": host_levels,
+            "resident_guest_owner": {"observatory": observatory_guest, "crossroads": crossroads_guest,
+                                     "returns": guest_returns, "finishes": guest_finished, "fallback_calls": fallback}}
 
 
 async def verify_installed_save_scope(seat) -> dict:

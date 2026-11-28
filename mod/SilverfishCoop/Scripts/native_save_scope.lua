@@ -104,6 +104,30 @@ function scope.prepare_guest_world(state, phase, session, visit, map, seed_text,
         milliseconds = milliseconds, static_seed = static_seed}
 end
 
+function scope.begin_resident_guest(state, phase, port, session, visit, map, seed, milliseconds, static_seed)
+    local begin = SilverfishBeginNativeResidentGuest
+    if not active or not active.native or type(begin) ~= "function" then
+        error("The native co-op guest join is unavailable", 0)
+    end
+    scope.prepare_guest(state)
+    scope.prepare_guest_world(state, phase, session, visit, map, seed, milliseconds, static_seed)
+    local guest = active.guest
+    local accepted, reason = begin(state.world, state.controller, guest.save, active.id, session, visit, map, port,
+        guest.world_start ~= nil)
+    if accepted ~= true then error(reason or "The native co-op guest join was refused", 0) end
+    guest.resident = true
+end
+
+function scope.return_resident_guest(state)
+    local guest = active and active.guest
+    if not guest or not guest.resident then return false end
+    local leave = SilverfishReturnNativeResidentGuest
+    if type(leave) ~= "function" then error("The native co-op guest return is unavailable", 0) end
+    local accepted, reason = leave(state.world, state.controller, active.id)
+    if accepted ~= true then error(reason or "The native co-op guest return was refused", 0) end
+    return true
+end
+
 function scope.guest_world_start_row(state, phase, status_row)
     local guest = active and active.guest
     local start = guest and guest.world_start
@@ -253,12 +277,19 @@ function scope.select(id)
               roots = {[normalized(raw_root)] = true, [normalized(root)] = true}}
 end
 
-function scope.release(id, world)
+function scope.release(id, world, controller)
     if not active or active.id ~= id or (active.native and SilverfishSelectedNativeSaveScope() ~= id) then
         error("The co-op save scope did not match", 0)
     end
     local guest = active.guest
     if active.native then
+        if guest and guest.resident then
+            local finish = SilverfishFinishNativeResidentGuest
+            if type(finish) ~= "function" then error("The native co-op guest release is unavailable", 0) end
+            local accepted, reason = finish(world, controller, id)
+            if accepted ~= true then error(reason or "The native co-op guest release was refused", 0) end
+            guest.resident = nil
+        end
         if guest or valid(world) then
             local restored, reason = SilverfishRestoreNativeGuestSaveView(world, id)
             if restored ~= true then error(reason or "The isolated co-op guest view could not be restored", 0) end

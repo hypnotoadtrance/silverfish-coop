@@ -8877,7 +8877,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
         (stock_inventory_fall, "inventory_fall", "stock_inventory_fall", verify_stock_inventory_fall),
         (stock_guest_title_recovery, "observatory", "stock_guest_title_recovery",
          lambda host, guest, pawn: verify_stock_guest_title_recovery(
-             host, guest, pawn, probe=portable_probe_command if crossroads_profile else None)),
+             host, guest, pawn, probe=portable_probe_command if crossroads_profile else None,
+             native_guest_owner=native_save_lifecycle)),
         (stock_melee_edges, "observatory", "stock_melee_edges", verify_stock_melee_edges_only),
         (stock_avatar_tail, "observatory", "stock_avatar_tail", verify_stock_avatar_tail),
         (stock_avatar_binoculars, "observatory", "stock_avatar_binoculars", verify_stock_avatar_binoculars),
@@ -9767,6 +9768,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                     create_character=create_character.get(campaign),
                     initial_map=WAREHOUSE_DOCK if campaign == "tutorial_dock_late_join" else OBSERVATORY,
                     wait_status=wait_resident_status, host_exit_actions=exit_actions,
+                    guest_stock_exit=stock_pause_exit and campaign == "observatory",
+                    native_guest_owner=native_save_lifecycle,
                     after_reconnect=after_reconnect, friendly_fire=campaign == "friendly_fire_enabled"))
                 watcher = asyncio.create_task(unexpected_process_exit())
                 try:

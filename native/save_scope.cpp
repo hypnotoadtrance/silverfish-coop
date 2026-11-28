@@ -1,7 +1,9 @@
 #include "save_scope.hpp"
+#include "guest_join.hpp"
 #include "inventory_census.hpp"
 #include "session_observation.hpp"
 #include "title_entry.hpp"
+#include "title_startup.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -42,6 +44,7 @@ namespace
     namespace title = silverfish::native_title_entry;
     namespace scope = silverfish::native_save_scope;
     namespace fresh = silverfish::native_fresh_clock;
+    namespace guest_join = silverfish::native_guest_join;
     using Lua = RC::LuaMadeSimple::Lua;
     constexpr auto title_required = "Switch co-op save scope at the stock title";
     constexpr auto scope_mismatch = "The co-op save scope did not match";
@@ -522,6 +525,12 @@ namespace
             if (binding.current_save() != save) return {nullptr, "guest_arrival_pawn_readback", true};
         }
         return {save, {}, install || rebind};
+    }
+
+    bool owns_guest_view(const GuestFields& fields, std::string_view id, const U::UObject* expected_save)
+    {
+        return expected_save && selected && selected->id == id && guest &&
+            guest->instance.Get() == fields.instance && guest->save.Get() == expected_save;
     }
 
     U::UObject* prepare_guest(U::UWorld* world, std::string_view id, std::string_view& reason, bool& created)
@@ -1093,8 +1102,7 @@ namespace
             reinterpret_cast<std::uintptr_t>(binding->controller) == controller)
         {
             std::scoped_lock lock{lifecycle};
-            if (selected && selected->id == id && guest && guest->instance.Get() == binding->fields.instance &&
-                reinterpret_cast<std::uintptr_t>(guest->save.Get()) == save)
+            if (owns_guest_view(binding->fields, id, reinterpret_cast<const U::UObject*>(save)))
                 result = bind_guest_locked(*binding);
             else result.reason = "guest_save_route_unavailable";
         }
@@ -1154,6 +1162,66 @@ namespace
         if (result.status != "applied" || !result.previous_step) return 1;
         lua_pushnumber(stack, *result.previous_step);
         return 2;
+    }
+
+    int reply_guest_owner(lua_State* stack, const scope::TitleResult& outcome)
+    {
+        lua_pushboolean(stack, outcome.accepted);
+        if (outcome.accepted) return 1;
+        lua_pushlstring(stack, outcome.message.data(), outcome.message.size());
+        return 2;
+    }
+
+    int lua_begin_resident_guest(const Lua& lua)
+    {
+        auto* stack = lua.get_lua_state();
+        const auto unavailable = scope::TitleResult{false, false, "The stock guest travel request is unavailable"};
+        if (!U::IsInGameThreadRaw() || !silverfish::native_title_startup::observes_session_travel() ||
+            lua_gettop(stack) != 9 || !lua_isinteger(stack, 8) || !lua_isboolean(stack, 9))
+            return reply_guest_owner(stack, unavailable);
+        const auto id = stack_id(stack, 4, 9);
+        const auto session = stack_id(stack, 5, 9);
+        const auto visit = stack_id(stack, 6, 9);
+        const auto map = stack_id(stack, 7, 9);
+        const auto port = lua_tointeger(stack, 8);
+        if (!scope_id(id) || !scope_id(session) || !scope_id(visit) || !silverfish::world_path::package(map) ||
+            port <= 0 || port > 65535)
+            return reply_guest_owner(stack, {false, false, "The authenticated co-op guest visit is invalid"});
+
+        const auto input = title::Input{wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld"),
+            wrapped<RC::LuaType::AActor>(lua, 2, "AActor"), title::Phase::ready};
+        auto* profile = wrapped<RC::LuaType::UObject>(lua, 3, "UObject");
+        if (!input.world || !input.controller || !profile) return reply_guest_owner(stack, unavailable);
+        std::optional<GuestStartLease> staged;
+        if (lua_toboolean(stack, 9))
+        {
+            std::scoped_lock lock{lifecycle};
+            if (!selected || selected->id != id || !guest || guest->save.Get() != profile || !guest->start ||
+                guest->start->session != session || guest->start->visit != visit || guest->start->map != map)
+                return reply_guest_owner(stack, {false, false, "The staged guest world start did not match the visit"});
+            staged = guest->start;
+        }
+        std::optional<scope::GuestStart> start;
+        if (staged)
+            start.emplace(scope::GuestStart{staged->session, staged->visit, staged->map,
+                staged->seed, staged->milliseconds, staged->static_seed});
+        return reply_guest_owner(stack, guest_join::begin_ordinary(input, id, session, visit, map,
+            static_cast<std::uint16_t>(port), profile, start));
+    }
+
+    template <bool finish>
+    int lua_return_resident_guest(const Lua& lua)
+    {
+        auto* stack = lua.get_lua_state();
+        const auto id = stack_id(stack, 3, 3);
+        if (!U::IsInGameThreadRaw() || !scope_id(id))
+            return reply_guest_owner(stack, {false, false, "The co-op save scope did not match"});
+        const auto input = title::Input{wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld"),
+            wrapped<RC::LuaType::AActor>(lua, 2, "AActor"), title::Phase::ready};
+        if (!input.world || !input.controller)
+            return reply_guest_owner(stack, {false, false, "The current co-op guest is unavailable"});
+        if constexpr (finish) return reply_guest_owner(stack, guest_join::finish_ordinary(input, id));
+        else return reply_guest_owner(stack, guest_join::return_ordinary(input.world, input, id));
     }
 
     int lua_restore_guest(const Lua& lua)
@@ -1345,10 +1413,50 @@ bool scope::guest_view_matches(U::UWorld* world, std::string_view id, const U::U
     const auto binding = current_local_pawn(world, false);
     if (!binding) return false;
     std::scoped_lock lock{lifecycle};
-    if (!selected || selected->id != id || !guest || !guest->start || !world_matches_map(world, guest->start->map) ||
-        guest->instance.Get() != binding->fields.instance) return false;
+    if (!owns_guest_view(binding->fields, id, expected_save) || !guest->start ||
+        !world_matches_map(world, guest->start->map)) return false;
     auto* save = guest->save.Get();
-    return save == expected_save && binding->fields.installed(save, guest->slot) && binding->current_save() == save;
+    return binding->fields.installed(save, guest->slot) && binding->current_save() == save;
+}
+
+bool scope::guest_prepared_at_title(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !expected_save) return false;
+    const auto fields = guest_fields(world);
+    if (!fields || !fields->at_title) return false;
+    std::scoped_lock lock{lifecycle};
+    return owns_guest_view(*fields, id, expected_save) && guest->previous_save.Get() != expected_save &&
+        fields->installed(guest->save.Get(), guest->slot);
+}
+
+bool scope::guest_owned_at_title(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !expected_save) return false;
+    const auto fields = guest_fields(world);
+    if (!fields || !fields->at_title) return false;
+    std::scoped_lock lock{lifecycle};
+    return owns_guest_view(*fields, id, expected_save);
+}
+
+scope::GuestGenerationResult scope::bind_prepared_guest(U::UWorld* world, U::UObject* controller,
+    U::AActor* pawn, std::string_view id, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !controller || !pawn || !expected_save) return {nullptr, "guest_arrival_scope"};
+    const auto binding = current_local_pawn(world, false);
+    if (!binding || binding->controller != controller || binding->pawn != pawn) return {nullptr, "guest_arrival_pawn"};
+    std::scoped_lock lock{lifecycle};
+    if (!owns_guest_view(binding->fields, id, expected_save)) return {nullptr, "guest_save_route_unavailable"};
+    return bind_guest_locked(*binding);
+}
+
+bool scope::prepared_guest_matches(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !expected_save) return false;
+    const auto binding = current_local_pawn(world, false);
+    if (!binding) return false;
+    std::scoped_lock lock{lifecycle};
+    return owns_guest_view(binding->fields, id, expected_save) &&
+        binding->fields.installed(guest->save.Get(), guest->slot) && binding->current_save() == expected_save;
 }
 
 scope::HostPreparationResult scope::prepare_host_generation(U::UWorld* world, U::UObject* controller,
@@ -1661,6 +1769,9 @@ void silverfish::native_save_scope::register_lua(Lua& lua)
     lua.register_function("SilverfishPrepareNativeGuestSaveView", lua_prepare_guest);
     lua.register_function("SilverfishRebindNativeGuestSaveView", lua_rebind_guest);
     lua.register_function("SilverfishStageNativeGuestWorldStart", lua_stage_guest_world);
+    lua.register_function("SilverfishBeginNativeResidentGuest", lua_begin_resident_guest);
+    lua.register_function("SilverfishReturnNativeResidentGuest", lua_return_resident_guest<false>);
+    lua.register_function("SilverfishFinishNativeResidentGuest", lua_return_resident_guest<true>);
     lua.register_function("SilverfishRestoreNativeGuestSaveView", lua_restore_guest);
 }
 

@@ -53,5 +53,7 @@ namespace silverfish::native_host_travel
     std::optional<GuestConnection> observe_pending_guest(RC::Unreal::UPendingNetGame* pending);
     // Success means stock OpenLevel was called. Observe the new world separately.
     bool request(const Prepared& prepared);
+    // Return a qualified local controller to the stock title after its connection is gone.
+    bool request_local_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
 }

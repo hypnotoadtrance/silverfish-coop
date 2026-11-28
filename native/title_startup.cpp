@@ -205,6 +205,11 @@ extern "C" __declspec(dllexport) std::uint32_t SilverfishCopyNativeTitleStartupV
     return size;
 }
 
+bool silverfish::native_title_startup::observes_session_travel()
+{
+    return installed.load(std::memory_order_acquire);
+}
+
 bool silverfish::native_title_startup::command_attachment_ready()
 {
     if (!enabled(L"SILVERFISH_COOP_HEADLESS") || !enabled(L"SILVERFISH_COOP_TITLE_FIXTURES")) return false;

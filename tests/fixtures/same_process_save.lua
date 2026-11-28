@@ -550,6 +550,89 @@ local function install_lifecycle_witness()
         return accepted and matches or nil
     end
 
+    local resident_guests = {}
+    local function resident_guest(id)
+        local guest = resident_guests[id]
+        if not guest then
+            guest = {begins = {}, returns = {}}
+            resident_guests[id] = guest
+        end
+        return guest
+    end
+
+    local function world_package(world)
+        return valid(world) and world:GetFullName():match("^World ([^%.]+)%.")
+    end
+
+    local begin_resident = SilverfishBeginNativeResidentGuest
+    if type(begin_resident) == "function" then
+        SilverfishBeginNativeResidentGuest = function(world, controller, save, id, session, visit, map, port, has_world_start)
+            local before, scope, title = capture(world), selected(), world_package(world)
+            local save_address = address(save)
+            local retained = scope == id and save_address ~= 0 and references(world, save_address) == 1
+            local result = table.pack(begin_resident(world, controller, save, id, session, visit, map, port, has_world_start))
+            if result[1] == true and scope == id then
+                local guest = resident_guest(id)
+                local prior = guest.begins[map]
+                guest.initial_save = guest.initial_save or save_address
+                guest.begins[map] = {count = prior and prior.count + 1 or 1, title = title, session = session, visit = visit,
+                    port = port, staged = before and before.save == save_address and before.slot == "SFCoopGuest_" .. id
+                        and before.save_class == save_type and before.autosave == false and retained,
+                    same_save = guest.initial_save == save_address, world_start = has_world_start == true}
+            end
+            return table.unpack(result, 1, result.n)
+        end
+    end
+
+    local return_resident = SilverfishReturnNativeResidentGuest
+    if type(return_resident) == "function" then
+        SilverfishReturnNativeResidentGuest = function(world, controller, id)
+            local source, scope = world_package(world), selected()
+            local result = table.pack(return_resident(world, controller, id))
+            if result[1] == true and scope == id and source and selected() == id then
+                local returns = resident_guest(id).returns
+                returns[source] = (returns[source] or 0) + 1
+            end
+            return table.unpack(result, 1, result.n)
+        end
+    end
+
+    local finish_resident = SilverfishFinishNativeResidentGuest
+    if type(finish_resident) == "function" then
+        SilverfishFinishNativeResidentGuest = function(world, controller, id)
+            local scope = selected()
+            local result = table.pack(finish_resident(world, controller, id))
+            if result[1] == true and scope == id then
+                local guest = resident_guest(id)
+                guest.finishes = (guest.finishes or 0) + 1
+            end
+            return table.unpack(result, 1, result.n)
+        end
+    end
+
+    function SilverfishReadSameProcessResidentGuest(id, operation, map)
+        local guest = resident_guests[id]
+        local current = selected()
+        require_that(guest and (current == id or current == nil), "no matching resident guest owner")
+        if operation == "begin" then
+            local call = guest.begins[map]
+            require_that(call and call.title, "no native resident guest begin for " .. map)
+            return table.concat({call.count, call.title, call.session, call.visit, call.port,
+                call.staged and "1" or "0", call.same_save and "1" or "0", call.world_start and "1" or "0"}, ":")
+        elseif operation == "return" then
+            return tostring(guest.returns[map] or 0)
+        elseif operation == "finish" then
+            return tostring(guest.finishes or 0)
+        elseif operation == "fallback" then
+            local count = 0
+            for key, route in pairs(session_levels[id] or {}) do
+                if key:match("^join:") or key:match("^leave:") then count = count + route.count end
+            end
+            return tostring(count)
+        end
+        error("unknown resident guest owner operation", 0)
+    end
+
     SilverfishPrepareNativeGuestSaveView = function(world, id)
         local first = not pending_guest or pending_guest.id ~= id
         local before = first and capture(world)

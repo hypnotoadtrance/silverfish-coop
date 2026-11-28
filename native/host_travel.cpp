@@ -373,6 +373,14 @@ bool travel::request(const Prepared& prepared)
     return invoke_open_level({statics, function}, controller, prepared.destination_.c_str(), listen);
 }
 
+bool travel::request_local_title(U::UWorld* world, U::UObject* controller)
+{
+    if (!available() || !world || !live(controller) || local_controller_world(U::Cast<U::AActor>(controller)) != world)
+        return false;
+    const auto call = open_level();
+    return call && invoke_open_level(*call, controller, STR("/Game/Classes/Maps/MainMenu_P"), false);
+}
+
 void travel::register_lua(Lua& lua)
 {
     lua.register_function("SilverfishOpenNativeSessionLevel", lua_open_session_level);

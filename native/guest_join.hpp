@@ -12,12 +12,21 @@ namespace RC::Unreal { class UPendingNetGame; }
 
 namespace silverfish::native_guest_join
 {
-    // All state belongs to the native title command lane on Unreal's game thread.
+    // All lifecycle operations run on Unreal's game thread.
     bool active();
+    bool ordinary_active();
     bool observation_due();
     bool awaiting_rejoin();
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);
+    // The ordinary worker has already selected and prepared this exact save.
+    native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
+        std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
+        RC::Unreal::UObject* prepared_save, const std::optional<native_save_scope::GuestStart>& start);
+    native_save_scope::TitleResult return_ordinary(RC::Unreal::UWorld* world,
+        const std::optional<native_title_entry::Input>& current, std::string_view id);
+    // Retire the held ordinary owner before the worker releases the save route.
+    native_save_scope::TitleResult finish_ordinary(const native_title_entry::Input& title, std::string_view id);
     // Leave the connected world via stock travel and retain the guest save at
     // title for exactly this next visit, map, and private relay port.
     native_save_scope::TitleResult prepare_rejoin(RC::Unreal::UWorld* world, std::string_view id,
