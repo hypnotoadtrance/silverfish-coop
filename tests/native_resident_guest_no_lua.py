@@ -153,11 +153,14 @@ async def verify(title, progress):
                     assert evidence[label]["world_start"].keys() == evidence["rejoin"]["world_start"].keys()
                     assert all(evidence[label]["world_start"][field] == evidence["rejoin"]["world_start"][field]
                                for field in ("session", "epoch", "map", "seed"))
+                progress["step"] = "leaving_" + label
+                departure = await client.leave_session()
+                assert departure["retirement_confirmed"] is True, departure
                 ready = await engine.release()
                 sequence = isolated(ready, None)
                 assert sequence > evidence["rejoin" if index == 0 else label]["sequence"]
                 assert engine.returncode == 0 and engine.bridge.local_bridge is None
-                evidence[released] = {"scope": None, "sequence": sequence}
+                evidence[released] = {"scope": None, "sequence": sequence, "checkpoint": departure["revision"]}
         finally:
             if transport is not None:
                 await transport.close()
