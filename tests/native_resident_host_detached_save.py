@@ -178,8 +178,8 @@ async def observe_host(work, engine, host):
         assert checkpoint["revision"] == released["revision"] and expected_health(guest_state["health"]), guest_state
         assert (guest_generation["map"], guest_generation["character_id"]) == (OBSERVATORY, character)
         assert canonical["slot"] != guest_generation["slot"] and canonical["sha256"] != guest_generation["sha256"]
-        for record in (canonical, guest_generation):
-            native_host_save.verify_record(host.native_profile, record)
+        native_host_save.verify_record(host.native_profile, canonical)
+        native_host_save.guest_record(host.native_profile, guest_generation, character)
         proof.update(verified=True, host_generation=canonical, guest_generation=guest_generation,
                      checkpoint_revision=checkpoint["revision"])
         runtime.write_json(host_output if label == "first" else shared / "native-host-detached-save-reopen.json", proof)
