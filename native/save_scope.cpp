@@ -726,24 +726,6 @@ namespace
         return 2;
     }
 
-    int lua_load_host_generation(const Lua& lua)
-    {
-        if (!U::IsInGameThreadRaw()) return 0;
-        auto* stack = lua.get_lua_state();
-        const auto id = stack_id(stack, 2, 3);
-        const auto generation = stack_id(stack, 3, 3);
-        auto* world = wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld");
-        const auto result = scope::load_host_generation(world, id, generation);
-        if (result.save)
-        {
-            RC::LuaType::auto_construct_object(lua, result.save);
-            return 1;
-        }
-        lua_pushnil(stack);
-        lua_pushlstring(stack, result.reason.data(), result.reason.size());
-        return 2;
-    }
-
     int lua_rebind_guest(const Lua& lua)
     {
         if (!U::IsInGameThreadRaw()) return 0;
@@ -919,11 +901,6 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
     return error.empty() ? TitleResult{true, true, "released co-op save scope"} : TitleResult{false, true, error};
 }
 
-scope::HostGenerationResult scope::load_host_generation(U::UWorld* world, std::string_view id, std::string_view generation)
-{
-    return load_generation(world, id, generation);
-}
-
 scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::string_view id, std::string_view generation)
 {
     if (!U::IsInGameThreadRaw()) return {nullptr, "host_save_resume_title_unavailable"};
@@ -1008,7 +985,6 @@ void silverfish::native_save_scope::register_lua(Lua& lua)
     lua.register_function("SilverfishSelectNativeSaveScope", lua_select);
     lua.register_function("SilverfishReleaseNativeSaveScope", lua_release);
     lua.register_function("SilverfishSelectedNativeSaveScope", lua_selected);
-    lua.register_function("SilverfishLoadNativeHostGeneration", lua_load_host_generation);
     lua.register_function("SilverfishPrepareNativeGuestSaveView", lua_prepare_guest);
     lua.register_function("SilverfishRebindNativeGuestSaveView", lua_rebind_guest);
     lua.register_function("SilverfishRememberNativeGuestTravelStep", lua_remember_travel_step);

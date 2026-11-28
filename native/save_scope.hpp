@@ -22,7 +22,6 @@ namespace silverfish::native_save_scope
 
     TitleResult select_at_title(RC::Unreal::UWorld* world, std::string_view id);
     TitleResult release_at_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller, std::string_view id);
-    HostGenerationResult load_host_generation(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
     HostGenerationResult prepare_host_resume(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
     bool host_resume_installed(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     TitleResult rollback_host_resume_at_title(RC::Unreal::UWorld* world, std::string_view id);
