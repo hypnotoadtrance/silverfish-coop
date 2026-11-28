@@ -5769,7 +5769,12 @@ class Client:
             return
         if not native_zone_rejoin.preserves_private_scope(self, self.bridge.snapshot()):
             raise RuntimeError("The private guest save scope changed before native rejoin")
-        started = await self.bridge.command("join", self.endpoint, *arguments, *world_start)
+        if arguments and getattr(self.bridge, "resident_guest_lifecycle", False):
+            scope = self.invite["character_id"].replace("-", "")
+            loopback_port = self.endpoint.removeprefix("127.0.0.1:")
+            started = await self.bridge.command("native-resident-guest-join", scope, *arguments, loopback_port, *world_start)
+        else:
+            started = await self.bridge.command("join", self.endpoint, *arguments, *world_start)
         if not native_zone_rejoin.may_join(self, visit):
             return
         self.last_game = started
@@ -5823,8 +5828,16 @@ class Client:
 
     async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> None:
         if state.get("state") != "ready" or cover is not None:
-            arguments = (MENU, cover) if cover is not None else ()
-            left = await self.bridge.command("leave", *arguments)
+            if getattr(self.bridge, "resident_guest_lifecycle", False):
+                scope = self.invite["character_id"].replace("-", "")
+                if cover is not None and state.get("native_zone_loading_cover") != cover:
+                    source = (state["map"],) if state.get("state") == "disconnected" and state.get("map") != MENU else ()
+                    await self.bridge.command("native-zone-loading-start", cover, *source)
+                arguments = ("covered",) if cover is not None else ()
+                left = await self.bridge.command("native-resident-guest-return", scope, *arguments)
+            else:
+                arguments = (MENU, cover) if cover is not None else ()
+                left = await self.bridge.command("leave", *arguments)
             self.last_game = await self.bridge.wait_for(lambda snapshot: snapshot["state"] == "ready"
                                                         and snapshot["sequence"] > left["sequence"], timeout=15)
             if cover is not None:
@@ -8163,6 +8176,7 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                     work, directory, "client", headless, None, game_options)
                 process, bridge = embedded, embedded.bridge
                 embedded.attach_local_bridge()
+                bridge.resident_guest_lifecycle = resident_engine is not None and game_options["native_zones"]
                 await embedded.select_save_scope(
                     native_host_save.SaveScope(embedded.profile, uuid.UUID(invite["character_id"]).hex))
                 transport = await link.start_client(game_pid=process.pid if resident_engine is not None else None)

@@ -979,6 +979,7 @@ class Bridge:
         self._status_snapshot: dict | None = None
         self.status_error: str | None = None
         self.local_bridge = None
+        self.resident_guest_lifecycle = False
         self.resident_status = None
         self._local_interaction_records = deque(maxlen=64)
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
@@ -4214,6 +4215,27 @@ class Bridge:
         return {"sequence": sequence, "ack": {"id": row[2], "result": row[6], "message": row[7]}}
 
     @staticmethod
+    def _local_resident_guest_reply(raw: str, fields: tuple[str, ...]) -> dict:
+        line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
+        row = line.split("\t")
+        if (len(row) != 8 or row[:4] != ["native-resident-guest-reply", "1", *fields[:2]]
+                or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):
+            raise RuntimeError("The resident guest receipt did not match the request")
+        if row[5] == "error":
+            raise RuntimeError(row[7] or "The game declined the resident guest command")
+        scope = None if row[6] == "-" else row[6]
+        action = fields[1]
+        expected_scope = None if action == "native-resident-guest-release" else fields[2]
+        if (not (sequence := _held_input_sequence(row[4]))
+                or scope != expected_scope and (action != "native-resident-guest-return" or scope is not None)):
+            raise RuntimeError("The resident guest receipt did not match the current scope")
+        status = {"sequence": sequence, "save_scope": scope,
+                  "ack": {"id": row[2], "result": row[5], "message": row[7]}}
+        if action == "native-resident-guest-join":
+            status.update(mode="client", state="joining", map=MENU, server_connection=False, remote_clients=0)
+        return status
+
+    @staticmethod
     def _local_spatial_cue_reply(raw: str, fields: tuple[str, ...]) -> dict:
         lightning = fields[1] == native_weather_view.LIGHTNING_PLAY
         rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= 4096 and raw.endswith("\n") else []
@@ -4286,6 +4308,9 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
+            if action in {"native-resident-guest-select", "native-resident-guest-join",
+                          "native-resident-guest-return", "native-resident-guest-release"}:
+                return self._local_resident_guest_reply(raw, fields)
             if action in (native_crate_outcome.LOCAL_ROLL, native_crate_outcome.ADOPT):
                 return _parse_crate_outcome(raw, fields)
             if action in {"travel", "travel-party"} and raw.startswith("native-travel-reply\t"):

@@ -30,6 +30,7 @@ _RUNTIME_MANIFEST = _RUNTIME_SOURCE + install_stage.MANIFEST
 _REQUIRED_GAMEPLAY_BINDINGS = (
     "SilverfishStageNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement",
     "SilverfishBeginNativeResidentGuest", "SilverfishReturnNativeResidentGuest", "SilverfishFinishNativeResidentGuest",
+    "SilverfishTakeNativeResidentLifecycle",
     "SilverfishAuthoredLootProfile", "SilverfishAuthoredLootIndices", "SilverfishAuthoredLootLayout",
     "SilverfishCaptureNativeHostGeneration",
     "SilverfishPrepareNativeHostGeneration", "SilverfishOpenNativeSessionLevel",

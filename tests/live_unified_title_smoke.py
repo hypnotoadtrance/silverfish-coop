@@ -166,8 +166,10 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
         if native_guest_owner:
             from live_same_process_save_smoke import verify_resident_guest_operation
 
-            quit_finish = await verify_resident_guest_operation(guest, uuid.UUID(character).hex, "finish", runtime.MENU)
-            assert quit_finish == 1, quit_finish
+            scope = uuid.UUID(character).hex
+            quit_finish = await verify_resident_guest_operation(guest, scope, "finish", runtime.MENU)
+            quit_scope = await verify_resident_guest_operation(guest, scope, "stock-view", runtime.MENU)
+            assert quit_finish == 1 and quit_scope["stock_solo_cache_restored"] and quit_scope["private_reference_released"], quit_scope
 
         reconnect_started = time.time()
         await join("open")
@@ -243,11 +245,14 @@ async def start_pair(host, guest, character_name, *, on_join=None, create_charac
         gameplay["stock_pause_file_mailboxes_absent"] = True
         if native_guest_owner:
             finish_after_host = await verify_resident_guest_operation(guest, uuid.UUID(character).hex, "finish", runtime.MENU)
-            fallback = await verify_resident_guest_operation(guest, uuid.UUID(character).hex, "fallback", runtime.MENU)
-            assert finish_after_host == quit_finish + 1 and fallback == 0, (finish_after_host, fallback)
+            scoped = await verify_resident_guest_operation(guest, scope, "select", runtime.MENU)
+            lua_dispatch = await verify_resident_guest_operation(guest, scope, "lua-dispatch", runtime.MENU)
+            host_end_scope = await verify_resident_guest_operation(guest, scope, "stock-view", runtime.MENU)
+            assert finish_after_host == quit_finish + 1 == scoped and not any(lua_dispatch.values()), (finish_after_host, scoped, lua_dispatch)
+            assert host_end_scope["stock_solo_cache_restored"] and host_end_scope["private_reference_released"], host_end_scope
             gameplay["guest_stock_pause_quit"]["resident_guest_owner"] = {
-                "finish_after_guest_quit": quit_finish, "finish_after_host_save_and_quit": finish_after_host,
-                "fallback_calls": fallback,
+                "after_guest_quit": quit_scope, "after_host_save_and_quit": host_end_scope,
+                "selects": scoped, "releases": finish_after_host, "lua_dispatch": lua_dispatch,
             }
     reconnect_evidence = {} if guest_stock_exit else {"same_pawn_after_reconnect": True}
     return {"host_pid": host_pid, "guest_pid": guest_pid, "campaign_id": saved["campaign_id"],

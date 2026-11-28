@@ -128,6 +128,46 @@ function scope.return_resident_guest(state)
     return true
 end
 
+function scope.observe_resident_lifecycle(receipt)
+    local id, kind = receipt.scope, receipt.kind
+    if not id or (active and (not active.native or active.id ~= id)) then
+        error("The observed co-op save scope did not match", 0)
+    end
+    if kind == "selected" then
+        active = active or {id = id, native = true}
+    elseif kind == "released" then
+        local guest = active and active.guest
+        active = nil
+        return guest and guest.resident and not guest.return_observed
+    elseif kind == "joined" then
+        if not active or not valid(receipt.instance) or not valid(receipt.save) then
+            error("The observed co-op guest save was unavailable", 0)
+        end
+        local guest = active.guest
+        if guest and (not same(guest.instance, receipt.instance) or not same(guest.save, receipt.save)) then
+            error("The isolated co-op guest view changed identity", 0)
+        end
+        guest = guest or {instance = receipt.instance, save = receipt.save, slot = "SFCoopGuest_" .. id}
+        guest.resident, guest.return_observed = true, nil
+        guest.world_start = receipt.seed ~= nil and {session = receipt.session, visit = receipt.visit, map = receipt.map,
+            seed = receipt.seed, milliseconds = receipt.milliseconds, static_seed = receipt.static_seed} or nil
+        active.guest = guest
+    elseif kind == "returning" then
+        local guest = active and active.guest
+        if not guest or not guest.resident then error("The returning co-op guest save was unavailable", 0) end
+        guest.return_observed = true
+    else
+        error("Unknown co-op guest lifecycle observation", 0)
+    end
+end
+
+function scope.resident_guest_at_title(state)
+    local guest = active and active.native and active.guest
+    return guest and guest.resident and valid(guest.save) and scope.selected() == active.id
+        and not state.listening and state.server == false and valid(state.world)
+        and same(state.world.OwningGameInstance, guest.instance)
+end
+
 function scope.guest_world_start_row(state, phase, status_row)
     local guest = active and active.guest
     local start = guest and guest.world_start

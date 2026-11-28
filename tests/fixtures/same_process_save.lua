@@ -554,60 +554,74 @@ local function install_lifecycle_witness()
     local function resident_guest(id)
         local guest = resident_guests[id]
         if not guest then
-            guest = {begins = {}, returns = {}}
+            guest = {begins = {}, returns = 0, covered_returns = 0, selects = 0, releases = 0}
             resident_guests[id] = guest
         end
         return guest
     end
 
-    local function world_package(world)
-        return valid(world) and world:GetFullName():match("^World ([^%.]+)%.")
+    local function resident_world()
+        local viewport = FindFirstOf("GameViewportClient")
+        return valid(viewport) and viewport.World
     end
 
-    local begin_resident = SilverfishBeginNativeResidentGuest
-    if type(begin_resident) == "function" then
-        SilverfishBeginNativeResidentGuest = function(world, controller, save, id, session, visit, map, port, has_world_start)
-            local before, scope, title = capture(world), selected(), world_package(world)
-            local save_address = address(save)
-            local retained = scope == id and save_address ~= 0 and references(world, save_address) == 1
-            local result = table.pack(begin_resident(world, controller, save, id, session, visit, map, port, has_world_start))
-            if result[1] == true and scope == id then
-                local guest = resident_guest(id)
-                local prior = guest.begins[map]
-                guest.initial_save = guest.initial_save or save_address
-                guest.begins[map] = {count = prior and prior.count + 1 or 1, title = title, session = session, visit = visit,
-                    port = port, staged = before and before.save == save_address and before.slot == "SFCoopGuest_" .. id
-                        and before.save_class == save_type and before.autosave == false and retained,
-                    same_save = guest.initial_save == save_address, world_start = has_world_start == true}
+    local take_resident = SilverfishTakeNativeResidentLifecycle
+    if type(take_resident) == "function" then
+        SilverfishTakeNativeResidentLifecycle = function()
+            local receipt = take_resident()
+            if type(receipt) ~= "table" or type(receipt.scope) ~= "string" then return receipt end
+            local id = receipt.scope
+            local guest = resident_guest(id)
+            local world = resident_world()
+            local current = valid(world) and capture(world)
+            if receipt.kind == "selected" then
+                guest.selects = guest.selects + 1
+                guest.active = {previous = current, bound = {}, one_view = true}
+            elseif receipt.kind == "joined" and guest.active then
+                local active = guest.active
+                local proof = guest.begins[receipt.map]
+                local view, instance = address(receipt.save), address(receipt.instance)
+                active.view = active.view or view
+                active.instance = active.instance or instance
+                active.one_view = active.one_view and active.view == view and active.instance == instance
+                local prior_save = active.previous and active.previous.save
+                local staged = view ~= 0 and instance ~= 0 and current and current.instance == instance
+                    and current.save == view and current.slot == "SFCoopGuest_" .. id and current.save_class == save_type
+                    and current.autosave == false and selected() == id and references(world, view) == 1
+                guest.begins[receipt.map] = {count = proof and proof.count + 1 or 1, session = receipt.session,
+                    visit = receipt.visit, port = receipt.port, staged = staged,
+                    same_save = active.one_view and prior_save and prior_save ~= 0 and prior_save ~= view,
+                    world_start = receipt.seed ~= nil and receipt.milliseconds ~= nil,
+                    exact_ack = receipt.message == "client travel requested" and (not proof or proof.exact_ack)}
+            elseif receipt.kind == "returning" then
+                guest.returns = guest.returns + 1
+                if receipt.covered then guest.covered_returns = guest.covered_returns + 1 end
+            elseif receipt.kind == "released" then
+                guest.releases = guest.releases + 1
+                local active = guest.active
+                local previous = active and active.previous
+                guest.finished = active
+                guest.active = nil
+                if active then
+                    active.solo_restored = selected() == nil and current and previous
+                        and current.instance == previous.instance and current.save ~= 0 and current.save ~= active.view
+                        and current.save_class == save_type and current.slot == "" and current.listed == true
+                    active.autosave_restored = current and previous and current.autosave == previous.autosave
+                    active.travel_restored = current and previous and current.travel == previous.travel
+                    active.reference_released = active.view and references(world, active.view) == 0
+                end
             end
-            return table.unpack(result, 1, result.n)
+            return receipt
         end
     end
 
-    local return_resident = SilverfishReturnNativeResidentGuest
-    if type(return_resident) == "function" then
-        SilverfishReturnNativeResidentGuest = function(world, controller, id)
-            local source, scope = world_package(world), selected()
-            local result = table.pack(return_resident(world, controller, id))
-            if result[1] == true and scope == id and source and selected() == id then
-                local returns = resident_guest(id).returns
-                returns[source] = (returns[source] or 0) + 1
-            end
-            return table.unpack(result, 1, result.n)
-        end
-    end
-
-    local finish_resident = SilverfishFinishNativeResidentGuest
-    if type(finish_resident) == "function" then
-        SilverfishFinishNativeResidentGuest = function(world, controller, id)
-            local scope = selected()
-            local result = table.pack(finish_resident(world, controller, id))
-            if result[1] == true and scope == id then
-                local guest = resident_guest(id)
-                guest.finishes = (guest.finishes or 0) + 1
-            end
-            return table.unpack(result, 1, result.n)
-        end
+    function SilverfishForceSameProcessGuestTitle(world, controller, id)
+        require_that(selected() == id and valid(world) and valid(controller) and controller:GetWorld():GetAddress() == world:GetAddress(),
+            "force the guest title only from its private stock world")
+        local statics = StaticFindObject(statics_path)
+        require_that(valid(statics), "stock guest title travel is unavailable")
+        statics:OpenLevel(controller, FName("/Game/Classes/Maps/MainMenu_P"), true, "")
+        return "stock guest title departure requested"
     end
 
     function SilverfishReadSameProcessResidentGuest(id, operation, map)
@@ -616,19 +630,25 @@ local function install_lifecycle_witness()
         require_that(guest and (current == id or current == nil), "no matching resident guest owner")
         if operation == "begin" then
             local call = guest.begins[map]
-            require_that(call and call.title, "no native resident guest begin for " .. map)
-            return table.concat({call.count, call.title, call.session, call.visit, call.port,
-                call.staged and "1" or "0", call.same_save and "1" or "0", call.world_start and "1" or "0"}, ":")
+            require_that(call, "no native resident guest join for " .. map)
+            return table.concat({call.count, call.session, call.visit, call.port,
+                call.staged and "1" or "0", call.same_save and "1" or "0", call.world_start and "1" or "0",
+                call.exact_ack and "1" or "0"}, ":")
         elseif operation == "return" then
-            return tostring(guest.returns[map] or 0)
+            return tostring(guest.returns)
+        elseif operation == "covered-return" then
+            return tostring(guest.covered_returns)
+        elseif operation == "select" then
+            return tostring(guest.selects)
         elseif operation == "finish" then
-            return tostring(guest.finishes or 0)
-        elseif operation == "fallback" then
-            local count = 0
-            for key, route in pairs(session_levels[id] or {}) do
-                if key:match("^join:") or key:match("^leave:") then count = count + route.count end
-            end
-            return tostring(count)
+            return tostring(guest.releases)
+        elseif operation == "stock-view" then
+            local finished = guest.finished
+            require_that(current == nil and finished, "no released resident guest stock view")
+            local function bit(value) return value and "1" or "0" end
+            return table.concat({bit(finished.one_view), bit(finished.bound[destination_world]), bit(finished.bound[crossroads_world]),
+                bit(finished.solo_restored), bit(finished.autosave_restored), bit(finished.travel_restored),
+                bit(finished.reference_released)}, ":")
         end
         error("unknown resident guest owner operation", 0)
     end
@@ -675,7 +695,24 @@ local function install_lifecycle_witness()
 
     SilverfishRebindNativeGuestSaveView = function(world, id, pawn_address, controller_address, save_address)
         local accepted, reason = rebind(world, id, pawn_address, controller_address, save_address)
-        if accepted ~= true or not pending_guest or pending_guest.id ~= id then return accepted, reason end
+        if accepted ~= true then return accepted, reason end
+        local resident = resident_guests[id]
+        local active = resident and resident.active
+        if active and active.view then
+            local name = world:GetFullName()
+            local existing = active.bound[name]
+            if not existing or existing.world ~= address(world) then
+                local after = capture(world)
+                local controller = world.OwningGameInstance.LocalPlayers[1].PlayerController
+                local pawn = valid(controller) and controller.Pawn
+                local ok = after and selected() == id and after.instance == active.instance and after.save == active.view
+                    and after.slot == "SFCoopGuest_" .. id and after.autosave == false and address(controller) == controller_address
+                    and address(pawn) == pawn_address and address(pawn.Save) == active.view and save_address == active.view
+                    and references(world, active.view) == 1
+                active.bound[name] = ok and {world = address(world)} or nil
+            end
+        end
+        if not pending_guest or pending_guest.id ~= id then return accepted, reason end
         local guest = pending_guest
         guest.rebindings = guest.rebindings + 1
         local world_address = address(world)
@@ -792,6 +829,35 @@ local function install_lifecycle_witness()
 end
 
 if grouped then
+    local lua_guest_commands = {}
+
+    function SilverfishRecordSameProcessLuaGuestCommand(fields, scope)
+        local command = fields[2]
+        local operation, owner
+        if command == "native-save-scope-select" or command == "native-resident-guest-select" then
+            operation, owner = "select", fields[3]
+        elseif command == "native-save-scope-release" or command == "native-resident-guest-release" then
+            operation, owner = "release", fields[3]
+        elseif command == "native-resident-guest-join" then
+            operation, owner = "join", fields[3]
+        elseif command == "join" and #fields >= 6 then
+            operation, owner = "join", scope
+        elseif command == "native-resident-guest-return" then
+            operation, owner = "return", fields[3]
+        elseif command == "leave" then
+            operation, owner = "return", scope
+        end
+        if not operation or type(owner) ~= "string" or #owner ~= 32 or not owner:match("^[0-9a-f]+$") then return end
+        local counts = lua_guest_commands[owner] or {}
+        counts[operation] = (counts[operation] or 0) + 1
+        lua_guest_commands[owner] = counts
+    end
+
+    function SilverfishReadSameProcessLuaGuestCommands(id)
+        local counts = lua_guest_commands[id] or {}
+        return table.concat({counts.select or 0, counts.join or 0, counts["return"] or 0, counts.release or 0}, ":")
+    end
+
     function SilverfishRecordSameProcessSaveCommandFailure(command, id, map, phase, message)
         local kind = command == "join" and "join-command"
             or command == "native-save-scope-release" and "release-command"

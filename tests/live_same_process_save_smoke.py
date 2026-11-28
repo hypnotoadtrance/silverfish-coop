@@ -62,7 +62,11 @@ def same_process_save_overlay(source: str) -> str:
     anchor = '    if command == "native-save-scope-select" or command == "native-save-scope-release" then\n'
     if source.count(anchor) != 1:
         raise ValueError("The private save scope command anchor changed")
-    action = '''    if command == "native-save-lifecycle-proof" then
+    action = '''    if type(SilverfishRecordSameProcessLuaGuestCommand) == "function" then
+        SilverfishRecordSameProcessLuaGuestCommand(fields, native_save_scope.selected())
+    end
+
+    if command == "native-save-lifecycle-proof" then
         local context = role == "idle" and native_title_entry.probe(state, current_phase)
         if #fields ~= 3 or not context or type(SilverfishReadSameProcessSaveLifecycle) ~= "function" then
             error("Read the private native save lifecycle at an unscoped stock title", 0)
@@ -101,7 +105,16 @@ def same_process_save_overlay(source: str) -> str:
         if #fields ~= 5 or not (title or connected) or type(SilverfishReadSameProcessResidentGuest) ~= "function" then
             error("Read the private resident guest owner at stock title or in its scoped world", 0)
         end
+        if fields[4] == "lua-dispatch" then return SilverfishReadSameProcessLuaGuestCommands(fields[3]) end
         return SilverfishReadSameProcessResidentGuest(fields[3], fields[4], fields[5])
+    end
+
+    if command == "native-resident-guest-fixture-eject" then
+        if #fields ~= 3 or role ~= "client" or current_phase ~= "connected"
+            or type(SilverfishForceSameProcessGuestTitle) ~= "function" then
+            error("Force private stock title travel only from the connected guest", 0)
+        end
+        return SilverfishForceSameProcessGuestTitle(state.world, state.controller, fields[3])
     end
 
     if command == "native-same-process-save-proof" then
@@ -190,13 +203,21 @@ async def verify_typed_session_level(seat, scope: str, kind: str, source: str, d
 async def verify_resident_guest_operation(seat, scope: str, operation: str, map_name: str):
     response = await seat.bridge.command("native-resident-guest-owner-proof", scope, operation, map_name)
     message = response["ack"]["message"]
+    if operation == "lua-dispatch":
+        return dict(zip(("select", "join", "return", "release"), map(int, message.split(":")), strict=True))
+    if operation == "stock-view":
+        keys = ("one_guest_save", "bound_in_observatory", "bound_in_crossroads", "stock_solo_cache_restored",
+                "stock_autosave_restored", "stock_travel_step_restored", "private_reference_released")
+        bits = message.split(":")
+        assert all(bit in {"0", "1"} for bit in bits), response["ack"]
+        return dict(zip(keys, (bit == "1" for bit in bits), strict=True))
     if operation != "begin":
         return int(message)
-    count, title, session, visit, port, staged, same_save, world_start = message.split(":")
-    assert title == native_title_entry.MAP and 1 <= int(port) <= 65535, response["ack"]
-    assert int(count) >= 1 and staged == "1" and world_start in {"0", "1"}, response["ack"]
-    return {"count": int(count), "source": title, "map": map_name, "session": session, "visit": visit,
-            "relay_port": int(port), "same_save": same_save == "1", "staged_world_start": world_start == "1"}
+    count, session, visit, port, staged, same_save, world_start, exact_ack = message.split(":")
+    assert 1 <= int(port) <= 65535 and int(count) >= 1 and staged == "1" and exact_ack == "1", response["ack"]
+    assert world_start in {"0", "1"}, response["ack"]
+    return {"count": int(count), "map": map_name, "session": session, "visit": visit, "relay_port": int(port),
+            "same_save": same_save == "1", "staged_world_start": world_start == "1", "ack": "client travel requested"}
 
 
 async def verify_installed_save_lifecycle(host, guest, session) -> dict:
@@ -209,31 +230,26 @@ async def verify_installed_save_lifecycle(host, guest, session) -> dict:
                        "same_save_in_observatory_and_crossroads", "retained_through_travel",
                        "reference_removed_before_scope_release")
 
-    async def verify_seat(seat, role, identifier, pid):
+    async def stock_cache(seat, pid):
         assert seat.bridge.process.pid == pid
-        scope = uuid.UUID(identifier).hex
-        response = await seat.bridge.command("native-save-lifecycle-proof", scope)
-        observed_role, *flags, allocations, preparations, rebindings = response["ack"]["message"].split(":")
-        assert observed_role == role and all(flag in {"0", "1"} for flag in flags), response["ack"]
-        report = dict(zip((*keys, *allocation_keys), (flag == "1" for flag in flags), strict=True))
-        report.update(stock_save_allocations=int(allocations), native_preparations=int(preparations),
-                      native_rebindings=int(rebindings))
-        assert all(report[key] for key in keys[-4:]), report
-        if role == "guest":
-            assert all(report[key] for key in (*keys[:6], *allocation_keys)), report
-            assert report["stock_save_allocations"] == 1 and report["native_preparations"] >= 1, report
-            assert report["native_rebindings"] >= 2, report
-        else:
-            assert not any(report[key] for key in (*keys[:-4], *allocation_keys)), report
-            assert report["stock_save_allocations"] == report["native_preparations"] == report["native_rebindings"] == 0, report
         cache = await seat.bridge.command("native-title-stock-profile-fixture", "cache")
         assert cache["ack"]["message"], cache["ack"]
-        return {"pid": pid, "scope_id": scope, "stock_profile_cache": cache["ack"]["message"], **report}
+        return cache["ack"]["message"]
 
-    first, second = await asyncio.gather(
-        verify_seat(host, "host", session["campaign_id"], session["host_pid"]),
-        verify_seat(guest, "guest", session["character_id"], session["guest_pid"]),
-    )
+    host_scope = uuid.UUID(session["campaign_id"]).hex
+    response = await host.bridge.command("native-save-lifecycle-proof", host_scope)
+    observed_role, *flags, allocations, preparations, rebindings = response["ack"]["message"].split(":")
+    assert observed_role == "host" and all(flag in {"0", "1"} for flag in flags), response["ack"]
+    host_view = dict(zip((*keys, *allocation_keys), (flag == "1" for flag in flags), strict=True))
+    assert all(host_view[key] for key in keys[-4:]) and not any(host_view[key] for key in (*keys[:-4], *allocation_keys)), host_view
+    assert int(allocations) == int(preparations) == int(rebindings) == 0, response["ack"]
+    host_cache, guest_cache = await asyncio.gather(stock_cache(host, session["host_pid"]),
+                                                  stock_cache(guest, session["guest_pid"]))
+    first = {"pid": session["host_pid"], "scope_id": host_scope, "stock_profile_cache": host_cache, **host_view}
+    guest_scope = uuid.UUID(session["character_id"]).hex
+    guest_view = await verify_resident_guest_operation(guest, guest_scope, "stock-view", native_title_entry.MAP)
+    assert all(guest_view.values()), guest_view
+    second = {"pid": session["guest_pid"], "scope_id": guest_scope, "stock_profile_cache": guest_cache, **guest_view}
     checkpoint = CampaignStore.read_existing(
         host.campaign / "save", verify_checkpoint=lambda data: native_host_save.verify_checkpoint(host.profile, data)
     )
@@ -260,22 +276,23 @@ async def verify_installed_save_lifecycle(host, guest, session) -> dict:
     assert all(row["count"] == 1 for row in host_levels), host_levels
     assert opened["port"] == traveled["port"] and opened["port"] not in (None, host.port, 7777), host_levels
     assert left["port"] is None and not udp_ownership.owns_udp_port(first["pid"], opened["port"]), host_levels
-    guest_scope = second["scope_id"]
     observatory_guest = await verify_resident_guest_operation(guest, guest_scope, "begin", OBSERVATORY)
     crossroads_guest = await verify_resident_guest_operation(guest, guest_scope, "begin", CROSSROADS)
-    guest_returns = {map_name: await verify_resident_guest_operation(guest, guest_scope, "return", map_name)
-                     for map_name in (OBSERVATORY, menu)}
+    scoped = await verify_resident_guest_operation(guest, guest_scope, "select", menu)
+    guest_returns = await verify_resident_guest_operation(guest, guest_scope, "return", menu)
+    covered_returns = await verify_resident_guest_operation(guest, guest_scope, "covered-return", menu)
     guest_finished = await verify_resident_guest_operation(guest, guest_scope, "finish", menu)
-    fallback = await verify_resident_guest_operation(guest, guest_scope, "fallback", menu)
+    lua_dispatch = await verify_resident_guest_operation(guest, guest_scope, "lua-dispatch", menu)
     assert observatory_guest["session"] == crossroads_guest["session"] and observatory_guest["visit"] != crossroads_guest["visit"]
-    assert crossroads_guest["same_save"] and guest_finished == 1 and fallback == 0, (
-        observatory_guest, crossroads_guest, guest_returns, guest_finished, fallback)
+    assert crossroads_guest["same_save"] and scoped == guest_finished == 1, (observatory_guest, crossroads_guest, scoped, guest_finished)
+    assert guest_returns >= 1 and covered_returns >= 1 and not any(lua_dispatch.values()), (guest_returns, covered_returns, lua_dispatch)
 
     return {"host": first, "guest": second,
             "host_capture": {"successful_calls_for_generation": int(count), "seed": int(seed), "pawn": pawn, **host_save},
             "paired_guest_checkpoint": guest_save, "typed_host_levels": host_levels,
-            "resident_guest_owner": {"observatory": observatory_guest, "crossroads": crossroads_guest,
-                                     "returns": guest_returns, "finishes": guest_finished, "fallback_calls": fallback}}
+            "resident_guest_owner": {"observatory": observatory_guest, "crossroads": crossroads_guest, "selects": scoped,
+                                     "returns": guest_returns, "covered_returns": covered_returns, "releases": guest_finished,
+                                     "lua_dispatch": lua_dispatch}}
 
 
 async def verify_installed_save_scope(seat) -> dict:

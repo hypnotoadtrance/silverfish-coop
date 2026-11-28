@@ -40,6 +40,7 @@
 #include <LuaType/LuaUObject.hpp>
 #include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UObject.hpp>
 #include <Unreal/UObjectHashTables.hpp>
@@ -83,8 +84,26 @@ namespace
     enum class NativeCommand
     {
         none, clock, health, title_select, title_release,
-        host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave
+        host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
+        resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release
     };
+    constexpr std::array resident_guest_actions{
+        std::pair{"native-resident-guest-select", NativeCommand::resident_guest_select},
+        std::pair{"native-resident-guest-join", NativeCommand::resident_guest_join},
+        std::pair{"native-resident-guest-return", NativeCommand::resident_guest_return},
+        std::pair{"native-resident-guest-release", NativeCommand::resident_guest_release}
+    };
+    struct ResidentGuestEvent
+    {
+        std::string_view kind, message;
+        std::string scope, request, session, visit, map;
+        RC::Unreal::FWeakObjectPtr instance, save;
+        std::optional<silverfish::native_fresh_clock::WorldStart> start;
+        std::uint16_t port{};
+        bool static_seed_present{}, covered{};
+    };
+    constexpr std::size_t resident_guest_event_limit = 8;
+    thread_local std::deque<ResidentGuestEvent> resident_guest_events;
     std::mutex mutex;
     std::mutex status_mutex;
     std::condition_variable changed;
@@ -188,6 +207,8 @@ namespace
         const auto action = payload.substr(0, action_end);
         if (action == guest_clock_action) return NativeCommand::clock;
         if (action == guest_health_action) return NativeCommand::health;
+        for (const auto& [name, command] : resident_guest_actions)
+            if (action == name) return command;
         return NativeCommand::none;
     }
 
@@ -1344,7 +1365,186 @@ namespace
         }
     }
 
-    void dispatch_native_command()
+    std::int64_t resident_status_sequence(std::string_view frame)
+    {
+        constexpr std::string_view prefix = "schema\t1\nseq\t";
+        if (!frame.starts_with(prefix)) return 0;
+        frame.remove_prefix(prefix.size());
+        return unsigned_field(frame.substr(0, frame.find('\n'))).value_or(0);
+    }
+
+    silverfish::native_save_scope::TitleResult run_resident_guest(
+        NativeCommand action, const NativeFields& fields, RC::Unreal::UEngine* engine, ResidentGuestEvent& event)
+    {
+        namespace save = silverfish::native_save_scope;
+        namespace guest = silverfish::native_guest_join;
+        namespace title = silverfish::native_title_entry;
+        namespace startup = silverfish::native_title_startup;
+        namespace phase = silverfish::session_observation;
+        const auto reject = [](std::string_view reason) { return save::TitleResult{false, false, reason}; };
+        const auto& value = fields.values;
+        if (fields.count < 3 || !native_scope_id(value[2]))
+            return reject("The co-op save scope did not match");
+        if (resident_guest_events.size() >= resident_guest_event_limit)
+            return reject("The resident guest lifecycle observer is busy");
+
+        const auto input = action == NativeCommand::resident_guest_return
+            ? startup::command_seat(engine) : startup::command_context(engine);
+        if (!input) return reject("The stock guest controller is unavailable");
+        const auto scope = value[2];
+        event.scope = scope;
+        event.request = value[0];
+        switch (action)
+        {
+            case NativeCommand::resident_guest_select:
+                if (fields.count != 3 || guest::active() || silverfish::native_host_resume::active())
+                    return reject("Select the private guest scope from the stock title");
+                event.kind = "selected";
+                return save::select_at_title(input->world, scope);
+
+            case NativeCommand::resident_guest_join:
+            {
+                const auto port = loopback_port(value[6]);
+                const auto plan = parse_native_guest_plan(fields);
+                if ((!plan && fields.count != 7) || !port || !native_scope_id(value[3]) || !native_scope_id(value[4]) ||
+                    !silverfish::world_path::package(value[5]) || save::selected_id() != scope)
+                    return reject("The authenticated guest visit is invalid");
+                const auto start = plan ? std::optional{plan->start} : std::nullopt;
+                const auto outcome = guest::begin_ordinary(*input, scope, value[3], value[4], value[5], *port, start);
+                if (!outcome.accepted) return outcome;
+                phase::update_phase(phase::PhaseAction::join);
+                event.kind = "joined";
+                event.session = value[3];
+                event.visit = value[4];
+                event.map = value[5];
+                event.port = *port;
+                if (start)
+                {
+                    event.start = silverfish::native_fresh_clock::WorldStart{
+                        start->seed, start->milliseconds, start->static_seed.value_or(std::nullopt)};
+                    event.static_seed_present = start->static_seed.has_value();
+                }
+                if (const auto profile = save::observe_ordinary_guest(input->world, scope))
+                {
+                    event.instance = profile->instance;
+                    event.save = profile->save;
+                }
+                return outcome;
+            }
+
+            case NativeCommand::resident_guest_return:
+            {
+                if ((fields.count != 3 && (fields.count != 4 || value[3] != "covered")) ||
+                    (save::active() && save::selected_id() != scope))
+                    return reject("The co-op guest return did not match its save scope");
+                save::TitleResult result;
+                if (guest::ordinary_active()) result = guest::return_ordinary(input->world, input, scope);
+                else
+                {
+                    const auto stock = title::observe(*input);
+                    if (guest::active() || !stock || !stock->ready()) return reject("The stock guest return is unavailable");
+                    result = {true, false, "leaving session"};
+                }
+                if (!result.accepted) return result;
+                phase::update_phase(phase::PhaseAction::leave);
+                event.kind = "returning";
+                event.covered = fields.count == 4;
+                return {true, result.mutated, "leaving session"};
+            }
+
+            case NativeCommand::resident_guest_release:
+            {
+                if (fields.count != 3 || save::selected_id() != scope)
+                    return reject("The co-op save scope did not match");
+                if (guest::active())
+                {
+                    const auto finished = guest::finish_ordinary(*input, scope);
+                    if (!finished.accepted) return finished;
+                }
+                event.kind = "released";
+                return save::release_at_title(input->world, input->controller, scope);
+            }
+
+            default:
+                return reject("The resident guest command is unavailable");
+        }
+    }
+
+    void dispatch_resident_guest(std::int64_t ticket, NativeCommand action, const NativeFields& fields,
+        std::string_view snapshot, RC::Unreal::UEngine* engine)
+    {
+        const auto sequence = resident_status_sequence(snapshot);
+        if (!claim_native_command(ticket, action, true)) return;
+        ResidentGuestEvent event;
+        const auto outcome = sequence ? run_resident_guest(action, fields, engine, event)
+            : silverfish::native_save_scope::TitleResult{false, false, "The ordinary game status is unavailable"};
+        const auto active_scope = silverfish::native_save_scope::selected_id();
+        if (outcome.accepted || (event.kind == "released" && outcome.mutated && active_scope.empty()))
+        {
+            event.message = outcome.message;
+            resident_guest_events.emplace_back(std::move(event));
+        }
+        std::string output{"native-resident-guest-reply\t1\t"};
+        output.append(fields.values[0]).append("\t").append(fields.values[1]).append("\t");
+        output.append(std::to_string(sequence)).append(outcome.accepted ? "\taccepted\t" : "\terror\t");
+        output.append(active_scope.empty() ? "-" : active_scope).push_back('\t');
+        append_status_field(output, outcome.message);
+        output.push_back('\n');
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+    }
+
+    int take_resident_guest_event(const Lua& lua)
+    {
+        if (!RC::Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 0 || resident_guest_events.empty()) return 0;
+        auto event = std::move(resident_guest_events.front());
+        resident_guest_events.pop_front();
+        auto* stack = lua.get_lua_state();
+        lua_createtable(stack, 0, 14);
+        const auto text = [stack](const char* key, std::string_view value) {
+            lua_pushlstring(stack, value.data(), value.size());
+            lua_setfield(stack, -2, key);
+        };
+        const auto integer = [stack](const char* key, lua_Integer value) {
+            lua_pushinteger(stack, value);
+            lua_setfield(stack, -2, key);
+        };
+        text("kind", event.kind);
+        text("scope", event.scope);
+        text("request", event.request);
+        text("message", event.message);
+        if (event.kind == "joined")
+        {
+            text("session", event.session);
+            text("visit", event.visit);
+            text("map", event.map);
+            integer("port", event.port);
+            if (auto* instance = event.instance.Get())
+            {
+                RC::LuaType::auto_construct_object(lua, instance);
+                lua_setfield(stack, -2, "instance");
+            }
+            if (auto* save = event.save.Get())
+            {
+                RC::LuaType::auto_construct_object(lua, save);
+                lua_setfield(stack, -2, "save");
+            }
+            if (event.start)
+            {
+                integer("seed", event.start->seed);
+                integer("milliseconds", event.start->milliseconds);
+                if (event.start->static_seed) integer("static_seed", *event.start->static_seed);
+                else if (event.static_seed_present) text("static_seed", "-");
+            }
+        }
+        else if (event.kind == "returning" && event.covered)
+        {
+            lua_pushboolean(stack, true);
+            lua_setfield(stack, -2, "covered");
+        }
+        return 1;
+    }
+
+    void dispatch_native_command(RC::Unreal::UEngine* engine)
     {
         if (native_queued.load(std::memory_order_acquire) == NativeCommand::none ||
             !RC::Unreal::IsInGameThreadRaw()) return;
@@ -1375,7 +1575,8 @@ namespace
         }
         const std::span<const std::string_view> fields{command_fields->values.data(), command_fields->count};
         if (action == NativeCommand::clock) dispatch_native_clock(ticket, fields, *snapshot);
-        if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot);
+        else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot);
+        else dispatch_resident_guest(ticket, action, *command_fields, *snapshot, engine);
     }
 
     int read_health_dispatch_profile(const Lua& lua)
@@ -2275,7 +2476,7 @@ namespace silverfish::local_bridge
             !environment_enabled(L"SILVERFISH_COOP_INSTALLED_TITLE") ||
             !environment_enabled(L"SILVERFISH_COOP_NATIVE_ZONE")) return;
         native_dispatch_hook = Hooks::RegisterEngineTickPreCallback(
-            [](auto&, RC::Unreal::UEngine*, float, bool) { dispatch_native_command(); },
+            [](auto&, RC::Unreal::UEngine* engine, float, bool) { dispatch_native_command(engine); },
             {false, false, STR("SilverfishCoopNative"), STR("Dispatch qualified local gameplay commands")});
         native_dispatch_installed.store(native_dispatch_hook != Hooks::ERROR_ID, std::memory_order_release);
     }
@@ -2308,6 +2509,7 @@ namespace silverfish::local_bridge
         lua.register_function("SilverfishReadNativeSessionPawn", read_session_pawn);
         lua.register_function("SilverfishObserveNativeSession", observe_native_session);
         lua.register_function("SilverfishActivateLocalBridgeDriver", activate_script_driver);
+        lua.register_function("SilverfishTakeNativeResidentLifecycle", take_resident_guest_event);
         lua.register_function("SilverfishTakeLocalBridgeCommand", take);
         lua.register_function("SilverfishClaimLocalBridgeCommand", claim_command);
         lua.register_function("SilverfishMakeFastLocalBridgeCallback", make_fast_command_callback);

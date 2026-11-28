@@ -123,10 +123,10 @@ namespace
         return ViewportWorld{static_cast<U::UWorld*>(world), instance, viewport};
     }
 
-    std::optional<title::Input> current_title(U::UEngine* engine)
+    std::optional<title::Input> current_seat(U::UEngine* engine, bool title_only)
     {
         const auto context = current_viewport_world(engine);
-        if (!context || context->world->GetPathName() != title_world) return {};
+        if (!context || (title_only && context->world->GetPathName() != title_world)) return {};
         const auto [world, instance, viewport] = *context;
         static U::FWeakObjectPtr local_class;
         auto* players = field<U::FArrayProperty>(instance, STR("LocalPlayers"));
@@ -166,7 +166,7 @@ namespace
             sequence = publication.sequence + 1;
         }
         if (sequence >= sequence_limit) return;
-        const auto input = current_title(engine);
+        const auto input = current_seat(engine, true);
         const auto rows = input ? title::rows(*input, sequence) : std::nullopt;
         std::string frame;
         if (rows && rows->startup)
@@ -220,9 +220,15 @@ bool silverfish::native_title_startup::command_attachment_ready()
 std::optional<title::Input> silverfish::native_title_startup::command_context(U::UEngine* engine)
 {
     if (!U::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire)) return {};
-    const auto input = current_title(engine);
+    const auto input = current_seat(engine, true);
     const auto observation = input ? title::observe(*input) : std::nullopt;
     return observation && observation->ready() ? input : std::nullopt;
+}
+
+std::optional<title::Input> silverfish::native_title_startup::command_seat(U::UEngine* engine)
+{
+    if (!U::IsInGameThreadRaw() || !observes_session_travel()) return {};
+    return current_seat(engine, false);
 }
 
 U::UWorld* silverfish::native_title_startup::command_world(U::UEngine* engine)

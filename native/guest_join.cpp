@@ -270,7 +270,7 @@ save::TitleResult join::begin(const title::Input& current, std::string_view id, 
     return rollback("The stock guest travel request was refused");
 }
 
-save::TitleResult join::begin_ordinary(const title::Input& current, std::string_view id,
+static save::TitleResult begin_ordinary_guest(const title::Input& current, std::string_view id,
     std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
     U::UObject* prepared_save, const std::optional<save::GuestStart>& start)
 {
@@ -279,24 +279,32 @@ save::TitleResult join::begin_ordinary(const title::Input& current, std::string_
         (start && (start->session != session || start->visit != visit || start->map != map ||
             start->milliseconds <= 0 || start->milliseconds > silverfish::native_fresh_clock::max_guest_milliseconds)))
         return refused("The native guest visit was invalid");
-    const bool rejoining = awaiting_rejoin();
+    const bool rejoining = join::awaiting_rejoin();
     if (guest && (!guest->ordinary || !rejoining)) return refused("A native guest join is already active");
-    if (!prepared_save || save::selected_id() != id || !save::guest_prepared_at_title(current.world, id, prepared_save))
+    if (save::selected_id() != id || (prepared_save && !save::guest_prepared_at_title(current.world, id, prepared_save)))
         return refused("The private guest title save was unavailable");
-    if (rejoining && (guest->source.Get() != current.world || guest->save.Get() != prepared_save || guest->id != id ||
-        guest->session != session || !valid_rejoin_target(visit, map) || (visit == guest->visit && map != guest->map)))
+    auto* held_save = rejoining ? guest->save.Get() : nullptr;
+    if (rejoining && (!held_save || guest->source.Get() != current.world || guest->id != id || guest->session != session ||
+        !save::guest_owned_at_title(current.world, id, held_save) || (prepared_save && prepared_save != held_save) ||
+        !valid_rejoin_target(visit, map) || (visit == guest->visit && map != guest->map)))
         return refused("The native guest rejoin did not match the authorized visit");
 
     const auto departure = travel::prepare_guest(current, port);
     if (!departure) return refused("The stock guest travel request is unavailable");
+    const auto staged = prepared_save ? save::GuestGenerationResult{prepared_save, {}}
+        : save::prepare_ordinary_guest(current.world, current.controller, id, start);
+    if (!staged.save) return {false, staged.mutated, staged.reason};
+    if (rejoining && (!join::awaiting_rejoin() || guest->source.Get() != current.world || guest->id != id ||
+        guest->session != session || guest->save.Get() != held_save || staged.save != held_save))
+        return {false, staged.mutated, "The private guest save changed before rejoin"};
     if (!silverfish::native_listener_bind::arm_guest(current.world))
-        return refused("The private co-op guest socket is unavailable");
+        return {false, staged.mutated, "The private co-op guest socket is unavailable"};
 
     std::optional<WorldStart> clock;
     if (start) clock = WorldStart{start->seed, start->milliseconds, start->static_seed};
     auto previous = rejoining ? std::make_unique<Guest>(std::move(*guest)) : nullptr;
     guest.emplace(Guest{std::string{id}, std::string{session}, std::string{visit}, std::string{map},
-        {map.begin(), map.end()}, std::move(clock), port, U::FWeakObjectPtr{current.world}, U::FWeakObjectPtr{prepared_save}});
+        {map.begin(), map.end()}, std::move(clock), port, U::FWeakObjectPtr{current.world}, U::FWeakObjectPtr{staged.save}});
     guest->held_visit = std::move(previous);
     guest->ordinary = true;
     guest->deadline = Clock::now() + ordinary_join_timeout;
@@ -304,7 +312,22 @@ save::TitleResult join::begin_ordinary(const title::Input& current, std::string_
     if (auto held = std::move(guest->held_visit)) guest.emplace(std::move(*held));
     else guest.reset();
     silverfish::native_listener_bind::cancel_guest(current.world);
-    return refused("The stock guest travel request was refused");
+    return {false, staged.mutated, "The stock guest travel request was refused"};
+}
+
+save::TitleResult join::begin_ordinary(const title::Input& current, std::string_view id,
+    std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
+    U::UObject* prepared_save, const std::optional<save::GuestStart>& start)
+{
+    if (!prepared_save) return refused("The private guest title save was unavailable");
+    return begin_ordinary_guest(current, id, session, visit, map, port, prepared_save, start);
+}
+
+save::TitleResult join::begin_ordinary(const title::Input& current, std::string_view id,
+    std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
+    const std::optional<save::GuestStart>& start)
+{
+    return begin_ordinary_guest(current, id, session, visit, map, port, nullptr, start);
 }
 
 save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<title::Input>& current, std::string_view id)

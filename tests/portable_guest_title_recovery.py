@@ -45,8 +45,12 @@ async def verify_stock_guest_title_recovery(host, guest, pawn, *, probe=None, na
         timeout=20, interval=.03,
     ))
     try:
-        left = await guest.bridge.command("leave", timeout=12)
-        assert left["ack"]["message"] == "leaving session"
+        if native_guest_owner:
+            left = await guest.bridge.command("native-resident-guest-fixture-eject", scope, timeout=12)
+            assert left["ack"]["message"] == "stock guest title departure requested", left["ack"]
+        else:
+            left = await guest.bridge.command("leave", timeout=12)
+            assert left["ack"]["message"] == "leaving session", left["ack"]
         title = await watch_title
     finally:
         if not watch_title.done():
@@ -84,12 +88,12 @@ async def verify_stock_guest_title_recovery(host, guest, pawn, *, probe=None, na
         from live_same_process_save_smoke import verify_resident_guest_operation
 
         began = await verify_resident_guest_operation(guest, scope, "begin", OBSERVATORY)
-        returned = await verify_resident_guest_operation(guest, scope, "return", OBSERVATORY)
+        selected = await verify_resident_guest_operation(guest, scope, "select", MENU)
         finished = await verify_resident_guest_operation(guest, scope, "finish", MENU)
         assert (began["count"], began["session"], began["visit"], began["same_save"]) == (2, host_id, epoch, True), began
-        fallback = await verify_resident_guest_operation(guest, scope, "fallback", MENU)
-        assert returned == 1 and finished == 0 and fallback == 0, (returned, finished, fallback)
-        owner["resident_guest_owner"] = {"begin": began, "returns": returned, "finishes": finished, "fallback_calls": fallback}
+        lua_dispatch = await verify_resident_guest_operation(guest, scope, "lua-dispatch", MENU)
+        assert selected == 1 and finished == 0 and not any(lua_dispatch.values()), (selected, finished, lua_dispatch)
+        owner["resident_guest_owner"] = {"begin": began, "selects": selected, "releases": finished, "lua_dispatch": lua_dispatch}
     return {"stock_guest_title_recovery": {
         "character_id": character, "host_session": host_id, "guest_generation": guest_id, "zone_epoch": epoch,
         "map": OBSERVATORY, "title_sequence": title["sequence"], "rejoined_sequence": guest_after["game"]["sequence"],

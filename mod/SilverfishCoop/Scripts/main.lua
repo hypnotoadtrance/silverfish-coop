@@ -641,6 +641,117 @@ local function restore_pawn(fields, state, current_phase)
     return "pawn restored"
 end
 
+function status_publication.clear_session_presentation(command, argument)
+    local joining, leaving_session = command == "join", command == "leave"
+    local departing = leaving_session or command == "travel"
+    local changing = departing or joining
+    local clearing_guest = command == "native-guest-clear"
+    if departing or clearing_guest then
+        if clearing_guest and not argument then native_loot_actions.release_pending() end
+        if not clearing_guest then native_mindcore_carry.clear() end
+        native_hazard.clear("co-op session is changing")
+        native_guest_consumable.reset()
+        native_guest_mre.reset(not clearing_guest or not argument)
+        native_guest_regen.clear(clearing_guest and argument or nil)
+        if not clearing_guest then native_wipe_view.clear() end
+        if clearing_guest then native_enemy_loot.clear_fixture() else native_enemy_loot.clear() end
+    end
+    if departing then
+        native_rest.clear_hook()
+        native_host_dig.clear()
+        native_host_dig_live.clear()
+    end
+    if changing then
+        native_dialogue.clear()
+        native_npc_barter.clear()
+        native_coop_pause.clear()
+        native_mosby_station.clear()
+        native_mindcore.clear()
+        native_datasilo_lift.clear()
+        native_datasilo_door.clear()
+        native_cistern_lockpick.clear()
+        native_mindcore_fixture.clear()
+        native_mindcore_replication.clear()
+        native_mindcore_carry_view.clear()
+        native_mindcore_view.clear()
+        native_dust_cabinet.clear()
+        native_savlo_locker.clear()
+        native_guest_drop_projection.clear()
+        native_host_stack_drop.clear()
+    end
+    if joining or leaving_session then
+        native_world_view.clear()
+        native_inventory_view.clear()
+        native_stash_view.clear()
+        native_bag_projection.clear()
+        native_authored_pickup.clear()
+        native_flood_jammer_projection.clear()
+        native_subway_valve.clear()
+        native_shop_view.clear()
+        native_campaign_npc.clear()
+        native_guest_primary_input.reset()
+        native_guest_clock.clear()
+        native_host_camera.reset()
+        native_loot_crate_input.clear()
+        native_broker_input.clear()
+        native_wire_board.clear()
+        native_wipe_view.clear()
+    end
+end
+
+function status_publication.clear_guest_departure(state, current_phase, destination, keep_cover)
+    native_death.clear_client()
+    if not keep_cover then
+        if destination then native_zone_loading.begin(state, current_phase, destination) else native_zone_loading.clear() end
+    end
+    native_anomaly_fields.guest(false)
+    native_loot_actions.release_pending()
+    guest_save.clear()
+    vitals.reset()
+end
+
+function status_publication.clear_released_scope(context)
+    wallet.release()
+    if type(SilverfishClearInventoryGrants) == "function" then SilverfishClearInventoryGrants() end
+    if context then native_title_entry.refresh_singleplayer(context) end
+    native_fresh_campaign.clear()
+    native_stock_creator.clear_host()
+end
+
+function status_publication.apply_resident_lifecycle(receipt)
+    local needs_guest_cleanup = native_save_scope.observe_resident_lifecycle(receipt)
+    if receipt.kind == "joined" then
+        status_publication.clear_session_presentation("join")
+        native_death.clear_client()
+        native_death.admit_client(receipt.session, receipt.visit, receipt.map)
+        native_anomaly_fields.guest(true)
+    elseif receipt.kind == "returning" or needs_guest_cleanup then
+        status_publication.clear_session_presentation("leave")
+        status_publication.clear_guest_departure(nil, nil, nil, receipt.covered == true)
+    end
+    if receipt.kind == "released" then status_publication.clear_released_scope() end
+end
+
+function status_publication.observe_resident_lifecycle()
+    local take = SilverfishTakeNativeResidentLifecycle
+    if type(take) ~= "function" then return false end
+    local receipt = take()
+    if not receipt then return false end
+    repeat
+        if receipt.request and receipt.request ~= "" then
+            acknowledged_id, acknowledged_result, acknowledged_message = receipt.request, "accepted", receipt.message
+        end
+        local ok, failure = pcall(status_publication.apply_resident_lifecycle, receipt)
+        if not ok then
+            local detail = tostring(failure):gsub("[%c]", " "):sub(1, 160)
+            print("[SilverfishCoop] Could not observe native guest " .. tostring(receipt.kind) .. " " .. detail .. "\n")
+        end
+        receipt = take()
+    until not receipt
+    status_publication.next_snapshot, status_publication.next_frame = 0, 0
+    return true
+end
+
 local function run_command(fields, state, current_phase)
     local command = fields[2]
     local argument = fields[3]
@@ -656,11 +767,7 @@ local function run_command(fields, state, current_phase)
         end
         if native_stock_creator.guest_busy() then error("Finish returning from the co-op guest creator first", 0) end
         native_save_scope.release(argument, context.world, context.controller)
-        wallet.release()
-        if type(SilverfishClearInventoryGrants) == "function" then SilverfishClearInventoryGrants() end
-        native_title_entry.refresh_singleplayer(context)
-        native_fresh_campaign.clear()
-        native_stock_creator.clear_host()
+        status_publication.clear_released_scope(context)
         return "released co-op save scope"
     end
 
@@ -736,58 +843,7 @@ local function run_command(fields, state, current_phase)
         and not native_host_dig_live.capture_allowed(state, current_phase) then
         error("stock_live_dig_checkpoint_pending", 0)
     end
-    if command == "native-guest-clear" or command == "travel" or command == "leave" then
-        if command == "native-guest-clear" and not argument then native_loot_actions.release_pending() end
-        if command ~= "native-guest-clear" then native_mindcore_carry.clear() end
-        native_hazard.clear("co-op session is changing")
-        native_guest_consumable.reset()
-        native_guest_mre.reset(command ~= "native-guest-clear" or not argument)
-        native_guest_regen.clear(command == "native-guest-clear" and argument or nil)
-        if command ~= "native-guest-clear" then native_wipe_view.clear() end
-        if command == "native-guest-clear" then native_enemy_loot.clear_fixture() else native_enemy_loot.clear() end
-    end
-    if command == "travel" or command == "leave" then native_rest.clear_hook() end
-    if command == "travel" or command == "leave" then
-        native_host_dig.clear()
-        native_host_dig_live.clear()
-    end
-    if command == "travel" or command == "leave" or command == "join" then native_dialogue.clear(); native_npc_barter.clear() end
-    if command == "travel" or command == "leave" or command == "join" then native_coop_pause.clear() end
-    if command == "travel" or command == "leave" or command == "join" then
-        native_mosby_station.clear()
-        native_mindcore.clear()
-        native_datasilo_lift.clear()
-        native_datasilo_door.clear()
-        native_cistern_lockpick.clear()
-        native_mindcore_fixture.clear()
-        native_mindcore_replication.clear()
-        native_mindcore_carry_view.clear()
-        native_mindcore_view.clear()
-    end
-    if command == "travel" or command == "leave" or command == "join" then native_dust_cabinet.clear() end
-    if command == "travel" or command == "leave" or command == "join" then native_savlo_locker.clear() end
-    if command == "join" or command == "leave" or command == "travel" then
-        native_guest_drop_projection.clear()
-        native_host_stack_drop.clear()
-    end
-    if command == "join" or command == "leave" then
-        native_world_view.clear()
-        native_inventory_view.clear()
-        native_stash_view.clear()
-        native_bag_projection.clear()
-        native_authored_pickup.clear()
-        native_flood_jammer_projection.clear()
-        native_subway_valve.clear()
-        native_shop_view.clear()
-        native_campaign_npc.clear()
-        native_guest_primary_input.reset()
-        native_guest_clock.clear()
-        native_host_camera.reset()
-        native_loot_crate_input.clear()
-        native_broker_input.clear()
-        native_wire_board.clear()
-        native_wipe_view.clear()
-    end
+    status_publication.clear_session_presentation(command, argument)
     if command == "native-fresh-campaign-prepare" then
         if not authored_routes or role ~= "idle" or (#fields ~= 5 and #fields ~= 6) then
             error("The stock start preset requires a fresh authored co-op campaign", 0)
@@ -1220,7 +1276,11 @@ local function run_command(fields, state, current_phase)
         return "client travel requested"
     elseif command == "native-zone-loading-start" or command == "native-zone-loading-clear" then
         local source = fields[4]
-        if (#fields ~= 3 and #fields ~= 4) or not supported_map(argument) or (role ~= "host" and role ~= "client")
+        local guest_title = command == "native-zone-loading-start" and not source and role ~= "host"
+            and state.map == main_menu and (current_phase == "ready" or current_phase == "disconnected")
+            and native_save_scope.resident_guest_at_title(state)
+        if (#fields ~= 3 and #fields ~= 4) or not supported_map(argument)
+            or (role ~= "host" and role ~= "client" and not guest_title)
             or (source and (role ~= "client" or source ~= state.map or not supported_map(source))) then
             error("Expected a qualified co-op transition presentation", 0)
         end
@@ -1230,7 +1290,8 @@ local function run_command(fields, state, current_phase)
             return "zone transition presentation cleared"
         end
         local disconnected_source = source and current_phase == "disconnected"
-        if (current_phase ~= "hosting" and current_phase ~= "connected" and not disconnected_source) or state.map == argument then
+        if (current_phase ~= "hosting" and current_phase ~= "connected" and not disconnected_source and not guest_title)
+            or state.map == argument then
             error("The co-op transition source is unavailable", 0)
         end
         if not native_zone_loading.begin(state, current_phase, argument) then
@@ -1243,12 +1304,7 @@ local function run_command(fields, state, current_phase)
             or (destination and (role == "host" or not supported_map(destination))) then
             error("Expected the packaged title-screen map", 0)
         end
-        native_death.clear_client()
-        if destination then native_zone_loading.begin(state, current_phase, destination) else native_zone_loading.clear() end
-        native_anomaly_fields.guest(false)
-        native_loot_actions.release_pending()
-        guest_save.clear()
-        vitals.reset()
+        status_publication.clear_guest_departure(state, current_phase, destination)
         if state.map ~= main_menu or state.listening or role == "client" then
             if not native_save_scope.return_resident_guest(state) then open_level(state.controller, main_menu, "") end
             status_publication.update_session_phase("leave")
@@ -2570,6 +2626,10 @@ LoopInGameThreadWithDelay(25, function()
     -- Keep delayed observers off the source world until the native listen handoff finishes.
     if status_publication.listen_departing() then return end
     pcall(native_zone_loading.refresh, current_world)
+    if status_publication.observe_resident_lifecycle() then
+        status_publication.dispatch(os.clock(), nil, nil, true)
+        return
+    end
     -- Only these synchronous observers share a viewport read. Command dispatch
     -- can initiate travel and always resolves its own current world.
     status_publication.observer_world_read = false

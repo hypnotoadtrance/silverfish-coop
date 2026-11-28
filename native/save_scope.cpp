@@ -606,6 +606,47 @@ namespace
         return projected;
     }
 
+    scope::GuestGenerationResult prepare_guest_for_visit(U::UWorld* world, U::UObject* controller,
+        std::string_view id, const scope::GuestStart* start, bool ordinary)
+    {
+        if (!U::IsInGameThreadRaw() || !scope_id(id) || (start && (!scope_id(start->session) ||
+            !scope_id(start->visit) || !silverfish::world_path::package(start->map) ||
+            start->map == "/Game/Classes/Maps/MainMenu_P" || start->milliseconds <= 0 ||
+            start->milliseconds > fresh::max_guest_milliseconds)))
+            return {nullptr, "guest_world_start_values"};
+        const auto report = title::observe({world, controller, title::Phase::ready});
+        if (!report || !report->ready()) return {nullptr, "guest_world_start_title"};
+
+        std::shared_ptr<const Route> lease;
+        bool installed{};
+        {
+            std::scoped_lock lock{lifecycle};
+            if (!selected || selected->id != id || (guest && start &&
+                (guest->start ? guest->start->session != start->session : !ordinary)))
+                return {nullptr, "guest_world_start_scope"};
+            lease = selected;
+            if (!start && guest)
+            {
+                const auto fields = guest_fields(world);
+                auto* existing = guest->save.Get();
+                installed = fields && owns_guest_view(*fields, id, existing) && fields->installed(existing, guest->slot);
+            }
+        }
+
+        std::string_view reason;
+        bool created{};
+        auto* save = prepare_guest(world, id, reason, created);
+        if (!save)
+        {
+            std::scoped_lock lock{lifecycle};
+            return {nullptr, reason, selected == lease && guest.has_value()};
+        }
+        if (!start) return {save, {}, created || !installed};
+        const auto projected = project_guest_start(world, controller, save, lease, *start);
+        if (projected.status != "applied") return {nullptr, projected.status, true};
+        return {save, {}, true};
+    }
+
     bool restore_guest_locked(const GuestFields& fields, std::string_view id, std::string_view& reason, bool& mutated)
     {
         const auto refuse = [&reason](std::string_view error) { reason = error; return false; };
@@ -1367,31 +1408,27 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
 scope::GuestGenerationResult scope::prepare_guest_start(U::UWorld* world, U::UObject* title_controller,
     std::string_view id, const GuestStart& start)
 {
-    if (!U::IsInGameThreadRaw() || !scope_id(id) || !scope_id(start.session) || !scope_id(start.visit) ||
-        !world_path::package(start.map) || start.map == "/Game/Classes/Maps/MainMenu_P" ||
-        start.milliseconds <= 0 || start.milliseconds > fresh::max_guest_milliseconds)
-        return {nullptr, "guest_world_start_values"};
-    const auto report = title::observe({world, title_controller, title::Phase::ready});
-    if (!report || !report->ready()) return {nullptr, "guest_world_start_title"};
-    std::shared_ptr<const Route> lease;
-    {
-        std::scoped_lock lock{lifecycle};
-        if (!selected || selected->id != id || (guest && (!guest->start || guest->start->session != start.session)))
-            return {nullptr, "guest_world_start_scope"};
-        lease = selected;
-    }
+    return prepare_guest_for_visit(world, title_controller, id, &start, false);
+}
 
-    std::string_view reason;
-    bool created{};
-    auto* save = prepare_guest(world, id, reason, created);
-    if (!save)
-    {
-        std::scoped_lock lock{lifecycle};
-        return {nullptr, reason, selected == lease && guest.has_value()};
-    }
-    const auto projected = project_guest_start(world, title_controller, save, lease, start);
-    if (projected.status != "applied") return {nullptr, projected.status, true};
-    return {save, {}, true};
+scope::GuestGenerationResult scope::prepare_ordinary_guest(U::UWorld* world, U::UObject* title_controller,
+    std::string_view id, const std::optional<GuestStart>& start)
+{
+    return prepare_guest_for_visit(world, title_controller, id, start ? &*start : nullptr, true);
+}
+
+std::optional<scope::GuestObservation> scope::observe_ordinary_guest(U::UWorld* world, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw() || !scope_id(id)) return {};
+    const auto fields = guest_fields(world);
+    if (!fields) return {};
+    const auto local = fields->at_title ? std::optional<LocalPawn>{} : current_local_pawn(world, false);
+    std::scoped_lock lock{lifecycle};
+    auto* save = guest ? guest->save.Get() : nullptr;
+    if (!owns_guest_view(*fields, id, save) || guest->previous_save.Get() == save || !fields->installed(save, guest->slot) ||
+        (!fields->at_title && (!local || local->fields.instance != fields->instance || local->current_save() != save)))
+        return {};
+    return GuestObservation{fields->instance, save};
 }
 
 scope::GuestGenerationResult scope::bind_arrived_guest(U::UWorld* world, U::UObject* local_controller,

@@ -217,9 +217,13 @@ async def select_save_scope(bridge: runtime.Bridge, scope: native_host_save.Save
     directory.mkdir(parents=True, exist_ok=True)
     if native_host_save.directory(scope) != directory:
         raise ValueError("The private co-op save directory moved")
-    selected = await bridge.command("native-save-scope-select", scope.id)
+    resident_guest = getattr(bridge, "resident_guest_lifecycle", False)
+    action = "native-resident-guest-select" if resident_guest else "native-save-scope-select"
+    selected = await bridge.command(action, scope.id)
     if selected.get("save_scope") != scope.id:
         raise RuntimeError("The game did not verify the selected co-op save scope")
+    if resident_guest:
+        await bridge.wait_for(lambda frame: frame.get("save_scope") == scope.id and frame["sequence"] > selected["sequence"])
 
 
 class EmbeddedEngine:
@@ -370,9 +374,14 @@ class EmbeddedEngine:
         try:
             async with asyncio.timeout(timeout):
                 assert_private_saved_tree(self._saved_directory.parent)
-                status = await self.bridge.command("leave", timeout=timeout)
+                resident_guest = getattr(self.bridge, "resident_guest_lifecycle", False) and self._save_scope is not None
+                if resident_guest:
+                    status = await self.bridge.command("native-resident-guest-return", self._save_scope, timeout=timeout)
+                else:
+                    status = await self.bridge.command("leave", timeout=timeout)
                 acknowledged = status.get("sequence")
-                if type(acknowledged) is not int or acknowledged <= self._sequence:
+                if (type(acknowledged) is not int or acknowledged < self._sequence
+                        or acknowledged == self._sequence and not resident_guest):
                     raise RuntimeError("The staged engine did not acknowledge stock leave on a new frame")
                 ready = await self.bridge.wait_for(
                     lambda snapshot: _isolated_stock_title(snapshot, self._saved_directory)
@@ -381,7 +390,15 @@ class EmbeddedEngine:
                 )
                 if self._save_scope is not None:
                     if ready["save_scope"] == self._save_scope:
-                        ready = await self.bridge.command("native-save-scope-release", self._save_scope, timeout=timeout)
+                        if resident_guest:
+                            released = await self.bridge.command("native-resident-guest-release", self._save_scope, timeout=timeout)
+                            ready = await self.bridge.wait_for(
+                                lambda snapshot: _isolated_stock_title(snapshot, self._saved_directory)
+                                and snapshot["sequence"] > released["sequence"] and snapshot["save_scope"] is None,
+                                timeout=timeout,
+                            )
+                        else:
+                            ready = await self.bridge.command("native-save-scope-release", self._save_scope, timeout=timeout)
                     if ready["save_scope"] is not None or not _isolated_stock_title(ready, self._saved_directory):
                         raise RuntimeError("The game did not verify return to the solo save scope")
                 assert_private_saved_tree(self._saved_directory.parent)

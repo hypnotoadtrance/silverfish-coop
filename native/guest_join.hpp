@@ -23,6 +23,10 @@ namespace silverfish::native_guest_join
     native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
         std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
         RC::Unreal::UObject* prepared_save, const std::optional<native_save_scope::GuestStart>& start);
+    // Prepare or retain the private save before accepting a scoped native guest visit.
+    native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
+        std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
+        const std::optional<native_save_scope::GuestStart>& start);
     native_save_scope::TitleResult return_ordinary(RC::Unreal::UWorld* world,
         const std::optional<native_title_entry::Input>& current, std::string_view id);
     // Retire the held ordinary owner before the worker releases the save route.

@@ -66,10 +66,20 @@ namespace silverfish::native_save_scope
         bool mutated{};
     };
 
+    // These objects are borrowed for the synchronous game-thread caller.
+    struct GuestObservation
+    {
+        RC::Unreal::UObject *instance{}, *save{};
+    };
+
     TitleResult select_at_title(RC::Unreal::UWorld* world, std::string_view id);
     TitleResult release_at_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller, std::string_view id);
     GuestGenerationResult prepare_guest_start(RC::Unreal::UWorld* world, RC::Unreal::UObject* title_controller,
         std::string_view id, const GuestStart& start);
+    // The selected route remains owned by the caller, including after a refused preparation.
+    GuestGenerationResult prepare_ordinary_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* title_controller,
+        std::string_view id, const std::optional<GuestStart>& start);
+    std::optional<GuestObservation> observe_ordinary_guest(RC::Unreal::UWorld* world, std::string_view id);
     GuestGenerationResult bind_arrived_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* local_controller,
         RC::Unreal::AActor* expected_pawn, std::string_view id, const GuestStart& start);
     bool guest_view_matches(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
