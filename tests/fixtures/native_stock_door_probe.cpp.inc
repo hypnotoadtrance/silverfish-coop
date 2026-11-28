@@ -1,0 +1,153 @@
+// Included in the private stock zone translation unit after its fixture helpers.
+#include "stock_door.hpp"
+
+namespace silverfish::stock_door_fixture
+{
+    std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&);
+}
+
+namespace
+{
+    constexpr std::string_view stock_door_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr std::string_view stock_door_actor =
+        "Door_Metal_01_Window_BP_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1";
+
+    bool stock_door_fixture_enabled()
+    {
+        static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF");
+        return allowed;
+    }
+
+    struct DoorFixtureRay
+    {
+        FixtureVector start, end;
+        U::FWeakObjectPtr world, pawn;
+        std::uint8_t channel{};
+    };
+    std::optional<DoorFixtureRay> stock_door_ray;
+
+    std::optional<bool> door_fixture_hit(const DoorFixtureRay& ray, U::UObject* panel)
+    {
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        auto* fn = find<U::UFunction>(STR("/Script/Engine.KismetSystemLibrary:LineTraceSingle"));
+        if (!library || !library->HasAnyFlags(U::RF_ClassDefaultObject) || !fn ||
+            fn->GetOuterPrivate() != library->GetClassPrivate() || !fn->HasAnyFunctionFlags(U::FUNC_Native) ||
+            fn->GetNumParms() != 13 || fn->GetParmsSize() > 512) return {};
+        auto* context = field<U::FObjectProperty>(fn, STR("WorldContextObject"));
+        auto* start = field<U::FStructProperty>(fn, STR("Start"));
+        auto* end = field<U::FStructProperty>(fn, STR("End"));
+        auto* channel = field<U::FByteProperty>(fn, STR("TraceChannel"));
+        auto* complex = field<U::FBoolProperty>(fn, STR("bTraceComplex"));
+        auto* ignore = field<U::FArrayProperty>(fn, STR("ActorsToIgnore"));
+        auto* hit = field<U::FStructProperty>(fn, STR("OutHit"));
+        auto* self = field<U::FBoolProperty>(fn, STR("bIgnoreSelf"));
+        auto* result = U::CastField<U::FBoolProperty>(fn->GetReturnProperty());
+        auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+        auto* hit_type = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
+        auto* component = field<U::FWeakObjectProperty>(hit_type, STR("Component"));
+        if (!context || !start || !end || !channel || !complex || !ignore || !hit || !self || !result ||
+            !component || !vector || !hit_type || hit->GetStruct().Get() != hit_type ||
+            start->GetStruct().Get() != vector || end->GetStruct().Get() != vector ||
+            start->GetSize() != sizeof(ray.start) || end->GetSize() != sizeof(ray.end)) return {};
+        struct Parameters
+        {
+            alignas(16) std::array<std::byte, 512> storage{};
+            U::FArrayProperty* ignore;
+            U::FStructProperty* hit;
+            ~Parameters()
+            {
+                hit->DestroyValue_InContainer(storage.data());
+                ignore->DestroyValue_InContainer(storage.data());
+            }
+        } args{{}, ignore, hit};
+        auto* data = args.storage.data();
+        hit->InitializeValue_InContainer(data);
+        ignore->InitializeValue_InContainer(data);
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), ray.pawn.Get());
+        std::memcpy(start->ContainerPtrToValuePtr<void>(data), ray.start.data(), sizeof(ray.start));
+        std::memcpy(end->ContainerPtrToValuePtr<void>(data), ray.end.data(), sizeof(ray.end));
+        channel->SetPropertyValueInContainer(data, ray.channel);
+        complex->SetPropertyValueInContainer(data, true);
+        self->SetPropertyValueInContainer(data, true);
+        library->ProcessEvent(fn, data);
+        return result->GetPropertyValueInContainer(data) &&
+            component->GetPropertyValueInContainer(hit->ContainerPtrToValuePtr<void>(data)).Get() == panel;
+    }
+
+    std::optional<FixtureVector> door_fixture_normal(const silverfish::native_stock_door::Outcome& pose)
+    {
+        const double dx = pose.knob_location[0] - pose.panel_location[0];
+        const double dy = pose.knob_location[1] - pose.panel_location[1];
+        const double width = std::hypot(dx, dy);
+        if (!std::isfinite(width) || width < 20 || width > 250) return {};
+        return FixtureVector{-dy / width, dx / width, 0.};
+    }
+
+    std::string stock_door_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
+        if (session::world_package(world) != stock_door_map || !bool_field(pawn, STR("Dead"), false))
+            return "door_fixture_wrong_stock_world";
+        const silverfish::native_stock_door::Seat stock{
+            world, seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
+        const auto pose = silverfish::native_stock_door::read(stock, stock_door_actor);
+        const auto path = world->GetPathName() + STR(":PersistentLevel.Door_Metal_01_Window_BP_C_1");
+        auto* door = find<U::UObject>(path.c_str());
+        if (!pose || !live(door) || pose->locked || pose->broken || !pose->collision)
+            return "door_fixture_exact_unlocked_hinge_unavailable";
+        auto* knob = object_field(door, STR("Box_Knob"));
+        auto* panel = object_field(door, STR("DoorMesh"));
+        if (!live(knob) || !live(panel) || knob->GetOuterPrivate() != door || panel->GetOuterPrivate() != door)
+            return "door_fixture_exact_components_unavailable";
+        if (request.action == 6 && role == Role::client)
+            return std::string(silverfish::stock_door_fixture::press(pawn, knob, pose->knob_location));
+        if ((request.action == 5 || request.action == 8) && role == Role::host)
+        {
+            const auto roster = session::observe_host_roster(world, stock_door_map, stock.controller, pawn, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "door_fixture_roster_unavailable";
+            const auto& peer = roster.roster->guests.front();
+            auto* guest = peer.pawn;
+            if (!guest || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
+                !bool_field(guest, STR("Dead"), false)) return "door_fixture_guest_not_exact";
+            const auto normal = door_fixture_normal(*pose);
+            if (!normal) return "door_fixture_hinge_axes_unavailable";
+            const double distance = request.action == 5 ? 128. : -128.;
+            const auto& point = pose->knob_location;
+            const U::FVector where{point[0] + distance * (*normal)[0], point[1] + distance * (*normal)[1], point[2]};
+            if (!guest->K2_TeleportTo(where, guest->K2_GetActorRotation())) return "door_fixture_stock_teleport_failed";
+            auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
+            if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
+                update->HasAnyFunctionFlags(U::FUNC_Native)) guest->ProcessEvent(update, nullptr);
+            return "stock_door_approach_positioned";
+        }
+        if (request.action != 7) return "door_fixture_wrong_role";
+        if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
+        {
+            const auto normal = door_fixture_normal(*pose);
+            if (pose->open || !normal) return "door_fixture_closed_baseline_required";
+            const auto& h = pose->panel_location;
+            const auto& k = pose->knob_location;
+            const FixtureVector center{(h[0] + k[0]) / 2, (h[1] + k[1]) / 2, k[2] - 25.};
+            DoorFixtureRay ray{{}, {}, U::FWeakObjectPtr{world}, U::FWeakObjectPtr{pawn}};
+            for (std::size_t axis = 0; axis < center.size(); ++axis)
+            {
+                ray.start[axis] = center[axis] + (*normal)[axis] * 60.;
+                ray.end[axis] = center[axis] - (*normal)[axis] * 60.;
+            }
+            for (const std::uint8_t channel : {1, 0, 2})
+            {
+                ray.channel = channel;
+                if (door_fixture_hit(ray, panel) == true) { stock_door_ray = ray; break; }
+            }
+            if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
+                return "door_fixture_closed_panel_did_not_block_ray";
+        }
+        const auto hit = door_fixture_hit(*stock_door_ray, panel);
+        if (!hit) return "door_fixture_stock_trace_unavailable";
+        return std::format("door\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}",
+            pose->open ? 1 : 0, *hit ? 1 : 0, pose->collision,
+            pose->rotation[0], pose->rotation[1], pose->rotation[2],
+            pose->knob_location[0], pose->knob_location[1], pose->knob_location[2]);
+    }
+}

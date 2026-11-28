@@ -222,6 +222,11 @@ namespace
             identity[0], identity[1], identity[2], identity[3], bytes);
     }
 
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+    bool stock_door_fixture_enabled();
+    std::string stock_door_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+#endif
+
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
@@ -237,6 +242,11 @@ namespace
         if (native_scene && lease && lease->native_scene && lease->token == request->token &&
             native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
         {
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+            if (request->action > 4 && stock_door_fixture_enabled())
+                result = stock_door_fixture_run(native_scene->seat, *request, lease->role);
+            else
+#endif
             if (lease->role == Role::client && request->action == 1)
                 result = zone_fixture_inventory(native_scene->seat);
             else if (lease->role == Role::host && request->action > 1)
@@ -252,9 +262,14 @@ namespace
 extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmitV1(
     const char* token, unsigned action, const char* pawn)
 {
+    unsigned last = 4;
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+    if (stock_door_fixture_enabled()) last = 8;
+#endif
     if (!zone_fixture_enabled() || !installed.load(std::memory_order_acquire) || !token ||
-        strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || action < 1 || action > 4 ||
-        !pawn || strnlen_s(pawn, 513) > 512 || (action > 1 && !std::string_view{pawn}.starts_with("Player_FP_C ")))
+        strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || action < 1 || action > last ||
+        !pawn || strnlen_s(pawn, 513) > 512 ||
+        (action != 1 && action != 6 && action != 7 && !std::string_view{pawn}.starts_with("Player_FP_C ")))
         return 0;
     std::lock_guard lock(zone_fixture_mutex);
     if (zone_fixture_request || zone_fixture_busy) return 0;

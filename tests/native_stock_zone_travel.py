@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 from hashlib import sha256
+import os
 import re
 
 from tools.silverfish import native_host_save, runtime
@@ -17,6 +18,7 @@ from ._native_resident_host_detached_save_fixture import (
 
 
 STOCK_ZONE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"
+STOCK_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
                     (route.source, route.destination, route.entrance, route.kind) == (*leg, "Obsv_Etr", "overlap"))
                for leg in ((OBSERVATORY, CROSSROADS), (CROSSROADS, OBSERVATORY)))
@@ -109,6 +111,10 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                     "pawn": frame["pawns"]["local"]["name"], "inventory": inventory}
         assert identity["pawn"] != old["pawn"]
         runtime.write_json(shared / f"a-travel-{index}.json", identity)
+        if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
+            from . import _native_stock_door_live_fixture as doors
+
+            await doors.guest(shared, fixture, client, identity)
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     return identity
@@ -173,6 +179,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                      "destination_driver": old_driver, "guest_pawn": target, "guest_save": guest_save,
                      "verified_inventory": inventory})
         pawn = target
+        if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
+            from . import _native_stock_door_live_fixture as doors
+
+            await doors.host(shared, fixture, engine, host, guest, character, pawn, checkpoint)
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     return pawn
