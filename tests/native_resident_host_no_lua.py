@@ -186,7 +186,7 @@ async def exercise(title, progress, work, session_directory, store, control):
 
         host = service.Host(store, control, service.staged_build(work), link.make_server_identity(),
                             "127.0.0.1", port, False, None, native_backend=None, native_events=False,
-                            native_guest=False, native_zones=True, native_profile=scope)
+                            native_guest=False, native_zones=True, authored_zones=True, native_profile=scope)
         host.last_game, host.last_seen = scene_frame, time.monotonic()
         original_revision = store.revision
         revision = await host.checkpoint_native(engine.bridge)
