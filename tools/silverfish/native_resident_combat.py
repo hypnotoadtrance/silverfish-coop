@@ -1,0 +1,184 @@
+"""Settle stock shots and projectile contacts already observed on a resident guest."""
+
+from collections import OrderedDict
+import re
+import time
+
+from . import native_guest_inventory, native_inventory, native_inventory_layout, party
+from .content_paths import named_actor
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .native_gold import valid_guid
+from .native_stock_door import actor_map
+
+
+SHOT = "native-resident-weapon-shot"
+CONTACT = "native-resident-weapon-contact"
+ACTIONS = (SHOT, CONTACT)
+INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
+MAX_BODY = 640
+_MAX_RECEIPTS = 64
+_ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
+_POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
+_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|mutation_unverified_)[a-z0-9_]{1,88}")
+
+
+class ShotInput(native_inventory_layout.PersonalInput):
+    action = SHOT
+    result_key = "native_resident_weapon_shot"
+    body_key = "shot"
+
+
+class ContactInput(native_inventory_layout.PersonalInput):
+    action = CONTACT
+    result_key = "native_resident_weapon_contact"
+    body_key = "contact"
+
+    def verifies(self, proof, character, operation):
+        return super().verifies(proof, character, operation) and proof.get("effect") in ("damaged", "defeated")
+
+
+_REPORT = {SHOT: ShotInput, CONTACT: ContactInput}
+
+
+def parse_body(action: str, body: str, sequence: int) -> tuple:
+    if not isinstance(body, str) or not 0 < len(body) <= MAX_BODY or not body.isascii():
+        raise ValueError("Invalid native stock shot report")
+    parts = body.split("|")
+    if action == SHOT:
+        guid, before, after = parts
+        if (not valid_guid(guid) or not all(_ROUNDS.fullmatch(value) for value in (before, after))
+                or not 0 <= int(after) == int(before) - 1 <= 32_767):
+            raise ValueError("Invalid stock magazine debit")
+        return guid, int(before), int(after)
+    if action != CONTACT:
+        raise ValueError("Unknown native stock shot report")
+    firing, guid, actor, location, velocity = parts
+    point, motion = location.split(","), velocity.split(",")
+    shot = native_inventory_layout._sequence(firing)
+    if (not 0 < shot < sequence or not valid_guid(guid) or actor_map(actor) is None or len(point) != 3
+            or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
+                                            for value in (*point, *motion))):
+        raise ValueError("Invalid native projectile contact")
+    return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion))
+
+
+def parse_input(record: bytes) -> ShotInput | ContactInput | None:
+    for action, prefix in zip(ACTIONS, INPUTS, strict=True):
+        if fields := native_inventory_layout.scoped_input(record, prefix):
+            try:
+                parse_body(action, fields[2], fields[1])
+            except ValueError:
+                return None
+            return _REPORT[action](*fields)
+    return None
+
+
+class ShotReceiptError(RuntimeError):
+    """A dispatch reply did not identify the specific shot or contact."""
+
+
+def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
+    row = raw[:-1].split("\t") if len(raw) <= 1100 and raw.endswith("\n") and raw.isascii() else ()
+    if len(row) != 11 or len(fields) != 8:
+        raise ShotReceiptError("Invalid native stock shot receipt")
+    tag, schema, nonce, area, pawn, character, visit, sequence, operation, status, effect = row
+    expected = fields[1] + "-reply", "1", fields[0], *fields[2:6], fields[7]
+    accepted = status in native_inventory_layout.ACCEPTED
+    expected_effects = ("damaged", "defeated") if accepted and fields[1] == CONTACT else ("-",)
+    if ((tag, schema, nonce, pawn, character, visit, sequence, operation) != expected
+            or accepted and not named_actor(area, pawn, "Player_FP_C")
+            or not accepted and not _REFUSAL.fullmatch(status) or effect not in expected_effects):
+        raise ShotReceiptError("Native stock shot receipt did not match the active operation")
+    return dict(map=area, pawn=pawn, character=character, status=status, effect=effect)
+
+
+class HostCombat:
+    """Pair ordered ammo and impact reports with the authenticated guest visit."""
+
+    def __init__(self):
+        self.completed = {}
+        self.quarantined = {}
+
+    async def apply(self, host, bridge, guest_id, character, operation, target, action):
+        parts = native_inventory_layout.scoped_target(target, MAX_BODY)
+        if (action not in ACTIONS or parts is None or not isinstance(operation, str)
+                or not native_inventory_layout._token(operation)):
+            raise party.RuleError("native_weapon_shot_invalid_report")
+        session, epoch, sequence, body = parts
+        try:
+            report = parse_body(action, body, sequence)
+        except ValueError as error:
+            raise party.RuleError("native_weapon_shot_invalid_report") from error
+        lookup = native_guest_inventory.HostSnapshots.visit
+        visit = lookup(host, guest_id, character, session, epoch)
+        if (not host.resident_native_host or not bridge.local_bridge or visit is None
+                or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
+            raise party.RuleError("native_weapon_shot_owner_unavailable")
+        if self.quarantined.get(character) == visit:
+            raise party.RuleError("native_weapon_shot_verification_required")
+        if action == CONTACT and actor_map(report[2]) != visit.area:
+            raise party.RuleError("native_weapon_contact_target_scope")
+        player = host.party["players"].get(character)
+        if player is None or character in host.party["pending_spawns"]:
+            raise party.RuleError("native_weapon_shot_player_unavailable")
+
+        recorded_visit, receipts = self.completed.get(character, (None, None))
+        if recorded_visit != visit:
+            receipts = OrderedDict()
+            self.completed[character] = visit, receipts
+        if sequence in receipts:
+            fingerprint, result = receipts[sequence]
+            if fingerprint == (action, operation, body):
+                return result
+            raise party.RuleError("native_weapon_shot_sequence_conflict")
+        if receipts and sequence < next(reversed(receipts)):
+            raise party.RuleError("native_weapon_shot_sequence_expired")
+
+        if (not await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
+                or lookup(host, guest_id, character, session, epoch) != visit):
+            raise party.RuleError("native_weapon_shot_owner_unavailable")
+
+        async def dispatch():
+            receipt = await combat_command(
+                bridge, (action, visit.pawn, character, epoch, str(sequence), body), operation, timeout=2)
+            if (receipt.get("status") in native_inventory_layout.ACCEPTED and
+                    (receipt.get("map"), receipt.get("pawn"), receipt.get("character")) !=
+                    (visit.area, visit.pawn, character)):
+                raise ShotReceiptError("Native stock shot receipt named a different guest")
+            return receipt
+
+        try:
+            try:
+                receipt = await dispatch()
+            except ShotReceiptError:
+                receipt = await dispatch()
+        except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            raise party.RuleError("native_weapon_shot_reply_unavailable") from error
+        except ShotReceiptError as error:
+            self.quarantine(host, visit, operation, str(error))
+            raise party.RuleError("native_weapon_shot_verification_required") from error
+        status = receipt.get("status")
+        if status not in native_inventory_layout.ACCEPTED:
+            if isinstance(status, str) and status.startswith("mutation_unverified_"):
+                self.quarantine(host, visit, operation, status)
+            raise party.RuleError(status or "native_weapon_shot_reply_unavailable")
+
+        record = _REPORT[action]
+        result = {record.result_key: {
+            "session": session, "visit": epoch, "map": visit.area, "character": character,
+            "sequence": sequence, "operation_id": operation, record.body_key: body, "status": status,
+            "effect": receipt["effect"],
+        }}
+        receipts[sequence] = ((action, operation, body), result)
+        if len(receipts) > _MAX_RECEIPTS:
+            receipts.popitem(last=False)
+        for departed in (self.completed.keys() | self.quarantined.keys()) - host.guest_lease_ids().keys():
+            self.completed.pop(departed, None)
+            self.quarantined.pop(departed, None)
+        return result
+
+    def quarantine(self, host, visit, operation, reason):
+        # A verified refusal leaves stock state intact. Only a lost or uncertain outcome needs reconciliation.
+        self.quarantined[visit.character] = visit
+        host.control.event("native_weapon_shot_unverified", character_id=visit.character,
+                           operation_id=operation, reason=reason[:160])

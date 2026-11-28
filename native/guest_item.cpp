@@ -1295,6 +1295,63 @@ namespace
             (ammo == find<Unreal::UClass>(rifle_incendiary_path) && projectile == find<Unreal::UClass>(rifle_incendiary_projectile));
     }
 
+    // These stock rounds use the direct kinetic/penetration contact in CalcDmg.
+    // Rounds with additional scripted effects need their own equivalent relay.
+    constexpr std::array resident_direct_ammo{
+        &profiles::nine_mm_ball, &profiles::nine_mm_ap,
+        &profiles::forty_five_ball, &profiles::forty_five_hollow_point,
+        &profiles::five_six_fmj, &profiles::five_six_ap,
+        &profiles::thirty_06_fmj, &profiles::fifty_cal_fmj,
+        &profiles::magnum_338_fmj, &profiles::magnum_338_ap,
+        &profiles::five_seven_ap, &profiles::five_seven_hp,
+        &profiles::twelve_gauge_slugs, &profiles::twelve_gauge_dsapi,
+    };
+
+    const profiles::StockAmmo* resident_direct_round(Unreal::UClass* projectile)
+    {
+        if (!live(projectile)) return nullptr;
+        const auto path = projectile->GetPathName();
+        const auto found = std::ranges::find_if(resident_direct_ammo, [&](const auto* round) {
+            return round->projectile_count == 1 && path == round->projectile;
+        });
+        return found == resident_direct_ammo.end() ? nullptr : *found;
+    }
+
+    // The same loaded-round proof is used before observing the local projectile
+    // and before debiting the authoritative detached magazine.
+    Unreal::UClass* resident_projectile(Unreal::UObject* receiver)
+    {
+        auto* weapon = live(receiver) ? qualified_weapon(receiver->GetClassPrivate()) : nullptr;
+        auto* cost = field<Unreal::FIntProperty>(receiver, STR("AmmoCost_PerShot"));
+        auto* capacity = field<Unreal::FIntProperty>(receiver, STR("MagSize"));
+        if (!weapon || !cost || cost->GetPropertyValueInContainer(receiver) != 1 ||
+            !capacity || capacity->GetPropertyValueInContainer(receiver) < 1 ||
+            !field<Unreal::FObjectProperty>(receiver, STR("InputIntercept")) ||
+            object(receiver, STR("InputIntercept")) || !boolean(receiver, STR("UseEatherAsAmmo"), false)) return nullptr;
+        auto* projectile = stock_projectile(receiver);
+        const auto* round = resident_direct_round(projectile);
+        auto* ammo = mounted_ammo(receiver);
+        if (!round || !stock_round_matches(receiver, ammo, projectile, round)) return nullptr;
+        if (const auto* profile = stock_magazine(weapon))
+            return stock_magazine_shape(receiver, *profile) && magazine_round(*profile, ammo) == round ? projectile : nullptr;
+        if (const auto* bolt = stock_bolt(weapon))
+            return stock_bolt_shape(receiver, *bolt) && bolt_round(receiver, ammo, projectile) ? projectile : nullptr;
+        auto* caliber = field<Unreal::FByteProperty>(receiver, STR("Caliber"));
+        return caliber && caliber->GetPropertyValueInContainer(receiver) == round->caliber ? projectile : nullptr;
+    }
+
+    Unreal::UClass* resident_saved_projectile(const Context& context, const Inventory& inventory)
+    {
+        const auto* profile = stock_magazine(context.weapon);
+        const profiles::Profile fallback{
+            {}, nullptr, false, 0, 0, 0.0, false,
+            stock_bolt(context.weapon) ? &profiles::thirty_06_fmj : &profiles::nine_mm_ball, false,
+        };
+        const auto* round = saved_magazine_round(profile ? *profile : fallback, context.weapon, inventory);
+        auto* projectile = round ? find<Unreal::UClass>(round->projectile) : nullptr;
+        return round && resident_direct_round(projectile) == round ? projectile : nullptr;
+    }
+
     // A round can hit and destroy its projectile during the same Blueprint call.
     // Count the exact actor when it starts play, before stock impact processing.
     std::string_view reconcile_projectile_contact(Unreal::AActor* projectile, Unreal::UObject* pawn,
@@ -1715,6 +1772,150 @@ namespace
             return;
         }
         if (fixture_shot_contact_enabled()) fixture_shot_contact = "guest_npc_component_unavailable";
+    }
+
+    template <typename T>
+    T* resident_damage_parameter(Unreal::UFunction* function, const Unreal::TCHAR* name, bool output = false)
+    {
+        auto* property = field<T>(function, name);
+        if (!property || !property->HasAnyPropertyFlags(Unreal::CPF_Parm) ||
+            property->HasAnyPropertyFlags(Unreal::CPF_ReturnParm) ||
+            property->HasAnyPropertyFlags(Unreal::CPF_OutParm) != output) return nullptr;
+        const auto offset = property->GetOffset_Internal();
+        return offset >= 0 && offset + property->GetSize() <= function->GetParmsSize() ? property : nullptr;
+    }
+
+    struct ResidentDamageCall
+    {
+        Unreal::UFunction* function{};
+        Unreal::FStructProperty *damage{}, *hit{}, *force{};
+        Unreal::FObjectProperty* instigator{};
+        Unreal::FBoolProperty *breacher{}, *lethal{};
+        Unreal::FDoubleProperty *total{}, *kinetic{}, *penetration{};
+
+        bool bind(Unreal::UObject* target, Unreal::UObject* pawn)
+        {
+            const Unreal::FName name{STR("DealDamage"), Unreal::FNAME_Find};
+            auto* base = find<Unreal::UFunction>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage"));
+            function = target->GetFunctionByNameInChain(name);
+            if (!base || !function || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+                function->GetNumParms() != 7 || function->GetReturnProperty() ||
+                function->GetParmsSize() > sizeof(AimParameters::data)) return false;
+            auto* source = static_cast<Unreal::UStruct*>(function);
+            while (source && source != base) source = source->GetSuperStruct();
+            if (!source) return false;
+            damage = resident_damage_parameter<Unreal::FStructProperty>(function, STR("Damage"));
+            hit = resident_damage_parameter<Unreal::FStructProperty>(function, STR("Hit"));
+            force = resident_damage_parameter<Unreal::FStructProperty>(function, STR("ImpactForce"));
+            instigator = resident_damage_parameter<Unreal::FObjectProperty>(function, STR("Instigator"));
+            breacher = resident_damage_parameter<Unreal::FBoolProperty>(function, STR("BreacherDmg"));
+            total = resident_damage_parameter<Unreal::FDoubleProperty>(function, STR("TotalDamage"), true);
+            lethal = resident_damage_parameter<Unreal::FBoolProperty>(function, STR("IsLethal"), true);
+            auto* damage_struct = find<Unreal::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Damage_Struct.Damage_Struct"));
+            auto* instigator_class = instigator ? instigator->GetPropertyClass().Get() : nullptr;
+            if (!damage_struct || !damage || damage->GetStruct().Get() != damage_struct || damage->GetSize() != 88 ||
+                !hit || hit->GetStruct().Get() != find<Unreal::UScriptStruct>(aim_hit_type) ||
+                !aim_vector_field(force, aim_vector_type) || !instigator_class || !pawn->IsA(instigator_class) ||
+                !breacher || !total || !lethal) return false;
+            kinetic = field<Unreal::FDoubleProperty>(damage_struct, STR("Kenetic_2_47ECE93447043FC41017B8B98F2C7DE5"));
+            penetration = field<Unreal::FDoubleProperty>(damage_struct,
+                STR("ArmorPenitration_4_E48DD35840D3699D8F37E48678EF29E4"));
+            return kinetic && penetration;
+        }
+    };
+
+    bool resident_contact_component(const Context& context, Unreal::UObject* target, const AimVector& impact,
+        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments)
+    {
+        ContactHitResult copy{target, hit, arguments};
+        const std::array ignored{context.pawn, object(context.pawn, STR("EquipedItem"))};
+        // Recover the hit structure at the reported actor, without tracing the
+        // flight path through geometry that may differ on the host.
+        const auto test = [&](const AimVector& point, double radius) {
+            const auto contact = trace_shot(context.pawn, ahead(point, direction, -radius),
+                ahead(point, direction, radius), projectile_trace, ignored, &copy);
+            return contact && contact->actor == target;
+        };
+        if (test(impact, 12.0) || test(impact, 60.0)) return true;
+        const auto center = actor_aim_vector(target, STR("/Script/Engine.Actor:K2_GetActorLocation"));
+        if (!center || squared_length(difference(*center, impact)) > 350.0 * 350.0) return false;
+        // The target may have moved between contact and receipt. Preserve the
+        // reported vertical offset relative to the stock character's center.
+        const auto shifted = ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0));
+        return test(shifted, 120.0) || test(*center, 120.0);
+    }
+
+    std::string_view apply_resident_contact(const Context& context, Unreal::UClass* projectile, std::string_view identity,
+        const AimVector& impact, const AimVector& velocity)
+    {
+        const auto bounded = [](const AimVector& values) {
+            return std::ranges::all_of(values, [](double value) {
+                return std::isfinite(value) && std::abs(value) <= 2'000'000.0;
+            });
+        };
+        if (!bounded(impact) || !bounded(velocity) || !resident_direct_round(projectile))
+            return "native_weapon_contact_payload";
+        const double speed = std::hypot(velocity[0], velocity[1], velocity[2]);
+        auto* defaults = projectile->GetClassDefaultObject().Get();
+        if (!defaults || defaults->GetClassPrivate() != projectile || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject))
+            return "native_weapon_contact_projectile";
+        auto* mass = field<Unreal::FDoubleProperty>(defaults, STR("Mass"));
+        auto* ref = field<Unreal::FDoubleProperty>(defaults, STR("RefSpeed"));
+        auto* kinetic = field<Unreal::FDoubleProperty>(defaults, STR("KeneticCof"));
+        auto* pen = field<Unreal::FDoubleProperty>(defaults, STR("ArmorPenitration"));
+        auto* breach = field<Unreal::FBoolProperty>(defaults, STR("Breacher Dmg"));
+        if (!mass || !ref || !kinetic || !pen || !breach) return "native_weapon_contact_projectile";
+        const double reference_speed = ref->GetPropertyValueInContainer(defaults);
+        const double force_mass = mass->GetPropertyValueInContainer(defaults);
+        if (!std::isfinite(reference_speed) || reference_speed < 1 || speed < 1 || speed > 4 * reference_speed ||
+            !std::isfinite(force_mass) || force_mass < 0) return "native_weapon_contact_velocity";
+
+        // CalcDmg's stock inputs. Use the contact's actual velocity and the
+        // verified spent round's defaults, then let the NPC apply its own
+        // resistances, critical components, reactions, and death handling.
+        const double ratio = speed / reference_speed;
+        const double kinetic_damage = kinetic->GetPropertyValueInContainer(defaults) * ratio;
+        const double penetration_damage = pen->GetPropertyValueInContainer(defaults) * ratio;
+        if (!std::isfinite(kinetic_damage) || !std::isfinite(penetration_damage) ||
+            kinetic_damage < 0 || penetration_damage < 0 || kinetic_damage + penetration_damage <= 0)
+            return "native_weapon_contact_damage_profile";
+        const auto direction = ahead(AimVector{}, velocity, 1 / speed);
+        const double force_magnitude = force_mass > 0 ? std::clamp(force_mass * .003 * speed, 50.0, 10'000.0) : 0.0;
+        const auto impulse = ahead(AimVector{}, direction, force_magnitude);
+        auto* target = resolve_shared_npc(identity, context.world);
+        auto* health = field<Unreal::FDoubleProperty>(target, STR("Health"));
+        const double before = health ? health->GetPropertyValueInContainer(target) : 0.0;
+        if (!std::isfinite(before) || before <= 0) return "native_weapon_contact_target";
+        ResidentDamageCall call;
+        if (!call.bind(target, context.pawn)) return "native_weapon_contact_stock_schema";
+        AimParameters arguments;
+        arguments.initialize(call.damage);
+        arguments.initialize(call.hit);
+        auto* data = arguments.data.data();
+        if (!resident_contact_component(context, target, impact, direction, call.hit, data))
+            return "native_weapon_contact_component";
+        auto* channels = call.damage->ContainerPtrToValuePtr<void>(data);
+        // The stock projectile sets every non-ballistic channel to zero.
+        for (Unreal::TFieldIterator<Unreal::FProperty> member(call.damage->GetStruct().Get()); member; ++member)
+        {
+            auto* channel = Unreal::CastField<Unreal::FDoubleProperty>(*member);
+            if (!channel || channel->GetArrayDim() != 1) return "native_weapon_contact_stock_schema";
+            channel->SetPropertyValueInContainer(channels, 0.0);
+        }
+        call.kinetic->SetPropertyValueInContainer(channels, kinetic_damage);
+        call.penetration->SetPropertyValueInContainer(channels, penetration_damage);
+        std::memcpy(call.force->ContainerPtrToValuePtr<void>(data), impulse.data(), sizeof(impulse));
+        call.instigator->SetObjectPropertyValue(call.instigator->ContainerPtrToValuePtr<void>(data), context.pawn);
+        call.breacher->SetPropertyValueInContainer(data, breach->GetPropertyValueInContainer(defaults));
+        Unreal::FWeakObjectPtr lifetime{target};
+        target->ProcessEvent(call.function, data);
+        auto* remaining = lifetime.Get();
+        if (!live(remaining)) return "defeated";
+        const double after = health->GetPropertyValueInContainer(remaining);
+        if (!std::isfinite(after) || !std::isfinite(call.total->GetPropertyValueInContainer(data)))
+            return "mutation_unverified_guest_weapon_contact";
+        if (after <= 0 || boolean(remaining, STR("Alive"), false)) return "defeated";
+        return after < before ? "damaged" : "native_weapon_contact_no_damage";
     }
 
     struct HostShotLane
@@ -5290,6 +5491,59 @@ silverfish::native_guest_item::DetachedReload silverfish::native_guest_item::rel
     context.weapon = qualified_weapon(inventory.row_class(inventory.item));
     if (!context.weapon) return {false, "guest_weapon_class_unqualified"};
     return reload_stock(context, inventory, underbarrel, "same-ammo");
+}
+
+Unreal::UClass* silverfish::native_guest_item::stock_resident_projectile(Unreal::UObject* receiver)
+{
+    return Unreal::IsInGameThreadRaw() ? resident_projectile(receiver) : nullptr;
+}
+
+silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit_detached_shot(
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, int before, int after)
+{
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !save || before < 1 || after != before - 1)
+        return {false, "native_weapon_shot_invalid_debit"};
+    Context context;
+    if (!parse_guid(guid, context.guid) || !bind_detached_owner(context, pawn, save).empty())
+        return {false, "native_weapon_shot_owner_unavailable"};
+    Inventory inventory;
+    if (!locate(context, inventory).empty() || !inventory.item || inventory.equipment_index < 0)
+        return {false, "native_weapon_shot_item_unavailable"};
+    context.weapon = qualified_weapon(inventory.row_class(inventory.item));
+    if (!context.weapon) return {false, "native_weapon_shot_receiver_unavailable"};
+    auto* projectile = resident_saved_projectile(context, inventory);
+    auto* defaults = context.weapon->GetClassDefaultObject().Get();
+    auto* magazine = field<Unreal::FIntProperty>(defaults, STR("MagSize"));
+    auto* receiver = equipped(context, inventory);
+    auto* rounds = field<Unreal::FIntProperty>(receiver, STR("Ammo"));
+    if (!projectile || !magazine || (receiver && (!rounds || resident_projectile(receiver) != projectile ||
+        !mounted_payload_matches(receiver, inventory))))
+        return {false, "native_weapon_shot_round_unavailable"};
+    if (before > magazine->GetPropertyValueInContainer(defaults) ||
+        (rounds && rounds->GetPropertyValueInContainer(receiver) != before) ||
+        inventory.ammo->GetPropertyValueInContainer(inventory.item) != before)
+        return {false, "native_weapon_shot_magazine_changed"};
+
+    // Mirror only the stock ammo write. The guest ran the firing graph and
+    // spent this round locally. A receiver created later loads the new count.
+    const auto commit = [&](int value) {
+        if (rounds) rounds->SetPropertyValueInContainer(receiver, value);
+        inventory.ammo->SetPropertyValueInContainer(inventory.item, value);
+        return (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
+            inventory.ammo->GetPropertyValueInContainer(inventory.item) == value;
+    };
+    if (commit(after))
+        return {true, "fired", before, after, projectile};
+    return {false, commit(before) ? "native_weapon_shot_debit_rolled_back" : "mutation_unverified_guest_weapon_shot"};
+}
+
+std::string_view silverfish::native_guest_item::apply_detached_shot_contact(Unreal::UObject* pawn, Unreal::UObject* save,
+    Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity)
+{
+    Context context;
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !bind_detached_owner(context, pawn, save).empty())
+        return "native_weapon_contact_owner_unavailable";
+    return apply_resident_contact(context, projectile, actor, impact, velocity);
 }
 
 bool silverfish::native_guest_item::still_equipped(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* actor)

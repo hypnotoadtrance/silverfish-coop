@@ -1,10 +1,40 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; class UFunction; }
 
+namespace silverfish::session_observation { struct Snapshot; }
+
 namespace silverfish::native_guest_primary_input
 {
+    struct ResidentShot
+    {
+        std::uint64_t sequence;
+        std::string_view body;
+        bool contact;
+    };
+
+    // Both kinds of record share one game-thread FIFO. Pop only after the bridge accepts the row.
+    std::optional<ResidentShot> observe_resident_shot(const session_observation::Snapshot& snapshot,
+        RC::Unreal::UObject* save);
+    void consume_resident_shot(std::uint64_t sequence);
+    void retire_resident_shots();
+
+    struct ResidentShotFixture
+    {
+        bool accepted{};
+        std::string_view message;
+        int before{-1}, after{-1};
+        std::uint64_t sequence{};
+    };
+
+    ResidentShotFixture press_ordinary_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::string_view guid);
+
     void install_hooks();
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);

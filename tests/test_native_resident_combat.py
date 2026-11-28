@@ -1,0 +1,74 @@
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from tools.silverfish import native_guest_inventory, native_resident_combat as combat
+
+
+AREA = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
+LEVEL = AREA + ".Tut_Dock_P:PersistentLevel."
+PAWN = "Player_FP_C " + LEVEL + "Player_FP_C_1"
+TARGET = "NPC_Stock_C " + LEVEL + "NPC_Stock_C_2"
+SESSION, EPOCH, OP = "1" * 32, "2" * 32, "3" * 32
+OWNER = "77777777-7777-4777-8777-777777777777"
+GUID = "ABCDEF0123456789" * 2
+SHOT = f"{GUID}|8|7"
+CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
+
+
+class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
+    def test_two_stock_events_use_the_same_scoped_fifo(self):
+        def wire(action, sequence, payload):
+            fields = action, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, str(sequence), payload
+            return "\t".join(fields).encode("ascii")
+
+        shot = combat.parse_input(wire(combat.SHOT, 1, SHOT))
+        contact = combat.parse_input(wire(combat.CONTACT, 2, CONTACT))
+        self.assertEqual(shot.target, f"{SESSION}@{EPOCH}@1@{SHOT}")
+        self.assertEqual(contact.target, f"{SESSION}@{EPOCH}@2@{CONTACT}")
+        self.assertIsNone(combat.parse_input(wire(combat.SHOT, 1, f"{GUID}|8|6")))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 1, CONTACT)))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace("4000.25", "nan"))))
+
+    def test_local_contact_receipt_requires_effect_and_exact_visit(self):
+        fields = OP, combat.CONTACT, PAWN, OWNER, EPOCH, "2", CONTACT, f"op:{OP}"
+        receipt = "\t".join((combat.CONTACT + "-reply", "1", OP, AREA, PAWN, OWNER,
+                             EPOCH, "2", "op:" + OP, "applied", "damaged")) + "\n"
+        self.assertEqual(combat.parse_reply(receipt, fields)["effect"], "damaged")
+        with self.assertRaises(combat.ShotReceiptError):
+            combat.parse_reply(receipt.replace(EPOCH, "7" * 32), fields)
+        with self.assertRaises(combat.ShotReceiptError):
+            combat.parse_reply(receipt.replace("damaged", "-"), fields)
+
+    async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
+        host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,
+                               stopping=False, party={"players": {OWNER: {}}, "pending_spawns": {}, "wipe": None},
+                               control=SimpleNamespace(event=Mock()), guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        next_op = "4" * 32
+        receipt = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied"}
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
+            patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
+                combat.ShotReceiptError("verify again"), {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
+            )) as dispatch,
+        ):
+            shot = f"{SESSION}@{EPOCH}@1@{SHOT}"
+            shot_result = await state.apply(host, bridge, "peer", OWNER, OP, shot, combat.SHOT)
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, shot, combat.SHOT), shot_result)
+            contact = f"{SESSION}@{EPOCH}@2@{CONTACT}"
+            result = await state.apply(host, bridge, "peer", OWNER, next_op, contact, combat.CONTACT)
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, next_op, contact, combat.CONTACT), result)
+            self.assertEqual(result[combat.ContactInput.result_key]["effect"], "defeated")
+            self.assertEqual(dispatch.await_args_list[0], dispatch.await_args_list[1])
+            self.assertEqual(dispatch.await_count, 3)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, OP, contact, combat.CONTACT)
+            with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):
+                foreign = contact.replace("Tut_Dock_P", "CrossRoads_P")
+                await state.apply(host, bridge, "peer", OWNER, next_op, foreign, combat.CONTACT)
+        self.assertFalse(host.stopping)

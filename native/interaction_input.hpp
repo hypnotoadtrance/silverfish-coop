@@ -24,6 +24,7 @@ namespace silverfish::native_interaction_input
         std::uint64_t sequence{};
         RC::Unreal::UObject* pawn{};
         RC::Unreal::UObject* component{};
+        std::optional<bool> desired_power;
     };
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
     std::optional<ResidentPress> peek_resident_interaction();

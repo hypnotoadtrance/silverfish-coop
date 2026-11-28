@@ -45,6 +45,9 @@ namespace silverfish::native_stock_door
         std::optional<Outcome> current, goal;
     };
 
+    bool qualified_seat(const Seat& seat);
+    bool qualified_guest(const Seat& seat, RC::Unreal::UObject* pawn, RC::Unreal::UObject* detached_save);
+
     // The input owner supplies the exact component captured by the stock press.
     std::optional<Intent> from_press(const Seat& seat, RC::Unreal::UObject* knob);
     // Refresh the exact native host lease and take newly settled stock motions.

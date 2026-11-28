@@ -55,7 +55,7 @@ from . import native_subway_valve
 from . import native_prototype_drill
 from . import native_kill_volume
 from . import native_guest_consumable
-from . import native_resident_consumable
+from . import native_resident_combat, native_resident_consumable
 from .native_guest_consumable import STOCK_CONSUMABLES, RESULT as CONSUMABLE_RESULT, STARTER_BAG, parse_meal, parse_starter_bag
 from .native_computer_board import PREFIXES as COLLECTION_PREFIXES
 from .native_guest_npc import parse_bandit
@@ -343,7 +343,7 @@ PRIVATE_NATIVE_TITLE_FLAGS = {
 PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
-        "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE",
+        "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
     )
 )
 PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
@@ -1153,6 +1153,7 @@ class Bridge:
         self._local_personal_inventory_records: deque[bytes] = deque()
         self._local_door_confirmations: deque[bytes] = deque()
         self._local_door_presses: deque[bytes] = deque()
+        self._local_resident_power_presses: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
         self._local_zone_records = deque(maxlen=64)
         self._local_authored_zone_records = deque(maxlen=64)
@@ -1240,7 +1241,8 @@ class Bridge:
     def _take_local_inputs(self, pending: deque[bytes]) -> list[bytes]:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
         room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
-                        len(self._local_door_presses), len(self._local_resident_crate_presses),
+                        len(self._local_door_presses), len(self._local_resident_power_presses),
+                        len(self._local_resident_crate_presses),
                         len(self._local_resident_loot_presses), len(self._local_personal_inventory_records),
                         len(self._local_primary_records), len(self._local_reload_records), len(self._local_held_fire_records),
                         len(self._local_host_camera_records),
@@ -1259,12 +1261,15 @@ class Bridge:
                     self._local_resident_crate_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-press\t"):
                     self._local_resident_loot_presses.append(record)
-                elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT)):
+                elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT,
+                                        *native_resident_combat.INPUTS)):
                     self._local_personal_inventory_records.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
                     self._local_door_confirmations.append(record)
                 elif record.startswith(b"native-stock-door-press\t"):
                     self._local_door_presses.append(record)
+                elif record.startswith(native_stock_switch.RESIDENT_INPUT):
+                    self._local_resident_power_presses.append(record)
                 elif record.startswith(b"downed\t"):
                     self._local_death_records.append(record)
                 elif record.startswith(b"request\t"):
@@ -1321,15 +1326,22 @@ class Bridge:
                 presses.append((session, visit, scope, area, pawn, press, target))
         return presses
 
+    def resident_power_presses(self) -> list[tuple]:
+        results = []
+        for raw in self._take_local_inputs(self._local_resident_power_presses):
+            press = native_inventory_layout.scoped_input(raw, native_stock_switch.RESIDENT_INPUT)
+            if press and (outcome := native_stock_switch.local_outcome(press[2])) and int(outcome[2]) == press[1]:
+                results.append(press)
+        return results
+
     def native_crate_inputs(self) -> list[bytes]:
         return self._take_local_inputs(self._local_crate_records)
 
     def resident_personal_inputs(self) -> list[native_inventory_layout.PersonalInput]:
         records = []
         for record in self._take_local_inputs(self._local_personal_inventory_records):
-            parser = (native_inventory_layout.parse_input if record.startswith(native_inventory_layout.INPUT)
-                      else native_resident_consumable.parse_input)
-            if entry := parser(record):
+            if entry := (native_inventory_layout.parse_input(record) or native_resident_consumable.parse_input(record)
+                         or native_resident_combat.parse_input(record)):
                 records.append(entry)
         return records
 
@@ -1371,7 +1383,8 @@ class Bridge:
 
     def stock_interaction_ready(self, *, crates=False) -> bool:
         pending = ((self._local_crate_records, self._local_resident_crate_presses) if crates else
-                   (self._local_interaction_records, self._local_door_presses, self._local_resident_loot_presses))
+                   (self._local_interaction_records, self._local_door_presses, self._local_resident_loot_presses,
+                    self._local_resident_power_presses))
         return bool(any(pending)
                     or self.local_bridge is not None and self.local_bridge.input_ready())
 
@@ -4581,7 +4594,7 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
-            if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION):
+            if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, *native_resident_combat.ACTIONS):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
@@ -4599,6 +4612,10 @@ class Bridge:
                 return native_inventory_layout.parse_reply(raw, fields)
             if action == native_resident_consumable.ACTION:
                 return native_resident_consumable.parse_reply(raw, fields)
+            if action in native_resident_combat.ACTIONS:
+                return native_resident_combat.parse_reply(raw, fields)
+            if action in native_stock_switch.RESIDENT_COMMANDS and raw.startswith("native-resident-stock-switch-reply\t"):
+                return native_stock_switch.parse_resident_reply(raw, fields)
             if (action in _NATIVE_RESIDENT_ACTIONS
                     or ((action in _NATIVE_HOST_GUEST_SAVE_ACTIONS
                          or action in {"native-host-save-capture", "native-host-save-capture-typed"})

@@ -41,7 +41,7 @@ from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
 from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant
 from . import native_inventory_layout
-from . import native_resident_consumable
+from . import native_resident_combat, native_resident_consumable
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -113,7 +113,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         native_inventory.STORE_EQUIPMENT, native_inventory.UNEQUIP,
                         native_stash.LIST, native_stash.MOVE,
                         native_guest_ui.ACTION, native_guest_inventory.ACTION, native_inventory_layout.ACTION,
-                        native_resident_consumable.ACTION,
+                        native_resident_consumable.ACTION, *native_resident_combat.ACTIONS,
                         native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
@@ -422,6 +422,7 @@ class Host:
         self.guest_inventory_snapshots = native_guest_inventory.HostSnapshots()
         self.guest_inventory_layouts = native_inventory_layout.HostLayouts()
         self.guest_personal_consumables = native_resident_consumable.HostConsumables()
+        self.resident_combat = native_resident_combat.HostCombat()
         self.guest_pickup_revisions = {}
         self.resident_loot_claim_replays = {}
         self.transitioning = False
@@ -2502,8 +2503,8 @@ class Host:
             return {"ok": False, "error": "native_session_leave_pending"}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
-            native_inventory_layout.ACTION, native_resident_consumable.ACTION,
-            native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD,
+            native_inventory_layout.ACTION, native_resident_consumable.ACTION, *native_resident_combat.ACTIONS,
+            native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
@@ -2719,6 +2720,9 @@ class Host:
             elif action == native_resident_consumable.ACTION:
                 result = await self.guest_personal_consumables.apply(
                     self, bridge, guest_id, character, request["operation_id"], target)
+            elif action in native_resident_combat.ACTIONS:
+                result = await self.resident_combat.apply(
+                    self, bridge, guest_id, character, request["operation_id"], target, action)
             elif action == native_wallet.REPORT:
                 result = await native_wallet.settle(self, bridge, character, target, request["operation_id"])
             elif action == native_inventory_grant.REPORT:
@@ -7288,8 +7292,12 @@ class Client:
                     if not resident_doors:
                         self.last_game = await native_stock_door.project(
                             self.bridge, self.last_game, self.gameplay.get(native_stock_door.KEY), self.zone_epoch)
-                    self.last_game = await native_stock_switch.project(
-                        self.bridge, self.last_game, self.gameplay.get(native_stock_switch.KEY), self.zone_epoch)
+                    switches = self.gameplay.get(native_stock_switch.KEY)
+                    if resident_doors:
+                        self.last_game = await self.stock_switch_view.project_resident(self, switches)
+                    else:
+                        self.last_game = await native_stock_switch.project(
+                            self.bridge, self.last_game, switches, self.zone_epoch)
                     self.last_game = await native_stock_enemy_drops.project_broker_cue(
                         self.bridge, self.last_game, self.gameplay.get(native_stock_enemy_drops.BROKER_CUE), self.zone_epoch)
                     await native_inventory_death.project_bags(self, self.bridge, self.invite["character_id"],
@@ -7728,6 +7736,14 @@ class Client:
                 operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
                 yield operation, target
 
+    def resident_power_inputs(self, visit):
+        save_scope = self.last_game.get("save_scope")
+        for scoped, sequence, target in self.bridge.resident_power_presses():
+            session, epoch, save, area, pawn = scoped
+            if visit == (session, epoch, area, pawn) and save == save_scope:
+                operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{save}:power:{sequence}")
+                yield operation.hex, target
+
     def resident_world_loot_metadata(self, visit):
         scope = self.last_game.get("save_scope")
         if visit is None or not isinstance(scope, str):
@@ -7794,6 +7810,7 @@ class Client:
                     inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])
                               and not native_world_loot.target_parts(edge[1])]
                     inputs.extend(self.resident_stock_door_inputs(scope))
+                    inputs.extend(self.resident_power_inputs(scope))
                     inputs.extend(self.resident_world_loot_inputs(scope))
                 if scope is not None:
                     for operation, target in inputs:

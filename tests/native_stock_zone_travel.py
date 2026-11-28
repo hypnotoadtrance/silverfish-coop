@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 
-from tools.silverfish import native_host_save, runtime
+from tools.silverfish import native_host_save, native_resident_combat, native_stock_switch, runtime
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.local_bridge import _loaded_bridge_library
@@ -25,6 +25,8 @@ STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
 STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
+STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
+STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
 QUICK_SLOT_RECEIPT = "b-stock-quick-slot-proof.json"
 QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
@@ -234,6 +236,93 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     runtime.write_json(shared / "b-stock-reload-proof.json", {**evidence, "verified": True, "checkpoint_unchanged": True})
 
 
+async def prove_guest_shot(shared, fixture, client, identity):
+    initial = fingerprint(client.bridge.process.profile)
+    reload = await message(shared / "b-stock-reload-proof.json", lambda row: quick_slot_match(identity, row), timeout=15)
+    guid = reload["result"]["guid"]
+    stock = await fixture.action(29, guid)
+    actual = stock.split(b"\t")
+    assert actual[:4] == [b"stock-resident-shot", guid.encode("ascii"), b"8", b"7"] and len(actual) == 5, stock
+    sequence = int(actual[4])
+    shot = await wait_for(lambda: next((row for row in worker_events(client.control)
+                                       if row.get("event", "").startswith("native_weapon_shot_")
+                                       and row.get("sequence") == sequence), None),
+                          "the stock shot's native magazine receipt", timeout=12)
+    assert shot["event"] == "native_weapon_shot_relayed", shot
+    target = f"{identity['session']}@{identity['visit']}@{sequence}@{guid}|8|7"
+    replay = await client.gameplay_action(native_resident_combat.SHOT, shot["operation_id"], target)
+    proof = replay[native_resident_combat.ShotInput.result_key]
+    assert proof["shot"] == f"{guid}|8|7" and proof["operation_id"] == shot["operation_id"], proof
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-shot-applied.json", {**identity, "shot": proof, "guid": guid})
+
+
+async def prove_host_shot(shared, engine, host, identity, character, pawn, checkpoint):
+    initial = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    guest = await message(shared / "a-stock-shot-applied.json", lambda row: quick_slot_match(identity, row), timeout=22)
+    body = await engine.bridge.capture_guest_inventory(
+        host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
+    rows = [row.split(b"\t", 5) for row in body.splitlines() if row.startswith(b"item\t")]
+    weapon, = [row for row in rows if row[3] == guest["guid"].encode("ascii")]
+    assert weapon[1:3] == [b"equipment", b"1"] and weapon[4] == QUICK_SLOT_PISTOL, weapon
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=7" in weapon[5], weapon
+    assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-shot-proof.json", {
+        **guest, "verified": True, "checkpoint_unchanged": True, "rounds_before": 8, "rounds_after": 7,
+    })
+
+
+async def await_stock_power(fixture, name, desired):
+    async with asyncio.timeout(10):
+        while True:
+            raw = await fixture.action(28, name)
+            if raw.split(b"\t")[:2] == [b"power", str(int(desired)).encode("ascii")]:
+                return raw
+            await asyncio.sleep(.08)
+
+
+async def prove_guest_power(shared, fixture, client, identity):
+    initial = fingerprint(client.bridge.process.profile)
+    test = await message(shared / "b-stock-power-placed.json", lambda row: quick_slot_match(identity, row), timeout=18)
+    actor = test["actor"]
+    stock = await await_stock_power(fixture, actor, test["state"])
+    assert stock.endswith(b"\tnone"), stock
+    updated = not test["state"]
+    press = await fixture.action(27, actor)
+    assert press == b"stock_interact_pressed", press
+    await await_stock_power(fixture, actor, updated)
+    runtime.write_json(shared / "a-stock-power-pressed.json", {**identity, "actor": actor, "state": updated})
+    await message(shared / "b-stock-power-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
+    await await_stock_power(fixture, actor, test["state"])
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-power-applied.json", {**identity, "actor": actor})
+
+
+async def prove_host_power(shared, fixture, engine, host, identity, checkpoint):
+    initial = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    actor = (await fixture.action(26)).decode("ascii")
+    assert native_stock_switch.actor_package(actor) == OBSERVATORY, actor
+    stock = await fixture.action(28, actor)
+    assert stock in (b"power\t0\tnone", b"power\t1\tnone"), stock
+    state = stock.split(b"\t")[1] == b"1"
+    runtime.write_json(shared / "b-stock-power-placed.json", {**identity, "actor": actor, "state": state})
+    changed = await message(shared / "a-stock-power-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)
+    assert changed["actor"] == actor and changed["state"] is not state, changed
+    await await_stock_power(fixture, actor, changed["state"])
+    press = await fixture.action(27, actor)
+    assert press == b"stock_interact_pressed", press
+    await await_stock_power(fixture, actor, state)
+    runtime.write_json(shared / "b-stock-power-restored.json", {**identity, "actor": actor})
+    applied = await message(shared / "a-stock-power-applied.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    assert applied["actor"] == actor
+    assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-power-proof.json", {
+        **applied, "verified": True, "checkpoint_unchanged": True, "initially_powered": state,
+    })
+
+
 async def prove_guest_personal_use(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     seed = await message(shared / "b-stock-use-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
@@ -365,6 +454,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_personal_use(shared, fixture, client, identity),
                            name="use", area=OBSERVATORY)
+    if os.environ.get(STOCK_POWER_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_power(shared, fixture, client, identity),
+                           name="power", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
 
@@ -406,6 +500,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_reload(shared, fixture, client, identity),
                            name="reload", area=OBSERVATORY)
+        if os.environ.get(STOCK_FIRE_FLAG) == "1":
+            await run_optional(shared, identity, "a", prove_guest_shot(shared, fixture, client, identity),
+                               name="shot", area=OBSERVATORY)
     return identity
 
 
@@ -437,6 +534,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_personal_use(shared, fixture, engine, host, guest,
                                                                         character, pawn, checkpoint),
                            name="use", area=OBSERVATORY)
+    if os.environ.get(STOCK_POWER_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_power(shared, fixture, engine, host, guest, checkpoint),
+                           name="power", area=OBSERVATORY)
     old_driver = None
     legs = []
 
@@ -518,4 +620,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_reload(shared, fixture, engine, host, guest,
                                                                   character, pawn, checkpoint),
                            name="reload", area=OBSERVATORY)
+        if os.environ.get(STOCK_FIRE_FLAG) == "1":
+            await run_optional(shared, guest, "b", prove_host_shot(shared, engine, host, guest, character, pawn, checkpoint),
+                               name="shot", area=OBSERVATORY)
     return pawn

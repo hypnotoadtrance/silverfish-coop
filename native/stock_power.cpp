@@ -1,0 +1,610 @@
+#include "stock_power.hpp"
+#include "interaction_input.hpp"
+#include "world_path.hpp"
+#include "zone_exit.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <utility>
+
+#include <Helpers/String.hpp>
+#include <Unreal/AActor.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
+#include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace Power = silverfish::native_stock_power;
+    using Lamp = Power::LampCondition;
+    using Clock = std::chrono::steady_clock;
+
+    enum class Kind { lantern, candle, radio, television };
+    struct Profile
+    {
+        const U::TCHAR *type, *power;
+        Kind kind;
+        bool flame() const { return kind == Kind::lantern || kind == Kind::candle; }
+    };
+
+    constexpr std::array profiles{
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C"), STR("Lit"), Kind::lantern},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C"), STR("Lit"), Kind::candle},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_02.Prop_Candle_02_C"), STR("Lit"), Kind::candle},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_03.Prop_Candle_03_C"), STR("Lit"), Kind::candle},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Radio01.Prop_Radio01_C"), STR("Powered"), Kind::radio},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_01.Prop_TV_01_C"), STR("Power"), Kind::television},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_02.Prop_TV_02_C"), STR("Power"), Kind::television},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_03.Prop_TV_03_C"), STR("Power"), Kind::television},
+    };
+    constexpr auto primitive = STR("/Script/Engine.PrimitiveComponent");
+    constexpr auto scene = STR("/Script/Engine.SceneComponent");
+    constexpr auto max_actors = 512u;
+
+    template<class T> T* find(const U::TCHAR* path)
+    {
+        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
+    }
+
+    template<class T> T* field(U::UObject* object, const U::TCHAR* name)
+    {
+        auto* value = object ? U::CastField<T>(object->GetPropertyByNameInChain(name)) : nullptr;
+        return value && value->GetArrayDim() == 1 ? value : nullptr;
+    }
+
+    bool live(U::UObject* value)
+    {
+        constexpr auto excluded = static_cast<U::EObjectFlags>(U::RF_ClassDefaultObject | U::RF_ArchetypeObject |
+            U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        return value && !value->IsUnreachable() && !value->HasAnyFlags(excluded);
+    }
+
+    U::UObject* object(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* property = field<U::FObjectProperty>(owner, name);
+        return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(owner)) : nullptr;
+    }
+
+    bool flag(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* property = field<U::FBoolProperty>(owner, name);
+        return property && property->GetPropertyValueInContainer(owner);
+    }
+
+    const Profile* profile(U::UObject* actor)
+    {
+        if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return nullptr;
+        for (auto* type = actor->GetClassPrivate(); type; type = type->GetSuperClass())
+        {
+            const auto path = type->GetPathName();
+            for (const auto& value : profiles)
+                if (path == value.type) return &value;
+        }
+        return nullptr;
+    }
+
+    bool visible_level(U::UObject* level, U::UWorld* world)
+    {
+        return live(level) && (level == object(world, STR("PersistentLevel")) ||
+            (object(level, STR("OwningWorld")) == world && flag(level, STR("bIsVisible"))));
+    }
+
+    U::UObject* component(U::UObject* actor, const U::TCHAR* member, const U::TCHAR* type)
+    {
+        auto* value = object(actor, member);
+        auto* base = find<U::UClass>(type);
+        return live(value) && base && value->IsA(base) && value->GetOuterPrivate() == actor ? value : nullptr;
+    }
+
+    struct Device
+    {
+        U::AActor* actor{};
+        const Profile* profile{};
+        U::UObject *hit{}, *mesh{}, *light{}, *glass{};
+        U::FBoolProperty *power{}, *broken{};
+    };
+
+    std::optional<Device> qualify(const Power::Seat& seat, U::UObject* actor, const Profile* kind,
+                                  U::UObject* enrolled_level = nullptr)
+    {
+        if (!kind || !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return {};
+        auto* placed = static_cast<U::AActor*>(actor);
+        auto* level = placed->GetLevel();
+        auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        if (!destroying || destroying->GetPropertyValueInContainer(actor) || !role ||
+            !visible_level(level, seat.world) || actor->GetOuterPrivate() != level) return {};
+        const auto current_role = role->GetPropertyValueInContainer(actor);
+        if (current_role != 3 && (!seat.server || current_role != 1)) return {};
+        if (enrolled_level ? level != enrolled_level : !silverfish::native_zone::visible_actor_level(placed, seat.world))
+            return {};
+        Device device{placed, kind};
+        device.power = field<U::FBoolProperty>(actor, kind->power);
+        if (!device.power) return {};
+        if (!kind->flame())
+        {
+            device.hit = component(actor, STR("Box"), STR("/Script/Engine.BoxComponent"));
+            if (!device.hit || (kind->kind == Kind::television && !field<U::FBoolProperty>(actor, STR("Working"))))
+                return {};
+            return device;
+        }
+        device.hit = component(actor, STR("Sphere"), STR("/Script/Engine.SphereComponent"));
+        device.mesh = component(actor, STR("PropMesh"), STR("/Script/Engine.StaticMeshComponent"));
+        device.light = component(actor, STR("PointLight"), STR("/Script/Engine.PointLightComponent"));
+        if (!device.hit || !device.mesh || !device.light || object(actor, STR("RootComponent")) != device.mesh ||
+            !component(actor, STR("FX_CandleFlame_01_Converted"), STR("/Script/Niagara.NiagaraComponent"))) return {};
+        if (kind->kind == Kind::lantern)
+        {
+            device.broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
+            device.glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
+            if (!device.broken || !device.glass) return {};
+        }
+        return device;
+    }
+
+    Power::State state(const Device& device)
+    {
+        const auto lamp = !device.broken ? Lamp::none :
+            device.broken->GetPropertyValueInContainer(device.actor) ? Lamp::broken : Lamp::intact;
+        return {lamp != Lamp::broken && device.power->GetPropertyValueInContainer(device.actor), lamp};
+    }
+
+    bool token(std::string_view text)
+    {
+        return !text.empty() && std::ranges::all_of(text, [](char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-';
+        });
+    }
+
+    std::string_view actor_path(std::string_view name)
+    {
+        const auto space = name.find(' ');
+        constexpr std::string_view marker{":PersistentLevel."};
+        const auto separator = name.find(marker);
+        if (name.size() > 384 || space == name.npos || separator == name.npos || separator <= space ||
+            !name.substr(0, space).ends_with("_C") || !token(name.substr(0, space)) ||
+            !token(name.substr(separator + marker.size()))) return {};
+        const auto path = name.substr(space + 1);
+        return silverfish::world_path::object(name.substr(space + 1, separator - space - 1)) ? path : std::string_view{};
+    }
+
+    std::optional<Device> locate(const Power::Seat& seat, std::string_view name)
+    {
+        const auto path = actor_path(name);
+        if (path.empty()) return {};
+        auto* actor = find<U::UObject>(RC::to_wstring(path).c_str());
+        if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return {};
+        return qualify(seat, actor, profile(actor));
+    }
+
+    template<class T> T* parameter(U::UFunction* function, const U::TCHAR* name, int offset, bool returns = false)
+    {
+        auto* property = field<T>(function, name);
+        return function && property && property->HasAnyPropertyFlags(U::CPF_Parm) &&
+            property->HasAnyPropertyFlags(U::CPF_ReturnParm) == returns &&
+            property->GetOffset_Internal() == offset &&
+            offset + property->GetSize() <= function->GetParmsSize() ? property : nullptr;
+    }
+
+    U::UFunction* method(const Device& device, const U::TCHAR* name, int count, int size)
+    {
+        auto* function = device.actor->GetClassPrivate()->GetFunctionByNameInChain(name);
+        if (!live(function) || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            function->GetNumParms() != count || function->GetParmsSize() != size || function->GetReturnProperty())
+            return nullptr;
+        // The lantern overrides the candle setter and inherits the candle burn
+        // events. A derived instance can reuse these qualified stock methods.
+        auto* declaring = function->GetOuterPrivate();
+        for (const auto& candidate : profiles)
+            if (declaring && declaring->GetPathName() == candidate.type) return function;
+        return nullptr;
+    }
+
+    U::UFunction* native_method(const U::TCHAR* path, const U::TCHAR* owner, int count, int size)
+    {
+        auto* function = find<U::UFunction>(path);
+        return live(function) && function->GetOuterPrivate() == find<U::UClass>(owner) &&
+            function->HasAnyFunctionFlags(U::FUNC_Native) && function->GetNumParms() == count &&
+            function->GetParmsSize() == size ? function : nullptr;
+    }
+
+    bool set_overlap(U::UObject* sphere, bool enabled)
+    {
+        auto* function = native_method(STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), primitive, 1, 1);
+        auto* value = parameter<U::FBoolProperty>(function, STR("bInGenerateOverlapEvents"), 0);
+        if (!value || function->GetReturnProperty()) return false;
+        std::uint8_t args{};
+        value->SetPropertyValueInContainer(&args, enabled);
+        sphere->ProcessEvent(function, &args);
+        return flag(sphere, STR("bGenerateOverlapEvents")) == enabled;
+    }
+
+    bool set_visible(U::UObject* mesh, bool visible)
+    {
+        auto* function = native_method(STR("/Script/Engine.SceneComponent:SetVisibility"), scene, 2, 2);
+        auto* value = parameter<U::FBoolProperty>(function, STR("bNewVisibility"), 0);
+        auto* propagate = parameter<U::FBoolProperty>(function, STR("bPropagateToChildren"), 1);
+        if (!value || !propagate || function->GetReturnProperty()) return false;
+        std::array<std::uint8_t, 2> args{};
+        value->SetPropertyValueInContainer(args.data(), visible);
+        propagate->SetPropertyValueInContainer(args.data(), true);
+        mesh->ProcessEvent(function, args.data());
+        return flag(mesh, STR("bVisible")) == visible;
+    }
+
+    std::optional<std::uint8_t> collision_mode(U::UObject* mesh)
+    {
+        auto* function = native_method(STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), primitive, 1, 1);
+        if (!parameter<U::FByteProperty>(function, STR("ReturnValue"), 0, true)) return {};
+        std::uint8_t result{0xff};
+        mesh->ProcessEvent(function, &result);
+        return result != 0xff ? std::optional{result} : std::nullopt;
+    }
+
+    bool set_collision(U::UObject* mesh, std::uint8_t mode)
+    {
+        auto* function = native_method(STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), primitive, 1, 1);
+        if (!parameter<U::FByteProperty>(function, STR("NewType"), 0) || function->GetReturnProperty()) return false;
+        mesh->ProcessEvent(function, &mode);
+        return collision_mode(mesh) == mode;
+    }
+
+    bool set_power(const Device& device, bool desired, bool stop_burn, bool cue)
+    {
+        const auto before = state(device);
+        if (before.lamp == Lamp::broken || (device.profile->kind == Kind::television && !flag(device.actor, STR("Working"))))
+            return desired == before.powered;
+        if (device.profile->flame())
+        {
+            if (before.powered == desired && flag(device.light, STR("bVisible")) == desired) return true;
+            auto* function = method(device, STR("SetLitUnlit"), 2, 2);
+            auto* value = parameter<U::FBoolProperty>(function, STR("Lit"), 0);
+            auto* sounds = parameter<U::FBoolProperty>(function, STR("PlaySounds"), 1);
+            if (!value || !sounds) return false;
+            if (stop_burn && before.powered && !desired)
+            {
+                auto* extinguish = method(device, STR("Extinguish"), 1, sizeof(double));
+                if (!parameter<U::FDoubleProperty>(extinguish, STR("ExtinguishChance"), 0)) return false;
+                double chance{1.0};
+                device.actor->ProcessEvent(extinguish, &chance);
+                if (!live(device.actor) || !live(device.light)) return false;
+                if (!state(device).powered && !flag(device.light, STR("bVisible"))) return true;
+            }
+            std::array<std::uint8_t, 2> args{};
+            value->SetPropertyValueInContainer(args.data(), desired);
+            sounds->SetPropertyValueInContainer(args.data(), cue);
+            device.actor->ProcessEvent(function, args.data());
+            return live(device.actor) && live(device.light) && state(device).powered == desired &&
+                flag(device.light, STR("bVisible")) == desired;
+        }
+        if (before.powered == desired) return true;
+        auto* function = method(device, STR("Toggle_Power"), 1, 1);
+        auto* value = parameter<U::FBoolProperty>(function, STR("power"), 0);
+        if (!value) return false;
+        std::uint8_t args{};
+        value->SetPropertyValueInContainer(&args, desired);
+        device.actor->ProcessEvent(function, &args);
+        return live(device.actor) && state(device).powered == desired;
+    }
+
+    struct Enrollment
+    {
+        U::FWeakObjectPtr actor, level;
+        const Profile* profile{};
+        std::string name;
+        std::optional<Power::State> published;
+    };
+
+    struct HostView
+    {
+        U::FWeakObjectPtr world, pawn, save;
+        std::vector<Enrollment> entries;
+        std::size_t next_profile{}, next_entry{};
+        Clock::time_point discover_at{}, observe_at{};
+    };
+    thread_local HostView host;
+
+    struct GuestMirror
+    {
+        U::FWeakObjectPtr actor, level, sphere;
+        bool overlap_suppressed{}, hidden{}, collision{}, retired{};
+        bool projected_break{}, glass_visible{};
+        std::uint8_t sphere_collision{};
+    };
+    struct GuestView
+    {
+        U::FWeakObjectPtr world, pawn, save;
+        std::vector<GuestMirror> entries;
+    };
+    thread_local GuestView guest;
+
+    bool matches(const Power::Seat& seat, const auto& previous)
+    {
+        return previous.world.Get() == seat.world && previous.pawn.Get() == seat.pawn &&
+            previous.save.Get() == seat.save;
+    }
+
+    void release_guest()
+    {
+        auto* world = static_cast<U::UWorld*>(guest.world.Get());
+        for (const auto& entry : guest.entries)
+        {
+            auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            auto* sphere = entry.sphere.Get();
+            if (!live(world) || !live(actor) || !visible_level(entry.level.Get(), world) ||
+                actor->GetLevel() != entry.level.Get() || flag(actor, STR("bActorIsBeingDestroyed"))) continue;
+            if (entry.retired && flag(actor, STR("bHidden")) && !actor->GetActorEnableCollision())
+            {
+                actor->SetActorHiddenInGame(entry.hidden);
+                actor->SetActorEnableCollision(entry.collision);
+            }
+            if (entry.projected_break && live(sphere) && sphere->GetOuterPrivate() == actor)
+            {
+                auto* broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
+                auto* glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
+                if (broken && broken->GetPropertyValueInContainer(actor) && glass &&
+                    !flag(glass, STR("bVisible")) && collision_mode(sphere) == 0 &&
+                    set_visible(glass, entry.glass_visible) && set_collision(sphere, entry.sphere_collision))
+                    broken->SetPropertyValueInContainer(actor, false);
+            }
+            if (entry.overlap_suppressed && live(sphere) && sphere->GetOuterPrivate() == actor &&
+                !flag(sphere, STR("bGenerateOverlapEvents"))) set_overlap(sphere, true);
+        }
+        guest = {};
+    }
+
+    GuestMirror* guest_mirror(const Power::Seat& seat, const Device& device)
+    {
+        if (!matches(seat, guest))
+        {
+            release_guest();
+            guest.world = seat.world;
+            guest.pawn = seat.pawn;
+            guest.save = seat.save;
+        }
+        std::erase_if(guest.entries, [](const auto& entry) { return !entry.actor.Get(); });
+        auto found = std::ranges::find_if(guest.entries, [&](const auto& entry) { return entry.actor.Get() == device.actor; });
+        if (found == guest.entries.end())
+        {
+            if (guest.entries.size() >= max_actors) return nullptr;
+            found = guest.entries.insert(guest.entries.end(), GuestMirror{device.actor, device.actor->GetLevel(), device.hit});
+        }
+        if (found->level.Get() != device.actor->GetLevel() || found->sphere.Get() != device.hit) return nullptr;
+        return &*found;
+    }
+
+    std::string_view project(const Power::Seat& seat, const Device& device, Power::State expected, bool cue)
+    {
+        const auto current = state(device);
+        if ((expected.lamp == Lamp::none) != (current.lamp == Lamp::none) ||
+            (expected.lamp >= Lamp::broken && expected.powered)) return "stock_switch_state_unavailable";
+        auto* mirror = device.profile->flame() ? guest_mirror(seat, device) : nullptr;
+        if (device.profile->flame() && !mirror) return "stock_switch_scope_unavailable";
+        if (expected.lamp < Lamp::broken && (current.lamp == Lamp::broken || (mirror && mirror->retired)))
+            return "stock_switch_lamp_broken";
+        if (mirror && flag(device.hit, STR("bGenerateOverlapEvents")))
+        {
+            if (!set_overlap(device.hit, false)) return "stock_switch_overlap_unverified";
+            mirror->overlap_suppressed = true;
+        }
+        if (expected.lamp < Lamp::broken)
+            return set_power(device, expected.powered, false, cue) ? std::string_view{} : "stock_switch_toggle_unverified";
+        if (mirror->retired) return {};
+        const auto original_collision = collision_mode(device.hit);
+        const auto original_visibility = flag(device.glass, STR("bVisible"));
+        if (!original_collision || !set_power(device, false, false, false) || !set_visible(device.glass, false))
+            return "stock_switch_lamp_break_unverified";
+        if (!set_collision(device.hit, 0))
+        {
+            set_visible(device.glass, original_visibility);
+            set_collision(device.hit, *original_collision);
+            return "stock_switch_lamp_break_unverified";
+        }
+        if (current.lamp == Lamp::intact)
+        {
+            mirror->projected_break = true;
+            mirror->glass_visible = original_visibility;
+            mirror->sphere_collision = *original_collision;
+            device.broken->SetPropertyValueInContainer(device.actor, true);
+        }
+        if (expected.lamp == Lamp::removed)
+        {
+            mirror->hidden = flag(device.actor, STR("bHidden"));
+            mirror->collision = device.actor->GetActorEnableCollision();
+            device.actor->SetActorHiddenInGame(true);
+            device.actor->SetActorEnableCollision(false);
+            if (!flag(device.actor, STR("bHidden")) || device.actor->GetActorEnableCollision())
+            {
+                device.actor->SetActorHiddenInGame(mirror->hidden);
+                device.actor->SetActorEnableCollision(mirror->collision);
+                return "stock_switch_lamp_removal_unverified";
+            }
+            mirror->retired = true;
+        }
+        return {};
+    }
+
+    void discover(const Power::Seat& seat, const Clock::time_point now)
+    {
+        if (now < host.discover_at) return;
+        const auto& kind = profiles[host.next_profile];
+        host.next_profile = (host.next_profile + 1) % profiles.size();
+        host.discover_at = now + (host.next_profile ? std::chrono::milliseconds{100} : std::chrono::seconds{2});
+        auto* base = find<U::UClass>(kind.type);
+        if (!base) return;
+        std::vector<U::AActor*> found;
+        U::UGameplayStatics::GetAllActorsOfClass(seat.world, base, found);
+        for (auto* actor : found)
+        {
+            if (host.entries.size() >= max_actors) break;
+            if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+                std::ranges::any_of(host.entries, [actor](const auto& entry) { return entry.actor.Get() == actor; }))
+                continue;
+            const auto* exact = profile(actor);
+            if (exact != &kind || !qualify(seat, actor, exact)) continue;
+            auto name = RC::to_utf8_string(actor->GetFullName());
+            if (actor_path(name).empty()) continue;
+            const auto previous = std::ranges::find(host.entries, name, &Enrollment::name);
+            if (previous != host.entries.end())
+                *previous = Enrollment{actor, actor->GetLevel(), exact, std::move(name), {}};
+            else
+                host.entries.push_back({actor, actor->GetLevel(), exact, std::move(name), {}});
+        }
+    }
+}
+
+namespace silverfish::native_stock_power
+{
+    std::optional<bool> capture_press(const Seat& seat, U::UObject* hit)
+    {
+        if (!seat.server || !live(hit)) return {};
+        auto* actor = hit->GetOuterPrivate();
+        const auto* kind = profile(actor);
+        if (!kind || !native_stock_door::qualified_seat(seat)) return {};
+        const auto device = qualify(seat, actor, kind);
+        if (!device || (hit != device->hit && hit != device->mesh) ||
+            !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
+        const auto current = state(*device);
+        if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
+        if (kind->flame()) return current.powered ? std::optional{false} : std::nullopt;
+        return !current.powered;
+    }
+
+    U::UObject* capture_ignition(const Seat& seat, U::UObject* actor, U::UFunction* function, const void* parameters)
+    {
+        if (!seat.server || !function || !parameters || function->GetFName() != U::FName{STR("SetOnFire")})
+            return nullptr;
+        const auto* kind = profile(actor);
+        if (!kind || !kind->flame() || !native_stock_door::qualified_seat(seat)) return nullptr;
+        const auto device = qualify(seat, actor, kind);
+        if (!device || method(*device, STR("SetOnFire"), 3, 2 * sizeof(double) + sizeof(void*)) != function)
+            return nullptr;
+        const auto current = state(*device);
+        if (current.powered || current.lamp == Lamp::broken) return nullptr;
+        auto* duration = parameter<U::FDoubleProperty>(function, STR("Durration"), 0);
+        auto* strength = parameter<U::FDoubleProperty>(function, STR("IgnitionStrength"), sizeof(double));
+        auto* instigator = parameter<U::FObjectProperty>(function, STR("Instigator"), 2 * sizeof(double));
+        if (!duration || !strength || !instigator ||
+            instigator->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/Engine.Pawn")) ||
+            instigator->GetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(parameters)) != seat.pawn)
+            return nullptr;
+        const auto seconds = duration->GetPropertyValueInContainer(parameters);
+        const auto force = strength->GetPropertyValueInContainer(parameters);
+        return std::isfinite(seconds) && seconds > 0 && std::isfinite(force) && force > 0 ? device->hit : nullptr;
+    }
+
+    U::UObject* lantern_focus(const Seat& seat, U::UObject* looked_at)
+    {
+        const auto* kind = profile(looked_at);
+        if (!seat.server || !kind || kind->kind != Kind::lantern || !native_stock_door::qualified_seat(seat)) return nullptr;
+        const auto lamp = qualify(seat, looked_at, kind);
+        return lamp && state(*lamp).powered ? lamp->mesh : nullptr;
+    }
+
+    std::optional<LocalOutcome> from_press(const Seat& seat, const native_interaction_input::ResidentPress& press)
+    {
+        if (!seat.server || !press.desired_power || press.pawn != seat.pawn || !live(press.component) ||
+            !native_stock_door::qualified_seat(seat)) return {};
+        auto* actor = press.component->GetOuterPrivate();
+        const auto device = qualify(seat, actor, profile(actor));
+        if (!device || (press.component != device->mesh && press.component != device->hit)) return {};
+        auto name = RC::to_utf8_string(actor->GetFullName());
+        if (actor_path(name).empty()) return {};
+        const auto current = state(*device);
+        if (current.lamp == Lamp::broken ||
+            !project(seat, *device, {*press.desired_power, current.lamp}, true).empty()) return {};
+        return LocalOutcome{std::move(name), state(*device)};
+    }
+
+    std::vector<LocalOutcome> observe_host(const Seat& seat)
+    {
+        if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return {};
+        const auto now = Clock::now();
+        if (matches(seat, host) && now < host.observe_at) return {};
+        if (!native_stock_door::qualified_seat(seat))
+        {
+            host = {};
+            return {};
+        }
+        if (!matches(seat, host))
+        {
+            host = {};
+            host.world = seat.world;
+            host.pawn = seat.pawn;
+            host.save = seat.save;
+        }
+        host.observe_at = now + std::chrono::milliseconds{50};
+        discover(seat, now);
+        std::vector<LocalOutcome> updates;
+        if (host.entries.empty()) return updates;
+        for (std::size_t count = 0; count < std::min(host.entries.size(), std::size_t{24}); ++count)
+        {
+            auto& entry = host.entries[host.next_entry];
+            host.next_entry = (host.next_entry + 1) % host.entries.size();
+            auto* level = entry.level.Get();
+            if (!visible_level(level, seat.world)) continue;
+            auto* actor = entry.actor.Get();
+            std::optional<State> current;
+            if (const auto device = qualify(seat, actor, entry.profile, level))
+                current = state(*device);
+            else if (entry.profile->kind == Kind::lantern && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
+                current = State{false, Lamp::removed};
+            if (current && current != entry.published)
+            {
+                updates.push_back({entry.name, *current});
+                entry.published = current;
+            }
+        }
+        return updates;
+    }
+
+    std::optional<State> read(const Seat& seat, std::string_view actor)
+    {
+        const auto device = native_stock_door::qualified_seat(seat) ? locate(seat, actor) : std::nullopt;
+        if (!device) return {};
+        const auto current = state(*device);
+        if (seat.server && matches(seat, guest))
+        {
+            const auto mirror = std::ranges::find_if(guest.entries,
+                [&](const auto& entry) { return entry.actor.Get() == device->actor; });
+            if (mirror != guest.entries.end() && mirror->retired) return State{false, Lamp::removed};
+        }
+        if (seat.server && device->light && current.lamp < Lamp::broken &&
+            flag(device->light, STR("bVisible")) != current.powered) return {};
+        return current;
+    }
+
+    Result dispatch(const Seat& seat, U::UObject* guest_pawn, U::UObject* guest_save, std::string_view actor, bool desired)
+    {
+        if (!native_stock_door::qualified_guest(seat, guest_pawn, guest_save))
+            return {{}, "stock_switch_guest_unavailable"};
+        const auto device = locate(seat, actor);
+        if (!device) return {{}, "stock_switch_unavailable"};
+        if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
+        if (!set_power(*device, desired, true, false)) return {{}, "stock_switch_toggle_unverified"};
+        return {state(*device), {}};
+    }
+
+    std::string_view apply(const Seat& seat, std::string_view actor, State expected)
+    {
+        if (!seat.server || !native_stock_door::qualified_seat(seat)) return "stock_switch_scope_unavailable";
+        const auto device = locate(seat, actor);
+        return device ? project(seat, *device, expected, false) : "stock_switch_unavailable";
+    }
+
+    void clear_scope()
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        host = {};
+        release_guest();
+    }
+}

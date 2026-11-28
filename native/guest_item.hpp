@@ -16,6 +16,7 @@ namespace RC::LuaMadeSimple
 namespace RC::Unreal
 {
     class FStructProperty;
+    class UClass;
     class UObject;
     class UWorld;
 }
@@ -110,6 +111,20 @@ namespace silverfish::native_guest_item
     // Settle the stock same-ammo reload against the authenticated detached guest inventory.
     DetachedReload reload_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::string_view guid, bool underbarrel);
+
+    struct DetachedShot
+    {
+        bool accepted{};
+        std::string_view status;
+        int before{-1}, after{-1};
+        RC::Unreal::UClass* projectile{};
+    };
+
+    RC::Unreal::UClass* stock_resident_projectile(RC::Unreal::UObject* receiver);
+    DetachedShot debit_detached_shot(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::string_view guid, int before, int after);
+    std::string_view apply_detached_shot_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        RC::Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity);
 
     struct ReloadAmmoDebit
     {

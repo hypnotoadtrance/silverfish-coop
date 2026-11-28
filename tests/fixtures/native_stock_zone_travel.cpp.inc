@@ -1,5 +1,7 @@
 // Included in the isolated stock Pause translation unit for the private travel proof.
 #include "guest_item.hpp"
+#include "guest_primary_input.hpp"
+#include "stock_power.hpp"
 #include "host_guest_save.hpp"
 #include "inventory_view.hpp"
 #include "loot_escrow.hpp"
@@ -16,6 +18,12 @@
 #include <Unreal/UAssetRegistryHelpers.hpp>
 
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+namespace silverfish::stock_power_fixture
+{
+    std::string discover_tv(const native_stock_power::Seat&);
+    std::string press(const native_stock_power::Seat&, std::string_view);
+    std::string read(const native_stock_power::Seat&, std::string_view);
+}
 namespace silverfish::stock_door_fixture
 {
     std::string_view select_stock_sidearm(RC::Unreal::UObject*);
@@ -728,6 +736,38 @@ namespace
     }
 #endif
 
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+    bool stock_power_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF");
+    }
+
+    std::string stock_power_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
+    {
+        namespace power = silverfish::stock_power_fixture;
+        auto* pawn = seat.pawn.Get();
+        const silverfish::native_stock_power::Seat live_seat{static_cast<U::UWorld*>(seat.world.Get()),
+            seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
+        if (request.action == 26) return power::discover_tv(live_seat);
+        if (request.action == 27) return power::press(live_seat, request.pawn);
+        return power::read(live_seat, request.pawn);
+    }
+
+    bool stock_primary_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF");
+    }
+
+    std::string stock_primary_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
+    {
+        auto* pawn = seat.pawn.Get();
+        auto* save = object_field(pawn, STR("Save"));
+        const auto result = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save, request.pawn);
+        if (!result.accepted) return std::string{result.message};
+        return std::format("stock-resident-shot\t{}\t{}\t{}\t{}", request.pawn, result.before, result.after, result.sequence);
+    }
+#endif
+
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
@@ -744,7 +784,11 @@ namespace
             native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
         {
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-            if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
+            if (request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled())
+                result = stock_power_fixture_run(native_scene->seat, *request);
+            else if (request->action == 29 && stock_primary_fixture_enabled() && lease->role == Role::client)
+                result = stock_primary_fixture_run(native_scene->seat, *request);
+            else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                 (request->action == 24 && stock_personal_use_fixture_enabled()))
                 result = stock_inventory_fixture_run(native_scene->seat, *request, lease->role);
             else if ((request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled()) ||
@@ -791,6 +835,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action == 22 && stock_reload_fixture_enabled();
     action_enabled |= action >= 18 && action <= 21 && stock_inventory_fixture_enabled();
     action_enabled |= (action >= 23 && action <= 25) && stock_personal_use_fixture_enabled();
+    action_enabled |= (action >= 26 && action <= 28) && stock_power_fixture_enabled();
+    action_enabled |= action == 29 && stock_primary_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

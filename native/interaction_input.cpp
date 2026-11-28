@@ -5,6 +5,7 @@
 #include "mosby_station_input.hpp"
 #include "mindcore_input.hpp"
 #include "npc_barter.hpp"
+#include "stock_power.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -245,6 +246,7 @@ namespace
         std::uint64_t sequence{};
         Clock::time_point expires{};
         Unreal::FWeakObjectPtr focus{};
+        std::optional<bool> desired_power;
     };
 
     struct ResidentInteraction
@@ -255,6 +257,7 @@ namespace
         std::array<Receipt, pending_limit> receipts{};
         std::size_t first{}, count{}, event_depth{};
         Unreal::FWeakObjectPtr event_focus;
+        std::optional<bool> event_power;
     };
 
     struct ScopedInteraction
@@ -1343,8 +1346,11 @@ namespace
             call.PreventOriginalFunctionCall();
     }
 
+    void record_resident_ignition(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
+
     void route_interaction(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters)
     {
+        record_resident_ignition(iteration, actor, function, parameters);
         intercept_critter_pickup(iteration, actor, function, parameters);
         intercept_stock_switch(iteration, actor, function, parameters);
         intercept_wire_board(iteration, actor, function, parameters);
@@ -1431,8 +1437,50 @@ namespace
         }
     }
 
+    silverfish::native_stock_power::Seat resident_power_seat(Unreal::UObject* pawn)
+    {
+        return {static_cast<Unreal::UWorld*>(resident.binding.world.Get()), resident.binding.driver.Get(),
+            resident.binding.server.Get(), resident.binding.controller.Get(), pawn, resident.save.Get()};
+    }
+
+    void record_resident_ignition(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function,
+                                  const void* parameters)
+    {
+        static const Unreal::FName ignition{STR("SetOnFire")};
+        if (!resident.binding.generation || !function || function->GetFName() != ignition ||
+            iteration.OriginalFunctionCallPrevented() || resident_sequence == max_sequence) return;
+        const auto now = Clock::now();
+        auto* pawn = resident.binding.pawn.Get();
+        if (now >= resident.binding.expires || !live_scope(resident.binding) || !standing(pawn) ||
+            !resident_visit_matches()) return;
+        auto* sphere = silverfish::native_stock_power::capture_ignition(
+            resident_power_seat(pawn), actor, function, parameters);
+        if (!sphere) return;
+        prune_resident_presses(now);
+        if (resident.count == pending_limit) return;
+        // The same stock invocation can cross both the event and bytecode hooks.
+        if (resident.count)
+        {
+            const auto& previous = resident.receipts[(resident.first + resident.count - 1) % pending_limit];
+            if (previous.focus.Get() == sphere && previous.desired_power == true) return;
+        }
+        resident.receipts[(resident.first + resident.count) % pending_limit] = {
+            ++resident_sequence, now + receipt_lifetime, sphere, true};
+        ++resident.count;
+    }
+
+    Receipt capture_resident_press(Unreal::UObject* pawn)
+    {
+        namespace power = silverfish::native_stock_power;
+        const auto seat = resident_power_seat(pawn);
+        auto focus = pressed_focus(pawn, false);
+        if (!focus.Get())
+            focus = power::lantern_focus(seat, object_field(pawn, STR("ActorBeingLookedAt")));
+        return {0, {}, focus, power::capture_press(seat, focus.Get())};
+    }
+
     void record_resident(Iteration& iteration, Unreal::UObject* pawn, const void* parameters,
-        Unreal::FWeakObjectPtr focus)
+        Unreal::FWeakObjectPtr focus, std::optional<bool> desired_power)
     {
         const auto now = Clock::now();
         if (!live(focus.Get()) || resident_sequence == max_sequence ||
@@ -1440,7 +1488,7 @@ namespace
         prune_resident_presses(now);
         if (resident.count == pending_limit) return;
         resident.receipts[(resident.first + resident.count) % pending_limit] = {
-            ++resident_sequence, now + receipt_lifetime, focus};
+            ++resident_sequence, now + receipt_lifetime, focus, desired_power};
         ++resident.count;
     }
 
@@ -1513,8 +1561,12 @@ namespace
         if (resident.binding.generation && exact_dispatch(pawn, function, resident.binding))
         {
             if (resident.event_depth++ == 0)
-                resident.event_focus = action_source_matches(resident.binding, parameters)
-                    ? pressed_focus(pawn, false) : Unreal::FWeakObjectPtr{};
+            {
+                const auto press = action_source_matches(resident.binding, parameters)
+                    ? capture_resident_press(pawn) : Receipt{};
+                resident.event_focus = press.focus;
+                resident.event_power = press.desired_power;
+            }
             return;
         }
         if (lean_trace.active) observe_lean_dispatch(iteration, pawn, function, parameters, LeanTraceStage::event_pre);
@@ -1553,8 +1605,9 @@ namespace
         {
             if (resident.event_depth && --resident.event_depth == 0)
             {
-                record_resident(iteration, pawn, parameters, resident.event_focus);
+                record_resident(iteration, pawn, parameters, resident.event_focus, resident.event_power);
                 resident.event_focus.Reset();
+                resident.event_power.reset();
             }
             return;
         }
@@ -1573,7 +1626,11 @@ namespace
         if (!available() || frame.Object() != pawn) return;
         if (resident.binding.generation && exact_dispatch(pawn, frame.Node(), resident.binding))
         {
-            if (!resident.event_depth) record_resident(iteration, pawn, frame.Locals(), pressed_focus(pawn, false));
+            if (!resident.event_depth && action_source_matches(resident.binding, frame.Locals()))
+            {
+                const auto press = capture_resident_press(pawn);
+                record_resident(iteration, pawn, frame.Locals(), press.focus, press.desired_power);
+            }
             return;
         }
         if (lean_trace.active)
@@ -3427,7 +3484,7 @@ namespace silverfish::native_interaction_input
         prune_resident_presses(now);
         if (!resident.count) return {};
         const auto& press = resident.receipts[resident.first];
-        return ResidentPress{press.sequence, pawn, press.focus.Get()};
+        return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power};
     }
 
     bool consume_resident_interaction(std::uint64_t sequence)

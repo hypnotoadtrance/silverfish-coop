@@ -84,6 +84,30 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await switches.project(bridge, connected, frame, epoch, sequence="12"), connected)
         bridge.command.assert_awaited_once_with(switches.PROJECT, actor, area, "0", "0", "0", "0", "ack=12", timeout=2)
 
+    async def test_resident_power_frames_confirm_the_exact_device_and_visit(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        lamp = f"Prop_Lantern_01_C {area}.Observitory_P:PersistentLevel.Prop_Lantern_01_C_1"
+        session, epoch, scope, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        context = "@".join((session, epoch, scope, pawn))
+        expected = {"powered": True, "angles": [0.0, 0.0, 0.0], "panel": "-", "lights": {}, "lamp": "intact"}
+        command = (nonce, switches.RESIDENT_PROJECT, area, context, "14", f"{lamp}|1|intact|6")
+        reply = (f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t8\t{pawn}\taccepted\t\n"
+                 f"{switches.TAG}\t{area}\t{lamp}\t1\t0\t0\t0\t-\t-\tintact\n")
+        parsed = switches.parse_resident_reply(reply, command)
+        frame = {"map": area, "epoch": epoch, "switches": {lamp: dict(expected, observed_at=6)}}
+        game = {"map": area, "state": "connected", "pawns": {"local": {"name": pawn}}, "sequence": 8,
+                "save_scope": scope, "native_resident_guest_status": True}
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                 bridge=SimpleNamespace(command=AsyncMock(return_value=parsed)))
+        projected = await switches.GuestView().project_resident(client, frame, sequence="14", exact_actor=lamp)
+        self.assertEqual(projected[switches.KEY], {lamp: expected})
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+        with self.assertRaisesRegex(RuntimeError, "unexpected device"):
+            switches.parse_resident_reply(reply.replace("Prop_Lantern_01_C_1", "Prop_Lantern_01_C_2"), command)
+        with self.assertRaisesRegex(RuntimeError, "different guest"):
+            switches.parse_resident_reply(reply.replace("Player_FP_C_1", "Player_FP_C_2"), command)
+
     def test_candle_variants_share_the_stock_switch_protocol(self):
         area = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
         for suffix in ("01", "02", "03"):

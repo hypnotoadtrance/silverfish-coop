@@ -3,7 +3,8 @@
 import re
 import time
 
-from . import native_stock_door, party
+from . import native_inventory_layout, native_stock_door, party
+from .content_paths import named_actor
 from .native_map_preflight import valid_campaign_package
 
 
@@ -17,6 +18,10 @@ IGNITE = TAG + "-ignite"
 REPORT = TAG + "-report"
 PROJECT = TAG + "-project"
 RELEASE_LOCAL = TAG + "-release-local"
+RESIDENT_REPORT = "native-resident-stock-switch-report"
+RESIDENT_PROJECT = "native-resident-stock-switch-project"
+RESIDENT_INPUT = b"native-resident-stock-switch-press\t"
+RESIDENT_COMMANDS = (RESIDENT_REPORT, RESIDENT_PROJECT, RELEASE_LOCAL)
 ACTIONS = (ACTION, IGNITE, REPORT)
 TARGET = "stock-switch:"
 PROP_TARGET = "stock-prop-switch:"
@@ -133,11 +138,13 @@ class GuestView:
     def __init__(self):
         self.scope = None
         self.receipts = {}
+        self.project_cursor = 0
 
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
             self.scope = area, epoch
             self.receipts.clear()
+            self.project_cursor = 0
 
     def accept(self, gameplay, frame, area, epoch, actor):
         self._visit(area, epoch)
@@ -175,6 +182,99 @@ class GuestView:
             # The wire decoder still needs the snapshot as sent for its next delta.
             gameplay[KEY] = {**frame, "switches": rows | self.receipts}
 
+    async def project_resident(self, client, frame, *, sequence=None, exact_actor=None):
+        game = client.last_game
+        visit = client.stock_interaction_scope()
+        if visit is None or not isinstance(frame, dict) or game.get("native_resident_guest_status") is not True:
+            return game
+        session, epoch, area, pawn = visit
+        save = game.get("save_scope")
+        if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
+                or not isinstance(rows := frame.get("switches"), dict) or len(rows) > 240
+                or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
+            return game
+        self._visit(area, epoch)
+        acknowledgement = sequence if isinstance(sequence, str) and sequence.isdecimal() else "-"
+        context = "@".join((session, epoch, save, pawn))
+        args = [area, context, acknowledgement]
+        size = len("\t".join(("0" * 32, RESIDENT_PROJECT, *args)).encode("utf-8")) + 1
+        local = game.get(KEY, {})
+        candidates = list(rows.items()) if exact_actor is None else [(exact_actor, rows.get(exact_actor))]
+        if not candidates:
+            return game
+        start = self.project_cursor % len(candidates) if exact_actor is None else 0
+        for index in range(len(candidates)):
+            actor, state = candidates[(start + index) % len(candidates)]
+            if (not actor_package(actor) or not isinstance(state, dict)
+                    or type(state.get("powered")) is not bool or state.get("door") or state.get("lights")
+                    or not _version(version := state.get(OBSERVED)) or not version
+                    or (sequence is None and state_payload(state) == local.get(actor))):
+                continue
+            condition = state.get("lamp", "-")
+            if condition != "-" and condition not in _LAMP_STATES:
+                continue
+            row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
+            if size + len(row) + 1 > 1536:
+                break
+            size += len(row) + 1
+            args.append(row)
+            if exact_actor is None:
+                self.project_cursor = start + index + 1
+            if len(args) == 11:
+                break
+        if len(args) == 3:
+            return game
+        reply = await client.bridge.command(RESIDENT_PROJECT, *args, timeout=2, update_status=False)
+        if client.last_game is not game or client.stock_interaction_scope() != visit:
+            return client.last_game
+        if not native_stock_door.matches_local_scope(game, reply) or reply["sequence"] < game.get("sequence", 0):
+            return game
+        return {**game, KEY: local | reply[KEY]}
+
+
+
+def parse_resident_reply(raw, fields):
+    values = [row.split("\t") for row in raw.splitlines()] if len(raw) <= 12_288 and raw.endswith("\n") else []
+    if (not values or len(values[0]) != 9 or fields[1] not in RESIDENT_COMMANDS
+            or values[0][:3] != ["native-resident-stock-switch-reply", "1", fields[0]]):
+        raise RuntimeError("The native power receipt did not match the command")
+    _, _, nonce, phase, area, sample, pawn, status, reason = values[0]
+    host = fields[1] == RESIDENT_REPORT
+    expected = "hosting" if host else "connected"
+    if (phase != expected or status not in ("accepted", "error")
+            or not valid_campaign_package(area)):
+        raise RuntimeError("The native power receipt did not match the active world")
+    if status == "error":
+        raise RuntimeError(reason or "stock_switch_unavailable")
+    sequence = parse_version(sample)
+    if not sequence or not named_actor(area, pawn, "Player_FP_C"):
+        raise RuntimeError("The native power receipt did not match the local seat")
+    if host:
+        requested = {fields[4]: (fields[5], None)}
+    elif fields[1] == RESIDENT_PROJECT and len(fields) >= 6 and fields[2] == area:
+        requested = {}
+        for value in fields[5:]:
+            actor, powered, condition, _ = value.split("|")
+            requested[actor] = powered, condition
+        if fields[3].rsplit("@", 1)[-1] != pawn:
+            raise RuntimeError("The power projection returned a different guest")
+    elif fields[1] == RELEASE_LOCAL and fields[3] == area:
+        requested = {}
+    else:
+        raise RuntimeError("The native power receipt did not match the active command")
+    observed = {}
+    for row in values[1:]:
+        if len(row) < 3 or row[0] != TAG or row[2] in observed or row[2] not in requested:
+            raise RuntimeError("The native power receipt returned an unexpected device")
+        state = parse(row, phase, area)
+        power, condition = requested[row[2]]
+        if state["powered"] is not (power == "1") or condition is not None and state.get("lamp", "-") != condition:
+            raise RuntimeError("The native power receipt did not verify the requested state")
+        observed[row[2]] = state
+    if host and observed.keys() != requested.keys():
+        raise RuntimeError("The host did not read back the requested device")
+    return {"map": area, "state": phase, "sequence": sequence, native_stock_door.LOCAL_SCOPE: pawn,
+            KEY: observed, "ack": {"id": nonce, "result": "accepted", "message": "stock switch report applied"}}
 
 def merge_readback(game, actor, row):
     updated = {**game, KEY: {**game.get(KEY, {}), actor: row}}
@@ -215,8 +315,12 @@ async def interact(host, bridge, character, requested, operation, action=ACTION)
                 raise party.RuleError("operation_id_conflict")
             return receipt["result"]
     try:
-        arguments = (actor, member["pawn"]) if power is None else (actor, member["pawn"], power)
-        snapshot = await bridge.command(action, *arguments, timeout=3)
+        if action == REPORT and getattr(host, "resident_native_host", False):
+            snapshot = await bridge.command(RESIDENT_REPORT, member["pawn"], character, actor, power,
+                                            timeout=3, update_status=False)
+        else:
+            arguments = (actor, member["pawn"]) if power is None else (actor, member["pawn"], power)
+            snapshot = await bridge.command(action, *arguments, timeout=3)
     except RuntimeError as error:
         if str(error).startswith("stock_switch_"):
             raise party.RuleError(str(error)) from error
@@ -259,7 +363,10 @@ async def apply_interaction(client, frame, actor, *, sequence=None):
     if frame is None:
         return
     game = client.last_game
-    projected = await project(client.bridge, game, frame, epoch, sequence=sequence, exact_actor=actor)
+    if game.get("native_resident_guest_status") is True:
+        projected = await client.stock_switch_view.project_resident(client, frame, sequence=sequence, exact_actor=actor)
+    else:
+        projected = await project(client.bridge, game, frame, epoch, sequence=sequence, exact_actor=actor)
     if client.last_game is game and client.zone_epoch == epoch and not client.needs_travel and not client.server_transitioning:
         client.last_game = projected
 

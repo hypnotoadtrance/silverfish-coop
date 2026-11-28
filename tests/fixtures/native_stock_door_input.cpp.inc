@@ -209,3 +209,104 @@ namespace silverfish::stock_door_fixture
         return press_stock<true>(pawn, knob, target, private_flag);
     }
 }
+
+namespace silverfish::stock_power_fixture
+{
+    namespace U = RC::Unreal;
+    namespace power = native_stock_power;
+    constexpr const char* power_proof = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF";
+
+    bool qualified(const power::Seat& seat)
+    {
+        return env_flag(power_proof) && fixture_enabled() && available() && native_stock_door::qualified_seat(seat) &&
+            standing(seat.pawn) && seat.world->GetPathName() == STR(
+                "/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P");
+    }
+
+    std::string discover_tv(const power::Seat& seat)
+    {
+        if (!qualified(seat)) return "stock_power_fixture_scope_unavailable";
+        constexpr std::array types{
+            STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_01.Prop_TV_01_C"),
+            STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_02.Prop_TV_02_C"),
+            STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_03.Prop_TV_03_C"),
+        };
+        std::string selected;
+        for (const auto* path : types)
+        {
+            auto* type = find<U::UClass>(path);
+            if (!type) continue;
+            std::vector<U::AActor*> actors;
+            U::UGameplayStatics::GetAllActorsOfClass(seat.world, type, actors);
+            for (auto* actor : actors)
+            {
+                auto* working = live(actor) ? field<U::FBoolProperty>(actor, STR("Working")) : nullptr;
+                if (!working || !working->GetPropertyValueInContainer(actor) ||
+                    actor->GetLevel() != object_field(seat.world, STR("PersistentLevel"))) continue;
+                auto name = RC::to_utf8_string(actor->GetFullName());
+                if ((selected.empty() || name < selected) && power::read(seat, name))
+                    selected = std::move(name);
+            }
+        }
+        return selected.empty() ? "stock_power_fixture_working_tv_unavailable" : selected;
+    }
+
+    std::string read(const power::Seat& seat, std::string_view name)
+    {
+        if (!qualified(seat)) return "stock_power_fixture_scope_unavailable";
+        const auto state = power::read(seat, name);
+        if (!state) return "stock_power_fixture_read_unavailable";
+        constexpr std::array lamps{"none", "intact", "broken", "removed"};
+        return std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
+            lamps.at(static_cast<std::size_t>(state->lamp));
+    }
+
+    std::string press(const power::Seat& seat, std::string_view name)
+    {
+        if (!qualified(seat) || !power::read(seat, name)) return "stock_power_fixture_scope_unavailable";
+        auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return "stock_power_fixture_actor_missing";
+        auto* box = object_field(actor, STR("Box"));
+        auto* working = field<U::FBoolProperty>(actor, STR("Working"));
+        auto* box_type = find<U::UClass>(STR("/Script/Engine.BoxComponent"));
+        if (!live(box) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != actor ||
+            (working && !working->GetPropertyValueInContainer(actor))) return "stock_power_fixture_device_unavailable";
+
+        auto* location = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        auto* result = location ? U::CastField<U::FStructProperty>(location->GetReturnProperty()) : nullptr;
+        std::array<double, 3> target{};
+        if (!result || location->GetNumParms() != 1 || location->GetParmsSize() != sizeof(target) ||
+            !location->HasAnyFunctionFlags(U::FUNC_Native) || result->GetOffset_Internal() ||
+            result->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")))
+            return "stock_power_fixture_position_unavailable";
+        box->ProcessEvent(location, target.data());
+        if (!std::ranges::all_of(target, [](double coordinate) { return std::isfinite(coordinate) && std::abs(coordinate) < 1e7; }))
+            return "stock_power_fixture_position_unavailable";
+
+        auto* pawn = static_cast<U::AActor*>(seat.pawn);
+        const auto invoke = seat.server ? stock_door_fixture::press : stock_door_fixture::press_host;
+        const auto missed = [](std::string_view message) {
+            return message == "door_fixture_guest_not_at_knob" || message == "door_fixture_stock_focus_missed_exact_knob";
+        };
+        auto outcome = invoke(pawn, box, target, power_proof);
+        if (!missed(outcome)) return std::string(outcome);
+
+        const auto original = pawn->K2_GetActorLocation();
+        const auto facing = pawn->K2_GetActorRotation();
+        // Choose a collision-safe local pose. The stock LookTrace must still
+        // select the exact box before invoking the actual Interact wrapper.
+        constexpr std::array<std::array<double, 2>, 8> sides{{
+            {130., 0.}, {0., 130.}, {-130., 0.}, {0., -130.},
+            {100., 100.}, {-100., 100.}, {-100., -100.}, {100., -100.},
+        }};
+        for (const auto& offset : sides)
+        {
+            const U::FVector candidate{target[0] + offset[0], target[1] + offset[1], target[2] + 35.};
+            if (!pawn->K2_TeleportTo(candidate, facing)) continue;
+            outcome = invoke(pawn, box, target, power_proof);
+            if (!missed(outcome)) return std::string(outcome);
+        }
+        pawn->K2_TeleportTo(original, facing);
+        return std::string(outcome);
+    }
+}

@@ -30,6 +30,7 @@ _RETRYABLE = {
     "native_inventory_layout_owner", "native_inventory_layout_reply_unavailable",
     "native_guest_save_scope_changed",
     "native_personal_consumable_host_unavailable", "native_personal_consumable_reply_unavailable",
+    "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
 }
 
 

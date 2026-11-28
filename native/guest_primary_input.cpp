@@ -1,6 +1,8 @@
 #include "guest_primary_input.hpp"
+#include "campaign_npc.hpp"
 #include "host_dig.hpp"
 #include "guest_item.hpp"
+#include "guest_join.hpp"
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
 
@@ -13,6 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1458,6 +1464,355 @@ namespace
             return result(lua, false, "mutation_unverified_stock_host_camera_equip");
         return result(lua, true, "stock_camera_equipped");
     }
+
+    enum class ShotCall { event, internal, script };
+
+    constexpr auto stock_fire_path = STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C:FireWeapon");
+    constexpr auto stock_impact_path =
+        STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C:CalcDmg");
+    constexpr auto flight_window = std::chrono::seconds(3);
+    constexpr std::size_t resident_shot_limit = 64;
+    using ShotVector = silverfish::native_guest_item::ShotVector;
+
+    struct ResidentImpact
+    {
+        std::string actor;
+        ShotVector point, velocity;
+    };
+
+    struct StockShot
+    {
+        U::FWeakObjectPtr receiver, projectile_class, projectile;
+        U::UFunction* fire{};
+        const U::FFrame* frame{};
+        ShotCall call{};
+        Guid guid{};
+        int before{}, births{}, depth{};
+        bool owned{};
+        Clock::time_point expires;
+        std::optional<ResidentImpact> impact;
+    };
+
+    struct PendingImpact
+    {
+        U::FWeakObjectPtr projectile;
+        Guid guid;
+        std::uint64_t shot;
+        Clock::time_point expires;
+    };
+
+    struct ShotRecord
+    {
+        std::uint64_t sequence;
+        std::string body;
+        bool contact;
+    };
+
+    struct ResidentShotScope
+    {
+        LocalPlayer seat;
+        U::FWeakObjectPtr save;
+        std::string session, visit, map, scope;
+        std::optional<StockShot> active;
+        std::deque<PendingImpact> impacts;
+        std::deque<ShotRecord> records;
+    };
+
+    thread_local ResidentShotScope resident_shots;
+    thread_local std::uint64_t resident_shot_sequence{};
+    std::array resident_shot_hooks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID,
+        Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
+    bool resident_shot_hooks_ready{};
+
+    bool current_resident_shooter()
+    {
+        const auto& current = resident_shots;
+        auto* world = static_cast<U::UWorld*>(current.seat.world.Get());
+        auto* save = current.save.Get();
+        return world && live(save) && silverfish::native_guest_join::ordinary_visit_matches(
+                world, current.session, current.visit, current.map, current.scope) && current_player(current.seat) &&
+            object_field(current.seat.pawn.Get(), STR("Save")) == save &&
+            object_field(current.seat.instance.Get(), STR("SaveSlot_Ref")) == save;
+    }
+
+    struct StockMagazineRow
+    {
+        Guid guid;
+        U::FIntProperty* ammo;
+        void* row;
+    };
+
+    std::optional<StockMagazineRow> stock_local_magazine(U::UObject* receiver)
+    {
+        auto* pawn = resident_shots.seat.pawn.Get();
+        auto* save = resident_shots.save.Get();
+        if (!live(receiver) || object_field(pawn, STR("EquipedItem")) != receiver ||
+            static_cast<U::AActor*>(receiver)->GetWorld() != resident_shots.seat.world.Get() ||
+            object_field(receiver, STR("Owner")) != pawn || object_field(receiver, STR("Instigator")) != pawn) return {};
+
+        ItemRow schema;
+        auto* selected = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+        if (!selected || !schema.bind() || !schema.ammo) return {};
+        auto* rows = schema.array(save, STR("PlayerEquipment"));
+        if (!rows) return {};
+        U::FScriptArrayHelper equipment(rows, rows->ContainerPtrToValuePtr<void>(save));
+        const auto index = selected->GetPropertyValueInContainer(save);
+        if (index < 0 || index >= equipment.Num() || equipment.Num() > 4096) return {};
+        auto* row = equipment.GetRawPtr(index);
+        if (schema.row_class(row) != receiver->GetClassPrivate()) return {};
+        const auto guid = schema.identity(row);
+        if (guid == Guid{}) return {};
+        return StockMagazineRow{guid, schema.ammo, row};
+    }
+
+    std::string shot_guid(const Guid& guid)
+    {
+        return std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]);
+    }
+
+    void queue_resident_impact(std::uint64_t shot, const Guid& guid, const ResidentImpact& impact)
+    {
+        if (resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return;
+        const auto& p = impact.point;
+        const auto& v = impact.velocity;
+        auto body = std::format("{}|{}|{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f}",
+            shot, shot_guid(guid), impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
+        resident_shots.records.push_back({++resident_shot_sequence, std::move(body), true});
+    }
+
+    std::optional<ShotVector> read_stock_vector(U::FStructProperty* field, const void* value, const U::TCHAR* type)
+    {
+        if (!field || field->GetSize() != sizeof(ShotVector) || field->GetStruct().Get() != find<U::UScriptStruct>(type))
+            return {};
+        ShotVector vector{};
+        std::memcpy(vector.data(), field->ContainerPtrToValuePtr<void>(value), sizeof(vector));
+        return std::ranges::all_of(vector, [](double axis) {
+            return std::isfinite(axis) && std::abs(axis) <= 2'000'000.0;
+        }) ? std::optional{vector} : std::nullopt;
+    }
+
+    bool placed_enemy(U::UObject* target)
+    {
+        if (!live(target) || !target->HasAnyFlags(U::RF_WasLoaded)) return false;
+        constexpr std::array roots{STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"),
+            STR("/Game/Classes/NPCs/NPC_Drones/NPC_Drone.NPC_Drone_C"),
+            STR("/Game/Classes/NPCs/NPC_Assets/Turret_Master_BP.Turret_Master_BP_C")};
+        for (const U::UStruct* type = target->GetClassPrivate(); type; type = type->GetSuperStruct())
+        {
+            const auto path = type->GetPathName();
+            if (std::ranges::any_of(roots, [&](const auto* root) { return path == root; })) return true;
+        }
+        return false;
+    }
+
+    std::optional<ResidentImpact> read_resident_impact(U::UObject* projectile, U::UFunction* function, const void* arguments)
+    {
+        auto* pawn = resident_shots.seat.pawn.Get();
+        if (!arguments || !live(projectile) || function != find<U::UFunction>(stock_impact_path) ||
+            projectile->GetFunctionByNameInChain(function->GetFName()) != function ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || function->GetNumParms() != 1 ||
+            function->GetReturnProperty() || object_field(projectile, STR("Owner")) != pawn ||
+            object_field(projectile, STR("Instigator")) != pawn || !current_resident_shooter()) return {};
+
+        auto* hit = input<U::FStructProperty>(function, STR("Hit"), 0);
+        auto* type = hit ? hit->GetStruct().Get() : nullptr;
+        if (!type || type != find<U::UScriptStruct>(STR("/Script/Engine.HitResult")) ||
+            function->GetParmsSize() != hit->GetSize()) return {};
+        const auto* data = hit->ContainerPtrToValuePtr<void>(arguments);
+        auto* component_field = field<U::FWeakObjectProperty>(type, STR("Component"));
+        auto* component = component_field ? component_field->GetPropertyValueInContainer(data).Get() : nullptr;
+        auto* target = live(component) ? U::Cast<U::AActor>(component->GetOuterPrivate()) : nullptr;
+        auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
+        if (!target || !placed_enemy(target) || !alive || !alive->GetPropertyValueInContainer(target) ||
+            !silverfish::campaign_npc::is_actor_in_visible_world(target, static_cast<U::UWorld*>(resident_shots.seat.world.Get())))
+            return {};
+
+        auto actor = silverfish::native_guest_item::shared_contact_identity(target);
+        const auto point = read_stock_vector(field<U::FStructProperty>(type, STR("ImpactPoint")), data,
+            STR("/Script/Engine.Vector_NetQuantize"));
+        const auto velocity = read_stock_vector(field<U::FStructProperty>(projectile, STR("Velocity")), projectile,
+            STR("/Script/CoreUObject.Vector"));
+        if (actor.empty() || !point || !velocity ||
+            std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
+        return ResidentImpact{std::move(actor), *point, *velocity};
+    }
+
+    void capture_resident_contact(U::UObject* projectile, U::UFunction* function, const void* arguments)
+    {
+        if (auto& shot = resident_shots.active; shot && shot->projectile.Get() == projectile)
+        {
+            if (!shot->impact) shot->impact = read_resident_impact(projectile, function, arguments);
+            return;
+        }
+        auto& impacts = resident_shots.impacts;
+        const auto now = Clock::now();
+        const auto shot = std::ranges::find_if(impacts, [projectile, now](const PendingImpact& candidate) {
+            return candidate.expires > now && candidate.projectile.Get() == projectile;
+        });
+        if (shot == impacts.end()) return;
+        if (const auto impact = read_resident_impact(projectile, function, arguments))
+        {
+            queue_resident_impact(shot->shot, shot->guid, *impact);
+            impacts.erase(shot);
+        }
+    }
+
+    void resident_shot_pre(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* arguments,
+        ShotCall source, const U::FFrame* frame = nullptr)
+    {
+        if (!receiver || !function || resident_shots.session.empty() || !U::IsInGameThreadRaw()) return;
+        static const U::FName fire_name{STR("FireWeapon")}, impact_name{STR("CalcDmg")};
+        const auto name = function->GetFName();
+        if (name == impact_name)
+        {
+            if (!call.OriginalFunctionCallPrevented()) capture_resident_contact(receiver, function, arguments);
+            return;
+        }
+        if (name != fire_name) return;
+        if (auto& active = resident_shots.active; active)
+        {
+            if (active->call == source && active->frame == frame && active->fire == function &&
+                active->receiver.Get() == receiver) ++active->depth;
+            return;
+        }
+        if (call.OriginalFunctionCallPrevented() || resident_shots.records.size() >= resident_shot_limit ||
+            resident_shot_sequence == max_sequence ||
+            object_field(resident_shots.seat.pawn.Get(), STR("EquipedItem")) != receiver || !current_resident_shooter() ||
+            function != find<U::UFunction>(stock_fire_path) || receiver->GetFunctionByNameInChain(name) != function ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || function->GetNumParms() ||
+            function->GetParmsSize() || function->GetReturnProperty()) return;
+
+        const auto saved = stock_local_magazine(receiver);
+        auto* ammo = field<U::FIntProperty>(receiver, STR("Ammo"));
+        if (!saved || !ammo) return;
+        const auto before = ammo->GetPropertyValueInContainer(receiver);
+        if (before < 1 || before > 4096 || saved->ammo->GetPropertyValueInContainer(saved->row) != before) return;
+        auto* projectile = silverfish::native_guest_item::stock_resident_projectile(receiver);
+        if (!projectile) return;
+
+        StockShot active;
+        active.call = source;
+        active.frame = frame;
+        active.fire = function;
+        active.receiver = receiver;
+        active.projectile_class = projectile;
+        active.guid = saved->guid;
+        active.before = before;
+        active.expires = Clock::now() + flight_window;
+        resident_shots.active.emplace(std::move(active));
+    }
+
+    void resident_shot_birth(Iteration&, U::AActor* actor)
+    {
+        auto& active = resident_shots.active;
+        if (!active || !actor || !U::IsInGameThreadRaw() || actor->GetClassPrivate() != active->projectile_class.Get() ||
+            actor->GetWorld() != resident_shots.seat.world.Get()) return;
+        auto* pawn = resident_shots.seat.pawn.Get();
+        auto* owner = object_field(actor, STR("Owner"));
+        auto* instigator = object_field(actor, STR("Instigator"));
+        if (!pawn || (owner != pawn && instigator != pawn)) return;
+
+        if (++active->births == 1)
+        {
+            auto* role = field<U::FByteProperty>(actor, STR("Role"));
+            active->owned = owner == pawn && instigator == pawn && role && role->GetPropertyValueInContainer(actor) == 3;
+            active->projectile = actor;
+        }
+    }
+
+    void resident_shot_post(Iteration& call, U::UObject* receiver, U::UFunction* function, ShotCall source,
+        const U::FFrame* frame = nullptr)
+    {
+        auto& active = resident_shots.active;
+        if (!active || active->fire != function || active->call != source || active->frame != frame ||
+            !U::IsInGameThreadRaw() || active->receiver.Get() != receiver) return;
+        if (active->depth > 0)
+        {
+            --active->depth;
+            return;
+        }
+        auto shot = std::move(*active);
+        active.reset();
+        if (call.OriginalFunctionCallPrevented() || shot.births != 1 || !shot.owned || !current_resident_shooter() ||
+            resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return;
+
+        const auto saved = stock_local_magazine(receiver);
+        const auto after = shot.before - 1;
+        auto* ammo = field<U::FIntProperty>(receiver, STR("Ammo"));
+        if (!saved || saved->guid != shot.guid || !ammo || ammo->GetPropertyValueInContainer(receiver) != after) return;
+        const auto stored = saved->ammo->GetPropertyValueInContainer(saved->row);
+        if (stored != shot.before && stored != after) return;
+        if (stored == shot.before)
+        {
+            // A stock weapon can debit the live actor before mirroring its inventory row.
+            saved->ammo->SetPropertyValueInContainer(saved->row, after);
+            if (saved->ammo->GetPropertyValueInContainer(saved->row) != after) return;
+        }
+
+        const auto serial = ++resident_shot_sequence;
+        resident_shots.records.push_back({serial, std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after), false});
+        if (shot.impact)
+        {
+            queue_resident_impact(serial, shot.guid, *shot.impact);
+            return;
+        }
+        if (shot.projectile.Get())
+        {
+            auto& impacts = resident_shots.impacts;
+            if (impacts.size() == resident_shot_limit) impacts.pop_front();
+            impacts.push_back({shot.projectile, shot.guid, serial, shot.expires});
+        }
+    }
+
+    void install_resident_shot_hooks()
+    {
+        if (resident_shot_hooks_ready || !env("SILVERFISH_COOP_RESIDENT_TITLE") || !env("SILVERFISH_COOP_NATIVE_ZONE"))
+            return;
+        resident_shot_hooks[0] = Hook::RegisterProcessEventPreCallback(
+            [](Iteration& call, U::UObject* receiver, U::UFunction* function, void* arguments) {
+                resident_shot_pre(call, receiver, function, arguments, ShotCall::event);
+            }, {false, false, owner, STR("Observe stock resident firearm calls")});
+        resident_shot_hooks[1] = Hook::RegisterProcessEventPostCallback(
+            [](Iteration& call, U::UObject* receiver, U::UFunction* function, void*) {
+                resident_shot_post(call, receiver, function, ShotCall::event);
+            }, {false, false, owner, STR("Read completed resident firearm calls")});
+        const auto script_pre = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
+            if (!resident_shots.session.empty() && frame.Object() == receiver)
+                resident_shot_pre(call, receiver, frame.Node(), frame.Locals(), source, &frame);
+        };
+        const auto script_post = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
+            if (resident_shots.active) resident_shot_post(call, receiver, frame.Node(), source, &frame);
+        };
+        resident_shot_hooks[2] = Hook::RegisterProcessInternalPreCallback(
+            [script_pre](Iteration& call, U::UObject* receiver, U::FFrame& frame, void*) {
+                script_pre(call, receiver, frame, ShotCall::internal);
+            }, {false, false, owner, STR("Observe reflected resident firearm calls")});
+        resident_shot_hooks[3] = Hook::RegisterProcessInternalPostCallback(
+            [script_post](Iteration& call, U::UObject* receiver, U::FFrame& frame, void*) {
+                script_post(call, receiver, frame, ShotCall::internal);
+            }, {false, false, owner, STR("Read reflected resident firearm results")});
+        resident_shot_hooks[4] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
+            [script_pre](Iteration& call, U::UObject* receiver, U::FFrame& frame, void*) {
+                script_pre(call, receiver, frame, ShotCall::script);
+            }, {false, false, owner, STR("Observe stock Blueprint firing and impact")});
+        resident_shot_hooks[5] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
+            [script_post](Iteration& call, U::UObject* receiver, U::FFrame& frame, void*) {
+                script_post(call, receiver, frame, ShotCall::script);
+            }, {false, false, owner, STR("Verify Blueprint firing spent one round")});
+        resident_shot_hooks[6] = Hook::RegisterBeginPlayPreCallback(
+            resident_shot_birth, {false, false, owner, STR("Identify the exact resident shot projectile")});
+        resident_shot_hooks_ready = std::ranges::all_of(resident_shot_hooks, [](auto id) { return id != Hook::ERROR_ID; });
+    }
+
+    void uninstall_resident_shot_hooks()
+    {
+        resident_shot_hooks_ready = false;
+        for (auto& id : resident_shot_hooks)
+        {
+            if (id != Hook::ERROR_ID) Hook::UnregisterCallback(id);
+            id = Hook::ERROR_ID;
+        }
+    }
 }
 
 namespace silverfish::native_guest_primary_input
@@ -1495,8 +1850,164 @@ namespace silverfish::native_guest_primary_input
         return true;
     }
 
+    std::optional<ResidentShot> observe_resident_shot(const session_observation::Snapshot& snapshot, U::UObject* save)
+    {
+        if (!U::IsInGameThreadRaw() || !resident_shot_hooks_ready) return {};
+        const auto visit = native_guest_join::ordinary_visit(snapshot);
+        if (!visit || visit->save != save || !native_guest_item::inventory_bootstrap_ready(save))
+        {
+            retire_resident_shots();
+            return {};
+        }
+        auto& current = resident_shots;
+        auto* pawn = snapshot.pawns.front().actor;
+        if (current.seat.world.Get() != snapshot.world || current.seat.controller.Get() != snapshot.controller ||
+            current.seat.driver.Get() != snapshot.driver || current.seat.server.Get() != snapshot.server_connection ||
+            current.seat.pawn.Get() != pawn || current.save.Get() != save || current.session != visit->session ||
+            current.visit != visit->visit || current.map != visit->map || current.scope != visit->scope)
+        {
+            current = {};
+            current.seat.world = snapshot.world;
+            current.seat.controller = snapshot.controller;
+            current.seat.pawn = pawn;
+            current.seat.local = object_field(snapshot.controller, STR("Player"));
+            current.seat.instance = object_field(snapshot.world, STR("OwningGameInstance"));
+            current.seat.driver = snapshot.driver;
+            current.seat.server = snapshot.server_connection;
+            current.save = save;
+            current.session = visit->session;
+            current.visit = visit->visit;
+            current.map = visit->map;
+            current.scope = visit->scope;
+        }
+
+        const auto now = Clock::now();
+        if (current.active && current.active->expires <= now) current.active.reset();
+        std::erase_if(current.impacts, [now](const PendingImpact& shot) {
+            return now >= shot.expires || !shot.projectile.Get();
+        });
+        if (current.records.empty()) return {};
+        const auto& first = current.records.front();
+        return ResidentShot{first.sequence, first.body, first.contact};
+    }
+
+    void consume_resident_shot(std::uint64_t sequence)
+    {
+        if (U::IsInGameThreadRaw() && !resident_shots.records.empty() &&
+            resident_shots.records.front().sequence == sequence) resident_shots.records.pop_front();
+    }
+
+    void retire_resident_shots()
+    {
+        if (U::IsInGameThreadRaw() && !resident_shots.session.empty()) resident_shots = {};
+    }
+
+    ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid)
+    {
+        if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") ||
+            !U::IsInGameThreadRaw() || !resident_shot_hooks_ready || !pawn || !save ||
+            resident_shots.seat.pawn.Get() != pawn || resident_shots.save.Get() != save || !current_resident_shooter())
+            return {false, "native_resident_shot_fixture_scope_unavailable"};
+        if (resident_shots.active || resident_shots.records.size() >= resident_shot_limit ||
+            resident_shot_sequence >= max_sequence - 1 || !can_act(resident_shots.seat))
+            return {false, "native_resident_shot_fixture_input_busy"};
+
+        auto* receiver = object_field(pawn, STR("EquipedItem"));
+        const auto magazine = stock_local_magazine(receiver);
+        auto* ammo = field<U::FIntProperty>(receiver, STR("Ammo"));
+        const auto before = ammo ? ammo->GetPropertyValueInContainer(receiver) : -1;
+        Guid expected{};
+        if (!parse_guid(guid, expected) || !magazine || magazine->guid != expected || before < 1 ||
+            magazine->ammo->GetPropertyValueInContainer(magazine->row) != before ||
+            !native_guest_item::stock_resident_projectile(receiver))
+            return {false, "native_resident_shot_fixture_loaded_item_required", before};
+
+        auto* action = find<U::UObject>(action_path);
+        auto* action_type = find<U::UClass>(STR("/Script/EnhancedInput.InputAction"));
+        if (!live(action) || !action_type || action->GetClassPrivate() != action_type)
+            return {false, "native_resident_shot_fixture_action_unavailable", before};
+        const auto started = bind_wrapper(pawn->GetClassPrivate(), action, started_path, 2);
+        const auto completed = bind_wrapper(pawn->GetClassPrivate(), action, completed_path, 16);
+        ValueFactory factory;
+        if (!started.function.Get() || !completed.function.Get() ||
+            started.value->GetStruct().Get() != completed.value->GetStruct().Get() ||
+            !factory.bind(action, started.value->GetStruct().Get()))
+            return {false, "native_resident_shot_fixture_wrapper_unavailable", before};
+
+        namespace camera_pose = silverfish::native_guest_melee;
+        struct FixtureCamera
+        {
+            U::FWeakObjectPtr camera;
+            camera_pose::StockCameraPose previous;
+            bool changed{};
+
+            bool restore()
+            {
+                if (!changed) return true;
+                changed = false;
+                return camera_pose::restore_stock_camera_pose(camera.Get(), previous);
+            }
+
+            ~FixtureCamera() { restore(); }
+        };
+        auto* camera = object_field(pawn, STR("Camera"));
+        auto* camera_class = find<U::UClass>(STR("/Script/Engine.CameraComponent"));
+        auto* controller = resident_shots.seat.controller.Get();
+        auto* sight = field<U::FDoubleProperty>(pawn, STR("SightRange"));
+        const double range = sight ? sight->GetPropertyValueInContainer(pawn) : 0.0;
+        if (!live(camera) || !camera_class || !camera->IsA(camera_class) || camera->GetOuterPrivate() != pawn ||
+            !std::isfinite(range) || range < 100.0)
+            return {false, "native_resident_shot_fixture_camera_unavailable", before};
+
+        FixtureCamera aim{U::FWeakObjectPtr(camera)};
+        bool clear = false;
+        for (double yaw : {0.0, 90.0, 180.0, 270.0})
+        {
+            const camera_pose::StockCameraPose sky{{80.0, yaw, 0.0}, {}};
+            if (!camera_pose::apply_stock_camera_pose(camera, controller, sky, aim.previous))
+                return {false, "native_resident_shot_fixture_camera_unavailable", before};
+            aim.changed = true;
+            const auto view = native_guest_item::capture_shot_view(pawn, receiver);
+            if (view.eye && view.target && view.muzzle && !view.contact && view.direction[2] > 0.9)
+            {
+                const auto& from = *view.eye;
+                const auto& to = *view.target;
+                const auto& direction = view.direction;
+                // No obstruction shortened the stock camera trace.
+                clear = std::hypot(to[0] - from[0] - range * direction[0],
+                    to[1] - from[1] - range * direction[1], to[2] - from[2] - range * direction[2]) < 1.0;
+            }
+            if (clear) break;
+            if (!aim.restore()) return {false, "native_resident_shot_fixture_camera_restore", before};
+        }
+        if (!clear) return {false, "native_resident_shot_fixture_clear_sky_required", before};
+
+        const U::FWeakObjectPtr shot_receiver(receiver);
+        const auto previous_sequence = resident_shot_sequence;
+        factory.dispatch(pawn, action, started, true);
+        if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())
+            factory.dispatch(pawn, action, completed, false);
+        const bool camera_restored = aim.restore();
+        if (resident_shots.seat.pawn.Get() != pawn || !current_resident_shooter() || !camera_restored)
+            return {false, "native_resident_shot_fixture_scope_changed", before};
+
+        auto* live_receiver = shot_receiver.Get();
+        const auto updated = stock_local_magazine(live_receiver);
+        const auto after = updated && updated->guid == expected ? ammo->GetPropertyValueInContainer(live_receiver) : -1;
+        if (updated && after == before - 1 && updated->ammo->GetPropertyValueInContainer(updated->row) == after &&
+            resident_shot_sequence == previous_sequence + 1 && !resident_shots.records.empty())
+        {
+            const auto& receipt = resident_shots.records.back();
+            if (!receipt.contact && receipt.sequence == resident_shot_sequence &&
+                receipt.body == std::format("{}|{}|{}", guid, before, after))
+                return {true, "stock resident primary input fired", before, after, receipt.sequence};
+        }
+        return {false, "native_resident_shot_fixture_debit_unverified", before, after};
+    }
+
     void install_hooks()
     {
+        install_resident_shot_hooks();
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
         callbacks[0] = Hook::RegisterProcessEventPreCallback(
             intercept, {false, false, owner, STR("Route stock guest primary input")});
@@ -1518,6 +2029,7 @@ namespace silverfish::native_guest_primary_input
         installed.store(false, std::memory_order_release);
         protect_host_camera.store(false, std::memory_order_release);
         clear_scope();
+        uninstall_resident_shot_hooks();
         for (auto& callback : callbacks)
         {
             if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);
@@ -1575,6 +2087,7 @@ namespace silverfish::native_guest_primary_input
     {
         generation.fetch_add(1, std::memory_order_acq_rel);
         if (!U::IsInGameThreadRaw()) return;
+        retire_resident_shots();
         if (press.local_melee)
             silverfish::native_guest_melee::present_local_input(press.seat.pawn.Get(), press.seat.held.Get(), false);
         scope = {};

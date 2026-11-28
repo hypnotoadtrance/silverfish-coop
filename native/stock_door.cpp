@@ -502,6 +502,16 @@ namespace
 
 namespace silverfish::native_stock_door
 {
+    bool qualified_seat(const Seat& seat)
+    {
+        return own_seat(seat);
+    }
+
+    bool qualified_guest(const Seat& seat, U::UObject* pawn, U::UObject* detached_save)
+    {
+        return !seat.server && own_seat(seat) && remote_member(seat, pawn, detached_save);
+    }
+
     std::vector<LocalOutcome> observe_host(const Seat& seat)
     {
         if (!U::IsInGameThreadRaw()) return {};
