@@ -258,7 +258,12 @@ void silverfish::native_title_startup::install_hooks()
                 iteration.PreventOriginalFunctionCall();
                 (void)iteration.TrySetReturnValue(false);
             }
-            else native_title_menu::clear();
+            else
+            {
+                const std::wstring_view destination{*url.Map};
+                native_title_menu::travel(!listen && url.Host.IsEmpty() &&
+                    (destination == L"/Game/Classes/Maps/MainMenu_P" || destination == L"MainMenu_P"));
+            }
         },
         {false, true, mod_name, STR("Retire native startup title before travel")});
     if (travel_hook == Hooks::ERROR_ID) return;

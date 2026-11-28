@@ -34,6 +34,7 @@ namespace silverfish::native_title_surface
 
         bool render(const native_title_entry::Input& input, const Page& page);
         bool render_stock_back(const native_title_entry::Input& input);
+        std::string_view last_failure() const noexcept { return failure; }
         void clear();
         bool mounted(const native_title_entry::Input& input) const;
         bool reflow(const native_title_entry::Input& input);
@@ -48,5 +49,6 @@ namespace silverfish::native_title_surface
     private:
         struct State;
         std::unique_ptr<State> active;
+        std::string_view failure;
     };
 }

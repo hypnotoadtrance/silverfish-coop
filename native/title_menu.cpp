@@ -8,6 +8,8 @@
 #include <chrono>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <LuaType/LuaAActor.hpp>
+#include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/FFrame.hpp>
@@ -28,8 +30,8 @@ namespace
     using Clock = std::chrono::steady_clock;
     using Lua = RC::LuaMadeSimple::Lua;
 
-    enum class Page { modes, singleplayer, multiplayer, handoff, scripted };
-    constexpr std::array page_names{"modes", "singleplayer", "multiplayer", "handoff", "scripted"};
+    enum class Page { modes, singleplayer, multiplayer, handoff, scripted, unavailable };
+    constexpr std::array page_names{"modes", "singleplayer", "multiplayer", "handoff", "scripted", "unavailable"};
     constexpr std::array mode_buttons{
         surface::Choice{"singleplayer", "Singleplayer"}, surface::Choice{"multiplayer", "Multiplayer"},
         surface::Choice{"quit", "Quit"}
@@ -55,6 +57,16 @@ namespace
     bool belongs_to(const title::Input& input)
     {
         return world.Get() == input.world && controller.Get() == input.controller && stock_menu.Get();
+    }
+
+    void reset()
+    {
+        view.clear();
+        world = controller = stock_menu = U::FWeakObjectPtr{};
+        offer = 0;
+        route.clear();
+        page = Page::modes;
+        next_probe = {};
     }
 
     bool render(const title::Input& input, Page next, std::string_view focus = {})
@@ -83,6 +95,7 @@ namespace
         }
         case Page::handoff:
         case Page::scripted:
+        case Page::unavailable:
             break;
         }
         if (ok) page = next;
@@ -95,12 +108,12 @@ namespace
         if (rendering || belongs_to(input) || silverfish::native_save_scope::active()) return;
         const auto stock = title::observe(input);
         if (!stock || !stock->ready()) return;
-        menu::clear();
-        if (!render(input, Page::modes)) return;
+        reset();
         world = input.world;
         controller = input.controller;
         stock_menu = stock->menu;
         awaiting_title = false;
+        if (!render(input, Page::modes)) page = Page::unavailable;
     }
 
     void on_event(U::UObject* object, U::UFunction* function)
@@ -108,7 +121,8 @@ namespace
         if (rendering || !object || !function || !U::IsInGameThreadRaw()) return;
         if (world.Get())
         {
-            (void)view.capture_press(object, function);
+            if (page != Page::scripted && page != Page::unavailable)
+                (void)view.capture_press(object, function);
             return;
         }
         if (!awaiting_title || !U::UnrealInitializer::ShouldUseHashTables()) return;
@@ -124,6 +138,15 @@ namespace
         if (offer == next) return true;
         const auto previous = offer;
         offer = next;
+        if (page == Page::handoff)
+        {
+            for (std::size_t i = 0; i < multiplayer_buttons.size(); ++i)
+                if (route == multiplayer_buttons[i].key && !(offer & (1u << i)))
+                {
+                    route.clear();
+                    return render(input, Page::multiplayer);
+                }
+        }
         if (page != Page::multiplayer || render(input, page)) return true;
         offer = previous;
         return false;
@@ -154,21 +177,23 @@ namespace
         return false;
     }
 
-    std::optional<title::Input> script_input(lua_State* state, int arguments)
+    std::optional<title::Input> script_input(const Lua& lua, int arguments)
     {
-        if (!U::IsInGameThreadRaw() || lua_gettop(state) != arguments || !lua_isinteger(state, 1)
-            || !lua_isinteger(state, 2) || !world.Get() || !controller.Get() || !stock_menu.Get()
-            || static_cast<std::uintptr_t>(lua_tointeger(state, 1)) != reinterpret_cast<std::uintptr_t>(world.Get())
-            || static_cast<std::uintptr_t>(lua_tointeger(state, 2)) != reinterpret_cast<std::uintptr_t>(controller.Get()))
+        auto* state = lua.get_lua_state();
+        if ((script_hook == H::ERROR_ID && event_hook == H::ERROR_ID) || !U::IsInGameThreadRaw() ||
+            lua_gettop(state) != arguments || !luaL_testudata(state, 1, "UWorld") || !luaL_testudata(state, 2, "AActor"))
             return {};
-        return title::Input{static_cast<U::UWorld*>(world.Get()), controller.Get(), title::Phase::ready};
+        const title::Input input{lua.get_userdata<RC::LuaType::UWorld>(1, true).get_remote_cpp_object(),
+            lua.get_userdata<RC::LuaType::AActor>(2, true).get_remote_cpp_object(), title::Phase::ready};
+        if (!belongs_to(input) && awaiting_title) mount(input);
+        return belongs_to(input) ? std::optional{input} : std::nullopt;
     }
 
     int lua_offer(const Lua& lua)
     {
         auto* state = lua.get_lua_state();
-        const auto input = script_input(state, 3);
-        if (!input || page == Page::scripted || !lua_isinteger(state, 3)) return 0;
+        const auto input = script_input(lua, 3);
+        if (!input || page == Page::scripted || page == Page::unavailable || !lua_isinteger(state, 3)) return 0;
         const auto bits = lua_tointeger(state, 3);
         if (bits < 0 || bits > (can_host | can_join | public_steam)
             || ((bits & public_steam) && !(bits & can_join))) return 0;
@@ -179,17 +204,16 @@ namespace
 
     int lua_take_route(const Lua& lua)
     {
-        const auto input = script_input(lua.get_lua_state(), 2);
+        const auto input = script_input(lua, 2);
         if (!input || page != Page::handoff || route.empty()) return 0;
         lua.set_string(route);
-        route.clear();
         return 1;
     }
 
     int lua_to_script(const Lua& lua)
     {
         auto* state = lua.get_lua_state();
-        const auto input = script_input(state, 2);
+        const auto input = script_input(lua, 2);
         const auto stock = input ? title::observe(*input) : std::nullopt;
         if (!stock || !stock->ready() || stock->menu != stock_menu.Get() || page == Page::scripted) return 0;
         route.clear();
@@ -224,16 +248,11 @@ void menu::uninstall_hooks()
     script_hook = event_hook = H::ERROR_ID;
 }
 
-void menu::clear()
+void menu::travel(bool entering_title)
 {
     if (rendering) return;
-    view.clear();
-    world = controller = stock_menu = U::FWeakObjectPtr{};
-    offer = 0;
-    route.clear();
-    page = Page::modes;
-    next_probe = {};
-    awaiting_title = true;
+    reset();
+    awaiting_title = entering_title;
 }
 
 void menu::tick(U::UEngine* engine)
@@ -242,17 +261,18 @@ void menu::tick(U::UEngine* engine)
     if (rendering || !U::IsInGameThreadRaw()) return;
     if (!world.Get())
     {
+        if (!awaiting_title) return;
         const auto now = Clock::now();
         if (now < next_probe) return;
         next_probe = now + std::chrono::milliseconds{250};
         if (const auto input = silverfish::native_title_startup::command_context(engine)) mount(*input);
         return;
     }
-    if (page == Page::scripted) return;
+    if (page == Page::scripted || page == Page::unavailable) return;
     const title::Input input{static_cast<U::UWorld*>(world.Get()), controller.Get(), title::Phase::ready};
     if (!input.controller || !stock_menu.Get())
     {
-        clear();
+        travel(true);
         return;
     }
     if (page != Page::handoff)
@@ -264,7 +284,14 @@ void menu::tick(U::UEngine* engine)
 
 std::string menu::status_rows(bool stock_observation)
 {
-    if (!world.Get() || !controller.Get() || !stock_menu.Get()) return {};
+    if (!world.Get() || !controller.Get() || !stock_menu.Get())
+    {
+        if (!enabled()) return {};
+        if (script_hook == H::ERROR_ID && event_hook == H::ERROR_ID)
+            return "native-title-menu\tunavailable\t-\t-\thooks_unavailable\n";
+        return awaiting_title ? "native-title-menu\tunavailable\t-\t-\tawaiting_stock_menu\n"
+            : "native-title-menu\tunavailable\t-\t-\tno_title_seat\n";
+    }
     const title::Input input{static_cast<U::UWorld*>(world.Get()), controller.Get(), title::Phase::ready};
     const auto focus = view.focused(input);
     std::string row = "native-title-menu\t";
@@ -278,6 +305,7 @@ std::string menu::status_rows(bool stock_observation)
         row.append("modes");
     }
     else row.append("-");
+    if (page == Page::unavailable) row.append("\t").append(view.last_failure());
     row.append("\n");
     if (stock_observation)
     {

@@ -67,6 +67,8 @@ def parse_startup(fields: list[str], snapshot: dict) -> dict:
 
 
 def parse_menu(fields: list[str]) -> dict:
+    if len(fields) == 5 and fields[:4] == [MENU_TAG, "unavailable", "-", "-"] and _REASON.fullmatch(fields[4]):
+        return dict(page="unavailable", focus=None, actions=[], reason=fields[4])
     if len(fields) != 4 or fields[0] != MENU_TAG:
         raise ValueError("Unexpected native title menu report")
     _, page, focus, choices = fields

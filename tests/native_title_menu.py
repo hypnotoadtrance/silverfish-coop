@@ -17,6 +17,8 @@ PAGES = {"modes", "singleplayer", "multiplayer", "handoff", "scripted"}
 
 def _menu(raw):
     rows = [line.split("\t") for line in raw.splitlines() if line.startswith(ROW + "\t")]
+    if len(rows) == 1 and rows[0][1:2] == ["unavailable"]:
+        raise AssertionError(f"Native title menu failed to mount: {rows[0][-1]}")
     assert len(rows) == 1 and len(rows[0]) == 4, rows
     _, page, focus, keys = rows[0]
     controls = () if keys == "-" else tuple(keys.split(","))

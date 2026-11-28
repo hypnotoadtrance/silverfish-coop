@@ -160,7 +160,7 @@ local function remove_display(preserve_route)
         controls.remove(old.solo_back)
         if old.front_native then
             if valid(old.context.world) and valid(old.context.controller) then
-                SilverfishSetNativeTitleMenuOffer(old.context.world:GetAddress(), old.context.controller:GetAddress(), 0)
+                SilverfishSetNativeTitleMenuOffer(old.context.world, old.context.controller, 0)
             end
         else
             show_stock(old, true)
@@ -193,17 +193,18 @@ end
 
 local function set_native_offer(owner, offer)
     if type(SilverfishSetNativeTitleMenuOffer) ~= "function" then return false end
+    if os.getenv("SILVERFISH_COOP_NATIVE_TITLE_MENU") ~= "1" then return false end
     local choices = offer and actions[offer.choices] or {}
     local bits = (choices.host and 1 or 0) + (choices.join and 2 or 0)
     if choices.join and direct_join and steam_available() then bits = bits + 4 end
     local context = owner.context
-    return SilverfishSetNativeTitleMenuOffer(context.world:GetAddress(), context.controller:GetAddress(), bits) == true
+    return SilverfishSetNativeTitleMenuOffer(context.world, context.controller, bits) == true
 end
 
 local function release_native_front(owner)
     if not owner.front_native then return true end
     local context = owner.context
-    if not SilverfishReleaseNativeTitleMenu(context.world:GetAddress(), context.controller:GetAddress()) then return false end
+    if not SilverfishReleaseNativeTitleMenu(context.world, context.controller) then return false end
     owner.front_native = nil
     owner.stock_visibility = owner.root:GetVisibility()
     return true
@@ -1128,8 +1129,8 @@ local function update_title()
         return
     end
     if session.front_native then
-        local action = SilverfishTakeNativeTitleMenuRoute(context.world:GetAddress(), context.controller:GetAddress())
-        if action and release_native_front(session) then
+        local action = SilverfishTakeNativeTitleMenuRoute(context.world, context.controller)
+        if action and active_offer(action == "steam-public" and "join" or action, context) and release_native_front(session) then
             show_stock(session, false)
             dispatch(action)
         end
