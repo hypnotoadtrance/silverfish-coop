@@ -1,5 +1,6 @@
 #include "world_scene.hpp"
 
+#include "host_resume.hpp"
 #include "interaction_input.hpp"
 #include "local_bridge.hpp"
 #include "world_path.hpp"
@@ -331,43 +332,69 @@ namespace
         return rows;
     }
 
-    int read_scene(const Lua& lua)
+    std::optional<std::string> read_host_scene(U::AActor* pawn, U::UWorld* world, std::string_view map,
+        const U::UObject* expected_driver = nullptr, const U::UObject* expected_save = nullptr)
     {
-        if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() ||
-            lua.get_stack_size() != 2 || !lua.is_integer(1) || !lua.is_string(2)) return 0;
-        const auto requested = lua.get_integer();
-        const auto map = lua.get_string();
-        if (requested <= 0 || !silverfish::world_path::package(map)) return 0;
-        auto* pawn = silverfish::native_interaction_input::current_local_pawn(static_cast<std::uintptr_t>(requested));
+        if (!live(pawn) || !live(world) || pawn->GetWorld() != world || !silverfish::world_path::package(map)) return {};
         auto* role = object_field<U::FByteProperty>(pawn, STR("Role"));
-        if (!role || role->GetPropertyValueInContainer(pawn) != 3) return 0;
-        auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
-        if (!live(world)) return 0;
+        if (!role || role->GetPropertyValueInContainer(pawn) != 3) return {};
         const auto path = world->GetPathName();
         if (!silverfish::world_path::object(std::wstring_view{path}) ||
-            RC::to_string(path.substr(0, path.find('.'))) != map) return 0;
+            RC::to_string(path.substr(0, path.find('.'))) != map) return {};
         auto* driver = object_value(object_field<U::FObjectProperty>(world, STR("NetDriver")), world);
         auto* server_slot = live(driver) ? object_field<U::FObjectProperty>(driver, STR("ServerConnection")) : nullptr;
-        if (!server_slot || object_value(server_slot, driver)) return 0;
+        if (!server_slot || object_value(server_slot, driver) || (expected_driver && driver != expected_driver)) return {};
         auto* instance = object_value(object_field<U::FObjectProperty>(world, STR("OwningGameInstance")), world);
-        if (!live(instance)) return 0;
+        if (!live(instance)) return {};
 
         static SceneSchema schema;
         if (!schema.current())
         {
             SceneSchema next;
-            if (!next.bind()) return 0;
+            if (!next.bind()) return {};
             schema = next;
         }
-        if (instance->GetClassPrivate() != schema.instance_type.Get()) return 0;
+        if (instance->GetClassPrivate() != schema.instance_type.Get()) return {};
         auto* save = object_value(schema.canonical_save, instance);
         if (!live(save) || save->GetClassPrivate() != schema.save_type.Get() ||
-            object_value(object_field<U::FObjectProperty>(pawn, STR("Save")), pawn) != save) return 0;
-        const auto frame = scene_rows(schema, map, instance, save);
+            (expected_save && save != expected_save) ||
+            object_value(object_field<U::FObjectProperty>(pawn, STR("Save")), pawn) != save) return {};
+        return scene_rows(schema, map, instance, save);
+    }
+
+    int read_scene(const Lua& lua)
+    {
+        if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() ||
+            lua.get_stack_size() != 2 || !lua.is_integer(1) || !lua.is_string(2)) return 0;
+        const auto requested = lua.get_integer();
+        if (requested <= 0) return 0;
+        const auto map = lua.get_string();
+        if (!silverfish::world_path::package(map)) return 0;
+        auto* pawn = static_cast<U::AActor*>(silverfish::native_interaction_input::current_local_pawn(static_cast<std::uintptr_t>(requested)));
+        if (!pawn) return 0;
+        const auto frame = read_host_scene(pawn, pawn->GetWorld(), map);
         if (!frame) return 0;
         lua.set_string(*frame);
         return 1;
     }
+}
+
+std::optional<std::string> silverfish::native_world_scene::read_ordinary_host_rows(
+    const native_host_resume::OrdinaryObservation& host)
+{
+    if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() ||
+        host.phase != session_observation::Phase::hosting || host.scope.empty() || !host.connection) return {};
+    const auto& connection = *host.connection;
+    if (!connection.world || !connection.driver || !connection.controller || connection.server_connection ||
+        connection.map != host.map || connection.pawns.empty()) return {};
+    const auto& local = connection.pawns.front();
+    if (local.guest_slot != 0 || local.controller != connection.controller || !live(local.actor) || !live(local.controller) ||
+        !local.save || object_value(object_field<U::FObjectProperty>(local.actor, STR("Controller")), local.actor) != local.controller ||
+        object_value(object_field<U::FObjectProperty>(local.controller, STR("Pawn")), local.controller) != local.actor)
+        return {};
+    auto rows = read_host_scene(local.actor, connection.world, host.map, connection.driver, local.save);
+    if (rows) rows->push_back('\n');
+    return rows;
 }
 
 void silverfish::native_world_scene::register_lua(Lua& lua)

@@ -19,6 +19,7 @@ HOST_OBSERVED = "native-resident-guest-no-lua-host-observed.json"
 PREFIX = "native-resident-guest-"
 STEPS = ("initial", "held", "rejoin", "released", "second", "second_released")
 CLOCK_MINUTE = {"initial": 6 * 60 + 17, "rejoin": 13 * 60 + 42, "second": 21 * 60 + 5}
+HEALTH_REFUSED = "The connected guest health view refused the sample"
 
 
 def workspace_for(mailbox):
@@ -116,6 +117,44 @@ async def verify(title, progress):
                 raise AssertionError(f"The native clock accepted {kind}")
         return {"reported": published, "widget": widget, "status_sequence": status["sequence"], "refusals": refusals}
 
+    async def require_health_refusal(bridge, identity, health, maximum):
+        try:
+            await bridge.command(runtime.GUEST_HEALTH_PROJECT, *identity, str(health), str(maximum), timeout=2)
+        except RuntimeError as error:
+            assert str(error) == HEALTH_REFUSED, error
+        else:
+            raise AssertionError("The native health projection accepted a different guest identity")
+
+    async def project_health(client, scope, label, area, pawn):
+        progress["step"] = "health_" + label
+        bridge = client.bridge
+        identity = area, client.host_session, client.zone_epoch, scope.id, pawn
+        frame = await bridge.wait_for(lambda game: game.get("native_client_damage", {}).get("pawn") == pawn, timeout=4)
+        assert frame["native_client_damage"]["dead"] is False and frame["save_scope"] == scope.id, frame
+        local = frame["pawns"]["local"]
+        original, maximum = local["health"], local["max_health"]
+        assert 2 < original <= maximum and local["name"] == pawn, local
+
+        async def set_health(value):
+            reply = await bridge.command(runtime.GUEST_HEALTH_PROJECT, *identity, str(value), str(maximum), timeout=2)
+            assert reply[runtime.GUEST_HEALTH_REPLY] and (reply["map"], reply["save_scope"], reply["pawn"]) == (
+                area, scope.id, pawn), reply
+            assert abs(reply["health"] - value) <= .0001 and reply["max_health"] == maximum, reply
+            return reply
+
+        requested = original - 2
+        await require_health_refusal(bridge, (area, client.host_session, uuid.uuid4().hex, scope.id, pawn), requested, maximum)
+        await require_health_refusal(bridge, (*identity[:-1], pawn + "_wrong"), requested, maximum)
+        applied = await set_health(requested)
+        try:
+            changed = await bridge.wait_for(lambda game: game.get("sequence", 0) > applied["sequence"]
+                                            and abs(game["pawns"]["local"]["health"] - requested) <= .0001, timeout=3)
+            assert changed["pawns"]["local"]["name"] == pawn and changed["save_scope"] == scope.id, changed
+        finally:
+            restored = await set_health(original)
+        return {"identity": identity, "applied": applied["health"], "restored": restored["health"], "maximum": maximum,
+                "independent_readback": changed["pawns"]["local"]["health"], "wrong_visit_and_pawn_refused": True}
+
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
         try:
@@ -139,16 +178,18 @@ async def verify(title, progress):
         packets = client.transport.game_packets_sent, client.transport.game_packets_received
         assert min(packets) > 0, packets
         clock = await project_clock(client.bridge, frame, scope, client.zone_epoch, local, label)
+        health = await project_health(client, scope, label, OBSERVATORY, local)
         proof = {"scope": scope.id, "sequence": frame["sequence"], "pawn": local,
                  "world_start": start, "packets": list(packets), "relay_port": client.transport.address[1],
                  "stock_port": client.transport.unreal_local_port}
         await watch(label, **proof)
-        return {**proof, "clock": clock}
+        return {**proof, "clock": clock, "health": health}
 
     def isolated(frame, scope):
         assert _isolated_stock_title(frame, saved) and frame["save_scope"] == scope, frame
         assert frame["native_resident_guest_status"] is True, frame
         assert native_guest_clock.KEY not in frame, frame
+        assert "native_client_damage" not in frame, frame
         return frame["sequence"]
 
     evidence, commands = {}, []
@@ -199,6 +240,8 @@ async def verify(title, progress):
                     await client.leave_for_rejoin(client.last_game)
                     held = isolated(client.last_game, scope.id)
                     assert held > evidence[label]["sequence"]
+                    health = evidence[label]["health"]
+                    await require_health_refusal(engine.bridge, health["identity"], health["applied"], health["maximum"])
                     await watch("held", scope=scope.id, sequence=held)
                     evidence["held"] = {"scope": scope.id, "sequence": held}
                     evidence["rejoin"] = await visit(client, scope, "rejoin", renew=True)

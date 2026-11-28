@@ -45,6 +45,14 @@ namespace silverfish::native_guest_join
     // The authenticated worker already admitted this exact visit and private save.
     bool clock_visit_matches(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map);
     std::optional<ClockSeat> clock_seat(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map);
+
+    struct HealthVisit
+    {
+        std::string_view session, visit, map, scope;
+        RC::Unreal::UObject* save;
+    };
+    std::optional<HealthVisit> ordinary_health_visit(const session_observation::Snapshot& snapshot);
+
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);
     // The ordinary worker has already selected and prepared this exact save.

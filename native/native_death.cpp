@@ -1230,6 +1230,7 @@ namespace
         Unreal::FBoolProperty* offhand_equip{};
         std::uint64_t generation{};
         std::string session, epoch;
+        bool ordinary{};
         std::int64_t deal_blocked{}, direct_blocked{}, die_blocked{}, output_faults{};
 
         [[nodiscard]] bool accepts(Unreal::UFunction* callee) const
@@ -1304,7 +1305,8 @@ namespace
             object_value(connection, STR("Driver")) == driver;
     }
 
-    [[nodiscard]] bool bind_client_damage(ClientDamageScope& scope, std::uintptr_t address)
+    [[nodiscard]] bool bind_client_damage(ClientDamageScope& scope, std::uintptr_t address,
+                                          Unreal::UObject* observed_pawn = nullptr)
     {
         auto* die = find_player_script(die_path, die_full_name);
         auto* direct = find_player_script(direct_damage_path, direct_damage_full_name);
@@ -1314,7 +1316,15 @@ namespace
             !damage_argument<Unreal::FBoolProperty>(direct, STR("ForceScopeCancel"), false)) return false;
         const auto damage = find_friendly_fire();
         if (!damage.damage || damage.damage->GetOuterPrivate() != die->GetOuterPrivate()) return false;
-        scope.pawn = find_scoped_pawn(address, die);
+        if (observed_pawn)
+        {
+            if (!live_object(observed_pawn) || observed_pawn->GetClassPrivate() != die->GetOuterPrivate())
+                return false;
+            scope.pawn.address = address;
+            scope.pawn.object = observed_pawn;
+            scope.pawn.role = reflected_field<Unreal::FByteProperty>(observed_pawn, STR("Role"));
+        }
+        else scope.pawn = find_scoped_pawn(address, die);
         auto* pawn = scope.pawn.object.Get();
         if (!live_object(pawn) || !bind_controller(scope.owner, pawn, true)) return false;
         auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
@@ -1748,6 +1758,7 @@ namespace
                        Unreal::FURL, Unreal::UPendingNetGame*, Unreal::FString&) {
                         if (Unreal::IsInGameThreadRaw())
                         {
+                            silverfish::native_guest_health::retire_ordinary();
                             death_scope = {};
                             client_damage_scope = {};
                         }
@@ -1916,6 +1927,40 @@ std::optional<silverfish::native_guest_health::ClientSeat> silverfish::native_gu
         client_damage_scope.epoch != epoch || !qualified_client_damage(client_damage_scope)) return {};
     return ClientSeat{client_damage_scope.pawn.object.Get(), client_damage_scope.owner.controller.Get(),
         client_damage_scope.world.Get(), client_damage_scope.instance.Get()};
+}
+
+std::optional<silverfish::native_guest_health::OrdinaryDamage> silverfish::native_guest_health::arm_ordinary_damage(
+    const ClientSeat& seat, Unreal::UObject* driver, Unreal::UObject* connection,
+    std::string_view session, std::string_view epoch)
+{
+    if (!Unreal::IsInGameThreadRaw() || !client_damage_hooks_ready.load(std::memory_order_acquire) ||
+        !ready() || !seat.pawn || !client_damage_token(session) || !client_damage_token(epoch)) return {};
+    auto& scope = client_damage_scope;
+    const auto matches = [&](const ClientDamageScope& candidate) {
+        return candidate.ordinary && candidate.pawn.object.Get() == seat.pawn &&
+            candidate.owner.controller.Get() == seat.controller && candidate.world.Get() == seat.world &&
+            candidate.instance.Get() == seat.instance && candidate.driver.Get() == driver &&
+            candidate.connection.Get() == connection && candidate.session == session && candidate.epoch == epoch;
+    };
+    if (!matches(scope) || !qualified_client_damage(scope))
+    {
+        ClientDamageScope next;
+        next.ordinary = true;
+        next.session = session;
+        next.epoch = epoch;
+        if (!bind_client_damage(next, reinterpret_cast<std::uintptr_t>(seat.pawn), seat.pawn) || !matches(next))
+            return {};
+        scope = std::move(next);
+    }
+    auto* dead = reflected_field<Unreal::FBoolProperty>(seat.pawn, STR("Dead"));
+    if (!dead) return {};
+    return OrdinaryDamage{dead->GetPropertyValueInContainer(seat.pawn), scope.deal_blocked,
+        scope.direct_blocked, scope.die_blocked, scope.output_faults};
+}
+
+void silverfish::native_guest_health::retire_ordinary_damage()
+{
+    if (Unreal::IsInGameThreadRaw() && client_damage_scope.ordinary) client_damage_scope = {};
 }
 
 bool silverfish::native_death::friendly_fire_pair(RC::Unreal::UObject* attacker, RC::Unreal::UObject* target)

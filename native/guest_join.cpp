@@ -1,5 +1,6 @@
 #include "guest_join.hpp"
 #include "guest_clock.hpp"
+#include "guest_health.hpp"
 #include "host_travel.hpp"
 #include "listener_bind.hpp"
 #include "local_bridge.hpp"
@@ -138,9 +139,16 @@ namespace
         return server && *server != network.server;
     }
 
+    void retire_ordinary_projections()
+    {
+        if (!guest->ordinary) return;
+        silverfish::native_guest_clock::retire_ordinary();
+        silverfish::native_guest_health::retire_ordinary();
+    }
+
     void start_return()
     {
-        if (guest->ordinary) silverfish::native_guest_clock::retire_ordinary();
+        retire_ordinary_projections();
         const bool rejoining = !guest->closing && (guest->ordinary || guest->rejoin || guest->held_visit);
         guest->stage = rejoining ? Stage::returning_for_rejoin : Stage::leaving;
         guest->returning = false;
@@ -248,6 +256,15 @@ std::optional<join::ClockSeat> join::clock_seat(U::UWorld* world, std::string_vi
     const auto current = observe(world, false);
     if (!current) return {};
     return ClockSeat{current->pawns.front().actor, current->controller, current->driver, current->server_connection, guest->save.Get()};
+}
+
+std::optional<join::HealthVisit> join::ordinary_health_visit(const census::Snapshot& snapshot)
+{
+    if (!ordinary_active() || !clock_visit_matches(snapshot.world, guest->visit, snapshot.map) ||
+        snapshot.driver != guest->driver.Get() || snapshot.server_connection != guest->server.Get() ||
+        snapshot.pawns.empty() || snapshot.pawns.front().guest_slot != 0 ||
+        snapshot.pawns.front().controller != snapshot.controller || !guest_view_matches(snapshot.world)) return {};
+    return HealthVisit{guest->session, guest->visit, guest->map, guest->id, guest->save.Get()};
 }
 
 std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
@@ -603,7 +620,7 @@ bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
             return false;
     }
     guest->stage = Stage::disconnected;
-    if (guest->ordinary) silverfish::native_guest_clock::retire_ordinary();
+    retire_ordinary_projections();
     if (!guest->ordinary) census::observe_phase({guest->map, false, false, false, false, false});
     return report_error("The scoped native guest connection or pawn save was lost");
 }
@@ -611,7 +628,7 @@ bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
 void join::close()
 {
     if (!guest || guest->closing) return;
-    if (guest->ordinary) silverfish::native_guest_clock::retire_ordinary();
+    retire_ordinary_projections();
     guest->closing = true;
     guest->next_poll = {};
 }

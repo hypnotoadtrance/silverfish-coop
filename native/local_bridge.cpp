@@ -1480,19 +1480,24 @@ namespace
             ? guest_status_sequence(snapshot, fields[2], fields[5]) : 0;
     }
 
-    void dispatch_native_health(std::int64_t ticket, std::span<const std::string_view> fields, std::string_view snapshot)
+    void dispatch_native_health(std::int64_t ticket, std::span<const std::string_view> fields,
+                                std::string_view snapshot, bool native_guest_owner)
     {
         const auto sequence = health_status_sequence(fields, snapshot);
+        const auto receipt_sequence = native_guest_owner ? resident_status_sequence(snapshot) : sequence;
         namespace health = silverfish::native_guest_health;
-        const auto prepared = sequence ? health::prepare(fields) : std::nullopt;
-        if (!claim_native_command(ticket, NativeCommand::health, prepared.has_value())) return;
+        auto prepared = sequence && !native_guest_owner ? health::prepare(fields) : std::nullopt;
+        const bool eligible = native_guest_owner ? fields.size() >= 9 && receipt_sequence > 0 : prepared.has_value();
+        if (!claim_native_command(ticket, NativeCommand::health, eligible)) return;
 
-        const auto result = health::apply(*prepared);
+        if (native_guest_owner && sequence) prepared = health::prepare(fields, true);
+        const auto result = prepared ? health::apply(*prepared) : std::nullopt;
         std::string output{"native-guest-health-reply\t1\t"};
-        output.append(fields[0]).append("\t").append(std::to_string(sequence));
+        output.append(fields[0]).append("\t").append(std::to_string(receipt_sequence));
         for (const auto value : fields.subspan(2, 5)) output.append("\t").append(value);
         if (result) output.append("\taccepted\tstock co-op guest health projected").append(*result);
-        else output.append("\terror\tThe stock health view failed readback\n");
+        else output.append(prepared ? "\terror\tThe stock health view failed readback\n"
+                                    : "\terror\tThe connected guest health view refused the sample\n");
         const auto receipt = std::make_shared<const std::string>(std::move(output));
         const bool published = publish_reply_frame(ticket, receipt);
         if (published && result && fast_profile_enabled())
@@ -1615,6 +1620,15 @@ namespace
         if (observation && observation->connection)
         {
             append_native_pawn_rows(frame, *observation->connection);
+            if (const auto damage = silverfish::native_guest_health::observe_ordinary(*observation->connection))
+            {
+                frame.append("native-client-damage\t").append(observation->map).push_back('\t');
+                append_status_field(frame, observation->connection->pawns.front().name);
+                frame.append(damage->dead ? "\t1\t" : "\t0\t").append(std::to_string(damage->deal)).push_back('\t');
+                frame.append(std::to_string(damage->direct)).push_back('\t');
+                frame.append(std::to_string(damage->die)).push_back('\t');
+                frame.append(std::to_string(damage->faults)).push_back('\n');
+            }
         }
         if (observation && observation->world_start)
         {
@@ -1638,6 +1652,36 @@ namespace
         status_frame.swap(snapshot);
         ++status_revision;
         return true;
+    }
+
+    void append_ordinary_host_scene(std::string& frame,
+                                    const silverfish::native_host_resume::OrdinaryObservation* host,
+                                    BridgeClock::time_point now)
+    {
+        struct SceneSample
+        {
+            RC::Unreal::FWeakObjectPtr world, driver, pawn, save;
+            std::string scope, rows;
+            BridgeClock::time_point refresh{};
+        };
+        static SceneSample sample;
+        if (!host || !host->connection || host->connection->pawns.empty())
+        {
+            sample = {};
+            return;
+        }
+
+        const auto& connection = *host->connection;
+        const auto& local = connection.pawns.front();
+        const bool same = sample.world.Get() == connection.world && sample.driver.Get() == connection.driver &&
+            sample.pawn.Get() == local.actor && sample.save.Get() == local.save && sample.scope == host->scope;
+        if (!same || now >= sample.refresh)
+        {
+            const auto rows = silverfish::native_world_scene::read_ordinary_host_rows(*host);
+            sample = {connection.world, connection.driver, local.actor, local.save, std::string{host->scope},
+                      rows.value_or(std::string{}), now + std::chrono::milliseconds{500}};
+        }
+        frame.append(sample.rows);
     }
 
     bool tick_native_resident_host(RC::Unreal::UEngine* engine)
@@ -1744,6 +1788,7 @@ namespace
             append_status_field(frame, observation->diagnostic);
             frame.push_back('\n');
         }
+        append_ordinary_host_scene(frame, hosting ? &*observation : nullptr, now);
         if (hosting)
         {
             const auto& connection = *observation->connection;
@@ -2094,7 +2139,7 @@ namespace
         const std::span<const std::string_view> fields{command_fields->values.data(), command_fields->count};
         if (action == NativeCommand::clock) dispatch_native_clock(ticket, fields, *snapshot, engine, native_owner == ResidentOwner::guest);
         else if (action == NativeCommand::clock_fixture) dispatch_clock_fixture(ticket, fields, *snapshot, engine);
-        else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot);
+        else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot, native_owner == ResidentOwner::guest);
         else if (resident_guest_command(action))
             dispatch_resident_guest(ticket, action, *command_fields, *snapshot, engine, native_owner == ResidentOwner::guest);
         else dispatch_resident_host(ticket, action, *command_fields, *snapshot, engine);
@@ -2803,13 +2848,15 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
     if (clock_fixture && !silverfish::native_guest_clock::ordinary_fixture_enabled()) return 0;
     const bool resident_clock = resident_guest && (native_action == NativeCommand::clock || clock_fixture);
-    if ((resident_guest && !resident_guest_command(native_action) && !resident_clock) ||
+    const bool resident_health = resident_guest && native_action == NativeCommand::health;
+    if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action))) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none)
     {
         const auto parsed = parse_native_command({data, size});
-        if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action))) return 0;
+        if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
+            (resident_health && parsed->count < 9)) return 0;
     }
     if (large_catalog.empty()) command.assign(data, size);
     else command = std::move(large_catalog);

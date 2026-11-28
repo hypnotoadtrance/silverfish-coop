@@ -1,4 +1,5 @@
 #include "guest_health.hpp"
+#include "guest_join.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
 
 namespace
 {
@@ -61,6 +63,7 @@ namespace
         U::FWeakObjectPtr pawn, controller, world, instance, save, pawn_class, save_class;
         std::string map, session, epoch, token, name;
         std::uint64_t id{};
+        bool ordinary{};
         std::array<U::FDoubleProperty*, 9> numeric{};
         U::FMapProperty* flags{};
         U::FNameProperty* key{};
@@ -155,6 +158,39 @@ namespace
             std::ranges::all_of(value, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
     }
 
+    bool bind_view(const health::ClientSeat& seat, U::UObject* view, std::string_view map,
+                   std::string_view session, std::string_view epoch, std::string_view token,
+                   std::string_view name, bool ordinary)
+    {
+        if (!save_token(token) || !silverfish::world_path::package(map) || !name.starts_with("Player_FP_C ") ||
+            name.size() > 512 || name.find_first_of(std::string_view{"\r\n\t\0", 4}) != name.npos ||
+            !live(view)) return false;
+        if (binding.ordinary == ordinary && binding.map == map && binding.session == session &&
+            binding.epoch == epoch && binding.token == token && binding.name == name &&
+            binding.save.Get() == view && binding.current(seat)) return true;
+        const auto path = RC::to_string(seat.world->GetPathName());
+        auto* outer = view->GetOuterPrivate();
+        if (std::string_view(path).substr(0, path.find('.')) != map || RC::to_string(seat.pawn->GetFullName()) != name ||
+            !outer || outer->GetPathName() != STR("/Engine/Transient")) return false;
+        Binding fresh;
+        if (!fresh.bind_schema(seat.pawn, view)) return false;
+        fresh.pawn = seat.pawn;
+        fresh.controller = seat.controller;
+        fresh.world = seat.world;
+        fresh.instance = seat.instance;
+        fresh.save = view;
+        fresh.map = map;
+        fresh.session = session;
+        fresh.epoch = epoch;
+        fresh.token = token;
+        fresh.name = name;
+        fresh.id = ++next_binding;
+        fresh.ordinary = ordinary;
+        if (!fresh.current(seat)) return false;
+        binding = std::move(fresh);
+        return true;
+    }
+
     int bind(const Lua& lua)
     {
         if (!U::IsInGameThreadRaw() || lua.get_stack_size() != 7 || !lua.is_integer(1) || !lua.is_integer(2)) return 0;
@@ -167,34 +203,13 @@ namespace
             return {data, size};
         };
         const auto map = text(3), session = text(4), epoch = text(5), token = text(6), name = text(7);
-        if (!save_token(token) || !silverfish::world_path::package(map) || !name.starts_with("Player_FP_C ") ||
-            name.size() > 512 || name.find_first_of(std::string_view{"\r\n\t\0", 4}) != name.npos) return 0;
         const auto seat = health::client_damage_seat(session, epoch);
         if (!seat || reinterpret_cast<std::uintptr_t>(seat->pawn) != static_cast<std::uintptr_t>(lua_tointeger(stack, 1)))
             return 0;
         auto* view = object(seat->instance, STR("SaveSlot_Ref"));
         if (!live(view) || reinterpret_cast<std::uintptr_t>(view) != static_cast<std::uintptr_t>(lua_tointeger(stack, 2)))
             return 0;
-        if (binding.map == map && binding.session == session && binding.epoch == epoch && binding.token == token &&
-            binding.name == name && binding.save.Get() == view && binding.current(*seat)) return 0;
-        const auto path = RC::to_string(seat->world->GetPathName());
-        auto* outer = view->GetOuterPrivate();
-        if (std::string_view(path).substr(0, path.find('.')) != map || RC::to_string(seat->pawn->GetFullName()) != name ||
-            !outer || outer->GetPathName() != STR("/Engine/Transient")) return 0;
-        Binding fresh;
-        if (!fresh.bind_schema(seat->pawn, view)) return 0;
-        fresh.pawn = seat->pawn;
-        fresh.controller = seat->controller;
-        fresh.world = seat->world;
-        fresh.instance = seat->instance;
-        fresh.save = view;
-        fresh.map = map;
-        fresh.session = session;
-        fresh.epoch = epoch;
-        fresh.token = token;
-        fresh.name = name;
-        fresh.id = ++next_binding;
-        if (fresh.current(*seat)) binding = std::move(fresh);
+        bind_view(*seat, view, map, session, epoch, token, name, false);
         return 0;
     }
 
@@ -215,9 +230,30 @@ namespace
     }
 }
 
-std::optional<health::Prepared> health::prepare(std::span<const std::string_view> fields)
+std::optional<health::OrdinaryDamage> health::observe_ordinary(const session_observation::Snapshot& snapshot)
 {
-    if (!U::IsInGameThreadRaw() || !binding.id || (fields.size() != 9 && fields.size() != 11 &&
+    if (!U::IsInGameThreadRaw()) return {};
+    const auto visit = native_guest_join::ordinary_health_visit(snapshot);
+    if (!visit) return {};
+    const auto& pawn = snapshot.pawns.front();
+    const ClientSeat seat{pawn.actor, snapshot.controller, snapshot.world, object(snapshot.world, STR("OwningGameInstance"))};
+    const auto guard = arm_ordinary_damage(seat, snapshot.driver, snapshot.server_connection, visit->session, visit->visit);
+    if (!guard) return {};
+    if (!guard->dead)
+        bind_view(seat, visit->save, visit->map, visit->session, visit->visit, visit->scope, pawn.name, true);
+    return guard;
+}
+
+void health::retire_ordinary()
+{
+    if (!U::IsInGameThreadRaw()) return;
+    if (binding.ordinary) binding = {};
+    retire_ordinary_damage();
+}
+
+std::optional<health::Prepared> health::prepare(std::span<const std::string_view> fields, bool ordinary)
+{
+    if (!U::IsInGameThreadRaw() || !binding.id || binding.ordinary != ordinary || (fields.size() != 9 && fields.size() != 11 &&
         fields.size() != 12 && fields.size() != 14 && fields.size() != 15 && fields.size() != 16) ||
         fields[1] != "native-guest-health-project" || fields[2] != binding.map || fields[3] != binding.session ||
         fields[4] != binding.epoch || fields[5] != binding.token || fields[6] != binding.name) return {};

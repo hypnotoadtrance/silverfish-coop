@@ -10,6 +10,7 @@
 
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; }
+namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_guest_health
 {
@@ -20,6 +21,22 @@ namespace silverfish::native_guest_health
 
     // Borrow the live seat certified by the client damage guard.
     std::optional<ClientSeat> client_damage_seat(std::string_view session, std::string_view epoch);
+
+    struct OrdinaryDamage
+    {
+        bool dead{};
+        std::int64_t deal{}, direct{}, die{}, faults{};
+    };
+
+    // Used only by the Lua-disabled resident guest status owner, after stock
+    // connection and private save observation on the game thread.
+    std::optional<OrdinaryDamage> observe_ordinary(const session_observation::Snapshot& snapshot);
+    void retire_ordinary();
+    std::optional<OrdinaryDamage> arm_ordinary_damage(const ClientSeat& seat,
+        RC::Unreal::UObject* driver, RC::Unreal::UObject* connection,
+        std::string_view session, std::string_view epoch);
+    void retire_ordinary_damage();
+
     void register_lua(RC::LuaMadeSimple::Lua& lua);
 
     struct Prepared
@@ -29,7 +46,7 @@ namespace silverfish::native_guest_health
         std::uint64_t binding{};
     };
 
-    std::optional<Prepared> prepare(std::span<const std::string_view> fields);
+    std::optional<Prepared> prepare(std::span<const std::string_view> fields, bool ordinary = false);
     // True game readback fields, starting with a tab and ending with a newline.
     std::optional<std::string> apply(const Prepared& operation);
 }
