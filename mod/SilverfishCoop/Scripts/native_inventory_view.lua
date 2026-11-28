@@ -742,6 +742,9 @@ local function finish_stock_drop(fields, current, state, phase)
                 or not stock_cards(pending.screen, save, created, pending.split) then
                 error("The stock backpack did not show both settled stacks", 0)
             end
+            if pending.unload and not guest_weapon.project_unloaded(current.pawn, save, pending.guid) then
+                error("The settled stock weapon did not show an empty magazine", 0)
+            end
             return (pending.unload and "verified stock empty weapon and recovered ammo with %d cards"
                 or "verified two stock stacks in an open backpack with %d cards"):format(displayed)
         end
