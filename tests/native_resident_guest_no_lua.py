@@ -300,6 +300,14 @@ async def verify(title, progress):
                 return (selected.get("map"), selected.get("pawn"), selected.get("guid")) == (area, pawn, guid)
 
             await bridge.wait_for(exact_equipment, timeout=3)
+            try:
+                await bridge.command(RELOAD_FIXTURE, pawn, reserve, timeout=2)
+            except RuntimeError as error:
+                assert "reload_fixture" in str(error), error
+            else:
+                raise AssertionError("The reload fixture treated the reserve GUID as the selected pistol")
+            prepared_payload = await bridge.command(RELOAD_FIXTURE, pawn, guid, timeout=2)
+            assert prepared_payload["ack"]["message"] == "stock guest reload fixture payload prepared"
             assert await reload_test_item(bridge, "read") == "7,7,9"
             armed = await watch(RELOAD_STEPS[1], **identity)
             assert (armed["id"], armed["weapon_guid"], armed["reserve_guid"]) == (attempt, guid, reserve), armed

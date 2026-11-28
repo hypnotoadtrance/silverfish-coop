@@ -624,13 +624,15 @@ namespace silverfish::native_guest_reload_input
         pending = {};
     }
 
-    FixtureResult probe_ordinary(Unreal::UWorld* world, std::string_view pawn_name, std::string_view edge)
+    FixtureResult probe_ordinary(Unreal::UWorld* world, std::string_view pawn_name, std::string_view fixture_guid)
     {
         if (!fixture_enabled() || !Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
             lua_owner.load(std::memory_order_acquire) || !world || ordinary.world.Get() != world ||
             ordinary.name != pawn_name || !ordinary_matches(ordinary.pawn.Get()))
             return {false, "native_guest_reload_fixture_scope_unavailable"};
-        return probe_stock_input(ordinary.pawn.Get(), edge);
+        if (fixture_guid.empty()) return probe_stock_input(ordinary.pawn.Get(), {});
+        const auto failure = native_guest_item::prepare_reload_fixture(ordinary.pawn.Get(), ordinary.save.Get(), fixture_guid);
+        return {failure.empty(), failure.empty() ? "stock guest reload fixture payload prepared" : failure};
     }
 
     void install_hooks()

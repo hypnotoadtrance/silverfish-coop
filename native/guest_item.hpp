@@ -59,6 +59,9 @@ namespace silverfish::native_guest_item
 
     // Apply one authenticated same-ammo host settlement to the selected guest save.
     std::string_view project_ordinary_reload(RC::Unreal::UWorld* world, const ReloadProjection& projection);
+    // Restore the stock payload of the exact local headless reload fixture pistol.
+    std::string_view prepare_reload_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::string_view guid);
     RC::Unreal::UObject* active_loki_barrel(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     std::string shared_contact_identity(RC::Unreal::UObject* target);
     RC::Unreal::UObject* shared_npc_target(std::string_view identity, RC::Unreal::UWorld* world);
