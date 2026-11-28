@@ -19,10 +19,10 @@ namespace silverfish::native_host_travel
 
     class Prepared
     {
-        enum class Kind { host, guest, host_return, guest_return, pending_guest_return };
+        enum class Kind { host, host_travel, guest, host_return, guest_return, pending_guest_return };
         Prepared(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
                  RC::Unreal::UObject* statics, RC::Unreal::UObject* function, std::string_view destination,
-                 Kind kind, const GuestConnection& connection = {});
+                 Kind kind, RC::Unreal::UObject* driver = nullptr, RC::Unreal::UObject* server = nullptr);
 
         RC::Unreal::FWeakObjectPtr world_, controller_, statics_, function_;
         RC::Unreal::FWeakObjectPtr driver_, server_;
@@ -30,6 +30,8 @@ namespace silverfish::native_host_travel
         Kind kind_;
 
         friend std::optional<Prepared> prepare(const native_title_entry::Input&, std::string_view);
+        friend std::optional<Prepared> prepare_host_travel(RC::Unreal::UWorld*, RC::Unreal::UObject*,
+                                                           RC::Unreal::UObject*, std::string_view);
         friend std::optional<Prepared> prepare_guest(const native_title_entry::Input&, std::uint16_t);
         friend std::optional<Prepared> prepare_pending_guest_return(const native_title_entry::Input&);
         friend std::optional<Prepared> prepare_return(RC::Unreal::UWorld*, RC::Unreal::UObject*);
@@ -39,6 +41,8 @@ namespace silverfish::native_host_travel
 
     // The caller qualifies the destination and owns the listener and save scope.
     std::optional<Prepared> prepare(const native_title_entry::Input& input, std::string_view map);
+    std::optional<Prepared> prepare_host_travel(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+                                                RC::Unreal::UObject* driver, std::string_view map);
     std::optional<Prepared> prepare_guest(const native_title_entry::Input& input, std::uint16_t loopback_port);
     std::optional<Prepared> prepare_pending_guest_return(const native_title_entry::Input& input);
     std::optional<Prepared> prepare_return(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller);

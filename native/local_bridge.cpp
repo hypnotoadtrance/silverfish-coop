@@ -83,7 +83,7 @@ namespace
     enum class NativeCommand
     {
         none, clock, health, title_select, title_release,
-        host_resume, host_capture, host_leave, guest_join, guest_rejoin, guest_leave
+        host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave
     };
     std::mutex mutex;
     std::mutex status_mutex;
@@ -1079,7 +1079,8 @@ namespace
     bool title_command(NativeCommand action)
     {
         return action == NativeCommand::title_select || action == NativeCommand::title_release ||
-            action == NativeCommand::host_resume || action == NativeCommand::host_capture || action == NativeCommand::host_leave ||
+            action == NativeCommand::host_resume || action == NativeCommand::host_capture ||
+            action == NativeCommand::host_zone || action == NativeCommand::host_leave ||
             action == NativeCommand::guest_join || action == NativeCommand::guest_rejoin ||
             action == NativeCommand::guest_leave;
     }
@@ -1142,7 +1143,7 @@ namespace
 
     NativeCommand classify_title_command(std::string_view payload)
     {
-        if (payload.size() > 384) return NativeCommand::none;
+        if (payload.size() > 512) return NativeCommand::none;
         const auto fields = parse_native_command(payload);
         if (!fields || fields->count < 3 || !native_scope_id(fields->values[2])) return NativeCommand::none;
         const auto action = fields->values[1];
@@ -1155,6 +1156,9 @@ namespace
         }
         if (action == "native-host-capture" && fields->count == 4 && stock_generation(fields->values[3]))
             return NativeCommand::host_capture;
+        if (action == "native-host-zone" && fields->count == 5 && silverfish::world_path::package(fields->values[3]) &&
+            silverfish::world_path::package(fields->values[4]))
+            return NativeCommand::host_zone;
         if (action == "native-guest-join" && parse_native_guest_plan(*fields)) return NativeCommand::guest_join;
         if (action == "native-guest-rejoin" && fields->count == 8 && native_scope_id(fields->values[3]) &&
             native_scope_id(fields->values[4]) && native_scope_id(fields->values[5]) &&
@@ -2181,6 +2185,8 @@ namespace silverfish::local_bridge
         const auto scope = fields->values[2];
         if (action == NativeCommand::host_capture)
             result = host::capture(world, scope, fields->values[3]);
+        else if (action == NativeCommand::host_zone)
+            result = host::change_zone(world, scope, fields->values[3], fields->values[4]);
         else if (action == NativeCommand::host_leave)
             result = host::leave(world, scope);
         else if (action == NativeCommand::guest_leave)
@@ -2222,7 +2228,8 @@ namespace silverfish::local_bridge
         const bool game_thread = RC::Unreal::IsInGameThreadRaw();
         if (game_thread && native_guest_join::active())
             return native_guest_join::accept_load(source, map, listen, host, port, pending);
-        if (game_thread && native_host_resume::preserve_load(source, map, listen, pending || !host.empty())) return true;
+        if (game_thread && native_host_resume::active())
+            return native_host_resume::preserve_load(source, map, listen, pending || !host.empty());
         {
             std::scoped_lock lock(mutex, status_mutex);
             if (!native_title_attached && !native_title_retiring.load(std::memory_order_relaxed)) return true;

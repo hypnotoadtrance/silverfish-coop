@@ -116,6 +116,17 @@ namespace
         return observation;
     }
 
+    std::optional<session::Snapshot> current_stock_host(U::UWorld* world, U::UObject* controller, U::UObject* driver)
+    {
+        if (!driver) return {};
+        auto observation = current_session(world, controller, session::Seat::host);
+        if (!observation || observation->driver != driver) return {};
+        static U::FWeakObjectPtr driver_cache;
+        const auto* driver_type = loaded<U::UClass>(driver_cache, STR("/Script/OnlineSubsystemUtils.IpNetDriver"));
+        if (!driver_type || driver->GetClassPrivate() != driver_type) return {};
+        return observation;
+    }
+
     bool connected_guest(U::UWorld* world, U::UObject* controller, const travel::GuestConnection& expected)
     {
         if (!live(expected.driver) || !live(expected.server)) return false;
@@ -125,9 +136,9 @@ namespace
 }
 
 travel::Prepared::Prepared(U::UWorld* world, U::UObject* controller, U::UObject* statics,
-                           U::UObject* function, std::string_view destination, Kind kind, const GuestConnection& connection)
+                           U::UObject* function, std::string_view destination, Kind kind, U::UObject* driver, U::UObject* server)
     : world_{world}, controller_{controller}, statics_{statics}, function_{function},
-      driver_{connection.driver}, server_{connection.server}, destination_{destination.begin(), destination.end()}, kind_{kind}
+      driver_{driver}, server_{server}, destination_{destination.begin(), destination.end()}, kind_{kind}
 {}
 
 std::optional<travel::Prepared> travel::prepare(const title::Input& input, std::string_view map)
@@ -136,6 +147,17 @@ std::optional<travel::Prepared> travel::prepare(const title::Input& input, std::
     const auto call = open_level();
     if (!call) return {};
     return Prepared{input.world, input.controller, call->statics, call->function, map, Prepared::Kind::host};
+}
+
+std::optional<travel::Prepared> travel::prepare_host_travel(U::UWorld* world, U::UObject* controller,
+                                                            U::UObject* driver, std::string_view map)
+{
+    if (!available() || !world_path::package(map) || map == title_map) return {};
+    const auto observation = current_stock_host(world, controller, driver);
+    if (!observation || observation->map == map) return {};
+    const auto call = open_level();
+    if (!call) return {};
+    return Prepared{world, controller, call->statics, call->function, map, Prepared::Kind::host_travel, driver};
 }
 
 std::optional<travel::Prepared> travel::prepare_guest(const title::Input& input, std::uint16_t loopback_port)
@@ -169,7 +191,8 @@ std::optional<travel::Prepared> travel::prepare_guest_return(U::UWorld* world, U
     if (!available() || !connected_guest(world, controller, expected)) return {};
     const auto call = open_level();
     if (!call) return {};
-    return Prepared{world, controller, call->statics, call->function, title_map, Prepared::Kind::guest_return, expected};
+    return Prepared{world, controller, call->statics, call->function, title_map,
+                    Prepared::Kind::guest_return, expected.driver, expected.server};
 }
 
 std::optional<travel::GuestConnection> travel::observe_pending_guest(U::UPendingNetGame* pending)
@@ -206,6 +229,9 @@ bool travel::request(const Prepared& prepared)
     case Kind::pending_guest_return:
         if (!at_title({world, controller, title::Phase::ready})) return false;
         break;
+    case Kind::host_travel:
+        if (!current_stock_host(world, controller, prepared.driver_.Get())) return false;
+        break;
     case Kind::host_return:
         if (!current_session(world, controller, session::Seat::host)) return false;
         break;
@@ -216,7 +242,8 @@ bool travel::request(const Prepared& prepared)
 
     const U::FName map{prepared.destination_.c_str(), U::FNAME_Add};
     if (map.IsNone()) return false;
-    Parameters arguments{controller, map, true, U::FString{prepared.kind_ == Kind::host ? STR("listen") : STR("")}};
+    const bool listen = prepared.kind_ == Kind::host || prepared.kind_ == Kind::host_travel;
+    Parameters arguments{controller, map, true, U::FString{listen ? STR("listen") : STR("")}};
     statics->ProcessEvent(function, &arguments);
     return true;
 }

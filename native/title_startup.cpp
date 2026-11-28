@@ -241,7 +241,7 @@ void silverfish::native_title_startup::install_hooks()
             if (!local_bridge::native_title_load(context.GetThisCurrentWorld().Get(), *url.Map,
                 listen, *url.Host, url.Port, pending))
             {
-                error = U::FString{STR("The stock load did not match the scoped co-op guest visit")};
+                error = U::FString{STR("The stock load did not match the active co-op session")};
                 iteration.PreventOriginalFunctionCall();
                 (void)iteration.TrySetReturnValue(false);
             }

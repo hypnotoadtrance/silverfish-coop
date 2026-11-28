@@ -24,6 +24,15 @@ namespace silverfish::native_fresh_clock
         std::optional<double> previous_step;
     };
 
+    struct WorldStart
+    {
+        std::int32_t seed{};
+        std::int64_t milliseconds{};
+        std::optional<std::int32_t> static_seed;
+    };
+
+    // Read a stock SaveGame already qualified by the session owner.
+    std::optional<WorldStart> read_world_start(RC::Unreal::UObject* save);
     GuestWorldResult prepare_guest_world(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
         RC::Unreal::UObject* save, std::string_view id, std::int32_t seed, std::int64_t milliseconds,
         StaticSeed static_seed);

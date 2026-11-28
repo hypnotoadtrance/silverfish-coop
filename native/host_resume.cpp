@@ -1,8 +1,10 @@
 #include "host_resume.hpp"
+#include "fresh_clock.hpp"
 #include "host_travel.hpp"
 #include "listener_bind.hpp"
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
+#include "zone_exit.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -18,9 +20,11 @@ namespace
     namespace U = RC::Unreal;
     namespace resume = silverfish::native_host_resume;
     namespace save = silverfish::native_save_scope;
+    namespace fresh = silverfish::native_fresh_clock;
     namespace session = silverfish::session_observation;
     namespace travel = silverfish::native_host_travel;
     namespace listener = silverfish::native_listener_bind;
+    namespace title = silverfish::native_title_entry;
     using Clock = std::chrono::steady_clock;
 
     constexpr std::string_view title_map = "/Game/Classes/Maps/MainMenu_P";
@@ -29,7 +33,12 @@ namespace
     constexpr auto startup_poll_period = std::chrono::milliseconds{50};
     constexpr auto peer_poll_period = std::chrono::milliseconds{250};
 
-    enum class Stage { opening, hosting, leaving };
+    enum class Stage { opening, hosting, changing_zone, leaving };
+    struct Zone
+    {
+        std::string map;
+        std::wstring package;
+    };
     struct Host
     {
         std::string id, generation, map, pawn;
@@ -43,24 +52,33 @@ namespace
         std::string_view error;
         std::vector<std::pair<int, std::string>> peers;
         std::optional<save::HostCapture> checkpoint;
+        U::FWeakObjectPtr hosted_driver;
+        std::optional<Zone> zone;
+        std::optional<fresh::WorldStart> world_start;
     };
     thread_local std::optional<Host> host;
 
     save::TitleResult refused(std::string_view reason) { return {false, false, reason}; }
 
-    std::optional<session::Snapshot> observe_host(U::UWorld* world)
+    std::optional<session::Snapshot> observe_host(U::UWorld* world, std::string_view map)
     {
         if (!world || !host->stock_save.Get() || !save::host_resume_installed(world, host->id, host->stock_save.Get()))
             return {};
         // Qualify the local generation independently of newly possessed remote pawns.
         // The gameplay census omits shared saves from health and inventory observations.
-        auto observed = session::observe(world, session::Seat::host, host->map, false);
+        auto observed = session::observe(world, session::Seat::host, map, false);
         if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty() ||
             observed->pawns.front().guest_slot != 0) return {};
         session::Pawn local;
         if (!session::read_pawn(world, observed->pawns.front().actor, true, local) ||
             local.save != host->stock_save.Get()) return {};
         return observed;
+    }
+
+    void cancel_listener()
+    {
+        auto* source = host->stage == Stage::changing_zone ? host->hosted_world.Get() : host->source.Get();
+        listener::cancel_host(U::Cast<U::UWorld>(source), host->port);
     }
 
     void start_leaving()
@@ -81,6 +99,52 @@ namespace
         if (host->clients == observed.clients && host->peers == current) return false;
         host->clients = observed.clients;
         host->peers = std::move(current);
+        return true;
+    }
+
+    void restore_hosting_phase()
+    {
+        session::reset_phase();
+        session::update_phase(session::PhaseAction::host, host->map, host->port);
+        host->stage = Stage::hosting;
+        host->zone.reset();
+        host->load_seen = false;
+    }
+
+    bool finish_opening(const session::Snapshot& observed)
+    {
+        const auto phase = session::observe_phase({observed.map, true, true, false, true, true});
+        if (!phase || phase->phase != session::Phase::hosting) return false;
+        host->map = observed.map;
+        host->hosted_world = observed.world;
+        host->hosted_driver = observed.driver;
+        host->stage = Stage::hosting;
+        host->zone.reset();
+        host->pawn = observed.pawns.front().name;
+        host->world_start = fresh::read_world_start(host->stock_save.Get());
+        refresh_peers(observed);
+        host->error = {};
+        return true;
+    }
+
+    bool release_title(const title::Input& current)
+    {
+        cancel_listener();
+        std::string_view error;
+        if (const auto id = save::selected_id(); id == host->id)
+        {
+            const auto released = save::release_at_title(current.world, current.controller, host->id);
+            if (!released.accepted) error = released.message;
+        }
+        else if (id.empty()) error = title::refresh_singleplayer(current);
+        else error = "The returning host save scope changed";
+        if (error.empty())
+        {
+            resume::abandon();
+            return true;
+        }
+        if (host->error == error) return false;
+        host->error = error;
         return true;
     }
 }
@@ -124,7 +188,7 @@ save::TitleResult resume::capture(U::UWorld* world, std::string_view id, std::st
     if (!host || host->id != id || save::selected_id() != id) return refused("The co-op save scope did not match");
     if (host->stage != Stage::hosting || host->hosted_world.Get() != world)
         return refused("The native host world is unavailable");
-    const auto observed = observe_host(world);
+    const auto observed = observe_host(world, host->map);
     if (!observed) return refused("The authoritative host save is unavailable");
     auto result = save::capture_host_generation(world, observed->controller, observed->pawns.front().actor,
         id, generation, observed->map);
@@ -133,25 +197,83 @@ save::TitleResult resume::capture(U::UWorld* world, std::string_view id, std::st
     return {true, result.wrote, "canonical stock host save captured"};
 }
 
+save::TitleResult resume::change_zone(U::UWorld* world, std::string_view id,
+    std::string_view current_map, std::string_view destination)
+{
+    if (!host || host->id != id || save::selected_id() != id) return refused("The co-op save scope did not match");
+    if (host->stage != Stage::hosting || host->hosted_world.Get() != world || host->map != current_map)
+        return refused("The native host source world did not match");
+    if (destination == current_map || !silverfish::native_zone::cooked_campaign_world(destination))
+        return refused("The requested campaign map is unavailable");
+    const auto observed = observe_host(world, current_map);
+    if (!observed || observed->driver != host->hosted_driver.Get())
+        return refused("The authoritative host save or listener is unavailable");
+    const auto departure = travel::prepare_host_travel(world, observed->controller, observed->driver, destination);
+    if (!departure) return refused("The stock host world change is unavailable");
+    if (!listener::arm_host(world, destination, host->port))
+        return refused("The private co-op listener is unavailable");
+
+    host->zone.emplace(Zone{std::string{destination}, {destination.begin(), destination.end()}});
+    host->stage = Stage::changing_zone;
+    host->load_seen = false;
+    host->deadline = Clock::now() + transition_timeout;
+    host->next_poll = {};
+    const auto phase = session::update_phase(session::PhaseAction::host_travel, destination);
+    if (!phase || phase->role != session::Role::host || phase->leaving || phase->listen_port != host->port ||
+        !travel::request(*departure))
+    {
+        cancel_listener();
+        restore_hosting_phase();
+        return refused("The stock host world change was refused");
+    }
+    // Old peer and pawn names belong to the source on nonseamless travel.
+    host->clients = 0;
+    host->peers.clear();
+    host->pawn.clear();
+    host->world_start.reset();
+    host->error = {};
+    return {true, true, "stock native host world change requested"};
+}
+
 save::TitleResult resume::leave(U::UWorld* world, std::string_view id)
 {
     if (!host || host->id != id || save::selected_id() != id) return refused("The co-op save scope did not match");
     if (host->stage != Stage::hosting || host->hosted_world.Get() != world)
         return refused("The native host world is unavailable");
-    const auto observed = observe_host(world);
+    const auto observed = observe_host(world, host->map);
     const auto departure = observed ? travel::prepare_return(world, observed->controller) : std::nullopt;
     if (!departure) return refused("The stock return to title is unavailable");
     start_leaving();
     if (travel::request(*departure)) return {true, true, "stock native return to title requested"};
-    session::reset_phase();
-    session::update_phase(session::PhaseAction::host, host->map, host->port);
-    host->stage = Stage::hosting;
+    restore_hosting_phase();
     return refused("The stock return to title was refused");
 }
 
 bool resume::preserve_load(U::UWorld* source, std::wstring_view map, bool listen, bool remote)
 {
-    if (!host || !source || remote || save::selected_id() != host->id) return false;
+    if (!host || remote || save::selected_id() != host->id) return false;
+    if (host->stage == Stage::changing_zone)
+    {
+        const auto* departing = host->hosted_world.Get();
+        if (listen && !host->load_seen && source && source == departing && host->zone &&
+            map == host->zone->package && Clock::now() < host->deadline)
+        {
+            host->load_seen = true;
+            return true;
+        }
+        // Unreal can fall back to its default map after a failed LoadMap.
+        // Retain the save lease until the recovered stock title can restore it.
+        if (!listen && map == title_package && host->load_seen && (!source || source == departing))
+        {
+            cancel_listener();
+            start_leaving();
+            host->load_seen = true;
+            host->error = "The stock host world change returned to title";
+            return true;
+        }
+        return false;
+    }
+    if (!source) return false;
     if (host->stage == Stage::opening && !host->load_seen && listen && map == host->package &&
         host->source.Get() == source && Clock::now() < host->deadline)
     {
@@ -177,37 +299,37 @@ bool resume::poll(U::UWorld* world, const std::optional<native_title_entry::Inpu
     {
         host->next_poll = now + peer_poll_period;
         if (host->hosted_world.Get() != world) return false;
-        const auto observed = observe_host(world);
+        const auto observed = observe_host(world, host->map);
         return observed && refresh_peers(*observed);
     }
     host->next_poll = now + startup_poll_period;
-    if (host->stage == Stage::opening && host->load_seen)
+    if (host->load_seen && host->stage == Stage::opening)
     {
-        if (const auto observed = observe_host(world))
+        if (const auto observed = observe_host(world, host->map))
+            if (finish_opening(*observed)) return true;
+    }
+    if (host->stage == Stage::changing_zone)
+    {
+        if (host->load_seen && host->zone && world != host->hosted_world.Get())
+            if (const auto observed = observe_host(world, host->zone->map))
+                if (finish_opening(*observed)) return true;
+        if (now >= host->deadline && world == host->hosted_world.Get())
         {
-            const auto phase = session::observe_phase({observed->map, true, true, false, true, true});
-            if (!phase || phase->phase != session::Phase::hosting) return false;
-            host->hosted_world = world;
-            host->stage = Stage::hosting;
-            host->pawn = observed->pawns.front().name;
-            refresh_peers(*observed);
-            host->error = {};
-            return true;
+            if (const auto observed = observe_host(world, host->map);
+                observed && observed->driver == host->hosted_driver.Get())
+            {
+                cancel_listener();
+                restore_hosting_phase();
+                host->pawn = observed->pawns.front().name;
+                host->world_start = fresh::read_world_start(host->stock_save.Get());
+                refresh_peers(*observed);
+                host->error = "The stock host world change did not leave the source";
+                return true;
+            }
         }
     }
     if (title && ((host->stage == Stage::leaving && host->load_seen) || now >= host->deadline))
-    {
-        listener::cancel_host(U::Cast<U::UWorld>(host->source.Get()), host->port);
-        const auto released = save::release_at_title(title->world, title->controller, host->id);
-        if (released.accepted)
-        {
-            abandon();
-            return true;
-        }
-        if (host->error == released.message) return false;
-        host->error = released.message;
-        return true;
-    }
+        return release_title(*title);
     if (now < host->deadline || !host->error.empty()) return false;
     host->error = "The native host did not complete stock travel";
     return true;
@@ -216,18 +338,15 @@ bool resume::poll(U::UWorld* world, const std::optional<native_title_entry::Inpu
 void resume::close(U::UWorld* world, const std::optional<native_title_entry::Input>& title)
 {
     if (!host) return;
-    if (host->stage == Stage::hosting) leave(world, host->id);
-    if (!title || (host->stage == Stage::opening && Clock::now() < host->deadline)) return;
-    listener::cancel_host(U::Cast<U::UWorld>(host->source.Get()), host->port);
-    save::release_at_title(title->world, title->controller, host->id);
-    if (save::active()) save::clear();
-    abandon();
+    if (host->stage != Stage::hosting) return;
+    if (title) release_title(*title);
+    else leave(world, host->id);
 }
 
 void resume::abandon()
 {
     if (!host) return;
-    listener::cancel_host(U::Cast<U::UWorld>(host->source.Get()), host->port);
+    cancel_listener();
     session::reset_phase();
     host.reset();
 }
@@ -243,6 +362,12 @@ std::string resume::status_rows()
         row.append(host->map).append("\t").append(std::to_string(host->port)).append("\t");
         silverfish::local_bridge::append_status_text(row, host->pawn);
         row.push_back('\n');
+        if (const auto& start = host->world_start)
+        {
+            row.append("native-host-world-start\t").append(host->map).append("\t");
+            row.append(std::to_string(start->seed)).append("\t").append(std::to_string(start->milliseconds)).push_back('\t');
+            row.append(start->static_seed ? std::to_string(*start->static_seed) : "-").push_back('\n');
+        }
         for (const auto& [slot, pawn] : host->peers)
         {
             row.append("native-host-peer\t").append(std::to_string(slot)).push_back('\t');
@@ -266,10 +391,15 @@ std::string resume::status_rows()
     }
     else
     {
-        row.append(host->stage == Stage::opening ? "opening\t" : "leaving\t");
+        row.append(host->stage == Stage::leaving ? "leaving\t" : "opening\t");
         const bool still_at_source = !host->load_seen;
         const auto map = host->stage == Stage::opening && still_at_source ? title_map : std::string_view{host->map};
         row.append(map).append("\t0\t0\n");
+        if (host->stage == Stage::changing_zone && host->zone)
+        {
+            row.append("native-host-travel\topening\t").append(host->id).append("\t").append(host->map);
+            row.append("\t").append(host->zone->map).append("\t").append(std::to_string(host->port)).push_back('\n');
+        }
     }
     if (!host->error.empty())
     {

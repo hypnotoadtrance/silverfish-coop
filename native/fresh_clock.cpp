@@ -338,6 +338,22 @@ namespace
         }
     };
 
+    struct WorldStartFields
+    {
+        U::FStructProperty* time;
+        U::FIntProperty* seed;
+    };
+
+    std::optional<WorldStartFields> world_start_fields(U::UObject* save)
+    {
+        auto* time = field<U::FStructProperty>(save, STR("GameTime"));
+        auto* seed = field<U::FIntProperty>(save, STR("InstanceSeed"));
+        auto* type = find<U::UScriptStruct>(timespan_type);
+        if (!type || !time || !seed || time->GetStruct().Get() != type ||
+            time->GetSize() != sizeof(std::int64_t) || seed->GetSize() != sizeof(std::int32_t)) return {};
+        return WorldStartFields{time, seed};
+    }
+
     bool valid_guest_start(std::string_view id, std::int64_t milliseconds)
     {
         return id.size() == 32 && id.find_first_not_of('0') != id.npos &&
@@ -356,12 +372,10 @@ namespace
             return scope.current_title() && stock_text(instance, STR("CurrentSaveSlot"), slot);
         };
         if (!staged()) return {"refused_private_guest_title", {}};
-        auto* game = field<U::FStructProperty>(save, STR("GameTime"));
-        auto* seed_field = field<U::FIntProperty>(save, STR("InstanceSeed"));
+        const auto fields = world_start_fields(save);
         auto* step = field<U::FDoubleProperty>(instance, STR("Travel_TimeStep"));
-        auto* type = find<U::UScriptStruct>(timespan_type);
-        if (!type || !game || !seed_field || !step || game->GetStruct().Get() != type ||
-            game->GetSize() != sizeof(std::int64_t)) return {"refused_world_schema", {}};
+        if (!fields || !step) return {"refused_world_schema", {}};
+        const auto [game, seed_field] = *fields;
         StaticPlacement placement;
         if (static_seed && !placement.bind(save, static_seed->has_value())) return {"refused_static_world_seed_schema", {}};
 
@@ -464,6 +478,17 @@ namespace
         lua.set_number(*result.previous_step);
         return 4;
     }
+}
+
+std::optional<fresh::WorldStart> fresh::read_world_start(U::UObject* save)
+{
+    if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() || !exact(save, save_type)) return {};
+    const auto fields = world_start_fields(save);
+    StaticPlacement placement;
+    if (!fields || !placement.bind(save, false)) return {};
+    const auto milliseconds = ticks(fields->time->ContainerPtrToValuePtr<void>(save)) / ticks_per_millisecond;
+    if (milliseconds <= 0 || milliseconds > max_guest_milliseconds) return {};
+    return WorldStart{fields->seed->GetPropertyValueInContainer(save), milliseconds, placement.read()};
 }
 
 fresh::GuestWorldResult fresh::prepare_guest_world(U::UWorld* world, U::UObject* controller, U::UObject* save,
