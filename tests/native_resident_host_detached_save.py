@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 from hashlib import sha256
+import json
 import os
 import re
 import traceback
@@ -158,7 +159,22 @@ async def stock_pause_exit(host, pause_exit, action, before, current):
         return receipt
 
     def stock_event():
-        events = [row for row in host.control._event_tail(64) if row["event"] == "stock_pause_exit"]
+        control = host.control
+        if control._recent_events is not None:
+            tail = control._event_tail(64)
+        else:
+            try:
+                with (control.run / "events.jsonl").open("rb") as stream:
+                    size = stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, size - 65_536))
+                    if size > 65_536:
+                        stream.readline()
+                    lines = stream.read(65_536).splitlines(keepends=True)
+            except FileNotFoundError:
+                return None
+            tail = [json.loads(line) for line in lines if line.endswith(b"\n")]
+        events = [row for row in tail if row.get("generation") == control.generation
+                  and row.get("event") == "stock_pause_exit"]
         assert len(events) <= 1, events
         return events[0] if events else None
 
