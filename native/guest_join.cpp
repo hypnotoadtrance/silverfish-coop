@@ -154,6 +154,22 @@ namespace
         return server && (!*server || *server == network.server);
     }
 
+    bool owns_replacement_world(U::UWorld* world)
+    {
+        auto* instance = guest->ordinary_instance.Get();
+        if (guest->stage != Stage::disconnected || !instance ||
+            object_field(world, STR("OwningGameInstance")) != instance) return false;
+        const auto driver = object_field(world, STR("NetDriver"));
+        if (!driver) return false;
+        if (!*driver || owns_return_connection(world)) return true;
+        const auto server = object_field(*driver, STR("ServerConnection"));
+        const auto authority = object_field(world, STR("AuthorityGameMode"));
+        // Stock can leave the current viewport in a replacement world during
+        // a failed client browse. It must have neither a foreign server nor
+        // a locally authoritative listen game before this visit can leave it.
+        return server && !*server && authority && !*authority;
+    }
+
     void retire_ordinary_gameplay()
     {
         if (!guest->ordinary) return;
@@ -447,7 +463,8 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
 {
     if (!U::IsInGameThreadRaw() || !ordinary_active() || guest->closing || guest->id != id || save::selected_id() != id)
         return refused("The co-op save scope did not match");
-    if (!world || !current || current->world != world || !guest->save.Get())
+    if (!world || (current && current->world != world) || !guest->save.Get() ||
+        (!current && guest->stage != Stage::disconnected && !returning_to_title()))
         return refused("The current native guest view is unavailable");
     const auto acknowledge_return = [](save::TitleResult result) {
         if (result.accepted) guest->ordinary_return_requested = true;
@@ -458,7 +475,7 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
             ? acknowledge_return({true, false, "stock native guest title already holds the save"})
             : refused("The stock guest return title was unavailable");
 
-    if (guest->stage == Stage::disconnected && guest->world.Get() != world &&
+    if (current && guest->stage == Stage::disconnected && guest->world.Get() != world &&
         save::guest_owned_at_title(world, id, guest->save.Get()))
     {
         const auto report = title::observe(*current);
@@ -471,10 +488,14 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
     const auto result = request_leave(world, current);
     if (result.accepted) return acknowledge_return(result);
     const bool exact_source = guest->world.Get() == world || (guest->stage == Stage::joining && guest->source.Get() == world);
-    if (!exact_source) return refused("The outgoing native guest world did not match");
-    if (!owns_return_connection(world)) return refused("The outgoing native guest connection did not match");
+    if (!(exact_source && owns_return_connection(world)) && !owns_replacement_world(world))
+        return refused("The outgoing native guest world or connection did not match");
+    guest->return_source = world;
     if (!travel::request_guest_source_title(world, guest->ordinary_instance.Get()))
+    {
+        guest->return_source.Reset();
         return refused("The outgoing native guest GameInstance could not return to title");
+    }
     if (!returning_to_title()) start_return();
     return acknowledge_return({true, true, "stock native guest return to title requested"});
 }
@@ -559,7 +580,9 @@ bool join::accept_load(U::UWorld* source, std::wstring_view map, bool listen,
 {
     if (!guest || !source || listen || save::selected_id() != guest->id) return false;
     if (map == title_package && !pending && host.empty() && guest->stage != Stage::held_title &&
-        (guest->world.Get() == source || (guest->stage != Stage::connected && guest->source.Get() == source)))
+        (guest->world.Get() == source || (guest->stage != Stage::connected && guest->source.Get() == source) ||
+         (guest->ordinary && guest->return_source.Get() == source &&
+          (returning_to_title() || guest->stage == Stage::disconnected))))
     {
         if (!returning_to_title()) start_return();
         guest->return_source = source;

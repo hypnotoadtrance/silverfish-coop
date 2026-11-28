@@ -2766,7 +2766,8 @@ namespace
 
         const auto input = action == NativeCommand::resident_guest_return
             ? startup::command_seat(engine) : startup::command_context(engine);
-        if (!input) return reject("The stock guest controller is unavailable");
+        if (!input && (action != NativeCommand::resident_guest_return || !guest::ordinary_active()))
+            return reject("The stock guest controller is unavailable");
         const auto scope = value[2];
         event.scope = scope;
         event.request = value[0];
@@ -2814,7 +2815,8 @@ namespace
                     (save::active() && save::selected_id() != scope))
                     return reject("The co-op guest return did not match its save scope");
                 save::TitleResult result;
-                if (guest::ordinary_active()) result = guest::return_ordinary(input->world, input, scope);
+                if (guest::ordinary_active())
+                    result = guest::return_ordinary(input ? input->world : startup::command_world(engine), input, scope);
                 else
                 {
                     const auto stock = title::observe(*input);
