@@ -1,0 +1,775 @@
+#include "title_surface.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include <Unreal/Core/Containers/FString.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FText.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
+#include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectHashTables.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace title = silverfish::native_title_entry;
+    namespace surface = silverfish::native_title_surface;
+    using Clock = std::chrono::steady_clock;
+
+    constexpr auto wrapper_class = STR("/Game/Classes/GUI/SubWidgets/SimpleText_01_Widget.SimpleText_01_Widget_C");
+    constexpr auto button_class = STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C");
+    constexpr auto press_name = STR("BndEvt__Button_Default_Widget_Button_63_K2Node_ComponentBoundEvent_0_OnButtonPressedEvent__DelegateSignature");
+    constexpr auto tree_class = STR("/Script/UMG.WidgetTree");
+    constexpr auto canvas_class = STR("/Script/UMG.CanvasPanel");
+    constexpr auto canvas_slot = STR("/Script/UMG.CanvasPanelSlot");
+    constexpr auto vertical_class = STR("/Script/UMG.VerticalBox");
+    constexpr auto vertical_slot = STR("/Script/UMG.VerticalBoxSlot");
+    constexpr auto text_class = STR("/Script/UMG.TextBlock");
+    constexpr auto inner_button_class = STR("/Script/UMG.Button");
+    constexpr auto widget_class = STR("/Script/UMG.Widget");
+    constexpr auto user_widget_class = STR("/Script/UMG.UserWidget");
+    constexpr auto controller_class = STR("/Script/Engine.PlayerController");
+    constexpr auto object_class = STR("/Script/CoreUObject.Object");
+    constexpr auto vector_struct = STR("/Script/CoreUObject.Vector2D");
+    constexpr auto font_struct = STR("/Script/SlateCore.SlateFontInfo");
+    constexpr auto slate_color = STR("/Script/SlateCore.SlateColor");
+    constexpr auto linear_color = STR("/Script/CoreUObject.LinearColor");
+    constexpr auto border_class = STR("/Script/UMG.Border");
+    constexpr auto visibility_enum = STR("/Script/UMG.ESlateVisibility");
+
+    enum class Visibility : std::uint8_t { visible, collapsed, hidden, hit_test_invisible, self_hit_test_invisible };
+    constexpr double content_width = 318, padding = 20, row_height = 40, row_gap = 8;
+    constexpr std::size_t max_rows = 16;
+
+    bool live(U::UObject* object)
+    {
+        constexpr auto off = static_cast<U::EObjectFlags>(
+            U::RF_ClassDefaultObject | U::RF_ArchetypeObject | U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        return object && !object->HasAnyFlags(off) && !object->IsUnreachable();
+    }
+
+    template<typename T = U::UObject>
+    T* find(const U::TCHAR* path)
+    {
+        if (!U::UnrealInitializer::ShouldUseHashTables()) return nullptr;
+        return U::Cast<T>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
+    }
+
+    bool exact(U::UObject* object, const U::TCHAR* path)
+    {
+        return live(object) && object->GetClassPrivate() && object->GetClassPrivate()->GetPathName() == path;
+    }
+
+    U::UClass* load_wrapper()
+    {
+        if (auto* existing = find<U::UClass>(wrapper_class)) return existing;
+        // Same asset registry load used by UE4SS LoadAsset, for this one cooked class.
+        auto* registry_object = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        if (!exact(registry_object, STR("/Script/AssetRegistry.AssetRegistryImpl"))) return nullptr;
+        auto* registry = static_cast<U::UAssetRegistry*>(registry_object);
+        auto asset = registry->GetAssetByObjectPath(U::FName{wrapper_class, U::FNAME_Add});
+        if (!asset.PackageName().IsNone()) U::UAssetRegistryHelpers::GetAsset(asset);
+        return find<U::UClass>(wrapper_class);
+    }
+
+    template<typename T>
+    T* field(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* property = owner ? U::CastField<T>(owner->GetPropertyByNameInChain(name)) : nullptr;
+        return property && property->GetArrayDim() == 1 ? property : nullptr;
+    }
+
+    U::UObject* object(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* property = field<U::FObjectProperty>(owner, name);
+        return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(owner)) : nullptr;
+    }
+
+    bool function_shape(U::UFunction* function, int count, std::size_t minimum, std::size_t maximum, bool native = true)
+    {
+        return live(function) && function->GetNumParms() == count && function->GetParmsSize() >= minimum &&
+            function->GetParmsSize() <= maximum && !function->HasAnyFunctionFlags(U::FUNC_Net) &&
+            function->HasAnyFunctionFlags(U::FUNC_Native) == native;
+    }
+
+    template<typename Property>
+    Property* input(U::UFunction* function, const U::TCHAR* name, std::size_t offset, std::size_t size)
+    {
+        auto* property = field<Property>(function, name);
+        return property && property->GetSize() == size && property->GetOffset_Internal() == offset &&
+            property->HasAnyPropertyFlags(U::CPF_Parm) && !property->HasAnyPropertyFlags(U::CPF_ReturnParm) &&
+            (!property->HasAnyPropertyFlags(U::CPF_OutParm) || property->HasAllPropertyFlags(U::CPF_ConstParm | U::CPF_ReferenceParm))
+            ? property : nullptr;
+    }
+
+    template<typename Property>
+    Property* output(U::UFunction* function, std::size_t offset, std::size_t size)
+    {
+        auto* property = function ? U::CastField<Property>(function->GetReturnProperty()) : nullptr;
+        return property && property->GetArrayDim() == 1 && property->GetSize() == size &&
+            property->GetOffset_Internal() == offset && property->HasAllPropertyFlags(U::CPF_Parm | U::CPF_ReturnParm)
+            ? property : nullptr;
+    }
+
+    U::UFunction* native_function(U::UObject* receiver, const U::TCHAR* path)
+    {
+        auto* function = find<U::UFunction>(path);
+        auto* owner = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
+        return live(receiver) && owner && receiver->IsA(owner) ? function : nullptr;
+    }
+
+    bool struct_type(U::FStructProperty* property, const U::TCHAR* path)
+    {
+        const auto* type = property ? property->GetStruct().Get() : nullptr;
+        return type && type->GetPathName() == path;
+    }
+
+    struct Vec { double x{}, y{}; };
+    struct Color { float r, g, b, a; };
+
+    template<typename Property, typename Value>
+    bool scalar_set(U::UObject* widget, const U::TCHAR* path, const U::TCHAR* name, Value value)
+    {
+        auto* function = native_function(widget, path);
+        if (!function_shape(function, 1, sizeof(Value), sizeof(Value)) || function->GetReturnProperty() ||
+            !input<Property>(function, name, 0, sizeof(Value))) return false;
+        widget->ProcessEvent(function, &value);
+        return true;
+    }
+
+    template<typename Value>
+    bool plain_struct_set(U::UObject* widget, const U::TCHAR* path, const U::TCHAR* name,
+                          const U::TCHAR* type, Value value)
+    {
+        auto* function = native_function(widget, path);
+        if (!function_shape(function, 1, sizeof(Value), sizeof(Value)) || function->GetReturnProperty() ||
+            !struct_type(input<U::FStructProperty>(function, name, 0, sizeof(Value)), type)) return false;
+        widget->ProcessEvent(function, &value);
+        return true;
+    }
+
+    bool no_args(U::UObject* widget, const U::TCHAR* path)
+    {
+        auto* function = native_function(widget, path);
+        if (!function_shape(function, 0, 0, 0) || function->GetReturnProperty()) return false;
+        widget->ProcessEvent(function, nullptr);
+        return true;
+    }
+
+    std::optional<bool> widget_bit(U::UObject* widget, const U::TCHAR* path)
+    {
+        auto* function = native_function(widget, path);
+        auto* result = output<U::FBoolProperty>(function, 0, 1);
+        if (!function_shape(function, 1, 1, 1) || !result) return {};
+        std::uint8_t data{};
+        widget->ProcessEvent(function, &data);
+        return result->GetPropertyValueInContainer(&data);
+    }
+
+    U::UObject* widget_object(U::UObject* widget, const U::TCHAR* path, const U::TCHAR* result_class)
+    {
+        auto* function = native_function(widget, path);
+        auto* result = output<U::FObjectProperty>(function, 0, sizeof(void*));
+        if (!function_shape(function, 1, sizeof(void*), sizeof(void*)) || !result ||
+            result->GetPropertyClass().Get() != find<U::UClass>(result_class)) return nullptr;
+        U::UObject* data{};
+        widget->ProcessEvent(function, &data);
+        return live(data) ? data : nullptr;
+    }
+
+    U::UObject* owning_player(U::UObject* widget)
+    {
+        return widget_object(widget, STR("/Script/UMG.Widget:GetOwningPlayer"), controller_class);
+    }
+
+    U::UObject* parent(U::UObject* widget)
+    {
+        return widget_object(widget, STR("/Script/UMG.Widget:GetParent"), STR("/Script/UMG.PanelWidget"));
+    }
+
+    bool visibility_field(U::FEnumProperty* property)
+    {
+        const auto* type = property ? property->GetEnum().Get() : nullptr;
+        return type && type->GetPathName() == visibility_enum && property->GetUnderlyingProperty() &&
+            property->GetUnderlyingProperty()->GetSize() == 1;
+    }
+
+    std::optional<Visibility> visibility(U::UObject* widget)
+    {
+        auto* function = native_function(widget, STR("/Script/UMG.Widget:GetVisibility"));
+        if (!function_shape(function, 1, 1, 1) || !visibility_field(output<U::FEnumProperty>(function, 0, 1))) return {};
+        auto result = std::numeric_limits<std::uint8_t>::max();
+        widget->ProcessEvent(function, &result);
+        if (result > static_cast<std::uint8_t>(Visibility::self_hit_test_invisible)) return {};
+        return static_cast<Visibility>(result);
+    }
+
+    bool show(U::UObject* widget, Visibility value)
+    {
+        auto* function = native_function(widget, STR("/Script/UMG.Widget:SetVisibility"));
+        if (!function_shape(function, 1, 1, 1) || function->GetReturnProperty() ||
+            !visibility_field(input<U::FEnumProperty>(function, STR("InVisibility"), 0, 1))) return false;
+        widget->ProcessEvent(function, &value);
+        return visibility(widget) == value;
+    }
+
+    U::UObject* create_widget(U::UObject* controller, U::UClass* type)
+    {
+        auto* library = find(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
+        auto* function = find<U::UFunction>(STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
+        auto* base = find<U::UClass>(user_widget_class);
+        struct Args { U::UObject* world; U::UClass* type; U::UObject* controller; U::UObject* widget{}; };
+        auto* context = input<U::FObjectProperty>(function, STR("WorldContextObject"), offsetof(Args, world), sizeof(void*));
+        auto* kind = input<U::FClassProperty>(function, STR("WidgetType"), offsetof(Args, type), sizeof(void*));
+        auto* owner = input<U::FObjectProperty>(function, STR("OwningPlayer"), offsetof(Args, controller), sizeof(void*));
+        auto* result = output<U::FObjectProperty>(function, offsetof(Args, widget), sizeof(void*));
+        if (!live(controller) || !live(type) || !base || !type->IsChildOf(base) || !library ||
+            !library->HasAnyFlags(U::RF_ClassDefaultObject) || !function_shape(function, 4, sizeof(Args), sizeof(Args)) ||
+            function->GetOuterPrivate() != library->GetClassPrivate() || !function->HasAnyFunctionFlags(U::FUNC_Static) ||
+            !context || context->GetPropertyClass().Get() != find<U::UClass>(object_class) ||
+            !kind || kind->GetMetaClass().Get() != base || !owner || owner->GetPropertyClass().Get() != find<U::UClass>(controller_class) ||
+            !result || result->GetPropertyClass().Get() != base) return nullptr;
+        Args args{controller, type, controller};
+        library->ProcessEvent(function, &args);
+        return live(args.widget) && args.widget->GetClassPrivate() == type && owning_player(args.widget) == controller
+            ? args.widget : nullptr;
+    }
+
+    U::UObject* root(U::UObject* widget)
+    {
+        auto* tree = object(widget, STR("WidgetTree"));
+        auto* value = exact(tree, tree_class) ? object(tree, STR("RootWidget")) : nullptr;
+        return live(value) && value->GetOuterPrivate() == tree ? value : nullptr;
+    }
+
+    U::UObject* construct_child(U::UObject* tree, const U::TCHAR* path)
+    {
+        auto* type = find<U::UClass>(path);
+        if (!type || !exact(tree, tree_class)) return nullptr;
+        auto* widget = U::UObjectGlobals::StaticConstructObject(U::FStaticConstructObjectParameters{type, tree});
+        return exact(widget, path) && widget->GetOuterPrivate() == tree ? widget : nullptr;
+    }
+
+    U::UObject* attach(U::UObject* panel, U::UObject* widget)
+    {
+        const bool canvas = exact(panel, canvas_class);
+        if ((!canvas && !exact(panel, vertical_class)) || !live(widget) || parent(widget)) return nullptr;
+        auto* function = native_function(panel, canvas ? STR("/Script/UMG.CanvasPanel:AddChildToCanvas")
+                                                        : STR("/Script/UMG.VerticalBox:AddChildToVerticalBox"));
+        const auto* slot_class = canvas ? canvas_slot : vertical_slot;
+        struct Args { U::UObject* child; U::UObject* slot{}; };
+        auto* child = input<U::FObjectProperty>(function, STR("Content"), offsetof(Args, child), sizeof(void*));
+        auto* result = output<U::FObjectProperty>(function, offsetof(Args, slot), sizeof(void*));
+        if (!function_shape(function, 2, sizeof(Args), sizeof(Args)) || !child || !result ||
+            child->GetPropertyClass().Get() != find<U::UClass>(widget_class) ||
+            result->GetPropertyClass().Get() != find<U::UClass>(slot_class)) return nullptr;
+        Args args{widget};
+        panel->ProcessEvent(function, &args);
+        return exact(args.slot, slot_class) && args.slot->GetOuterPrivate() == panel && parent(widget) == panel
+            ? args.slot : nullptr;
+    }
+
+    bool place(U::UObject* slot, Vec position, Vec size, std::int32_t z)
+    {
+        return plain_struct_set(slot, STR("/Script/UMG.CanvasPanelSlot:SetPosition"), STR("InPosition"), vector_struct, position) &&
+            plain_struct_set(slot, STR("/Script/UMG.CanvasPanelSlot:SetSize"), STR("InSize"), vector_struct, size) &&
+            scalar_set<U::FIntProperty>(slot, STR("/Script/UMG.CanvasPanelSlot:SetZOrder"), STR("InZOrder"), z);
+    }
+
+    bool text(U::UObject* widget, U::UFunction* function, const U::TCHAR* argument, std::string_view value, bool native)
+    {
+        const auto size = U::FText::StaticSize();
+        if (!live(widget) || size <= 0 || size > U::FText::MaxStorageSize ||
+            !function_shape(function, 1, size, size, native) || function->GetReturnProperty() ||
+            !input<U::FTextProperty>(function, argument, 0, size)) return false;
+        const auto wide = RC::to_wstring(value);
+        const U::FText text{wide.c_str()};
+        alignas(8) std::array<std::byte, U::FText::MaxStorageSize> data{};
+        text.CopyBorrowedTo(data.data());
+        widget->ProcessEvent(function, data.data());
+        return true;
+    }
+
+    bool copy_style(U::UObject* target, U::UObject* source, const U::TCHAR* property_name,
+        const U::TCHAR* path, const U::TCHAR* argument, const U::TCHAR* type, std::optional<float> font_size = {})
+    {
+        auto* from = field<U::FStructProperty>(source, property_name);
+        auto* function = native_function(target, path);
+        constexpr std::size_t capacity = 2048;
+        const auto size = from ? from->GetSize() : 0;
+        if (!size || size > capacity || !struct_type(from, type) ||
+            !function_shape(function, 1, size, size) || function->GetReturnProperty()) return false;
+        auto* to = input<U::FStructProperty>(function, argument, 0, size);
+        if (!to || to->GetStruct().Get() != from->GetStruct().Get()) return false;
+        auto* size_property = font_size ? field<U::FFloatProperty>(to->GetStruct().Get(), STR("Size")) : nullptr;
+        if (font_size && !size_property) return false;
+        alignas(std::max_align_t) std::array<std::byte, capacity> data{};
+        to->InitializeValue_InContainer(data.data());
+        auto release = [to](std::byte* value) { to->DestroyValue_InContainer(value); };
+        const std::unique_ptr<std::byte, decltype(release)> cleanup{data.data(), release};
+        to->CopyCompleteValue(data.data(), from->ContainerPtrToValuePtr<void>(source));
+        if (font_size) *size_property->ContainerPtrToValuePtr<float>(data.data()) = *font_size;
+        target->ProcessEvent(function, data.data());
+        return true;
+    }
+
+    struct Seat
+    {
+        U::FWeakObjectPtr world, controller, viewport, menu, stock_root;
+
+        bool matches(const title::Input& input, const title::Observation& seen) const
+        {
+            return world.Get() == input.world && controller.Get() == input.controller && viewport.Get() == seen.viewport &&
+                menu.Get() == seen.menu && stock_root.Get() == root(seen.menu);
+        }
+    };
+
+    struct Button
+    {
+        std::string key;
+        U::FWeakObjectPtr widget, inner, panel;
+
+        bool attached(U::UObject* controller) const
+        {
+            auto* control = widget.Get();
+            return exact(control, button_class) && live(panel.Get()) && parent(control) == panel.Get() &&
+                owning_player(control) == controller && object(control, STR("Button_63")) == inner.Get() &&
+                exact(inner.Get(), inner_button_class);
+        }
+
+        bool enabled(U::UObject* controller) const
+        {
+            return attached(controller) && widget_bit(widget.Get(), STR("/Script/UMG.Widget:IsVisible")) == true &&
+                widget_bit(widget.Get(), STR("/Script/UMG.Widget:GetIsEnabled")) == true &&
+                widget_bit(inner.Get(), STR("/Script/UMG.Widget:IsVisible")) == true &&
+                widget_bit(inner.Get(), STR("/Script/UMG.Widget:GetIsEnabled")) == true;
+        }
+    };
+
+    struct Reference { U::UObject* button; U::UObject* inner; U::UObject* label; };
+
+    std::optional<Reference> stock_style(U::UObject* menu)
+    {
+        auto* button = object(menu, STR("Button_NewGame"));
+        auto* inner = object(button, STR("Button_63"));
+        auto* label = object(button, STR("TextBlock_0"));
+        if (!exact(button, button_class) || !exact(inner, inner_button_class) || !exact(label, text_class)) return {};
+        return Reference{button, inner, label};
+    }
+
+    std::optional<Button> mount_button(U::UObject* controller, U::UObject* panel, const Reference& reference,
+        const surface::Choice& choice, const std::optional<double>& y)
+    {
+        auto* widget = create_widget(controller, find<U::UClass>(button_class));
+        auto* inner = object(widget, STR("Button_63"));
+        auto* label = object(widget, STR("TextBlock_0"));
+        auto* update = widget ? widget->GetFunctionByNameInChain(U::FName{STR("UpdateText"), U::FNAME_Find}) : nullptr;
+        auto* focusable = field<U::FBoolProperty>(inner, STR("IsFocusable"));
+        if (!exact(widget, button_class) || !exact(inner, inner_button_class) || !exact(label, text_class) || !focusable ||
+            !update || update->GetOuterPrivate() != widget->GetClassPrivate() ||
+            !text(widget, update, STR("ButtonText"), choice.label, false)) return {};
+        focusable->SetPropertyValueInContainer(inner, true);
+        auto* slot = attach(panel, widget);
+        const bool ready = slot && (!y || place(slot, {padding, *y}, {content_width, row_height}, 1)) &&
+            copy_style(inner, reference.inner, STR("WidgetStyle"), STR("/Script/UMG.Button:SetStyle"), STR("InStyle"),
+                STR("/Script/SlateCore.ButtonStyle")) &&
+            copy_style(inner, reference.inner, STR("BackgroundColor"), STR("/Script/UMG.Button:SetBackgroundColor"),
+                STR("InBackgroundColor"), linear_color) &&
+            copy_style(inner, reference.inner, STR("ColorAndOpacity"), STR("/Script/UMG.Button:SetColorAndOpacity"),
+                STR("InColorAndOpacity"), linear_color) &&
+            copy_style(label, reference.label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct,
+                y ? std::optional{22.0f} : std::nullopt) &&
+            copy_style(label, reference.label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
+                STR("InColorAndOpacity"), slate_color) && show(widget, Visibility::visible);
+        if (!ready)
+        {
+            if (parent(widget) == panel) no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
+            return {};
+        }
+        return Button{std::string{choice.key}, widget, inner, panel};
+    }
+
+    bool label(U::UObject* tree, U::UObject* canvas, U::UObject* stock, std::string_view value,
+               float size, double y, double height)
+    {
+        auto* widget = construct_child(tree, text_class);
+        if (!widget ||
+            !copy_style(widget, stock, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct, size) ||
+            !copy_style(widget, stock, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
+                STR("InColorAndOpacity"), slate_color) ||
+            !text(widget, native_function(widget, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), value, true) ||
+            !scalar_set<U::FBoolProperty>(widget, STR("/Script/UMG.TextBlock:SetAutoWrapText"), STR("InAutoTextWrap"), true) ||
+            !show(widget, Visibility::hit_test_invisible)) return false;
+        return place(attach(canvas, widget), {padding, y}, {content_width, height}, 1);
+    }
+
+    std::optional<Vec> viewport_size(U::UObject* controller)
+    {
+        auto* layout = find(STR("/Script/UMG.Default__WidgetLayoutLibrary"));
+        auto* size = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportSize"));
+        auto* scale = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportScale"));
+        struct Size { U::UObject* context; Vec result{}; };
+        struct Scale { U::UObject* context; float result{}; };
+        const auto qualifies = [layout](U::UFunction* query, std::size_t extent, std::size_t aligned) {
+            auto* context = input<U::FObjectProperty>(query, STR("WorldContextObject"), 0, sizeof(void*));
+            return layout && layout->HasAnyFlags(U::RF_ClassDefaultObject) && function_shape(query, 2, extent, aligned) &&
+                query->GetOuterPrivate() == layout->GetClassPrivate() && query->HasAnyFunctionFlags(U::FUNC_Static) &&
+                context && context->GetPropertyClass().Get() == find<U::UClass>(object_class);
+        };
+        if (!qualifies(size, sizeof(Size), sizeof(Size)) || !qualifies(scale, offsetof(Scale, result) + sizeof(float), sizeof(Scale)) ||
+            !struct_type(output<U::FStructProperty>(size, offsetof(Size, result), sizeof(Vec)), vector_struct) ||
+            !output<U::FFloatProperty>(scale, offsetof(Scale, result), sizeof(float))) return {};
+        Size metrics{controller};
+        Scale dpi{controller};
+        layout->ProcessEvent(size, &metrics);
+        layout->ProcessEvent(scale, &dpi);
+        if (!(metrics.result.x >= 1 && metrics.result.x <= 16384 && metrics.result.y >= 1 && metrics.result.y <= 16384 &&
+            dpi.result >= .25f && dpi.result <= 8.0f)) return {};
+        return Vec{metrics.result.x / dpi.result, metrics.result.y / dpi.result};
+    }
+
+    bool position_in_viewport(U::UObject* view, Vec position)
+    {
+        auto* function = native_function(view, STR("/Script/UMG.UserWidget:SetPositionInViewport"));
+        struct Args { Vec position; bool remove_dpi{}; };
+        if (!function_shape(function, 2, offsetof(Args, remove_dpi) + 1, sizeof(Args)) || function->GetReturnProperty() ||
+            !struct_type(input<U::FStructProperty>(function, STR("Position"), 0, sizeof(Vec)), vector_struct) ||
+            !input<U::FBoolProperty>(function, STR("bRemoveDPIScale"), offsetof(Args, remove_dpi), 1)) return false;
+        Args args{position};
+        view->ProcessEvent(function, &args);
+        return true;
+    }
+
+    bool valid_text(std::string_view value, std::size_t maximum, bool multiline = false)
+    {
+        return value.size() <= maximum && std::ranges::none_of(value, [multiline](unsigned char c) {
+            return (c < ' ' && !(multiline && c == '\n')) || c == 0x7f;
+        });
+    }
+
+    bool ready_thread() { return U::IsInGameThreadRaw(); }
+
+    bool set_focus(U::UObject* widget, U::UObject* controller)
+    {
+        auto* function = native_function(widget, STR("/Script/UMG.Widget:SetUserFocus"));
+        auto* parameter = input<U::FObjectProperty>(function, STR("PlayerController"), 0, sizeof(void*));
+        if (!function_shape(function, 1, sizeof(void*), sizeof(void*)) || function->GetReturnProperty() ||
+            !parameter || parameter->GetPropertyClass().Get() != find<U::UClass>(controller_class)) return false;
+        widget->ProcessEvent(function, &controller);
+        return true;
+    }
+
+    bool has_focus(U::UObject* widget, U::UObject* controller)
+    {
+        auto* function = native_function(widget, STR("/Script/UMG.Widget:HasUserFocus"));
+        struct Args { U::UObject* controller; std::uint8_t found{}; };
+        auto* parameter = input<U::FObjectProperty>(function, STR("PlayerController"), 0, sizeof(void*));
+        auto* result = output<U::FBoolProperty>(function, offsetof(Args, found), 1);
+        if (!function_shape(function, 2, offsetof(Args, found) + 1, sizeof(Args)) || !result ||
+            !parameter || parameter->GetPropertyClass().Get() != find<U::UClass>(controller_class)) return false;
+        Args args{controller};
+        widget->ProcessEvent(function, &args);
+        return result->GetPropertyValueInContainer(&args);
+    }
+
+    U::UFunction* pressed_function(U::UObject* widget)
+    {
+        const U::FName name{press_name, U::FNAME_Find};
+        auto* function = exact(widget, button_class) && !name.IsNone() ? widget->GetFunctionByNameInChain(name) : nullptr;
+        return function_shape(function, 0, 0, 0, false) && !function->GetReturnProperty() &&
+            function->GetOuterPrivate() == widget->GetClassPrivate() ? function : nullptr;
+    }
+
+    bool broadcast_pressed(U::UObject* widget, U::UObject* inner)
+    {
+        const auto* callback = pressed_function(widget);
+        auto* property = field<U::FMulticastInlineDelegateProperty>(inner, STR("OnPressed"));
+        auto* signature = find<U::UFunction>(STR("/Script/UMG.OnButtonPressedEvent__DelegateSignature"));
+        if (!callback || !function_shape(signature, 0, 0, 0, false) || signature->GetReturnProperty() ||
+            !property || property->GetSignatureFunction().Get() != signature || property->GetSize() != sizeof(U::FMulticastScriptDelegate))
+            return false;
+        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(inner);
+        if (delegate->Num() != 1 || !delegate->Contains(widget, U::FName{press_name, U::FNAME_Find})) return false;
+        delegate->ProcessMulticastDelegate<U::UObject>(nullptr);
+        return true;
+    }
+
+    bool cover(U::UObject* widget, Color color)
+    {
+        return plain_struct_set(widget, STR("/Script/UMG.Border:SetBrushColor"), STR("InBrushColor"), linear_color, color) &&
+            show(widget, Visibility::hit_test_invisible);
+    }
+}
+
+struct surface::Surface::State
+{
+    Seat seat;
+    U::FWeakObjectPtr overlay, rail, press;
+    std::vector<Button> buttons;
+    std::optional<Visibility> restore_stock;
+    std::optional<Vec> extent;
+    std::optional<std::size_t> pending;
+    Clock::time_point next_reflow{};
+    double height{};
+
+    bool matches(const title::Input& input) const
+    {
+        if (!ready_thread()) return false;
+        const auto seen = title::observe(input);
+        return seen && seen->ready() && seat.matches(input, *seen);
+    }
+
+    bool update_layout(U::UObject* controller)
+    {
+        auto* view = overlay.Get();
+        if (!view) return !restore_stock;
+        auto* rail_slot = rail.Get();
+        const auto size = viewport_size(controller);
+        if (!size || !exact(rail_slot, canvas_slot) || !exact(view, wrapper_class)) return false;
+        if (extent && extent->x == size->x && extent->y == size->y) return true;
+
+        constexpr auto width = content_width + 2 * padding;
+        const auto margin = std::min({12.0, size->x / 8, size->y / 8});
+        const auto scale = std::min({1.0, (size->x - 2 * margin) / width, (size->y - 2 * margin) / height});
+        const auto rail_width = std::min(size->x, std::max(width * scale, size->x * .26));
+        const auto x = std::max(0.0, (rail_width - width * scale) / 2);
+        const auto y = std::max(margin, size->y * .59 - height * scale);
+        if (!place(rail_slot, {-x / scale, -y / scale}, {rail_width / scale, size->y / scale}, -1) ||
+            !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderScale"), STR("Scale"), vector_struct, Vec{scale, scale}) ||
+            !position_in_viewport(view, {x, y})) return false;
+        extent = size;
+        return true;
+    }
+
+    void dismiss(bool restore = true)
+    {
+        pending.reset();
+        auto* controller = seat.controller.Get();
+        auto* stock_root = seat.stock_root.Get();
+        if (auto* view = overlay.Get(); live(controller) && exact(view, wrapper_class) && owning_player(view) == controller)
+            no_args(view, STR("/Script/UMG.Widget:RemoveFromParent"));
+        else
+            for (const auto& button : buttons)
+                if (live(controller) && button.attached(controller))
+                    no_args(button.widget.Get(), STR("/Script/UMG.Widget:RemoveFromParent"));
+        if (restore && restore_stock && live(stock_root) && root(seat.menu.Get()) == stock_root &&
+            owning_player(seat.menu.Get()) == controller && visibility(stock_root) == Visibility::collapsed)
+            show(stock_root, *restore_stock);
+    }
+};
+
+surface::Surface::Surface() = default;
+surface::Surface::~Surface() { clear(); }
+
+bool surface::Surface::render(const title::Input& input, const Page& page)
+{
+    if (!ready_thread() || page.choices.empty() || page.choices.size() > max_rows || page.heading.empty() ||
+        !valid_text(page.heading, 160, true) || !valid_text(page.note, 300, true)) return false;
+    for (std::size_t i = 0; i < page.choices.size(); ++i)
+    {
+        const auto& choice = page.choices[i];
+        if (choice.key.empty() || choice.label.empty() || !valid_text(choice.key, 96) || !valid_text(choice.label, 120) ||
+            std::ranges::find(page.choices.first(i), choice.key, &Choice::key) != page.choices.begin() + i) return false;
+    }
+
+    auto* view_class = load_wrapper();
+    const auto seen = title::observe(input);
+    if (!view_class || !seen || !seen->ready()) return false;
+    auto* stock_root = root(seen->menu);
+    const auto reference = stock_style(seen->menu);
+    const auto stock_visibility = visibility(stock_root);
+    auto* callback = reference ? pressed_function(reference->button) : nullptr;
+    if (!stock_visibility || !callback) return false;
+    const bool same_seat = active && active->seat.matches(input, *seen);
+
+    auto next = std::make_unique<State>();
+    next->seat = {input.world, input.controller, seen->viewport, seen->menu, stock_root};
+    next->press = callback;
+    const double first = page.note.empty() ? 96 : 152;
+    next->height = first + page.choices.size() * (row_height + row_gap) + padding;
+    auto* view = create_widget(input.controller, view_class);
+    auto* tree = object(view, STR("WidgetTree"));
+    auto* canvas = root(view);
+    auto* placeholder = object(view, STR("TextBlock_Notes"));
+    if (!exact(view, wrapper_class) || !exact(canvas, canvas_class) || !exact(placeholder, text_class) ||
+        !show(view, Visibility::collapsed) || !show(placeholder, Visibility::collapsed) ||
+        !plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"),
+            vector_struct, Vec{content_width + 2 * padding, next->height}) ||
+        !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderTransformPivot"), STR("Pivot"), vector_struct, Vec{}) ||
+        !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{110})) return false;
+    next->overlay = view;
+    const auto fail = [&] { next->dismiss(false); return false; };
+    if (widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) != true) return fail();
+
+    auto* rail = construct_child(tree, border_class);
+    auto* divider = construct_child(tree, border_class);
+    if (!cover(rail, {.006f, .004f, .002f, .95f}) || !cover(divider, {.42f, .20f, .012f, 1.0f})) return fail();
+    next->rail = attach(canvas, rail);
+    if (!place(attach(canvas, divider), {padding, next->height - 7}, {content_width, 2}, 0) ||
+        !label(tree, canvas, reference->label, page.heading, 34, 0, 92) ||
+        (!page.note.empty() && !label(tree, canvas, reference->label, page.note, 17, 91, 60))) return fail();
+
+    next->buttons.reserve(page.choices.size());
+    double y = first;
+    for (const auto& choice : page.choices)
+    {
+        auto button = mount_button(input.controller, canvas, *reference, choice, y);
+        if (!button) return fail();
+        next->buttons.push_back(std::move(*button));
+        y += row_height + row_gap;
+    }
+    if (!next->matches(input) || !next->update_layout(input.controller) || !show(view, Visibility::self_hit_test_invisible))
+        return fail();
+    if (same_seat && active->restore_stock) next->restore_stock = active->restore_stock;
+    else next->restore_stock = stock_visibility;
+    if (!show(stock_root, Visibility::collapsed)) return fail();
+    if (active) active->dismiss(!same_seat);
+    active = std::move(next);
+    const auto preferred = std::ranges::find(active->buttons, page.focus, &Button::key);
+    const auto& initial = preferred == active->buttons.end() ? active->buttons.front() : *preferred;
+    set_focus(initial.inner.Get(), input.controller);
+    return true;
+}
+
+bool surface::Surface::render_stock_back(const title::Input& input)
+{
+    if (!ready_thread()) return false;
+    const auto seen = title::observe(input);
+    if (!seen || !seen->ready()) return false;
+    if (active && !active->restore_stock && active->matches(input) && mounted(input)) return true;
+    const auto reference = stock_style(seen->menu);
+    auto* stock_root = root(seen->menu);
+    auto* panel = reference ? parent(reference->button) : nullptr;
+    auto* callback = reference ? pressed_function(reference->button) : nullptr;
+    if (!live(stock_root) || !live(panel) || !callback || parent(object(seen->menu, STR("Button_SETTINGS"))) != panel ||
+        parent(object(seen->menu, STR("Button_QUIT"))) != panel) return false;
+    auto button = mount_button(input.controller, panel, *reference, {"modes", "Back to modes"}, {});
+    if (!button) return false;
+
+    auto next = std::make_unique<State>();
+    next->seat = {input.world, input.controller, seen->viewport, seen->menu, stock_root};
+    next->press = callback;
+    next->buttons.push_back(std::move(*button));
+    if (!next->matches(input)) { next->dismiss(); return false; }
+    if (active) active->dismiss();
+    active = std::move(next);
+    return true;
+}
+
+void surface::Surface::clear()
+{
+    if (active && ready_thread()) active->dismiss();
+    active.reset();
+}
+
+bool surface::Surface::mounted(const title::Input& input) const
+{
+    if (!active || !active->matches(input)) return false;
+    if (active->restore_stock)
+    {
+        auto* view = active->overlay.Get();
+        return exact(view, wrapper_class) && owning_player(view) == input.controller &&
+            widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) == true &&
+            visibility(view) == Visibility::self_hit_test_invisible && visibility(active->seat.stock_root.Get()) == Visibility::collapsed;
+    }
+    return widget_bit(active->seat.stock_root.Get(), STR("/Script/UMG.Widget:IsVisible")) == true &&
+        active->buttons.front().attached(input.controller);
+}
+
+bool surface::Surface::reflow(const title::Input& input)
+{
+    if (!active || !ready_thread() || active->seat.world.Get() != input.world || active->seat.controller.Get() != input.controller)
+        return false;
+    if (!active->restore_stock) return true;
+    const auto now = Clock::now();
+    if (now < active->next_reflow) return true;
+    active->next_reflow = now + std::chrono::milliseconds{150};
+    return mounted(input) && active->update_layout(input.controller);
+}
+
+bool surface::Surface::focus(const title::Input& input, std::string_view key)
+{
+    if (!mounted(input)) return false;
+    const auto button = std::ranges::find(active->buttons, key, &Button::key);
+    return button != active->buttons.end() && button->enabled(input.controller) && set_focus(button->inner.Get(), input.controller);
+}
+
+std::optional<std::string> surface::Surface::focused(const title::Input& input) const
+{
+    if (!mounted(input)) return {};
+    for (const auto& button : active->buttons)
+        if (button.enabled(input.controller) && has_focus(button.inner.Get(), input.controller)) return button.key;
+    return {};
+}
+
+std::optional<std::pair<bool, bool>> surface::Surface::stock_navigation(const title::Input& input) const
+{
+    if (!ready_thread()) return {};
+    const auto seen = title::observe(input);
+    if (!seen || !seen->ready()) return {};
+    auto* stock_root = root(seen->menu);
+    auto* start = object(seen->menu, STR("Button_NewGame"));
+    auto* instance = object(input.world, STR("OwningGameInstance"));
+    auto* exists = field<U::FBoolProperty>(instance, STR("SaveFileExists"));
+    auto* slot = object(instance, STR("SaveSlot_Ref"));
+    if (!exact(start, button_class) || !exact(instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C")) || !exists)
+        return {};
+    const auto stock = widget_bit(stock_root, STR("/Script/UMG.Widget:IsVisible"));
+    const auto start_visible = widget_bit(start, STR("/Script/UMG.Widget:IsVisible"));
+    if (!stock || !start_visible) return {};
+    const bool can_continue = *start_visible && exists->GetPropertyValueInContainer(instance) &&
+        exact(slot, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C"));
+    return std::pair{*stock, can_continue};
+}
+
+bool surface::Surface::capture_press(U::UObject* widget, U::UFunction* function)
+{
+    if (!active || !function || function != active->press.Get() || !ready_thread()) return false;
+    const auto button = std::ranges::find_if(active->buttons, [widget](const Button& item) { return item.widget.Get() == widget; });
+    if (button == active->buttons.end() || !button->enabled(active->seat.controller.Get())) return false;
+    if (!active->pending) active->pending = static_cast<std::size_t>(button - active->buttons.begin());
+    return true;
+}
+
+std::optional<std::string> surface::Surface::take_press(const title::Input& input)
+{
+    if (!active || !active->pending || !ready_thread()) return {};
+    const auto index = *std::exchange(active->pending, {});
+    if (!mounted(input) || !active->buttons[index].enabled(input.controller)) return {};
+    return active->buttons[index].key;
+}
+
+bool surface::Surface::press_fixture(const title::Input& input, std::string_view key)
+{
+    if (!mounted(input) || active->pending) return false;
+    const auto button = std::ranges::find(active->buttons, key, &Button::key);
+    return button != active->buttons.end() && button->enabled(input.controller) &&
+        broadcast_pressed(button->widget.Get(), button->inner.Get()) && active->pending.has_value();
+}
+
+bool surface::Surface::activate_stock_quit(const title::Input& input)
+{
+    if (!ready_thread()) return false;
+    const auto seen = title::observe(input);
+    if (!seen || !seen->ready()) return false;
+    auto* widget = object(seen->menu, STR("Button_QUIT"));
+    auto* inner = object(widget, STR("Button_63"));
+    const auto reference = stock_style(seen->menu);
+    return reference && exact(widget, button_class) && exact(inner, inner_button_class) && parent(widget) &&
+        parent(widget) == parent(reference->button) && widget_bit(inner, STR("/Script/UMG.Widget:GetIsEnabled")) == true &&
+        broadcast_pressed(widget, inner);
+}

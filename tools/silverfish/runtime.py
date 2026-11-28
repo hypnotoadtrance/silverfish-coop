@@ -1718,6 +1718,10 @@ class Bridge:
                     if native_title_entry.PANEL_KEY in data:
                         raise ValueError("Repeated co-op title panel report")
                     data[native_title_entry.PANEL_KEY] = native_title_entry.parse_panel(fields, data.get("state"), data.get("map"))
+                elif fields[0] == native_title_entry.MENU_TAG:
+                    if native_title_entry.MENU_KEY in data or data.get("map") != native_title_entry.MAP:
+                        raise ValueError("Unexpected native title menu scope")
+                    data[native_title_entry.MENU_KEY] = native_title_entry.parse_menu(fields)
                 elif fields[0] == native_title_entry.STARTUP_TAG:
                     if native_title_entry.STARTUP_KEY in data:
                         raise ValueError("Repeated embedded engine startup frame")

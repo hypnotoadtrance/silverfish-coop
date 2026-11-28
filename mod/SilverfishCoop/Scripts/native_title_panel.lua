@@ -158,7 +158,13 @@ local function remove_display(preserve_route)
         close_form(old, preserve_route)
         surface.remove(old.view)
         controls.remove(old.solo_back)
-        show_stock(old, true)
+        if old.front_native then
+            if valid(old.context.world) and valid(old.context.controller) then
+                SilverfishSetNativeTitleMenuOffer(old.context.world:GetAddress(), old.context.controller:GetAddress(), 0)
+            end
+        else
+            show_stock(old, true)
+        end
     end
 end
 
@@ -183,6 +189,24 @@ local function steam_available()
     local available = file:read(3) == "1\n"
     file:close()
     return available
+end
+
+local function set_native_offer(owner, offer)
+    if type(SilverfishSetNativeTitleMenuOffer) ~= "function" then return false end
+    local choices = offer and actions[offer.choices] or {}
+    local bits = (choices.host and 1 or 0) + (choices.join and 2 or 0)
+    if choices.join and direct_join and steam_available() then bits = bits + 4 end
+    local context = owner.context
+    return SilverfishSetNativeTitleMenuOffer(context.world:GetAddress(), context.controller:GetAddress(), bits) == true
+end
+
+local function release_native_front(owner)
+    if not owner.front_native then return true end
+    local context = owner.context
+    if not SilverfishReleaseNativeTitleMenu(context.world:GetAddress(), context.controller:GetAddress()) then return false end
+    owner.front_native = nil
+    owner.stock_visibility = owner.root:GetVisibility()
+    return true
 end
 
 local function multiplayer(offer, focus, note)
@@ -228,6 +252,9 @@ local function mount(context, offer)
     local owner = {context = context, offer = offer, parent = parent, root = root,
         stock_visibility = root:GetVisibility(), startup_until = not offer and os.time() + 8 or nil}
     session = owner
+    owner.front_native = set_native_offer(owner, offer)
+    if owner.front_native and not (offer and offer.note) then return end
+    if not release_native_front(owner) then error("title_panel_stock_menu_unavailable", 0) end
     if offer and offer.note then
         singleplayer_title = nil
         show_stock(owner, false)
@@ -606,6 +633,7 @@ local function poll_steam_invite(context)
     end
     if local_version then
         if not valid_version(local_version) or host_version ~= "-" and not valid_version(host_version) then return end
+        if not release_native_front(session) then return end
         last_steam_invite = nonce
         controls.remove(session.solo_back)
         session.solo_back, singleplayer_title = nil, nil
@@ -618,6 +646,7 @@ local function poll_steam_invite(context)
         return
     end
     if #port > 5 or tonumber(port) > 65535 then return end
+    if not release_native_front(session) then return end
     if handle_join_form("join", current.state, current.phase, context,
         {nonce = nonce, port = port, browser = browser_offer ~= nil}) then
         last_steam_invite = nonce
@@ -1098,6 +1127,14 @@ local function update_title()
         report = nil
         return
     end
+    if session.front_native then
+        local action = SilverfishTakeNativeTitleMenuRoute(context.world:GetAddress(), context.controller:GetAddress())
+        if action and release_native_front(session) then
+            show_stock(session, false)
+            dispatch(action)
+        end
+    end
+    if not session then return end
     local form = session.form
     -- A worker response can replace a stock button before its queued press runs.
     if surface.press_pending(session.view) or (session.solo_back and session.solo_back.pending)
@@ -1216,7 +1253,9 @@ function panel.sync(state, phase)
     if dismissed == offer.generation then return end
     if session and not session.offer and same_title(context, session.context) then
         session.offer = offer
-        if session.startup_multiplayer and not pcall(multiplayer, offer) then
+        if session.front_native then
+            set_native_offer(session, offer)
+        elseif session.startup_multiplayer and not pcall(multiplayer, offer) then
             unavailable()
             return
         end
@@ -1225,6 +1264,10 @@ function panel.sync(state, phase)
     end
     if session and same_title(context, session.context) and session.offer.generation == offer.generation
         and session.offer.choices == offer.choices then
+        if session.front_native and os.time() ~= session.native_offer_checked_at then
+            session.native_offer_checked_at = os.time()
+            set_native_offer(session, offer)
+        end
         session.offer = offer
         return
     end

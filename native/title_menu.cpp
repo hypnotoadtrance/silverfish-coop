@@ -1,0 +1,319 @@
+#include "title_menu.hpp"
+
+#include "save_scope.hpp"
+#include "title_startup.hpp"
+#include "title_surface.hpp"
+
+#include <array>
+#include <chrono>
+
+#include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <Unreal/AActor.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/FFrame.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Hooks/Hooks.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+#include <Windows.h>
+
+namespace menu = silverfish::native_title_menu;
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace H = U::Hook;
+    namespace title = silverfish::native_title_entry;
+    namespace surface = silverfish::native_title_surface;
+    using Clock = std::chrono::steady_clock;
+    using Lua = RC::LuaMadeSimple::Lua;
+
+    enum class Page { modes, singleplayer, multiplayer, handoff, scripted };
+    constexpr std::array page_names{"modes", "singleplayer", "multiplayer", "handoff", "scripted"};
+    constexpr std::array mode_buttons{
+        surface::Choice{"singleplayer", "Singleplayer"}, surface::Choice{"multiplayer", "Multiplayer"},
+        surface::Choice{"quit", "Quit"}
+    };
+    constexpr std::array back_button{surface::Choice{"modes", "Back"}};
+    constexpr std::array multiplayer_buttons{
+        surface::Choice{"host", "Host Game"}, surface::Choice{"join", "Join by Direct IP"},
+        surface::Choice{"steam-public", "Public Steam Lobbies"}
+    };
+    constexpr unsigned int can_host = 1, can_join = 2, public_steam = 4;
+    constexpr std::wstring_view add_menu_path =
+        STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:AddMenu");
+
+    surface::Surface view;
+    U::FWeakObjectPtr world, controller, stock_menu;
+    Page page = Page::modes;
+    unsigned int offer{};
+    std::string route;
+    Clock::time_point next_probe{};
+    H::GlobalCallbackId script_hook = H::ERROR_ID, event_hook = H::ERROR_ID;
+    bool rendering{}, awaiting_title = true;
+
+    bool belongs_to(const title::Input& input)
+    {
+        return world.Get() == input.world && controller.Get() == input.controller && stock_menu.Get();
+    }
+
+    bool render(const title::Input& input, Page next, std::string_view focus = {})
+    {
+        if (rendering) return false;
+        rendering = true;
+        bool ok{};
+        switch (next)
+        {
+        case Page::modes:
+            ok = view.render(input, {"Project Silverfish", {}, mode_buttons, focus.empty() ? "singleplayer" : focus});
+            break;
+        case Page::singleplayer:
+            ok = view.render_stock_back(input);
+            break;
+        case Page::multiplayer:
+        {
+            std::array<surface::Choice, 4> choices;
+            std::size_t count{};
+            for (std::size_t i = 0; i < multiplayer_buttons.size(); ++i)
+                if (offer & (1u << i)) choices[count++] = multiplayer_buttons[i];
+            choices[count++] = back_button.front();
+            ok = view.render(input, {"Multiplayer", offer ? "" : "Starting multiplayer…",
+                std::span{choices}.first(count), focus.empty() ? choices.front().key : focus});
+            break;
+        }
+        case Page::handoff:
+        case Page::scripted:
+            break;
+        }
+        if (ok) page = next;
+        rendering = false;
+        return ok;
+    }
+
+    void mount(const title::Input& input)
+    {
+        if (rendering || belongs_to(input) || silverfish::native_save_scope::active()) return;
+        const auto stock = title::observe(input);
+        if (!stock || !stock->ready()) return;
+        menu::clear();
+        if (!render(input, Page::modes)) return;
+        world = input.world;
+        controller = input.controller;
+        stock_menu = stock->menu;
+        awaiting_title = false;
+    }
+
+    void on_event(U::UObject* object, U::UFunction* function)
+    {
+        if (rendering || !object || !function || !U::IsInGameThreadRaw()) return;
+        if (world.Get())
+        {
+            (void)view.capture_press(object, function);
+            return;
+        }
+        if (!awaiting_title || !U::UnrealInitializer::ShouldUseHashTables()) return;
+        static const U::FName add_menu{STR("AddMenu"), U::FNAME_Add};
+        if (function->GetNamePrivate() != add_menu || function->GetPathName() != add_menu_path ||
+            object->GetClassPrivate() != function->GetOuterPrivate()) return;
+        auto* active_world = static_cast<U::AActor*>(object)->GetWorld();
+        mount({active_world, object, title::Phase::ready});
+    }
+
+    bool change_offer(const title::Input& input, unsigned int next)
+    {
+        if (offer == next) return true;
+        const auto previous = offer;
+        offer = next;
+        if (page != Page::multiplayer || render(input, page)) return true;
+        offer = previous;
+        return false;
+    }
+
+    bool dispatch(const title::Input& input, std::string_view key)
+    {
+        if (key == "modes")
+            return render(input, Page::modes, page == Page::singleplayer ? "singleplayer" : "multiplayer");
+        if (page == Page::modes)
+        {
+            if (key == "quit") return view.activate_stock_quit(input);
+            if (key == "multiplayer") return render(input, Page::multiplayer);
+            if (key == "singleplayer" && title::refresh_singleplayer(input).empty())
+                return render(input, Page::singleplayer);
+            return false;
+        }
+        if (page != Page::multiplayer) return false;
+        for (std::size_t i = 0; i < multiplayer_buttons.size(); ++i)
+        {
+            if ((offer & (1u << i)) && key == multiplayer_buttons[i].key)
+            {
+                route.assign(key);
+                page = Page::handoff;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::optional<title::Input> script_input(lua_State* state, int arguments)
+    {
+        if (!U::IsInGameThreadRaw() || lua_gettop(state) != arguments || !lua_isinteger(state, 1)
+            || !lua_isinteger(state, 2) || !world.Get() || !controller.Get() || !stock_menu.Get()
+            || static_cast<std::uintptr_t>(lua_tointeger(state, 1)) != reinterpret_cast<std::uintptr_t>(world.Get())
+            || static_cast<std::uintptr_t>(lua_tointeger(state, 2)) != reinterpret_cast<std::uintptr_t>(controller.Get()))
+            return {};
+        return title::Input{static_cast<U::UWorld*>(world.Get()), controller.Get(), title::Phase::ready};
+    }
+
+    int lua_offer(const Lua& lua)
+    {
+        auto* state = lua.get_lua_state();
+        const auto input = script_input(state, 3);
+        if (!input || page == Page::scripted || !lua_isinteger(state, 3)) return 0;
+        const auto bits = lua_tointeger(state, 3);
+        if (bits < 0 || bits > (can_host | can_join | public_steam)
+            || ((bits & public_steam) && !(bits & can_join))) return 0;
+        if (!change_offer(*input, static_cast<unsigned int>(bits))) return 0;
+        lua_pushboolean(state, true);
+        return 1;
+    }
+
+    int lua_take_route(const Lua& lua)
+    {
+        const auto input = script_input(lua.get_lua_state(), 2);
+        if (!input || page != Page::handoff || route.empty()) return 0;
+        lua.set_string(route);
+        route.clear();
+        return 1;
+    }
+
+    int lua_to_script(const Lua& lua)
+    {
+        auto* state = lua.get_lua_state();
+        const auto input = script_input(state, 2);
+        const auto stock = input ? title::observe(*input) : std::nullopt;
+        if (!stock || !stock->ready() || stock->menu != stock_menu.Get() || page == Page::scripted) return 0;
+        route.clear();
+        view.clear();
+        page = Page::scripted;
+        lua_pushboolean(state, true);
+        return 1;
+    }
+}
+
+bool menu::enabled()
+{
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"SILVERFISH_COOP_NATIVE_TITLE_MENU", value, 2) == 1 && value[0] == L'1';
+}
+
+void menu::install_hooks()
+{
+    if (!enabled() || script_hook != H::ERROR_ID || event_hook != H::ERROR_ID) return;
+    script_hook = H::RegisterProcessLocalScriptFunctionPostCallback(
+        [](auto&, U::UObject* object, U::FFrame& frame, void*) { on_event(object, frame.Node()); },
+        {false, true, STR("SilverfishCoopNative"), STR("Mount native title after stock AddMenu")});
+    event_hook = H::RegisterProcessEventPostCallback(
+        [](auto&, U::UObject* object, U::UFunction* function, void*) { on_event(object, function); },
+        {false, true, STR("SilverfishCoopNative"), STR("Capture native title control presses")});
+}
+
+void menu::uninstall_hooks()
+{
+    if (script_hook != H::ERROR_ID) H::UnregisterCallback(script_hook);
+    if (event_hook != H::ERROR_ID) H::UnregisterCallback(event_hook);
+    script_hook = event_hook = H::ERROR_ID;
+}
+
+void menu::clear()
+{
+    if (rendering) return;
+    view.clear();
+    world = controller = stock_menu = U::FWeakObjectPtr{};
+    offer = 0;
+    route.clear();
+    page = Page::modes;
+    next_probe = {};
+    awaiting_title = true;
+}
+
+void menu::tick(U::UEngine* engine)
+{
+    if (script_hook == H::ERROR_ID && event_hook == H::ERROR_ID) return;
+    if (rendering || !U::IsInGameThreadRaw()) return;
+    if (!world.Get())
+    {
+        const auto now = Clock::now();
+        if (now < next_probe) return;
+        next_probe = now + std::chrono::milliseconds{250};
+        if (const auto input = silverfish::native_title_startup::command_context(engine)) mount(*input);
+        return;
+    }
+    if (page == Page::scripted) return;
+    const title::Input input{static_cast<U::UWorld*>(world.Get()), controller.Get(), title::Phase::ready};
+    if (!input.controller || !stock_menu.Get())
+    {
+        clear();
+        return;
+    }
+    if (page != Page::handoff)
+    {
+        if (const auto pressed = view.take_press(input)) (void)dispatch(input, *pressed);
+        (void)view.reflow(input);
+    }
+}
+
+std::string menu::status_rows(bool stock_observation)
+{
+    if (!world.Get() || !controller.Get() || !stock_menu.Get()) return {};
+    const title::Input input{static_cast<U::UWorld*>(world.Get()), controller.Get(), title::Phase::ready};
+    const auto focus = view.focused(input);
+    std::string row = "native-title-menu\t";
+    row.append(page_names[static_cast<std::size_t>(page)]).append("\t").append(focus.value_or("-")).append("\t");
+    if (page == Page::modes) row.append("singleplayer,multiplayer,quit");
+    else if (page == Page::singleplayer) row.append("modes");
+    else if (page == Page::multiplayer || page == Page::handoff)
+    {
+        for (std::size_t i = 0; i < multiplayer_buttons.size(); ++i)
+            if (offer & (1u << i)) row.append(multiplayer_buttons[i].key).append(",");
+        row.append("modes");
+    }
+    else row.append("-");
+    row.append("\n");
+    if (stock_observation)
+    {
+        if (const auto stock = view.stock_navigation(input))
+            row.append("native-title-menu-stock\t").append(stock->first ? "1\t" : "0\t")
+                .append(stock->second ? "1\n" : "0\n");
+    }
+    return row;
+}
+
+bool menu::fixture_command(std::span<const std::string_view> args, const title::Input& input)
+{
+    if (args.empty() || !belongs_to(input) || page == Page::scripted) return false;
+    const auto press = [&](std::string_view key) {
+        if (key == "quit" || !view.press_fixture(input, key)) return false;
+        const auto action = view.take_press(input);
+        return action && dispatch(input, *action);
+    };
+    if (args.size() == 1)
+    {
+        if (args[0] == "observe") return view.stock_navigation(input).has_value();
+        if (args[0] == "offer") return page == Page::multiplayer && change_offer(input, can_host | can_join);
+        if (args[0] == "activate")
+        {
+            const auto focus = view.focused(input);
+            return focus && press(*focus);
+        }
+    }
+    if (args.size() != 2 || args[1] == "quit") return false;
+    if (args[0] == "focus") return view.focus(input, args[1]);
+    return args[0] == "click" && press(args[1]);
+}
+
+void menu::register_lua(Lua& lua)
+{
+    lua.register_function("SilverfishSetNativeTitleMenuOffer", lua_offer);
+    lua.register_function("SilverfishTakeNativeTitleMenuRoute", lua_take_route);
+    lua.register_function("SilverfishReleaseNativeTitleMenu", lua_to_script);
+}

@@ -1,5 +1,6 @@
 #include "title_startup.hpp"
 #include "local_bridge.hpp"
+#include "title_menu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -174,6 +175,7 @@ namespace
             frame.append("schema\t1\nseq\t").append(std::to_string(sequence));
             frame.append("\nsession\tidle\tready\t/Game/Classes/Maps/MainMenu_P\t0\t0\n");
             frame.append(rows->title).append("\n").append(*rows->startup).append("\n");
+            frame.append(silverfish::native_title_menu::status_rows());
         }
         const auto completed = Clock::now();
         std::lock_guard lock(state_mutex);
@@ -256,12 +258,17 @@ void silverfish::native_title_startup::install_hooks()
                 iteration.PreventOriginalFunctionCall();
                 (void)iteration.TrySetReturnValue(false);
             }
+            else native_title_menu::clear();
         },
         {false, true, mod_name, STR("Retire native startup title before travel")});
     if (travel_hook == Hooks::ERROR_ID) return;
     tick_hook = Hooks::RegisterEngineTickPostCallback(
         [](auto&, U::UEngine* engine, float, bool idle) {
-            if (!idle) local_bridge::tick_native_title(engine);
+            if (!idle)
+            {
+                native_title_menu::tick(engine);
+                local_bridge::tick_native_title(engine);
+            }
             sample(engine, idle);
         },
         {false, true, mod_name, STR("Publish stock title readiness before command attachment")});
@@ -272,11 +279,13 @@ void silverfish::native_title_startup::install_hooks()
         return;
     }
     installed.store(true, std::memory_order_release);
+    native_title_menu::install_hooks();
 }
 
 void silverfish::native_title_startup::uninstall_hooks()
 {
     installed.store(false, std::memory_order_release);
+    native_title_menu::uninstall_hooks();
     retire();
     if (tick_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(tick_hook);
     if (travel_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(travel_hook);

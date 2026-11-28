@@ -8,6 +8,8 @@ TAG = "native-title-entry"
 KEY = "native_title_entry"
 PANEL_TAG = "native-title-panel"
 PANEL_KEY = "native_title_panel"
+MENU_TAG = "native-title-menu"
+MENU_KEY = "native_title_menu"
 STARTUP_TAG = "embedded-engine-startup"
 STARTUP_KEY = "embedded_engine_startup"
 MAP = "/Game/Classes/Maps/MainMenu_P"
@@ -64,13 +66,33 @@ def parse_startup(fields: list[str], snapshot: dict) -> dict:
     return dict(map=MAP, sequence=snapshot["sequence"], saved_directory=directory)
 
 
+def parse_menu(fields: list[str]) -> dict:
+    if len(fields) != 4 or fields[0] != MENU_TAG:
+        raise ValueError("Unexpected native title menu report")
+    _, page, focus, choices = fields
+    actions = choices.split(",") if choices != "-" else []
+    allowed = {
+        "modes": {"singleplayer", "multiplayer", "quit"},
+        "singleplayer": {"modes"},
+        "multiplayer": {"host", "join", "steam-public", "modes"},
+        "handoff": {"host", "join", "steam-public", "modes"},
+        "scripted": set(),
+    }
+    if (page not in allowed or len(set(actions)) != len(actions) or not set(actions) <= allowed[page]
+            or (focus != "-" and focus not in actions)):
+        raise ValueError("Unexpected native title menu state")
+    return dict(page=page, focus=None if focus == "-" else focus, actions=actions)
+
+
 def parse_native_startup(revision: int, text: str) -> dict:
     rows = [line.split("\t") for line in text.splitlines()]
-    if (len(rows) != 5 or rows[0] != ["schema", "1"] or rows[1] != ["seq", str(revision)]
+    if (len(rows) not in (5, 6) or rows[0] != ["schema", "1"] or rows[1] != ["seq", str(revision)]
             or rows[2] != ["session", "idle", "ready", MAP, "0", "0"]):
         raise ValueError("Malformed native startup snapshot")
     snapshot = dict(schema=1, sequence=revision, mode="idle", state="ready", map=MAP,
                     remote_clients=0, server_connection=False)
     snapshot[KEY] = parse(rows[3], "ready", MAP)
     snapshot[STARTUP_KEY] = parse_startup(rows[4], snapshot)
+    if len(rows) == 6:
+        snapshot[MENU_KEY] = parse_menu(rows[5])
     return snapshot

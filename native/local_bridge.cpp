@@ -7,6 +7,7 @@
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "title_startup.hpp"
+#include "title_menu.hpp"
 #include "world_path.hpp"
 #include "world_scene.hpp"
 #include "zone_exit.hpp"
@@ -84,7 +85,7 @@ namespace
     enum class State { idle, queued, taken, running, replied, too_large };
     enum class NativeCommand
     {
-        none, clock, health, title_select, title_release,
+        none, clock, health, title_select, title_release, title_menu_fixture,
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release
@@ -1145,6 +1146,7 @@ namespace
     bool title_command(NativeCommand action)
     {
         return action == NativeCommand::title_select || action == NativeCommand::title_release ||
+            action == NativeCommand::title_menu_fixture ||
             action == NativeCommand::host_resume || action == NativeCommand::host_capture ||
             action == NativeCommand::host_zone || action == NativeCommand::host_leave ||
             action == NativeCommand::guest_join || action == NativeCommand::guest_rejoin ||
@@ -1211,8 +1213,11 @@ namespace
     {
         if (payload.size() > 512) return NativeCommand::none;
         const auto fields = parse_native_command(payload);
-        if (!fields || fields->count < 3 || !native_scope_id(fields->values[2])) return NativeCommand::none;
+        if (!fields || fields->count < 3) return NativeCommand::none;
         const auto action = fields->values[1];
+        if (action == "native-title-menu-fixture" && fields->count <= 4 &&
+            silverfish::native_title_menu::enabled()) return NativeCommand::title_menu_fixture;
+        if (!native_scope_id(fields->values[2])) return NativeCommand::none;
         if (action == "native-host-resume" && fields->count == 6)
         {
             const auto name = fields->values[3];
@@ -1241,7 +1246,7 @@ namespace
 
     void publish_native_title_status(std::int64_t ticket, std::int64_t sequence, std::string_view request,
         const std::optional<silverfish::native_title_entry::Rows>& rows,
-        silverfish::native_save_scope::TitleResult result)
+        silverfish::native_save_scope::TitleResult result, bool stock_menu_observation = false)
     {
         const auto scope = silverfish::native_save_scope::selected_id();
         std::string prefix = "schema\t1\nseq\t" + std::to_string(sequence) + '\n';
@@ -1261,6 +1266,7 @@ namespace
             body = "session\tidle\tready\t/Game/Classes/Maps/MainMenu_P\t0\t0\n";
             body.append("native-save-scope\t").append(scope.empty() ? "-" : scope).append("\n");
             body.append(rows->title).append("\n").append(*rows->startup).append("\n");
+            body.append(silverfish::native_title_menu::status_rows(stock_menu_observation));
         }
         else
         {
@@ -2765,7 +2771,18 @@ namespace silverfish::local_bridge
         if (!fields || !claim_native_command(ticket, action, true)) return;
         save::TitleResult result{false, false, "The stock title is unavailable"};
         const auto scope = fields->values[2];
-        if (action == NativeCommand::host_capture)
+        const bool menu_fixture = action == NativeCommand::title_menu_fixture;
+        if (menu_fixture)
+        {
+            if (input && rows && rows->startup && !save::active() && !host::active() && !guest::active() &&
+                native_title_startup::command_attachment_ready())
+            {
+                const bool accepted = native_title_menu::fixture_command(
+                    std::span{fields->values}.subspan(2, fields->count - 2), *input);
+                result = {accepted, false, accepted ? "Native title control verified" : "Native title control is unavailable"};
+            }
+        }
+        else if (action == NativeCommand::host_capture)
             result = host::capture(world, scope, fields->values[3]);
         else if (action == NativeCommand::host_zone)
             result = host::change_zone(world, scope, fields->values[3], fields->values[4]);
@@ -2801,7 +2818,8 @@ namespace silverfish::local_bridge
             else result = action == NativeCommand::title_select ? save::select_at_title(input->world, scope)
                 : save::release_at_title(input->world, input->controller, scope);
         }
-        publish_native_title_status(ticket, ++native_title_sequence, fields->values[0], rows, result);
+        publish_native_title_status(ticket, ++native_title_sequence, fields->values[0], rows, result,
+            menu_fixture && scope == "observe");
     }
 
     bool native_title_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen,
@@ -2893,6 +2911,7 @@ namespace silverfish::local_bridge
             if (native_resident_owner != ResidentOwner::none) detach_worker(true);
         }
         silverfish::native_world_scene::register_lua(lua);
+        silverfish::native_title_menu::register_lua(lua);
         lua.register_function("SilverfishFindObjectByPath", find_object_by_path);
         lua.register_function("SilverfishReadNativeSessionPawn", read_session_pawn);
         lua.register_function("SilverfishObserveNativeSession", observe_native_session);
