@@ -344,12 +344,12 @@ def quick_slot_proof(shared):
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
-    runtime.write_json(shared / "a-travel-0.json", {**identity, "map": OBSERVATORY, "inventory": before})
+    identity = {**identity, "map": OBSERVATORY, "inventory": before}
+    runtime.write_json(shared / "a-travel-0.json", identity)
     if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
-        initial = {**identity, "map": OBSERVATORY}
-        await run_optional(shared, initial, "a", prove_guest_quick_slot(shared, fixture, client, initial),
+        await run_optional(shared, identity, "a", prove_guest_quick_slot(shared, fixture, client, identity),
                            name="quick-slot", area=OBSERVATORY)
     if os.environ.get(STOCK_CRATE_FLAG) == "1":
         from . import _native_stock_crate_live_fixture as crates
