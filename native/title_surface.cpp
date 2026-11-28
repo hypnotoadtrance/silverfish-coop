@@ -58,6 +58,12 @@ namespace
     constexpr auto linear_color = STR("/Script/CoreUObject.LinearColor");
     constexpr auto border_class = STR("/Script/UMG.Border");
     constexpr auto visibility_enum = STR("/Script/UMG.ESlateVisibility");
+    constexpr auto direction_enum = STR("/Script/SlateCore.EUINavigation");
+    constexpr auto navigation_rule_enum = STR("/Script/SlateCore.EUINavigationRule");
+    constexpr auto navigation_class = STR("/Script/UMG.WidgetNavigation");
+    constexpr auto navigation_data = STR("/Script/UMG.WidgetNavigationData");
+    constexpr std::array direction_fields{STR("Left"), STR("Right"), STR("Up"), STR("Down"), STR("Next"), STR("Previous")};
+    constexpr std::uint8_t explicit_navigation = 1, stop_navigation = 3;
 
     enum class Visibility : std::uint8_t { visible, collapsed, hidden, hit_test_invisible, self_hit_test_invisible };
     constexpr double content_width = 318, padding = 20, row_height = 40, row_gap = 8;
@@ -229,17 +235,18 @@ namespace
         return widget_object(widget, STR("/Script/UMG.Widget:GetParent"), STR("/Script/UMG.PanelWidget"));
     }
 
-    bool visibility_field(U::FEnumProperty* property)
+    bool byte_enum(U::FEnumProperty* property, const U::TCHAR* path)
     {
         const auto* type = property ? property->GetEnum().Get() : nullptr;
-        return type && type->GetPathName() == visibility_enum && property->GetUnderlyingProperty() &&
+        return type && type->GetPathName() == path && property->GetUnderlyingProperty() &&
             property->GetUnderlyingProperty()->GetSize() == 1;
     }
 
     std::optional<Visibility> visibility(U::UObject* widget)
     {
         auto* function = native_function(widget, STR("/Script/UMG.Widget:GetVisibility"));
-        if (!function_shape(function, 1, 1, 1) || !visibility_field(output<U::FEnumProperty>(function, 0, 1))) return {};
+        if (!function_shape(function, 1, 1, 1) ||
+            !byte_enum(output<U::FEnumProperty>(function, 0, 1), visibility_enum)) return {};
         auto result = std::numeric_limits<std::uint8_t>::max();
         widget->ProcessEvent(function, &result);
         if (result > static_cast<std::uint8_t>(Visibility::self_hit_test_invisible)) return {};
@@ -250,7 +257,7 @@ namespace
     {
         auto* function = native_function(widget, STR("/Script/UMG.Widget:SetVisibility"));
         if (!function_shape(function, 1, 1, 1) || function->GetReturnProperty() ||
-            !visibility_field(input<U::FEnumProperty>(function, STR("InVisibility"), 0, 1))) return false;
+            !byte_enum(input<U::FEnumProperty>(function, STR("InVisibility"), 0, 1), visibility_enum)) return false;
         widget->ProcessEvent(function, &value);
         return visibility(widget) == value;
     }
@@ -644,6 +651,48 @@ namespace
         return result->GetPropertyValueInContainer(&args);
     }
 
+    std::array<U::UObject*, direction_fields.size()> navigation_targets(std::span<U::UObject* const> widgets, std::size_t row)
+    {
+        const auto size = widgets.size();
+        return {nullptr, nullptr, row > 0 ? widgets[row - 1] : nullptr, row + 1 < size ? widgets[row + 1] : nullptr,
+            widgets[(row + 1) % size], widgets[(row + size - 1) % size]};
+    }
+
+    void link_navigation(std::span<U::UObject* const> widgets)
+    {
+        if (widgets.empty() || !std::ranges::all_of(widgets, live)) return;
+        struct Link { std::uint8_t direction; U::UObject* target; };
+        struct Stop { std::uint8_t direction, rule; };
+        auto* link = native_function(widgets.front(), STR("/Script/UMG.Widget:SetNavigationRuleExplicit"));
+        auto* stop = native_function(widgets.front(), STR("/Script/UMG.Widget:SetNavigationRuleBase"));
+        auto* base = find<U::UClass>(widget_class);
+        const auto* target = input<U::FObjectProperty>(link, STR("InWidget"), offsetof(Link, target), sizeof(void*));
+        if (!base || !function_shape(link, 2, sizeof(Link), sizeof(Link)) ||
+            !function_shape(stop, 2, sizeof(Stop), sizeof(Stop)) ||
+            link->GetOuterPrivate() != base || stop->GetOuterPrivate() != base ||
+            link->HasAnyFunctionFlags(U::FUNC_Static) || stop->HasAnyFunctionFlags(U::FUNC_Static) ||
+            link->GetReturnProperty() || stop->GetReturnProperty() || !target || target->GetPropertyClass().Get() != base ||
+            !byte_enum(input<U::FEnumProperty>(link, STR("Direction"), offsetof(Link, direction), 1), direction_enum) ||
+            !byte_enum(input<U::FEnumProperty>(stop, STR("Direction"), offsetof(Stop, direction), 1), direction_enum) ||
+            !byte_enum(input<U::FEnumProperty>(stop, STR("Rule"), offsetof(Stop, rule), 1), navigation_rule_enum)) return;
+
+        for (std::size_t row = 0; row < widgets.size(); ++row)
+        {
+            const auto targets = navigation_targets(widgets, row);
+            for (std::uint8_t direction = 0; direction < targets.size(); ++direction)
+                if (auto* next = targets[direction])
+                {
+                    Link args{direction, next};
+                    widgets[row]->ProcessEvent(link, &args);
+                }
+                else
+                {
+                    Stop args{direction, stop_navigation};
+                    widgets[row]->ProcessEvent(stop, &args);
+                }
+        }
+    }
+
     U::UFunction* pressed_function(U::UObject* widget)
     {
         const U::FName name{press_name, U::FNAME_Find};
@@ -704,6 +753,14 @@ struct surface::Surface::State
             widget_bit(widget, STR("/Script/UMG.Widget:GetIsEnabled")) != true) return nullptr;
         auto* mode = field<U::FBoolProperty>(widget, STR("IsPassword"));
         return mode && mode->GetPropertyValueInContainer(widget) == edit.password ? widget : nullptr;
+    }
+
+    std::span<U::UObject* const> navigation_widgets(std::array<U::UObject*, max_rows>& storage) const
+    {
+        std::size_t count{};
+        for (const auto& field : fields) storage[count++] = field.widget.Get();
+        for (const auto& button : buttons) storage[count++] = button.inner.Get();
+        return std::span{storage}.first(count);
     }
 
     std::string_view update_layout(U::UObject* controller)
@@ -849,6 +906,8 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     if (active) active->dismiss(!same_seat);
     active = std::move(next);
     failure = {};
+    std::array<U::UObject*, max_rows> navigation_widgets{};
+    link_navigation(active->navigation_widgets(navigation_widgets));
     if (const auto edit = std::ranges::find(active->fields, page.focus, &Edit::key); edit != active->fields.end())
         set_focus(edit->widget.Get(), input.controller);
     else if (const auto button = std::ranges::find(active->buttons, page.focus, &Button::key); button != active->buttons.end())
@@ -1006,6 +1065,38 @@ bool surface::Surface::set_field_fixture(const title::Input& input, std::string_
     if (edit == active->fields.end()) return false;
     auto* widget = active->qualified_field(*edit);
     return widget && write_field(widget, value) && read_field(widget) == value;
+}
+
+bool surface::Surface::navigation_fixture(const title::Input& input) const
+{
+    if (!fixture_flag(L"SILVERFISH_COOP_HEADLESS") || !fixture_flag(L"SILVERFISH_COOP_TITLE_FIXTURES") ||
+        !mounted(input) || !active->restore_stock) return false;
+    std::array<U::UObject*, max_rows> storage{};
+    const auto widgets = active->navigation_widgets(storage);
+    if (widgets.empty() || !std::ranges::all_of(widgets, live)) return false;
+    for (std::size_t row = 0; row < widgets.size(); ++row)
+    {
+        auto* navigation = object(widgets[row], STR("Navigation"));
+        if (!exact(navigation, navigation_class)) return false;
+        const auto targets = navigation_targets(widgets, row);
+        for (std::size_t direction = 0; direction < direction_fields.size(); ++direction)
+        {
+            auto* data = field<U::FStructProperty>(navigation, direction_fields[direction]);
+            if (!struct_type(data, navigation_data)) return false;
+            auto* type = data->GetStruct().Get();
+            auto* value = data->ContainerPtrToValuePtr<void>(navigation);
+            auto* rule = field<U::FEnumProperty>(type, STR("Rule"));
+            auto* target = field<U::FWeakObjectProperty>(type, STR("Widget"));
+            if (!byte_enum(rule, navigation_rule_enum) || !target || target->GetSize() != sizeof(U::FWeakObjectPtr))
+                return false;
+            const auto expected = targets[direction];
+            const auto actual_rule = rule->GetUnderlyingProperty()->GetUnsignedIntPropertyValue(
+                rule->ContainerPtrToValuePtr<void>(value));
+            if (actual_rule != (expected ? explicit_navigation : stop_navigation) ||
+                target->ContainerPtrToValuePtr<U::FWeakObjectPtr>(value)->Get() != expected) return false;
+        }
+    }
+    return true;
 }
 
 bool surface::Surface::activate_stock_quit(const title::Input& input)

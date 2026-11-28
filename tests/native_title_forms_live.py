@@ -156,13 +156,13 @@ async def verify(engine, progress):
         except TimeoutError as error:
             raise AssertionError(f"Expected title page {page}, observed {current}") from error
 
-    async def command(operation, key, *values):
+    async def command(operation, *values):
         name = uuid.uuid4().hex
-        raw = await lane.command(("\t".join((name, "native-title-menu-fixture", operation, key, *values)) + "\n").encode(), 8)
+        raw = await lane.command(("\t".join((name, "native-title-menu-fixture", operation, *values)) + "\n").encode(), 8)
         frame = bridge._parse_status(raw, cache=False)
         assert frame is not None, raw
         assert frame["ack"]["id"] == name and frame["ack"]["result"] == "accepted", (
-            operation, key, frame["ack"]["message"])
+            operation, frame["ack"]["message"])
 
     async def click(key, page, **options):
         raw = engine.read_native_title()
@@ -174,6 +174,7 @@ async def verify(engine, progress):
         lane = LocalBridge.connect_native_title(boot.image)
         assert lane is not None
         await wait_menu("modes", focus="singleplayer")
+        await command("navigation")
         await click("multiplayer", "multiplayer", keys=("host", "join", "steam-public", "modes"))
 
         progress["step"] = "manage"
@@ -208,6 +209,7 @@ async def verify(engine, progress):
 
         progress["step"] = "join"
         await click("join", "join-address", focus="address")
+        await command("navigation")
         await command("set", "address", "127.0.0.1")
         await command("set", "port", "31959")
         await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
@@ -244,7 +246,7 @@ async def verify(engine, progress):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
-            "mock_public_and_invite": True, "native_failure_notices": True,
+            "mock_public_and_invite": True, "native_failure_notices": True, "stock_navigation_rules": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True, "copied_saves_unchanged": True}
 
 

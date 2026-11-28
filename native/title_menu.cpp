@@ -442,6 +442,7 @@ bool menu::fixture_command(std::span<const std::string_view> args, const title::
     if (args.size() == 1)
     {
         if (args[0] == "observe") return view.stock_navigation(input).has_value();
+        if (args[0] == "navigation") return view.navigation_fixture(input);
         if (args[0] == "offer") return !native_forms && page == Page::multiplayer && change_offer(input, can_host | can_join);
         if (args[0] == "activate")
         {

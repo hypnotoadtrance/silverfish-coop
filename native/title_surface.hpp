@@ -54,6 +54,7 @@ namespace silverfish::native_title_surface
         std::optional<std::string> take_press(const native_title_entry::Input& input);
         bool press_fixture(const native_title_entry::Input& input, std::string_view key);
         bool set_field_fixture(const native_title_entry::Input& input, std::string_view key, std::string_view value);
+        bool navigation_fixture(const native_title_entry::Input& input) const;
         bool activate_stock_quit(const native_title_entry::Input& input);
 
     private:
