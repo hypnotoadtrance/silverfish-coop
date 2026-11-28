@@ -430,6 +430,18 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(host.party["receipts"], {})
                 host.checkpoint_native.assert_not_awaited()
 
+    async def test_native_reload_requires_in_memory_save_custody(self):
+        host = self.host()
+        host.zone_epoch = "current"
+        bridge = SimpleNamespace(command=AsyncMock())
+        target = f"{'1' * 32}@current@same-ammo"
+        with self.assertRaisesRegex(party.RuleError, "^native_guest_reload_memory_scope_unavailable$"):
+            await native_guest_weapon.perform(host, bridge, "character", "a" * 32, native_guest_weapon.RELOAD, target)
+        bridge.command.assert_not_awaited()
+        host.checkpoint_native.assert_not_awaited()
+        self.assertFalse(host.stopping)
+        self.assertFalse(host.native_checkpoint_unsafe)
+
     async def test_quick_slot_selection_denies_detached_save_loss_without_stopping_host(self):
         host = self.host()
         host.native_zones, host.zone_epoch = True, "current"

@@ -383,6 +383,8 @@ async def perform(host, bridge, character: str, operation_id: str, action: str, 
     deferred = mutates and (not fixture or operation == "fire") and await native_inventory.retain_guest_save(
         host, bridge, character, pawn,
     )
+    if same_ammo and not deferred:
+        raise party.RuleError("native_guest_reload_memory_scope_unavailable")
     if mutates:
         host.native_checkpoint_unsafe = True
     try:
