@@ -5404,7 +5404,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             except (Exception, asyncio.CancelledError) as error:
                 result = "failed"
                 cleanup_failed = True
-                control.event("host_cleanup_failed", error_type=type(error).__name__)
+                control.event("host_cleanup_failed", error_type=type(error).__name__, reason=str(error)[:200])
                 raise
             finally:
                 reason = controller.session_stop_reason if controller else None

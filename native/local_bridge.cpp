@@ -3042,7 +3042,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     {
         const auto parsed = parse_native_command({data, size});
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
-            (resident_health && parsed->count < 9) || (reload_fixture && parsed->count != 3 && parsed->count != 4) ||
+            (resident_health && parsed->count < 9) ||
+            (reload_fixture && parsed->count != 3 && (parsed->count != 4 || parsed->values[3].empty())) ||
             (reload_project && parsed->count != 17)) return 0;
     }
     if (large_catalog.empty()) command.assign(data, size);
