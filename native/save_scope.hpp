@@ -14,8 +14,15 @@ namespace silverfish::native_save_scope
         std::string_view message;
     };
 
+    struct HostGenerationResult
+    {
+        RC::Unreal::UObject* save{};
+        std::string_view reason;
+    };
+
     TitleResult select_at_title(RC::Unreal::UWorld* world, std::string_view id);
     TitleResult release_at_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller, std::string_view id);
+    HostGenerationResult load_host_generation(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
     bool active();
     std::string selected_id();

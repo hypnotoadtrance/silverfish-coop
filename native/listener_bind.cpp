@@ -188,24 +188,26 @@ namespace
         return {path.begin(), path.end()};
     }
 
+    bool host_arm_ready()
+    {
+        return U::IsInGameThreadRaw() && pre != H::ERROR_ID && post != H::ERROR_ID
+            && import_slot && *import_slot == reinterpret_cast<PVOID>(system_bind) && !load.context;
+    }
+
     int arm(const Lua& lua)
     {
-        if (!U::IsInGameThreadRaw() || lua.get_stack_size() != 4 || !lua.is_integer(1) || !lua.is_integer(2)
-            || !lua.is_string(3) || !lua.is_string(4) || pre == H::ERROR_ID || post == H::ERROR_ID
-            || !import_slot || *import_slot != reinterpret_cast<PVOID>(system_bind) || load.context) return 0;
+        if (!host_arm_ready() || lua.get_stack_size() != 4 || !lua.is_integer(1) || !lua.is_integer(2)
+            || !lua.is_string(3) || !lua.is_string(4)) return 0;
         // The bridge getters remove the value they read from the Lua stack.
-        auto destination = package(lua.get_string(4), false);
+        const std::string destination{lua.get_string(4)};
         const auto source_name = package(lua.get_string(3), true);
         const auto address = static_cast<std::uintptr_t>(lua.get_integer(2));
         const auto port = lua.get_integer(1);
-        if (port < 1 || port > 65535 || source_name.empty() || destination.empty()) return 0;
+        if (port < 1 || port > 65535 || source_name.empty() || !silverfish::world_path::package(std::string_view{destination}))
+            return 0;
         auto* world = U::UObjectGlobals::StaticFindObject<U::UWorld*>(nullptr, nullptr, source_name.c_str());
         if (!world || reinterpret_cast<std::uintptr_t>(world) != address || world->GetPathName() != source_name) return 0;
-        pending = {};
-        pending.source = world;
-        pending.target = std::move(destination);
-        pending.port = static_cast<std::uint16_t>(port);
-        pending.expires = GetTickCount64() + 5000;
+        if (!silverfish::native_listener_bind::arm_host(world, destination, static_cast<std::uint16_t>(port))) return 0;
         lua.set_bool(true);
         return 1;
     }
@@ -255,6 +257,17 @@ namespace
         lua.set_bool(load.context || (pending.port && GetTickCount64() <= pending.expires));
         return 1;
     }
+}
+
+bool silverfish::native_listener_bind::arm_host(U::UWorld* world, std::string_view destination, std::uint16_t port)
+{
+    if (!host_arm_ready() || !world || !port) return false;
+    auto target = package(destination, false);
+    if (target.empty()) return false;
+    const U::FWeakObjectPtr source{world};
+    if (source.Get() != world || !world_path::object(std::wstring_view{world->GetPathName()})) return false;
+    pending = {source, std::move(target), port, GetTickCount64() + 5000};
+    return true;
 }
 
 void silverfish::native_listener_bind::install_hooks()

@@ -32,6 +32,9 @@ namespace
     using Lua = RC::LuaMadeSimple::Lua;
     constexpr auto title_required = "Switch co-op save scope at the stock title";
     constexpr auto scope_mismatch = "The co-op save scope did not match";
+    constexpr auto statics_path = STR("/Script/Engine.Default__GameplayStatics");
+    constexpr auto load_slot_path = STR("/Script/Engine.GameplayStatics:LoadGameFromSlot");
+    constexpr auto slot_name = STR("SlotName");
 
     struct Route
     {
@@ -72,7 +75,7 @@ namespace
 
     constexpr std::array targets{
         Target{STR("/Script/Engine.GameplayStatics:SaveGameToSlot"), 1},
-        Target{STR("/Script/Engine.GameplayStatics:LoadGameFromSlot"), 0},
+        Target{load_slot_path, 0},
         Target{STR("/Script/Engine.GameplayStatics:DoesSaveGameExist"), 0},
         Target{STR("/Script/Engine.GameplayStatics:DeleteGameInSlot"), 0},
         Target{STR("/Script/Engine.AsyncActionHandleSaveGame:AsyncLoadGameFromSlot"), 1},
@@ -95,11 +98,14 @@ namespace
         return selected;
     }
 
-    bool scope_id(std::string_view id)
+    bool hex_token(std::string_view token)
     {
-        return id.size() == 32 && id.find_first_not_of('0') != id.npos &&
-            std::ranges::all_of(id, [](char letter) { return (letter >= '0' && letter <= '9') || (letter >= 'a' && letter <= 'f'); });
+        return token.size() == 32 && std::ranges::all_of(token, [](char letter) {
+            return (letter >= '0' && letter <= '9') || (letter >= 'a' && letter <= 'f');
+        });
     }
+
+    bool scope_id(std::string_view id) { return hex_token(id) && id.find_first_not_of('0') != id.npos; }
 
     bool live(U::UObject* object)
     {
@@ -108,13 +114,16 @@ namespace
         return object && !object->HasAnyFlags(excluded) && !object->IsUnreachable();
     }
 
-    U::UClass* loaded_class(U::FWeakObjectPtr& cache, const U::TCHAR* path)
+    template <typename Type>
+    Type* loaded(U::FWeakObjectPtr& cache, const U::TCHAR* path)
     {
-        if (auto* value = cache.Get()) return static_cast<U::UClass*>(value);
-        auto* value = U::Cast<U::UClass>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
+        if (auto* value = cache.Get()) return static_cast<Type*>(value);
+        auto* value = U::Cast<Type>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
         cache = value;
         return value;
     }
+
+    U::UClass* loaded_class(U::FWeakObjectPtr& cache, const U::TCHAR* path) { return loaded<U::UClass>(cache, path); }
 
     template <typename Property>
     Property* field(U::UObject* owner, const U::TCHAR* name)
@@ -233,14 +242,8 @@ namespace
     {
         const auto refuse = [&reason](std::string_view error) -> U::UObject* { reason = error; return nullptr; };
         static U::FWeakObjectPtr receiver_cache, function_cache, save_type;
-        const auto resolve = [](U::FWeakObjectPtr& cache, const U::TCHAR* path) {
-            if (auto* value = cache.Get()) return value;
-            auto* value = U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true);
-            cache = value;
-            return value;
-        };
-        auto* receiver = resolve(receiver_cache, STR("/Script/Engine.Default__GameplayStatics"));
-        auto* function = U::Cast<U::UFunction>(resolve(function_cache, STR("/Script/Engine.GameplayStatics:CreateSaveGameObject")));
+        auto* receiver = loaded<U::UObject>(receiver_cache, statics_path);
+        auto* function = loaded<U::UFunction>(function_cache, STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"));
         auto* base = loaded_class(save_type, STR("/Script/Engine.SaveGame"));
         auto* input = field<U::FClassProperty>(function, STR("SaveGameClass"));
         auto* output = field<U::FObjectProperty>(function, STR("ReturnValue"));
@@ -459,6 +462,59 @@ namespace
         return nullptr;
     }
 
+    std::shared_ptr<const Route> host_route(std::string_view id)
+    {
+        std::scoped_lock lock{lifecycle};
+        return selected && selected->id == id && installed && !guest && !creating_guest && !guest_restored ? selected : nullptr;
+    }
+
+    scope::HostGenerationResult load_generation(U::UWorld* world, std::string_view id, std::string_view generation)
+    {
+        constexpr std::string_view generation_prefix = "SFCoop_";
+        if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation.starts_with(generation_prefix) ||
+            !hex_token(generation.substr(generation_prefix.size()))) return {nullptr, "host_save_generation_invalid_scope"};
+        const auto fields = guest_fields(world);
+        if (!fields || !fields->at_title) return {nullptr, "host_save_generation_title_unavailable"};
+        auto* previous = fields->current_save();
+        if (!live(previous) || previous->GetClassPrivate() != fields->save_class)
+            return {nullptr, "host_save_generation_previous_save_unavailable"};
+        const auto lease = host_route(id);
+        if (!lease) return {nullptr, "host_save_generation_route_unavailable"};
+
+        static U::FWeakObjectPtr receiver_cache, function_cache, save_type;
+        auto* receiver = loaded<U::UObject>(receiver_cache, statics_path);
+        auto* function = loaded<U::UFunction>(function_cache, load_slot_path);
+        auto* base = loaded_class(save_type, STR("/Script/Engine.SaveGame"));
+        struct Arguments { U::FString slot; std::int32_t user{}; U::UObject* save{}; };
+        if (!receiver || !receiver->HasAnyFlags(U::RF_ClassDefaultObject) || !function || !base ||
+            function->GetOuterPrivate() != receiver->GetClassPrivate() || !function->GetFunc() ||
+            !function->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) || function->GetNumParms() != 3 ||
+            function->GetParmsSize() != sizeof(Arguments)) return {nullptr, "host_save_generation_load_signature"};
+        auto* slot = input(function, 0);
+        auto* user = field<U::FIntProperty>(function, STR("UserIndex"));
+        auto* output = field<U::FObjectProperty>(function, STR("ReturnValue"));
+        if (!slot || slot->GetFName() != U::FName{slot_name, U::FNAME_Find} ||
+            slot->GetOffset_Internal() != offsetof(Arguments, slot) || !user || !user->HasAnyPropertyFlags(U::CPF_Parm) ||
+            user->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || user->GetSize() != sizeof(std::int32_t) ||
+            user->GetOffset_Internal() != offsetof(Arguments, user) || !output || output != function->GetReturnProperty() ||
+            output->GetSize() != sizeof(U::UObject*) || output->GetOffset_Internal() != offsetof(Arguments, save) ||
+            output->GetPropertyClass().Get() != base) return {nullptr, "host_save_generation_load_fields"};
+
+        // The exact stock slot hook adds the selected campaign prefix. Keep
+        // its lock free so the reflected load can call that hook normally.
+        Arguments arguments{U::FString{RC::to_wstring(generation)}};
+        const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
+        receiver->ProcessEvent(function, &arguments);
+        const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
+        if (!current || !current->at_title || current->instance != instance_ref.Get() || current->save_class != fields->save_class ||
+            previous_ref.Get() != previous || current->current_save() != previous || host_route(id) != lease)
+            return {nullptr, "host_save_generation_scope_changed"};
+        auto* loaded = output->GetObjectPropertyValue(output->ContainerPtrToValuePtr<void>(&arguments));
+        if (!live(loaded) || loaded == previous || loaded->GetClassPrivate() != current->save_class)
+            return {nullptr, "host_save_generation_load_failed"};
+        return {loaded, {}};
+    }
+
     void route(U::UnrealScriptFunctionCallableContext& context, U::FStrProperty* property, bool directory)
     {
         const auto current = current_route();
@@ -514,7 +570,7 @@ namespace
             if (!function || function->IsUnreachable() || !function->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) ||
                 !function->GetFunc() || function->GetFunc() == U::UObject::ProcessInternalInternal.get_function_address()) return false;
             auto* property = input(function, target.parameter);
-            if (!property || (!target.directory && property->GetFName() != U::FName{STR("SlotName"), U::FNAME_Find})) return false;
+            if (!property || (!target.directory && property->GetFName() != U::FName{slot_name, U::FNAME_Find})) return false;
             functions[index] = function;
             inputs[index] = property;
         }
@@ -585,6 +641,24 @@ namespace
         }
         RC::LuaType::auto_construct_object(lua, save);
         lua_pushboolean(stack, created);
+        return 2;
+    }
+
+    int lua_load_host_generation(const Lua& lua)
+    {
+        if (!U::IsInGameThreadRaw()) return 0;
+        auto* stack = lua.get_lua_state();
+        const auto id = stack_id(stack, 2, 3);
+        const auto generation = stack_id(stack, 3, 3);
+        auto* world = wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld");
+        const auto result = scope::load_host_generation(world, id, generation);
+        if (result.save)
+        {
+            RC::LuaType::auto_construct_object(lua, result.save);
+            return 1;
+        }
+        lua_pushnil(stack);
+        lua_pushlstring(stack, result.reason.data(), result.reason.size());
         return 2;
     }
 
@@ -755,11 +829,17 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
     return error.empty() ? TitleResult{true, true, "released co-op save scope"} : TitleResult{false, true, error};
 }
 
+scope::HostGenerationResult scope::load_host_generation(U::UWorld* world, std::string_view id, std::string_view generation)
+{
+    return load_generation(world, id, generation);
+}
+
 void silverfish::native_save_scope::register_lua(Lua& lua)
 {
     lua.register_function("SilverfishSelectNativeSaveScope", lua_select);
     lua.register_function("SilverfishReleaseNativeSaveScope", lua_release);
     lua.register_function("SilverfishSelectedNativeSaveScope", lua_selected);
+    lua.register_function("SilverfishLoadNativeHostGeneration", lua_load_host_generation);
     lua.register_function("SilverfishPrepareNativeGuestSaveView", lua_prepare_guest);
     lua.register_function("SilverfishRebindNativeGuestSaveView", lua_rebind_guest);
     lua.register_function("SilverfishRememberNativeGuestTravelStep", lua_remember_travel_step);

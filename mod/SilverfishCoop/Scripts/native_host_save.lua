@@ -157,7 +157,17 @@ function host_save.prepare(state, phase, slot, carry_text)
     if carry_text and (not carry or carry ~= carry or carry < 0 or carry >= 1 or old_carry == nil) then
         error("The stock Eather carry from the co-op save is invalid", 0)
     end
-    local loaded = statics:LoadGameFromSlot(slot, 0)
+    local selected = type(SilverfishSelectedNativeSaveScope) == "function" and SilverfishSelectedNativeSaveScope()
+    local loaded
+    if selected or os.getenv("SILVERFISH_COOP_INSTALLED_TITLE") == "1" then
+        local load = SilverfishLoadNativeHostGeneration
+        if not selected or type(load) ~= "function" then error("The private co-op save scope is unavailable", 0) end
+        local reason
+        loaded, reason = load(state.world, selected, slot)
+        if not loaded then error(reason or "Stock co-op save generation could not be loaded", 0) end
+    else
+        loaded = statics:LoadGameFromSlot(slot, 0)
+    end
     if not exact(loaded, save_path) or same(loaded, previous) then error("Stock co-op save generation could not be loaded", 0) end
     local observed = summary(loaded)
     instance.SaveSlot_Ref = loaded
