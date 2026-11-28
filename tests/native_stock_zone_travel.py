@@ -334,10 +334,17 @@ async def prove_guest_personal_use(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     seed = await message(shared / "b-stock-use-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
     guid = seed["guid"]
+    blueprint = seed["blueprint"]
     seeded = await fixture.action(23, guid)
     assert seeded == b"stock_personal_use_seeded", seeded
+    assert await fixture.action(30, blueprint) == b"stock_blueprint_read_seeded"
     assert await fixture.action(18) == b"stock_inventory_tab_invoked"
     await wait_for(lambda: bool(client.last_game.get("native_inventory_view")), "stock backpack cards", timeout=6)
+    recipe = await fixture.action(31, blueprint)
+    recipe_fields = recipe.split(b"\t")
+    assert len(recipe_fields) == 3 and recipe_fields[:2] == [b"stock-blueprint-read", blueprint.encode("ascii")], recipe
+    recipe_index = int(recipe_fields[2])
+    assert recipe_index >= 0, recipe
     baseline = len(worker_events(client.control))
     stock = await fixture.action(24, guid)
     fields = stock.split(b"\t")
@@ -353,16 +360,6 @@ async def prove_guest_personal_use(shared, fixture, client, identity):
         assert await fixture.action(19) == b"stock_inventory_tab_invoked"
     else:
         assert menu == b"stock-inventory\tclosed\t0", menu
-    blueprint = seed["blueprint"]
-    assert await fixture.action(30, blueprint) == b"stock_blueprint_read_seeded"
-    assert await fixture.action(18) == b"stock_inventory_tab_invoked"
-    await wait_for(lambda: bool(client.last_game.get("native_inventory_view")), "stock blueprint card", timeout=6)
-    recipe = await fixture.action(31, blueprint)
-    recipe_fields = recipe.split(b"\t")
-    assert len(recipe_fields) == 3 and recipe_fields[:2] == [b"stock-blueprint-read", blueprint.encode("ascii")], recipe
-    recipe_index = int(recipe_fields[2])
-    assert recipe_index >= 0, recipe
-    assert await fixture.action(19) == b"stock_inventory_tab_invoked"
     assert fingerprint(client.bridge.process.profile) == before
     runtime.write_json(shared / "a-stock-use-applied.json", {
         **identity, "guid": guid, "food_before": float(start), "food_after": float(finish),

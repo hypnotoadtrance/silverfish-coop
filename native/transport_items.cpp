@@ -3474,7 +3474,7 @@ namespace
         const ItemView& item, Unreal::UClass* type, const Guid& guid, std::optional<ResidentUseRow> row, int count, bool cursor)
     {
         const auto drag = resident_use.blueprint_drag;
-        if (!resident_blueprint_type(type) || !row || (row->ammo && *row->ammo != count) ||
+        if (!row || (row->ammo && *row->ammo != count) ||
             (cursor ? drag.manager.Get() != manager || drag.item_class.Get() != type || drag.guid != guid ||
                 drag.count != count : !row->ammo)) return false;
         auto* finish_cursor = cursor ? stock_no_args(manager, row->ammo ? entries->clear_held : entries->return_item) : nullptr;
@@ -3550,6 +3550,9 @@ namespace
         if (taking) resident_use.blueprint_drag = {};
         if (!identity.valid() || !item.value || item.artifact) return;
         auto* type = Unreal::Cast<Unreal::UClass>(object_value(field<Unreal::FClassProperty>(item.structure, item_class_name), item.value));
+        const bool blueprint = resident_blueprint_type(type);
+        if (!blueprint && (taking || inserting || resident_use.pending.size() >= max_pending_resident_uses ||
+            !silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type))) return;
         if (menu_use || taking)
         {
             auto* menu = menu_use ? object_field(context, STR("ItemContextMenu")) : nullptr;
@@ -3574,13 +3577,16 @@ namespace
         const int raw = card_ammo->GetPropertyValueInContainer(item.value);
         if (taking)
         {
-            if (row->ammo == raw && resident_blueprint_type(type))
+            if (row->ammo == raw)
                 resident_use.blueprint_drag = {context, type, guid, raw};
             return;
         }
-        if (resident_read_blueprint(iteration, context, save, item, type, guid, row, raw, !menu_use)) return;
-        if (inserting || row->ammo != raw || resident_use.pending.size() >= max_pending_resident_uses ||
-            !silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type)) return;
+        if (blueprint)
+        {
+            resident_read_blueprint(iteration, context, save, item, type, guid, row, raw, !menu_use);
+            return;
+        }
+        if (row->ammo != raw) return;
         const auto stacks = silverfish::drop_item_class::stacks(type);
         if (!stacks) return;
         const int actual = *row->ammo;
