@@ -47,7 +47,7 @@ namespace
     {
         if (!world || !host->stock_save.Get() || !save::host_resume_installed(world, host->id, host->stock_save.Get()))
             return {};
-        auto observed = session::observe(world, session::Seat::host, host->map, false);
+        auto observed = session::observe(world, session::Seat::host, host->map, true);
         if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty() ||
             observed->pawns.front().guest_slot != 0 || observed->pawns.front().save != host->stock_save.Get()) return {};
         return observed;
@@ -205,7 +205,9 @@ std::string resume::status_rows()
     else
     {
         row.append(host->stage == Stage::opening ? "opening\t" : "leaving\t");
-        row.append(host->load_seen ? host->map : title_map).append("\t0\t0\n");
+        const bool still_at_source = !host->load_seen;
+        const auto map = host->stage == Stage::opening && still_at_source ? title_map : std::string_view{host->map};
+        row.append(map).append("\t0\t0\n");
     }
     if (!host->error.empty())
     {
