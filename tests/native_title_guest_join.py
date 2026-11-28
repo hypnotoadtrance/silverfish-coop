@@ -43,6 +43,10 @@ def build_id(image: Path) -> str:
 def read_rows(lane, tag):
     raw = lane.read_status()
     assert raw is not None, "The native pair command lane has no status publication"
+    return status_rows(raw, tag)
+
+
+def status_rows(raw, tag):
     return [row.split("\t")[1:] for row in raw.splitlines() if row.startswith(tag + "\t")]
 
 
@@ -76,6 +80,9 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                   "game_build": admission["game_build"]}
     disconnected = asyncio.Event()
     proof = {}
+    observation = {}
+    observed_state = None
+    progress_path = game.directory / "native-title-host-peer-progress.json"
 
     def admit(candidate):
         values = {key: value for key, value in candidate.items() if key != "runtime_id"}
@@ -93,37 +100,52 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                      frame.get("remote_clients"), frame.get("server_connection"))
                 == ("host", "hosting", OBSERVATORY, hosted["scope"], count, False))
 
-    async def on_request(peer, request):
+    def on_request(peer, request):
+        nonlocal observed_state
         if (peer != guest_id or (request.get("session"), request.get("epoch"), request.get("scope"))
                 != (session, epoch, scope)):
             return {"accepted": False, "reason": "native_pair_scope_mismatch"}
-        if request.get("action") == "native-pair-connected" and "host_peer" not in proof:
-            connected = await game.wait_for(lambda frame: host_state(frame, 1), timeout, interval=.025)
-            rows = read_rows(lane, "native-host-peer")
+        action = request.get("action")
+        raw = lane.read_status()
+        frame = game._parse_status(raw, cache=False) if raw else None
+        rows = status_rows(raw, "native-host-peer") if raw else []
+        route = relay.guest_endpoint(guest_id)
+        stats = relay.statistics()
+        current = {"action": action, "sequence": (frame or {}).get("sequence"), "clients": (frame or {}).get("remote_clients"),
+                   "peers": rows, "route": route, "queued": stats["game_packets_queued"],
+                   "delivered": stats["game_packets_delivered"]}
+        state = (action, current["sequence"], current["clients"], rows)
+        if state != observed_state:
+            runtime.write_json(progress_path, current)
+            observed_state = state
+        observation.update(current)
+        ready = {"accepted": False, "reason": "not_ready", "observation": current}
+        if action == "native-pair-connected":
+            if not frame or not host_state(frame, 1) or not rows:
+                return ready
             assert len(rows) == 1 and len(rows[0]) == 2 and rows[0][0] == "1" and pawn_name(rows[0][1]), rows
             assert rows[0][1] != hosted["pawn"] and game.status_source == "memory"
-            route = relay.guest_endpoint(guest_id)
             assert route and route[0] == LOOPBACK and relay.connected(guest_id)
             udp_ownership.verify_loopback_socket(engine.pid, route[1])
-            stats = relay.statistics()
             assert stats["game_packets_queued"] > 0 and stats["game_packets_delivered"] > 0, stats
-            proof.update(host_peer={"slot": 1, "pawn": rows[0][1], "sequence": connected["sequence"],
-                                   "loopback_relay_port": route[1]},
-                         game_packets={"to_guest": stats["game_packets_queued"], "from_guest": stats["game_packets_delivered"]})
+            if "host_peer" not in proof:
+                proof.update(host_peer={"slot": 1, "pawn": rows[0][1], "sequence": frame["sequence"],
+                                       "loopback_relay_port": route[1]},
+                             game_packets={"to_guest": stats["game_packets_queued"], "from_guest": stats["game_packets_delivered"]})
             return {"accepted": True, "host_peer": proof["host_peer"]}
-        if request.get("action") == "native-pair-same-peer" and "host_peer" in proof:
-            await game.wait_for(lambda frame: host_state(frame, 1), timeout, interval=.025)
+        if action == "native-pair-same-peer" and "host_peer" in proof:
+            if not frame or not host_state(frame, 1) or not rows:
+                return ready
             prior = proof["host_peer"]
-            assert read_rows(lane, "native-host-peer") == [[str(prior["slot"]), prior["pawn"]]]
-            assert relay.guest_endpoint(guest_id) == (LOOPBACK, prior["loopback_relay_port"])
+            assert rows == [[str(prior["slot"]), prior["pawn"]]]
+            assert route == (LOOPBACK, prior["loopback_relay_port"])
             proof["same_peer"] = True
             return {"accepted": True, "host_peer": prior}
-        if request.get("action") == "native-pair-left" and proof.get("same_peer") and "host_peer_retired" not in proof:
-            left = await game.wait_for(lambda frame: host_state(frame, 0)
-                                       and frame["sequence"] > proof["host_peer"]["sequence"], timeout, interval=.025)
-            assert not read_rows(lane, "native-host-peer")
-            proof["host_peer_retired"] = left["sequence"]
-            return {"accepted": True, "host_peer_retired": left["sequence"]}
+        if action == "native-pair-left" and proof.get("same_peer"):
+            if not frame or not host_state(frame, 0) or rows or frame["sequence"] <= proof["host_peer"]["sequence"]:
+                return ready
+            proof.setdefault("host_peer_retired", frame["sequence"])
+            return {"accepted": True, "host_peer_retired": proof["host_peer_retired"]}
         return {"accepted": False, "reason": "unexpected_native_pair_action"}
 
     initial = await game.wait_for(lambda frame: host_state(frame, 0), timeout, interval=.025)
@@ -138,7 +160,7 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                                                         "admission": admission})
         async with asyncio.timeout(timeout * 2):
             await disconnected.wait()
-        assert set(proof) == {"host_peer", "game_packets", "same_peer", "host_peer_retired"}, proof
+        assert set(proof) == {"host_peer", "game_packets", "same_peer", "host_peer_retired"}, (proof, observation)
         assert proof["host_peer_retired"] > proof["host_peer"]["sequence"] >= initial["sequence"]
     return {"verified": True, "pid": engine.pid, "session": session, "epoch": epoch, "scope": scope,
             "initial_clients": 0, "connected_clients": 1, "final_clients": 0, **proof}
@@ -216,11 +238,12 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
         game.local_bridge = lane
         receipts = {}
         sequence = 0
+        guest_stock = {}
         progress = game.directory / "native-title-guest-join-progress.json"
 
         async def command(label, action, *arguments, expected="accepted"):
             nonlocal sequence
-            runtime.write_json(progress, {"step": label, "stage": "submit", "receipts": receipts})
+            runtime.write_json(progress, {"step": label, "stage": "submit", "receipts": receipts, "guest_stock": guest_stock})
             ticket = uuid.uuid4().hex
             raw = await lane.command(("\t".join((ticket, action, *arguments)) + "\n").encode("ascii"), timeout)
             frame = game._parse_status(raw, cache=False)
@@ -229,7 +252,7 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
             assert (ack.get("id"), ack.get("result")) == (ticket, expected), raw
             sequence = frame["sequence"]
             receipts[label] = {"sequence": sequence, "result": ack["result"], "message": ack["message"]}
-            runtime.write_json(progress, {"step": label, "stage": "received", "receipts": receipts})
+            runtime.write_json(progress, {"step": label, "stage": "received", "receipts": receipts, "guest_stock": guest_stock})
             return sequence
 
         async def idle(expected_scope, after=0):
@@ -242,13 +265,37 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
                     and (frame.get("mode"), frame.get("state"), frame.get("map"), frame.get("save_scope"),
                          frame.get("server_connection")) == ("client", "connected", OBSERVATORY, scope, True))
 
+        async def await_host(action, common):
+            last_observation = None
+            last_state = None
+            try:
+                async with asyncio.timeout(timeout):
+                    while True:
+                        reply = await client.request({"action": action, **common}, timeout=min(timeout, 8))
+                        if reply.get("accepted") is True:
+                            return reply
+                        assert reply.get("reason") == "not_ready", reply
+                        latest = reply["observation"]
+                        state = (latest["sequence"], latest["clients"], latest["peers"])
+                        if state != last_state:
+                            runtime.write_json(progress, {"step": action, "stage": "waiting_for_host", "receipts": receipts,
+                                                          "host_observation": latest, "guest_stock": guest_stock})
+                            last_state = state
+                        last_observation = latest
+                        await asyncio.sleep(.25)
+            except TimeoutError as failure:
+                raise RuntimeError(f"The stock host did not settle {action}: {last_observation!r}") from failure
+
         try:
             sequence = (await idle(None))["sequence"]
             selected = await command("select", "native-save-scope-select", scope)
             await idle(scope, selected)
             joined = await command("join", "native-guest-join", scope, session, epoch, OBSERVATORY, str(port),
                                    str(descriptor["seed"]), str(descriptor["clock_ms"]))
-            current = await game.wait_for(connected, timeout, interval=.025)
+            try:
+                current = await game.wait_for(connected, timeout, interval=.025)
+            except TimeoutError as failure:
+                raise RuntimeError(f"The stock guest did not bind its private save: {lane.read_status()}") from failure
             assert current["sequence"] > joined and game.status_source == "memory"
             rows = read_rows(lane, "native-guest-join")
             prefix = [scope, session, epoch, OBSERVATORY, str(port), str(INSTANCE_SEED), str(GAME_MILLISECONDS), "~"]
@@ -261,8 +308,11 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
             stock_route = client._game_endpoint
             assert stock_route and stock_route[0] == LOOPBACK and stock_route[1] not in (port, STOCK_PORT)
             udp_ownership.verify_loopback_socket(engine.pid, stock_route[1])
+            guest_stock.update(pawn=pawn, connection=server_connection, sequence=current["sequence"],
+                               sent=sent, received=received, stock_port=stock_route[1], relay_port=port)
+            runtime.write_json(progress, {"step": "join", "stage": "connected", "receipts": receipts, "guest_stock": guest_stock})
             common = {"scope": scope, "session": session, "epoch": epoch}
-            paired = await client.request({"action": "native-pair-connected", **common}, timeout=timeout)
+            paired = await await_host("native-pair-connected", common)
             assert paired["accepted"] and paired["host_peer"]["slot"] == 1 and pawn_name(paired["host_peer"]["pawn"])
 
             for label, scope_id, session_id in (("wrong_leave_scope", uuid.uuid4().hex, session),
@@ -271,16 +321,17 @@ async def verify_native_title_guest_join(engine, *, timeout=30) -> dict:
                 await game.wait_for(lambda frame: connected(frame) and frame["sequence"] >= refused,
                                     timeout, interval=.025)
                 assert read_rows(lane, "native-guest-join") == rows, "A refused leave changed the stock guest identity"
-            same_peer = await client.request({"action": "native-pair-same-peer", **common}, timeout=timeout)
+            same_peer = await await_host("native-pair-same-peer", common)
             assert same_peer["accepted"] and same_peer["host_peer"] == paired["host_peer"]
             left = await command("leave", "native-guest-leave", scope, session, epoch)
             returned = await idle(None, left + 1)
+            guest_stock["title_return_sequence"] = returned["sequence"]
             assert not read_rows(lane, "native-guest-join")
             final_startup = await wait_startup(initial_startup)
             async with asyncio.timeout(timeout):
                 while udp_ownership.owns_udp_port(engine.pid, stock_route[1]):
                     await asyncio.sleep(.025)
-            retired = await client.request({"action": "native-pair-left", **common}, timeout=timeout)
+            retired = await await_host("native-pair-left", common)
             assert retired["accepted"] and retired["host_peer_retired"] > paired["host_peer"]["sequence"]
         finally:
             game.local_bridge = None
