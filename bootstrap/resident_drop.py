@@ -35,6 +35,7 @@ _REQUIRED_GAMEPLAY_BINDINGS = (
     "SilverfishCaptureNativeHostGeneration",
     "SilverfishPrepareNativeHostGeneration", "SilverfishOpenNativeSessionLevel",
     "SilverfishObserveNativeHostRoster",
+    "SilverfishPlayNativeGuestLightning", "SilverfishClearNativeGuestLightning",
 )
 
 _START = r"""Project Silverfish Co-op | Windows co-op trial {version}

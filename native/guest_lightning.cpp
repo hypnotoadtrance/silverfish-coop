@@ -436,7 +436,7 @@ namespace
     U::UObject* add_sound(U::AActor* pawn, U::UObject* sound, const Vector& position)
     {
         auto* library = find(STR("/Script/Engine.Default__GameplayStatics"));
-        const Call call{library, STR("/Script/Engine.GameplayStatics:SpawnSoundAtLocation"), 10, 0x70, true};
+        const Call call{library, STR("/Script/Engine.GameplayStatics:SpawnSoundAtLocation"), 11, 0x70, true};
         if (!call.object(STR("WorldContextObject"), 0, object_class) ||
             !call.object(STR("Sound"), 8, STR("/Script/Engine.SoundBase")) ||
             !call.structure(STR("Location"), 0x10, 0x18, vector_type) || !call.structure(STR("Rotation"), 0x28, 0x18, rotation_type) ||

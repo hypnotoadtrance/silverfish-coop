@@ -401,7 +401,6 @@ function view.clear(world)
     if valid(world) and type(SilverfishClearNativeGuestLightning) == "function" then
         SilverfishClearNativeGuestLightning(world)
     end
-    lightning_receipt = nil
     ambience_guest.clear(world)
     if local_lightning_gate and same(local_lightning_gate.world, world) then
         weather_view.gate_local_lightning(nil, local_lightning_gate)
