@@ -452,6 +452,32 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forms.snapshot.call_count, 6)
         self.bridge.wait_for.assert_not_called()
 
+    async def test_selectable_return_waits_until_the_command_role_is_unowned(self):
+        saved = self.directory.resolve() / "game-user" / "Saved"
+        saved.mkdir(parents=True)
+
+        def frame(sequence, **marker):
+            current = ready(sequence)
+            current.update(save_scope=None, **marker)
+            current[native_title_entry.STARTUP_KEY] = dict(
+                map=current["map"], sequence=sequence, saved_directory=str(saved))
+            return current
+
+        forms = Mock()
+        forms.snapshot.side_effect = [frame(sequence) for sequence in (41, 42, 43, 44)]
+        stale = frame(201, **{runtime.NATIVE_RESIDENT_TITLE_STATUS: True})
+        stale[native_title_entry.KEY]["widget"] += "_old"
+        self.bridge.status_source = "memory"
+        self.bridge.snapshot = Mock(side_effect=[
+            frame(200, **{runtime.NATIVE_RESIDENT_HOST_STATUS: True}), stale,
+            frame(202, **{runtime.NATIVE_RESIDENT_TITLE_STATUS: True}),
+            frame(203, **{runtime.NATIVE_RESIDENT_TITLE_STATUS: True}),
+        ])
+        session = TitleSession(self.bridge, {}, resident=True, on_title_ready=Mock(),
+                               title_saved_directory=saved, native_forms=forms, selectable_roles=True, poll_interval=.005)
+        await session._wait_for_solo_return(40)
+        self.assertEqual(forms.snapshot.call_count, 4)
+
     async def test_native_failure_notice_offers_contextual_routes_once(self):
         wire = Mock(lease=7)
         wire.action.return_value = None

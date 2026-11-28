@@ -159,6 +159,16 @@ namespace
     ResidentOwner native_resident_owner{};
     bool native_resident_retiring{};
     using BridgeClock = std::chrono::steady_clock;
+    constexpr auto resident_status_period = std::chrono::milliseconds{50};
+    constexpr auto resident_title_lifetime = std::chrono::milliseconds{500};
+    struct ResidentTitleLease
+    {
+        RC::Unreal::FWeakObjectPtr world, controller;
+        std::uint64_t first{}, last{};
+        BridgeClock::time_point expiry;
+    };
+    ResidentTitleLease native_resident_title;
+    ResidentOwner native_resident_pending{};
     BridgeClock::time_point native_resident_title_expiry;
     BridgeClock::time_point native_resident_next_sample;
     std::uint64_t native_resident_sequence{};
@@ -603,7 +613,12 @@ namespace
         if (native_title_attached) native_title_retiring.store(true, std::memory_order_release);
         if (native_resident_owner != ResidentOwner::none) native_resident_retiring = true;
         if (native_resident_retiring || retire_status) native_resident_title_expiry = {};
-        native_resident_owner = ResidentOwner::none;
+        if (native_resident_pending != ResidentOwner::none || retire_status)
+        {
+            native_resident_pending = ResidentOwner::none;
+            native_resident_title = {};
+            status_frame.reset();
+        }
         native_title_attached = false;
         native_title_needs_status.store(false, std::memory_order_release);
         attached = false;
@@ -881,6 +896,21 @@ namespace
             return guest ? ResidentOwner::guest : ResidentOwner::host;
         }();
         return role;
+    }
+
+    bool native_selectable_requested()
+    {
+        static const bool enabled = environment_enabled(L"SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") &&
+            !environment_enabled(L"SILVERFISH_COOP_NATIVE_GUEST_STATUS") &&
+            !environment_enabled(L"SILVERFISH_COOP_NATIVE_HOST_STATUS");
+        return enabled;
+    }
+
+    // Caller holds mutex. The fixed modes continue observing title while unattached.
+    bool produces_resident_status(ResidentOwner role)
+    {
+        return native_resident_requested() == role ||
+            (native_selectable_requested() && native_resident_owner == role);
     }
 
     bool timing_fixture_enabled()
@@ -1585,6 +1615,96 @@ namespace
         }
     }
 
+    bool resident_title_unowned(const std::optional<silverfish::native_title_entry::Input>& title)
+    {
+        return title && !silverfish::native_save_scope::active() &&
+            !silverfish::native_host_resume::active() && !silverfish::native_host_resume::ordinary_active() &&
+            !silverfish::native_guest_join::active() && !silverfish::native_stock_creator::active();
+    }
+
+    // Opening from the worker only reserves a role. Requalify the same title
+    // on the game thread before it can submit a gameplay command.
+    bool tick_selectable_resident_title(RC::Unreal::UEngine* engine)
+    {
+        if (!native_selectable_requested() || !native_dispatch_installed.load(std::memory_order_acquire))
+            return false;
+        const auto now = BridgeClock::now();
+        bool pending{};
+        {
+            std::lock_guard lock(mutex);
+            if (!runtime_initialized || coop_lua_registered || !resident_status_enabled || native_title_attached ||
+                native_title_retiring.load(std::memory_order_relaxed) ||
+                native_resident_owner != ResidentOwner::none || native_resident_retiring)
+                return false;
+            pending = native_resident_pending != ResidentOwner::none;
+        }
+        if (!pending && now < native_resident_next_sample) return true;
+
+        const auto title = silverfish::native_title_startup::command_context(engine);
+        const bool available = resident_title_unowned(title);
+        const auto sequence = native_resident_sequence + 1;
+        const auto rows = available && !pending ? silverfish::native_title_entry::rows(*title, sequence) : std::nullopt;
+
+        std::scoped_lock lock(mutex, status_mutex);
+        if (!runtime_initialized || coop_lua_registered || !resident_status_enabled) return false;
+        if (native_resident_pending != ResidentOwner::none)
+        {
+            if (!available || title->world != native_resident_title.world.Get() ||
+                title->controller != native_resident_title.controller.Get())
+            {
+                detach_worker(true);
+                return true;
+            }
+            native_resident_owner = std::exchange(native_resident_pending, ResidentOwner::none);
+            native_resident_title = {};
+            native_resident_next_sample = {};
+            return false;
+        }
+        if (attached) return true;
+        native_resident_next_sample = now + resident_status_period;
+        if (pending) return true;
+        if (!rows || !rows->startup)
+        {
+            native_resident_title = {};
+            status_frame.reset();
+            return true;
+        }
+        if (native_resident_title.world.Get() != title->world ||
+            native_resident_title.controller.Get() != title->controller ||
+            now >= native_resident_title.expiry)
+            native_resident_title = {title->world, title->controller, sequence, sequence, {}};
+        native_resident_title.last = sequence;
+        native_resident_title.expiry = now + resident_title_lifetime;
+        native_resident_sequence = sequence;
+        std::string frame = "schema\t1\nseq\t" + std::to_string(sequence) +
+            "\nsession\tidle\tready\t/Game/Classes/Maps/MainMenu_P\t0\t0\nnative-save-scope\t-\n"
+            "native-resident-title-status\t1\n";
+        frame.append(rows->title).append("\n").append(*rows->startup).push_back('\n');
+        status_frame = std::make_shared<const std::string>(std::move(frame));
+        ++status_revision;
+        return true;
+    }
+
+    bool retire_resident_role(ResidentOwner role, const std::optional<silverfish::native_title_entry::Input>& title)
+    {
+        if (native_selectable_requested() && !resident_title_unowned(title)) return false;
+        native_resident_ack.clear();
+        std::lock_guard lock(mutex);
+        if (native_resident_owner != role || !native_resident_retiring) return false;
+        native_resident_owner = ResidentOwner::none;
+        native_resident_retiring = false;
+        if (native_selectable_requested()) native_resident_next_sample = {};
+        return true;
+    }
+
+    void append_pause_offer(std::string& frame, std::string_view role,
+        const silverfish::native_session_exit_input::PauseOffer& offer)
+    {
+        frame.append("native-coop-pause\t").append(role).append("\t").append(offer.token)
+            .append(offer.press ? "\trequested\t" : "\tarmed\t")
+            .append(std::to_string(offer.press)).push_back('\n');
+    }
+
     bool tick_native_resident_guest(RC::Unreal::UEngine* engine,
                                     std::shared_ptr<const std::string>* reply_frame = nullptr)
     {
@@ -1593,7 +1713,9 @@ namespace
         namespace startup = silverfish::native_title_startup;
         namespace title = silverfish::native_title_entry;
         namespace session = silverfish::session_observation;
-        if (native_resident_requested() != ResidentOwner::guest || !native_dispatch_installed.load(std::memory_order_acquire))
+        namespace pause = silverfish::native_session_exit_input;
+        if ((!native_selectable_requested() && native_resident_requested() != ResidentOwner::guest) ||
+            !native_dispatch_installed.load(std::memory_order_acquire))
             return false;
 
         const auto now = BridgeClock::now();
@@ -1601,11 +1723,13 @@ namespace
         {
             std::scoped_lock lock(mutex, status_mutex);
             retiring = native_resident_retiring;
-            if (!runtime_initialized || (!retiring && (coop_lua_registered || !resident_status_enabled ||
+            if (!produces_resident_status(ResidentOwner::guest) || !runtime_initialized ||
+                (!retiring && (coop_lua_registered || !resident_status_enabled ||
                 native_title_attached || native_title_retiring.load(std::memory_order_relaxed)))) return false;
         }
+        if (retiring) pause::clear_guest();
         if (now < native_resident_next_sample) return true;
-        native_resident_next_sample = now + std::chrono::milliseconds{50};
+        native_resident_next_sample = now + resident_status_period;
         const auto current = startup::command_context(engine);
         auto* world = current ? current->world : startup::command_world(engine);
         if (guest::observation_due()) guest::poll(world, current);
@@ -1625,9 +1749,7 @@ namespace
                 save::release_at_title(current->world, current->controller, scope);
                 if (save::active()) return true;
             }
-            native_resident_ack.clear();
-            std::lock_guard lock(mutex);
-            native_resident_retiring = false;
+            if (!retire_resident_role(ResidentOwner::guest, current) || native_selectable_requested()) return true;
         }
 
         const auto observation = guest::observe_ordinary(world, current);
@@ -1665,6 +1787,7 @@ namespace
             append_status_field(frame, observation->diagnostic);
             frame.push_back('\n');
         }
+        std::optional<pause::PauseOffer> pause_offer;
         if (observation && observation->connection)
         {
             const auto& connection = *observation->connection;
@@ -1673,6 +1796,9 @@ namespace
             {
                 namespace items = silverfish::native_guest_item;
                 const auto& pawn = connection.pawns.front();
+                if (observation->phase == session::Phase::connected)
+                    pause_offer = pause::observe_guest(connection.world, connection.driver,
+                        connection.server_connection, connection.controller, pawn.actor);
                 struct InventorySelection
                 {
                     RC::Unreal::FWeakObjectPtr pawn, save;
@@ -1738,6 +1864,8 @@ namespace
                 frame.append("diagnostic\tnative guest health: ").append(health_diagnostic).push_back('\n');
             }
         }
+        if (pause_offer) append_pause_offer(frame, "guest", *pause_offer);
+        else pause::clear_guest();
         if (observation && observation->world_start)
         {
             const auto& start = *observation->world_start;
@@ -1755,8 +1883,8 @@ namespace
         std::scoped_lock lock(mutex, status_mutex);
         if (!runtime_initialized || coop_lua_registered || native_resident_retiring || !resident_status_enabled)
             return true;
-        native_resident_title_expiry = ready && scope.empty()
-            ? now + std::chrono::milliseconds{500} : BridgeClock::time_point{};
+        if (!native_selectable_requested())
+            native_resident_title_expiry = ready && scope.empty() ? now + resident_title_lifetime : BridgeClock::time_point{};
         if (reply_frame) *reply_frame = snapshot;
         status_frame.swap(snapshot);
         ++status_revision;
@@ -1845,7 +1973,8 @@ namespace
         namespace title = silverfish::native_title_entry;
         namespace session = silverfish::session_observation;
         namespace pause = silverfish::native_session_exit_input;
-        if (native_resident_requested() != ResidentOwner::host || !native_dispatch_installed.load(std::memory_order_acquire))
+        if ((!native_selectable_requested() && native_resident_requested() != ResidentOwner::host) ||
+            !native_dispatch_installed.load(std::memory_order_acquire))
         {
             pause::clear_host();
             return false;
@@ -1857,7 +1986,8 @@ namespace
         {
             std::scoped_lock lock(mutex, status_mutex);
             retiring = native_resident_retiring;
-            unavailable = !runtime_initialized || (!retiring && (coop_lua_registered || !resident_status_enabled ||
+            unavailable = !produces_resident_status(ResidentOwner::host) || !runtime_initialized ||
+                (!retiring && (coop_lua_registered || !resident_status_enabled ||
                 native_title_attached || native_title_retiring.load(std::memory_order_relaxed)));
         }
         if (unavailable)
@@ -1867,7 +1997,7 @@ namespace
         }
         if (retiring) pause::clear_host();
         if (now < native_resident_next_sample) return true;
-        native_resident_next_sample = now + std::chrono::milliseconds{50};
+        native_resident_next_sample = now + resident_status_period;
 
         const auto current = startup::command_context(engine);
         auto* world = current ? current->world : startup::command_world(engine);
@@ -1909,9 +2039,7 @@ namespace
             {
                 if (!current || !save::release_at_title(current->world, current->controller, scope).accepted) return true;
             }
-            native_resident_ack.clear();
-            std::lock_guard lock(mutex);
-            native_resident_retiring = false;
+            retire_resident_role(ResidentOwner::host, current);
             return true;
         }
 
@@ -1953,7 +2081,7 @@ namespace
             frame.push_back('\n');
         }
         append_ordinary_host_scene(frame, hosting ? &*observation : nullptr, now);
-        std::optional<pause::HostOffer> pause_offer;
+        std::optional<pause::PauseOffer> pause_offer;
         if (hosting && !scope.empty() && scope == observation->scope && observation->connection->world == world &&
             !observation->connection->server_connection && !observation->connection->pawns.empty())
         {
@@ -1962,12 +2090,7 @@ namespace
             pause_offer = pause::observe_host(connection.world, connection.driver, connection.controller, local.actor);
         }
         else pause::clear_host();
-        if (pause_offer)
-        {
-            frame.append("native-coop-pause\thost\t").append(pause_offer->token)
-                .append(pause_offer->press ? "\trequested\t" : "\tarmed\t")
-                .append(std::to_string(pause_offer->press)).push_back('\n');
-        }
+        if (pause_offer) append_pause_offer(frame, "host", *pause_offer);
         if (hosting)
         {
             const auto& connection = *observation->connection;
@@ -2010,8 +2133,8 @@ namespace
         std::scoped_lock lock(mutex, status_mutex);
         if (!runtime_initialized || coop_lua_registered || native_resident_retiring || !resident_status_enabled)
             return true;
-        native_resident_title_expiry = ready && scope.empty()
-            ? now + std::chrono::milliseconds{500} : BridgeClock::time_point{};
+        if (!native_selectable_requested())
+            native_resident_title_expiry = ready && scope.empty() ? now + resident_title_lifetime : BridgeClock::time_point{};
         if (reply_frame) *reply_frame = snapshot;
         status_frame.swap(snapshot);
         ++status_revision;
@@ -2498,6 +2621,7 @@ namespace
                     result = {true, false, "leaving session"};
                 }
                 if (!result.accepted) return result;
+                if (native_status) silverfish::native_session_exit_input::clear_guest();
                 phase::update_phase(phase::PhaseAction::leave);
                 event.kind = "returning";
                 event.covered = fields.count == 4;
@@ -2514,7 +2638,9 @@ namespace
                     if (!finished.accepted) return finished;
                 }
                 event.kind = "released";
-                return save::release_at_title(input->world, input->controller, scope);
+                const auto released = save::release_at_title(input->world, input->controller, scope);
+                if (native_status && released.accepted) silverfish::native_session_exit_input::clear_guest();
+                return released;
             }
 
             default:
@@ -3084,10 +3210,28 @@ extern "C" __declspec(dllexport) int SilverfishBridgeOpenV1()
     return 1;
 }
 
+extern "C" __declspec(dllexport) int SilverfishBridgeOpenResidentV2(std::uint32_t role, std::uint64_t title_sequence)
+{
+    const auto requested = role == 1 ? ResidentOwner::host : role == 2 ? ResidentOwner::guest : ResidentOwner::none;
+    if (!native_selectable_requested() || requested == ResidentOwner::none || !title_sequence) return 0;
+    std::scoped_lock lock(mutex, status_mutex);
+    if (!runtime_initialized || !resident_status_enabled || coop_lua_registered || script_driver_ready ||
+        attached || native_title_attached || native_title_retiring.load(std::memory_order_relaxed) ||
+        native_resident_owner != ResidentOwner::none || native_resident_retiring ||
+        !native_dispatch_installed.load(std::memory_order_acquire) || !status_frame ||
+        title_sequence < native_resident_title.first || title_sequence > native_resident_title.last ||
+        BridgeClock::now() >= native_resident_title.expiry) return 0;
+    native_resident_pending = requested;
+    status_frame.reset();
+    attached = true;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) int SilverfishBridgeOpenNativeTitleV1()
 {
     std::lock_guard lock(mutex);
-    if (native_resident_requested() != ResidentOwner::none || !runtime_initialized || script_driver_ready || attached ||
+    if (native_selectable_requested() || native_resident_requested() != ResidentOwner::none ||
+        !runtime_initialized || script_driver_ready || attached ||
         native_title_retiring.load(std::memory_order_relaxed) ||
         silverfish::native_save_scope::active() || !silverfish::native_title_startup::command_attachment_ready()) return 0;
     native_title_attached = attached = true;
@@ -3357,7 +3501,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
         large_catalog.assign(request);
     }
     std::lock_guard lock(mutex);
-    if (!attached || state != State::idle || last_ticket == std::numeric_limits<std::int64_t>::max()) return 0;
+    if (!attached || native_resident_pending != ResidentOwner::none || state != State::idle ||
+        last_ticket == std::numeric_limits<std::int64_t>::max()) return 0;
     const auto native_title_action = native_title_attached ? classify_title_command(request) : NativeCommand::none;
     if (native_title_attached && !title_command(native_title_action)) return 0;
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
@@ -3450,6 +3595,7 @@ namespace silverfish::local_bridge
         namespace guest = native_guest_join;
         if (!RC::Unreal::IsInGameThreadRaw()) return;
         save::cleanup_retired_host_resume();
+        if (tick_selectable_resident_title(engine)) return;
         if (tick_native_resident_guest(engine) || tick_native_resident_host(engine)) return;
         if (guest::ordinary_active())
         {
@@ -3576,8 +3722,19 @@ namespace silverfish::local_bridge
         std::wstring_view host, int port, RC::Unreal::UPendingNetGame* pending)
     {
         const bool game_thread = RC::Unreal::IsInGameThreadRaw();
+        if (native_selectable_requested())
+        {
+            std::scoped_lock lock(mutex, status_mutex);
+            if (native_resident_pending != ResidentOwner::none) detach_worker(true);
+            else if (native_resident_title.last) status_frame.reset();
+            native_resident_title = {};
+        }
         if (game_thread && native_guest_join::active())
-            return native_guest_join::accept_load(source, map, listen, host, port, pending);
+        {
+            if (!native_guest_join::accept_load(source, map, listen, host, port, pending)) return false;
+            native_session_exit_input::clear_guest();
+            return true;
+        }
         if (game_thread && native_host_resume::active())
             return native_host_resume::preserve_load(source, map, listen, pending || !host.empty());
         if (game_thread && native_host_resume::ordinary_active())
@@ -3590,7 +3747,7 @@ namespace silverfish::local_bridge
             return native_stock_creator::accept_load(source, map, listen, pending || !host.empty());
         {
             std::scoped_lock lock(mutex, status_mutex);
-            if (native_resident_requested() != ResidentOwner::none)
+            if (native_selectable_requested() || native_resident_requested() != ResidentOwner::none)
             {
                 native_resident_title_expiry = {};
                 if ((native_resident_owner != ResidentOwner::none || native_resident_retiring) &&
@@ -3665,7 +3822,13 @@ namespace silverfish::local_bridge
             std::scoped_lock lock(mutex, status_mutex);
             coop_lua_registered = true;
             native_resident_title_expiry = {};
-            if (native_resident_owner != ResidentOwner::none) detach_worker(true);
+            if (native_resident_owner != ResidentOwner::none || native_resident_pending != ResidentOwner::none)
+                detach_worker(true);
+            else if (native_resident_title.last)
+            {
+                native_resident_title = {};
+                status_frame.reset();
+            }
         }
         silverfish::native_world_scene::register_lua(lua);
         silverfish::native_title_menu::register_lua(lua);

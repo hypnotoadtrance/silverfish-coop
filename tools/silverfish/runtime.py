@@ -113,6 +113,12 @@ CPP_ADDON_DLL = Path(f"ue4ss/Mods/{CPP_MOD_NAME}/dlls/main.dll")
 GUEST_UI_MEMORY = "native_guest_ui_memory"
 NATIVE_RESIDENT_GUEST_STATUS = "native_resident_guest_status"
 NATIVE_RESIDENT_HOST_STATUS = "native_resident_host_status"
+NATIVE_RESIDENT_TITLE_STATUS = "native_resident_title_status"
+_NATIVE_RESIDENT_STATUS_MARKERS = {
+    "native-resident-guest-status": NATIVE_RESIDENT_GUEST_STATUS,
+    "native-resident-host-status": NATIVE_RESIDENT_HOST_STATUS,
+    "native-resident-title-status": NATIVE_RESIDENT_TITLE_STATUS,
+}
 _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-select", "native-resident-guest-join",
     "native-resident-guest-return", "native-resident-guest-release",
@@ -1690,12 +1696,10 @@ class Bridge:
                     if len(fields) != 2 or "save_scope" in data or not re.fullmatch(r"-|[a-f0-9]{32}", fields[1]):
                         raise ValueError("Invalid co-op save scope status")
                     data["save_scope"] = None if fields[1] == "-" else fields[1]
-                elif fields[0] in {"native-resident-guest-status", "native-resident-host-status"}:
-                    if (fields[1:] != ["1"] or NATIVE_RESIDENT_GUEST_STATUS in data
-                            or NATIVE_RESIDENT_HOST_STATUS in data):
+                elif fields[0] in _NATIVE_RESIDENT_STATUS_MARKERS:
+                    if fields[1:] != ["1"] or any(marker in data for marker in _NATIVE_RESIDENT_STATUS_MARKERS.values()):
                         raise ValueError("Invalid native resident status marker")
-                    marker = NATIVE_RESIDENT_GUEST_STATUS if fields[0] == "native-resident-guest-status" else NATIVE_RESIDENT_HOST_STATUS
-                    data[marker] = True
+                    data[_NATIVE_RESIDENT_STATUS_MARKERS[fields[0]]] = True
                 elif fields[0] == "native-guest-world-start":
                     key = native_guest_clock.WORLD_START
                     if (len(fields) not in (6, 7) or key in data or data.get("mode") != "client"
@@ -3896,6 +3900,10 @@ class Bridge:
                         data["native_matrix"] = parse_matrix_report(matrix_rows)
                     except ValueError:
                         data["native_matrix_error"] = "invalid_stock_report"
+                if (data.get(NATIVE_RESIDENT_TITLE_STATUS) and
+                        (data.get("mode"), data.get("state"), data.get("map"), data.get("remote_clients"),
+                         data.get("server_connection"), data.get("save_scope", False)) != ("idle", "ready", MENU, 0, False, None)):
+                    raise ValueError("Invalid unowned native title status")
                 if cache:
                     self._status_snapshot = data
                 return data

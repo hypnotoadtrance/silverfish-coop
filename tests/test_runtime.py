@@ -625,6 +625,20 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
             bridge.resident_status.read_status.return_value = None
             self.assertIsNone(bridge.snapshot())
 
+    def test_unowned_native_title_rejects_other_roles_and_private_scope(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        status = (f"schema\t1\nseq\t10\nsession\tidle\tready\t{runtime.MENU}\t0\t0\n"
+                  "native-save-scope\t-\nnative-resident-title-status\t1\n")
+        self.assertIs(bridge._parse_status(status)[runtime.NATIVE_RESIDENT_TITLE_STATUS], True)
+        for invalid in (status + "native-resident-host-status\t1\n",
+                        status + "native-resident-guest-status\t1\n",
+                        status + "native-resident-title-status\t1\n",
+                        status.replace("native-resident-title-status\t1", "native-resident-title-status\t2"),
+                        status.replace("native-save-scope\t-", f"native-save-scope\t{'a' * 32}"),
+                        status.replace("native-save-scope\t-\n", ""),
+                        status.replace("\tidle\tready", "\tclient\tconnected")):
+            self.assertIsNone(bridge._parse_status(invalid))
+
     async def test_embedded_inputs_wake_worker_without_reading_stale_file_input(self):
         with TemporaryDirectory() as temporary:
             bridge = runtime.Bridge(Path(temporary), None)

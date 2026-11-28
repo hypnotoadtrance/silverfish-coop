@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from test_title_handoff import ready
 from tools.silverfish import embedded_engine as embedded
@@ -22,7 +22,7 @@ class GameThreadBridge:
         self.blocked = None
         self.local_bridge = None
 
-    async def wait_for(self, condition, timeout):
+    async def wait_for(self, condition, timeout=30):
         while self.frames:
             await asyncio.sleep(0)
             frame = self.frames.pop(0)
@@ -99,6 +99,89 @@ class EmbeddedEngineTests(unittest.IsolatedAsyncioTestCase):
         engine.bridge.acknowledgement = 8
         engine.bridge.frames = [self.frame(9, self.campaign) | {"save_scope": None}]
         self.assertEqual((await engine.release())["sequence"], 9)
+
+    async def test_one_native_process_can_claim_host_then_guest_after_neutral_release(self):
+        self.enterContext(patch.dict(os.environ, {
+            embedded.SELECTABLE_ROLE_ENV: "1", embedded.INSTALLED_ENV: "1",
+            "SILVERFISH_COOP_RESIDENT_TITLE": "1",
+        }))
+        self.enterContext(patch.object(embedded.LocalStatus, "connect_readonly", return_value=Mock()))
+        self.enterContext(patch.object(embedded.NativeTitleStartup, "connect", return_value=Mock()))
+        opened = self.enterContext(patch.object(embedded.LocalBridge, "connect_resident"))
+        legacy = self.enterContext(patch.object(embedded.LocalBridge, "connect"))
+        saved = self.campaign / "game-user" / "Saved"
+        scope = embedded.native_host_save.SaveScope(saved.parent, "a" * 32)
+        roles = ((embedded.ResidentRole.HOST, "host", runtime.NATIVE_RESIDENT_HOST_STATUS, self.campaign, 28016, 20),
+                 (embedded.ResidentRole.GUEST, "guest", runtime.NATIVE_RESIDENT_GUEST_STATUS, self.client, None, 40))
+        for role, command, marker, directory, port, first in roles:
+            with self.subTest(role=role):
+                engine = embedded.EmbeddedEngine(os.getpid(), self.bridge_path(self.campaign), saved, port,
+                                                 session_directory=directory, resident_role=role)
+                engine.bridge.status_source = "memory"
+                neutral = self.frame(first) | {"save_scope": None, runtime.NATIVE_RESIDENT_TITLE_STATUS: True}
+                engine.bridge.snapshot = Mock(return_value=neutral)
+                engine._native_title.read.side_effect = [(first + 80, ""), (first + 81, "")]
+                with patch.object(embedded.native_title_entry, "parse_native_startup",
+                                  side_effect=lambda seq, _: self.frame(seq)):
+                    await engine.observe_title()
+                self.assertEqual(engine.pid, os.getpid())
+                self.assertEqual(engine.bridge.resident_host_native_status, role is embedded.ResidentRole.HOST)
+                self.assertEqual(engine.bridge.resident_guest_native_status, role is embedded.ResidentRole.GUEST)
+                lane = Mock()
+                opened.return_value = lane
+                engine.attach_local_bridge()
+                select_receipt = {"sequence": first + 4, "save_scope": scope.id}
+                engine.bridge.command = AsyncMock(side_effect=[select_receipt, {"sequence": first + 6},
+                                                               {"sequence": first + 8}])
+                engine.bridge.frames = [
+                    neutral,
+                    self.frame(first + 3) | {"save_scope": None, marker: True},
+                    self.frame(first + 5) | {"save_scope": scope.id, marker: True},
+                ]
+                await engine.select_save_scope(scope)
+                engine.bridge.frames = [
+                    self.frame(first + 7) | {"save_scope": scope.id, marker: True},
+                    self.frame(first + 9) | {"save_scope": None, marker: True},
+                    self.frame(first + 8) | {"save_scope": None, runtime.NATIVE_RESIDENT_TITLE_STATUS: True},
+                    self.frame(first + 10) | {"save_scope": None, runtime.NATIVE_RESIDENT_TITLE_STATUS: True},
+                ]
+                self.assertEqual((await engine.release())["sequence"], first + 10)
+                self.assertIsNone(engine.bridge.local_bridge)
+                lane.close.assert_called_once()
+                self.assertEqual(engine.bridge.command.await_args_list, [
+                    call(f"native-resident-{command}-select", scope.id),
+                    call(f"native-resident-{command}-return", scope.id, timeout=12),
+                    call(f"native-resident-{command}-release", scope.id, timeout=12),
+                ])
+        self.assertEqual(opened.call_args_list, [call(self.executable, embedded.ResidentRole.HOST, 20),
+                                                call(self.executable, embedded.ResidentRole.GUEST, 40)])
+        legacy.assert_not_called()
+
+    async def test_refused_selectable_role_returns_to_neutral_without_a_legacy_command(self):
+        self.enterContext(patch.dict(os.environ, {
+            embedded.SELECTABLE_ROLE_ENV: "1", embedded.INSTALLED_ENV: "1",
+            "SILVERFISH_COOP_RESIDENT_TITLE": "1",
+        }))
+        self.enterContext(patch.object(embedded.LocalStatus, "connect_readonly", return_value=Mock()))
+        native = Mock(read=Mock(side_effect=[(91, ""), (92, "")]))
+        self.enterContext(patch.object(embedded.NativeTitleStartup, "connect", return_value=native))
+        self.enterContext(patch.object(embedded.LocalBridge, "connect_resident", return_value=None))
+        legacy = self.enterContext(patch.object(embedded.LocalBridge, "connect"))
+        saved = self.campaign / "game-user" / "Saved"
+        engine = embedded.EmbeddedEngine(os.getpid(), self.bridge_path(self.campaign), saved, 28016,
+                                         session_directory=self.campaign, resident_role=embedded.ResidentRole.HOST)
+        neutral = {"save_scope": None, runtime.NATIVE_RESIDENT_TITLE_STATUS: True}
+        engine.bridge.status_source = "memory"
+        engine.bridge.snapshot = Mock(return_value=self.frame(5) | neutral)
+        with patch.object(embedded.native_title_entry, "parse_native_startup",
+                          side_effect=lambda seq, _: self.frame(seq)):
+            await engine.observe_title()
+        with self.assertRaisesRegex(RuntimeError, "did not open"):
+            engine.attach_local_bridge()
+        legacy.assert_not_called()
+        engine.bridge.frames = [self.frame(6) | neutral]
+        self.assertEqual((await engine.release())["sequence"], 6)
+        self.assertEqual(engine.bridge.commands, [])
 
     async def test_host_acquires_current_process_once_and_releases_through_stock_leave(self):
         engine = await self.host()

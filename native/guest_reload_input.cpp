@@ -584,7 +584,7 @@ namespace silverfish::native_guest_reload_input
     std::optional<Intent> observe_ordinary(const session_observation::Snapshot& snapshot)
     {
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
-            lua_owner.load(std::memory_order_acquire) || !env_flag("SILVERFISH_COOP_NATIVE_GUEST_STATUS")) return {};
+            lua_owner.load(std::memory_order_acquire)) return {};
         const auto visit = native_guest_join::ordinary_visit(snapshot);
         if (!visit)
         {

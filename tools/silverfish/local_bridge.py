@@ -3,11 +3,18 @@
 import asyncio
 import ctypes
 from ctypes import wintypes
+from enum import IntEnum
 import os
 from pathlib import Path
 import time
 
 from .guest_request_scope import mark_effect
+
+
+class ResidentRole(IntEnum):
+    HOST = 1
+    GUEST = 2
+
 
 STATUS_LIMIT = 2 * 1024 * 1024
 # Match the native FIFO and its largest accepted input record.
@@ -282,6 +289,33 @@ class LocalBridge(LocalStatus):
         bridge.enable_local_weapon_cues()
         bridge.enable_crate_outcome_input()
         return bridge
+
+    @classmethod
+    def connect_resident(cls, image: Path, role: ResidentRole, sequence: int):
+        """Claim a playable role from an observed unowned stock title."""
+        if not isinstance(role, ResidentRole) or type(sequence) is not int or not 0 < sequence < 2**53:
+            raise ValueError("The native title role or status sequence is invalid")
+        try:
+            library = _loaded_bridge_library(image)
+            if library is None:
+                return None
+            bridge = cls(library)
+            open_resident = library.SilverfishBridgeOpenResidentV2
+            open_resident.argtypes, open_resident.restype = [ctypes.c_uint32, ctypes.c_uint64], ctypes.c_int
+        except (AttributeError, OSError):
+            return None
+        if not open_resident(role, sequence):
+            return None
+        try:
+            if bridge._enable_reader(bridge._enable_status):
+                bridge.enable_local_weapon_cues()
+                bridge.enable_crate_outcome_input()
+                return bridge
+        except BaseException:
+            bridge.close()
+            raise
+        bridge.close()
+        return None
 
     @classmethod
     def connect_native_title(cls, image: Path):

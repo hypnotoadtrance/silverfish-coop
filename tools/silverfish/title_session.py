@@ -13,6 +13,7 @@ import uuid
 
 from . import native_session_exit, native_title_entry, runtime
 from .control import Control
+from .embedded_engine import unowned_resident_title
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
 
@@ -126,7 +127,7 @@ class TitleSession:
                  join_settings=None, resident: bool = False,
                  host_campaign_scan: Callable[[], tuple[CampaignEntry, ...]] | None = None,
                  host_defaults: HostDefaults | None = None, host_campaign_manage=None, profile_avatars=None,
-                 native_forms=None):
+                 native_forms=None, selectable_roles: bool = False):
         self._plans = dict(plans)
         if any(action not in ACTIONS or not isinstance(plan, SessionPlan) for action, plan in self._plans.items()):
             raise ValueError("Expected supervisor plans for the Host and Join actions")
@@ -137,6 +138,8 @@ class TitleSession:
             raise ValueError("The title handoff requires an isolated save directory and readiness callback")
         if resident and (title_saved_directory is None or retire_title is not None):
             raise ValueError("The resident supervisor requires its current title profile")
+        if selectable_roles and (not resident or native_forms is None):
+            raise ValueError("Selectable native roles require the resident title forms")
         if (host_campaign_scan is not None or host_defaults is not None) and (not resident or "host" not in self._plans):
             raise ValueError("Saved campaigns and Host defaults require a resident Host offer")
         self._bridge = bridge
@@ -151,6 +154,7 @@ class TitleSession:
         self._on_title_ready = on_title_ready
         self._title_saved_directory = title_saved_directory
         self._resident = resident
+        self._selectable_roles = selectable_roles
         self._poll_interval = poll_interval
         self._startup_timeout = startup_timeout
         self._stall_timeout = stall_timeout
@@ -256,8 +260,15 @@ class TitleSession:
                                 attempt=dict(action=claim.action, request_id=claim.request_id, generation=claim.generation))
 
     def _solo_title(self, snapshot) -> bool:
-        return bool(_isolated_stock_title(snapshot, self._title_saved_directory)
-                    and snapshot.get("save_scope", False) is None)
+        stock = _isolated_stock_title(snapshot, self._title_saved_directory)
+        if not stock or snapshot.get("save_scope", False) is not None:
+            return False
+        if not self._selectable_roles:
+            return True
+        frame = self._bridge.snapshot()
+        neutral = (unowned_resident_title(frame, self._title_saved_directory)
+                   if self._bridge.status_source == "memory" else None)
+        return bool(neutral and neutral[1] == stock[1])
 
     async def _wait_for_solo_return(self, previous_sequence: int) -> None:
         if self._native_forms is None:

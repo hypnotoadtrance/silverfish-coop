@@ -18,9 +18,10 @@ import uuid
 from . import runtime
 from .control import NAME, status as control_status
 from .embedded_engine import (
-    BRIDGE_ENV, INSTALLED_ENV, OPT_IN_ENV, UNIFIED_ENV, EmbeddedEngine,
+    BRIDGE_ENV, INSTALLED_ENV, OPT_IN_ENV, SELECTABLE_ROLE_ENV, UNIFIED_ENV, EmbeddedEngine,
     _assert_no_reparse, _current_startup, _exact_existing, _qualify,
 )
+from .local_bridge import ResidentRole
 
 
 STARTUP_ENV = "SILVERFISH_COOP_EMBEDDED_STARTUP"
@@ -288,7 +289,7 @@ async def _run(*, timeout: float = 15) -> None:
     if type(timeout) not in (int, float) or not 0 < timeout <= 30:
         raise ValueError("Expected a bounded embedded startup timeout")
     startup = _current_startup((OPT_IN_ENV, BRIDGE_ENV, STARTUP_ENV, RESIDENT_ENV, INSTALLED_ENV, UNIFIED_ENV, DIRECT_JOIN_ENV,
-                                "SILVERFISH_COOP_HEADLESS", *_RESIDENT_FEATURES))
+                                SELECTABLE_ROLE_ENV, "SILVERFISH_COOP_HEADLESS", *_RESIDENT_FEATURES))
     nonce = startup.environment.get(STARTUP_ENV)
     if startup.environment.get(OPT_IN_ENV) != "1" or not _nonce(nonce):
         raise ValueError("The packaged worker is not opted into embedded startup")
@@ -305,6 +306,10 @@ async def _run(*, timeout: float = 15) -> None:
     if not bridge.is_absolute() or bridge.name != nonce or len(bridge.parents) < 5:
         raise ValueError("The packaged worker lacks its exact boot bridge")
     unified = startup.environment.get(UNIFIED_ENV) == "1"
+    selectable = startup.environment.get(SELECTABLE_ROLE_ENV)
+    if selectable is not None and (selectable != "1" or not unified or startup.environment.get(INSTALLED_ENV) != "1"
+                                   or startup.environment.get(RESIDENT_ENV) != "1"):
+        raise ValueError("Selectable native roles require the installed unified title")
     roles = {"title": "titles"} if unified else _ROLES
     for role, root in roles.items():
         if bridge.parents[3].name == root:
@@ -462,7 +467,8 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
                 private = runtime.spare_udp_port()
             if private == port:
                 raise RuntimeError("A distinct private Unreal port was not available")
-            engine = EmbeddedEngine(os.getpid(), mailbox, saved, private, session_directory=selected)
+            engine = EmbeddedEngine(os.getpid(), mailbox, saved, private, session_directory=selected,
+                                    resident_role=ResidentRole.HOST)
             await engine.observe_title()
             async with AsyncExitStack() as scope:
                 if steam is not None:
@@ -626,7 +632,8 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
                     endpoint = connection.session()
                     await scope.enter_async_context(steam.playing(
                         endpoint["host"], endpoint["port"], role="guest", network_run=directory / "run"))
-                engine = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=directory)
+                engine = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=directory,
+                                        resident_role=ResidentRole.GUEST)
                 await engine.observe_title()
                 await service.join_game(work, directory, connection, headless, character, resident_engine=engine)
 
@@ -668,6 +675,12 @@ async def _resident_unified(work: Path, seat: Path, mailbox: Path, saved: Path, 
     defaults = HostDefaults(name, settings["bind"], settings["port"])
     installed = os.environ.get(INSTALLED_ENV) == "1"
     native_forms = installed and os.environ.get("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1"
+    if os.environ.get(SELECTABLE_ROLE_ENV) == "1":
+        if not native_forms:
+            raise ValueError("Selectable native roles require the native title forms")
+        if any(os.environ.get(name) == "1" for name in
+               ("SILVERFISH_COOP_NATIVE_HOST_STATUS", "SILVERFISH_COOP_NATIVE_GUEST_STATUS")):
+            raise ValueError("Selectable and fixed native roles cannot share a startup")
     cloud = CloudBackups(campaign.parent, saved.parent) if installed else None
     async with installed_steam(work, mailbox, startup.argv, enabled=installed and not headless,
                                native_title=native_forms) as steam:
@@ -719,7 +732,7 @@ async def _resident_title(mailbox, saved, directory, plans, *, join_settings=Non
                        on_title_ready=lambda: None, join_settings=join_settings,
                        host_campaign_scan=host_campaign_scan, host_defaults=host_defaults,
                        host_campaign_manage=manage if host_campaign is not None else None,
-                       profile_avatars=profile_avatars, native_forms=forms).run()
+                       profile_avatars=profile_avatars, native_forms=forms, selectable_roles=title.selectable_roles).run()
 
 
 def run() -> None:
