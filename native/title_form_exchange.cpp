@@ -22,6 +22,7 @@ namespace
     Clock::time_point expires;
     std::uint64_t lease{}, next_lease{}, pending_serial{}, next_serial{};
     unsigned actions{};
+    bool pending_guest_creator{};
     std::string pending_action;
     std::optional<forms::Update> update;
 
@@ -31,6 +32,12 @@ namespace
             return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                 c == '-' || c == '_';
         });
+    }
+
+    bool scope_token(std::string_view value)
+    {
+        return value.size() == 32 && value.find_first_not_of('0') != value.npos &&
+            std::ranges::all_of(value, [](char c) { return (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9'); });
     }
 
     bool line_valid(std::string_view value, std::size_t limit)
@@ -70,6 +77,13 @@ namespace
         if (packet == "back\n") return forms::Update{Kind::back, {}};
         if (packet == "launch\n") return forms::Update{Kind::launch, {}};
         if (!packet.ends_with('\n')) return {};
+        if (packet.starts_with("guest\t"))
+        {
+            std::array<std::string_view, 3> request;
+            if (!fixed_columns(line(packet), request) || !packet.empty() ||
+                !scope_token(request[1]) || !scope_token(request[2]) || request[1] == request[2]) return {};
+            return forms::Update{Kind::guest_creator, {}, std::string{request[1]}, std::string{request[2]}};
+        }
 
         std::array<std::string_view, 5> header;
         if (!fixed_columns(line(packet), header) || header[0] != "page" ||
@@ -111,6 +125,7 @@ namespace
         if (!pending_action.empty()) SecureZeroMemory(pending_action.data(), pending_action.size());
         pending_action.clear();
         pending_serial = 0;
+        pending_guest_creator = false;
     }
 
     void withdraw_offer()
@@ -161,6 +176,7 @@ bool forms::enqueue(std::string_view page, std::string_view key, std::span<const
         if (!key_valid(name) || !line_valid(value, value_limit)) return false;
     std::lock_guard lock(mutex);
     if (!lease || !actions || Clock::now() >= expires || pending_serial || update) return false;
+    pending_guest_creator = (actions & 2) && page == "join-catalogue" && key == "new-character" && values.empty();
     pending_serial = ++next_serial;
     pending_action.append("1\t").append(page).append("\t").append(key).append("\n");
     for (const auto& [name, value] : values)
@@ -211,7 +227,8 @@ extern "C" __declspec(dllexport) int SilverfishTitleFormReplyV1(std::uint64_t ex
     if (!result) return 0;
     std::lock_guard lock(mutex);
     if (!lease || lease != expected || Clock::now() >= expires || pending_serial != serial || update ||
-        (!serial && (!(actions & 2) || result->kind != forms::Update::Kind::page))) return 0;
+        (!serial && (!(actions & 2) || result->kind != forms::Update::Kind::page)) ||
+        (result->kind == forms::Update::Kind::guest_creator && !pending_guest_creator)) return 0;
     clear_pending();
     update = std::move(result);
     return 1;

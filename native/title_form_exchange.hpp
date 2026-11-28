@@ -24,8 +24,9 @@ namespace silverfish::native_title_forms
 
     struct Update
     {
-        enum class Kind { page, back, launch } kind;
+        enum class Kind { page, back, launch, guest_creator } kind;
         std::optional<Page> page;
+        std::string scope, attempt;
     };
 
     bool enabled();

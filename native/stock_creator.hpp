@@ -42,6 +42,7 @@ namespace silverfish::native_stock_creator
     bool accept_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);
     std::optional<Observation> observe(RC::Unreal::UWorld* world, const std::optional<native_title_entry::Input>& title);
     RC::Unreal::UObject* qualified_host_editor(RC::Unreal::UWorld* world, std::string_view scope);
+    RC::Unreal::UObject* qualified_guest_editor(RC::Unreal::UWorld* world, std::string_view scope);
     // A successful transfer invalidates the borrowed creator observation.
     std::optional<native_save_scope::CreatorView> complete_host_adoption(
         const Observation& observed, const session_observation::HostRoster& current);

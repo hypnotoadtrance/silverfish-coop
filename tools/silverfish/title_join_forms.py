@@ -6,8 +6,8 @@ from typing import Protocol
 
 from . import direct_ip
 from .steam_transport import PublicLobby, SteamBuildMismatch, SteamRoute
-from .title_form_model import Choice, Field, Page, Selection
-from .title_join_settings import NativeJoinCatalog, TitleJoinSettings, _DraftError
+from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection
+from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSettings, _DraftError
 
 
 class TitleSteamJoin(Protocol):
@@ -61,6 +61,8 @@ class JoinForms:
         self._fingerprint = None
         self._catalogue: NativeJoinCatalog | None = None
         self._character: tuple[str, str] | None = None
+        self._creator_active = False
+        self._retry_creation: tuple[str, GuestCharacter] | None = None
         self._lobbies: tuple[PublicLobby, ...] = ()
         self._lobbies_expires = 0.0
         self._index = 0
@@ -102,6 +104,8 @@ class JoinForms:
             self._address, self._port = "", self._default_port
             self._fingerprint = None
             self._catalogue = self._character = None
+            self._creator_active = False
+            self._retry_creation = None
             self._lobbies = ()
             self._lobbies_expires = 0.0
             self._index = 0
@@ -141,15 +145,45 @@ class JoinForms:
             choices.append(Choice("next", "Next page"))
         return choices
 
-    def _catalogue_page(self):
+    def _catalogue_page(self, note="", focus=""):
         catalogue = self._catalogue
         rows = catalogue.characters
         choices = self._paged(rows, lambda row: "character-" + row[0], lambda row: row[1])
-        note = f"Created by {catalogue.creator}" if catalogue.creator else ""
-        if not rows:
-            note = "No saved characters. Character creation is unavailable in this menu."
+        if self._retry_creation is not None:
+            choices.append(Choice("retry-create", "Retry Character Creation"))
+        if len(rows) < MAX_CHARACTERS:
+            choices.append(Choice("new-character", "New Character"))
+        if not note and catalogue.creator:
+            note = f"Created by {catalogue.creator}"
         return self._show("join-catalogue", "Choose a character", (*choices, _BACK), note=note,
-                          focus=choices[0].key if choices else "back")
+                          focus=focus or choices[0].key)
+
+    async def resume_creator(self, generation: str, attempt: str, character: GuestCharacter | None) -> Page:
+        """Restore the same authenticated draft when the stock editor returns."""
+        if not self._creator_active or self._catalogue is None or generation != self._generation():
+            raise _DraftError("title_join_stale_creator")
+        self._settings.rebind_native(self._offer, generation, self._catalogue.import_id)
+        self._offer = generation
+        self._creator_active = False
+        if character is None:
+            return self._catalogue_page(focus="new-character")
+        return await self._create_character(attempt, character)
+
+    async def _create_character(self, attempt, character):
+        self._retry_creation = None
+        try:
+            self._catalogue = await self._settings.create_native(
+                self._offer, self._catalogue.import_id, attempt, character
+            )
+        except _DraftError as error:
+            reason = str(error)
+            if reason in {"catalog_unavailable", "catalog_invalid"}:
+                self._retry_creation = (attempt, character)
+                return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
+                                            focus="retry-create")
+            return self._catalogue_page("Could not create this character.", focus="new-character")
+        self._index = 0
+        return self._catalogue_page()
 
     def _lobby_page(self, note=""):
         def label(row):
@@ -216,6 +250,7 @@ class JoinForms:
             return self._catalogue_page()
         if screen not in {"join-address", "join-steam-public", "join-steam-unavailable"}:
             self._catalogue = self._character = self._fingerprint = None
+            self._retry_creation = None
             if self._action == "join":
                 return self._endpoint()
             if self._action == "steam-public":
@@ -225,7 +260,7 @@ class JoinForms:
         await self.close()
         return None
 
-    async def handle(self, key: str, values: Mapping[str, str]) -> Page | Selection | None:
+    async def handle(self, key: str, values: Mapping[str, str]) -> Page | Selection | GuestCreation | None:
         if self._page is None or self._offer != self._generation():
             await self.close()
             return None
@@ -250,6 +285,13 @@ class JoinForms:
         if screen == "join-steam-public":
             return await self._open_lobby(key)
         if screen == "join-catalogue":
+            if key == "new-character":
+                self._retry_creation = None
+                self._creator_active = True
+                self._page = None
+                return GuestCreation()
+            if key == "retry-create":
+                return await self._create_character(*self._retry_creation)
             self._character = next(row for row in self._catalogue.characters if key == "character-" + row[0])
             return self._show("join-confirm", _bounded_text("Join with " + self._character[1], 160),
                               (Choice("confirm", "Join"), _BACK), focus="confirm")

@@ -1,6 +1,7 @@
 #include "title_startup.hpp"
 #include "local_bridge.hpp"
 #include "title_menu.hpp"
+#include "title_guest_creator.hpp"
 
 #include <algorithm>
 #include <array>
@@ -271,6 +272,7 @@ void silverfish::native_title_startup::install_hooks()
         [](auto&, U::UEngine* engine, float, bool idle) {
             if (!idle)
             {
+                native_title_guest_creator::tick(engine);
                 native_title_menu::tick(engine);
                 local_bridge::tick_native_title(engine);
             }
@@ -291,6 +293,7 @@ void silverfish::native_title_startup::uninstall_hooks()
 {
     installed.store(false, std::memory_order_release);
     native_title_menu::uninstall_hooks();
+    native_title_guest_creator::retire();
     retire();
     if (tick_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(tick_hook);
     if (travel_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(travel_hook);

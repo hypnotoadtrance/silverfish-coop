@@ -3,19 +3,26 @@
 import asyncio
 import ctypes
 from dataclasses import dataclass, field
+from pathlib import Path
 import re
+import time
+import uuid
 
-from . import native_title_entry
+from . import native_host_save, native_title_entry
 from .local_bridge import _loaded_bridge_library
 from .steam_transport import SteamBuildMismatch
-from .title_form_model import Choice, Page, Selection
+from .title_form_model import Choice, GuestCharacter, GuestCreation, Page, Selection
 from .title_handoff import _isolated_stock_title
 
 
 _ACTION_LIMIT = 132 * 1024
 _PAGE_LIMIT = 140 * 1024
+_CREATOR_LIMIT = 8192
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,48}")
+_TOKEN = re.compile(r"[0-9a-f]{32}")
 _CHOICES = {"host": 1, "join": 2}
+_CREATOR_STAGES = {"opening", "creating", "returning", "captured", "cancelled", "failed"}
+_CREATOR_COMPLETE = {"captured", "cancelled", "failed"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +31,23 @@ class Action:
     page: str
     key: str
     values: dict[str, str] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class GuestCreatorStatus:
+    attempt: str
+    stage: str
+    diagnostic: str
+    fixture_result: str
+    revision: int
+    character: GuestCharacter | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _CreatorVisit:
+    attempt: str
+    directory: Path
+    submitted_at: float
 
 
 def _line(value, limit):
@@ -67,6 +91,45 @@ def _decode_action(data, serial):
     return Action(serial, *header[1:], values)
 
 
+def _decode_creator(data, attempt, revision):
+    rows = data.decode("utf-8").split("\n")
+    if not 2 <= len(rows) <= 3 or rows[-1] or not revision:
+        raise ValueError("The native guest creator report was incomplete")
+    fields = rows[0].split("\t")
+    if len(fields) != 5 or fields[:2] != ["1", attempt] or fields[2] not in _CREATOR_STAGES:
+        raise ValueError("The native guest creator report did not match")
+    _, _, stage, diagnostic, fixture = fields
+    character = None
+    if stage == "captured":
+        captured = rows[1].split("\t")
+        if len(captured) != 4 or captured[0] != "character" or any(not value for value in captured[1:]):
+            raise ValueError("The native guest creator capture was incomplete")
+        character = GuestCharacter(_line(captured[1], 256), _line(captured[2], 1280), _line(captured[3], 1000))
+    elif len(rows) != 2:
+        raise ValueError("The native guest creator emitted an unexpected capture")
+    return GuestCreatorStatus(attempt, stage, _line(diagnostic, 300), _line(fixture, 160), revision, character)
+
+
+def _creator_directory(saved):
+    from .embedded_engine import assert_private_saved_tree
+
+    profile = saved.parent
+    assert_private_saved_tree(profile)
+    scope = native_host_save.SaveScope(profile, uuid.uuid4().hex)
+    directory = native_host_save.directory(scope)
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def _remove_empty_scope(directory):
+    try:
+        directory.rmdir()
+    except OSError:
+        # An interrupted stock editor can leave its own scoped working data.
+        # Never remove anything within the scope without the native save lease.
+        pass
+
+
 class NativeTitleFormWire:
     def __init__(self, library):
         self._lease = library.SilverfishTitleFormLeaseV1
@@ -80,6 +143,15 @@ class NativeTitleFormWire:
         self._reply.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint32]
         self._reply.restype = ctypes.c_int
         self._buffer = ctypes.create_string_buffer(_ACTION_LIMIT)
+        self._creator_status = library.SilverfishTitleGuestCreatorStatusV1
+        self._creator_status.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                        ctypes.POINTER(ctypes.c_uint64)]
+        self._creator_status.restype = ctypes.c_uint32
+        self._creator_fixture = library.SilverfishTitleGuestCreatorFixtureV1
+        self._creator_fixture.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_uint32,
+                                          ctypes.c_char_p, ctypes.c_uint32]
+        self._creator_fixture.restype = ctypes.c_int
+        self._creator_buffer = ctypes.create_string_buffer(_CREATOR_LIMIT)
 
     @classmethod
     def connect(cls, image):
@@ -112,6 +184,30 @@ class NativeTitleFormWire:
         body = _encode(result) if isinstance(result, Page) else {"back": b"back\n", "launch": b"launch\n"}[result]
         return bool(self._reply(lease, serial, body, len(body)))
 
+    def begin_creator(self, lease, serial, scope, attempt):
+        if not _TOKEN.fullmatch(scope) or not _TOKEN.fullmatch(attempt):
+            raise ValueError("The native guest creator scope did not match")
+        body = f"guest\t{scope}\t{attempt}\n".encode("ascii")
+        return bool(self._reply(lease, serial, body, len(body)))
+
+    def creator_status(self, attempt):
+        if not _TOKEN.fullmatch(attempt):
+            raise ValueError("The native guest creator attempt did not match")
+        mark = attempt.encode("ascii")
+        sequence = ctypes.c_uint64()
+        size = self._creator_status(mark, len(mark), self._creator_buffer, _CREATOR_LIMIT, ctypes.byref(sequence))
+        if not size:
+            return None
+        if size > _CREATOR_LIMIT:
+            raise ValueError("The native guest creator emitted an oversized report")
+        return _decode_creator(self._creator_buffer[:size], attempt, sequence.value)
+
+    def creator_fixture(self, attempt, action, value=""):
+        if not _TOKEN.fullmatch(attempt) or not _KEY.fullmatch(action):
+            raise ValueError("The native guest creator fixture request did not match")
+        mark, key, text = attempt.encode("ascii"), action.encode("ascii"), _line(value, 256).encode("utf-8")
+        return bool(self._creator_fixture(mark, len(mark), key, len(key), text, len(text)))
+
 
 class NativeTitleForms:
     """Render forms without taking the resident gameplay command attachment."""
@@ -131,8 +227,13 @@ class NativeTitleForms:
         self._page = None
         self._actions = ()
         self._task = None
+        self._creator = None
         self._join = JoinForms(settings, lambda: self._generation,
                                default_port=port, steam=steam) if settings is not None else None
+
+    @property
+    def creator_attempt(self):
+        return self._creator.attempt if self._creator is not None else None
 
     def snapshot(self):
         lease = self._wire.lease
@@ -148,7 +249,7 @@ class NativeTitleForms:
 
     async def offer(self, generation, actions, snapshot):
         lease = self._wire.lease
-        if self._lease and (lease != self._lease or generation != self._generation):
+        if self._creator is None and self._lease and (lease != self._lease or generation != self._generation):
             await self.close()
         if not generation or not lease:
             return False
@@ -181,6 +282,7 @@ class NativeTitleForms:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        self._creator = None
         await self._back()
 
     async def _present(self, serial, page):
@@ -195,6 +297,13 @@ class NativeTitleForms:
                 return
             task, self._task = self._task, None
             await task
+        if self._creator is not None:
+            visit = self._creator
+            receipt = self._wire.creator_status(visit.attempt)
+            if (receipt and receipt.stage in _CREATOR_COMPLETE
+                    or receipt is None and time.monotonic() - visit.submitted_at > 20):
+                self._task = asyncio.create_task(self._resume_creator(visit, receipt))
+            return
         event = self._wire.action(self._lease)
         if event is not None:
             self._task = asyncio.create_task(self._handle(event, handoff))
@@ -237,6 +346,9 @@ class NativeTitleForms:
             else:
                 result = None
 
+            if isinstance(result, GuestCreation):
+                await self._open_creator(event.serial)
+                return
             if isinstance(result, Selection):
                 latest = self.snapshot()
                 if not handoff.queue_form(latest, result):
@@ -253,3 +365,27 @@ class NativeTitleForms:
         except (OSError, TypeError, ValueError, RuntimeError):
             self._wire.reply(self._lease, event.serial, "back")
             await self._back()
+
+    async def _open_creator(self, serial):
+        directory = await asyncio.to_thread(_creator_directory, self._saved)
+        visit = _CreatorVisit(uuid.uuid4().hex, directory, time.monotonic())
+        if not self._wire.begin_creator(self._lease, serial, directory.name, visit.attempt):
+            await asyncio.to_thread(_remove_empty_scope, directory)
+            await self._back()
+            return
+        self._creator = visit
+        self._page = None
+
+    async def _resume_creator(self, visit, receipt):
+        try:
+            await asyncio.to_thread(_remove_empty_scope, visit.directory)
+            character = receipt.character if receipt is not None else None
+            page = await self._join.resume_creator(self._generation, visit.attempt, character)
+            if receipt is None or receipt.stage == "failed":
+                page = Page(page.name, page.heading, page.choices, page.fields,
+                            "Character creation could not be completed.", page.focus)
+            await self._present(0, page)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            await self._back()
+        finally:
+            self._creator = None

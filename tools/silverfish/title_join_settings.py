@@ -19,6 +19,7 @@ from .embedded_engine import _assert_no_reparse, _exact_existing
 from .embedded_startup import INVITE_LIMIT, _read_file
 from .native_player_avatar import character_appearance
 from .native_guest_creator import valid_profile
+from .title_form_model import GuestCharacter
 from .title_handoff import TOKEN
 
 
@@ -235,7 +236,7 @@ class TitleJoinSettings:
         self._pending = self._outbox = None
         self._closed = False
         self._native_title = native_title
-        self._native_connecting = False
+        self._native_pending = False
         self._creator_directory = None
         self._creator_file = bridge / "title-join-creator-scope.txt"
         if saved is not None and direct_profile is not None and not native_title:
@@ -274,16 +275,35 @@ class TitleJoinSettings:
             self._resolved = None
             self._imports.clear()
 
+    def _native_draft(self, generation, import_id) -> _Direct:
+        if self._closed or not self._native_title or generation != self._generation or not _token(generation):
+            raise _DraftError("title_join_stale_generation")
+        if self._native_pending:
+            raise _DraftError("request_pending")
+        draft = self._imports.get(import_id) if _token(import_id) else None
+        if not isinstance(draft, _Direct):
+            raise _DraftError("unknown_import")
+        draft.verify()
+        return draft
+
+    def rebind_native(self, previous_generation: str, generation: str, import_id: str) -> None:
+        """Requalify only the draft that entered the stock creator."""
+        if not _token(generation):
+            raise _DraftError("title_join_stale_generation")
+        draft = self._native_draft(previous_generation, import_id)
+        self._generation = generation
+        self._imports = {import_id: draft}
+
     async def connect_native(self, generation: str, address: str, port: str, password: str = "",
                              fingerprint: str | None = None) -> NativeJoinCatalog:
         """Discover, authenticate and register an exact roster without a form mailbox."""
         if self._closed or not self._native_title or generation != self._generation or not _token(generation):
             raise _DraftError("title_join_stale_generation")
-        if self._native_connecting:
+        if self._native_pending:
             raise _DraftError("request_pending")
         endpoint = _endpoint_values(address, port, password, fingerprint)
         draft = _Direct(secrets.token_hex(16))
-        self._native_connecting = True
+        self._native_pending = True
         self._imports.clear()
         try:
             roster, creator, image = await self._connect_endpoint(draft, endpoint)
@@ -292,12 +312,39 @@ class TitleJoinSettings:
         except (OSError, RuntimeError, ValueError):
             raise _DraftError("catalog_unavailable") from None
         finally:
-            self._native_connecting = False
+            self._native_pending = False
         if self._closed or generation != self._generation:
             raise _DraftError("title_join_stale_generation")
         draft.characters = roster
         self._imports[draft.identity] = draft
         return NativeJoinCatalog(draft.identity, roster, creator, image)
+
+    async def create_native(self, generation: str, import_id: str, attempt: str,
+                            character: GuestCharacter) -> NativeJoinCatalog:
+        """Register one stock capture using the editor attempt as the idempotency key."""
+        draft = self._native_draft(generation, import_id)
+        if not _token(attempt) or not isinstance(character, GuestCharacter):
+            raise _DraftError("invalid_capture")
+        name, appearance, profile = character.name, character.appearance, character.profile
+        if (not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= 64
+                or len(name.encode("utf-8")) > 256 or not character_appearance(appearance)
+                or not valid_profile(profile)):
+            raise _DraftError("invalid_capture")
+        if len(draft.characters) >= MAX_CHARACTERS:
+            raise _DraftError("create_refused")
+        self._native_pending = True
+        try:
+            roster, creator, image = await self._fetch(draft, name.strip(), attempt, appearance, profile)
+        except _DraftError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            raise _DraftError("catalog_unavailable") from None
+        finally:
+            self._native_pending = False
+        if self._closed or generation != self._generation or self._imports.get(import_id) is not draft:
+            raise _DraftError("title_join_stale_generation")
+        draft.characters = roster
+        return NativeJoinCatalog(import_id, roster, creator, image)
 
     def _forget_task(self, task):
         self._retired.discard(task)
@@ -562,7 +609,7 @@ class TitleJoinSettings:
         draft = self._imports.get(import_id) if _token(import_id) else None
         if draft is None or not _uuid(character_uuid) or not any(row[0] == character_uuid for row in draft.characters):
             raise ValueError("title_join_unverified_character")
-        if self._pending is not None:
+        if self._pending is not None or self._native_pending:
             raise ValueError("title_join_request_pending")
         try:
             draft.verify()

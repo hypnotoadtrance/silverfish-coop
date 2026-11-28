@@ -4,6 +4,7 @@
 #include "title_startup.hpp"
 #include "title_surface.hpp"
 #include "title_form_exchange.hpp"
+#include "title_guest_creator.hpp"
 
 #include <array>
 #include <chrono>
@@ -203,6 +204,15 @@ namespace
     void apply_form(const title::Input& input, forms::Update update)
     {
         using Kind = forms::Update::Kind;
+        if (update.kind == Kind::guest_creator)
+        {
+            if (page == Page::form && form_page && form_page->key == "join-catalogue")
+            {
+                page = Page::handoff;
+                silverfish::native_title_guest_creator::begin(input, update.scope, update.attempt);
+            }
+            return;
+        }
         if (update.kind == Kind::launch)
         {
             if (page == Page::form) page = Page::handoff;

@@ -581,18 +581,29 @@ std::optional<creator::Observation> creator::observe(U::UWorld* world, const std
         attempt.diagnostic, attempt.port, attempt.guest ? &*attempt.guest : nullptr, std::move(connection)};
 }
 
-U::UObject* creator::qualified_host_editor(U::UWorld* world, std::string_view scope)
+static U::UObject* qualified_editor(U::UWorld* world, std::string_view scope, CreatorMode mode)
 {
-    if (!available() || !active_creator || active_creator->mode != CreatorMode::host ||
-        active_creator->stage != Stage::creating || active_creator->scope != scope ||
+    if (!available() || !active_creator || active_creator->mode != mode ||
+        active_creator->stage != creator::Stage::creating || active_creator->scope != scope ||
         active_creator->editor.Get() != world) return nullptr;
     const auto owned = save::observe_creator_save(world, scope);
     if (!owned || owned->instance != active_creator->instance.Get() || owned->save != active_creator->working_save.Get())
         return nullptr;
     auto* panel = editor_panel(world, owned->instance);
+    if (mode == CreatorMode::guest && active_creator->editor_panel.Get() != panel) return nullptr;
     static U::FWeakObjectPtr mounted_cache, visible_cache;
     return panel && widget_bit(panel, mounted_cache, STR("/Script/UMG.Widget:IsInViewport")) &&
         widget_bit(panel, visible_cache, STR("/Script/UMG.Widget:IsVisible")) ? panel : nullptr;
+}
+
+U::UObject* creator::qualified_host_editor(U::UWorld* world, std::string_view scope)
+{
+    return qualified_editor(world, scope, CreatorMode::host);
+}
+
+U::UObject* creator::qualified_guest_editor(U::UWorld* world, std::string_view scope)
+{
+    return qualified_editor(world, scope, CreatorMode::guest);
 }
 
 std::optional<save::CreatorView> creator::complete_host_adoption(const Observation& observed,

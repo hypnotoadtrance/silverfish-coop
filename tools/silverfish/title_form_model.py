@@ -28,6 +28,18 @@ class Page:
 
 
 @dataclass(frozen=True, slots=True)
+class GuestCreation:
+    """Open the stock character editor for the authenticated guest."""
+
+
+@dataclass(frozen=True, slots=True)
+class GuestCharacter:
+    name: str
+    appearance: str = field(repr=False)
+    profile: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class Selection:
     action: str
     host_settings: tuple[str, str, str] | None = field(default=None, repr=False)

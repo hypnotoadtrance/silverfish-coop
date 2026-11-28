@@ -1,6 +1,7 @@
 #include "stock_creator_fixture.hpp"
 
 #include "stock_creator.hpp"
+#include "stock_guest_editor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@ namespace
     namespace U = RC::Unreal;
     namespace fixture = silverfish::native_stock_creator_fixture;
     namespace creator = silverfish::native_stock_creator;
+    namespace guest_editor = silverfish::native_stock_guest_editor;
     using silverfish::native_save_scope::TitleResult;
 
     constexpr auto button_class = STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C");
@@ -30,6 +32,7 @@ namespace
         const U::TCHAR* field;
         const U::TCHAR* callback;
         std::string_view receipt;
+        bool guest_only{};
     };
 
     constexpr std::array actions{
@@ -45,6 +48,12 @@ namespace
         Action{"finish", 3, -1, STR("Button_Confirm"),
             STR("BndEvt__DifficultySelect_Widget_Button_Select_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature"),
             "stock_finish_invoked"},
+        Action{"custom", 0, 1, STR("Button_Class_1"),
+            STR("BndEvt__Character_Editor_Widget_Button_Class_1_K2Node_ComponentBoundEvent_45_Pressed__DelegateSignature"),
+            "page=1", true},
+        Action{"guestnext", 1, 3, STR("Button_Confirm_1"),
+            STR("BndEvt__Character_Editor_Widget_Button_Confirm_1_K2Node_ComponentBoundEvent_35_Pressed__DelegateSignature"),
+            "page=3", true},
     };
     constexpr std::array<std::string_view, 5> page_receipts{"page=0", "page=1", "page=2", "page=3", "page=4"};
 
@@ -133,21 +142,35 @@ namespace
     }
 }
 
-TitleResult fixture::run(U::UWorld* world, std::string_view scope, std::string_view action)
+static TitleResult run_for(U::UWorld* world, std::string_view scope, std::string_view action, std::string_view value, bool guest)
 {
     const auto reject = [](std::string_view reason) { return TitleResult{false, false, reason}; };
     if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() ||
         !flag(L"SILVERFISH_COOP_HEADLESS") || !flag(L"SILVERFISH_COOP_TITLE_FIXTURES"))
         return reject("stock_creator_fixture_unavailable");
     const auto definition = std::ranges::find(actions, action, &Action::name);
-    if (action != "observe" && definition == actions.end()) return reject("stock_creator_action_unavailable");
+    const bool name = guest && action == "name", locked = guest && action == "locked";
+    if ((definition == actions.end() && action != "observe" && !name && !locked) ||
+        (definition != actions.end() && definition->guest_only && !guest) || (!name && !value.empty()))
+        return reject("stock_creator_action_unavailable");
 
-    auto* editor = creator::qualified_host_editor(world, scope);
+    const auto editor_for = guest ? creator::qualified_guest_editor : creator::qualified_host_editor;
+    auto* editor = editor_for(world, scope);
     if (!editor) return reject("stock_creator_menu_unavailable");
+    if (locked)
+        return guest_editor::campaign_controls_locked(editor)
+            ? TitleResult{true, false, "campaign_locked"} : reject("stock_creator_campaign_controls_unlocked");
     auto* switcher = object(editor, STR("WidgetSwitcher_0"));
     if (!exact(switcher, switcher_class)) return reject("stock_creator_switcher_unavailable");
     const auto index = page_index(switcher);
     if (!index || *index < 0 || static_cast<std::size_t>(*index) >= page_receipts.size()) return reject("stock_creator_page_unavailable");
+    if (name)
+    {
+        if (*index != 1) return reject("stock_creator_wrong_page");
+        if (!enabled(object(editor, STR("EditableTextBox_Name")))) return reject("stock_creator_name_unavailable");
+        return guest_editor::set_name(editor, value)
+            ? TitleResult{true, true, "name entered"} : reject("stock_creator_name_rejected");
+    }
     if (definition == actions.end()) return {true, false, page_receipts[*index]};
     if (*index != definition->before) return reject("stock_creator_wrong_page");
 
@@ -157,8 +180,8 @@ TitleResult fixture::run(U::UWorld* world, std::string_view scope, std::string_v
     auto* inner = object(widget, STR("Button_63"));
     if (!exact(widget, button_class) || !exact(inner, inner_button_class)) return reject("stock_creator_control_class_mismatch");
     if (!enabled(widget) || !enabled(inner)) return reject("stock_creator_control_unavailable");
-    const U::FName name{definition->callback, U::FNAME_Find};
-    auto* callback = name.IsNone() ? nullptr : editor->GetFunctionByNameInChain(name);
+    const U::FName callback_name{definition->callback, U::FNAME_Find};
+    auto* callback = callback_name.IsNone() ? nullptr : editor->GetFunctionByNameInChain(callback_name);
     if (!live(callback) || !callback->GetFunc()) return reject("stock_creator_callback_unavailable");
     if (callback->GetOuterPrivate() != editor->GetClassPrivate()) return reject("stock_creator_callback_owner_mismatch");
     if (callback->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native | U::FUNC_Static) || callback->GetNumParms() ||
@@ -167,8 +190,18 @@ TitleResult fixture::run(U::UWorld* world, std::string_view scope, std::string_v
     // The generated editor field identifies this stock action, including shared controls outside the switcher.
     // A final submission may retire the editor, so only verify in-place changes.
     editor->ProcessEvent(callback, nullptr);
-    if (definition->after >= 0 && (creator::qualified_host_editor(world, scope) != editor ||
+    if (definition->after >= 0 && (editor_for(world, scope) != editor ||
         object(editor, STR("WidgetSwitcher_0")) != switcher || page_index(switcher) != definition->after))
         return {false, true, "stock_creator_page_did_not_change"};
     return {true, true, definition->receipt};
+}
+
+TitleResult fixture::run(U::UWorld* world, std::string_view scope, std::string_view action)
+{
+    return run_for(world, scope, action, {}, false);
+}
+
+TitleResult fixture::run_guest(U::UWorld* world, std::string_view scope, std::string_view action, std::string_view value)
+{
+    return run_for(world, scope, action, value, true);
 }
