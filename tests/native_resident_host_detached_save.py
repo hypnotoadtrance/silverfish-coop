@@ -156,7 +156,7 @@ async def observe_host(work, engine, host):
             assert prior["pid"] == engine.pid and prior["character"] == character
             assert prior["session"] != host.control.generation
             record = character_state(host.store.status(), character)["native_guest_save"]
-            assert record == prior["guest_generation"]
+            assert record == prior["final_guest_generation"], record
             restored = host.last_game.get("native_host_save", {})
             assert restored["state"] == "restored"
             assert restored["slot"] == host.store.status()["world"]["native_host_save"]["slot"]
@@ -182,12 +182,19 @@ async def observe_host(work, engine, host):
         native_host_save.guest_record(host.native_profile, guest_generation, character)
         proof.update(verified=True, host_generation=canonical, guest_generation=guest_generation,
                      checkpoint_revision=checkpoint["revision"])
-        runtime.write_json(host_output if label == "first" else shared / "native-host-detached-save-reopen.json", proof)
         reply("released-ready")
         await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the final native connection to retire")
-        assert (await host.end_session(engine.bridge, host.relay))["revision"] > released["revision"]
+        final = await host.end_session(engine.bridge, host.relay)
+        checkpoint = CampaignStore.read_existing(campaign / "save", verify_world=service.verify_travel_checkpoint)
+        assert checkpoint["revision"] == final["revision"] > released["revision"], final
+        final_record = character_state(checkpoint, character)["native_guest_save"]
+        native_host_save.guest_record(host.native_profile, final_record, character)
+        assert final_record["sha256"] == guest_generation["sha256"], (final_record, guest_generation)
+        proof.update(final_guest_generation=final_record, final_revision=final["revision"])
+        runtime.write_json(host_output if label == "first" else shared / "native-host-detached-save-reopen.json", proof)
     except Exception as error:
-        runtime.write_json(shared / f"host-{label}-error.json", {**proof, "error": repr(error)})
+        runtime.write_json(shared / f"host-{label}-error.json", {**proof, "error": repr(error)[:1024],
+                                                                 "traceback": traceback.format_exc(limit=6)[-4096:]})
         raise
 
 
