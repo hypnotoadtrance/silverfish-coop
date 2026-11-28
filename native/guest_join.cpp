@@ -227,8 +227,13 @@ bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
         return now >= guest->deadline && report_error("The native guest did not adopt the stock connection");
     }
     if (guest->stage != Stage::connected) return false;
-    const auto observed = observe(world, true);
-    if (world == guest->world.Get() && observed && observed->pawns.front().save == guest->save.Get()) return false;
+    const auto observed = observe(world, false);
+    if (world == guest->world.Get() && observed && save::guest_view_matches(world, guest->id, guest->save.Get()))
+    {
+        census::Pawn local;
+        if (census::read_pawn(world, observed->pawns.front().actor, true, local) && local.save == guest->save.Get())
+            return false;
+    }
     guest->stage = Stage::disconnected;
     census::observe_phase({guest->map, false, false, false, false, false});
     return report_error("The scoped native guest connection or pawn save was lost");

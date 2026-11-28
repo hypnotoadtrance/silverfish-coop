@@ -50,9 +50,14 @@ namespace
     {
         if (!world || !host->stock_save.Get() || !save::host_resume_installed(world, host->id, host->stock_save.Get()))
             return {};
-        auto observed = session::observe(world, session::Seat::host, host->map, true);
+        // Qualify the local generation independently of newly possessed remote pawns.
+        // The gameplay census omits shared saves from health and inventory observations.
+        auto observed = session::observe(world, session::Seat::host, host->map, false);
         if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty() ||
-            observed->pawns.front().guest_slot != 0 || observed->pawns.front().save != host->stock_save.Get()) return {};
+            observed->pawns.front().guest_slot != 0) return {};
+        session::Pawn local;
+        if (!session::read_pawn(world, observed->pawns.front().actor, true, local) ||
+            local.save != host->stock_save.Get()) return {};
         return observed;
     }
 
