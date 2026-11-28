@@ -413,9 +413,98 @@ namespace
             after->in_sidearm ? "sidearm" : "backpack", identity, after->rounds);
     }
 
+    constexpr auto fixture_food_class = STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches_C");
+
+    bool stock_personal_use_fixture_enabled()
+    {
+        return stock_inventory_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF");
+    }
+
+    std::string stock_use_peaches(const Seat& seat, U::UObject* screen, std::string_view identity)
+    {
+        using Guid = std::array<std::uint32_t, 4>;
+        auto* save = object_field(seat.pawn.Get(), STR("Save"));
+        auto* manager = object_field(screen, STR("ItemManager"));
+        auto* backpack = object_field(screen, STR("BackpackPanel"));
+        auto* menu = object_field(manager, STR("ItemContextMenu"));
+        const auto current = [&] {
+            return live(save) && live(manager) && live(menu) && live(backpack) &&
+                object_field(seat.pawn.Get(), STR("Save")) == save &&
+                ObjectArray(seat.controller.Get(), STR("MenuStack")).at(0) == screen;
+        };
+        if (identity.size() != 32 || !current()) return "stock_personal_use_owner_unavailable";
+        Guid wanted{};
+        for (std::size_t i = 0; i < wanted.size(); ++i)
+        {
+            const auto* digits = identity.data() + 8 * i;
+            const auto [last, error] = std::from_chars(digits, digits + 8, wanted[i], 16);
+            if (error != std::errc{} || last != digits + 8) return "stock_personal_use_guid_invalid";
+        }
+        if (wanted == Guid{}) return "stock_personal_use_guid_invalid";
+        auto* type = find<U::UClass>(fixture_food_class);
+        auto* item = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct"));
+        auto* item_guid = field<U::FStructProperty>(item, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
+        auto* item_class = field<U::FClassProperty>(item, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
+        auto* food = field<U::FDoubleProperty>(save, STR("PlayerFood"));
+        auto* pack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
+        auto* row = pack ? U::CastField<U::FStructProperty>(pack->GetInner()) : nullptr;
+        if (!type || !item_guid || item_guid->GetSize() != sizeof(Guid) || !item_class || !food ||
+            !row || row->GetStruct().Get() != item) return "stock_personal_use_item_schema_unavailable";
+        const auto matches = [&](const void* value) {
+            return !std::memcmp(item_guid->ContainerPtrToValuePtr<void>(value), wanted.data(), sizeof(wanted)) &&
+                item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(value)) == type;
+        };
+        const auto count = [&] {
+            U::FScriptArrayHelper items(pack, pack->ContainerPtrToValuePtr<void>(save));
+            if (items.Num() < 0 || items.Num() > 4096) return -1;
+            int found{};
+            for (int i = 0; i < items.Num(); ++i) found += matches(items.GetRawPtr(i));
+            return found;
+        };
+        U::UObject* card{};
+        ObjectArray cards(backpack, STR("Cards"));
+        if (count() != 1 || cards.size() < 1 || cards.size() > 4096) return "stock_personal_use_card_unavailable";
+        for (int i = 0; i < cards.size(); ++i)
+        {
+            auto* candidate = cards.at(i);
+            if (!exact(candidate, STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C")) ||
+                object_field(candidate, STR("InventoryWidget")) != backpack ||
+                object_field(candidate, STR("ItemManager")) != manager) continue;
+            auto* value = field<U::FStructProperty>(candidate, STR("Item"));
+            if (!value || value->GetStruct().Get() != item || !matches(value->ContainerPtrToValuePtr<void>(candidate)))
+                continue;
+            if (card) return "stock_personal_use_card_unavailable";
+            card = candidate;
+        }
+        const auto script = [manager](const U::TCHAR* name, int parameters, int size) -> U::UFunction* {
+            auto* function = manager->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find});
+            return function && function->GetOuterPrivate() == manager->GetClassPrivate() &&
+                function->GetNumParms() == parameters && function->GetParmsSize() == size &&
+                !function->GetReturnProperty() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)
+                ? function : nullptr;
+        };
+        auto* open = script(STR("OpenContextMenu"), 1, sizeof(void*));
+        auto* use = script(STR("ActionUse"), 0, 0);
+        if (!card || !open || !use) return "stock_personal_use_wrappers_unavailable";
+        U::FObjectProperty* argument{};
+        for (auto* property : U::TFieldRange<U::FProperty>(open, U::EFieldIterationFlags::None))
+            if (property->HasAnyPropertyFlags(U::CPF_Parm)) argument = U::CastField<U::FObjectProperty>(property);
+        if (!argument || argument->GetOffset_Internal() != 0 || argument->GetArrayDim() != 1 ||
+            argument->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
+            !argument->GetPropertyClass().Get() || !card->IsA(argument->GetPropertyClass().Get()))
+            return "stock_personal_use_wrappers_unavailable";
+        manager->ProcessEvent(open, &card);
+        if (!current() || object_field(menu, STR("Item Card")) != card) return "stock_personal_use_menu_unavailable";
+        const auto before = food->GetPropertyValueInContainer(save);
+        manager->ProcessEvent(use, nullptr);
+        if (!current()) return "stock_personal_use_owner_changed";
+        return std::format("stock-personal-use\t{}\t{:.6f}\t{:.6f}\t{}", identity, before,
+            food->GetPropertyValueInContainer(save), count());
+    }
+
     std::string stock_inventory_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
-        if (role != Role::client || (request.action != 21 && !request.pawn.empty()))
+        if (role != Role::client || (request.action != 21 && request.action != 24 && !request.pawn.empty()))
             return "stock_inventory_fixture_guest_required";
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* controller = seat.controller.Get();
@@ -427,9 +516,12 @@ namespace
         const ObjectArray menus(controller, STR("MenuStack"));
         const int count = menus.size();
         const auto inventory = silverfish::native_inventory_view::observe_ordinary(*scene);
-        if (request.action == 21)
-            return inventory ? stock_sidearm_drag(seat, inventory->screen, request.pawn)
-                             : "stock_inventory_fixture_menu_unqualified";
+        if (request.action == 21 || request.action == 24)
+        {
+            if (!inventory) return "stock_inventory_fixture_menu_unqualified";
+            return request.action == 21 ? stock_sidearm_drag(seat, inventory->screen, request.pawn)
+                : stock_use_peaches(seat, inventory->screen, request.pawn);
+        }
         if (request.action == 20)
         {
             if (inventory) return std::format("stock-inventory\topen\t{}", inventory->backpack_cards);
@@ -520,11 +612,21 @@ namespace
         if (!selected || !type || !ammo || !guid || guid->GetSize() != sizeof(Guid) ||
             guid->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Guid")))
             return "quick_slot_fixture_stock_schema_unavailable";
-        if (request.action == 22)
+        if (request.action == 25)
         {
+            auto* food = field<U::FDoubleProperty>(save, STR("PlayerFood"));
+            return food ? std::format("stock-personal-vitals\t{:.6f}", food->GetPropertyValueInContainer(save))
+                : "stock_personal_use_fixture_food_schema_unavailable";
+        }
+        if (request.action == 22 || request.action == 23)
+        {
+            const bool meal = request.action == 23;
+            const int units = meal ? 1 : 9;
             auto* pack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
-            constexpr auto round_path = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
-            auto* round = load_fixture_item_class(round_path, STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP"));
+            const auto round_path = meal ? fixture_food_class : STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
+            auto* round = load_fixture_item_class(round_path, meal ?
+                STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches") :
+                STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP"));
             auto* defaults = round ? round->GetClassDefaultObject().Get() : nullptr;
             if (!live(round) || round->GetPathName() != round_path || !defaults || defaults->IsUnreachable() ||
                 defaults->GetClassPrivate() != round || !defaults->HasAnyFlags(U::RF_ClassDefaultObject))
@@ -536,14 +638,14 @@ namespace
             auto* weight = field<U::FDoubleProperty>(layout, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
             if (!pack || !count || !unit_value || !unit_weight || !value || !weight)
                 return "stock_reload_fixture_ammo_schema_unavailable";
-            if (!bool_field(defaults, STR("Stacks"), true) || count->GetPropertyValueInContainer(defaults) != 9)
+            if (!meal && (!bool_field(defaults, STR("Stacks"), true) || count->GetPropertyValueInContainer(defaults) != units))
                 return "stock_reload_fixture_ammo_quantity_unavailable";
             auto* pack_row = U::CastField<U::FStructProperty>(pack->GetInner());
             if (!pack_row || pack_row->GetStruct().Get() != layout) return "stock_reload_fixture_ammo_schema_unavailable";
             const auto reserve_value = unit_value->GetPropertyValueInContainer(defaults);
             const auto reserve_weight = unit_weight->GetPropertyValueInContainer(defaults);
-            if (reserve_value < 0 || reserve_value > INT32_MAX / 9 || reserve_weight < 0 ||
-                !std::isfinite(reserve_weight * 9)) return "stock_reload_fixture_ammo_totals_unavailable";
+            if (reserve_value < 0 || reserve_value > INT32_MAX / units || reserve_weight < 0 ||
+                !std::isfinite(reserve_weight * units)) return "stock_reload_fixture_ammo_totals_unavailable";
             U::FScriptArrayHelper rows(pack, pack->ContainerPtrToValuePtr<void>(save));
             if (rows.Num() < 0 || rows.Num() >= 4096) return "stock_reload_fixture_backpack_unavailable";
             for (int index = 0; index < rows.Num(); ++index)
@@ -553,16 +655,20 @@ namespace
             std::unique_ptr<void, decltype(destroy)> staged{row->AllocateAndInitializeValue(), destroy};
             if (!staged || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) || !current() ||
                 type->GetObjectPropertyValue(type->ContainerPtrToValuePtr<void>(staged.get())) != round ||
-                ammo->GetPropertyValueInContainer(staged.get()) != 9)
+                (!meal && ammo->GetPropertyValueInContainer(staged.get()) != units))
                 return "stock_reload_fixture_ammo_conversion_unavailable";
             std::memcpy(guid->ContainerPtrToValuePtr<void>(staged.get()), wanted.data(), sizeof(wanted));
-            value->SetPropertyValueInContainer(staged.get(), 9 * reserve_value);
-            weight->SetPropertyValueInContainer(staged.get(), 9 * reserve_weight);
+            ammo->SetPropertyValueInContainer(staged.get(), units);
+            value->SetPropertyValueInContainer(staged.get(), units * reserve_value);
+            weight->SetPropertyValueInContainer(staged.get(), units * reserve_weight);
+            auto* food = meal ? field<U::FDoubleProperty>(save, STR("PlayerFood")) : nullptr;
+            if (meal && !food) return "stock_personal_use_fixture_food_schema_unavailable";
             // The stock reload uses the first matching stack. Other crate loot stays in the backpack.
             rows.InsertValues(0);
             row->CopyCompleteValue(rows.GetRawPtr(0), staged.get());
-            return row->Identical(rows.GetRawPtr(0), staged.get()) ? "stock_reload_reserve_seeded" :
-                "stock_reload_fixture_ammo_readback_failed";
+            if (!row->Identical(rows.GetRawPtr(0), staged.get())) return "stock_reload_fixture_ammo_readback_failed";
+            if (food) food->SetPropertyValueInContainer(save, 60.0);
+            return meal ? "stock_personal_use_seeded" : "stock_reload_reserve_seeded";
         }
         auto* pistol = request.action == 15
             ? load_fixture_item_class(quick_slot_pistol, STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"))
@@ -632,10 +738,13 @@ namespace
             native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
         {
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-            if (request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled())
+            if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
+                (request->action == 24 && stock_personal_use_fixture_enabled()))
                 result = stock_inventory_fixture_run(native_scene->seat, *request, lease->role);
             else if ((request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled()) ||
-                     (request->action == 22 && stock_reload_fixture_enabled()))
+                     (request->action == 22 && stock_reload_fixture_enabled()) ||
+                     ((request->action == 23 || (request->action == 25 && lease->role == Role::host)) &&
+                      stock_personal_use_fixture_enabled()))
                 result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
             else
 #endif
@@ -675,6 +784,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action >= 15 && action <= 17 && quick_slot_fixture_enabled();
     action_enabled |= action == 22 && stock_reload_fixture_enabled();
     action_enabled |= action >= 18 && action <= 21 && stock_inventory_fixture_enabled();
+    action_enabled |= (action >= 23 && action <= 25) && stock_personal_use_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

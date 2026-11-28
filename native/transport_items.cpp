@@ -4,6 +4,7 @@
 #include "guest_drop_maps.hpp"
 #include "guest_consumable.hpp"
 #include "guest_item.hpp"
+#include "guest_join.hpp"
 #include "guest_meal_profiles.hpp"
 #include "guest_weapon_registry.hpp"
 
@@ -16,6 +17,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <format>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -679,7 +682,8 @@ namespace
         return text;
     }
 
-    [[nodiscard]] bool same_widget_player(Unreal::UObject* manager)
+    [[nodiscard]] bool same_widget_player(Unreal::UObject* manager, Unreal::UObject* expected_controller,
+                                          Unreal::UObject* expected_pawn)
     {
         auto* function = Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(
             nullptr, nullptr, STR("/Script/UMG.Widget:GetOwningPlayer"));
@@ -692,7 +696,12 @@ namespace
         Unreal::UObject* controller = nullptr;
         manager->ProcessEvent(function, &controller);
         auto* cached_pawn = object_field(manager, STR("Player_FP"));
-        return controller && controller == scope.controller.Get() && (!cached_pawn || cached_pawn == scope.pawn.Get());
+        return controller && controller == expected_controller && (!cached_pawn || cached_pawn == expected_pawn);
+    }
+
+    [[nodiscard]] bool same_widget_player(Unreal::UObject* manager)
+    {
+        return same_widget_player(manager, scope.controller.Get(), scope.pawn.Get());
     }
 
     [[nodiscard]] bool same_actor_player(Unreal::UObject* actor)
@@ -2965,14 +2974,6 @@ namespace
         }
     }
 
-    void intercept_script(Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*)
-    {
-        if (Unreal::IsInGameThreadRaw())
-        {
-            intercept(iteration, context, frame.Node(), frame.Locals());
-        }
-    }
-
     int lua_enroll(const Lua& lua)
     {
         bool accepted = false;
@@ -3231,11 +3232,9 @@ namespace
         return false;
     }
 
-    std::optional<std::array<int, 3>> personal_preview_flags(Unreal::FMapProperty* flags, Unreal::UObject* save,
-                                                            Unreal::UObject* scratch, std::string& reason)
+    std::optional<std::array<int, 3>> personal_flag_deltas(Unreal::FMapProperty* flags,
+        Unreal::FScriptMap* before, Unreal::FScriptMap* after, std::string& reason)
     {
-        auto* before = flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save);
-        auto* after = flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(scratch);
         if (flags->Identical(before, after)) return std::array{0, 0, 0};
         auto* key = Unreal::CastField<Unreal::FNameProperty>(flags->GetKeyProp());
         auto* number = Unreal::CastField<Unreal::FIntProperty>(flags->GetValueProp());
@@ -3299,6 +3298,295 @@ namespace
         }
         if (preserved != before->Num()) return {};
         return differences;
+    }
+
+    enum class StockCall { event, internal, script };
+
+    struct ResidentUseProperty
+    {
+        Unreal::FProperty* property{};
+        void operator()(void* value) const { property->DestroyAndFreeValue(value); }
+    };
+
+    using ResidentUseValue = std::unique_ptr<void, ResidentUseProperty>;
+
+    ResidentUseValue copy_use_property(Unreal::FProperty* property, Unreal::UObject* save)
+    {
+        ResidentUseValue copy(property->AllocateAndInitializeValue(), ResidentUseProperty{property});
+        if (copy) property->CopyCompleteValue(copy.get(), property->ContainerPtrToValuePtr<void>(save));
+        return copy;
+    }
+
+    struct ResidentUseAttempt
+    {
+        StockCall call{};
+        const Unreal::FFrame* frame{};
+        Unreal::UFunction* trigger{};
+        Unreal::UFunction* effects{};
+        Unreal::FWeakObjectPtr manager, type;
+        Guid guid{};
+        std::string path;
+        int depth{}, count{}, pack_size{};
+        std::array<Unreal::FDoubleProperty*, 4> vitals{};
+        std::array<double, 4> before{};
+        Unreal::FMapProperty* flags{};
+        ResidentUseValue initial_flags;
+        ResidentUseValue initial_timed_effects;
+        bool applied{};
+    };
+
+    struct ResidentUseRecord
+    {
+        std::uint64_t sequence;
+        std::string body;
+    };
+
+    struct ResidentUseScope
+    {
+        Unreal::FWeakObjectPtr world, pawn, controller, instance, save, screen, manager, panel;
+        std::uintptr_t manager_address{}; // Reject unrelated callbacks without resolving a weak pointer.
+        std::string session, visit, map, scope;
+        std::optional<ResidentUseAttempt> attempt;
+        std::deque<ResidentUseRecord> pending;
+    };
+
+    constexpr std::size_t max_pending_resident_uses = 64;
+    thread_local ResidentUseScope resident_use;
+    thread_local std::uint64_t resident_use_sequence{};
+    std::array<Hook::GlobalCallbackId, 3> resident_use_posts{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
+    bool resident_use_hooks_ready{};
+
+    bool current_resident_use()
+    {
+        auto* world = static_cast<Unreal::UWorld*>(resident_use.world.Get());
+        auto* save = resident_use.save.Get();
+        auto* pawn = resident_use.pawn.Get();
+        auto* instance = resident_use.instance.Get();
+        return world && live(save) && live(pawn) && live(instance) &&
+            silverfish::native_guest_join::ordinary_visit_matches(world, resident_use.session,
+                resident_use.visit, resident_use.map, resident_use.scope) &&
+            static_cast<Unreal::AActor*>(pawn)->GetWorld() == world &&
+            object_field(pawn, STR("Controller")) == resident_use.controller.Get() &&
+            object_field(pawn, STR("Save")) == save && object_field(instance, STR("SaveSlot_Ref")) == save;
+    }
+
+    bool exact_resident_use_menu(Unreal::UObject* manager)
+    {
+        auto* screen = resident_use.screen.Get();
+        auto* panel = resident_use.panel.Get();
+        auto* controller = resident_use.controller.Get();
+        auto* pawn = resident_use.pawn.Get();
+        auto* index = field<Unreal::FIntProperty>(panel, STR("InventoryIndex"));
+        return manager == resident_use.manager.Get() && live(screen) && live(panel) && live(controller) &&
+            object_field(manager, STR("ParentScreen")) == screen &&
+            object_field(screen, STR("ItemManager")) == manager && object_field(screen, STR("BackpackPanel")) == panel &&
+            object_field(panel, STR("ItemManager")) == manager &&
+            object_field(panel, STR("Target")) == resident_use.instance.Get() &&
+            index && index->GetPropertyValueInContainer(panel) == 0 &&
+            array_has_widget(controller, STR("MenuStack"), screen, true) &&
+            same_widget_player(manager, controller, pawn);
+    }
+
+    struct ResidentUseRow
+    {
+        int pack_size;
+        std::optional<int> ammo;
+    };
+
+    std::optional<ResidentUseRow> resident_use_row(Unreal::UObject* save, Unreal::UScriptStruct* type,
+        Unreal::UClass* item, const Guid& guid)
+    {
+        auto* backpack = field<Unreal::FArrayProperty>(save, STR("PlayerBackpack"));
+        auto* equipment = field<Unreal::FArrayProperty>(save, STR("PlayerEquipment"));
+        auto* helmet = field<Unreal::FStructProperty>(save, STR("PlayerHelmet"));
+        auto* armor = field<Unreal::FStructProperty>(save, STR("PlayerArmor"));
+        if (!backpack || !equipment || !item_struct(backpack->GetInner(), type) ||
+            !item_struct(equipment->GetInner(), type) || !item_struct(helmet, type) || !item_struct(armor, type))
+            return {};
+
+        const GuidFields identity(type);
+        auto* classes = field<Unreal::FClassProperty>(type, item_class_name);
+        auto* ammo = field<Unreal::FIntProperty>(type, item_ammo_name);
+        if (!identity.valid() || !classes || !ammo || identity.read(helmet->ContainerPtrToValuePtr<void>(save)) == guid ||
+            identity.read(armor->ContainerPtrToValuePtr<void>(save)) == guid) return {};
+
+        Unreal::FScriptArrayHelper pack(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        Unreal::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        if (pack.Num() < 0 || pack.Num() > inventory_limit || slots.Num() < 0 || slots.Num() > inventory_limit) return {};
+        for (int index = 0; index < slots.Num(); ++index)
+            if (identity.read(slots.GetRawPtr(index)) == guid) return {};
+
+        ResidentUseRow found{pack.Num(), {}};
+        for (int index = 0; index < pack.Num(); ++index)
+        {
+            const auto* row = pack.GetRawPtr(index);
+            if (identity.read(row) != guid) continue;
+            if (found.ammo || object_value(classes, row) != item) return {};
+            found.ammo = ammo->GetPropertyValueInContainer(row);
+        }
+        return found;
+    }
+
+    bool resident_use_class_path(std::string_view path)
+    {
+        const auto separator = path.find('.');
+        const auto name_character = [](char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        };
+        return path.size() <= 256 && path.starts_with('/') && path.ends_with("_C") &&
+            separator != std::string_view::npos && separator > 1 &&
+            std::ranges::all_of(path.substr(1, separator - 1), [name_character](char c) { return c == '/' || name_character(c); }) &&
+            std::ranges::all_of(path.substr(separator + 1), name_character);
+    }
+
+    bool use_map_bound(Unreal::FMapProperty* property, Unreal::UObject* save)
+    {
+        if (!property) return false;
+        const auto* entries = property->ContainerPtrToValuePtr<Unreal::FScriptMap>(save);
+        return entries->Num() >= 0 && entries->Num() <= entries->GetMaxIndex() && entries->GetMaxIndex() <= inventory_limit;
+    }
+
+    void resident_use_pre(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
+        StockCall call, const Unreal::FFrame* frame = nullptr)
+    {
+        if (!function || !context) return;
+        if (auto& running = resident_use.attempt; running)
+        {
+            if (running->call == call && running->frame == frame && running->trigger == function &&
+                running->manager.Get() == context) ++running->depth;
+            return;
+        }
+        if (reinterpret_cast<std::uintptr_t>(context) != resident_use.manager_address || !entries ||
+            iteration.OriginalFunctionCallPrevented()) return;
+        const auto name = function->GetNamePrivate();
+        const bool menu_use = name == entries->action_use;
+        if ((!menu_use && name != entries->use_held) || resident_use.pending.size() >= max_pending_resident_uses ||
+            !current_resident_use() || stock_no_args(context, name) != function || !exact_resident_use_menu(context)) return;
+
+        auto* save = resident_use.save.Get();
+        const auto item = manager_item(context, name);
+        const GuidFields identity(item.structure);
+        if (!identity.valid() || !item.value || item.artifact) return;
+        auto* type = Unreal::Cast<Unreal::UClass>(object_value(field<Unreal::FClassProperty>(item.structure, item_class_name), item.value));
+        if (!silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type)) return;
+        if (menu_use)
+        {
+            auto* menu = object_field(context, STR("ItemContextMenu"));
+            auto* card = object_field(menu, STR("Item Card"));
+            auto* controller = resident_use.controller.Get();
+            auto* pawn = resident_use.pawn.Get();
+            if (!live(menu) || !live(card) || item.panel != resident_use.panel.Get() ||
+                object_field(menu, STR("ItemManager")) != context || object_field(card, STR("ItemManager")) != context ||
+                !same_widget_player(menu, controller, pawn) || !same_widget_player(card, controller, pawn) ||
+                !array_has_widget(item.panel, STR("Cards"), card, false)) return;
+        }
+        else
+        {
+            auto* holding = field<Unreal::FBoolProperty>(context, STR("HoldingItem"));
+            if (!holding || !holding->GetPropertyValueInContainer(context)) return;
+        }
+        const auto guid = identity.read(item.value);
+        if (guid == Guid{}) return;
+        const auto row = resident_use_row(save, item.structure, type, guid);
+        auto* card_ammo = field<Unreal::FIntProperty>(item.structure, item_ammo_name);
+        if (!row || !row->ammo || !card_ammo || *row->ammo != card_ammo->GetPropertyValueInContainer(item.value)) return;
+        const auto stacks = silverfish::drop_item_class::stacks(type);
+        if (!stacks) return;
+        const int actual = *row->ammo;
+        const int count = actual == 0 || (actual == -1 && !*stacks) ? 1 : actual;
+        if (count < 1 || (!*stacks && count != 1)) return;
+        auto path = RC::to_utf8_string(type->GetPathName());
+        if (!resident_use_class_path(path) ||
+            stock_use_is_quest_objective(save, field<Unreal::FMapProperty>(save, STR("ActiveQuests")), type) != false) return;
+
+        ResidentUseAttempt attempt;
+        attempt.call = call;
+        attempt.frame = frame;
+        attempt.trigger = function;
+        attempt.effects = type->GetFunctionByNameInChain(entries->apply_effects);
+        attempt.manager = context;
+        attempt.type = type;
+        attempt.guid = guid;
+        attempt.path = std::move(path);
+        attempt.count = count;
+        attempt.pack_size = row->pack_size;
+        attempt.vitals = {field<Unreal::FDoubleProperty>(save, STR("PlayerFood")),
+            field<Unreal::FDoubleProperty>(save, STR("PlayerHealth")),
+            field<Unreal::FDoubleProperty>(save, STR("PlayerRegen")),
+            field<Unreal::FDoubleProperty>(save, STR("PlayerStim"))};
+        if (!attempt.effects || std::ranges::find(attempt.vitals, nullptr) != attempt.vitals.end()) return;
+        for (std::size_t index = 0; index < attempt.vitals.size(); ++index)
+        {
+            attempt.before[index] = attempt.vitals[index]->GetPropertyValueInContainer(save);
+            if (!std::isfinite(attempt.before[index])) return;
+        }
+        attempt.flags = field<Unreal::FMapProperty>(save, STR("Flags"));
+        auto* timed = field<Unreal::FMapProperty>(save, STR("PlayerTempEffects"));
+        if (!use_map_bound(attempt.flags, save) || !use_map_bound(timed, save)) return;
+        attempt.initial_flags = copy_use_property(attempt.flags, save);
+        attempt.initial_timed_effects = copy_use_property(timed, save);
+        if (!attempt.initial_flags || !attempt.initial_timed_effects) return;
+        resident_use.attempt.emplace(std::move(attempt));
+    }
+
+    void resident_use_post(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
+        StockCall call, const Unreal::FFrame* frame = nullptr)
+    {
+        auto& running = resident_use.attempt;
+        if (!running || !function || !context) return;
+        if (function == running->effects && !iteration.OriginalFunctionCallPrevented() && live(context) &&
+            context->GetClassPrivate() == running->type.Get() && !context->HasAnyFlags(Unreal::RF_WasLoaded) &&
+            static_cast<Unreal::AActor*>(context)->GetWorld() == resident_use.world.Get())
+        {
+            auto* pawn = resident_use.pawn.Get();
+            if (pawn && object_field(context, STR("Owner")) == pawn && object_field(context, STR("Instigator")) == pawn &&
+                object_field(context, STR("Player_Ref")) == pawn) running->applied = true;
+            return;
+        }
+        if (running->call != call || running->frame != frame ||
+            function != running->trigger || context != running->manager.Get()) return;
+        if (running->depth > 0)
+        {
+            --running->depth;
+            return;
+        }
+        auto consumed = std::move(*running);
+        running.reset();
+        if (iteration.OriginalFunctionCallPrevented() || !consumed.applied || !current_resident_use() ||
+            resident_use_sequence >= static_cast<std::uint64_t>(max_drop_sequence)) return;
+
+        auto* save = resident_use.save.Get();
+        auto* type = Unreal::Cast<Unreal::UClass>(consumed.type.Get());
+        auto* bag = field<Unreal::FArrayProperty>(save, STR("PlayerBackpack"));
+        auto* row_field = bag ? Unreal::CastField<Unreal::FStructProperty>(bag->GetInner()) : nullptr;
+        auto* structure = row_field ? row_field->GetStruct().Get() : nullptr;
+        if (!type || !structure || structure->GetPathName() != item_path) return;
+        const auto remaining = resident_use_row(save, structure, type, consumed.guid);
+        const int expected = consumed.count - 1;
+        const auto expected_ammo = expected > 0 ? std::optional<int>{expected} : std::nullopt;
+        if (!remaining || remaining->pack_size != consumed.pack_size - (expected == 0 ? 1 : 0) ||
+            remaining->ammo != expected_ammo) return;
+
+        auto* timed = consumed.initial_timed_effects.get_deleter().property;
+        if (!timed->Identical(consumed.initial_timed_effects.get(), timed->ContainerPtrToValuePtr<void>(save))) return;
+        std::string reason;
+        const auto flags = personal_flag_deltas(consumed.flags,
+            static_cast<Unreal::FScriptMap*>(consumed.initial_flags.get()),
+            consumed.flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save), reason);
+        if (!flags) return;
+
+        constexpr std::array limits{200.0, 1'000'000.0, 1'000'000.0, 1'000'000.0};
+        std::array<double, limits.size()> deltas{};
+        for (std::size_t index = 0; index < deltas.size(); ++index)
+        {
+            deltas[index] = consumed.vitals[index]->GetPropertyValueInContainer(save) - consumed.before[index];
+            if (!std::isfinite(deltas[index]) || std::abs(deltas[index]) > limits[index]) return;
+        }
+        const auto guid = format_guid(consumed.guid);
+        auto payload = std::format("{}|{}|{}|{:.17g},{:.17g},{:.17g},{:.17g},{},{},{}",
+            std::string_view(guid.data(), guid.size()), consumed.path, consumed.count, deltas[0], deltas[1], deltas[2], deltas[3],
+            (*flags)[0], (*flags)[1], (*flags)[2]);
+        resident_use.pending.push_back({++resident_use_sequence, std::move(payload)});
     }
 
     int lua_preview_personal_consumable(const Lua& lua)
@@ -3437,7 +3725,8 @@ namespace
             return refuse("personal_preview_restore");
         if (!preview.applied) return refuse("personal_preview_no_effect");
         std::string flag_reason;
-        const auto flags_delta = personal_preview_flags(flags, save, scratch, flag_reason);
+        const auto flags_delta = personal_flag_deltas(flags, flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save),
+            flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(scratch), flag_reason);
         if (!flags_delta)
             return refuse(flag_reason.empty() ? "personal_preview_unhandled_flags" :
                 std::string("personal_preview_unhandled_flags: ").append(flag_reason));
@@ -4526,6 +4815,54 @@ namespace
     }
 }
 
+std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::native_transport::observe_resident_personal_use(
+    const session_observation::Snapshot& snapshot, Unreal::UObject* save, Unreal::UObject* screen)
+{
+    if (!Unreal::IsInGameThreadRaw() || !resident_use_hooks_ready) return {};
+    const auto visit = native_guest_join::ordinary_visit(snapshot);
+    if (!visit || visit->save != save)
+    {
+        retire_resident_personal_use();
+        return {};
+    }
+    auto* pawn = snapshot.pawns.front().actor;
+    if (resident_use.world.Get() != snapshot.world || resident_use.pawn.Get() != pawn ||
+        resident_use.controller.Get() != snapshot.controller || resident_use.save.Get() != save ||
+        resident_use.session != visit->session || resident_use.visit != visit->visit ||
+        resident_use.map != visit->map || resident_use.scope != visit->scope)
+    {
+        resident_use = {};
+        resident_use.world = snapshot.world;
+        resident_use.pawn = pawn;
+        resident_use.controller = snapshot.controller;
+        resident_use.instance = object_field(snapshot.world, STR("OwningGameInstance"));
+        resident_use.save = save;
+        resident_use.session = visit->session;
+        resident_use.visit = visit->visit;
+        resident_use.map = visit->map;
+        resident_use.scope = visit->scope;
+    }
+    resident_use.screen = screen;
+    auto* manager = object_field(screen, STR("ItemManager"));
+    resident_use.manager = manager;
+    resident_use.manager_address = reinterpret_cast<std::uintptr_t>(manager);
+    resident_use.panel = object_field(screen, STR("BackpackPanel"));
+    if (resident_use.pending.empty()) return {};
+    const auto& record = resident_use.pending.front();
+    return ResidentPersonalUse{record.sequence, record.body};
+}
+
+void silverfish::native_transport::consume_resident_personal_use(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && !resident_use.pending.empty() &&
+        resident_use.pending.front().sequence == sequence) resident_use.pending.pop_front();
+}
+
+void silverfish::native_transport::retire_resident_personal_use()
+{
+    if (Unreal::IsInGameThreadRaw() && !resident_use.session.empty()) resident_use = {};
+}
+
 void silverfish::native_transport::install_hooks()
 {
     if (!enabled())
@@ -4538,12 +4875,40 @@ void silverfish::native_transport::install_hooks()
             if (Unreal::IsInGameThreadRaw())
             {
                 intercept(iteration, context, function, parameters);
+                resident_use_pre(iteration, context, function, StockCall::event);
             }
         }, {false, false, mod_name, STR("Guard reflected transport use")});
+    const auto before_stock_use = []<StockCall call>(Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
+        if (!Unreal::IsInGameThreadRaw()) return;
+        auto* function = frame.Node();
+        intercept(iteration, context, function, frame.Locals());
+        resident_use_pre(iteration, context, function, call, &frame);
+    };
     hooks[1] = Hook::RegisterProcessInternalPreCallback(
-        intercept_script, {false, false, mod_name, STR("Guard Blueprint transport dispatch")});
+        [before_stock_use](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void* result) {
+            before_stock_use.template operator()<StockCall::internal>(iteration, context, frame, result);
+        }, {false, false, mod_name, STR("Guard Blueprint transport dispatch")});
     hooks[2] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
-        intercept_script, {false, false, mod_name, STR("Guard Blueprint transport use")});
+        [before_stock_use](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void* result) {
+            before_stock_use.template operator()<StockCall::script>(iteration, context, frame, result);
+        }, {false, false, mod_name, STR("Guard Blueprint transport use")});
+    resident_use_posts[0] = Hook::RegisterProcessEventPostCallback(
+        [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, void*) {
+            if (resident_use.attempt && Unreal::IsInGameThreadRaw())
+                resident_use_post(iteration, context, function, StockCall::event);
+        }, {false, false, mod_name, STR("Observe completed local stock item use")});
+    resident_use_posts[1] = Hook::RegisterProcessInternalPostCallback(
+        [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
+            if (resident_use.attempt && Unreal::IsInGameThreadRaw())
+                resident_use_post(iteration, context, frame.Node(), StockCall::internal, &frame);
+        }, {false, false, mod_name, STR("Observe completed Blueprint item use")});
+    resident_use_posts[2] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
+        [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
+            if (resident_use.attempt && Unreal::IsInGameThreadRaw())
+                resident_use_post(iteration, context, frame.Node(), StockCall::script, &frame);
+        }, {false, false, mod_name, STR("Observe completed scripted item use")});
+    resident_use_hooks_ready = std::ranges::all_of(hooks, [](auto id) { return id != Hook::ERROR_ID; }) &&
+        std::ranges::all_of(resident_use_posts, [](auto id) { return id != Hook::ERROR_ID; });
     const bool ready = hooks[0] != Hook::ERROR_ID && hooks[2] != Hook::ERROR_ID;
     hooks_ready.store(ready, std::memory_order_release);
     if (!ready)
@@ -4568,7 +4933,12 @@ void silverfish::native_transport::clear_scope()
 void silverfish::native_transport::uninstall_hooks()
 {
     hooks_ready.store(false, std::memory_order_release);
+    resident_use_hooks_ready = false;
+    retire_resident_personal_use();
     clear_scope();
+    for (const auto id : resident_use_posts)
+        if (id != Hook::ERROR_ID) Hook::UnregisterCallback(id);
+    resident_use_posts.fill(Hook::ERROR_ID);
     for (const auto id : hooks)
     {
         if (id != Hook::ERROR_ID)

@@ -1,5 +1,6 @@
 #include "local_bridge.hpp"
 #include "guest_clock.hpp"
+#include "guest_consumable.hpp"
 #include "guest_health.hpp"
 #include "guest_drop_projection.hpp"
 #include "guest_item.hpp"
@@ -21,6 +22,7 @@
 #include "stock_creator.hpp"
 #include "stock_creator_fixture.hpp"
 #include "stock_door.hpp"
+#include "transport_items.hpp"
 #include "shared_loot.hpp"
 #include "world_path.hpp"
 #include "world_scene.hpp"
@@ -122,6 +124,7 @@ namespace
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release,
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
+        resident_personal_consumable,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
@@ -320,6 +323,7 @@ namespace
             if (action == "native-guest-weapon-select") return NativeCommand::resident_equipment_select;
             if (action == "native-guest-weapon-reload") return NativeCommand::resident_weapon_reload;
             if (action == "native-resident-inventory-layout") return NativeCommand::resident_inventory_layout;
+            if (action == "native-resident-personal-consumable") return NativeCommand::resident_personal_consumable;
         }
         if (owner == ResidentOwner::host && resident_status_enabled && !coop_lua_registered &&
             action == "native-stock-door-guest-interact")
@@ -1768,6 +1772,7 @@ namespace
     namespace loot = silverfish::shared_loot;
     namespace escrow = silverfish::loot_escrow;
     namespace world_loot = silverfish::native_guest_drop_projection;
+    namespace personal_use = silverfish::native_transport;
 
     struct ResidentDoor
     {
@@ -1800,6 +1805,7 @@ namespace
         resident_doors = {};
         resident_crate_rolls.clear();
         silverfish::native_guest_item::retire_inventory_layout();
+        personal_use::retire_resident_personal_use();
         world_loot::clear_resident_scope();
         door::clear_scope();
         door_input::clear_resident_interaction();
@@ -2147,6 +2153,19 @@ namespace
                     if (silverfish::local_bridge::queue_input(std::move(row)))
                         items::consume_inventory_layout(delta->sequence);
                 }
+                if (items::inventory_bootstrap_ready(visit->save))
+                {
+                    if (const auto used = personal_use::observe_resident_personal_use(
+                            connection, visit->save, view ? view->screen : nullptr))
+                    {
+                        auto row = resident_input_prefix("native-resident-personal-consumable", *visit, pawn.name);
+                        row.append(std::to_string(used->sequence)).push_back('\t');
+                        row.append(used->body).push_back('\n');
+                        if (silverfish::local_bridge::queue_input(std::move(row)))
+                            personal_use::consume_resident_personal_use(used->sequence);
+                    }
+                }
+                else personal_use::retire_resident_personal_use();
                 if (const auto selected = items::observe_local_equipment_selection(pawn.actor, visit->save))
                 {
                     frame.append("native-guest-equipment-selection\t").append(observation->map).push_back('\t');
@@ -2154,6 +2173,7 @@ namespace
                     frame.append("\t").append(std::to_string(selected->sequence)).append("\t").append(selected->guid).push_back('\n');
                 }
             }
+            else personal_use::retire_resident_personal_use();
             if (const auto intent = silverfish::native_guest_reload_input::observe_ordinary(connection))
             {
                 frame.append("native-guest-reload-intent\t").append(observation->map).push_back('\t');
@@ -2312,6 +2332,14 @@ namespace
     };
     thread_local std::deque<ResidentLayoutReceipt> resident_layout_receipts;
 
+    struct ResidentConsumableReceipt
+    {
+        RC::Unreal::FWeakObjectPtr world, pawn, save;
+        std::string operation, body, outcome;
+        std::int64_t sequence{};
+    };
+    thread_local std::deque<ResidentConsumableReceipt> resident_consumable_receipts;
+
     void append_resident_equipment(std::string& frame, const silverfish::session_observation::HostRoster& roster)
     {
         namespace session = silverfish::session_observation;
@@ -2322,6 +2350,7 @@ namespace
         std::erase_if(resident_equipment, retired);
         std::erase_if(resident_reload_receipts, retired);
         std::erase_if(resident_layout_receipts, retired);
+        std::erase_if(resident_consumable_receipts, retired);
         std::erase_if(resident_held, [&](const auto& held) {
             return held.world.Get() != roster.world ||
                 !items::still_equipped(held.pawn.Get(), held.save.Get(), held.actor.Get()) ||
@@ -2384,6 +2413,7 @@ namespace
             resident_held.clear();
             resident_reload_receipts.clear();
             resident_layout_receipts.clear();
+            resident_consumable_receipts.clear();
             return false;
         }
         if (retiring)
@@ -2396,6 +2426,7 @@ namespace
             resident_held.clear();
             resident_reload_receipts.clear();
             resident_layout_receipts.clear();
+            resident_consumable_receipts.clear();
         }
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + resident_status_period;
@@ -3923,6 +3954,60 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
+    void dispatch_resident_personal_consumable(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view status, RC::Unreal::UEngine* engine)
+    {
+        namespace session = silverfish::session_observation;
+        namespace host = silverfish::native_host_resume;
+        namespace guests = silverfish::native_host_guest_save;
+        namespace consumables = silverfish::native_guest_consumable;
+        if (!claim_native_command(ticket, NativeCommand::resident_personal_consumable, fields.size() == 6)) return;
+        auto sequence = resident_status_sequence(status);
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto area = session::world_package(world);
+        const auto operation = fields[5], body = fields[4];
+        std::string outcome = "native_personal_consumable_scope";
+        if (world && sequence && fields[2].size() <= 512 && body.size() <= 768 &&
+            operation.starts_with("op:") && native_scope_id(operation.substr(3)))
+        {
+            const auto observed = host::observe_ordinary(world, std::nullopt);
+            if (observed && observed->phase == session::Phase::hosting && observed->roster &&
+                observed->connection && !observed->connection->pawns.empty())
+            {
+                const auto& roster = *observed->roster;
+                auto* stock = observed->connection->pawns.front().save;
+                auto* save = guests::find_live(roster, stock, observed->scope, fields[3], fields[2]);
+                const auto member = std::ranges::find(roster.guests, fields[2], &session::RosterMember::pawn_name);
+                if (save && member != roster.guests.end())
+                {
+                    const auto receipt = std::ranges::find_if(resident_consumable_receipts, [&](const auto& entry) {
+                        return entry.world.Get() == world && entry.pawn.Get() == member->pawn &&
+                            entry.save.Get() == save && entry.operation == operation;
+                    });
+                    if (receipt != resident_consumable_receipts.end())
+                    {
+                        outcome = receipt->body == body ? receipt->outcome : "native_personal_consumable_operation_conflict";
+                        sequence = receipt->sequence;
+                    }
+                    else
+                    {
+                        outcome = consumables::apply_detached_personal_use(member->pawn, save, stock, body);
+                        if (outcome == "applied" || outcome.starts_with("mutation_unverified_"))
+                        {
+                            if (resident_consumable_receipts.size() >= 64) resident_consumable_receipts.pop_front();
+                            resident_consumable_receipts.push_back({world, member->pawn, save,
+                                std::string{operation}, std::string{body}, outcome, sequence});
+                        }
+                    }
+                }
+            }
+        }
+        std::string output;
+        append_loot_columns(output, {"native-resident-personal-consumable-reply", "1", fields[0], area,
+            fields[2], fields[3], operation, outcome, std::to_string(sequence)});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+    }
+
     void dispatch_native_command(RC::Unreal::UEngine* engine)
     {
         if (native_queued.load(std::memory_order_acquire) == NativeCommand::none ||
@@ -3969,6 +4054,8 @@ namespace
             dispatch_resident_door(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_inventory_layout)
             dispatch_resident_inventory_layout(ticket, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_personal_consumable)
+            dispatch_resident_personal_consumable(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_weapon_reload)
             dispatch_resident_weapon_reload(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_equipment_select)
@@ -4737,6 +4824,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_select = native_action == NativeCommand::resident_equipment_select;
     const bool resident_reload = native_action == NativeCommand::resident_weapon_reload;
     const bool resident_layout = native_action == NativeCommand::resident_inventory_layout;
+    const bool resident_consumable = native_action == NativeCommand::resident_personal_consumable;
     const bool inventory_apply = native_action == NativeCommand::inventory_apply;
     const bool inventory_capture = native_action == NativeCommand::inventory_capture;
     const bool resident_loot = resident_loot_command(native_action);
@@ -4745,7 +4833,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
-            !resident_reload && !resident_layout)) return 0;
+            !resident_reload && !resident_layout && !resident_consumable)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
@@ -4757,7 +4845,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (door_project && parsed->count < 5) || (door_dispatch && parsed->count != 6) ||
             (resident_select && parsed->count != 6) ||
             (resident_reload && parsed->count != 7 && parsed->count != 8) ||
-            (resident_layout && parsed->count != 6) ||
+            ((resident_layout || resident_consumable) && parsed->count != 6) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
     if (inventory_apply)

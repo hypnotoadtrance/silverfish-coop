@@ -123,13 +123,13 @@ namespace
         return type && live(object) && object->GetClassPrivate() == type;
     }
 
-    Unreal::UObject* personal_consumable_defaults(Unreal::UClass* type)
+    Unreal::UObject* personal_consumable_defaults(Unreal::UClass* type, bool resident = false)
     {
         auto* base = find<Unreal::UClass>(health_item_path);
         if (!live(type) || !base || type == base || !type->IsChildOf(base)) return nullptr;
         const auto path = type->GetPathName();
-        if (path == bandage_path || std::ranges::any_of(silverfish::native_guest_consumable::consumables,
-                [&](const auto& profile) { return profile.path == path; })) return nullptr;
+        if (!resident && (path == bandage_path || std::ranges::any_of(silverfish::native_guest_consumable::consumables,
+                [&](const auto& profile) { return profile.path == path; }))) return nullptr;
 
         // The stock Blue Mushroom adds a delayed personal time shift and a
         // construction script that selects its display mesh.
@@ -285,19 +285,14 @@ namespace
             return found;
         }
 
-        bool bind(Address pawn_address, Address guest_address, Address stock_address)
+        bool bind_exact(Unreal::UObject* candidate, Address guest_address, Address stock_address)
         {
             auto* pawn_class = find<Unreal::UClass>(pawn_path);
             auto* save_class = find<Unreal::UClass>(save_path);
             auto* instance_class = find<Unreal::UClass>(instance_path);
             auto* controller_class = find<Unreal::UClass>(controller_path);
-            if (!pawn_class || !save_class || !instance_class || !controller_class) return false;
-            Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
-                if (address(candidate) != pawn_address) return RC::LoopAction::Continue;
-                if (exact(candidate, pawn_class)) pawn = candidate;
-                return RC::LoopAction::Break;
-            });
-            if (!pawn) return false;
+            if (!save_class || !instance_class || !controller_class || !exact(candidate, pawn_class)) return false;
+            pawn = candidate;
             world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
             guest = read_object(pawn, STR("Save"));
             instance = read_object(world, STR("OwningGameInstance"));
@@ -307,6 +302,17 @@ namespace
             return exact(guest, save_class) && exact(stock, save_class) && exact(instance, instance_class) &&
                    exact(controller, controller_class) && address(guest) == guest_address &&
                    address(stock) == stock_address && current();
+        }
+
+        bool bind(Address pawn_address, Address guest_address, Address stock_address)
+        {
+            Unreal::UObject* candidate{};
+            Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* object, int, int) {
+                if (address(object) != pawn_address) return RC::LoopAction::Continue;
+                candidate = object;
+                return RC::LoopAction::Break;
+            });
+            return candidate && bind_exact(candidate, guest_address, stock_address);
         }
     };
 
@@ -658,49 +664,38 @@ namespace
         return name;
     }
 
-    int settle_personal_consumable(const Lua& lua)
+    struct PersonalOutcome
     {
-        const auto refuse = [&](std::string_view reason) {
-            return result(lua, false, std::string("guest_personal_consumable_refused_").append(reason));
-        };
-        const auto arguments = lua.get_stack_size();
-        if (!enabled() || !Unreal::IsInGameThreadRaw() || (arguments != 10 && arguments != 12 && arguments != 13) ||
-            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) ||
-            !lua.is_string(4) || !lua.is_string(5) || !lua.is_integer(6))
-            return refuse("arguments");
-        for (int index = 7; index <= 10; ++index)
-            if (!lua.is_number(index)) return refuse("arguments");
-        for (int index = 11; index <= arguments; ++index)
-            if (!lua.is_integer(index)) return refuse("arguments");
+        std::string_view status;
+        int before{}, remaining{};
+        Vitals after;
+        int fatigue{}, intox{}, sickness{};
+    };
 
-        const auto pawn = lua.get_integer(), detached = lua.get_integer(), canonical = lua.get_integer();
-        Guid guid{};
-        if (pawn <= 0 || detached <= 0 || canonical <= 0 || detached == canonical || !parse_guid(lua.get_string(), guid))
-            return refuse("identity");
-        const std::string path{lua.get_string()};
-        const auto observed_count = lua.get_integer();
+    struct PersonalUse
+    {
+        std::string_view path;
+        std::int64_t count{};
         Vitals delta;
-        delta.food = lua.get_number();
-        delta.health = lua.get_number();
-        delta.regen = lua.get_number();
-        delta.stim = lua.get_number();
-        const auto fatigue_change = arguments >= 12 ? lua.get_integer() : 0;
-        const auto intox_change = arguments >= 12 ? lua.get_integer() : 0;
-        const auto sickness_change = arguments == 13 ? lua.get_integer() : 0;
+        std::int64_t fatigue{}, intox{}, sickness{};
+    };
+
+    PersonalOutcome apply_personal_use(const Scope& scope, const Guid& guid, const PersonalUse& use, bool resident)
+    {
+        const auto refuse = [](std::string_view reason) { return PersonalOutcome{reason}; };
+        const auto& [path, observed_count, delta, fatigue_change, intox_change, sickness_change] = use;
         if (!path.starts_with('/') || !path.ends_with("_C") || path.size() > 512 ||
             observed_count < 1 || observed_count > INT32_MAX || !delta.finite() ||
             fatigue_change < -100 || fatigue_change > 100 || intox_change < -100 || intox_change > 100)
             return refuse("observation");
 
-        Scope scope;
-        if (!scope.bind(pawn, detached, canonical)) return refuse("exact_detached_save");
         Inventory inventory;
         Unreal::UObject* defaults{};
         const std::wstring requested_class(path.begin(), path.end());
         const auto locate = inventory.locate_row(scope, guid, [&](const void* item, int& count) {
             auto* type = Unreal::Cast<Unreal::UClass>(inventory.row.read_class(item));
             if (!live(type) || type->GetPathName() != requested_class) return false;
-            defaults = personal_consumable_defaults(type);
+            defaults = personal_consumable_defaults(type, resident);
             auto* stacks = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
             if (!stacks) return false;
             const bool stackable = stacks->GetPropertyValueInContainer(defaults);
@@ -803,7 +798,7 @@ namespace
             const bool stock_math = silverfish::loot_escrow::stock_stack_matches(
                 scope.pawn, row_property, original.GetRawPtr(inventory.selected), item, -1);
             if (!verified(health.before, before_rows.get(), guest_flags_before.get(), pawn_before))
-                return result(lua, false, "mutation_unverified_guest_personal_consumable_stack_calculation");
+                return {"mutation_unverified_guest_personal_consumable_stack_calculation"};
             if (!stock_math) return refuse("stock_stack_calculation");
         }
 
@@ -822,20 +817,94 @@ namespace
                 if (verified(health.before, before_rows.get(), guest_flags_before.get(), pawn_before))
                     return refuse("commit_rolled_back");
             }
-            return result(lua, false, "mutation_unverified_guest_personal_consumable_commit");
+            return {"mutation_unverified_guest_personal_consumable_commit"};
         }
 
+        return {"used", inventory.units, remaining, after, fatigue_after, intox_after, sickness_after};
+    }
+
+    int settle_personal_consumable(const Lua& lua)
+    {
+        const auto refuse = [&](std::string_view reason) {
+            return result(lua, false, std::string("guest_personal_consumable_refused_").append(reason));
+        };
+        const auto arguments = lua.get_stack_size();
+        if (!enabled() || !Unreal::IsInGameThreadRaw() || (arguments != 10 && arguments != 12 && arguments != 13) ||
+            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) ||
+            !lua.is_string(4) || !lua.is_string(5) || !lua.is_integer(6))
+            return refuse("arguments");
+        for (int index = 7; index <= 10; ++index)
+            if (!lua.is_number(index)) return refuse("arguments");
+        for (int index = 11; index <= arguments; ++index)
+            if (!lua.is_integer(index)) return refuse("arguments");
+
+        const auto pawn = lua.get_integer(), detached = lua.get_integer(), canonical = lua.get_integer();
+        Guid guid{};
+        if (pawn <= 0 || detached <= 0 || canonical <= 0 || detached == canonical || !parse_guid(lua.get_string(), guid))
+            return refuse("identity");
+        const std::string path{lua.get_string()};
+        PersonalUse use{path, lua.get_integer()};
+        auto& delta = use.delta;
+        delta.food = lua.get_number();
+        delta.health = lua.get_number();
+        delta.regen = lua.get_number();
+        delta.stim = lua.get_number();
+        use.fatigue = arguments >= 12 ? lua.get_integer() : 0;
+        use.intox = arguments >= 12 ? lua.get_integer() : 0;
+        use.sickness = arguments == 13 ? lua.get_integer() : 0;
+        Scope scope;
+        if (!scope.bind(pawn, detached, canonical)) return refuse("exact_detached_save");
+        const auto applied = apply_personal_use(scope, guid, use, false);
+        if (applied.status.starts_with("mutation_unverified_")) return result(lua, false, applied.status);
+        if (applied.status != "used") return refuse(applied.status);
         result(lua, true, "used");
-        lua.set_integer(inventory.units);
-        lua.set_integer(remaining);
-        lua.set_number(after.food);
-        lua.set_number(after.health);
-        lua.set_number(after.regen);
-        lua.set_number(after.stim);
-        lua.set_integer(fatigue_after);
-        lua.set_integer(intox_after);
-        lua.set_integer(sickness_after);
+        lua.set_integer(applied.before);
+        lua.set_integer(applied.remaining);
+        lua.set_number(applied.after.food);
+        lua.set_number(applied.after.health);
+        lua.set_number(applied.after.regen);
+        lua.set_number(applied.after.stim);
+        lua.set_integer(applied.fatigue);
+        lua.set_integer(applied.intox);
+        lua.set_integer(applied.sickness);
         return 11;
+    }
+
+    template <std::size_t Size>
+    bool split_exact(std::string_view value, char separator, std::array<std::string_view, Size>& fields)
+    {
+        for (std::size_t i = 0; i + 1 < Size; ++i)
+        {
+            const auto end = value.find(separator);
+            if (end == value.npos || end == 0) return false;
+            fields[i] = value.substr(0, end);
+            value.remove_prefix(end + 1);
+        }
+        fields.back() = value;
+        return !value.empty() && value.find(separator) == value.npos;
+    }
+
+    bool parse_number(std::string_view value, auto& out)
+    {
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, out);
+        return result.ec == std::errc{} && result.ptr == end;
+    }
+
+    bool parse_personal_use(std::string_view body, Guid& guid, PersonalUse& use)
+    {
+        if (body.empty() || body.size() > 768) return false;
+        std::array<std::string_view, 4> fields;
+        std::array<std::string_view, 7> deltas;
+        if (!split_exact(body, '|', fields) || !parse_guid(fields[0], guid) ||
+            !parse_number(fields[2], use.count) || !split_exact(fields[3], ',', deltas)) return false;
+        use.path = fields[1];
+        if (!std::ranges::all_of(use.path, [](unsigned char value) { return value >= 0x21 && value <= 0x7e; }))
+            return false;
+        return parse_number(deltas[0], use.delta.food) && parse_number(deltas[1], use.delta.health) &&
+            parse_number(deltas[2], use.delta.regen) && parse_number(deltas[3], use.delta.stim) &&
+            parse_number(deltas[4], use.fatigue) && parse_number(deltas[5], use.intox) &&
+            parse_number(deltas[6], use.sickness);
     }
 
     int use(const Lua& lua)
@@ -1970,6 +2039,27 @@ namespace
 bool silverfish::native_guest_consumable::qualifies_personal_consumable(Unreal::UClass* type)
 {
     return Unreal::IsInGameThreadRaw() && personal_consumable_defaults(type);
+}
+
+bool silverfish::native_guest_consumable::qualifies_resident_personal_consumable(Unreal::UClass* type)
+{
+    return Unreal::IsInGameThreadRaw() && personal_consumable_defaults(type, true);
+}
+
+std::string silverfish::native_guest_consumable::apply_detached_personal_use(
+    Unreal::UObject* pawn, Unreal::UObject* guest, Unreal::UObject* host, std::string_view body)
+{
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !guest || !host || guest == host)
+        return "native_personal_consumable_scope";
+    Guid guid{};
+    PersonalUse use;
+    if (!parse_personal_use(body, guid, use)) return "native_personal_consumable_payload";
+    Scope scope;
+    if (!scope.bind_exact(pawn, address(guest), address(host))) return "native_personal_consumable_scope";
+    const auto outcome = apply_personal_use(scope, guid, use, true);
+    if (outcome.status == "used") return "applied";
+    if (outcome.status.starts_with("mutation_unverified_")) return std::string{outcome.status};
+    return std::string{"native_personal_consumable_refused_"}.append(outcome.status);
 }
 
 bool silverfish::native_guest_consumable::qualifies_mail_package(Unreal::UClass* type)

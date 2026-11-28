@@ -108,9 +108,9 @@ RESULT = {**{action: action.replace("-", "_") for action in COMMANDS.values()}, 
           MISSING_CONTACT: MISSING_CONTACT.replace("-", "_"), STOCK_CONTAINER: STOCK_CONTAINER.replace("-", "_")}
 
 
-def _personal_identity(guid, item_class, quantity):
+def _personal_identity(guid, item_class, quantity, *, allow_stock=False):
     if (not valid_guid(guid) or not isinstance(item_class, str) or len(item_class) > 256
-            or _GENERATED_CLASS.fullmatch(item_class) is None or item_class in COMMANDS
+            or _GENERATED_CLASS.fullmatch(item_class) is None or not allow_stock and item_class in COMMANDS
             or not isinstance(quantity, str) or not 1 <= len(quantity) <= 10
             or not quantity.isascii() or not quantity.isdecimal()
             or not 1 <= int(quantity) < 2**31 or str(int(quantity)) != quantity):

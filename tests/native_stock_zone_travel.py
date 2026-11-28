@@ -24,6 +24,7 @@ STOCK_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
 STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
+STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 QUICK_SLOT_RECEIPT = "b-stock-quick-slot-proof.json"
 QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
@@ -233,6 +234,54 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     runtime.write_json(shared / "b-stock-reload-proof.json", {**evidence, "verified": True, "checkpoint_unchanged": True})
 
 
+async def prove_guest_personal_use(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    seed = await message(shared / "b-stock-use-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    guid = seed["guid"]
+    seeded = await fixture.action(23, guid)
+    assert seeded == b"stock_personal_use_seeded", seeded
+    assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+    await wait_for(lambda: bool(client.last_game.get("native_inventory_view")), "stock backpack cards", timeout=6)
+    baseline = len(worker_events(client.control))
+    stock = await fixture.action(24, guid)
+    fields = stock.split(b"\t")
+    assert fields[:2] == [b"stock-personal-use", guid.encode("ascii")], stock
+    _, _, start, finish, remaining = fields
+    assert float(finish) - float(start) > 1 and int(remaining) == 0, stock
+    outcome = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+                                            if row.get("event", "").startswith("native_personal_consumable_")), None),
+                             "personal use settlement from the native guest worker", timeout=10)
+    assert outcome["event"] == "native_personal_consumable_relayed", outcome
+    assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-use-applied.json", {
+        **identity, "guid": guid, "food_before": float(start), "food_after": float(finish),
+        "operation_id": outcome["operation_id"],
+    })
+
+
+async def prove_host_personal_use(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    guid = uuid.uuid4().hex.upper()
+    witness = quick_slot_arguments(host, character, pawn, guid)
+    seeded = await fixture.action(23, witness)
+    assert seeded == b"stock_personal_use_seeded", seeded
+    runtime.write_json(shared / "b-stock-use-seed.json", {**identity, "guid": guid})
+    guest = await message(shared / "a-stock-use-applied.json", lambda row: quick_slot_match(identity, row), timeout=27)
+    assert guest["guid"] == guid
+    body = await engine.bridge.capture_guest_inventory(
+        host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
+    assert guid.encode("ascii") not in body
+    vitals = await fixture.action(25, witness)
+    tag, sep, value = vitals.partition(b"\t")
+    assert tag == b"stock-personal-vitals" and sep and float(value) > 61.0, vitals
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    runtime.write_json(shared / "b-stock-use-proof.json", {
+        **guest, "host_food_after": float(value), "verified": True, "checkpoint_unchanged": True,
+    })
+
+
 async def prove_guest_quick_slot(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     expected = await message(shared / "b-stock-quick-slot-stage.json", lambda row: quick_slot_match(identity, row), timeout=12)
@@ -348,6 +397,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_reload(shared, fixture, client, identity),
                            name="reload", area=OBSERVATORY)
+    if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_personal_use(shared, fixture, client, identity),
+                           name="use", area=OBSERVATORY)
     return identity
 
 
@@ -454,4 +508,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_reload(shared, fixture, engine, host, guest,
                                                                   character, pawn, checkpoint),
                            name="reload", area=OBSERVATORY)
+    if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_personal_use(shared, fixture, engine, host, guest,
+                                                                        character, pawn, checkpoint),
+                           name="use", area=OBSERVATORY)
     return pawn

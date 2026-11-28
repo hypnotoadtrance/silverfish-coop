@@ -1,4 +1,4 @@
-"""Relay changes to a resident guest's own stock inventory slots."""
+"""Relay ordered changes to a resident guest's own stock inventory."""
 
 import asyncio
 from collections import deque
@@ -6,6 +6,7 @@ import contextlib
 from dataclasses import dataclass
 import re
 import time
+from typing import ClassVar
 import uuid
 
 from . import native_guest_inventory, native_inventory, party
@@ -22,12 +23,13 @@ _RESIDENT_GUEST = "native_resident_guest_status"
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
 _REFUSAL = re.compile(r"(?:native_inventory_layout_|mutation_unverified_)[a-z0-9_]{1,72}")
-_ACCEPTED = {"applied", "already-applied"}
+ACCEPTED = {"applied", "already-applied"}
 _RETRYABLE = {
     "game_connection_unavailable", "native_actions_busy", "guest_not_active",
     "native_inventory_layout_host_unavailable", "native_inventory_layout_owner_unavailable",
     "native_inventory_layout_owner", "native_inventory_layout_reply_unavailable",
     "native_guest_save_scope_changed",
+    "native_personal_consumable_host_unavailable", "native_personal_consumable_reply_unavailable",
 }
 
 
@@ -60,22 +62,48 @@ def valid_delta(value: str) -> bool:
 
 
 @dataclass(frozen=True)
-class LayoutInput:
+class PersonalInput:
+    action: ClassVar[str]
+    result_key: ClassVar[str]
+    body_key: ClassVar[str]
+    affects_health: ClassVar[bool] = False
     scope: tuple[str, str, str, str, str]
     sequence: int
-    delta: str
+    body: str
 
     def operation(self, namespace: uuid.UUID) -> str:
         session, visit, save_scope, _, pawn = self.scope
-        return uuid.uuid5(namespace, f"{session}:{visit}:{save_scope}:{pawn}:inventory-layout:{self.sequence}").hex
+        kind = self.action.removeprefix("native-resident-")
+        return uuid.uuid5(namespace, f"{session}:{visit}:{save_scope}:{pawn}:{kind}:{self.sequence}").hex
 
     @property
     def target(self) -> str:
-        return f"{self.scope[0]}@{self.scope[1]}@{self.sequence}@{self.delta}"
+        return f"{self.scope[0]}@{self.scope[1]}@{self.sequence}@{self.body}"
+
+    @property
+    def event(self) -> str:
+        return self.result_key.replace("native_resident_", "native_", 1)
+
+    def verifies(self, proof, character, operation) -> bool:
+        session, visit, _, area, _ = self.scope
+        return (isinstance(proof, dict) and (proof.get("session"), proof.get("visit"), proof.get("map"),
+                proof.get("character"), proof.get("sequence"), proof.get(self.body_key), proof.get("operation_id")) == (
+                    session, visit, area, character, self.sequence, self.body, operation)
+                and proof.get("status") in ACCEPTED)
 
 
-def parse_input(record: bytes) -> LayoutInput | None:
-    if len(record) > INPUT_LIMIT or not record.startswith(INPUT):
+class LayoutInput(PersonalInput):
+    action = ACTION
+    result_key = RESULT
+    body_key = "delta"
+
+    @property
+    def delta(self) -> str:
+        return self.body
+
+
+def scoped_input(record: bytes, prefix: bytes) -> tuple | None:
+    if len(record) > INPUT_LIMIT or not record.startswith(prefix):
         return None
     try:
         fields = record.decode("ascii").split("\t")
@@ -83,19 +111,32 @@ def parse_input(record: bytes) -> LayoutInput | None:
         return None
     if len(fields) != 8:
         return None
-    _, session, visit, save_scope, area, pawn, sequence, delta = fields
+    _, session, visit, save_scope, area, pawn, sequence, body = fields
     if (all(_token(value) for value in (session, visit, save_scope)) and len(pawn) <= 512
-            and named_actor(area, pawn, "Player_FP_C") and (index := _sequence(sequence)) and valid_delta(delta)):
-        return LayoutInput((session, visit, save_scope, area, pawn), index, delta)
+            and named_actor(area, pawn, "Player_FP_C") and (index := _sequence(sequence))):
+        return (session, visit, save_scope, area, pawn), index, body
     return None
 
 
-def parse_target(target: str | None) -> tuple[str, str, int, str]:
-    fields = target.split("@") if isinstance(target, str) and len(target) <= MAX_DELTA_BYTES + 83 else ()
+def parse_input(record: bytes) -> LayoutInput | None:
+    if (parts := scoped_input(record, INPUT)) and valid_delta(parts[2]):
+        return LayoutInput(*parts)
+    return None
+
+
+def scoped_target(target: str | None, max_body: int) -> tuple[str, str, int, str] | None:
+    fields = target.split("@") if isinstance(target, str) and len(target) <= max_body + 83 else ()
     if (len(fields) != 4 or not _token(fields[0]) or not _token(fields[1])
-            or not (index := _sequence(fields[2])) or not valid_delta(fields[3])):
-        raise party.RuleError("native_inventory_layout_invalid_request")
+            or not (index := _sequence(fields[2]))):
+        return None
     return fields[0], fields[1], index, fields[3]
+
+
+def parse_target(target: str | None) -> tuple[str, str, int, str]:
+    parts = scoped_target(target, MAX_DELTA_BYTES)
+    if parts is None or not valid_delta(parts[3]):
+        raise party.RuleError("native_inventory_layout_invalid_request")
+    return parts
 
 
 def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
@@ -105,8 +146,8 @@ def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     tag, version, nonce, area, pawn, character, bound_operation, status = row
     if ((tag, version, nonce, pawn, character, bound_operation) != (
             REPLY, "1", fields[0], fields[2], fields[3], fields[5])
-            or len(pawn) > 512 or status in _ACCEPTED and not named_actor(area, pawn, "Player_FP_C")
-            or status not in _ACCEPTED and not _REFUSAL.fullmatch(status)):
+            or len(pawn) > 512 or status in ACCEPTED and not named_actor(area, pawn, "Player_FP_C")
+            or status not in ACCEPTED and not _REFUSAL.fullmatch(status)):
         raise RuntimeError("The native inventory layout receipt did not match the request")
     return {"map": area, "pawn": pawn, "character": character, "status": status}
 
@@ -144,7 +185,7 @@ class HostLayouts:
                 host.native_checkpoint_unsafe = False
                 raise party.RuleError("native_inventory_layout_reply_unavailable") from error
             status = receipt.get("status")
-            if status not in _ACCEPTED:
+            if status not in ACCEPTED:
                 if isinstance(status, str) and status.startswith("native_inventory_layout_"):
                     host.native_checkpoint_unsafe = False
                 raise party.RuleError(status or "native_inventory_layout_reply_unavailable")
@@ -165,15 +206,16 @@ class HostLayouts:
                 host.stopping = True
 
 
-class GuestLayouts:
-    """Send stock slot edits in order while input and snapshots continue independently."""
+class GuestPersonalActions:
+    """Send local inventory changes in stock order without delaying inventory input."""
 
     def __init__(self):
         self.scope = None
         self.pending = deque()
         self.task = None
-        self.last_sequence = 0
+        self.last_sequences = {}
         self.next_retry = 0.0
+        self.health_after = 0
 
     @staticmethod
     def current_scope(client):
@@ -191,8 +233,9 @@ class GuestLayouts:
             self.task = None
         self.pending.clear()
         self.scope = None
-        self.last_sequence = 0
+        self.last_sequences.clear()
         self.next_retry = 0.0
+        self.health_after = 0
 
     async def poll(self, client, active: bool) -> bool:
         scope = self.current_scope(client) if active else None
@@ -210,10 +253,10 @@ class GuestLayouts:
                 self.pending.popleft()
                 self.next_retry = 0.0
         if not self.pending:
-            for record in client.bridge.resident_inventory_layouts():
-                if record.scope == scope and record.sequence > self.last_sequence:
+            for record in client.bridge.resident_personal_inputs():
+                if record.scope == scope and record.sequence > self.last_sequences.get(record.action, 0):
                     self.pending.append(record)
-                    self.last_sequence = record.sequence
+                    self.last_sequences[record.action] = record.sequence
         if self.task is None and self.pending and time.monotonic() >= self.next_retry:
             self.task = asyncio.create_task(self._send(client, self.pending[0]))
             self.task.add_done_callback(lambda _: client.bridge.wake_guest_update())
@@ -231,34 +274,37 @@ class GuestLayouts:
                     else:
                         await asyncio.shield(self.task)
         except TimeoutError as error:
-            raise party.RuleError("native_inventory_layout_checkpoint_pending") from error
+            raise party.RuleError("native_personal_inventory_checkpoint_pending") from error
 
-    @staticmethod
-    async def _send(client, record: LayoutInput) -> bool:
-        if GuestLayouts.current_scope(client) != record.scope:
+    def can_project_health(self, frame) -> bool:
+        if any(record.affects_health for record in self.pending):
+            return False
+        return (not self.health_after or isinstance(frame, dict) and type(frame.get("sequence")) is int
+                and frame["sequence"] > self.health_after)
+
+    async def _send(self, client, record: PersonalInput) -> bool:
+        if self.current_scope(client) != record.scope:
             return True
         operation = record.operation(client.bridge.input_namespace)
         try:
-            reply = await client.gameplay_action(ACTION, operation, record.target)
+            reply = await client.gameplay_action(record.action, operation, record.target)
         except OSError:
             return True
         except (RuntimeError, ValueError) as error:
             if str(error) in _RETRYABLE:
                 return True
-            client.control.event("native_inventory_layout_rejected", sequence=record.sequence,
+            client.control.event(f"{record.event}_rejected", sequence=record.sequence,
                                  operation_id=operation, reason=str(error)[:160])
             return False
-        if GuestLayouts.current_scope(client) != record.scope:
+        if self.current_scope(client) != record.scope:
             return True
-        session, visit, _, area, _ = record.scope
-        proof = reply.get(RESULT, {})
-        if (not isinstance(proof, dict) or (proof.get("session"), proof.get("visit"), proof.get("map"),
-                proof.get("character"), proof.get("sequence"), proof.get("delta"), proof.get("operation_id")) != (
-                    session, visit, area, client.invite["character_id"], record.sequence, record.delta, operation)
-                or proof.get("status") not in _ACCEPTED):
-            client.control.event("native_inventory_layout_receipt_invalid", sequence=record.sequence,
+        proof = reply.get(record.result_key, {})
+        if not record.verifies(proof, client.invite["character_id"], operation):
+            client.control.event(f"{record.event}_receipt_invalid", sequence=record.sequence,
                                  operation_id=operation)
             return True
-        client.control.event("native_inventory_layout_relayed", sequence=record.sequence, operation_id=operation,
+        if record.affects_health:
+            self.health_after = max(self.health_after, proof["health_after"])
+        client.control.event(f"{record.event}_relayed", sequence=record.sequence, operation_id=operation,
                              status=proof["status"])
         return False
