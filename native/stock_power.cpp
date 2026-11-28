@@ -113,19 +113,27 @@ namespace
     };
 
     std::optional<Device> qualify(const Power::Seat& seat, U::UObject* actor, const Profile* kind,
-                                  U::UObject* enrolled_level = nullptr)
+                                  U::UObject* enrolled_level = nullptr, std::string_view* reason = nullptr)
     {
+        if (reason) *reason = "stock_switch_actor_class_unavailable";
         if (!kind || !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return {};
         auto* placed = static_cast<U::AActor*>(actor);
         auto* level = placed->GetLevel();
         auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-        auto* role = field<U::FByteProperty>(actor, STR("Role"));
-        if (!destroying || destroying->GetPropertyValueInContainer(actor) || !role ||
+        if (reason) *reason = "stock_switch_actor_level_unavailable";
+        if (!destroying || destroying->GetPropertyValueInContainer(actor) ||
             !visible_level(level, seat.world) || actor->GetOuterPrivate() != level) return {};
-        const auto current_role = role->GetPropertyValueInContainer(actor);
-        if (current_role != 3 && (!seat.server || current_role != 1)) return {};
         if (enrolled_level ? level != enrolled_level : !silverfish::native_zone::visible_actor_level(placed, seat.world))
             return {};
+        // The host settles power on its authoritative actor. The guest projects
+        // onto the exact actor already loaded by its local map, regardless of net role.
+        if (!seat.server)
+        {
+            if (reason) *reason = "stock_switch_actor_authority_unavailable";
+            auto* role = field<U::FByteProperty>(actor, STR("Role"));
+            if (!role || role->GetPropertyValueInContainer(actor) != 3) return {};
+        }
+        if (reason) *reason = "stock_switch_device_components_unavailable";
         Device device{placed, kind};
         device.power = field<U::FBoolProperty>(actor, kind->power);
         if (!device.power) return {};
@@ -177,13 +185,14 @@ namespace
         return silverfish::world_path::object(name.substr(space + 1, separator - space - 1)) ? path : std::string_view{};
     }
 
-    std::optional<Device> locate(const Power::Seat& seat, std::string_view name)
+    std::optional<Device> locate(const Power::Seat& seat, std::string_view name, std::string_view* reason = nullptr)
     {
+        if (reason) *reason = "stock_switch_actor_identity_unavailable";
         const auto path = actor_path(name);
         if (path.empty()) return {};
         auto* actor = find<U::UObject>(RC::to_wstring(path).c_str());
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return {};
-        return qualify(seat, actor, profile(actor));
+        return qualify(seat, actor, profile(actor), nullptr, reason);
     }
 
     template<class T> T* parameter(U::UFunction* function, const U::TCHAR* name, int offset, bool returns = false)
@@ -567,9 +576,10 @@ namespace silverfish::native_stock_power
         return updates;
     }
 
-    std::optional<State> read(const Seat& seat, std::string_view actor)
+    std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason)
     {
-        const auto device = native_stock_door::qualified_seat(seat) ? locate(seat, actor) : std::nullopt;
+        if (reason) *reason = "stock_switch_scope_unavailable";
+        const auto device = native_stock_door::qualified_seat(seat) ? locate(seat, actor, reason) : std::nullopt;
         if (!device) return {};
         const auto current = state(*device);
         if (seat.server && matches(seat, guest))
@@ -579,7 +589,11 @@ namespace silverfish::native_stock_power
             if (mirror != guest.entries.end() && mirror->retired) return State{false, Lamp::removed};
         }
         if (seat.server && device->light && current.lamp < Lamp::broken &&
-            flag(device->light, STR("bVisible")) != current.powered) return {};
+            flag(device->light, STR("bVisible")) != current.powered)
+        {
+            if (reason) *reason = "stock_switch_light_state_unavailable";
+            return {};
+        }
         return current;
     }
 

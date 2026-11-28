@@ -254,8 +254,9 @@ namespace silverfish::stock_power_fixture
     std::string read(const power::Seat& seat, std::string_view name)
     {
         if (!qualified(seat)) return "stock_power_fixture_scope_unavailable";
-        const auto state = power::read(seat, name);
-        if (!state) return "stock_power_fixture_read_unavailable";
+        std::string_view reason;
+        const auto state = power::read(seat, name, &reason);
+        if (!state) return std::string(reason);
         constexpr std::array lamps{"none", "intact", "broken", "removed"};
         return std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
             lamps.at(static_cast<std::size_t>(state->lamp));

@@ -37,7 +37,7 @@ namespace silverfish::native_stock_power
     RC::Unreal::UObject* lantern_focus(const Seat& seat, RC::Unreal::UObject* looked_at);
     std::optional<LocalOutcome> from_press(const Seat& seat, const native_interaction_input::ResidentPress& press);
     std::vector<LocalOutcome> observe_host(const Seat& seat);
-    std::optional<State> read(const Seat& seat, std::string_view actor);
+    std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
     Result dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
                     RC::Unreal::UObject* guest_save, std::string_view actor, bool desired);
     std::string_view apply(const Seat& seat, std::string_view actor, State state);
