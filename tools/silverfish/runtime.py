@@ -30,7 +30,7 @@ from . import native_authored_pickup, native_borough_barter, native_dead_drop, n
 from . import native_npc_barter
 from . import native_cistern_lockpick, native_datasilo_door, native_datasilo_lift, native_mindcore, native_mindcore_carry, native_mindcore_fixture, native_mindcore_view
 from . import native_dust_cabinet, native_savlo_locker
-from . import native_guest_weapon, native_inventory, native_sewer_barter, native_stash
+from . import native_guest_weapon, native_inventory, native_inventory_layout, native_sewer_barter, native_stash
 from . import native_guest_drop_projection, native_guest_drop_record, native_guest_stack_drop
 from . import native_crate_outcome, native_loot, native_pickup_audio, native_world_loot
 from . import native_loose_pickup
@@ -1014,6 +1014,7 @@ class Bridge:
         self._local_crate_records = deque(maxlen=64)
         self._local_resident_crate_presses: deque[bytes] = deque()
         self._local_resident_loot_presses: deque[bytes] = deque()
+        self._local_inventory_layout_records: deque[bytes] = deque()
         self._local_door_confirmations: deque[bytes] = deque()
         self._local_door_presses: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
@@ -1104,7 +1105,7 @@ class Bridge:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
         room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
                         len(self._local_door_presses), len(self._local_resident_crate_presses),
-                        len(self._local_resident_loot_presses),
+                        len(self._local_resident_loot_presses), len(self._local_inventory_layout_records),
                         len(self._local_primary_records), len(self._local_reload_records), len(self._local_held_fire_records),
                         len(self._local_host_camera_records),
                         len(self._local_death_records), len(self._local_zone_records),
@@ -1122,6 +1123,8 @@ class Bridge:
                     self._local_resident_crate_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-press\t"):
                     self._local_resident_loot_presses.append(record)
+                elif record.startswith(native_inventory_layout.INPUT):
+                    self._local_inventory_layout_records.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
                     self._local_door_confirmations.append(record)
                 elif record.startswith(b"native-stock-door-press\t"):
@@ -1184,6 +1187,13 @@ class Bridge:
 
     def native_crate_inputs(self) -> list[bytes]:
         return self._take_local_inputs(self._local_crate_records)
+
+    def resident_inventory_layouts(self) -> list[native_inventory_layout.LayoutInput]:
+        return [layout for record in self._take_local_inputs(self._local_inventory_layout_records)
+                if (layout := native_inventory_layout.parse_input(record)) is not None]
+
+    def resident_inventory_layout_pending(self) -> bool:
+        return bool(self._local_inventory_layout_records)
 
     @staticmethod
     def _resident_loot_press(raw: bytes, count: int) -> tuple[str, ...] | None:
@@ -4430,6 +4440,8 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
+            if action == native_inventory_layout.ACTION:
+                raise RuntimeError("Native inventory layout requires the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
                 status = await self.wait_for(lambda state: state.get("ack", {}).get("id") == fields[0], timeout,
@@ -4442,6 +4454,8 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
+            if action == native_inventory_layout.ACTION:
+                return native_inventory_layout.parse_reply(raw, fields)
             if (action in _NATIVE_RESIDENT_ACTIONS
                     or ((action in _NATIVE_HOST_GUEST_SAVE_ACTIONS
                          or action in {"native-host-save-capture", "native-host-save-capture-typed"})

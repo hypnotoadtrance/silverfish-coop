@@ -374,7 +374,7 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["receipts"], {})
         host.checkpoint_native.assert_not_awaited()
 
-    async def test_resident_quick_slot_selection_uses_authenticated_owner_and_compact_reply(self):
+    async def test_resident_quick_slot_and_reload_use_authenticated_owner_and_compact_replies(self):
         host = self.host()
         character, pawn, guid, operation = str(uuid.uuid4()), "exact pawn", "A" * 32, "b" * 32
         party.add_player(host.party, character)
@@ -407,7 +407,7 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         request = {"action": native_guest_weapon.SELECT_EQUIPMENT, "target": f"current@{guid}", "operation_id": operation}
         self.assertEqual(service.Host.guest_request(host, "unknown", request), {"ok": False, "error": "guest_not_active"})
-        rejected = service.Host.guest_request(host, "peer", dict(request, action=native_guest_weapon.RELOAD))
+        rejected = service.Host.guest_request(host, "peer", dict(request, action="native-guest-weapon-fire"))
         self.assertEqual(rejected, {"ok": False, "error": "native_host_action_unavailable"})
         task = asyncio.create_task(service.Host.guest_request(host, "peer", request))
         await asyncio.wait_for(host.native_request_ready.wait(), 1)
@@ -421,6 +421,38 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
                          {"guid": guid, "kind": "rusty-pistol", "rounds": 1})
         self.assertFalse(host.native_checkpoint_unsafe)
         command.assert_awaited_once()
+        host.checkpoint_native.assert_not_awaited()
+
+        ammo_path = "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"
+        reserve = "B" * 32
+        reload_operation = "c" * 32
+
+        async def reload_reply(payload, timeout):
+            nonce, action, sent_pawn, item, mode, sent_character, op = payload.decode().strip().split("\t")
+            self.assertEqual((action, sent_pawn, item, mode, sent_character, op),
+                             (native_guest_weapon.RELOAD, pawn, guid, "same-ammo", character, "op:" + reload_operation))
+            return (native_guest_weapon.REPLY_HEADER + status + f"ack\t{nonce}\taccepted\tstock reload verified\n"
+                    + f"native-guest-weapon\tzone\treload\t{pawn}\t{guid}\t1\tequipped\t1\t8\t8\t8\t-\t9\t2\t{ammo_path}"
+                    + f"\tsame@{ammo_path}@{reserve},9,2\n"
+                    + f"native-guest-equipped-weapon\t{pawn}\t{guid}\trusty-pistol\t8\t-\t{ammo_path}\n")
+
+        command.side_effect = reload_reply
+        request = {"action": native_guest_weapon.RELOAD, "target": f"{guid}@current@same-ammo",
+                   "operation_id": reload_operation}
+        with self.assertRaisesRegex(party.RuleError, "native_guest_reload_stock_round_required"):
+            await native_guest_weapon.perform(host, bridge, character, reload_operation, native_guest_weapon.RELOAD,
+                                              f"{guid}@current")
+        for _ in range(2):
+            task = asyncio.create_task(service.Host.guest_request(host, "peer", request))
+            await asyncio.wait_for(host.native_request_ready.wait(), 1)
+            await service.Host.service_guest_native_requests(host, bridge)
+            result = await task
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(native_guest_weapon.reload_transfer(result["native_guest_weapon"]),
+                             (ammo_path, f"{reserve},9,2"))
+        self.assertEqual(command.await_count, 2)
+        self.assertEqual(host.last_game[native_guest_weapon.EQUIPPED][pawn]["rounds"], 8)
+        self.assertFalse(host.native_checkpoint_unsafe)
         host.checkpoint_native.assert_not_awaited()
 
     async def test_selector_choice_retains_the_enrolled_guest_save_without_a_checkpoint(self):

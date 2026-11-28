@@ -17,6 +17,7 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
@@ -220,7 +221,13 @@ namespace
                 if (exact(candidate, klass)) pawn = candidate;
                 return RC::LoopAction::Break;
             });
-            if (!pawn) return false;
+            return bind(pawn, reinterpret_cast<const U::UObject*>(save_address));
+        }
+
+        bool bind(U::UObject* actor, const U::UObject* expected_save)
+        {
+            pawn = actor;
+            if (!exact(pawn, find<U::UClass>(pawn_path))) return false;
             world = static_cast<U::AActor*>(pawn)->GetWorld();
             guest = object(pawn, STR("Save"));
             instance = object(world, STR("OwningGameInstance"));
@@ -228,7 +235,7 @@ namespace
             controller = object(pawn, STR("Controller"));
             connection = object(controller, STR("Player"));
             auto* save_class = find<U::UClass>(save_path);
-            return reinterpret_cast<std::uintptr_t>(guest) == save_address && exact(guest, save_class) &&
+            return guest == expected_save && exact(guest, save_class) &&
                 exact(stock, save_class) && exact(instance, find<U::UClass>(instance_path)) &&
                 exact(controller, find<U::UClass>(controller_path)) && current();
         }
@@ -718,6 +725,26 @@ namespace
         bool voice_filter{};
     };
 
+    std::uint8_t matching_disguise_faction(const ArmorProfile* torso, const ArmorProfile* helmet)
+    {
+        const std::uint8_t torso_faction = torso ? torso->disguise_faction : 0;
+        std::uint8_t paired_faction{};
+        if (torso_faction && helmet)
+        {
+            auto* defaults = armor_defaults(*helmet);
+            auto* factions = field<U::FArrayProperty>(defaults, STR("DisguisableFactions"));
+            auto* faction = factions ? U::CastField<U::FByteProperty>(factions->GetInner()) : nullptr;
+            if (faction_property(faction))
+            {
+                U::FScriptArrayHelper list(factions, factions->ContainerPtrToValuePtr<void>(defaults));
+                for (int i = 0; i < list.Num(); ++i)
+                    if (faction->GetPropertyValueInContainer(list.GetRawPtr(i)) == torso_faction)
+                        paired_faction = torso_faction;
+            }
+        }
+        return paired_faction;
+    }
+
     struct DisguiseProjection
     {
         U::UFunction* configure{};
@@ -921,21 +948,8 @@ namespace
 
         const auto* torso = head ? other_profile : remove ? nullptr : selected;
         const auto* helmet = head ? (remove ? nullptr : selected) : other_profile;
-        const std::uint8_t torso_faction = torso ? torso->disguise_faction : 0;
-        std::uint8_t paired_faction{};
-        if (torso_faction && helmet)
-        {
-            auto* defaults = armor_defaults(*helmet);
-            auto* factions = field<U::FArrayProperty>(defaults, STR("DisguisableFactions"));
-            auto* faction = factions ? U::CastField<U::FByteProperty>(factions->GetInner()) : nullptr;
-            if (faction_property(faction))
-            {
-                U::FScriptArrayHelper list(factions, factions->ContainerPtrToValuePtr<void>(defaults));
-                for (int i = 0; i < list.Num(); ++i)
-                    if (faction->GetPropertyValueInContainer(list.GetRawPtr(i)) == torso_faction)
-                        paired_faction = torso_faction;
-            }
-        }
+        const auto torso_faction = torso ? torso->disguise_faction : 0;
+        const auto paired_faction = matching_disguise_faction(torso, helmet);
         DisguiseProjection disguise;
         if ((torso_faction || (previous && previous->disguise_faction) || (remove && selected->disguise_faction)) &&
             !disguise.bind(scope.pawn))
@@ -1142,6 +1156,98 @@ namespace
         }
         return apply(lua, scope, inventory, guid, project, head, remove, drop);
     }
+}
+
+std::string_view silverfish::native_guest_armor::refresh_detached_worn(U::UObject* pawn, U::UObject* save)
+{
+    Scope scope;
+    Inventory inventory;
+    if (!U::IsInGameThreadRaw() || !scope.bind(pawn, save) || !inventory.bind(save))
+        return "native_guest_armor_exact_owner_required";
+
+    RuntimeGear torso_gear, head_gear;
+    auto* save_defaults = save->GetClassPrivate()->GetClassDefaultObject().Get();
+    if (!save_defaults || save_defaults->GetClassPrivate() != save->GetClassPrivate() ||
+        !save_defaults->HasAnyFlags(U::RF_ClassDefaultObject)) return "native_guest_armor_stock_defaults_unqualified";
+    const auto resolve_worn = [&](U::FStructProperty* property, bool helmet, RuntimeGear& storage,
+                                  const ArmorProfile*& result) {
+        const auto* row = property->ContainerPtrToValuePtr<void>(save);
+        const auto id = inventory.item_guid(row);
+        if (id == Guid{}) return property->Identical(row, property->ContainerPtrToValuePtr<void>(save_defaults));
+        int source{};
+        bool worn{};
+        result = qualify_profile(inventory.item_class(row), helmet, storage);
+        return result && armor_defaults(*result) &&
+            inventory.weight->GetPropertyValueInContainer(row) == result->weight &&
+            inventory.locate(save, id, source, worn, helmet) && source < 0 && worn;
+    };
+    const ArmorProfile *torso{}, *head{};
+    if (!resolve_worn(inventory.armor, false, torso_gear, torso) ||
+        !resolve_worn(inventory.helmet, true, head_gear, head)) return "native_guest_armor_exact_owned_row_required";
+
+    Projection projection;
+    if (const auto error = projection.bind(pawn); !error.empty()) return error;
+    auto* body = projection.body->ContainerPtrToValuePtr<void>(pawn);
+    auto* helmet = projection.helm->ContainerPtrToValuePtr<void>(pawn);
+    auto* resist = projection.resist->ContainerPtrToValuePtr<void>(pawn);
+    Copy previous_body(projection.body, body), next_body(projection.body);
+    Copy previous_helmet(projection.helm, helmet), next_helmet(projection.helm);
+    Copy previous_resist(projection.resist, resist), next_resist(projection.resist);
+    if (!previous_body.value || !next_body.value || !previous_helmet.value || !next_helmet.value ||
+        !previous_resist.value || !next_resist.value) return "native_guest_armor_copy_unavailable";
+
+    std::array<double, damage_fields.size()> combined{};
+    double threshold{}, carry{};
+    if (const auto error = projection.compose(torso, head, next_body.value, next_helmet.value,
+            next_resist.value, combined, threshold); !error.empty()) return error;
+    if (!inventory.carry(save, inventory.backpack->ContainerPtrToValuePtr<void>(save),
+            torso ? torso->weight : 0.0, head ? head->weight : 0.0, carry)) return "native_guest_armor_carry_weights_unqualified";
+
+    auto* vox = field<U::FObjectProperty>(pawn, STR("Vox Effect"));
+    if (!vox || vox->GetPropertyClass().Get() != find<U::UClass>(vox_class))
+        return "native_guest_armor_voice_filter_unqualified";
+    auto* voice_slot = vox->ContainerPtrToValuePtr<void>(pawn);
+    auto* old_voice = vox->GetObjectPropertyValue(voice_slot);
+    auto* next_voice = head ? object(armor_defaults(*head), STR("VoxEffect")) : nullptr;
+    if (head && head->vox && !next_voice) return "native_guest_armor_voice_filter_unqualified";
+
+    DisguiseProjection disguise;
+    if (!disguise.bind(pawn)) return "native_guest_armor_disguise_schema_unqualified";
+    const auto expected_faction = matching_disguise_faction(torso, head);
+    const U::FWeakObjectPtr pawn_ref{pawn}, save_ref{save};
+    const auto current = [&] { return pawn_ref.Get() == pawn && save_ref.Get() == save && scope.current(); };
+    if (!current()) return "native_guest_armor_exact_owner_required";
+    const auto old_carry = projection.carry->GetPropertyValueInContainer(pawn);
+    const auto old_threshold = projection.minimum->GetPropertyValueInContainer(pawn);
+    const auto matches = [&](const Copy& torso_stats, const Copy& head_stats, const Copy& resistance,
+                             double weight, double limit, U::UObject* voice) {
+        return torso_stats.matches(body) && head_stats.matches(helmet) && resistance.matches(resist) &&
+            projection.carry->GetPropertyValueInContainer(pawn) == weight &&
+            projection.minimum->GetPropertyValueInContainer(pawn) == limit &&
+            vox->GetObjectPropertyValue(voice_slot) == voice;
+    };
+
+    next_body.restore(body);
+    next_helmet.restore(helmet);
+    next_resist.restore(resist);
+    projection.carry->SetPropertyValueInContainer(pawn, carry);
+    projection.minimum->SetPropertyValueInContainer(pawn, threshold);
+    vox->SetObjectPropertyValue(voice_slot, next_voice);
+    if (current() && disguise.refresh(scope, expected_faction) && current() &&
+        matches(next_body, next_helmet, next_resist, carry, threshold, next_voice)) return {};
+
+    if (!current()) return "mutation_unverified_guest_worn_layout";
+    previous_body.restore(body);
+    previous_helmet.restore(helmet);
+    previous_resist.restore(resist);
+    projection.carry->SetPropertyValueInContainer(pawn, old_carry);
+    projection.minimum->SetPropertyValueInContainer(pawn, old_threshold);
+    vox->SetObjectPropertyValue(voice_slot, old_voice);
+    disguise.rollback(pawn);
+    return matches(previous_body, previous_helmet, previous_resist, old_carry, old_threshold, old_voice) &&
+        disguise.faction->GetPropertyValueInContainer(pawn) == disguise.prior_faction &&
+        disguise.compromised->GetPropertyValueInContainer(pawn) == disguise.prior_compromised
+        ? "native_guest_armor_rolled_back" : "mutation_unverified_guest_worn_layout";
 }
 
 bool silverfish::native_guest_armor::worn_crafting_passive(std::uintptr_t pawn, std::uintptr_t save, Guid& suit)

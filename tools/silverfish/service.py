@@ -40,6 +40,7 @@ from . import native_guest_drop, native_guest_drop_projection, native_guest_drop
 from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
 from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant
+from . import native_inventory_layout
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -110,7 +111,8 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         native_inventory.TAKE_AMMO, native_inventory.SORT,
                         native_inventory.STORE_EQUIPMENT, native_inventory.UNEQUIP,
                         native_stash.LIST, native_stash.MOVE,
-                        native_guest_ui.ACTION, native_guest_inventory.ACTION, native_wallet.REPORT, native_inventory_grant.REPORT,
+                        native_guest_ui.ACTION, native_guest_inventory.ACTION, native_inventory_layout.ACTION,
+                        native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
                         native_stock_door.ACTION, *native_stock_door.PRY_ACTIONS.values(), *native_stock_switch.ACTIONS,
@@ -416,6 +418,7 @@ class Host:
         self.cooked_meal_outcomes = self.zone_epoch, {}
         self.guest_inventory_grants = {}
         self.guest_inventory_snapshots = native_guest_inventory.HostSnapshots()
+        self.guest_inventory_layouts = native_inventory_layout.HostLayouts()
         self.guest_pickup_revisions = {}
         self.resident_loot_claim_replays = {}
         self.transitioning = False
@@ -2494,7 +2497,8 @@ class Host:
             return {"ok": False, "error": "native_session_leave_pending"}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
-            native_guest_weapon.SELECT_EQUIPMENT,
+            native_inventory_layout.ACTION,
+            native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
@@ -2703,6 +2707,9 @@ class Host:
                 result = await native_guest_ui.capture(self, bridge, character, target)
             elif action == native_guest_inventory.ACTION:
                 result = await self.guest_inventory_snapshots.read(
+                    self, bridge, guest_id, character, request["operation_id"], target)
+            elif action == native_inventory_layout.ACTION:
+                result = await self.guest_inventory_layouts.apply(
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_wallet.REPORT:
                 result = await native_wallet.settle(self, bridge, character, target, request["operation_id"])
@@ -5869,6 +5876,7 @@ class Client:
         self.stock_inventory_job = None
         self.guest_ui = native_guest_ui.GuestView()
         self.guest_inventory_bootstrap = native_guest_inventory.GuestBootstrap()
+        self.guest_inventory_layouts = native_inventory_layout.GuestLayouts()
         self.guest_wallet = native_wallet.GuestWallet()
         self.guest_grants = native_inventory_grant.GuestGrants()
         self.crate_intents = native_loot.OpenIntents()
@@ -6213,6 +6221,7 @@ class Client:
         if self.stock_inventory_job is not None and self.stock_inventory_job[0] == self.stock_interaction_scope():
             # An intentional save-and-leave includes the pending backpack mutation.
             await self.stock_inventory_job[2]
+        await self.guest_inventory_layouts.flush(self)
         if self.check_host_end() or self.stopping or not self.transport.game_access or not self.host_session or not self.zone_epoch:
             raise party.RuleError("native_session_leave_unavailable")
         if self.last_game.get("state") != "connected" or self.needs_travel or self.server_transitioning:
@@ -8263,7 +8272,9 @@ class Client:
                         _, intent = pending_reload
                         if intent["sequence"] >= latest.get("native_guest_reload_intent", {}).get("sequence", 0):
                             latest = {**latest, "native_guest_reload_intent": intent}
-                    await self.service_reload_input(True, latest)
+                    if (game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
+                            or not (self.guest_inventory_layouts.pending or self.bridge.resident_inventory_layout_pending())):
+                        await self.service_reload_input(True, latest)
                     if pending_reload and pending_reload[1]["sequence"] <= self.last_reload_intent:
                         pending_reload = None
                 elif scope is None:
@@ -8314,6 +8325,7 @@ class Client:
                         await task
             await self.cancel_gameplay_snapshot()
             await self.cancel_stock_inventory()
+            await self.guest_inventory_layouts.close()
             await self.guest_inventory_bootstrap.close()
             await self.cooked_meals.close()
             await self.guest_ui.close()
@@ -8393,7 +8405,8 @@ class Client:
                 if self.stopping:
                     break
             # The held-item report or shot can already refer to a newly moved slot.
-            if not await self.poll_stock_inventory(active, previews_only=True):
+            layout_pending = await self.guest_inventory_layouts.poll(self, active and inventory_ready)
+            if not await self.poll_stock_inventory(active, previews_only=True) and not layout_pending:
                 await native_guest_weapon.service_equipment_selection(self, active and inventory_ready)
             if self.mindcore_carry:
                 await self.mindcore_carry.poll(active)

@@ -1,5 +1,8 @@
 #include "inventory_view.hpp"
 
+#include "guest_item.hpp"
+#include "guest_join.hpp"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -31,6 +34,8 @@ namespace
     constexpr auto pawn_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto instance_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
     constexpr auto inventory_path = STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C");
+    constexpr auto panel_path = STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C");
+    constexpr auto manager_path = STR("/Game/Classes/GUI/New/Components/ItemManager.ItemManager_C");
     constexpr auto menu_path = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:OpenMenu");
     constexpr auto lease = std::chrono::milliseconds(1500);
     constexpr auto request_lease = std::chrono::seconds(2);
@@ -100,6 +105,40 @@ namespace
             Unreal::RF_ClassDefaultObject | Unreal::RF_ArchetypeObject |
             Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
         return object && !object->HasAnyFlags(excluded) && !object->IsUnreachable();
+    }
+
+    template <typename Object>
+    Object* loaded(Unreal::FWeakObjectPtr& cache, const Unreal::TCHAR* path)
+    {
+        auto* object = static_cast<Object*>(cache.Get());
+        if (!object) cache = object = find<Object>(path);
+        return object;
+    }
+
+    Unreal::UObject* stock_inventory_screen(Unreal::UObject* controller)
+    {
+        auto* property = field<Unreal::FArrayProperty>(controller, STR("MenuStack"));
+        auto* entry = property ? Unreal::CastField<Unreal::FObjectProperty>(property->GetInner()) : nullptr;
+        if (!entry || entry->GetArrayDim() != 1) return nullptr;
+        Unreal::FScriptArrayHelper stack(property, property->ContainerPtrToValuePtr<void>(controller));
+        if (stack.Num() != 1) return nullptr;
+        auto* screen = entry->GetObjectPropertyValue(stack.GetRawPtr(0));
+        static Unreal::FWeakObjectPtr inventory;
+        auto* type = loaded<Unreal::UClass>(inventory, inventory_path);
+        return live(screen) && type && screen->GetClassPrivate() == type ? screen : nullptr;
+    }
+
+    bool inventory_widget_owned_by(Unreal::UObject* screen, Unreal::UObject* controller)
+    {
+        static Unreal::FWeakObjectPtr function_cache;
+        auto* function = loaded<Unreal::UFunction>(function_cache, STR("/Script/UMG.Widget:GetOwningPlayer"));
+        auto* result = function ? Unreal::CastField<Unreal::FObjectProperty>(function->GetReturnProperty()) : nullptr;
+        if (!result || result->GetArrayDim() != 1 || result->GetOffset_Internal() != 0 ||
+            function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(Unreal::UObject*) ||
+            !function->HasAnyFunctionFlags(Unreal::FUNC_Native)) return false;
+        Unreal::UObject* owner{};
+        screen->ProcessEvent(function, &owner);
+        return owner == controller;
     }
 
     bool local_proxy(Unreal::UObject* actor, Unreal::UObject* world)
@@ -303,6 +342,38 @@ namespace silverfish::native_inventory_view
         lua.register_function("SilverfishSetNativeInventoryViewScope", set_scope);
         lua.register_function("SilverfishTakeNativeInventoryViewRequest", take_request);
         lua.register_function("SilverfishClearNativeInventoryViewScope", clear);
+    }
+
+    std::optional<OrdinaryView> observe_ordinary(const session_observation::Snapshot& snapshot)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !snapshot.server_connection || !live(snapshot.controller)) return {};
+        auto* screen = stock_inventory_screen(snapshot.controller);
+        if (!screen || screen->GetWorld() != snapshot.world) return {};
+
+        const auto visit = native_guest_join::ordinary_visit(snapshot);
+        if (!visit || !native_guest_item::inventory_bootstrap_ready(visit->save)) return {};
+        auto* pawn = snapshot.pawns.front().actor;
+        auto* instance = object_field(snapshot.world, STR("OwningGameInstance"));
+        if (!live(pawn) || !live(instance) || object_field(pawn, STR("Save")) != visit->save ||
+            object_field(instance, STR("SaveSlot_Ref")) != visit->save ||
+            !inventory_widget_owned_by(screen, snapshot.controller)) return {};
+
+        static Unreal::FWeakObjectPtr panel_type, manager_type;
+        auto* panel = object_field(screen, STR("BackpackPanel"));
+        auto* manager = object_field(screen, STR("ItemManager"));
+        if (!live(panel) || panel->GetClassPrivate() != loaded<Unreal::UClass>(panel_type, panel_path) ||
+            !live(manager) || manager->GetClassPrivate() != loaded<Unreal::UClass>(manager_type, manager_path) ||
+            object_field(panel, STR("Target")) != instance || object_field(panel, STR("ItemManager")) != manager ||
+            object_field(manager, STR("ParentScreen")) != screen) return {};
+
+        auto* index = field<Unreal::FIntProperty>(panel, STR("InventoryIndex"));
+        auto* cards = field<Unreal::FArrayProperty>(panel, STR("Cards"));
+        auto* card = cards ? Unreal::CastField<Unreal::FObjectProperty>(cards->GetInner()) : nullptr;
+        if (!index || index->GetPropertyValueInContainer(panel) != 0 || !card || card->GetArrayDim() != 1) return {};
+        constexpr int inventory_limit = 4096;
+        Unreal::FScriptArrayHelper displayed(cards, cards->ContainerPtrToValuePtr<void>(panel));
+        return displayed.Num() >= 0 && displayed.Num() <= inventory_limit
+            ? std::optional<OrdinaryView>{OrdinaryView{screen, displayed.Num()}} : std::nullopt;
     }
 
     void clear_scope()

@@ -1,6 +1,7 @@
 // Included in the isolated stock Pause translation unit for the private travel proof.
 #include "guest_item.hpp"
 #include "host_guest_save.hpp"
+#include "inventory_view.hpp"
 #include "loot_escrow.hpp"
 #include "session_observation.hpp"
 
@@ -18,6 +19,7 @@
 namespace silverfish::stock_door_fixture
 {
     std::string_view select_stock_sidearm(RC::Unreal::UObject*);
+    std::string_view press_stock_inventory_tab(RC::Unreal::UObject*);
 }
 #endif
 
@@ -246,11 +248,208 @@ namespace
 #endif
 
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+    bool stock_inventory_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF");
+    }
+
+    std::string stock_sidearm_drag(const Seat& seat, U::UObject* screen, std::string_view identity)
+    {
+        using Guid = std::array<std::uint32_t, 4>;
+        if (identity.size() != 32 || !std::ranges::all_of(identity, [](char value) {
+                return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'F');
+            })) return "stock_inventory_move_invalid_guid";
+        Guid wanted{};
+        for (std::size_t i = 0; i < wanted.size(); ++i)
+        {
+            const auto* digits = identity.data() + 8 * i;
+            const auto [last, error] = std::from_chars(digits, digits + 8, wanted[i], 16);
+            if (error != std::errc{} || last != digits + 8) return "stock_inventory_move_invalid_guid";
+        }
+        if (wanted == Guid{}) return "stock_inventory_move_invalid_guid";
+
+        auto* pawn = seat.pawn.Get();
+        auto* save = object_field(pawn, STR("Save"));
+        auto* manager = object_field(screen, STR("ItemManager"));
+        auto* backpack = object_field(screen, STR("BackpackPanel"));
+        constexpr int sidearm = 1;
+        auto* slot = ObjectArray(manager, STR("EquipSlots")).at(sidearm);
+        auto* slot_index = field<U::FIntProperty>(slot, STR("ItemIndex"));
+        auto* slot_inventory = field<U::FIntProperty>(slot, STR("InventoryIndex"));
+        auto* hover = field<U::FObjectProperty>(manager, STR("HoveredCard"));
+        if (!live(save) || !exact(slot, STR("/Game/Classes/GUI/New/Components/ItemSlot.ItemSlot_C")) ||
+            object_field(slot, STR("Target")) != pawn || object_field(slot, STR("ItemManager")) != manager ||
+            !slot_index || slot_index->GetPropertyValueInContainer(slot) != sidearm ||
+            !slot_inventory || slot_inventory->GetPropertyValueInContainer(slot) != 0 || !hover ||
+            !bool_field(manager, STR("HoldingItem"), false) || !bool_field(manager, STR("IsTakingItem"), false))
+            return "stock_inventory_move_ui_unavailable";
+
+        auto* pack_property = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
+        auto* slots_property = field<U::FArrayProperty>(save, STR("PlayerEquipment"));
+        auto* pack_row = pack_property ? U::CastField<U::FStructProperty>(pack_property->GetInner()) : nullptr;
+        auto* slot_row = slots_property ? U::CastField<U::FStructProperty>(slots_property->GetInner()) : nullptr;
+        auto* item = pack_row ? pack_row->GetStruct().Get() : nullptr;
+        auto* item_guid = field<U::FStructProperty>(item, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
+        auto* item_class = field<U::FClassProperty>(item, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
+        auto* item_ammo = field<U::FIntProperty>(item, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
+        auto* held = field<U::FStructProperty>(manager, STR("HeldItem"));
+        if (!item || !slot_row || slot_row->GetStruct().Get() != item || !item_class || !item_ammo || !item_guid ||
+            item_guid->GetSize() != sizeof(Guid) || item_guid->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Guid")) ||
+            !held || held->GetStruct().Get() != item) return "stock_inventory_move_item_schema_unavailable";
+
+        const auto guid = [&](const void* row) {
+            Guid value{};
+            std::memcpy(value.data(), item_guid->ContainerPtrToValuePtr<void>(row), sizeof(value));
+            return value;
+        };
+        const auto type = [&](const void* row) {
+            return item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(row));
+        };
+        const auto current = [&] {
+            ObjectArray menus(seat.controller.Get(), STR("MenuStack"));
+            return seat.pawn.Get() == pawn && live(pawn) && live(save) && live(screen) && live(manager) &&
+                   menus.size() == 1 && menus.at(0) == screen && object_field(screen, STR("ItemManager")) == manager &&
+                   object_field(pawn, STR("Save")) == save && object_field(seat.instance.Get(), STR("SaveSlot_Ref")) == save;
+        };
+        struct Location { U::UObject* item_class; int rounds; bool in_sidearm; };
+        const auto locate = [&]() -> std::optional<Location> {
+            if (!current()) return {};
+            U::FScriptArrayHelper bag(pack_property, pack_property->ContainerPtrToValuePtr<void>(save));
+            U::FScriptArrayHelper equipment(slots_property, slots_property->ContainerPtrToValuePtr<void>(save));
+            if (bag.Num() < 0 || bag.Num() > 4096 || equipment.Num() < 8 || equipment.Num() > 64) return {};
+            const auto* sidearm_row = equipment.GetRawPtr(sidearm);
+            const bool in_sidearm = guid(sidearm_row) == wanted;
+            if (!in_sidearm && (type(sidearm_row) || guid(sidearm_row) != Guid{})) return {};
+            const void* found = in_sidearm ? sidearm_row : nullptr;
+            for (int index = 0; index < equipment.Num(); ++index)
+                if (index != sidearm && guid(equipment.GetRawPtr(index)) == wanted) return {};
+            for (int index = 0; index < bag.Num(); ++index)
+            {
+                const auto* row = bag.GetRawPtr(index);
+                if (guid(row) != wanted) continue;
+                if (found) return {};
+                found = row;
+            }
+            auto* row_type = found ? type(found) : nullptr;
+            if (!live(row_type)) return {};
+            return Location{row_type, item_ammo->GetPropertyValueInContainer(found), in_sidearm};
+        };
+        const auto before = locate();
+        if (!before) return "stock_inventory_move_exact_item_missing";
+
+        const auto matches_card = [&](U::UObject* card, U::UObject* panel) {
+            if (!exact(card, STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C")) ||
+                object_field(card, STR("InventoryWidget")) != panel || object_field(card, STR("ItemManager")) != manager)
+                return false;
+            auto* card_item = field<U::FStructProperty>(card, STR("Item"));
+            if (!card_item || card_item->GetStruct().Get() != item) return false;
+            const auto* value = card_item->ContainerPtrToValuePtr<void>(card);
+            return guid(value) == wanted && type(value) == before->item_class;
+        };
+        auto* card = before->in_sidearm ? object_field(slot, STR("ItemCard")) : nullptr;
+        auto* origin = before->in_sidearm ? slot : backpack;
+        auto* target = before->in_sidearm ? backpack : slot;
+        if (!before->in_sidearm)
+        {
+            ObjectArray cards(backpack, STR("Cards"));
+            if (cards.size() < 1 || cards.size() > 4096) return "stock_inventory_move_backpack_cards_unavailable";
+            for (int index = 0; index < cards.size(); ++index)
+            {
+                auto* candidate = cards.at(index);
+                if (!matches_card(candidate, origin)) continue;
+                if (card) return "stock_inventory_move_duplicate_card";
+                card = candidate;
+            }
+        }
+        if (!matches_card(card, origin)) return "stock_inventory_move_exact_card_missing";
+
+        const auto no_arguments = [&](const U::TCHAR* name) -> U::UFunction* {
+            auto* fn = manager->GetFunctionByNameInChain(U::FName{name});
+            return fn && fn->GetOuterPrivate() == manager->GetClassPrivate() && !fn->GetNumParms() && !fn->GetParmsSize() &&
+                !fn->GetReturnProperty() && !fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ? fn : nullptr;
+        };
+        auto* begin = no_arguments(STR("InitiateItemTake"));
+        auto* finish = no_arguments(STR("FinalTakeItem"));
+        auto* cancel = no_arguments(STR("CancelTakeItem"));
+        auto* insert = manager->GetFunctionByNameInChain(U::FName{STR("InsertItem")});
+        auto* destination = field<U::FObjectProperty>(insert, STR("InventoryWidget"));
+        auto* index = field<U::FIntProperty>(insert, STR("Index"));
+        struct InsertArgs { U::UObject* panel; std::int32_t index; };
+        if (!begin || !finish || !cancel || !insert || insert->GetOuterPrivate() != manager->GetClassPrivate() ||
+            insert->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || insert->GetReturnProperty() ||
+            insert->GetNumParms() != 2 || insert->GetParmsSize() < sizeof(void*) + sizeof(std::int32_t) ||
+            insert->GetParmsSize() > sizeof(InsertArgs) || !destination || !index ||
+            destination->GetOffset_Internal() != 0 || index->GetOffset_Internal() != sizeof(void*) ||
+            !destination->HasAnyPropertyFlags(U::CPF_Parm) || !index->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !destination->GetPropertyClass().Get() || !target->IsA(destination->GetPropertyClass().Get()) ||
+            !origin->IsA(destination->GetPropertyClass().Get())) return "stock_inventory_move_stock_wrappers_unavailable";
+
+        hover->SetObjectPropertyValue(hover->ContainerPtrToValuePtr<void>(manager), card);
+        manager->ProcessEvent(begin, nullptr);
+        if (!current()) return "stock_inventory_move_owner_changed";
+        manager->ProcessEvent(finish, nullptr);
+        const auto on_cursor = [&] {
+            return current() && bool_field(manager, STR("HoldingItem"), true) &&
+                guid(held->ContainerPtrToValuePtr<void>(manager)) == wanted;
+        };
+        if (!on_cursor())
+        {
+            if (current() && bool_field(manager, STR("HoldingItem"), false)) manager->ProcessEvent(cancel, nullptr);
+            return "stock_inventory_move_exact_cursor_unavailable";
+        }
+        InsertArgs put{target, before->in_sidearm ? -1 : sidearm};
+        manager->ProcessEvent(insert, &put);
+        if (on_cursor())
+        {
+            InsertArgs restore{origin, before->in_sidearm ? sidearm : -1};
+            manager->ProcessEvent(insert, &restore);
+            return "stock_inventory_move_destination_declined";
+        }
+        const auto after = locate();
+        if (!after || !bool_field(manager, STR("HoldingItem"), false) || after->in_sidearm == before->in_sidearm ||
+            after->item_class != before->item_class || after->rounds != before->rounds)
+            return "stock_inventory_move_readback_unverified";
+        return std::format("stock-inventory-move\t{}\t{}\t{}",
+            after->in_sidearm ? "sidearm" : "backpack", identity, after->rounds);
+    }
+
+    std::string stock_inventory_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        if (role != Role::client || (request.action != 21 && !request.pawn.empty()))
+            return "stock_inventory_fixture_guest_required";
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* controller = seat.controller.Get();
+        auto* pawn = seat.pawn.Get();
+        const auto scene = session::observe(world, session::Seat::guest, session::world_package(world), false);
+        if (!scene || scene->pawns.empty() || scene->controller != controller || scene->driver != seat.driver.Get() ||
+            scene->server_connection != seat.connection.Get() || scene->pawns.front().actor != pawn)
+            return "stock_inventory_fixture_scope_unavailable";
+        const ObjectArray menus(controller, STR("MenuStack"));
+        const int count = menus.size();
+        const auto inventory = silverfish::native_inventory_view::observe_ordinary(*scene);
+        if (request.action == 21)
+            return inventory ? stock_sidearm_drag(seat, inventory->screen, request.pawn)
+                             : "stock_inventory_fixture_menu_unqualified";
+        if (request.action == 20)
+        {
+            if (inventory) return std::format("stock-inventory\topen\t{}", inventory->backpack_cards);
+            return count == 0 ? "stock-inventory\tclosed\t0" : "stock_inventory_fixture_menu_unqualified";
+        }
+        if ((request.action == 18 && count != 0) || (request.action == 19 && !inventory))
+            return "stock_inventory_fixture_unexpected_menu_state";
+        return std::string(silverfish::stock_door_fixture::press_stock_inventory_tab(pawn));
+    }
+
     constexpr auto quick_slot_pistol = STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C");
 
     bool quick_slot_fixture_enabled()
     {
         return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF");
+    }
+
+    bool stock_reload_fixture_enabled()
+    {
+        return quick_slot_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF");
     }
 
     std::string quick_slot_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -309,6 +508,48 @@ namespace
         if (!selected || !type || !ammo || !guid || guid->GetSize() != sizeof(Guid) ||
             guid->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Guid")))
             return "quick_slot_fixture_stock_schema_unavailable";
+        if (request.action == 22)
+        {
+            auto* pack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
+            constexpr auto round_path = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
+            auto* round = find<U::UClass>(round_path);
+            auto* defaults = round ? round->GetClassDefaultObject().Get() : nullptr;
+            auto* count = field<U::FIntProperty>(defaults, STR("Ammo"));
+            auto* unit_value = field<U::FIntProperty>(defaults, STR("Value"));
+            auto* unit_weight = field<U::FDoubleProperty>(defaults, STR("Weight"));
+            auto* value = field<U::FIntProperty>(layout, STR("Value_15_5D96101F4BADB44D9DC5F0BD5F8A35C9"));
+            auto* weight = field<U::FDoubleProperty>(layout, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
+            if (!pack || pack->GetInner() == nullptr || !round || !live(defaults) ||
+                defaults->GetClassPrivate() != round || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+                !bool_field(defaults, STR("Stacks"), true) || !count ||
+                count->GetPropertyValueInContainer(defaults) != 9 || !unit_value || !unit_weight || !value || !weight)
+                return "stock_reload_fixture_ammo_schema_unavailable";
+            auto* pack_row = U::CastField<U::FStructProperty>(pack->GetInner());
+            if (!pack_row || pack_row->GetStruct().Get() != layout) return "stock_reload_fixture_ammo_schema_unavailable";
+            const auto reserve_value = unit_value->GetPropertyValueInContainer(defaults);
+            const auto reserve_weight = unit_weight->GetPropertyValueInContainer(defaults);
+            if (reserve_value < 0 || reserve_value > INT32_MAX / 9 || reserve_weight < 0 ||
+                !std::isfinite(reserve_weight * 9)) return "stock_reload_fixture_ammo_totals_unavailable";
+            U::FScriptArrayHelper rows(pack, pack->ContainerPtrToValuePtr<void>(save));
+            if (rows.Num() < 0 || rows.Num() >= 4096) return "stock_reload_fixture_backpack_unavailable";
+            for (int index = 0; index < rows.Num(); ++index)
+                if (!std::memcmp(guid->ContainerPtrToValuePtr<void>(rows.GetRawPtr(index)), wanted.data(), sizeof(wanted)))
+                    return "stock_reload_fixture_ammo_guid_exists";
+            const auto destroy = [row](void* data) { row->DestroyAndFreeValue(data); };
+            std::unique_ptr<void, decltype(destroy)> staged{row->AllocateAndInitializeValue(), destroy};
+            if (!staged || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) || !current() ||
+                type->GetObjectPropertyValue(type->ContainerPtrToValuePtr<void>(staged.get())) != round ||
+                ammo->GetPropertyValueInContainer(staged.get()) != 9)
+                return "stock_reload_fixture_ammo_conversion_unavailable";
+            std::memcpy(guid->ContainerPtrToValuePtr<void>(staged.get()), wanted.data(), sizeof(wanted));
+            value->SetPropertyValueInContainer(staged.get(), 9 * reserve_value);
+            weight->SetPropertyValueInContainer(staged.get(), 9 * reserve_weight);
+            // The stock reload uses the first matching stack. Other crate loot stays in the backpack.
+            rows.InsertValues(0);
+            row->CopyCompleteValue(rows.GetRawPtr(0), staged.get());
+            return row->Identical(rows.GetRawPtr(0), staged.get()) ? "stock_reload_reserve_seeded" :
+                "stock_reload_fixture_ammo_readback_failed";
+        }
         auto* pistol = find<U::UClass>(quick_slot_pistol);
         if (!pistol && request.action == 15)
         {
@@ -386,7 +627,10 @@ namespace
             native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
         {
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-            if (request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled())
+            if (request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled())
+                result = stock_inventory_fixture_run(native_scene->seat, *request, lease->role);
+            else if ((request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled()) ||
+                     (request->action == 22 && stock_reload_fixture_enabled()))
                 result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
             else
 #endif
@@ -424,6 +668,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 #endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
     action_enabled |= action >= 15 && action <= 17 && quick_slot_fixture_enabled();
+    action_enabled |= action == 22 && stock_reload_fixture_enabled();
+    action_enabled |= action >= 18 && action <= 21 && stock_inventory_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

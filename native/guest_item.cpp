@@ -1,6 +1,7 @@
 #include "guest_item.hpp"
 #include "campaign_npc.hpp"
 #include "drop_item_class.hpp"
+#include "guest_armor.hpp"
 #include "guest_join.hpp"
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
@@ -642,14 +643,20 @@ namespace
             boolean(weapon, STR("UseEatherAsAmmo"), false);
     }
 
-    const profiles::Profile* stock_magazine(Unreal::UClass* weapon)
+    const profiles::Profile* stock_firearm(Unreal::UClass* weapon)
     {
         if (!weapon) return nullptr;
         const auto path = weapon->GetPathName();
-        const auto match = std::ranges::find_if(profiles::firearms, [&](const auto& profile) {
-            return profile.capacity > 0 && path == profile.path;
+        const auto found = std::ranges::find_if(profiles::firearms, [&](const auto& profile) {
+            return path == profile.path;
         });
-        return match == profiles::firearms.end() ? nullptr : &*match;
+        return found == profiles::firearms.end() ? nullptr : &*found;
+    }
+
+    const profiles::Profile* stock_magazine(Unreal::UClass* weapon)
+    {
+        const auto* profile = stock_firearm(weapon);
+        return profile && profile->capacity > 0 ? profile : nullptr;
     }
 
     bool stock_magazine_shape(Unreal::UObject* weapon, const profiles::Profile& profile)
@@ -2261,20 +2268,25 @@ namespace
         return row;
     }
 
-    int reload(const Lua& lua, const Context& context, Inventory inventory, bool underbarrel, std::string_view requested_round)
-
+    auto reload_stock(const Context& context, Inventory inventory, bool underbarrel, std::string_view requested_round)
+        -> silverfish::native_guest_item::DetachedReload
     {
+        using Reload = silverfish::native_guest_item::DetachedReload;
+        const auto report = [](bool accepted, std::string_view status, int before = -1, int after = -1,
+                               int reserve_before = -1, int reserve_after = -1) {
+            return Reload{accepted, status, {}, before, after, reserve_before, reserve_after};
+        };
         const bool same_ammo_only = requested_round == "same-ammo";
         if (same_ammo_only) requested_round = {};
         auto* receiver = equipped(context, inventory);
-        if (!receiver) return reload_proof(lua, false, "guest_weapon_actor_not_equipped");
+        if (!receiver) return report(false, "guest_weapon_actor_not_equipped");
         auto* actor = underbarrel ? mounted_loki(receiver, context.pawn) : receiver;
-        if (!actor) return reload_proof(lua, false, "guest_weapon_underbarrel_unavailable");
+        if (!actor) return report(false, "guest_weapon_underbarrel_unavailable");
         const auto* bolt = underbarrel ? nullptr : stock_bolt(context.weapon);
         const auto* receiver_profile = stock_magazine(context.weapon);
         const auto* stock_profile = underbarrel ? &loki_magazine : receiver_profile;
         if (!ordinary_magazine_payload(receiver_profile, context, inventory, receiver))
-            return reload_proof(lua, false, "guest_weapon_payload_unqualified");
+            return report(false, "guest_weapon_payload_unqualified");
         const bool single_reload = bolt || (stock_profile && stock_profile->single_reload);
         if (!ready_pawn(context) || !boolean(context.pawn, STR("Wep_HeldAside"), false) ||
             !boolean(actor, STR("Reloading"), false) || !boolean(actor, STR("IsCycling"), false) ||
@@ -2284,7 +2296,7 @@ namespace
             (stock_profile && !stock_magazine_shape(actor, *stock_profile)) ||
             (bolt && (!stock_bolt_shape(actor, *bolt) || !boolean(actor, STR("ReloadInput"), false) ||
                 !mounted_payload_matches(actor, inventory))))
-            return reload_proof(lua, false, "guest_weapon_reload_ineligible");
+            return report(false, "guest_weapon_reload_ineligible");
 
         auto* rounds = field<Unreal::FIntProperty>(actor, STR("Ammo"));
         auto* capacity = field<Unreal::FIntProperty>(actor, STR("MagSize"));
@@ -2292,18 +2304,18 @@ namespace
         const Unreal::FName update_name{STR("Update_Mag")};
         if (!rounds || !capacity || !update || actor->GetFunctionByNameInChain(update_name) != update ||
             update->GetNumParms() != 0 || update->GetParmsSize() != 0 || update->GetReturnProperty())
-            return reload_proof(lua, false, "stock_guest_weapon_reload_schema_unavailable");
+            return report(false, "stock_guest_weapon_reload_schema_unavailable");
 
         auto* ammo_class = mounted_ammo(actor);
         const auto* round = stock_profile ? magazine_round(*stock_profile, ammo_class) : nullptr;
         if (underbarrel && round != saved_magazine_round(loki_magazine, context.weapon, inventory, true))
-            return reload_proof(lua, false, "guest_weapon_underbarrel_payload_unqualified");
+            return report(false, "guest_weapon_underbarrel_payload_unqualified");
         AmmoStackSchema stack_schema;
         if (!stack_schema.read(ammo_class, inventory) ||
             (bolt && !bolt_round(actor, ammo_class, stock_projectile(actor))) ||
             (stock_profile && (!round || !stock_round_matches(actor, ammo_class,
                 stock_projectile(actor, round->projectile_count), round))))
-            return reload_proof(lua, false, "stock_guest_weapon_reserve_schema_unavailable");
+            return report(false, "stock_guest_weapon_reserve_schema_unavailable");
 
         const auto before = rounds->GetPropertyValueInContainer(actor);
         const auto cap = capacity->GetPropertyValueInContainer(actor);
@@ -2312,7 +2324,7 @@ namespace
             return underbarrel ? loki_rounds(view) : view.ammo->GetPropertyValueInContainer(view.item);
         };
         if (cap <= 0 || before < 0 || before > cap || before != stored_rounds(inventory))
-            return reload_proof(lua, false, "guest_weapon_magazine_unqualified", before, before);
+            return report(false, "guest_weapon_magazine_unqualified", before, before);
 
         auto* old_ammo = ammo_class;
         const profiles::StockAmmo* changed_round = nullptr;
@@ -2322,13 +2334,13 @@ namespace
                 return requested_round == RC::to_utf8_string(candidate->item);
             });
             if (match == profiles::stock_ammo.end())
-                return reload_proof(lua, false, "guest_weapon_ammo_selection_unqualified");
+                return report(false, "guest_weapon_ammo_selection_unqualified");
             auto* selected = find<Unreal::UClass>((*match)->item);
             if (!selected || (stock_profile ? !magazine_round(*stock_profile, selected)
                 : !bolt || (selected != find<Unreal::UClass>(rifle_fmj_path) &&
                             selected != find<Unreal::UClass>(profiles::thirty_06_incendiary.item))) ||
                 !ammo_item_row_matches(selected, **match) || !stack_schema.read(selected, inventory))
-                return reload_proof(lua, false, "guest_weapon_ammo_selection_unqualified");
+                return report(false, "guest_weapon_ammo_selection_unqualified");
             ammo_class = selected;
             changed_round = *match;
         }
@@ -2336,9 +2348,9 @@ namespace
         std::int32_t reserve_before{};
         std::vector<ReserveStack> stacks;
         if (!snapshot_reserve(context, inventory, ammo_class, stacks, reserve_before))
-            return reload_proof(lua, false, "guest_weapon_reserve_unqualified", before, before);
+            return report(false, "guest_weapon_reserve_unqualified", before, before);
         if (before == cap && !changed_round)
-            return reload_proof(lua, false, "magazine_full", before, before, reserve_before, reserve_before);
+            return report(false, "magazine_full", before, before, reserve_before, reserve_before);
         if (!same_ammo_only && requested_round.empty() && before == 0 && reserve_before == 0)
         {
             // Stock FindAmmo_InInventory checks the Backpack in slot order
@@ -2356,18 +2368,18 @@ namespace
                     candidate = &profiles::thirty_06_incendiary;
                 if (!candidate || !find<Unreal::UClass>(candidate->projectile)) continue;
                 if (!snapshot_reserve(context, inventory, alternative, stacks, reserve_before))
-                    return reload_proof(lua, false, "guest_weapon_reserve_unqualified", before, before);
+                    return report(false, "guest_weapon_reserve_unqualified", before, before);
                 if (reserve_before == 0) continue;
                 if (!ammo_item_row_matches(alternative, *candidate) || !stack_schema.read(alternative, inventory) ||
                     (bolt && (stack_schema.unit_value != 12 || stack_schema.unit_weight != 0.014)))
-                    return reload_proof(lua, false, "stock_guest_weapon_reserve_schema_unavailable", before, before);
+                    return report(false, "stock_guest_weapon_reserve_schema_unavailable", before, before);
                 ammo_class = alternative;
                 changed_round = candidate;
                 break;
             }
         }
         if (reserve_before == 0)
-            return reload_proof(lua, false, "no_matching_guest_ammo", before, before, 0, 0);
+            return report(false, "no_matching_guest_ammo", before, before, 0, 0);
 
         // Stage the previous load before changing its type. The old rounds return
         // to the same detached guest backpack even when the magazine was full.
@@ -2379,14 +2391,14 @@ namespace
             if (!old_schema.read(old_ammo, inventory) || !old_schema.qualifies(before) ||
                 Unreal::FScriptArrayHelper(inventory.backpack,
                     inventory.backpack->ContainerPtrToValuePtr<void>(context.save)).Num() >= max_inventory)
-                return reload_proof(lua, false, "guest_weapon_previous_load_unqualified");
+                return report(false, "guest_weapon_previous_load_unqualified");
             returned = make_returned_rounds(context, inventory, old_ammo, before);
             auto check = context;
             check.guid = returned ? inventory.identity(returned.get()) : Guid{};
             Inventory collision;
             if (!returned || check.guid == Guid{} || inventory.row_class(returned.get()) != old_ammo ||
                 !old_schema.totals_match(returned.get(), before) || !locate(check, collision).empty() || collision.item)
-                return reload_proof(lua, false, "guest_weapon_previous_load_unqualified");
+                return report(false, "guest_weapon_previous_load_unqualified");
         }
 
         const auto loaded_before = changed_round ? 0 : before;
@@ -2399,19 +2411,19 @@ namespace
             stack.debit = std::min(needed, stack.units);
             needed -= stack.debit;
             if (stack.debit > 0 && !stack_schema.qualifies(stack.units - stack.debit))
-                return reload_proof(lua, false, "guest_weapon_reserve_unqualified", before, before, reserve_before, reserve_before);
+                return report(false, "guest_weapon_reserve_unqualified", before, before, reserve_before, reserve_before);
         }
         if (needed != 0 || !ownership_current(context))
-            return reload_proof(lua, false, "guest_weapon_reload_precondition_changed", before, before, reserve_before, reserve_before);
+            return report(false, "guest_weapon_reload_precondition_changed", before, before, reserve_before, reserve_before);
         const auto debit_receipt = same_ammo_only ? settled_reload_debits(ammo_class, stacks) : std::string{};
         if (same_ammo_only && debit_receipt.empty())
-            return reload_proof(lua, false, "guest_weapon_reload_projection_unavailable", before, before, reserve_before, reserve_before);
+            return report(false, "guest_weapon_reload_projection_unavailable", before, before, reserve_before, reserve_before);
 
         if (changed_round)
         {
             const Unreal::FWeakObjectPtr held_actor{actor};
             if (!mounted_payload_matches(receiver, inventory) || !select_stock_round(actor, ammo_class, *changed_round, underbarrel))
-                return reload_proof(lua, false, "stock_guest_weapon_ammo_switch_unqualified", before, before, reserve_before);
+                return report(false, "stock_guest_weapon_ammo_switch_unqualified", before, before, reserve_before);
             Inventory selected;
             std::vector<ReserveStack> selected_stacks;
             std::int32_t selected_total{};
@@ -2428,7 +2440,7 @@ namespace
                 !std::ranges::equal(stacks, selected_stacks, [](const ReserveStack& first, const ReserveStack& second) {
                     return first.guid == second.guid && first.index == second.index && first.units == second.units;
                 }))
-                return reload_proof(lua, false, "mutation_unverified_guest_weapon_ammo_switch", before, -1, reserve_before);
+                return report(false, "mutation_unverified_guest_weapon_ammo_switch", before, -1, reserve_before);
             inventory = selected;
         }
 
@@ -2457,7 +2469,7 @@ namespace
         Inventory after;
         if (held_actor.Get() != actor || !ownership_current(context) || !locate(context, after).empty() ||
             equipped(context, after) != receiver || (underbarrel && mounted_loki(receiver, context.pawn) != actor))
-            return reload_proof(lua, false, "mutation_unverified_guest_weapon_reload_owner", before, -1, reserve_before);
+            return report(false, "mutation_unverified_guest_weapon_reload_owner", before, -1, reserve_before);
 
         const auto observed = rounds->GetPropertyValueInContainer(actor);
         std::int32_t reserve_after{};
@@ -2470,7 +2482,7 @@ namespace
             ((bolt || changed_round) && (mounted_ammo(actor) != ammo_class || !mounted_payload_matches(receiver, after))) ||
             !snapshot_reserve(context, after, ammo_class, remaining_stacks, reserve_after) ||
             reserve_after != reserve_before - transferred)
-            return reload_proof(lua, false, "mutation_unverified_guest_weapon_reload_commit", before, observed, reserve_before);
+            return report(false, "mutation_unverified_guest_weapon_reload_commit", before, observed, reserve_before);
 
         auto surviving = stacks | std::views::filter([](const ReserveStack& stack) { return stack.units != stack.debit; });
         const bool proven = std::ranges::equal(surviving, remaining_stacks,
@@ -2481,10 +2493,27 @@ namespace
         const bool returned_verified = !returned ||
             (backpack.Num() > 0 && inventory.type->Identical(returned.get(), backpack.GetRawPtr(backpack.Num() - 1)));
         const bool settled = proven && returned_verified;
-        const auto fields = reload_proof(lua, settled, settled ? "reloaded" : "mutation_unverified_guest_weapon_reload_stacks",
-                                        loaded_before, observed, reserve_before, reserve_after);
-        if (!settled || !same_ammo_only) return fields;
-        lua.set_string(debit_receipt);
+        auto receipt = report(settled, settled ? "reloaded" : "mutation_unverified_guest_weapon_reload_stacks",
+                              loaded_before, observed, reserve_before, reserve_after);
+        if (settled && same_ammo_only)
+        {
+            receipt.transfer = debit_receipt;
+            if (const auto* profile = stock_firearm(context.weapon)) receipt.kind = profile->kind;
+            receipt.ammo_class = RC::to_utf8_string(ammo_class->GetPathName());
+            receipt.primary_rounds = after.ammo->GetPropertyValueInContainer(after.item);
+            if (auto* primary = mounted_ammo(receiver))
+                receipt.primary_ammo_class = RC::to_utf8_string(primary->GetPathName());
+        }
+        return receipt;
+    }
+
+    int reload(const Lua& lua, const Context& context, Inventory inventory, bool underbarrel, std::string_view requested_round)
+    {
+        const auto receipt = reload_stock(context, inventory, underbarrel, requested_round);
+        const auto fields = reload_proof(lua, receipt.accepted, receipt.status, receipt.before, receipt.after,
+                                         receipt.reserve_before, receipt.reserve_after);
+        if (receipt.transfer.empty()) return fields;
+        lua.set_string(receipt.transfer);
         return fields + 1;
     }
 
@@ -3247,11 +3276,11 @@ namespace
         const auto selection = [&](const Inventory& selected) {
             Selection result{true, "equipped", {}, loaded};
             result.actor = equipped(context, selected);
-            if (const auto* profile = stock_magazine(context.weapon))
+            if (const auto* profile = stock_firearm(context.weapon))
             {
                 result.kind = profile->kind;
-                if (const auto* ammo = saved_magazine_round(*profile, context.weapon, selected))
-                    result.ammo_class = RC::to_utf8_string(std::wstring_view{ammo->item});
+                if (auto* ammo = mounted_ammo(result.actor))
+                    result.ammo_class = RC::to_utf8_string(ammo->GetPathName());
             }
             return result;
         };
@@ -5247,6 +5276,22 @@ silverfish::native_guest_item::DetachedEquipmentSelection silverfish::native_gue
     return select_equipment(context);
 }
 
+silverfish::native_guest_item::DetachedReload silverfish::native_guest_item::reload_detached(
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, bool underbarrel)
+{
+    Context context;
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !parse_guid(guid, context.guid) ||
+        !bind_detached_owner(context, pawn, save).empty()) return {false, "guest_weapon_refused_detached_save"};
+    if (std::ranges::any_of(smg_holds, [&](const SmgHold& hold) {
+            return hold.fenced && hold.pawn.Get() == context.pawn;
+        })) return {false, "native_guest_smg_hold_busy"};
+    Inventory inventory;
+    if (!locate(context, inventory).empty() || !inventory.item) return {false, "owned_guest_weapon_guid_required"};
+    context.weapon = qualified_weapon(inventory.row_class(inventory.item));
+    if (!context.weapon) return {false, "guest_weapon_class_unqualified"};
+    return reload_stock(context, inventory, underbarrel, "same-ammo");
+}
+
 bool silverfish::native_guest_item::still_equipped(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* actor)
 {
     return Unreal::IsInGameThreadRaw() && live(pawn) && live(save) && live(actor) &&
@@ -5501,6 +5546,367 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
     }
     bootstrapped_inventory = {saved, character != nullptr};
     return {};
+}
+
+namespace
+{
+    constexpr int layout_slots = quick_slots + 2;
+    constexpr std::size_t layout_body_limit = 699;
+    using LayoutSlots = std::array<Guid, layout_slots>;
+
+    struct LayoutEdit
+    {
+        int slot{};
+        Guid before{}, after{};
+    };
+
+    Unreal::FStructProperty* layout_worn(const Inventory& inventory, int slot)
+    {
+        return slot == quick_slots ? inventory.helmet : inventory.armor;
+    }
+
+    void* layout_row(const Context& context, const Inventory& inventory, Unreal::FScriptArrayHelper& equipment, int slot)
+    {
+        return slot < quick_slots ? equipment.GetRawPtr(slot)
+            : layout_worn(inventory, slot)->ContainerPtrToValuePtr<void>(context.save);
+    }
+
+    std::optional<LayoutSlots> inventory_layout_slots(const Context& context, const Inventory& inventory)
+    {
+        Unreal::FScriptArrayHelper gear(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
+        if (gear.Num() < quick_slots || gear.Num() > max_bootstrap_equipment) return {};
+        LayoutSlots cells{};
+        for (int slot = 0; slot < layout_slots; ++slot)
+        {
+            const auto* row = layout_row(context, inventory, gear, slot);
+            cells[slot] = inventory.identity(row);
+            auto* item = inventory.row_class(row);
+            if (cells[slot] == Guid{} ? item != nullptr : !live(item)) return {};
+        }
+        return cells;
+    }
+
+    struct LayoutLocation
+    {
+        const void* row{};
+        int slot{-1}; // -1 is backpack
+        int index{-1};
+    };
+    using LayoutLocations = std::map<Guid, LayoutLocation>;
+
+    std::optional<LayoutLocations> layout_locations(const Context& context, const Inventory& inventory,
+        std::span<const LayoutEdit> changes, bool after)
+    {
+        LayoutLocations locations;
+        for (const auto& edit : changes)
+        {
+            if (edit.before != Guid{}) locations.try_emplace(edit.before);
+            if (edit.after != Guid{}) locations.try_emplace(edit.after);
+        }
+        const auto note = [&](const void* row, int slot, int index) {
+            const auto found = locations.find(inventory.identity(row));
+            if (found == locations.end()) return true;
+            if (found->second.row || !live(inventory.row_class(row))) return false;
+            found->second = {row, slot, index};
+            return true;
+        };
+
+        Unreal::FScriptArrayHelper bag(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(context.save));
+        Unreal::FScriptArrayHelper gear(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
+        if (bag.Num() < 0 || bag.Num() > max_inventory || gear.Num() < quick_slots || gear.Num() > max_bootstrap_equipment)
+            return {};
+        for (int index = 0; index < bag.Num(); ++index)
+            if (!note(bag.GetRawPtr(index), -1, index)) return {};
+        for (int index = 0; index < gear.Num(); ++index)
+            if (!note(gear.GetRawPtr(index), index < quick_slots ? index : index + 2, index)) return {};
+        for (int slot = quick_slots; slot < layout_slots; ++slot)
+            if (!note(layout_row(context, inventory, gear, slot), slot, -1)) return {};
+
+        for (const auto& [identity, location] : locations)
+        {
+            const auto found = std::ranges::find_if(changes, [&](const LayoutEdit& edit) {
+                return (after ? edit.after : edit.before) == identity;
+            });
+            const int expected = found == changes.end() ? -1 : found->slot;
+            if (!location.row || location.slot != expected) return {};
+        }
+        return locations;
+    }
+
+    std::optional<std::vector<LayoutEdit>> parse_inventory_layout(std::string_view body)
+    {
+        if (body.empty() || body.size() > layout_body_limit) return {};
+        std::vector<LayoutEdit> edits;
+        const auto guid = [](std::string_view text, Guid& value) { return text == "-" || parse_guid(text, value); };
+        for (;;)
+        {
+            const auto comma = body.find(',');
+            const auto row = body.substr(0, comma);
+            if (row.size() < 5 || row[0] < '0' || row[0] >= '0' + layout_slots || row[1] != ':') return {};
+            const auto colon = row.find(':', 2);
+            if (colon == row.npos) return {};
+            LayoutEdit next{row[0] - '0'};
+            if ((!edits.empty() && next.slot <= edits.back().slot) ||
+                !guid(row.substr(2, colon - 2), next.before) || !guid(row.substr(colon + 1), next.after) ||
+                next.before == next.after || std::ranges::any_of(edits, [&](const LayoutEdit& old) {
+                    return (next.before != Guid{} && old.before == next.before) ||
+                        (next.after != Guid{} && old.after == next.after);
+                })) return {};
+            edits.push_back(next);
+            if (comma == body.npos) return edits;
+            body.remove_prefix(comma + 1);
+        }
+    }
+
+    std::string layout_guid(const Guid& value)
+    {
+        if (value == Guid{}) return "-";
+        return std::format("{:08X}{:08X}{:08X}{:08X}", value[0], value[1], value[2], value[3]);
+    }
+
+    bool layout_item_class(const Inventory& inventory, const void* row, int slot)
+    {
+        auto* klass = Unreal::Cast<Unreal::UClass>(inventory.row_class(row));
+        if (!live(klass)) return false;
+        auto* base = find<Unreal::UClass>(slot < quick_slots ? equipment_base_path : slot == quick_slots
+            ? STR("/Game/Classes/Armor_Items/Item_HelmetMaster_BP.Item_HelmetMaster_BP_C")
+            : STR("/Game/Classes/Armor_Items/Item_ArmorMaster_BP.Item_ArmorMaster_BP_C"));
+        return base && klass != base && klass->IsChildOf(base);
+    }
+
+    struct LocalInventoryLayout
+    {
+        Unreal::FWeakObjectPtr pawn, save;
+        LayoutSlots slots{};
+        std::optional<silverfish::native_guest_item::InventoryLayoutDelta> pending;
+        bool watching{};
+    };
+    thread_local LocalInventoryLayout local_inventory_layout;
+    thread_local std::uint64_t inventory_layout_sequence{};
+}
+
+std::optional<silverfish::native_guest_item::InventoryLayoutDelta>
+silverfish::native_guest_item::observe_inventory_layout(Unreal::UObject* pawn, Unreal::UObject* save, bool inventory_open)
+{
+    if (!Unreal::IsInGameThreadRaw()) return {};
+    auto& observation = local_inventory_layout;
+    if (!pawn || !inventory_bootstrap_ready(save))
+    {
+        observation = {};
+        return {};
+    }
+    if (observation.pawn.Get() != pawn || observation.save.Get() != save)
+        observation = {pawn, save};
+    if (observation.pending) return observation.pending;
+    if (!inventory_open && !observation.watching) return {};
+
+    Context context;
+    if (!bind_hydrated_inventory_owner(context, pawn, save))
+    {
+        observation = {};
+        return {};
+    }
+    Inventory inventory;
+    if (!bind_inventory(context, inventory).empty()) return {};
+    const auto slots = inventory_layout_slots(context, inventory);
+    if (!slots) return {};
+
+    std::array<LayoutEdit, layout_slots> dirty{};
+    std::size_t count{};
+    if (observation.watching)
+    {
+        for (int slot = 0; slot < layout_slots; ++slot)
+            if (observation.slots[slot] != (*slots)[slot])
+                dirty[count++] = {slot, observation.slots[slot], (*slots)[slot]};
+    }
+    observation.slots = *slots;
+    observation.watching = inventory_open;
+    const auto edits = std::span{dirty}.first(count);
+    if (edits.empty() || !layout_locations(context, inventory, edits, true) ||
+        inventory_layout_sequence >= (1ULL << 53) - 1) return {};
+
+    std::string body;
+    for (const auto& edit : edits)
+    {
+        if (!body.empty()) body.push_back(',');
+        body.append(std::format("{}:{}:{}", edit.slot, layout_guid(edit.before), layout_guid(edit.after)));
+    }
+    observation.pending = InventoryLayoutDelta{++inventory_layout_sequence, std::move(body)};
+    return observation.pending;
+}
+
+void silverfish::native_guest_item::consume_inventory_layout(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && local_inventory_layout.pending &&
+        local_inventory_layout.pending->sequence == sequence) local_inventory_layout.pending.reset();
+}
+
+void silverfish::native_guest_item::retire_inventory_layout()
+{
+    if (Unreal::IsInGameThreadRaw()) local_inventory_layout = {};
+}
+
+std::string_view silverfish::native_guest_item::apply_detached_inventory_layout(Unreal::UObject* pawn,
+    Unreal::UObject* save, std::string_view body)
+{
+    if (!Unreal::IsInGameThreadRaw()) return "native_inventory_layout_owner";
+    const auto edits = parse_inventory_layout(body);
+    if (!edits) return "native_inventory_layout_format";
+
+    Context context;
+    Inventory inventory;
+    if (!bind_detached_owner(context, pawn, save).empty() || !bind_inventory(context, inventory).empty())
+        return "native_inventory_layout_owner";
+    const auto current = inventory_layout_slots(context, inventory);
+    if (!current) return "native_inventory_layout_slots";
+    const auto matches = [&](bool after) {
+        return std::ranges::all_of(*edits, [&](const LayoutEdit& edit) {
+            return (*current)[edit.slot] == (after ? edit.after : edit.before);
+        });
+    };
+    if (matches(true))
+        return layout_locations(context, inventory, *edits, true) ? "already-applied" : "native_inventory_layout_conflict";
+    if (!matches(false)) return "native_inventory_layout_conflict";
+    const auto locations = layout_locations(context, inventory, *edits, false);
+    if (!locations) return "native_inventory_layout_conflict";
+
+    const auto selected = inventory.selected->GetPropertyValueInContainer(save);
+    auto* held = object(pawn, STR("EquipedItem"));
+    const bool retires_held = live(held) && std::ranges::find(*edits, selected, &LayoutEdit::slot) != edits->end();
+    auto* held_property = retires_held ? field<Unreal::FObjectProperty>(pawn, STR("EquipedItem")) : nullptr;
+    if (retires_held)
+    {
+        const auto identity = (*current)[selected];
+        if (selected < 0 || selected >= quick_slots || identity == Guid{} || !held_property)
+            return "native_inventory_layout_held_item";
+        context.weapon = Unreal::Cast<Unreal::UClass>(inventory.row_class(locations->at(identity).row));
+        if (!held_for_unequip(context, held) || std::ranges::any_of(smg_holds, [&](const SmgHold& hold) {
+                return hold.fenced && hold.pawn.Get() == pawn;
+            })) return "native_inventory_layout_held_item";
+    }
+
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    struct PreparedCell
+    {
+        int slot;
+        Value before, after;
+    };
+    auto* bag = inventory.backpack->ContainerPtrToValuePtr<void>(save);
+    auto* gear = inventory.equipment->ContainerPtrToValuePtr<void>(save);
+    Value previous_bag(inventory.backpack->AllocateAndInitializeValue(), {inventory.backpack});
+    Value next_bag(inventory.backpack->AllocateAndInitializeValue(), {inventory.backpack});
+    if (!previous_bag || !next_bag) return "native_inventory_layout_storage";
+    inventory.backpack->CopyCompleteValue(previous_bag.get(), bag);
+    inventory.backpack->CopyCompleteValue(next_bag.get(), bag);
+    Unreal::FScriptArrayHelper equipment(inventory.equipment, gear);
+    Unreal::FScriptArrayHelper staged_bag(inventory.backpack, next_bag.get());
+    auto* defaults = save->GetClassPrivate()->GetClassDefaultObject().Get();
+    std::vector<PreparedCell> planned;
+    std::vector<std::pair<int, const void*>> bag_replacements;
+    std::vector<const void*> bag_additions;
+    bool worn{};
+    for (const auto& edit : *edits)
+    {
+        Value before(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+        Value after(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+        if (!before || !after) return "native_inventory_layout_storage";
+        inventory.type->CopyCompleteValue(before.get(), layout_row(context, inventory, equipment, edit.slot));
+        const bool is_worn = edit.slot >= quick_slots;
+        worn |= is_worn;
+        const auto incoming = edit.after != Guid{} ? locations->at(edit.after) : LayoutLocation{};
+        if (incoming.row)
+        {
+            if (!layout_item_class(inventory, incoming.row, edit.slot)) return "native_inventory_layout_item_class";
+            inventory.type->CopyCompleteValue(after.get(), incoming.row);
+        }
+        else if (is_worn)
+        {
+            if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+                defaults->GetClassPrivate() != save->GetClassPrivate()) return "native_inventory_layout_defaults";
+            const auto* blank = layout_worn(inventory, edit.slot)->ContainerPtrToValuePtr<void>(defaults);
+            if (inventory.row_class(blank) || inventory.identity(blank) != Guid{}) return "native_inventory_layout_defaults";
+            inventory.type->CopyCompleteValue(after.get(), blank);
+        }
+        if (inventory.identity(after.get()) != edit.after ||
+            (incoming.row && !inventory.type->Identical(incoming.row, after.get()))) return "native_inventory_layout_storage";
+
+        // A stock swap returns the displaced row to the incoming row's backpack position.
+        const auto* returning = edit.before != Guid{} && std::ranges::find(*edits, edit.before, &LayoutEdit::after) == edits->end()
+            ? locations->at(edit.before).row : nullptr;
+        if (incoming.slot == -1 && incoming.index >= 0) bag_replacements.emplace_back(incoming.index, returning);
+        else if (returning) bag_additions.push_back(returning);
+        planned.push_back({edit.slot, std::move(before), std::move(after)});
+    }
+
+    std::ranges::sort(bag_replacements, std::greater{}, &std::pair<int, const void*>::first);
+    for (const auto& [position, replacement] : bag_replacements)
+    {
+        if (replacement) inventory.type->CopyCompleteValue(staged_bag.GetRawPtr(position), replacement);
+        else staged_bag.RemoveValues(position, 1);
+    }
+    if (staged_bag.Num() + static_cast<int>(bag_additions.size()) > max_inventory) return "native_inventory_layout_capacity";
+    for (const auto* addition : bag_additions)
+        inventory.type->CopyCompleteValue(staged_bag.GetRawPtr(staged_bag.AddValue()), addition);
+
+    const Unreal::FWeakObjectPtr pawn_ref{pawn}, save_ref{save}, held_ref{held};
+    const auto owns = [&] {
+        return pawn_ref.Get() == pawn && save_ref.Get() == save && ownership_current(context);
+    };
+    const auto matches_layout = [&](bool after) {
+        if (!owns() || !inventory.backpack->Identical(after ? next_bag.get() : previous_bag.get(), bag)) return false;
+        Unreal::FScriptArrayHelper cells(inventory.equipment, gear);
+        if (cells.Num() < quick_slots) return false;
+        return std::ranges::all_of(planned, [&](const PreparedCell& cell) {
+            return inventory.type->Identical(after ? cell.after.get() : cell.before.get(),
+                layout_row(context, inventory, cells, cell.slot));
+        });
+    };
+    const auto write = [&](bool after) {
+        inventory.backpack->CopyCompleteValue(bag, after ? next_bag.get() : previous_bag.get());
+        Unreal::FScriptArrayHelper cells(inventory.equipment, gear);
+        for (const auto& cell : planned)
+            inventory.type->CopyCompleteValue(layout_row(context, inventory, cells, cell.slot),
+                after ? cell.after.get() : cell.before.get());
+    };
+    const auto rollback = [&](std::string_view refusal) -> std::string_view {
+        if (owns())
+        {
+            Unreal::FScriptArrayHelper cells(inventory.equipment, gear);
+            if (cells.Num() >= quick_slots)
+            {
+                write(false);
+                if (matches_layout(false)) return refusal;
+            }
+        }
+        return "mutation_unverified_native_inventory_layout";
+    };
+    if (!matches_layout(false)) return "native_inventory_layout_conflict";
+    write(true);
+    if (!matches_layout(true)) return rollback("native_inventory_layout_rolled_back");
+    if (worn)
+    {
+        const auto error = silverfish::native_guest_armor::refresh_detached_worn(pawn, save);
+        if (!error.empty()) return rollback(error.starts_with("mutation_unverified_") ? error :
+            "native_inventory_layout_worn_unqualified");
+        if (!matches_layout(true)) return "mutation_unverified_native_inventory_layout_worn";
+    }
+
+    // A later stock quick select is reported separately. Keep an unrelated actor
+    // or a stock replacement that the owning pawn installed while settling gear.
+    if (retires_held && object(pawn, STR("EquipedItem")) == held)
+    {
+        if (held_ref.Get() == held && live(held))
+        {
+            static_cast<Unreal::AActor*>(held)->K2_DestroyActor();
+            if (!owns() || (live(held_ref.Get()) && boolean(held_ref.Get(), STR("bActorIsBeingDestroyed"), false)))
+                return "mutation_unverified_native_inventory_layout_held_item";
+        }
+        auto* property = held_property->ContainerPtrToValuePtr<void>(pawn);
+        if (held_property->GetObjectPropertyValue(property) == held)
+            held_property->SetObjectPropertyValue(property, nullptr);
+        if (!matches_layout(true)) return "mutation_unverified_native_inventory_layout_held_item";
+    }
+    return "applied";
 }
 
 std::string_view silverfish::native_guest_item::restore_inventory_selection(Unreal::UObject* pawn, Unreal::UObject* save)
@@ -6039,6 +6445,7 @@ void silverfish::native_guest_item::shutdown()
     tap_birth_hook = Hook::ERROR_ID;
     local_selection = {};
     bootstrapped_inventory = {};
+    local_inventory_layout = {};
     projected_reload = {};
     for (auto& callback : flare_hooks)
     {

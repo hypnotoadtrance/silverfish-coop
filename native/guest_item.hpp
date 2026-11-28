@@ -57,6 +57,22 @@ namespace silverfish::native_guest_item
 
     bool still_equipped(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, RC::Unreal::UObject* actor);
 
+    struct InventoryLayoutDelta
+    {
+        std::uint64_t sequence{};
+        std::string body;
+    };
+
+    // The ordinary resident bridge calls this on its verified local seat. A
+    // report stays pending until the bridge successfully enqueues that sequence.
+    std::optional<InventoryLayoutDelta> observe_inventory_layout(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, bool inventory_open);
+    void consume_inventory_layout(std::uint64_t sequence);
+    void retire_inventory_layout();
+    // Moves typed host-owned item rows between fixed slots and the backpack.
+    std::string_view apply_detached_inventory_layout(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, std::string_view body);
+
     struct InventoryBootstrapCapture
     {
         std::string body;
@@ -82,6 +98,18 @@ namespace silverfish::native_guest_item
     // Restore the selected stock item only for an already hydrated local save.
     std::string_view restore_inventory_selection(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
     std::string_view refresh_inventory_bootstrap_stats(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+
+    struct DetachedReload
+    {
+        bool accepted{};
+        std::string_view status, kind;
+        int before{-1}, after{-1}, reserve_before{-1}, reserve_after{-1}, primary_rounds{-1};
+        std::string ammo_class, primary_ammo_class, transfer;
+    };
+
+    // Settle the stock same-ammo reload against the authenticated detached guest inventory.
+    DetachedReload reload_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::string_view guid, bool underbarrel);
 
     struct ReloadAmmoDebit
     {

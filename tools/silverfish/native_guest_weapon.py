@@ -351,6 +351,9 @@ async def perform(host, bridge, character: str, operation_id: str, action: str, 
             or host.transitioning or host.stopping or host.native_checkpoint_unsafe
             or time.monotonic() - host.last_seen > 3 or host.last_game.get("state") != "hosting"):
         raise party.RuleError("native_guest_weapon_unavailable")
+    resident_reload = action == RELOAD and getattr(host, "resident_native_host", False) is True
+    if resident_reload and not same_ammo:
+        raise party.RuleError("native_guest_reload_stock_round_required")
     implicit = action == "native-guest-weapon-reload" and guid == "equipped"
     if not implicit and (not isinstance(guid, str) or not GUID.fullmatch(guid)):
         raise party.RuleError("invalid_weapon_guid")
@@ -398,7 +401,10 @@ async def perform(host, bridge, character: str, operation_id: str, action: str, 
         if bandit_fixture is None:
             try:
                 if action in COMPACT_ACTIONS and not fixture:
-                    snapshot = await combat_command(bridge, (action, pawn, guid, *extra), operation_id, timeout=5)
+                    command = (action, pawn, guid, *extra)
+                    if resident_reload:
+                        command += (character,)
+                    snapshot = await combat_command(bridge, command, operation_id, timeout=5)
                 else:
                     snapshot = await bridge.command(action, pawn, guid, *extra, timeout=5)
             except LocalCommandReplyUnavailable as error:
