@@ -7,6 +7,7 @@
 #include <chrono>
 #include <utility>
 
+#include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/World.hpp>
 
@@ -77,6 +78,7 @@ save::TitleResult resume::begin(const native_title_entry::Input& title, std::str
     if (save::selected_id() != id) return refused("The co-op save scope did not match");
     const auto departure = travel::prepare(title, map);
     if (!departure) return refused("The stock host travel request is unavailable");
+    RC::Output::send<RC::LogLevel::Verbose>(STR("[SilverfishCoopNative] Read private host generation\n"));
     const auto loaded = save::prepare_host_resume(title.world, id, generation);
     if (!loaded.save) return refused(loaded.reason);
     if (!listener::arm_host(title.world, map, port))
@@ -87,6 +89,7 @@ save::TitleResult resume::begin(const native_title_entry::Input& title, std::str
     host.emplace(Host{std::string{id}, std::string{generation}, std::string{map}, {},
         {map.begin(), map.end()}, U::FWeakObjectPtr{title.world}, U::FWeakObjectPtr{loaded.save}, {}, port});
     host->deadline = Clock::now() + transition_timeout;
+    RC::Output::send<RC::LogLevel::Verbose>(STR("[SilverfishCoopNative] Request stock private listen travel\n"));
     if (session::update_phase(session::PhaseAction::host, map, port) && travel::request(*departure))
         return {true, true, "stock native host travel requested"};
     listener::cancel_host(title.world, port);
@@ -118,6 +121,7 @@ bool resume::preserve_load(U::UWorld* source, std::wstring_view map, bool listen
         host->source.Get() == source && Clock::now() < host->deadline)
     {
         host->load_seen = true;
+        RC::Output::send<RC::LogLevel::Verbose>(STR("[SilverfishCoopNative] Scoped host LoadMap started\n"));
         return true;
     }
     if (!listen && map == title_package && host->hosted_world.Get() == source &&

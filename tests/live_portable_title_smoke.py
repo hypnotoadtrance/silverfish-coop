@@ -736,7 +736,8 @@ async def native_startup_receipt(mailbox, process, *, ordinary_after=None):
     raise RuntimeError("The isolated game exited before the native title startup receipt")
 
 
-async def verify_cold_native_title(game, work, release, stock_slots, proof, *, rendered, scope_commands=False):
+async def verify_cold_native_title(game, work, release, stock_slots, proof, *, rendered, scope_commands=False,
+                                   host_checkpoint=None):
     mods = game / runtime.SHIPPING.parent / "ue4ss/Mods"
     mods_list = mods / "mods.txt"
     enabled = mods / "SilverfishCoop/enabled.txt"
@@ -754,6 +755,11 @@ async def verify_cold_native_title(game, work, release, stock_slots, proof, *, r
     stock.mkdir(parents=True)
     for source in stock_slots:
         shutil.copy2(source, stock / source.name)
+    if host_checkpoint is not None:
+        from native_title_host_resume import GENERATION
+
+        install_stage._ordinary(host_checkpoint)
+        shutil.copy2(host_checkpoint, work / f"{GENERATION}.sav")
     process = None
     created_activation = False
 
@@ -769,10 +775,14 @@ async def verify_cold_native_title(game, work, release, stock_slots, proof, *, r
             mailbox = await discover_mailbox(mailbox_root, process)
             assert runtime.read_json(mailbox / embedded_startup.UNIFIED_FILE) == release.selection
             receipt = await native_startup_receipt(mailbox, process)
-            if scope_commands:
-                scope_receipt = await wait_native_title_scope_receipt(mailbox, process)
-                proof["scope_commands"] = scope_receipt
-                assert scope_receipt.get("verified") is True and scope_receipt.get("pid") == process.pid, scope_receipt
+            for key, filename, enabled_probe in (
+                ("scope_commands", "native-title-scope-fixture.json", scope_commands or host_checkpoint is not None),
+                ("host_resume", "native-title-host-resume-fixture.json", host_checkpoint is not None),
+            ):
+                if enabled_probe:
+                    result = await wait_native_title_receipt(mailbox / filename, process)
+                    proof[key] = result
+                    assert result.get("verified") is True and result.get("pid") == process.pid, result
             raw = log.read_bytes()
             current_log = raw[len(prior_log):] if prior_log and raw.startswith(prior_log) else raw
             assert b"Mod 'SilverfishCoop' disabled in mods.txt." in current_log, "UE4SS did not report disabling the Lua module"
@@ -794,15 +804,14 @@ async def verify_cold_native_title(game, work, release, stock_slots, proof, *, r
     assert proof["process_closed"]
 
 
-async def wait_native_title_scope_receipt(mailbox, process):
-    path = mailbox / "native-title-scope-fixture.json"
-    async with asyncio.timeout(20):
+async def wait_native_title_receipt(path, process):
+    async with asyncio.timeout(40):
         while process.poll() is None:
             try:
                 return runtime.read_json(path, limit=8192)
             except (FileNotFoundError, PermissionError):
                 await asyncio.sleep(.1)
-    raise RuntimeError("The isolated game exited before the native title scope receipt")
+    raise RuntimeError(f"The isolated game exited before {path.name}")
 
 
 def fingerprint(path: Path) -> str | None:

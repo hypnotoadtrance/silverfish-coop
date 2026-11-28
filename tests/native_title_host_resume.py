@@ -91,6 +91,8 @@ async def verify_native_title_host_resume(engine, source: Path, *, timeout=20) -
 
     async def command(label, action, *arguments, expected="accepted", allow_not_submitted=False):
         nonlocal last_receipt
+        progress = game.directory / "native-title-host-resume-progress.json"
+        runtime.write_json(progress, {"step": label, "stage": "submit", "receipts": receipts})
         request = uuid.uuid4().hex
         payload = ("\t".join((request, action, *arguments)) + "\n").encode("ascii")
         try:
@@ -99,6 +101,7 @@ async def verify_native_title_host_resume(engine, source: Path, *, timeout=20) -
             if not allow_not_submitted:
                 raise
             receipts[label] = {"result": "not_submitted"}
+            runtime.write_json(progress, {"step": label, "stage": "refused", "receipts": receipts})
             return last_receipt
         frame = game._parse_status(raw, cache=False)
         assert frame is not None and frame["sequence"] > last_receipt, raw
@@ -106,6 +109,7 @@ async def verify_native_title_host_resume(engine, source: Path, *, timeout=20) -
         assert (ack.get("id"), ack.get("result")) == (request, expected), raw
         last_receipt = frame["sequence"]
         receipts[label] = {"sequence": last_receipt, "result": ack["result"], "message": ack["message"]}
+        runtime.write_json(progress, {"step": label, "stage": "received", "receipts": receipts})
         return last_receipt
 
     async def idle(expected_scope, sequence=0, identity=None):
