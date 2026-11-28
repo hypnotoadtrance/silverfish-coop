@@ -817,10 +817,20 @@ class Host:
         elif dig_token:
             arguments.append(dig_token)
         capture = "native-host-save-capture-typed" if typed_inventory else "native-host-save-capture"
-        snapshot = await bridge.command(capture, *arguments, timeout=7)
+        try:
+            snapshot = await bridge.command(capture, *arguments, timeout=7)
+        except (RuntimeError, TimeoutError) as error:
+            detail = str(error)
+            reason = detail if re.fullmatch(r"host_save_capture_[a-z_]{1,64}", detail) else type(error).__name__
+            self.control.event("native_checkpoint_command_failed", reason=reason)
+            raise
         observed = snapshot.get("native_host_save", {})
-        if (observed.get("state") != "captured" or observed.get("slot") != slot or observed.get("map") != source
-                or observed.get("pawn") != pawn or snapshot.get("map") != source or snapshot.get("state") != "hosting"):
+        expected = {"state": "captured", "slot": slot, "map": source, "pawn": pawn}
+        mismatches = [field for field, value in expected.items() if observed.get(field) != value]
+        if snapshot.get("map") != source or snapshot.get("state") != "hosting":
+            mismatches.append("session")
+        if mismatches:
+            self.control.event("native_checkpoint_receipt_mismatch", fields=mismatches)
             raise RuntimeError("The game did not verify the exact canonical host save generation")
         for target, generation in guests.values():
             self.verify_guest_capture(snapshot, source, target, generation)

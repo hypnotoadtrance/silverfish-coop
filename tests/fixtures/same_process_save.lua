@@ -84,35 +84,43 @@ local function observe_slot(name, parameter, user)
         and actual:gsub("\\\\", "/") == "SilverfishCoop/" .. scope .. "/" .. slot then count(name) end
 end
 
-RegisterHook("/Script/Engine.GameplayStatics:SaveGameToSlot", function(_, _, parameter, user)
-    observe_slot("save", parameter, user)
-end)
-RegisterHook("/Script/Engine.GameplayStatics:LoadGameFromSlot", function(_, parameter, user)
-    observe_slot("load", parameter, user)
-end)
-RegisterHook("/Script/Engine.GameplayStatics:DoesSaveGameExist", function(_, parameter, user)
-    observe_slot("exists", parameter, user)
-end)
-RegisterHook("/Script/Engine.GameplayStatics:DeleteGameInSlot", function(_, parameter, user)
-    observe_slot("delete", parameter, user)
-end)
-RegisterHook("/Script/Engine.AsyncActionHandleSaveGame:AsyncLoadGameFromSlot", function(_, context, parameter, user)
-    if not pending or mode ~= "coop" then return end
-    local actor = context:get()
-    local world = valid(actor) and actor:GetWorld()
-    if valid(world) and world:GetFullName() == loading_world then observe_slot("async_load", parameter, user) end
-end)
-RegisterHook("/Script/Engine.AsyncActionHandleSaveGame:AsyncSaveGameToSlot", function(_, _, _, parameter, user)
-    observe_slot("async_save", parameter, user)
-end)
-RegisterHook("/Script/BlueprintFileUtils.BlueprintFileUtilsBPLibrary:FindFiles", function(_, directory, _, extension)
-    if not active or text(extension:get()) ~= ".sav" then return end
-    local actual = text(directory:get())
-    if type(actual) ~= "string" then return end
-    actual = normalized(actual)
-    local selected_profile = mode == "coop" and coop_profile or mode == "other" and other_profile or profile
-    if actual == normalized(profile) or actual == normalized(selected_profile) then count("find") end
-end)
+local route_hooks = {}
+local function install_route_witnesses()
+    local function watch(path, observer)
+        local pre, post = RegisterHook(path, observer)
+        route_hooks[#route_hooks + 1] = {path, pre, post}
+    end
+
+    watch("/Script/Engine.GameplayStatics:SaveGameToSlot", function(_, _, parameter, user)
+        observe_slot("save", parameter, user)
+    end)
+    watch("/Script/Engine.GameplayStatics:LoadGameFromSlot", function(_, parameter, user)
+        observe_slot("load", parameter, user)
+    end)
+    watch("/Script/Engine.GameplayStatics:DoesSaveGameExist", function(_, parameter, user)
+        observe_slot("exists", parameter, user)
+    end)
+    watch("/Script/Engine.GameplayStatics:DeleteGameInSlot", function(_, parameter, user)
+        observe_slot("delete", parameter, user)
+    end)
+    watch("/Script/Engine.AsyncActionHandleSaveGame:AsyncLoadGameFromSlot", function(_, context, parameter, user)
+        if not pending or mode ~= "coop" then return end
+        local actor = context:get()
+        local world = valid(actor) and actor:GetWorld()
+        if valid(world) and world:GetFullName() == loading_world then observe_slot("async_load", parameter, user) end
+    end)
+    watch("/Script/Engine.AsyncActionHandleSaveGame:AsyncSaveGameToSlot", function(_, _, _, parameter, user)
+        observe_slot("async_save", parameter, user)
+    end)
+    watch("/Script/BlueprintFileUtils.BlueprintFileUtilsBPLibrary:FindFiles", function(_, directory, _, extension)
+        if not active or text(extension:get()) ~= ".sav" then return end
+        local actual = text(directory:get())
+        if type(actual) ~= "string" then return end
+        actual = normalized(actual)
+        local selected_profile = mode == "coop" and coop_profile or mode == "other" and other_profile or profile
+        if actual == normalized(profile) or actual == normalized(selected_profile) then count("find") end
+    end)
+end
 
 local function slurp(path)
     local stream, detail = io.open(path, "rb")
@@ -311,6 +319,11 @@ end
 local function finish(statics, ok, failure)
     active, mode = false, "solo"
     local cleaned, cleanup_failure = pcall(restore_original, statics)
+    for index = #route_hooks, 1, -1 do
+        local removed, hook_failure = pcall(UnregisterHook, table.unpack(route_hooks[index]))
+        if cleaned and not removed then cleaned, cleanup_failure = false, hook_failure end
+    end
+    route_hooks = {}
     if not cleaned then failure = (failure and tostring(failure) .. " / " or "") .. tostring(cleanup_failure) end
     pending, pending_other = nil, nil
     report(ok and cleaned and "verified" or "failed", failure or "stock save menus, asynchronous save and load shared one process")
@@ -372,6 +385,8 @@ local function tick()
             and valid(save_class), "unexpected stock GameInstance or SaveGame class")
         local actual = normalized(text(system:GetProjectSavedDirectory()) .. "/SaveGames")
         require_that(actual == normalized(profile), "unexpected stock saved directory: " .. actual)
+        -- These reflected hooks belong only to the private routing canary.
+        install_route_witnesses()
         prepare(controller, instance, statics, save_class, stock_save)
     end)
     if not ok then return finish(statics, false, failure) end
@@ -404,6 +419,7 @@ local function install_lifecycle_witness()
 
     local capture_host = SilverfishCaptureNativeHostGeneration
     local host_captures = {}
+    local first_capture_logged = false
     if type(capture_host) == "function" then
         SilverfishCaptureNativeHostGeneration = function(world, controller, pawn, slot, map, typed_inventory)
             local scope = selected()
@@ -418,6 +434,10 @@ local function install_lifecycle_witness()
                 local prior = slots[slot]
                 slots[slot] = {count = prior and prior.count + 1 or 1, receipt = receipt}
                 host_captures[scope] = slots
+                if not first_capture_logged then
+                    first_capture_logged = true
+                    print("[SilverfishCoop test] Native checkpoint returned for scoped slot " .. receipt.slot)
+                end
             end
             return table.unpack(result, 1, result.n)
         end
@@ -622,6 +642,9 @@ if grouped then
     function SilverfishRecordSameProcessSaveCommandFailure(command, id, map, phase, message)
         local kind = command == "join" and "join-command"
             or command == "native-save-scope-release" and "release-command"
+        if command == "native-host-save-capture" or command == "native-host-save-capture-typed" then
+            kind = "host-capture-command"
+        end
         if kind then
             save_lifecycle_failure(kind, {{"id", id}, {"map", map}, {"phase", phase}, {"message", message}})
         end
