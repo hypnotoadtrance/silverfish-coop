@@ -12,6 +12,36 @@ from tools.silverfish.local_bridge import LocalBridge
 
 
 class NativeGuestWeaponProfilesTests(unittest.TestCase):
+    def test_native_reload_rejects_duplicate_or_unbalanced_reserve_debits(self):
+        ammo = guest_weapon_profiles.NINE_MM_BALL.item_path
+        first, second = "A" * 32, "B" * 32
+        weapon = {"before": 6, "after": 8, "reserve_before": 9, "reserve_after": 7,
+                  "transfer": f"same@{ammo}@{first},1,0;{second},8,7"}
+        self.assertEqual(native_guest_weapon.reload_transfer(weapon), (ammo, f"{first},1,0;{second},8,7"))
+        for rows in (f"{first},1,0;{first},1,0", f"{first},1,0", f"{second},7,8"):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                native_guest_weapon.reload_transfer(dict(weapon, transfer=f"same@{ammo}@{rows}"))
+
+    def test_native_reload_reply_is_bound_to_the_exact_ticket_and_ammo_result(self):
+        nonce, operation, guid = ("a" * 32, "b" * 32, "C" * 32)
+        area, pawn = "zone", "Player_FP_C guest"
+        session, visit, scope = "d" * 32, "e" * 32, "f" * 32
+        ammo = guest_weapon_profiles.NINE_MM_BALL.item_path
+        fields = (nonce, native_guest_weapon.RELOAD_PROJECT, area, session, visit, scope, pawn, operation, guid,
+                  ammo, "primary", "1", "7", "8", "9", "8", f"{'A' * 32},9,8")
+        row = [native_guest_weapon.RELOAD_PROJECTION_REPLY, "1", nonce, area, session, visit, scope, pawn, operation,
+               guid, "1", "accepted", "stock guest ammunition projected", "8", "8", "-"]
+
+        def parse(values):
+            return native_guest_weapon.parse_reload_projection("\t".join(values) + "\n", fields)
+
+        self.assertEqual(parse(row)[native_guest_weapon.RELOAD_PROJECTION]["rounds"], 8)
+        for index, value in ((2, "0" * 32), (5, "0" * 32), (8, "0" * 32), (14, "9")):
+            changed = row.copy()
+            changed[index] = value
+            with self.subTest(index=index), self.assertRaises(RuntimeError):
+                parse(changed)
+
     def test_shot_contact_accepts_only_canonical_npc_references(self):
         geometry = "1.000000,0.000000,0.000000;0.000,0.000,0.000;1.000,0.000,0.000;0.000,0.000,0.000"
         for reference in ("npc:1", "npc:65535"):
