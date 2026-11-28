@@ -464,9 +464,7 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
         STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C"));
     auto* arrow_type = loaded<U::UClass>(arrow_cache, STR("/Script/Engine.ArrowComponent"));
     if (!marker_type || !arrow_type) return fallback("entrance-unavailable");
-    const auto text = RC::to_wstring(tag);
-    const U::FName entrance{text.c_str(), U::FNAME_Find};
-    if (entrance.IsNone()) return fallback("entrance-unavailable");
+    const auto entrance = RC::to_wstring(tag);
 
     U::AActor* marker{};
     bool duplicate{};
@@ -474,8 +472,10 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
         auto* object = static_cast<U::UObject*>(base);
         if (!live(object) || object->GetClassPrivate() != marker_type) return;
         auto* candidate = static_cast<U::AActor*>(object);
-        auto* property = U::CastField<U::FNameProperty>(candidate->GetPropertyByNameInChain(STR("EntranceTag")));
-        if (property && property->GetArrayDim() == 1 && property->GetPropertyValueInContainer(candidate) == entrance &&
+        auto* property = U::CastField<U::FStrProperty>(candidate->GetPropertyByNameInChain(STR("EntranceTag")));
+        if (!property || property->GetArrayDim() != 1) return;
+        const auto name = property->GetPropertyValueInContainer(candidate);
+        if (std::wstring_view{*name, static_cast<std::size_t>(name.Len())} == entrance &&
             silverfish::native_zone::visible_actor_level(candidate, roster.world))
         {
             duplicate |= marker != nullptr;

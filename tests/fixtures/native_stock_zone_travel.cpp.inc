@@ -108,10 +108,12 @@ namespace
             !exit->HasAnyFlags(U::RF_WasLoaded) || !live(marker) || static_cast<U::AActor*>(marker)->GetWorld() != world)
             return "zone_fixture_stock_exit_unavailable";
         auto* tag = field<U::FStrProperty>(exit, STR("Entrance Tag"));
-        auto* marker_tag = field<U::FNameProperty>(marker, STR("EntranceTag"));
-        if (!tag || !marker_tag || std::wstring_view{*tag->GetPropertyValueInContainer(exit)} != STR("Obsv_Etr") ||
-            marker_tag->GetPropertyValueInContainer(marker).ToString() != STR("Obsv_Etr"))
-            return "zone_fixture_stock_entrance_mismatch";
+        auto* marker_tag = field<U::FStrProperty>(marker, STR("EntranceTag"));
+        if (!tag || !marker_tag) return "zone_fixture_stock_tag_schema";
+        const auto& exit_entrance = tag->GetPropertyValueInContainer(exit);
+        const auto& spawn_entrance = marker_tag->GetPropertyValueInContainer(marker);
+        if (std::wstring_view{*exit_entrance} != STR("Obsv_Etr")) return "zone_fixture_stock_exit_tag_mismatch";
+        if (std::wstring_view{*spawn_entrance} != STR("Obsv_Etr")) return "zone_fixture_stock_spawn_tag_mismatch";
         auto* box = object_field(exit, STR("Box"));
         auto* arrow = object_field(marker, STR("Arrow"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != exit ||
@@ -123,7 +125,7 @@ namespace
         const auto forward = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
         const auto right = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetRightVector"));
         if (!center || !anchor || !extent || !forward || !right ||
-            (*extent)[0] < 50 || (*extent)[1] < 50 || (*extent)[2] < 35 || (*extent)[2] > 50000)
+            (*extent)[0] < 1 || (*extent)[1] < 1 || (*extent)[2] < 35 || (*extent)[2] > 50000)
             return "zone_fixture_stock_geometry_unavailable";
         if (zone_fixture_overlap(box, local) != false)
             return "zone_fixture_host_already_overlapping";
@@ -136,7 +138,9 @@ namespace
         const double direction = zone_fixture_side(*anchor, *center, normal) >= 0 ? 1 : -1;
         if (depth > 40000 || width > 40000 || std::abs(normal[2]) > .3 || std::abs(tangent[2]) > .3)
             return "zone_fixture_stock_axes_unavailable";
-        const double lateral = std::clamp(zone_fixture_side(*anchor, *center, tangent), -width + 50, width - 50);
+        const double interior = std::max(0., width - 50.);
+        const double approach = std::max(0., width - 25.);
+        const double lateral = std::clamp(zone_fixture_side(*anchor, *center, tangent), -interior, interior);
         const double z = std::clamp((*anchor)[2], (*center)[2] - (*extent)[2] + 30,
                                    (*center)[2] + (*extent)[2] - 30);
         auto point = [&](double outward, double lane, double height) {
@@ -165,7 +169,7 @@ namespace
         const double preferred = request.action == 2 ? -220. : 0.;
         for (const double offset : {preferred, preferred + 125., preferred - 125.})
         {
-            const auto target = point(depth + 210., std::clamp(lateral + offset, -width + 25, width - 25), z);
+            const auto target = point(depth + 210., std::clamp(lateral + offset, -approach, approach), z);
             if (pawn->K2_TeleportTo(target, facing) && zone_fixture_overlap(box, pawn) == false)
             {
                 force_update(pawn);
