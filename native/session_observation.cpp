@@ -33,7 +33,7 @@ namespace
     constexpr auto net_connection_path = STR("/Script/Engine.NetConnection");
     constexpr std::string_view title = "/Game/Classes/Maps/MainMenu_P";
     constexpr int max_players = 16;
-    constexpr int max_roster_connections = 16;
+    constexpr int max_roster_connections = static_cast<int>(session::host_roster_limit);
 
     struct PhaseOwner
     {
@@ -702,4 +702,29 @@ session::HostRosterResult session::observe_host_roster(U::UWorld* world, std::st
         observed.guests.push_back(std::move(row));
     }
     return {std::move(observed), {}};
+}
+
+std::optional<session::Snapshot> session::read_host_snapshot(const HostRoster& roster)
+{
+    if (!available() || !live(roster.world) || !live(roster.driver) ||
+        roster.guests.size() >= max_players) return {};
+    const auto timeout = connection_timeout(roster.driver);
+    if (!timeout || !std::isfinite(*timeout)) return {};
+    Snapshot snapshot{roster.world, roster.driver, nullptr, roster.controller, roster.map,
+        static_cast<int>(roster.guests.size()), *timeout};
+    snapshot.pawns.reserve(roster.guests.size() + 1);
+    if (!append_pawn(snapshot, roster.pawn, roster.controller, true)) return {};
+    const auto host_save = snapshot.pawns.front().save;
+    const auto host_health = snapshot.pawns.front().health;
+    for (const auto& guest : roster.guests)
+    {
+        if (guest.state == RosterMemberState::ready && !append_pawn(snapshot, guest.pawn, guest.controller, true))
+            return {};
+    }
+    finish_roster(snapshot.pawns);
+    // Stock gives a newly joined pawn the host save. Its personal state stays
+    // absent until detach, while the independently qualified host keeps its own view.
+    snapshot.pawns.front().save = host_save;
+    snapshot.pawns.front().health = host_health;
+    return snapshot;
 }

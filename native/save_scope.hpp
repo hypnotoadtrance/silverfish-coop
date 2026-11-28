@@ -113,6 +113,24 @@ namespace silverfish::native_save_scope
     HostCaptureResult capture_ordinary_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
         RC::Unreal::AActor* expected_pawn, const RC::Unreal::UObject* expected_save, std::string_view id,
         std::string_view generation, std::string_view expected_map);
+    struct DetachedGuestCapture
+    {
+        std::int32_t backpack{}, equipment{};
+        double health{};
+    };
+    struct DetachedGuestCaptureResult
+    {
+        std::optional<DetachedGuestCapture> capture;
+        std::string_view reason;
+        bool wrote{};
+    };
+    // The caller owns the authenticated guest association and its reference.
+    GuestGenerationResult prepare_detached_guest_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        RC::Unreal::AActor* host_pawn, RC::Unreal::UObject* stock, std::string_view id, std::string_view generation);
+    DetachedGuestCaptureResult capture_detached_guest_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        RC::Unreal::AActor* host_pawn, RC::Unreal::UObject* stock, RC::Unreal::UObject* detached, std::string_view id,
+        std::string_view generation);
+    bool reference_detached_guest_save(RC::Unreal::UObject* instance, RC::Unreal::UObject* detached, bool keep);
     bool host_resume_installed(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);
     TitleResult rollback_host_resume_at_title(RC::Unreal::UWorld* world, std::string_view id);
     void cleanup_retired_host_resume();

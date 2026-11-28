@@ -5,9 +5,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import party
+from tools.silverfish import native_host_save, party, runtime
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.multi_host import MultiHost
+from tools.silverfish.native_roster import Assignment
 from tools.silverfish.service import PROTOCOL, Client, Host
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -163,6 +164,48 @@ class GuestExpiryTests(unittest.IsolatedAsyncioTestCase):
         members.expire.assert_called_once_with(host.last_game)
         transport.release_guest.assert_awaited_once_with("peer2")
         host.report_guest_runtime_retired.assert_called_once_with("peer2")
+
+
+class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authentic_assignment_and_verified_generation_use_stock_bind(self):
+        host = object.__new__(Host)
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True}
+        host.persist_native_guest, host.native_profile = True, object()
+        host.pending_guest_saves, host.control = {}, Mock()
+        character = "69d4b565-ff2f-4528-a1fc-b18cc2dcef30"
+        pawn, controller, connection = "Player_FP_C Guest", "PlayerControler_FP_C Guest", "IpConnection Guest"
+        binding = Assignment("guest", character, "d1", "c1", connection, controller, pawn)
+        generation = "SFCoop_" + "1" * 32
+        proof = {"state": "restored", "slot": generation, "pawn": pawn}
+        bridge = Mock(command=AsyncMock(return_value={
+            **host.last_game, "native_guest_save_members": {pawn: {"state": "bound", "pawn": pawn}},
+            "native_guest_save_member_frames": {pawn: proof},
+        }))
+        with patch.object(native_host_save, "guest_record", return_value={"slot": generation}) as verified:
+            await host.bind_guest_save(bridge, pawn, character, {"native_guest_save": {"slot": generation}},
+                                       "123", binding=binding, role="guest")
+        verified.assert_called_once_with(host.native_profile, {"slot": generation}, character)
+        bridge.command.assert_awaited_once_with("native-guest-bind-exact", pawn, controller, connection,
+                                               character, "123", generation, timeout=7)
+        host.control.event.assert_called_once_with("native_guest_save_restored", character_id=character, role="guest", **proof)
+        with self.assertRaisesRegex(RuntimeError, "custom guest profile"):
+            await host.bind_guest_save(bridge, pawn, character, {"creator_profile": "custom"}, "-", binding=binding)
+        self.assertEqual(bridge.command.await_count, 1)
+
+    def test_stock_pawn_departure_queues_only_the_last_exact_private_save(self):
+        host = object.__new__(Host)
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True}
+        host.pending_guest_saves = {}
+        prior = "Player_FP_C Guest", {"map": OBSERVATORY, "health": 123}
+        host.resident_guest_states = {"character": prior}
+        host.queue_resident_guest_departure("character", "Player_FP_C Other")
+        self.assertEqual(host.pending_guest_saves, {})
+        host.queue_resident_guest_departure("character", prior[0])
+        self.assertEqual(host.pending_guest_saves, {"character": prior})
+        newer = "Player_FP_C Returned", {"map": OBSERVATORY, "health": 124}
+        host.pending_guest_saves["character"] = newer
+        host.queue_resident_guest_departure("character", prior[0])
+        self.assertEqual(host.pending_guest_saves, {"character": newer})
 
 
 class GuestInputIdentityTests(unittest.IsolatedAsyncioTestCase):

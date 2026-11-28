@@ -35,6 +35,7 @@ namespace silverfish::native_host_resume
         std::string map;
         std::uint16_t port{};
         std::optional<session_observation::Snapshot> connection;
+        std::optional<session_observation::HostRoster> roster;
         std::optional<native_save_scope::HostPreparation> restored;
         std::string_view diagnostic;
         std::string_view creator_working_slot;

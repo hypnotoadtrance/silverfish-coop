@@ -5,8 +5,9 @@ import contextlib
 import math
 import time
 
-from . import link, native_host_save, party
+from . import link, party
 from .party_members import PartyMemberError, PartyMembers
+from .runtime import NATIVE_RESIDENT_HOST_STATUS
 from .service import Host, POSITION_MAX_AGE, PROTOCOL, _pawn, guest_arrival_positions
 from .travel import SLATE
 
@@ -100,6 +101,8 @@ class MultiHost(Host):
         intentional = self.consume_guest_leave(guest_id)
         member = self.members.disconnect(guest_id, intentional=intentional)
         if member and not intentional:
+            if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and member.binding:
+                self.queue_resident_guest_departure(member.character_id, member.binding.pawn)
             self.control.event("guest_link_lost", guest_id=guest_id, grace_seconds=self.members.grace_seconds)
 
     def authenticated_guest(self, guest_id: str) -> tuple[str, str] | None:
@@ -368,36 +371,13 @@ class MultiHost(Host):
 
     async def _attach_member(self, bridge, member, observation) -> None:
         binding = observation.binding
-        saved = member.restore
-        health = saved.get("health")
-        request = (binding.pawn, binding.controller, binding.connection, member.character_id,
-                   str(health) if type(health) in (int, float) and math.isfinite(health) else "-")
-        if frame := saved.get("native_guest_save"):
-            generation = native_host_save.guest_record(self.native_profile, frame, member.character_id)
-            request += (generation["slot"],)
-        elif appearance := saved.get("creator_appearance"):
-            request += ("-", *appearance.split("|"))
-            if profile := saved.get("creator_profile"):
-                name = self.store.character_names({member.character_id})[member.character_id]
-                request += (profile, name)
-        snapshot = await bridge.command("native-guest-bind-exact", *request, timeout=7)
-        scope = snapshot.get("native_guest_save_members", {}).get(binding.pawn, {})
-        if scope.get("state") != "bound" or scope.get("pawn") != binding.pawn:
-            raise RuntimeError("The game did not detach the exact authenticated guest save")
-        if member.character_id in self.pending_guest_saves:
-            if snapshot.get("native_guest_save_rebound", {}).get(member.character_id) != binding.pawn:
-                raise RuntimeError("The game did not rebind the retained guest inventory")
-            self.last_game = snapshot
-            self.queue_guest_save(member.character_id, binding.pawn)
-        elif frame:
-            proof = snapshot.get("native_guest_save_member_frames", {}).get(binding.pawn, {})
-            if (proof.get("state") != "restored" or proof.get("slot") != frame["slot"]
-                    or proof.get("pawn") != binding.pawn):
-                raise RuntimeError("The game did not restore the authenticated guest save generation")
-            self.control.event("native_guest_save_restored", character_id=member.character_id, role=member.role, **proof)
-        self.last_game, self.last_seen = snapshot, time.monotonic()
-        snapshot = await self._place_member(bridge, member, observation, near_host=member.spawn_near_host)
-        self.last_game, self.last_seen = snapshot, time.monotonic()
+        health = member.restore.get("health")
+        await self.bind_guest_save(bridge, binding.pawn, member.character_id, member.restore,
+                                   str(health) if type(health) in (int, float) and math.isfinite(health) else "-",
+                                   binding=binding, role=member.role)
+        if not self.resident_native_host:
+            snapshot = await self._place_member(bridge, member, observation, near_host=member.spawn_near_host)
+            self.last_game, self.last_seen = snapshot, time.monotonic()
         self.members.mark_ready(member.guest_id, binding)
         party.add_player(self.party, member.character_id)
         self.control.event("guest_pawn_ready", character_id=member.character_id, role=member.role, pawn=binding.pawn)
@@ -418,7 +398,10 @@ class MultiHost(Host):
         elif result.reason == "known_connection_missing":
             for member in self.members.members:
                 if member.binding:
+                    pawn = member.binding.pawn
                     departed = self.members.forget_departed(member.guest_id, self.last_game)
+                    if self.resident_native_host and departed.state == "released":
+                        self.queue_resident_guest_departure(member.character_id, pawn)
                     if departed.state == "released" and member.disconnected_at is None:
                         member.spawn_near_host = True
                         if member.guest_id not in self.returning_guests:
@@ -436,7 +419,7 @@ class MultiHost(Host):
             if observation and not member.ready and member.disconnected_at is None:
                 try:
                     await self._attach_member(bridge, member, observation)
-                except (RuntimeError, TimeoutError) as error:
+                except (OSError, RuntimeError, ValueError) as error:
                     self.control.event("native_guest_attachment_failed", character_id=member.character_id,
                                        reason=str(error)[:256])
                     # Abort only the joining peer. Leave retirement to the native

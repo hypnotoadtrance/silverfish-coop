@@ -1087,6 +1087,34 @@ namespace
             (written.nFileSizeHigh || written.nFileSizeLow);
     }
 
+    struct DetachedGuestHost
+    {
+        LocalPawn binding;
+        std::shared_ptr<const Route> route;
+    };
+
+    std::optional<DetachedGuestHost> detached_guest_host(U::UWorld* world, U::UObject* controller, U::AActor* pawn,
+        const U::UObject* expected_stock, std::string_view id)
+    {
+        if (!U::IsInGameThreadRaw() || !scope_id(id) || !world || !controller || !pawn || !expected_stock)
+            return {};
+        const auto binding = current_local_pawn(world, true);
+        if (!binding || binding->controller != controller || binding->pawn != pawn) return {};
+        auto* stock = binding->fields.current_save();
+        if (!live(stock) || stock != expected_stock || stock->GetClassPrivate() != binding->fields.save_class ||
+            binding->current_save() != stock) return {};
+        auto route = capture_route(id, binding->fields.instance, stock, CaptureOwner::resident_host);
+        if (!route) return {};
+        return DetachedGuestHost{*binding, std::move(route)};
+    }
+
+    bool detached_guest_object(U::UObject* save, U::UClass* expected)
+    {
+        if (!live(save) || !expected || save->GetClassPrivate() != expected) return false;
+        auto* outer = save->GetOuterPrivate();
+        return live(outer) && outer->GetPathName() == STR("/Engine/Transient");
+    }
+
     bool delete_creator_slot(const std::shared_ptr<const Route>& route, const std::wstring& slot)
     {
         struct DeleteArguments { U::FString slot; std::int32_t user{}; std::uint8_t success{}; };
@@ -1979,6 +2007,101 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
         return {{}, "host_save_capture_inventory_readback", true};
     return {scope::HostCapture{std::string{generation}, std::string{expected_map}, RC::to_string(expected_pawn->GetFullName()),
         summary->seed, summary->backpack, summary->equipment, stock_eather_field(instance).read(instance)}, {}, true};
+}
+
+scope::GuestGenerationResult scope::prepare_detached_guest_generation(U::UWorld* world, U::UObject* controller,
+    U::AActor* host_pawn, U::UObject* stock, std::string_view id, std::string_view generation)
+{
+    const auto owner = detached_guest_host(world, controller, host_pawn, stock, id);
+    if (!owner || (!generation.empty() && !generation_slot(generation)))
+        return {nullptr, "host_guest_save_prepare_scope"};
+    auto* type = owner->binding.fields.save_class;
+    std::string_view reason;
+    U::UObject* loaded{};
+    if (generation.empty())
+        loaded = create_guest_save(type, reason);
+    else
+    {
+        const auto name = RC::to_wstring(generation);
+        if (!regular_save_file(attribute_path(owner->route->directory + name + L".sav")))
+            return {nullptr, "host_guest_save_prepare_file"};
+        const auto call = stock_loader(reason);
+        if (!call) return {nullptr, reason};
+        const auto slot = owner->route->prefix + name;
+        const ExplicitGenerationSlot permit{slot};
+        loaded = call->read(slot);
+    }
+    const auto current = detached_guest_host(world, controller, host_pawn, stock, id);
+    if (!current || current->route != owner->route || current->binding.fields.instance != owner->binding.fields.instance)
+        return {nullptr, "host_guest_save_prepare_owner_changed"};
+    if (loaded == stock || !detached_guest_object(loaded, type))
+        return {nullptr, reason.empty() ? "host_guest_save_prepare_readback" : reason};
+    return {loaded, {}};
+}
+
+bool scope::reference_detached_guest_save(U::UObject* instance, U::UObject* detached, bool keep)
+{
+    if (!U::IsInGameThreadRaw()) return false;
+    if (!live(instance) || !live(detached)) return !keep;
+    static U::FWeakObjectPtr instance_type;
+    auto* expected_instance = loaded_class(instance_type, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C"));
+    auto* slot = field<U::FObjectProperty>(instance, STR("SaveSlot_Ref"));
+    if (instance->GetClassPrivate() != expected_instance || !slot || !detached_guest_object(detached, slot->GetPropertyClass().Get()) ||
+        slot->GetObjectPropertyValue(slot->ContainerPtrToValuePtr<void>(instance)) == detached) return false;
+    return reference_save(instance, detached, keep);
+}
+
+scope::DetachedGuestCaptureResult scope::capture_detached_guest_generation(U::UWorld* world, U::UObject* controller,
+    U::AActor* host_pawn, U::UObject* stock, U::UObject* detached, std::string_view id, std::string_view generation)
+{
+    const auto owner = detached_guest_host(world, controller, host_pawn, stock, id);
+    if (!owner || !generation_slot(generation) || detached == stock ||
+        !detached_guest_object(detached, owner->binding.fields.save_class))
+        return {{}, "host_guest_save_capture_scope"};
+    auto* health = field<U::FDoubleProperty>(detached, STR("PlayerHealth"));
+    auto* equipment = field<U::FArrayProperty>(detached, STR("PlayerEquipment"));
+    auto* backpack = field<U::FArrayProperty>(detached, STR("PlayerBackpack"));
+    const std::array<U::FProperty*, 5> fields{health, equipment,
+        field<U::FStructProperty>(detached, STR("PlayerArmor")), field<U::FStructProperty>(detached, STR("PlayerHelmet")),
+        field<U::FIntProperty>(detached, STR("PlayerEquipIndex"))};
+    if (!backpack || std::ranges::find(fields, nullptr) != fields.end()) return {{}, "host_guest_save_capture_schema"};
+    const auto hit_points = health->GetPropertyValueInContainer(detached);
+    U::FScriptArrayHelper bag(backpack, backpack->ContainerPtrToValuePtr<void>(detached));
+    U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(detached));
+    const DetachedGuestCapture summary{bag.Num(), slots.Num(), hit_points};
+    if (!std::isfinite(hit_points) || summary.backpack < 0 || summary.backpack > 4096 ||
+        summary.equipment < 0 || summary.equipment > 4096)
+        return {{}, "host_guest_save_capture_values"};
+    const auto directory = attribute_path(owner->route->directory.substr(0, owner->route->directory.size() - 1));
+    const auto folder = GetFileAttributesW(directory.c_str());
+    if (folder == INVALID_FILE_ATTRIBUTES || !(folder & FILE_ATTRIBUTE_DIRECTORY) || (folder & FILE_ATTRIBUTE_REPARSE_POINT))
+        return {{}, "host_guest_save_capture_directory"};
+    const auto name = RC::to_wstring(generation);
+    const auto file = attribute_path(owner->route->directory + name + L".sav");
+    if (const auto error = generation_path_problem(file); !error.empty()) return {{}, error};
+    std::string_view reason;
+    const auto calls = stock_capture_calls(reason);
+    if (!calls) return {{}, reason};
+    const U::FWeakObjectPtr source{detached};
+    const auto owns = [&] {
+        if (source.Get() != detached) return false;
+        const auto current = detached_guest_host(world, controller, host_pawn, stock, id);
+        return current && current->route == owner->route && current->binding.fields.instance == owner->binding.fields.instance;
+    };
+    if (!owns()) return {{}, "host_guest_save_capture_owner_changed"};
+
+    const auto slot = owner->route->prefix + name;
+    const ExplicitGenerationSlot permit{slot};
+    if (!calls->write(detached, slot)) return {{}, "host_guest_save_capture_serialization", true};
+    if (!regular_save_file(file) || !owns()) return {{}, "host_guest_save_capture_private_file", true};
+    auto* loaded = calls->load.read(slot);
+    if (loaded == stock || loaded == detached || !detached_guest_object(loaded, owner->binding.fields.save_class) || !owns())
+        return {{}, "host_guest_save_capture_readback", true};
+    if (health->GetPropertyValueInContainer(detached) != hit_points ||
+        std::ranges::any_of(fields, [&](auto* property) { return !property->Identical_InContainer(detached, loaded); }) ||
+        !inventory_census::verify_stash_snapshot(detached, loaded))
+        return {{}, "host_guest_save_capture_inventory_readback", true};
+    return {summary, {}, true};
 }
 
 static int lua_capture_host_generation(const Lua& lua)

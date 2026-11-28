@@ -66,7 +66,7 @@ from . import native_prototype_drill
 from . import native_dead_drop, native_savlo_locker, native_subway_valve
 from .travel import (AUTHORED_EXITS, AUTHORED_MAPS, BLACK_OCEAN, BOROUGH, CISTERN, CROSSROADS, DEAD_BRIDGE, GOLD_NEXUS,
                      NOTHING, OBSERVATORY, PLAYTEST_MAPS, SLATE, travel_decision)
-from .runtime import (Bridge, MAP, MENU, NATIVE_RESIDENT_GUEST_STATUS, WORLD_WEATHER_FIELDS, game_environment, launch, native_death_backend, qualified_authored_routes, read_json, spare_udp_port, staged_build,
+from .runtime import (Bridge, MAP, MENU, NATIVE_RESIDENT_GUEST_STATUS, NATIVE_RESIDENT_HOST_STATUS, WORLD_WEATHER_FIELDS, game_environment, launch, native_death_backend, qualified_authored_routes, read_json, spare_udp_port, staged_build,
                       split_crate_input_outcomes, staged_guest_controls,
                       staged_script, stop_game, verify_loopback_socket, write_json, write_text)
 from .udp_ownership import owns_udp_port
@@ -369,6 +369,7 @@ class Host:
         # None means clean. Pending host changes record whether they need typed readback.
         self.pending_host_save: bool | None = None
         self.pending_guest_saves: dict[str, tuple[str, dict]] = {}
+        self.resident_guest_states: dict[str, tuple[str, dict]] = {}
         self.matrix_supported = matrix_supported
         self.world_flush_supported = world_flush_supported
         self.native_guest_health = None
@@ -585,6 +586,8 @@ class Host:
             self.guest["disconnected"] = time.monotonic() - DEFAULT_RECONNECT_GRACE
             self.expired_characters.add(self.guest["character_id"])
             return
+        if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and self.guest_pawn:
+            self.queue_resident_guest_departure(self.guest["character_id"], self.guest_pawn)
         self.guest["disconnected"] = time.monotonic()
         self.store.disconnect(self.guest["lease_id"])
         with contextlib.suppress(OSError):
@@ -755,6 +758,22 @@ class Host:
                 self.pending_guest_saves[character] = (pawn, _pawn(game, alias))
                 return
         raise RuntimeError("The retained guest did not report its character state")
+
+    def remember_resident_guest_states(self) -> None:
+        game = self.last_game
+        for character, owner in self.native_recipients().items():
+            pawn, alias = owner["pawn"], owner["alias"]
+            if game.get("pawns", {}).get(alias, {}).get("name") == pawn:
+                self.resident_guest_states[character] = (pawn, _pawn(game, alias))
+        for character in self.resident_guest_states.keys() - self.guest_lease_ids().keys():
+            self.resident_guest_states.pop(character)
+
+    def queue_resident_guest_departure(self, character: str, pawn: str) -> None:
+        # Binding pins the exact detached object in C++. A stock pawn can
+        # disappear before the worker can issue a live retain command.
+        retained = self.resident_guest_states.get(character)
+        if retained and retained[0] == pawn and retained[1]["map"] == self.last_game.get("map"):
+            self.pending_guest_saves.setdefault(character, retained)
 
     async def capture_retained_guest_save(self, bridge: Bridge, character: str, source: str) -> dict:
         pawn, state = self.pending_guest_saves[character]
@@ -2375,6 +2394,8 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
+        if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and action != native_guest_inventory.ACTION:
+            return {"ok": False, "error": "native_host_action_unavailable"}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
             try:
                 return self.prop_carry.aim(self.prop_carry_bridge, character, request["target"])
@@ -2411,6 +2432,8 @@ class Host:
         await self.store.wait_for_checkpoint()
         if self.stopping:
             return {"ok": False, "error": "host_stopping"}
+        if self.resident_native_host and ({"appearance", "profile"} & request.keys()):
+            return {"ok": False, "error": "native_host_custom_guest_profile_unavailable"}
         try:
             created = self.store.create_linked_character(guest_id, request["name"], request["operation_id"],
                                                          appearance=request.get("appearance"), profile=request.get("profile"))
@@ -2455,6 +2478,10 @@ class Host:
         prior = self.prepared_guest_leaves.get(guest_id)
         return bool(guest_id in self.confirmed_guest_leaves or prior and prior.epoch == self.zone_epoch
                     and prior.expires > time.monotonic())
+
+    @property
+    def resident_native_host(self) -> bool:
+        return self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True
 
     async def service_guest_native_batch(self, bridge: Bridge) -> None:
         if self.stopping or self.native_checkpoint_unsafe or self.native_requests.empty():
@@ -2965,6 +2992,8 @@ class Host:
         return address
 
     def guest_features(self) -> dict:
+        if self.resident_native_host:
+            return {"native_zones": self.native_zones, "expanded_zones": self.expanded_zones}
         return {
             "native_zones": self.native_zones, "native_zone_walls": self.native_zone_walls,
             "native_guest_controls": self.native_guest_controls,
@@ -3102,6 +3131,8 @@ class Host:
             await transport.release_guest(guest_id)
         elif (result.reason == "known_connection_missing" and not self.last_game.get("remote_clients")
               and self.enrollment.retire(guest_id, self.last_game).state == "released"):
+            if self.resident_native_host and self.guest_pawn:
+                self.queue_resident_guest_departure(self.guest["character_id"], self.guest_pawn)
             self.guest_pawn = None
             if self.guest["disconnected"] is None:
                 self.enrollment.reserve(guest_id, self.guest["character_id"], self.last_game)
@@ -3121,6 +3152,50 @@ class Host:
             self.stopping = True
             raise RuntimeError("The active co-op host returned to the title")
         self.last_game, self.last_seen = state, time.monotonic()
+
+    async def bind_guest_save(self, bridge: Bridge, pawn: str, character: str, saved: dict,
+                              health: str, *, binding=None, role: str | None = None) -> None:
+        area = self.last_game.get("map")
+        frame = saved.get("native_guest_save")
+        arguments = ()
+        if frame:
+            if not self.persist_native_guest or self.native_profile is None:
+                raise RuntimeError("This guest character requires the staged native save bridge")
+            verified = await asyncio.to_thread(native_host_save.guest_record, self.native_profile, frame, character)
+            arguments = (verified["slot"],)
+        elif self.resident_native_host and (saved.get("creator_appearance") or saved.get("creator_profile")):
+            raise RuntimeError("The native Host cannot yet create a detached save from a custom guest profile")
+        if binding is not None:
+            if (binding.pawn, binding.character_id) != (pawn, character):
+                raise RuntimeError("The authenticated native guest save scope is unavailable")
+            if not frame and (appearance := saved.get("creator_appearance")):
+                arguments = ("-", *appearance.split("|"))
+                if profile := saved.get("creator_profile"):
+                    name = self.store.character_names({character})[character]
+                    arguments += (profile, name)
+            snapshot = await bridge.command("native-guest-bind-exact", pawn, binding.controller,
+                                            binding.connection, character, health, *arguments, timeout=7)
+        elif self.resident_native_host:
+            raise RuntimeError("The native Host requires an authenticated Unreal guest assignment")
+        else:
+            snapshot = await bridge.command("native-guest-bind", pawn, health, *arguments, timeout=7)
+
+        scope = snapshot.get("native_guest_save_members", {}).get(pawn) or snapshot.get("native_guest_save", {})
+        if (scope.get("state"), scope.get("pawn")) != ("bound", pawn):
+            raise RuntimeError("The guest's independent native save could not be verified")
+        if self.resident_native_host and (snapshot.get("state"), snapshot.get("map")) != ("hosting", area):
+            raise RuntimeError("The native guest save receipt belongs to another host visit")
+        if character in self.pending_guest_saves:
+            if snapshot.get("native_guest_save_rebound", {}).get(character) != pawn:
+                raise RuntimeError("The game did not rebind the retained guest inventory")
+            self.queue_guest_save(character, pawn, game=snapshot)
+        elif frame:
+            proof = snapshot.get("native_guest_save_member_frames", {}).get(pawn) or snapshot.get("native_guest_save_frame", {})
+            if (proof.get("state"), proof.get("slot"), proof.get("pawn")) != ("restored", frame["slot"], pawn):
+                raise RuntimeError("The guest's exact persisted stock save generation could not be verified")
+            details = {"role": role} if role else {}
+            self.control.event("native_guest_save_restored", character_id=character, **details, **proof)
+        self.last_game, self.last_seen = snapshot, time.monotonic()
 
     async def observe(self, bridge: Bridge, transport) -> None:
         self.observe_host_frame(bridge.snapshot())
@@ -3144,46 +3219,26 @@ class Host:
                 saved_health = self.native_guest_health[2]
             health = "-" if saved_health is None else str(saved_health)
             self.native_pickup.invalidate()
-            frame = self.guest["restore"].get("native_guest_save")
-            arguments = ()
-            if frame:
-                if not self.persist_native_guest or self.native_profile is None:
-                    raise RuntimeError("This guest character requires the staged native save bridge")
-                verified = await asyncio.to_thread(native_host_save.guest_record, self.native_profile, frame,
-                                                   self.guest["character_id"])
-                arguments = (verified["slot"],)
+            binding = None
             if self.exact_guest_binding and self.enrollment:
                 binding = self.enrollment.assignments.get(self.guest["guest_id"])
-                if not binding or binding.pawn != pawn["name"] or binding.character_id != self.guest["character_id"]:
+                if binding is None:
                     raise RuntimeError("The authenticated native guest save scope is unavailable")
-                if not frame and (appearance := self.guest["restore"].get("creator_appearance")):
-                    arguments = ("-", *appearance.split("|"))
-                    if profile := self.guest["restore"].get("creator_profile"):
-                        name = self.store.character_names({binding.character_id})[binding.character_id]
-                        arguments += (profile, name)
-                snapshot = await bridge.command("native-guest-bind-exact", binding.pawn, binding.controller,
-                                                binding.connection, binding.character_id, health, *arguments, timeout=7)
-            else:
-                snapshot = await bridge.command("native-guest-bind", pawn["name"], health, *arguments, timeout=7)
-            if snapshot.get("native_guest_save", {}).get("pawn") != pawn["name"]:
-                raise RuntimeError("The guest's independent native save could not be verified")
-            character = self.guest["character_id"]
-            if character in self.pending_guest_saves:
-                if snapshot.get("native_guest_save_rebound", {}).get(character) != pawn["name"]:
-                    raise RuntimeError("The game did not rebind the retained guest inventory")
-                self.last_game = snapshot
-                self.queue_guest_save(character, pawn["name"])
-            elif frame:
-                proof = snapshot.get("native_guest_save_frame", {})
-                if (proof.get("state") != "restored" or proof.get("slot") != frame["slot"]
-                        or proof.get("pawn") != pawn["name"]):
-                    raise RuntimeError("The guest's exact persisted stock save generation could not be verified")
-                self.control.event("native_guest_save_restored", character_id=self.guest["character_id"], **proof)
-            self.last_game = snapshot
-            self.last_seen = time.monotonic()
+            try:
+                await self.bind_guest_save(bridge, pawn["name"], self.guest["character_id"], self.guest["restore"],
+                                           health, binding=binding)
+            except (OSError, RuntimeError, ValueError) as error:
+                if not self.resident_native_host:
+                    raise
+                self.control.event("native_guest_attachment_failed", character_id=self.guest["character_id"],
+                                   reason=str(error)[:256])
+                await transport.abort_guest_route(self.guest["guest_id"])
+                return
         if pawn and self.guest and pawn["name"] != self.guest_pawn:
             saved = self.guest["restore"]
-            if self.last_game["map"] == SLATE and self.dream_isolated(self.last_game):
+            if self.resident_native_host:
+                restored = None  # The current native lease adopts the stock SpawnPlayer placement.
+            elif self.last_game["map"] == SLATE and self.dream_isolated(self.last_game):
                 restored = await self.place_new_guest(bridge, pawn)
             elif saved.get("map") == self.last_game["map"]:
                 restored = None
@@ -3241,6 +3296,7 @@ class Host:
     async def service_requests(self, bridge: Bridge, transport) -> None:
         if self.native_checkpoint_unsafe:
             self.stopping = True
+        resident_native = self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True
         for path, request in self.control.requests():
             if self.stopping:
                 reason = "native_checkpoint_unsafe" if self.native_checkpoint_unsafe else "host_stopping"
@@ -3248,6 +3304,10 @@ class Host:
                 continue
             action = request.get("action")
             try:
+                if resident_native and action not in {
+                    "invite", "refresh-invite", "leave-session", "checkpoint", "stop",
+                }:
+                    raise ValueError("This action has no native Host worker route")
                 if action == "invite":
                     result = self.invite(request)
                 elif action == "refresh-invite":
@@ -4298,7 +4358,8 @@ class Host:
                     result = {"revision": await self.checkpoint_native(bridge)}
                     self.control.event("checkpoint_saved", revision=result["revision"], command_id=path.stem)
                     if action == "stop":
-                        await native_enemy_loot.observe(self, bridge)
+                        if not resident_native:
+                            await native_enemy_loot.observe(self, bridge)
                         self.stopping = True
                 else:
                     raise ValueError("Action unavailable on the host")
@@ -4490,6 +4551,13 @@ class Host:
 
     async def run(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
         self.relay = transport
+        if self.resident_native_host:
+            try:
+                await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
+            finally:
+                if pause_exit is not None:
+                    pause_exit.close()
+            return
         if self.mindcore_carry:
             self.mindcore_carry.bridge = bridge
         self.prop_carry_bridge = bridge
@@ -4538,6 +4606,32 @@ class Host:
                 pause_exit.close()
             if self.mindcore_carry:
                 self.mindcore_carry.close()
+
+    async def run_resident_host(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
+        async def end_session(_operation):
+            return await self.end_session(bridge, transport)
+
+        while not self.stopping:
+            if bridge.process.poll() is not None:
+                raise RuntimeError(f"Host game exited with code {bridge.process.returncode}")
+            await self.observe(bridge, transport)
+            if pause_exit is not None and not self.stopping:
+                pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
+                can_end = (not (self.transitioning or self.native_checkpoint_unsafe or self.party.get("wipe"))
+                           and self.last_game.get("state") == "hosting" and pawn
+                           and time.monotonic() - self.last_seen <= 1.5)
+                scope = (self.control.generation, self.zone_epoch, pawn) if can_end else None
+                await pause_exit.poll(scope, end_session)
+            if not self.stopping:
+                self.sync_native_health_limits()
+                self.remember_resident_guest_states()
+                if self.guest_inventory_snapshots.transfers:
+                    self.guest_inventory_snapshots.expire()
+                await self.service_guest_native_batch(bridge)
+                await self.service_requests(bridge, transport)
+            self.publish_host_status(transport, bridge)
+            if not self.stopping:
+                await bridge.wait_for_interaction(.25, wake_event=self.native_request_ready)
 
     async def run_session(self, bridge: Bridge, transport, invites, *, pause_exit=None) -> None:
         wire_board = native_wire_board.WireBoardView(bridge, self.control) if self.wire_board_enabled else None
@@ -5034,6 +5128,9 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 or resident_engine.session_directory != directory):
             raise ValueError("The resident title does not own this campaign profile")
         embedded_port = resident_engine.internal_port
+    resident_native = bool(resident_engine is not None and resident_engine.bridge.resident_host_native_status)
+    if resident_native and (stock_creator or start_preset or extraction is not None or friendly_fire):
+        raise ValueError("The native Host worker currently resumes a stock checkpoint with its existing rules")
     if stock_creator and (resident_engine is None or start_preset or start_zone or extraction is not None
                           or not staged_script(work, "native_stock_creator.lua")):
         raise ValueError("Start a new resident campaign to use the stock character creator")
@@ -5130,13 +5227,18 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         save_scope = storage if isinstance(storage, native_host_save.SaveScope) else None
         if resident_engine is not None and save_scope is None:
             raise ValueError("The resident title requires a scoped campaign")
-        persist_guest, native_profile = _host_save_options(work, storage, native_guest, authored)
-        if save_scope and (native_profile is None or not staged_script(work, "native_save_scope.lua")):
+        if resident_native:
+            persist_guest, native_profile = True, save_scope
+        else:
+            persist_guest, native_profile = _host_save_options(work, storage, native_guest, authored)
+        if save_scope and (native_profile is None or not resident_native and not staged_script(work, "native_save_scope.lua")):
             raise ValueError("Restage the co-op save scope bridge to open this campaign")
         if extraction is not None and (old_world.get("map") or not authored or not native_guest or not native_profile
                                        or not staged_script(work, "main.lua", "native-extraction-prepare")):
             raise ValueError("Stock extraction settings require a new authored native campaign with detached guest saves")
         native_record = old_world.get("native_host_save")
+        if resident_native and (save_scope is None or not native_record):
+            raise ValueError("The native Host worker requires an existing scoped stock checkpoint")
         if native_record and native_profile is None:
             raise ValueError("Restage the current mod to restore this campaign's native host save")
         saved_party = party.load_party(old_world.get("party"))
@@ -5149,6 +5251,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         pending = pending_cube(saved_party)
         dream = native_dream.visit(saved_party)
         matrix = native_matrix.pending(saved_party)
+        if resident_native and (pending or dream or matrix):
+            raise ValueError("The native Host worker cannot yet resume a pending scripted transfer")
         matrix_supported = authored and staged_script(work, "native_matrix.lua") and staged_script(work, "native_matrix_eather.lua")
         if matrix and (pending or dream or not matrix_supported or not native_profile or not native_record
                        or entry_map != matrix["source"]):
@@ -5189,16 +5293,16 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                                  runtime_listener=runtime_listener, **game_options)
                 bridge = Bridge(bridge_directory, process)
             ready = await bridge.wait_for(lambda state: state["state"] == "ready")
-            if dynamic_entry and not await native_map_preflight.register(bridge, entry_map):
+            if dynamic_entry and not resident_native and not await native_map_preflight.register(bridge, entry_map):
                 raise ValueError(f"The save's map package is unavailable: {entry_map}")
             if save_scope:
                 if embedded is None:
                     await select_save_scope(bridge, save_scope)
                 else:
                     await embedded.select_save_scope(save_scope)
-            if host_dig_live and not ready.get("native_host_dig_live_capability"):
+            if not resident_native and host_dig_live and not ready.get("native_host_dig_live_capability"):
                 raise RuntimeError("The staged native add-on is missing its live dig bridge")
-            if native_dead_bridge_enemy_loot and ready.get("native_enemy_loot_cqc_version") != 3:
+            if not resident_native and native_dead_bridge_enemy_loot and ready.get("native_enemy_loot_cqc_version") != 3:
                 raise RuntimeError("The staged addon did not expose the exact placed CQC enemy loot bridge")
             extraction_rules = {}
             prepared_preset = None
@@ -5229,7 +5333,9 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                     arguments += (dream["kind"],)
             if runtime_listener or embedded_port is not None:
                 arguments += (f"listener={internal_port}",)
-            if stock_creator:
+            if resident_native:
+                initial_game = await embedded.resume_stock_host(save_scope, native_record)
+            elif stock_creator:
                 initial_game = await _stock_creator_launch(bridge, control, internal_port, save_scope)
                 if initial_game is None:
                     stop_reason = "creator_cancelled"
@@ -5240,7 +5346,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             else:
                 await bridge.command("host", entry_map, *arguments)
                 initial_game = await bridge.wait_for(lambda state: state["state"] == "hosting")
-            if configure_friendly_fire:
+            if configure_friendly_fire and not resident_native:
                 await bridge.command("native-friendly-fire-rule", "1" if friendly_fire else "0")
             if extraction_rules:
                 initial_game = await bridge.wait_for(
@@ -5266,17 +5372,17 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                         or receipt.get("eather_remainder") != native_record.get("eather_remainder")):
                     raise RuntimeError("The host pawn did not adopt the exact saved stock generation")
                 control.event("native_host_save_restored", **receipt)
-            if seed is not None or native_record:
+            if not resident_native and (seed is not None or native_record):
                 initial_game = await bridge.wait_for(
                     lambda game: game.get("native_seed", {}).get("state") in {"verified", "save_only", "changed", "unavailable"},
                     timeout=7,
                 )
                 control.event("native_seed_restored", **initial_game["native_seed"])
-            if resident_engine is not None:
+            if resident_engine is not None and not resident_native:
                 # Pending stock travel may run before the title sees a live host frame.
                 resident_engine.record_initial_host_world(entry_map, initial_game)
             saved = old_world.get("host", {})
-            if saved.get("map") == entry_map:
+            if not resident_native and saved.get("map") == entry_map:
                 try:
                     await bridge.restore("local", saved)
                 except (RuntimeError, TimeoutError):
@@ -5290,7 +5396,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             controller = constructor(store, control, game_build, identity, bind, port, fixtures, death_rules,
                               native_backend=native_backend, native_events=native_events, native_guest=native_guest,
                               native_zones=native_zones, authored_zones=authored, native_zone_walls=native_zone_walls,
-                              native_profile=native_profile, verify_native_roster=staged_script(work, "native_roster.lua"),
+                              native_profile=native_profile,
+                              verify_native_roster=resident_native or staged_script(work, "native_roster.lua"),
                               persist_native_guest=persist_guest, matrix_supported=matrix_supported,
                               world_flush_supported=bool(authored and native_profile and staged_script(work, "native_world_flush.lua")),
                               expanded_zones=expanded_zones,
@@ -5306,7 +5413,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                               native_guest_controls=native_guest_controls, guest_held_fire=guest_held_fire,
                               native_dead_bridge_enemy_loot=native_dead_bridge_enemy_loot, host_dig_live=host_dig_live,
                               host_dig_live_fixture=host_dig_live_fixture,
-                              exact_guest_binding=persist_guest and staged_script(work, "guest_save.lua", "native-guest-bind-exact"),
+                              exact_guest_binding=resident_native or (
+                                  persist_guest and staged_script(work, "guest_save.lua", "native-guest-bind-exact")),
                               **multi_options)
             controller.internal_port = internal_port
             if dynamic_entry:
@@ -5326,7 +5434,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 revision = await controller.checkpoint_native(bridge)
                 control.event("native_stock_creator_committed", revision=revision, map=entry_map)
             rest = old_world.get("native_rest")
-            if authored and isinstance(rest, dict):
+            if not resident_native and authored and isinstance(rest, dict):
                 qualified_rest = native_blue.saved_rest(rest.get("destination"), rest.get("bed"))
                 if not qualified_rest:
                     raise ValueError("The campaign's saved native rest point is invalid")
@@ -5350,7 +5458,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 await controller.advance_dream(bridge, None)
             elif matrix:
                 await matrix_service.resume(controller, bridge, None, recovery=True)
-            if host_dig_live and controller.last_game.get("map") == CROSSROADS and native_host_dig_live.escrow_frames(controller.party):
+            if (not resident_native and host_dig_live and controller.last_game.get("map") == CROSSROADS
+                    and native_host_dig_live.escrow_frames(controller.party)):
                 if not _set_host_dig_heartbeat(bridge, int(time.time())):
                     raise RuntimeError("The local stock dig lease could not start for escrow recovery")
                 controller.last_game = await bridge.wait_for(

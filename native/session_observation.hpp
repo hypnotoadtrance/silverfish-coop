@@ -76,6 +76,7 @@ namespace silverfish::session_observation
         std::vector<Pawn> pawns;
     };
 
+    inline constexpr std::size_t host_roster_limit = 16;
     enum class RosterMemberState { joining, ready };
 
     // Roster object pointers are borrowed for the synchronous game-thread caller.
@@ -109,4 +110,6 @@ namespace silverfish::session_observation
     HostRosterResult observe_host_roster(RC::Unreal::UWorld* world, std::string_view expected_map,
         RC::Unreal::UObject* expected_controller = nullptr, RC::Unreal::AActor* expected_pawn = nullptr,
         std::optional<int> expected_clients = {});
+    // Read only possessed members in an exact current game-thread roster, retaining its full connection count.
+    std::optional<Snapshot> read_host_snapshot(const HostRoster& roster);
 }

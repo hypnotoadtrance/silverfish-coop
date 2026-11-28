@@ -120,6 +120,10 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
 }
+_NATIVE_HOST_GUEST_SAVE_ACTIONS = {
+    "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
+    "native-guest-save-capture-retained", "native-guest-save-release-retained",
+}
 GUEST_UI_PROJECTION_BYTES = "native_guest_ui_projection_reply_bytes"
 GUEST_UI_MAX_BYTES = 20_000
 GUEST_INVENTORY_BOOTSTRAP_MAX_BYTES = 36 * 1024 * 1024
@@ -4267,7 +4271,8 @@ class Bridge:
     @staticmethod
     def _local_resident_lifecycle_reply(raw: str, fields: tuple[str, ...]) -> dict:
         action = fields[1]
-        owner = "host" if action.startswith(("native-resident-host-", "native-host-save-capture")) else "guest"
+        owner = ("host" if action in _NATIVE_HOST_GUEST_SAVE_ACTIONS
+                 or action.startswith(("native-resident-host-", "native-host-save-capture")) else "guest")
         base = f"native-resident-{owner}"
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
@@ -4363,8 +4368,10 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
-            if (action in _NATIVE_RESIDENT_ACTIONS or action in {"native-host-save-capture", "native-host-save-capture-typed"}
-                    and raw.startswith("native-resident-host-reply\t")):
+            if (action in _NATIVE_RESIDENT_ACTIONS
+                    or ((action in _NATIVE_HOST_GUEST_SAVE_ACTIONS
+                         or action in {"native-host-save-capture", "native-host-save-capture-typed"})
+                        and raw.startswith("native-resident-host-reply\t"))):
                 return self._local_resident_lifecycle_reply(raw, fields)
             if action == "native-guest-reload-input-fixture" and raw.startswith("native-resident-guest-reply\t"):
                 return self._local_resident_lifecycle_reply(raw, fields)

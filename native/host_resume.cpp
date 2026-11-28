@@ -273,15 +273,22 @@ namespace
         }
     }
 
-    std::optional<session::Snapshot> observe_ordinary_host(U::UWorld* world, std::string_view map)
+    struct OrdinaryHostSeat
+    {
+        session::Snapshot connection;
+        session::HostRoster roster;
+    };
+
+    std::optional<OrdinaryHostSeat> observe_ordinary_host(U::UWorld* world, std::string_view map)
     {
         auto* stock = ordinary->save.Get();
         if (!world || !stock || !save::host_resume_installed(world, ordinary->id, stock)) return {};
-        auto observed = session::observe(world, session::Seat::host, map, true);
+        auto census = session::observe_host_roster(world, map);
+        auto observed = census.roster ? session::read_host_snapshot(*census.roster) : std::nullopt;
         if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty()) return {};
         const auto& local = observed->pawns.front();
         if (local.guest_slot != 0 || local.save != stock) return {};
-        return observed;
+        return OrdinaryHostSeat{std::move(*observed), std::move(*census.roster)};
     }
 
     bool current_stock_title(U::UWorld* world, const std::optional<title::Input>& current)
@@ -552,10 +559,13 @@ save::TitleResult resume::capture_ordinary(U::UWorld* world, std::string_view id
     if (ordinary->stage != OrdinaryStage::hosting) return refused("host_save_capture_pawn");
     const auto observed = observe_ordinary_host(world, expected_map);
     if (!observed) return refused("host_save_capture_pawn");
-    if (observed->clients != 0) return refused("host_save_capture_guests");
-    const auto& local = observed->pawns.front();
+    const auto& connection = observed->connection;
+    if (connection.pawns.size() != static_cast<std::size_t>(connection.clients) + 1 ||
+        std::ranges::any_of(connection.pawns, [](const auto& pawn) { return !pawn.save; }))
+        return refused("host_save_capture_guests");
+    const auto& local = connection.pawns.front();
     const auto expected_save = ordinary->save;
-    auto captured = save::capture_ordinary_host_generation(world, observed->controller, local.actor, expected_save.Get(),
+    auto captured = save::capture_ordinary_host_generation(world, connection.controller, local.actor, expected_save.Get(),
         id, generation, expected_map);
     if (!captured.capture) return {false, captured.wrote, captured.reason};
     if (!ordinary || ordinary->stage != OrdinaryStage::hosting || ordinary->id != id ||
@@ -637,6 +647,10 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
     const auto now = Clock::now();
     auto map = session::world_package(world);
     OrdinaryObservation result{session::Phase::opening, ordinary->id, ordinary->generation, std::move(map), ordinary->port};
+    const auto adopt = [&result](OrdinaryHostSeat&& seat) {
+        result.connection = std::move(seat.connection);
+        result.roster = std::move(seat.roster);
+    };
     if (ordinary->stage == OrdinaryStage::opening && ordinary->load_seen && result.map == ordinary->map)
     {
         auto observed = observe_ordinary_host(world, ordinary->map);
@@ -651,13 +665,14 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                 ordinary->restored.emplace(RestoredSummary{arrived->seed, arrived->backpack_count,
                     arrived->equipment_count, arrived->eather_remainder});
                 ordinary->diagnostic = {};
-                result.connection = std::move(observed);
+                adopt(std::move(*observed));
             }
         }
     }
     if (ordinary->stage == OrdinaryStage::hosting)
     {
-        if (!result.connection) result.connection = observe_ordinary_host(world, result.map);
+        if (!result.connection)
+            if (auto observed = observe_ordinary_host(world, result.map)) adopt(std::move(*observed));
         if (result.connection)
         {
             result.phase = session::Phase::hosting;
@@ -682,9 +697,9 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             ordinary->diagnostic = "The native host did not return to title";
             if (!ordinary->load_seen && world == ordinary->source.Get())
             {
-                result.connection = observe_ordinary_host(world, result.map);
-                if (result.connection)
+                if (auto observed = observe_ordinary_host(world, result.map))
                 {
+                    adopt(std::move(*observed));
                     restore_ordinary_hosting(result.map);
                     result.phase = session::Phase::hosting;
                 }

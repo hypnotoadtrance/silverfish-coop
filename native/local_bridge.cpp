@@ -5,6 +5,7 @@
 #include "guest_join.hpp"
 #include "guest_reload_input.hpp"
 #include "guest_reload_view.hpp"
+#include "host_guest_save.hpp"
 #include "local_catalog_ticket.hpp"
 #include "host_resume.hpp"
 #include "save_scope.hpp"
@@ -95,6 +96,11 @@ namespace
     constexpr std::string_view guest_inventory_apply_action = "native-guest-inventory-bootstrap-apply";
     constexpr std::string_view host_capture_action = "native-host-save-capture";
     constexpr std::string_view typed_host_capture_action = "native-host-save-capture-typed";
+    constexpr std::string_view host_guest_bind_action = "native-guest-bind-exact";
+    constexpr std::string_view host_guest_retain_action = "native-guest-save-retain";
+    constexpr std::string_view host_guest_capture_action = "native-guest-save-capture";
+    constexpr std::string_view host_guest_capture_retained_action = "native-guest-save-capture-retained";
+    constexpr std::string_view host_guest_release_retained_action = "native-guest-save-release-retained";
 
     enum class State { idle, queued, taken, running, replied, too_large };
     enum class NativeCommand
@@ -104,7 +110,8 @@ namespace
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
-        resident_host_creator_open, resident_host_creator_fixture, resident_host_capture
+        resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
+        host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
     };
     constexpr std::array resident_guest_actions{
         std::pair{"native-resident-guest-select", NativeCommand::resident_guest_select},
@@ -119,6 +126,13 @@ namespace
         std::pair{"native-resident-host-release", NativeCommand::resident_host_release},
         std::pair{"native-resident-host-creator-open", NativeCommand::resident_host_creator_open},
         std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture}
+    };
+    constexpr std::array host_guest_actions{
+        std::pair{host_guest_bind_action, NativeCommand::host_guest_bind},
+        std::pair{host_guest_retain_action, NativeCommand::host_guest_retain},
+        std::pair{host_guest_capture_action, NativeCommand::host_guest_capture},
+        std::pair{host_guest_capture_retained_action, NativeCommand::host_guest_capture_retained},
+        std::pair{host_guest_release_retained_action, NativeCommand::host_guest_release_retained}
     };
     enum class ResidentOwner { none, guest, host };
     struct ResidentGuestEvent
@@ -250,8 +264,13 @@ namespace
         if (owner == ResidentOwner::guest && action == guest_clock_fixture_action) return NativeCommand::clock_fixture;
         if (owner == ResidentOwner::guest && action == guest_reload_fixture_action) return NativeCommand::reload_fixture;
         if (action == guest_health_action) return NativeCommand::health;
-        if (owner == ResidentOwner::host && (action == host_capture_action || action == typed_host_capture_action))
-            return NativeCommand::resident_host_capture;
+        if (owner == ResidentOwner::host)
+        {
+            if (action == host_capture_action || action == typed_host_capture_action)
+                return NativeCommand::resident_host_capture;
+            for (const auto& [name, command] : host_guest_actions)
+                if (action == name) return command;
+        }
         for (const auto& [name, command] : resident_guest_actions)
             if (action == name) return command;
         for (const auto& [name, command] : resident_host_actions)
@@ -262,6 +281,11 @@ namespace
     bool resident_guest_command(NativeCommand action)
     {
         return std::ranges::any_of(resident_guest_actions, [action](const auto& entry) { return entry.second == action; });
+    }
+
+    bool host_guest_command(NativeCommand action)
+    {
+        return std::ranges::any_of(host_guest_actions, [action](const auto& entry) { return entry.second == action; });
     }
 
 
@@ -1768,6 +1792,48 @@ namespace
         frame.append(sample.rows);
     }
 
+    void append_ordinary_host_roster(std::string& frame, const observation::HostRoster& roster)
+    {
+        struct Peer
+        {
+            RC::Unreal::FWeakObjectPtr connection;
+            std::uint64_t id{};
+        };
+        static RC::Unreal::FWeakObjectPtr world, driver;
+        static std::uint64_t driver_id{}, next_peer{};
+        static std::array<Peer, observation::host_roster_limit> peers;
+        if (world.Get() != roster.world || driver.Get() != roster.driver)
+        {
+            world = roster.world;
+            driver = roster.driver;
+            peers = {};
+            ++driver_id;
+        }
+
+        frame.append("native-roster-state\tqualified\td").append(std::to_string(driver_id)).push_back('\t');
+        frame.append(std::to_string(roster.guests.size())).append("\t\n");
+        std::array<Peer, observation::host_roster_limit> current{};
+        std::size_t index{};
+        for (const auto& guest : roster.guests)
+        {
+            const auto prior = std::ranges::find_if(peers, [&guest](const auto& entry) {
+                return entry.connection.Get() == guest.connection;
+            });
+            const auto id = prior != peers.end() ? prior->id : ++next_peer;
+            current[index++] = {guest.connection, id};
+            frame.append(guest.state == observation::RosterMemberState::ready
+                ? "native-roster\tready\tc" : "native-roster\tjoining\tc");
+            frame.append(std::to_string(id)).push_back('\t');
+            append_status_field(frame, guest.connection_name);
+            frame.push_back('\t');
+            append_status_field(frame, guest.controller_name.empty() ? "-" : guest.controller_name);
+            frame.push_back('\t');
+            append_status_field(frame, guest.pawn_name.empty() ? "-" : guest.pawn_name);
+            frame.push_back('\n');
+        }
+        peers = current;
+    }
+
     bool tick_native_resident_host(RC::Unreal::UEngine* engine,
                                    std::shared_ptr<const std::string>* reply_frame = nullptr)
     {
@@ -1823,7 +1889,8 @@ namespace
                     host::return_ordinary(world, current, scope);
                     return true;
                 }
-                if (!host::finish_ordinary(*current, scope).accepted) return true;
+                if (!silverfish::native_host_guest_save::close_scope(*current, scope).accepted ||
+                    !host::finish_ordinary(*current, scope).accepted) return true;
                 observation.reset();
             }
             else if (!scope.empty())
@@ -1878,6 +1945,13 @@ namespace
         {
             const auto& connection = *observation->connection;
             append_native_pawn_rows(frame, connection);
+            if (observation->roster)
+            {
+                append_ordinary_host_roster(frame, *observation->roster);
+                frame.append("native-paired-save-capture\t1\n");
+                frame.append(silverfish::native_host_guest_save::status_rows(
+                    *observation->roster, connection.pawns.front().save, scope));
+            }
             if (!observation->creator_working_slot.empty())
             {
                 frame.append("native-stock-creator\tverified\t").append(observation->map).push_back('\t');
@@ -2098,6 +2172,85 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(receipt)));
     }
 
+    silverfish::native_save_scope::TitleResult run_resident_host_guest(NativeCommand action, const NativeFields& fields,
+        RC::Unreal::UWorld* world, const silverfish::native_host_resume::OrdinaryObservation& observation)
+    {
+        namespace guests = silverfish::native_host_guest_save;
+        namespace save = silverfish::native_save_scope;
+        const auto refuse = [](std::string_view message) { return save::TitleResult{false, false, message}; };
+        if (!observation.roster || !observation.connection ||
+            observation.phase != silverfish::session_observation::Phase::hosting) return refuse("host_guest_scope_unavailable");
+        const auto& roster = *observation.roster;
+        auto* stock = observation.connection->pawns.front().save;
+        const auto scope = observation.scope;
+        const auto& value = fields.values;
+
+        if (action == NativeCommand::host_guest_bind && (fields.count == 7 || fields.count == 8))
+        {
+            std::optional<double> health;
+            if (value[6] != "-")
+            {
+                double amount{};
+                const auto* end = value[6].data() + value[6].size();
+                const auto parsed = std::from_chars(value[6].data(), end, amount);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(amount))
+                    return refuse("The saved guest health did not match");
+                health = amount;
+            }
+            const auto generation = fields.count == 8 && value[7] != "-" ? value[7] : std::string_view{};
+            if (!generation.empty() && !stock_generation(generation)) return refuse("The guest generation did not match");
+            const auto bound = guests::bind(roster, stock,
+                {scope, value[5], value[2], value[3], value[4], generation, health});
+            return bound.save ? save::TitleResult{true, true, "native guest save bound"} : refuse(bound.reason);
+        }
+        if (action == NativeCommand::host_guest_retain && fields.count == 4)
+            return guests::retain(roster, stock, scope, value[3], value[2]);
+        if (action == NativeCommand::host_guest_capture && fields.count == 4 && stock_generation(value[3]))
+            return guests::capture(roster, stock, scope, {}, value[2], value[3]);
+        if (action == NativeCommand::host_guest_capture_retained && fields.count == 4 && stock_generation(value[3]))
+            return guests::capture(roster, stock, scope, value[2], {}, value[3]);
+        if (action == NativeCommand::host_guest_release_retained && fields.count >= 4 &&
+            fields.count <= 10 && fields.count % 2 == 0)
+        {
+            for (std::size_t index = 2; index < fields.count; index += 2)
+                if (!stock_generation(value[index + 1])) return refuse("The retained guest generation did not match");
+            bool changed{};
+            for (std::size_t index = 2; index < fields.count; index += 2)
+            {
+                const auto released = guests::release_retained(roster, stock, scope, value[index], value[index + 1]);
+                changed |= released.mutated;
+                if (!released.accepted) return {false, changed, released.message};
+            }
+            return {true, changed, "retained guest saves released"};
+        }
+        if (action == NativeCommand::resident_host_capture && stock_generation(value[2]))
+        {
+            const auto paired = fields.count > 3;
+            if (paired && (fields.count < 6 || fields.count % 2 != 0 || value[3] != "-" ||
+                (fields.count - 4) / 2 != roster.guests.size()))
+                return refuse("host_save_capture_guest_plan");
+            if (!paired && !roster.guests.empty()) return refuse("host_save_capture_guest_plan");
+            for (std::size_t index = 4; index < fields.count; index += 2)
+            {
+                if (!stock_generation(value[index + 1]) || value[index + 1] == value[2] ||
+                    std::ranges::none_of(roster.guests, [&](const auto& guest) { return guest.pawn_name == value[index]; }))
+                    return refuse("host_save_capture_guest_plan");
+                for (std::size_t prior = 4; prior < index; prior += 2)
+                    if (value[index] == value[prior] || value[index + 1] == value[prior + 1])
+                        return refuse("host_save_capture_guest_plan");
+            }
+            const auto saved = silverfish::native_host_resume::capture_ordinary(world, scope, value[2], roster.map);
+            if (!saved.accepted) return saved;
+            for (std::size_t index = 4; index < fields.count; index += 2)
+            {
+                const auto guest_saved = guests::capture(roster, stock, scope, {}, value[index], value[index + 1]);
+                if (!guest_saved.accepted) return {false, true, guest_saved.message};
+            }
+            return saved;
+        }
+        return refuse("The native host guest command arguments did not match");
+    }
+
     silverfish::native_save_scope::TitleResult run_resident_host(NativeCommand action,
         const NativeFields& fields, RC::Unreal::UEngine* engine)
     {
@@ -2107,13 +2260,12 @@ namespace
         namespace creator = silverfish::native_stock_creator;
         const auto reject = [](std::string_view message) { return save::TitleResult{false, false, message}; };
         const auto& value = fields.values;
-        if (action == NativeCommand::resident_host_capture)
+        if (action == NativeCommand::resident_host_capture || host_guest_command(action))
         {
-            if (fields.count != 3 || !stock_generation(value[2]))
-                return reject("The ordinary host save needs one new stock generation");
             auto* world = startup::command_world(engine);
-            return host::capture_ordinary(world, save::selected_id(), value[2],
-                                          silverfish::session_observation::world_package(world));
+            const auto observation = host::observe_ordinary(world, std::nullopt);
+            return observation ? run_resident_host_guest(action, fields, world, *observation)
+                               : reject("host_guest_scope_unavailable");
         }
         if (fields.count < 3 || !native_scope_id(value[2])) return reject("The co-op save scope did not match");
         const auto input = startup::command_context(engine);
@@ -2175,7 +2327,11 @@ namespace
                     return save::select_at_title(input->world, scope);
                 break;
             case NativeCommand::resident_host_release:
-                if (host::ordinary_active()) return host::finish_ordinary(*input, scope);
+                if (host::ordinary_active())
+                {
+                    const auto closed = silverfish::native_host_guest_save::close_scope(*input, scope);
+                    return closed.accepted ? host::finish_ordinary(*input, scope) : closed;
+                }
                 if (creator::active())
                 {
                     const auto finished = creator::finish(*input, scope);
@@ -2196,7 +2352,7 @@ namespace
         auto outcome = sequence ? run_resident_host(action, fields, engine)
             : silverfish::native_save_scope::TitleResult{false, false, "The ordinary game status is unavailable"};
         observe_resident_ack(fields.values[0], outcome);
-        if (action == NativeCommand::resident_host_capture)
+        if (action == NativeCommand::resident_host_capture || host_guest_command(action))
         {
             std::shared_ptr<const std::string> frame;
             tick_native_resident_host(engine, &frame);
@@ -3170,7 +3326,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (inventory_ticket != inventory_apply) return 0;
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
                           && !reload_fixture && !reload_project && !inventory_apply) ||
-        (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) && !inventory_capture)) return 0;
+        (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
+            !host_guest_command(native_action) && !inventory_capture)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
