@@ -252,7 +252,11 @@ async def prove_guest_personal_use(shared, fixture, client, identity):
                                             if row.get("event", "").startswith("native_personal_consumable_")), None),
                              "personal use settlement from the native guest worker", timeout=10)
     assert outcome["event"] == "native_personal_consumable_relayed", outcome
-    assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    menu = await fixture.action(20)
+    if menu.startswith(b"stock-inventory\topen\t"):
+        assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    else:
+        assert menu == b"stock-inventory\tclosed\t0", menu
     assert fingerprint(client.bridge.process.profile) == before
     runtime.write_json(shared / "a-stock-use-applied.json", {
         **identity, "guid": guid, "food_before": float(start), "food_after": float(finish),

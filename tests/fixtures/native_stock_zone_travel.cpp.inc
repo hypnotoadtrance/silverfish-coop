@@ -423,13 +423,18 @@ namespace
     std::string stock_use_peaches(const Seat& seat, U::UObject* screen, std::string_view identity)
     {
         using Guid = std::array<std::uint32_t, 4>;
-        auto* save = object_field(seat.pawn.Get(), STR("Save"));
+        auto* pawn = seat.pawn.Get();
+        auto* save = object_field(pawn, STR("Save"));
         auto* manager = object_field(screen, STR("ItemManager"));
         auto* backpack = object_field(screen, STR("BackpackPanel"));
         auto* menu = object_field(manager, STR("ItemContextMenu"));
+        const auto same_owner = [&] {
+            return live(pawn) && live(save) && seat.pawn.Get() == pawn &&
+                object_field(seat.controller.Get(), STR("Pawn")) == pawn &&
+                object_field(pawn, STR("Save")) == save && object_field(seat.instance.Get(), STR("SaveSlot_Ref")) == save;
+        };
         const auto current = [&] {
-            return live(save) && live(manager) && live(menu) && live(backpack) &&
-                object_field(seat.pawn.Get(), STR("Save")) == save &&
+            return same_owner() && live(manager) && live(menu) && live(backpack) &&
                 ObjectArray(seat.controller.Get(), STR("MenuStack")).at(0) == screen;
         };
         if (identity.size() != 32 || !current()) return "stock_personal_use_owner_unavailable";
@@ -497,7 +502,8 @@ namespace
         if (!current() || object_field(menu, STR("Item Card")) != card) return "stock_personal_use_menu_unavailable";
         const auto before = food->GetPropertyValueInContainer(save);
         manager->ProcessEvent(use, nullptr);
-        if (!current()) return "stock_personal_use_owner_changed";
+        // The stock action may close its menus before the invocation returns.
+        if (!same_owner()) return "stock_personal_use_owner_changed";
         return std::format("stock-personal-use\t{}\t{:.6f}\t{:.6f}\t{}", identity, before,
             food->GetPropertyValueInContainer(save), count());
     }
