@@ -1,6 +1,7 @@
 #pragma once
 
 #include "save_scope.hpp"
+#include "session_observation.hpp"
 #include "title_entry.hpp"
 
 #include <cstdint>
@@ -24,4 +25,26 @@ namespace silverfish::native_host_resume
     void close(RC::Unreal::UWorld* world, const std::optional<native_title_entry::Input>& title);
     void abandon();
     std::string status_rows();
+
+    struct OrdinaryObservation
+    {
+        session_observation::Phase phase{session_observation::Phase::opening};
+        std::string_view scope, generation;
+        std::string map;
+        std::uint16_t port{};
+        std::optional<session_observation::Snapshot> connection;
+        std::optional<native_save_scope::HostPreparation> restored;
+        std::string_view diagnostic;
+    };
+
+    bool ordinary_active();
+    native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
+        std::string_view generation, std::string_view map, std::uint16_t port, std::optional<double> carry);
+    bool accept_ordinary_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);
+    // The snapshot and its engine pointers are borrowed for the synchronous game-thread caller.
+    std::optional<OrdinaryObservation> observe_ordinary(RC::Unreal::UWorld* world,
+        const std::optional<native_title_entry::Input>& title);
+    native_save_scope::TitleResult return_ordinary(RC::Unreal::UWorld* world,
+        const std::optional<native_title_entry::Input>& title, std::string_view id);
+    native_save_scope::TitleResult finish_ordinary(const native_title_entry::Input& title, std::string_view id);
 }

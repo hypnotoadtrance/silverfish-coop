@@ -218,11 +218,17 @@ async def select_save_scope(bridge: runtime.Bridge, scope: native_host_save.Save
     if native_host_save.directory(scope) != directory:
         raise ValueError("The private co-op save directory moved")
     resident_guest = getattr(bridge, "resident_guest_lifecycle", False)
-    action = "native-resident-guest-select" if resident_guest else "native-save-scope-select"
+    resident_host = getattr(bridge, "resident_host_native_status", False)
+    if resident_host:
+        action = "native-resident-host-select"
+    elif resident_guest:
+        action = "native-resident-guest-select"
+    else:
+        action = "native-save-scope-select"
     selected = await bridge.command(action, scope.id)
     if selected.get("save_scope") != scope.id:
         raise RuntimeError("The game did not verify the selected co-op save scope")
-    if resident_guest:
+    if resident_guest or resident_host:
         await bridge.wait_for(lambda frame: frame.get("save_scope") == scope.id and frame["sequence"] > selected["sequence"])
 
 
@@ -300,17 +306,17 @@ class EmbeddedEngine:
                 # The native sample sequence is independent of command receipts.
                 bridge_frame = self.bridge.snapshot() if current and command_baseline else None
                 bridge_title = _stock_title(bridge_frame)
-                native_guest_status = (bridge_title is not None
-                                       and bridge_frame.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True)
-                if native_guest_status:
-                    # Only the exact in-process producer can opt this lease out of Lua commands.
+                native_guest_status = bool(bridge_title and bridge_frame.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True)
+                native_host_status = bool(bridge_title and bridge_frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True)
+                if native_guest_status or native_host_status:
+                    # Only this process's exact in-memory status can choose the native command owner.
                     bridge_title = (_isolated_stock_title(bridge_frame, self._saved_directory)
                                     if getattr(self.bridge, "resident_status", None) is not None
                                     and self.bridge.status_source == "memory" and "save_scope" in bridge_frame
                                     and bridge_frame["save_scope"] is None
                                     else None)
-                    if bridge_title and self.internal_port is not None:
-                        raise RuntimeError("The native guest status producer cannot start a host session")
+                    if bridge_title and native_host_status != (self.internal_port is not None):
+                        raise RuntimeError("The native status producer did not match the staged role")
                 if not current or command_baseline and (not bridge_title or bridge_title[1] != current[1]):
                     first = None
                 elif first is None or first[1] != current[1]:
@@ -320,6 +326,8 @@ class EmbeddedEngine:
                     if native_guest_status:
                         self.bridge.resident_guest_native_status = True
                         self.bridge.resident_guest_lifecycle = True
+                    if native_host_status:
+                        self.bridge.resident_host_native_status = True
                     if (os.environ.get("SILVERFISH_COOP_HEADLESS") == "1"
                             and os.environ.get("SILVERFISH_COOP_TITLE_FIXTURES") == "1"):
                         runtime.write_json(self.bridge.directory / TITLE_STARTUP_FIXTURE, {
@@ -358,8 +366,10 @@ class EmbeddedEngine:
         if self._state != "active" or self.bridge.local_bridge is not None:
             raise RuntimeError("The active engine lease already owns its command bridge")
         self.bridge.local_bridge = LocalBridge.connect(_current_startup(()).image)
-        if getattr(self.bridge, "resident_guest_native_status", False) is True and self.bridge.local_bridge is None:
-            raise RuntimeError("The native guest status producer did not open the ordinary game bridge")
+        if (self.bridge.local_bridge is None
+                and (getattr(self.bridge, "resident_guest_native_status", False)
+                     or getattr(self.bridge, "resident_host_native_status", False))):
+            raise RuntimeError("The native status producer did not open the ordinary game bridge")
 
     async def select_save_scope(self, scope: native_host_save.SaveScope) -> None:
         if self._state != "active" or self._save_scope is not None or scope.profile != self._saved_directory.parent:
@@ -381,6 +391,35 @@ class EmbeddedEngine:
             raise RuntimeError("The initial host world did not match the current scoped launch")
         self._initial_host_world = InitialHostWorld(area, self._save_scope, sequence)
 
+    async def resume_stock_host(self, scope: native_host_save.SaveScope, saved: dict, *, timeout: float = 18) -> dict:
+        """Restore a verified stock host generation using the ordinary native bridge."""
+        if (self._state != "active" or not self.bridge.resident_host_native_status
+                or self.bridge.local_bridge is None or self.internal_port is None or self._save_scope != scope.id
+                or scope.profile != self.profile or self._initial_host_world is not None
+                or not 0 < timeout <= _MAX_TIMEOUT):
+            raise ValueError("The native host resume does not match the active engine lease")
+        await asyncio.to_thread(native_host_save.verify_record, scope, saved)
+        area, generation = saved["map"], saved["slot"]
+        carry = saved.get("eather_remainder")
+        fields = (scope.id, generation, area, str(self.internal_port))
+        if carry is not None:
+            fields += (f"{carry:.17g}",)
+        receipt = await self.bridge.command("native-resident-host-resume", *fields, timeout=timeout)
+
+        def adopted(frame):
+            restored = frame.get("native_host_save", {})
+            local = frame.get("pawns", {}).get("local", {})
+            return (frame["sequence"] > receipt["sequence"]
+                    and frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True
+                    and frame.get("map") == area and frame.get("save_scope") == scope.id
+                    and bool(local.get("name"))
+                    and (restored.get("state"), restored.get("slot"), restored.get("map"), restored.get("pawn"),
+                         restored.get("eather_remainder")) == ("restored", generation, area, local["name"], carry))
+
+        frame = await self.bridge.wait_for(adopted, timeout)
+        self.record_initial_host_world(area, frame)
+        return frame
+
     async def release(self, *, timeout: float = 12) -> dict:
         """Request stock leave on the game thread and verify a later isolated title."""
         if self._state != "active":
@@ -392,7 +431,13 @@ class EmbeddedEngine:
             async with asyncio.timeout(timeout):
                 assert_private_saved_tree(self._saved_directory.parent)
                 resident_guest = getattr(self.bridge, "resident_guest_lifecycle", False) and self._save_scope is not None
-                if resident_guest:
+                resident_host = getattr(self.bridge, "resident_host_native_status", False)
+                if resident_host and self._save_scope is None:
+                    status = await self.bridge.wait_for(lambda frame: _isolated_stock_title(frame, self._saved_directory),
+                                                        timeout=timeout)
+                elif resident_host:
+                    status = await self.bridge.command("native-resident-host-return", self._save_scope, timeout=timeout)
+                elif resident_guest:
                     if getattr(self.bridge, "resident_guest_native_status", False) is not True:
                         await self.bridge.command("native-guest-return-presentation", self._save_scope, timeout=timeout)
                     status = await self.bridge.command("native-resident-guest-return", self._save_scope, timeout=timeout)
@@ -400,7 +445,7 @@ class EmbeddedEngine:
                     status = await self.bridge.command("leave", timeout=timeout)
                 acknowledged = status.get("sequence")
                 if (type(acknowledged) is not int or acknowledged < self._sequence
-                        or acknowledged == self._sequence and not resident_guest):
+                        or acknowledged == self._sequence and not (resident_guest or resident_host)):
                     raise RuntimeError("The staged engine did not acknowledge stock leave on a new frame")
                 ready = await self.bridge.wait_for(
                     lambda snapshot: _isolated_stock_title(snapshot, self._saved_directory)
@@ -409,8 +454,9 @@ class EmbeddedEngine:
                 )
                 if self._save_scope is not None:
                     if ready["save_scope"] == self._save_scope:
-                        if resident_guest:
-                            released = await self.bridge.command("native-resident-guest-release", self._save_scope, timeout=timeout)
+                        if resident_guest or resident_host:
+                            owner = "host" if resident_host else "guest"
+                            released = await self.bridge.command(f"native-resident-{owner}-release", self._save_scope, timeout=timeout)
                             ready = await self.bridge.wait_for(
                                 lambda snapshot: _isolated_stock_title(snapshot, self._saved_directory)
                                 and snapshot["sequence"] > released["sequence"] and snapshot["save_scope"] is None,

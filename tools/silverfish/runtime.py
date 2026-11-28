@@ -112,6 +112,13 @@ CPP_RUNTIME_DLL = Path("ue4ss/UE4SS.dll")
 CPP_ADDON_DLL = Path(f"ue4ss/Mods/{CPP_MOD_NAME}/dlls/main.dll")
 GUEST_UI_MEMORY = "native_guest_ui_memory"
 NATIVE_RESIDENT_GUEST_STATUS = "native_resident_guest_status"
+NATIVE_RESIDENT_HOST_STATUS = "native_resident_host_status"
+_NATIVE_RESIDENT_ACTIONS = {
+    "native-resident-guest-select", "native-resident-guest-join",
+    "native-resident-guest-return", "native-resident-guest-release",
+    "native-resident-host-select", "native-resident-host-resume",
+    "native-resident-host-return", "native-resident-host-release",
+}
 GUEST_UI_PROJECTION_BYTES = "native_guest_ui_projection_reply_bytes"
 GUEST_UI_MAX_BYTES = 20_000
 GUEST_HEALTH_PROJECT = "native-guest-health-project"
@@ -982,6 +989,7 @@ class Bridge:
         self.local_bridge = None
         self.resident_guest_lifecycle = False
         self.resident_guest_native_status = False
+        self.resident_host_native_status = False
         self.resident_status = None
         self._local_interaction_records = deque(maxlen=64)
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
@@ -1673,10 +1681,12 @@ class Bridge:
                     if len(fields) != 2 or "save_scope" in data or not re.fullmatch(r"-|[a-f0-9]{32}", fields[1]):
                         raise ValueError("Invalid co-op save scope status")
                     data["save_scope"] = None if fields[1] == "-" else fields[1]
-                elif fields[0] == "native-resident-guest-status":
-                    if fields != ["native-resident-guest-status", "1"] or NATIVE_RESIDENT_GUEST_STATUS in data:
-                        raise ValueError("Invalid native resident guest status marker")
-                    data[NATIVE_RESIDENT_GUEST_STATUS] = True
+                elif fields[0] in {"native-resident-guest-status", "native-resident-host-status"}:
+                    if (fields[1:] != ["1"] or NATIVE_RESIDENT_GUEST_STATUS in data
+                            or NATIVE_RESIDENT_HOST_STATUS in data):
+                        raise ValueError("Invalid native resident status marker")
+                    marker = NATIVE_RESIDENT_GUEST_STATUS if fields[0] == "native-resident-guest-status" else NATIVE_RESIDENT_HOST_STATUS
+                    data[marker] = True
                 elif fields[0] == "native-guest-world-start":
                     key = native_guest_clock.WORLD_START
                     if (len(fields) not in (6, 7) or key in data or data.get("mode") != "client"
@@ -4231,20 +4241,22 @@ class Bridge:
         return {"sequence": sequence, "ack": {"id": row[2], "result": row[6], "message": row[7]}}
 
     @staticmethod
-    def _local_resident_guest_reply(raw: str, fields: tuple[str, ...]) -> dict:
+    def _local_resident_lifecycle_reply(raw: str, fields: tuple[str, ...]) -> dict:
+        action = fields[1]
+        owner = "host" if action.startswith("native-resident-host-") else "guest"
+        base = f"native-resident-{owner}"
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
-        if (len(row) != 8 or row[:4] != ["native-resident-guest-reply", "1", *fields[:2]]
+        if (len(row) != 8 or row[:4] != [f"{base}-reply", "1", *fields[:2]]
                 or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):
-            raise RuntimeError("The resident guest receipt did not match the request")
+            raise RuntimeError(f"The resident {owner} receipt did not match the request")
         if row[5] == "error":
-            raise RuntimeError(row[7] or "The game declined the resident guest command")
+            raise RuntimeError(row[7] or f"The game declined the resident {owner} command")
         scope = None if row[6] == "-" else row[6]
-        action = fields[1]
-        expected_scope = None if action == "native-resident-guest-release" else fields[2]
-        if (not (sequence := _held_input_sequence(row[4]))
-                or scope != expected_scope and (action != "native-resident-guest-return" or scope is not None)):
-            raise RuntimeError("The resident guest receipt did not match the current scope")
+        expected_scope = None if action == f"{base}-release" else fields[2]
+        guest_released = owner == "guest" and action == f"{base}-return" and scope is None
+        if not (sequence := _held_input_sequence(row[4])) or (scope != expected_scope and not guest_released):
+            raise RuntimeError(f"The resident {owner} receipt did not match the current scope")
         status = {"sequence": sequence, "save_scope": scope,
                   "ack": {"id": row[2], "result": row[5], "message": row[7]}}
         if action == "native-resident-guest-join":
@@ -4324,9 +4336,8 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
-            if action in {"native-resident-guest-select", "native-resident-guest-join",
-                          "native-resident-guest-return", "native-resident-guest-release"}:
-                return self._local_resident_guest_reply(raw, fields)
+            if action in _NATIVE_RESIDENT_ACTIONS:
+                return self._local_resident_lifecycle_reply(raw, fields)
             if action in (native_crate_outcome.LOCAL_ROLL, native_crate_outcome.ADOPT):
                 return _parse_crate_outcome(raw, fields)
             if action in {"travel", "travel-party"} and raw.startswith("native-travel-reply\t"):

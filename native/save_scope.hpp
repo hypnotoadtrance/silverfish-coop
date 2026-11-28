@@ -91,6 +91,10 @@ namespace silverfish::native_save_scope
     HostPreparationResult prepare_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
         std::string_view id, std::string_view generation, std::optional<double> eather_remainder);
     HostGenerationResult prepare_host_resume(RC::Unreal::UWorld* world, std::string_view id, std::string_view generation);
+    HostPreparationResult prepare_ordinary_host_resume(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
+        std::string_view id, std::string_view generation, std::optional<double> eather_remainder);
+    std::optional<HostPreparation> observe_ordinary_host_resume(RC::Unreal::UWorld* world, std::string_view id,
+        const RC::Unreal::UObject* expected_save);
     HostCaptureResult capture_host_generation(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller,
         RC::Unreal::AActor* expected_pawn, std::string_view id, std::string_view generation, std::string_view expected_map);
     bool host_resume_installed(RC::Unreal::UWorld* world, std::string_view id, const RC::Unreal::UObject* expected_save);

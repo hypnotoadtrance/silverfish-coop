@@ -14,6 +14,7 @@
 
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -78,6 +79,26 @@ namespace
     };
     thread_local std::optional<Host> host;
     thread_local std::uint64_t next_driver_id{}, next_connection_id{};
+
+    enum class OrdinaryStage { opening, hosting, returning, at_title };
+    struct RestoredSummary
+    {
+        std::int32_t seed{}, backpack_count{}, equipment_count{};
+        std::optional<double> eather_remainder;
+    };
+    struct OrdinaryHost
+    {
+        std::string id, generation, map;
+        std::wstring package;
+        std::uint16_t port{};
+        U::FWeakObjectPtr source, save, instance, arrival_world;
+        OrdinaryStage stage{OrdinaryStage::opening};
+        Clock::time_point deadline{};
+        bool load_seen{};
+        std::optional<RestoredSummary> restored;
+        std::string_view diagnostic;
+    };
+    thread_local std::optional<OrdinaryHost> ordinary;
 
     save::TitleResult refused(std::string_view reason) { return {false, false, reason}; }
 
@@ -240,6 +261,38 @@ namespace
             silverfish::local_bridge::append_status_text(row, pawn);
             row.push_back('\n');
         }
+    }
+
+    std::optional<session::Snapshot> observe_ordinary_host(U::UWorld* world, std::string_view map)
+    {
+        auto* stock = ordinary->save.Get();
+        if (!world || !stock || !save::host_resume_installed(world, ordinary->id, stock)) return {};
+        auto observed = session::observe(world, session::Seat::host, map, true);
+        if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty()) return {};
+        const auto& local = observed->pawns.front();
+        if (local.guest_slot != 0 || local.save != stock) return {};
+        return observed;
+    }
+
+    bool current_stock_title(U::UWorld* world, const std::optional<title::Input>& current)
+    {
+        if (!world || !current || current->world != world) return false;
+        const auto observed = title::observe(*current);
+        return observed && observed->ready();
+    }
+
+    void hold_ordinary_title()
+    {
+        listener::cancel_host(U::Cast<U::UWorld>(ordinary->source.Get()), ordinary->port);
+        ordinary->stage = OrdinaryStage::at_title;
+        session::reset_phase();
+    }
+
+    void restore_ordinary_hosting(std::string_view map)
+    {
+        ordinary->stage = OrdinaryStage::hosting;
+        session::reset_phase();
+        session::update_phase(session::PhaseAction::host, map, ordinary->port);
     }
 }
 
@@ -440,6 +493,191 @@ void resume::abandon()
     cancel_listener();
     session::reset_phase();
     host.reset();
+}
+
+bool resume::ordinary_active() { return ordinary.has_value(); }
+
+save::TitleResult resume::begin_ordinary(const title::Input& input, std::string_view id, std::string_view generation,
+    std::string_view map, std::uint16_t port, std::optional<double> carry)
+{
+    if (!U::IsInGameThreadRaw() || ordinary || host || !port || save::selected_id() != id)
+        return refused("The private host scope did not match");
+    if (!silverfish::native_zone::cooked_campaign_world(map))
+        return refused("The requested campaign map is unavailable");
+    const auto departure = travel::prepare(input, map);
+    if (!departure) return refused("The stock host travel request is unavailable");
+    if (!listener::arm_host(input.world, map, port))
+        return refused("The private co-op listener is unavailable");
+    const auto loaded = save::prepare_ordinary_host_resume(input.world, input.controller, id, generation, carry);
+    if (!loaded.preparation)
+    {
+        listener::cancel_host(input.world, port);
+        return refused(loaded.reason);
+    }
+
+    const auto& bound = *loaded.preparation;
+    ordinary.emplace(OrdinaryHost{std::string{id}, std::string{generation}, std::string{map}, {map.begin(), map.end()},
+        port, U::FWeakObjectPtr{input.world}, U::FWeakObjectPtr{bound.save}, U::FWeakObjectPtr{bound.instance}});
+    ordinary->deadline = Clock::now() + transition_timeout;
+    const auto phase = session::update_phase(session::PhaseAction::host, map, port);
+    if (phase && phase->role == session::Role::host && !phase->leaving && travel::request(*departure))
+        return {true, true, "listen travel requested"};
+
+    hold_ordinary_title();
+    const auto rollback = save::rollback_host_resume_at_title(input.world, id);
+    if (rollback.accepted)
+    {
+        ordinary.reset();
+        return {false, true, "The stock host travel request was refused"};
+    }
+    ordinary->diagnostic = rollback.message;
+    return {false, true, rollback.message};
+}
+
+bool resume::accept_ordinary_load(U::UWorld* source, std::wstring_view map, bool listen, bool remote)
+{
+    if (!ordinary || ordinary->stage == OrdinaryStage::hosting) return true;
+    if (save::selected_id() != ordinary->id || remote) return false;
+    const bool has_source = source && ordinary->source.Get() == source;
+    if (ordinary->stage == OrdinaryStage::opening)
+    {
+        if (listen && has_source && map == ordinary->package && !ordinary->load_seen && Clock::now() < ordinary->deadline)
+        {
+            ordinary->load_seen = true;
+            return true;
+        }
+        if (!listen && map == title_package && ordinary->load_seen)
+        {
+            ordinary->stage = OrdinaryStage::returning;
+            ordinary->deadline = Clock::now() + transition_timeout;
+            ordinary->diagnostic = "The stock host load returned to title";
+            session::update_phase(session::PhaseAction::leave);
+            return true;
+        }
+        return false;
+    }
+    const bool returning = !listen && map == title_package && (has_source || !source);
+    if (returning) ordinary->load_seen = true;
+    return returning;
+}
+
+std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* world,
+    const std::optional<title::Input>& current)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary) return {};
+    if (save::selected_id() != ordinary->id)
+    {
+        ordinary.reset();
+        return {};
+    }
+    const auto now = Clock::now();
+    auto map = session::world_package(world);
+    OrdinaryObservation result{session::Phase::opening, ordinary->id, ordinary->generation, std::move(map), ordinary->port};
+    if (ordinary->stage == OrdinaryStage::opening && ordinary->load_seen && result.map == ordinary->map)
+    {
+        auto observed = observe_ordinary_host(world, ordinary->map);
+        if (observed)
+        {
+            const auto arrived = save::observe_ordinary_host_resume(world, ordinary->id, ordinary->save.Get());
+            const auto phase = session::observe_phase({result.map, true, true, false, true, true});
+            if (arrived && phase && phase->phase == session::Phase::hosting)
+            {
+                ordinary->stage = OrdinaryStage::hosting;
+                ordinary->arrival_world = world;
+                ordinary->restored.emplace(RestoredSummary{arrived->seed, arrived->backpack_count,
+                    arrived->equipment_count, arrived->eather_remainder});
+                ordinary->diagnostic = {};
+                result.connection = std::move(observed);
+            }
+        }
+    }
+    if (ordinary->stage == OrdinaryStage::hosting)
+    {
+        if (!result.connection) result.connection = observe_ordinary_host(world, result.map);
+        if (result.connection)
+        {
+            result.phase = session::Phase::hosting;
+            if (const auto& summary = ordinary->restored; summary && world == ordinary->arrival_world.Get())
+                result.restored.emplace(save::HostPreparation{ordinary->instance.Get(), ordinary->save.Get(),
+                    summary->seed, summary->backpack_count, summary->equipment_count, summary->eather_remainder});
+        }
+        else if (result.map == title_map && current_stock_title(world, current)) hold_ordinary_title();
+    }
+    else if (ordinary->stage == OrdinaryStage::returning)
+    {
+        if (current_stock_title(world, current)) hold_ordinary_title();
+        else if (now >= ordinary->deadline)
+        {
+            ordinary->diagnostic = "The native host did not return to title";
+            if (!ordinary->load_seen && world == ordinary->source.Get())
+            {
+                result.connection = observe_ordinary_host(world, result.map);
+                if (result.connection)
+                {
+                    restore_ordinary_hosting(result.map);
+                    result.phase = session::Phase::hosting;
+                }
+            }
+        }
+    }
+    else if (ordinary->stage == OrdinaryStage::opening && now >= ordinary->deadline)
+    {
+        ordinary->diagnostic = "The native host did not complete stock travel";
+        if (current_stock_title(world, current))
+        {
+            hold_ordinary_title();
+            const auto rollback = save::rollback_host_resume_at_title(world, ordinary->id);
+            if (!rollback.accepted) ordinary->diagnostic = rollback.message;
+        }
+    }
+    if (ordinary->stage == OrdinaryStage::returning) result.phase = session::Phase::leaving;
+    if (ordinary->stage == OrdinaryStage::at_title && result.map == title_map && current_stock_title(world, current))
+        result.phase = session::Phase::ready;
+    result.diagnostic = ordinary->diagnostic;
+    return result;
+}
+
+save::TitleResult resume::return_ordinary(U::UWorld* world, const std::optional<title::Input>& current, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary || ordinary->id != id || save::selected_id() != id)
+        return refused("The private host scope did not match");
+    if (ordinary->stage != OrdinaryStage::opening && current_stock_title(world, current))
+    {
+        hold_ordinary_title();
+        return {true, false, "The stock title is already available"};
+    }
+    if (ordinary->stage == OrdinaryStage::returning) return {true, false, "leaving session"};
+    const bool failed_arrival = ordinary->stage == OrdinaryStage::opening && ordinary->load_seen &&
+        Clock::now() >= ordinary->deadline;
+    if (ordinary->stage != OrdinaryStage::hosting && !failed_arrival)
+        return refused("The native host world is unavailable");
+    const auto map = session::world_package(world);
+    auto* stock = ordinary->save.Get();
+    const auto observed = session::observe_host_roster(world, map);
+    session::Pawn local;
+    const bool exact = observed.roster && stock && save::host_resume_installed(world, id, stock) &&
+        session::read_pawn(world, observed.roster->pawn, true, local) && local.save == stock;
+    if (!exact) return refused("The stock return to title is unavailable");
+
+    ordinary->stage = OrdinaryStage::returning;
+    ordinary->source = world;
+    ordinary->load_seen = false;
+    ordinary->deadline = Clock::now() + transition_timeout;
+    ordinary->diagnostic = {};
+    session::update_phase(session::PhaseAction::leave);
+    if (travel::request_local_title(world, observed.roster->controller)) return {true, true, "leaving session"};
+    restore_ordinary_hosting(map);
+    return refused("The stock return to title was refused");
+}
+
+save::TitleResult resume::finish_ordinary(const title::Input& input, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary || ordinary->id != id || save::selected_id() != id ||
+        ordinary->stage != OrdinaryStage::at_title)
+        return refused("The returning host save scope did not match");
+    const auto released = save::release_at_title(input.world, input.controller, id);
+    if (released.accepted || (released.mutated && save::selected_id().empty())) ordinary.reset();
+    return released;
 }
 
 std::string resume::status_rows()

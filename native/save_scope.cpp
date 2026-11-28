@@ -113,13 +113,24 @@ namespace
 
     std::optional<GuestReference> retired_guest;
 
+    enum class HostResumeOwner { private_proof, ordinary_host };
+
     struct HostResume
     {
         std::shared_ptr<const Route> route;
         U::FWeakObjectPtr instance, save, previous_save;
         std::wstring slot;
-        double previous_travel_step{};
-        bool previous_autosave{}, owns_previous_reference{}, owns_save_reference{};
+        double previous_travel_step;
+        bool previous_autosave;
+        HostResumeOwner owner;
+        std::optional<double> previous_carry, installed_carry;
+        bool owns_previous_reference{}, owns_save_reference{};
+
+        bool owns(const std::shared_ptr<const Route>& selected_route, U::UObject* expected_instance,
+                  const U::UObject* expected_save) const
+        {
+            return route == selected_route && instance.Get() == expected_instance && save.Get() == expected_save;
+        }
     };
 
     std::optional<HostResume> host_resume;
@@ -309,6 +320,35 @@ namespace
         return current ? save_fields(*current, reason) : std::nullopt;
     }
 
+    bool valid_eather_carry(double value) { return std::isfinite(value) && value >= 0 && value < 1; }
+
+    struct EatherField
+    {
+        U::FDoubleProperty* wide{};
+        U::FFloatProperty* narrow{};
+
+        std::optional<double> read(U::UObject* instance) const
+        {
+            std::optional<double> value;
+            if (wide) value = wide->GetPropertyValueInContainer(instance);
+            else if (narrow) value = narrow->GetPropertyValueInContainer(instance);
+            return value && valid_eather_carry(*value) ? value : std::nullopt;
+        }
+
+        void write(U::UObject* instance, double value) const
+        {
+            if (wide) wide->SetPropertyValueInContainer(instance, value);
+            else if (narrow) narrow->SetPropertyValueInContainer(instance, static_cast<float>(value));
+        }
+    };
+
+    EatherField stock_eather_field(U::UObject* instance)
+    {
+        if (auto* carry = field<U::FDoubleProperty>(instance, STR("EatherRemainder")))
+            return {carry};
+        return {nullptr, field<U::FFloatProperty>(instance, STR("EatherRemainder"))};
+    }
+
     struct LocalPawn
     {
         GuestFields fields;
@@ -474,6 +514,17 @@ namespace
             const bool restore_save = save && fields->current_save() == save;
             auto* previous = resume.previous_save.Get();
             if (restore_save && (!live(previous) || previous->GetClassPrivate() != fields->save_class)) return false;
+            const auto carry = resume.previous_carry ? stock_eather_field(instance) : EatherField{};
+            if (resume.previous_carry && !carry.wide && !carry.narrow) return false;
+            const auto current_carry = carry.read(instance);
+            const bool restore_carry = resume.previous_carry && current_carry != resume.previous_carry &&
+                (restore_save || current_carry == resume.installed_carry);
+            if (restore_carry)
+            {
+                carry.write(instance, *resume.previous_carry);
+                mutated = true;
+                if (carry.read(instance) != resume.previous_carry) return false;
+            }
             // The stock title may already have replaced the SaveSlot_Ref.
             // Repair our binding only if it is still the one we installed.
             if (restore_save) fields->set_save(previous);
@@ -930,35 +981,6 @@ namespace
             bone_pile->GetPropertyValueInContainer(settings), lose_slot->GetPropertyValueInContainer(settings)};
     }
 
-    bool valid_eather_carry(double value) { return std::isfinite(value) && value >= 0 && value < 1; }
-
-    struct EatherField
-    {
-        U::FDoubleProperty* wide{};
-        U::FFloatProperty* narrow{};
-
-        std::optional<double> read(U::UObject* instance) const
-        {
-            std::optional<double> value;
-            if (wide) value = wide->GetPropertyValueInContainer(instance);
-            else if (narrow) value = narrow->GetPropertyValueInContainer(instance);
-            return value && valid_eather_carry(*value) ? value : std::nullopt;
-        }
-
-        void write(U::UObject* instance, double value) const
-        {
-            if (wide) wide->SetPropertyValueInContainer(instance, value);
-            else if (narrow) narrow->SetPropertyValueInContainer(instance, static_cast<float>(value));
-        }
-    };
-
-    EatherField stock_eather_field(U::UObject* instance)
-    {
-        if (auto* carry = field<U::FDoubleProperty>(instance, STR("EatherRemainder")))
-            return {carry};
-        return {nullptr, field<U::FFloatProperty>(instance, STR("EatherRemainder"))};
-    }
-
     enum class CaptureOwner { native_resume, ordinary_host };
 
     std::shared_ptr<const Route> capture_route(std::string_view id, U::UObject* instance, U::UObject* save,
@@ -966,9 +988,9 @@ namespace
     {
         std::scoped_lock lock{lifecycle};
         if (!selected || selected->id != id || !installed || guest || creating_guest || guest_restored) return nullptr;
-        if (owner == CaptureOwner::ordinary_host) return host_resume ? nullptr : selected;
-        return host_resume && host_resume->route == selected && host_resume->instance.Get() == instance &&
-            host_resume->save.Get() == save ? selected : nullptr;
+        if (!host_resume) return owner == CaptureOwner::ordinary_host ? selected : nullptr;
+        const auto resume_owner = owner == CaptureOwner::ordinary_host ? HostResumeOwner::ordinary_host : HostResumeOwner::private_proof;
+        return host_resume->owner == resume_owner && host_resume->owns(selected, instance, save) ? selected : nullptr;
     }
 
     bool capture_phase(std::string_view map, CaptureOwner owner)
@@ -1558,47 +1580,79 @@ scope::HostPreparationResult scope::prepare_host_generation(U::UWorld* world, U:
     return {HostPreparation{instance, loaded.save, inventory->seed, inventory->backpack, inventory->equipment, carry}, {}};
 }
 
-scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::string_view id, std::string_view generation)
+static scope::HostPreparationResult prepare_host_resume_lease(U::UWorld* world, U::UObject* controller,
+    std::string_view id, std::string_view generation, HostResumeOwner owner, std::optional<double> carry)
 {
-    if (!U::IsInGameThreadRaw()) return {nullptr, "host_save_resume_title_unavailable"};
-    const auto fields = guest_fields(world);
+    if (!U::IsInGameThreadRaw()) return {{}, "host_save_resume_title_unavailable"};
+    const bool ordinary = owner == HostResumeOwner::ordinary_host;
+    const auto title_fields = [&] { return ordinary ? host_restore_fields(world, controller) : guest_fields(world); };
+    const auto fields = title_fields();
     const auto lease = host_route(id);
-    if (!fields || !fields->at_title || !fields->travel_step || !lease) return {nullptr, "host_save_resume_title_unavailable"};
+    if (!fields || !fields->at_title || !fields->travel_step || !lease) return {{}, "host_save_resume_title_unavailable"};
+    auto* instance = fields->instance;
     auto* previous = fields->current_save();
     const std::wstring slot{fields->current_slot()};
     const auto autosave = fields->current_autosave();
-    const auto step = fields->travel_step->GetPropertyValueInContainer(fields->instance);
-    if (!std::isfinite(step)) return {nullptr, "host_save_resume_travel_step_unavailable"};
-    const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
+    const auto step = fields->travel_step->GetPropertyValueInContainer(instance);
+    if (!std::isfinite(step)) return {{}, "host_save_resume_travel_step_unavailable"};
+    const auto old_carry = carry ? stock_eather_field(instance).read(instance) : std::nullopt;
+    if (carry && (!valid_eather_carry(*carry) || !old_carry))
+        return {{}, "The stock Eather carry from the co-op save is invalid"};
+    const U::FWeakObjectPtr world_ref{world}, controller_ref{controller}, instance_ref{instance}, previous_ref{previous};
     const auto load = load_generation(world, id, generation);
-    if (!load.save) return load;
+    if (!load.save) return {{}, load.reason};
+    if (world_ref.Get() != world || instance_ref.Get() != instance || previous_ref.Get() != previous ||
+        (ordinary && controller_ref.Get() != controller))
+        return {{}, "host_save_resume_scope_changed"};
 
-    const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
+    const auto current = title_fields();
+    const auto inventory = ordinary ? host_inventory_summary(load.save) : std::optional{HostInventorySummary{}};
+    if (!inventory) return {{}, "The canonical stock save summary is unavailable"};
+    const auto eather = carry ? stock_eather_field(instance) : EatherField{};
     std::scoped_lock lock{lifecycle};
-    if (!current || !current->at_title || !current->travel_step || current->instance != instance_ref.Get() ||
-        current->travel_step->GetPropertyValueInContainer(current->instance) != step || previous_ref.Get() != previous ||
+    if (!current || !current->at_title || !current->travel_step || current->instance != instance ||
+        current->travel_step->GetPropertyValueInContainer(instance) != step ||
         current->current_save() != previous || current->current_slot() != slot || current->current_autosave() != autosave ||
+        (carry && eather.read(instance) != old_carry) ||
         selected != lease || !host_route_available() ||
         !live(load.save) || load.save->GetClassPrivate() != current->save_class)
-        return {nullptr, "host_save_resume_scope_changed"};
+        return {{}, "host_save_resume_scope_changed"};
 
-    host_resume.emplace(HostResume{lease, current->instance, load.save, previous, slot, step, autosave});
-    const auto refuse = [&current](std::string_view reason) -> HostGenerationResult {
+    host_resume.emplace(HostResume{lease, instance, load.save, previous, slot, step, autosave, owner, old_carry, carry});
+    const auto refuse = [instance](std::string_view reason) -> scope::HostPreparationResult {
         bool restored{};
-        if (!restore_host_locked(current->instance, restored)) return {nullptr, "host_save_resume_rollback_failed"};
-        return {nullptr, reason};
+        if (!restore_host_locked(instance, restored)) return {{}, "host_save_resume_rollback_failed"};
+        return {{}, reason};
     };
-    if (!reference_save(current->instance, previous, true, &host_resume->owns_previous_reference) ||
-        !reference_save(current->instance, load.save, true, &host_resume->owns_save_reference))
+    if (!reference_save(instance, previous, true, &host_resume->owns_previous_reference) ||
+        !reference_save(instance, load.save, true, &host_resume->owns_save_reference))
         return refuse("host_save_resume_reference_failed");
     // Keep the exact previous Save and the loaded generation alive until
     // this title owns neither the pending travel nor its active host scope.
     current->set_save(load.save);
-    current->autosave->SetPropertyValueInContainer(current->instance, false);
-    current->travel_step->SetPropertyValueInContainer(current->instance, 0.0);
-    if (!current->installed(load.save, slot) || current->travel_step->GetPropertyValueInContainer(current->instance) != 0.0)
+    if (current->current_save() != load.save) return refuse("host_save_resume_install_readback");
+    if (carry)
+    {
+        eather.write(instance, *carry);
+        if (eather.read(instance) != carry) return refuse("The stock Eather carry did not survive restore");
+    }
+    current->autosave->SetPropertyValueInContainer(instance, false);
+    current->travel_step->SetPropertyValueInContainer(instance, 0.0);
+    if (!current->installed(load.save, slot) || current->travel_step->GetPropertyValueInContainer(instance) != 0.0)
         return refuse("host_save_resume_install_readback");
-    return load;
+    return {scope::HostPreparation{instance, load.save, inventory->seed, inventory->backpack, inventory->equipment, carry}, {}};
+}
+
+scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::string_view id, std::string_view generation)
+{
+    const auto prepared = prepare_host_resume_lease(world, nullptr, id, generation, HostResumeOwner::private_proof, std::nullopt);
+    return {prepared.preparation ? prepared.preparation->save : nullptr, prepared.reason};
+}
+
+scope::HostPreparationResult scope::prepare_ordinary_host_resume(U::UWorld* world, U::UObject* controller,
+    std::string_view id, std::string_view generation, std::optional<double> carry)
+{
+    return prepare_host_resume_lease(world, controller, id, generation, HostResumeOwner::ordinary_host, carry);
 }
 
 bool scope::host_resume_installed(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
@@ -1607,10 +1661,28 @@ bool scope::host_resume_installed(U::UWorld* world, std::string_view id, const U
     const auto fields = guest_fields(world, nullptr, true);
     if (!fields) return false;
     std::scoped_lock lock{lifecycle};
-    if (!selected || selected->id != id || !host_resume || host_resume->route != selected ||
-        fields->instance != host_resume->instance.Get() || host_resume->save.Get() != expected_save ||
+    if (!selected || selected->id != id || !host_resume || !host_resume->owns(selected, fields->instance, expected_save) ||
         fields->current_save() != expected_save) return false;
     return !fields->at_title || (!fields->current_autosave() && fields->current_slot() == host_resume->slot);
+}
+
+std::optional<scope::HostPreparation> scope::observe_ordinary_host_resume(U::UWorld* world, std::string_view id,
+    const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !expected_save) return {};
+    const auto binding = current_local_pawn(world, true);
+    if (!binding || binding->fields.at_title || binding->fields.current_save() != expected_save ||
+        binding->current_save() != expected_save) return {};
+    auto* instance = binding->fields.instance;
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !host_resume || host_resume->owner != HostResumeOwner::ordinary_host ||
+        !host_resume->owns(selected, instance, expected_save)) return {};
+    const auto carry = host_resume->installed_carry;
+    if (carry && stock_eather_field(instance).read(instance) != carry) return {};
+    auto* save = host_resume->save.Get();
+    const auto inventory = host_inventory_summary(save);
+    if (!inventory) return {};
+    return HostPreparation{instance, save, inventory->seed, inventory->backpack, inventory->equipment, carry};
 }
 
 static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
