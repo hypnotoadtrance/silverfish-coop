@@ -3,6 +3,7 @@
 import asyncio
 import os
 import re
+import traceback
 import uuid
 
 from tools.silverfish import direct_ip, link, native_host_save, native_inventory, runtime, service
@@ -270,8 +271,7 @@ async def verify_guest(title):
                 row.get("pid"), row.get("session"), row.get("visit")) == (
                     offer["pid"], offer["session"], offer["visit"]))
 
-        async def observe_title(engine, expected):
-            result = engine.bridge.snapshot()
+        def observe_title(result, expected):
             assert _isolated_stock_title(result, saved) and result["save_scope"] == expected, result
             assert result.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True
             assert "native_guest_equipment_selection" not in result
@@ -280,7 +280,7 @@ async def verify_guest(title):
         await watch("character", character=character)
         engine = EmbeddedEngine(title.pid, mailbox, saved, None, session_directory=directory)
         await engine.observe_title()
-        await observe_title(engine, None)
+        observe_title(engine.bridge.snapshot(), None)
         engine.attach_local_bridge()
         await engine.select_save_scope(scope)
         try:
@@ -300,7 +300,7 @@ async def verify_guest(title):
                     evidence = {"joined": first, "host": initial["detached"], "scope": scope.id, **identity}
                     if label == "first":
                         await client.leave_for_rejoin(client.last_game)
-                        await observe_title(engine, scope.id)
+                        observe_title(client.last_game, scope.id)
                         await watch("held")
                         await client.open_game_link(timeout=20, renew_endpoint=True)
                         assert (client.host_session, client.zone_epoch, client.last_game.get("save_scope")) == (
@@ -313,8 +313,9 @@ async def verify_guest(title):
                     assert fingerprint(title.profile) == baseline
                     departure = await client.leave_session()
                     assert departure["retirement_confirmed"] is True
-                    await engine.release()
-                    evidence["solo_title_sequence"] = await observe_title(engine, None)
+                    ready = await engine.release()
+                    assert engine.returncode == 0 and engine.bridge.local_bridge is None
+                    evidence["solo_title_sequence"] = observe_title(ready, None)
                     await watch("released", revision=departure["revision"])
                     result[label] = evidence
             finally:
@@ -333,6 +334,7 @@ async def run_guest(title):
     try:
         result = await verify_guest(title)
     except Exception as error:
-        runtime.write_json(receipt, {"pid": title.pid, "verified": False, "error": repr(error)})
+        runtime.write_json(receipt, {"pid": title.pid, "verified": False, "error": repr(error)[:1024],
+                                     "traceback": traceback.format_exc(limit=6)[-4096:]})
         raise
     runtime.write_json(receipt, result)
