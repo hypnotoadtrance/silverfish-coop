@@ -140,6 +140,19 @@ namespace
         return server && *server != network.server;
     }
 
+    bool owns_return_connection(U::UWorld* world)
+    {
+        const auto driver = object_field(world, STR("NetDriver"));
+        if (!driver) return false;
+        if (!*driver) return true;
+        const auto network = guest->network();
+        if (*driver != network.driver) return false;
+        const auto server = object_field(*driver, STR("ServerConnection"));
+        // Unreal may leave the closed source connection installed after it
+        // has retired the replicated pawn. It still belongs to this visit.
+        return server && (!*server || *server == network.server);
+    }
+
     void retire_ordinary_gameplay()
     {
         if (!guest->ordinary) return;
@@ -453,7 +466,8 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
     const auto result = request_leave(world, current);
     if (result.accepted) return acknowledge_return(result);
     const bool exact_source = guest->world.Get() == world || (guest->stage == Stage::joining && guest->source.Get() == world);
-    if (!exact_source || !connection_retired(world) || !travel::request_local_title(world, current->controller))
+    if (!exact_source || !owns_return_connection(world) ||
+        !travel::request_local_title(world, current->controller))
         return result;
     if (!returning_to_title()) start_return();
     return acknowledge_return({true, true, "stock native guest return to title requested"});
