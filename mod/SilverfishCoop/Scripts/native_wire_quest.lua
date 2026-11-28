@@ -2,6 +2,7 @@ local guest_save = require("guest_save")
 local content_paths = require("content_paths")
 local players = require("players")
 local board_world = require("world_path")
+local dialogue_board = require("native_dialogue_board_source")
 local world_leaf = board_world.leaf
 local simmi_jobs = require("native_jammer_profiles").by_tag["native-crossroads-jammer"]
 
@@ -204,6 +205,12 @@ local function speaker_in_reach(point, world, profile, reach)
     return vector(location) and distance_squared(point, location) <= reach ^ 2
 end
 
+local function authored_board_in_reach(point, world, board, profile, reach)
+    if not profile.dynamic or not vector(point) then return false end
+    local checked, result = pcall(dialogue_board.in_reach, world, board, point, reach)
+    return checked and result == true
+end
+
 local function context_for(state, phase, name, approach, profile)
     profile = profile or wire_board
     if type(name) ~= "string" or #name > 512 or name:find("%c") or not name:match("^Player_FP_C ") then
@@ -245,7 +252,8 @@ local function context_for(state, phase, name, approach, profile)
     local origin, anchor, reach = interaction_geometry(pawn, board, box)
     if not approach then
         local point = pawn:K2_GetActorLocation()
-        if not in_reach(point, origin, anchor, reach) and not speaker_in_reach(point, world, profile, reach) then
+        if not in_reach(point, origin, anchor, reach) and not speaker_in_reach(point, world, profile, reach)
+            and not authored_board_in_reach(point, world, board, profile, reach) then
             refused("board_out_of_reach")
         end
     end

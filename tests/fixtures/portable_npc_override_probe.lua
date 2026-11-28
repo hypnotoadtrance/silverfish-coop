@@ -2137,6 +2137,8 @@ local function run(action, actor_path)
         ModRef:SetSharedVariable("SilverfishPortableMeleeReleaseLoss", true)
         return "armed"
     elseif action == "melee-contact-probe-arm" then
+        assert(type(SilverfishArmGuestMeleeContactProbe) == "function",
+            "the scoped native contact probe requires the private co-op Lua state")
         assert(not host and SilverfishArmGuestMeleeContactProbe(pawn:GetAddress()), "the guest melee probe could not arm")
         return "armed"
     elseif action == "melee-contact-probe-target" then

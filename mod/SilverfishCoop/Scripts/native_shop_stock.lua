@@ -253,7 +253,11 @@ function stock.unload_fixture(session, wanted)
             if not valid(menu) or not same(menu["Item Card"], card) then
                 error("The stock merchant Take Ammo menu did not select the guest's card", 0)
             end
-            manager:ActionSplitStack()
+            local button = menu.Button_SplitStack
+            if not valid(button) or not button:IsVisible() or button.Button_Text:ToString() ~= "TAKE AMMO" then
+                error("The loaded merchant backpack weapon has no stock Take Ammo button", 0)
+            end
+            menu:BndEvt__ItemContextMenu_Button_SplitStack_K2Node_ComponentBoundEvent_7_Pressed__DelegateSignature()
             return
         end
     end

@@ -4465,7 +4465,8 @@ async def verify_stock_take_ammo(host: Seat, guest: Seat, pawn: str, *, shotguns
         tube = profiles[kind] and profiles[kind].single_reload
         automatic = kind == "full-auto-shotgun-02"
         starting_rounds = (profiles[kind].capacity if automatic else
-                           4 if kind in {"pump-shotgun", "obrez"} else 3 if tube else 1)
+                           4 if kind == "pump-shotgun" or (kind == "obrez" and source == "backpack")
+                           else 3 if tube else 1)
         seeded = await host.bridge.command("fixture-stock-take-ammo-seed", pawn, kind, str(starting_rounds))
         guid = seeded["ack"]["message"]
         assert re.fullmatch(r"[0-9A-F]{32}", guid), seeded["ack"]
@@ -9584,10 +9585,9 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableBoardOfferProbe",
                                                      fixture="portable_board_offer_probe.lua"))
         if ((stock_npc_override and resident_weapon_cues) or stock_melee_family or tutorial_dock_melee
-                or tutorial_dock_combat or stock_host_corpse_carry or stock_streamed_npc
-                or stock_melee_edges and os.getenv("SILVERFISH_TEST_GUEST_MELEE_CONTACT") == "1"):
+                or tutorial_dock_combat or stock_host_corpse_carry or stock_streamed_npc or stock_melee_edges):
             proof["npc_combat_overlays"] = [probes.enter_context(host_npc_combat_overlay(game)) for game in games]
-        elif stock_npc_rivalry or stock_npc_override or stock_melee_edges or stock_dock_population:
+        elif stock_npc_rivalry or stock_npc_override or stock_dock_population:
             for game in games:
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableNpcOverrideProbe",
                                                      fixture="portable_npc_override_probe.lua"))

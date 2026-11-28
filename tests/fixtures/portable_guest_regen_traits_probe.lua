@@ -56,6 +56,20 @@ local function set_fatigue(save, value)
     assert(save.Flags:Find(key):get() == value, "fixture could not set the private fatigue flag")
 end
 
+local function stock_inputs(instance, pawn)
+    local counts = {RegenBoost = 0, Hunger = 0, AttunedMadness = 0}
+    local compiled = instance.PassiveEffects
+    for index = 1, compiled:GetArrayNum() do
+        local name = compiled[index]:ToString()
+        if counts[name] then counts[name] = counts[name] + 1 end
+    end
+    local out = {}
+    instance:Calc_PassiveAmp(1, out)
+    assert(out.Size == 1 or out.Size == 2, "stock amplification output unavailable")
+    return {pawn.Stimmed_RegenBoost, pawn.HungerStack, counts.RegenBoost,
+        counts.Hunger, counts.AttunedMadness, out.Size - 1}
+end
+
 local function run(action, args)
     local viewport = FindFirstOf("GameViewportClient")
     local world = valid(viewport) and viewport.World
@@ -76,9 +90,9 @@ local function run(action, args)
             local key = FName(name)
             return pawn.Save.Flags:Contains(key) and pawn.Save.Flags:Find(key):get() or "-"
         end
-        local row = assert(SilverfishReadStockRegenerationInputs(world, false), "host stock inputs unavailable")
-        return table.concat({row.boost, row.hunger, row.regen_count, row.hunger_count,
-            row.attuned_count, flag("Artifact_Value"), flag("Gear_Level")}, ",")
+        local row = stock_inputs(instance, pawn)
+        row[#row + 1], row[#row + 2] = flag("Artifact_Value"), flag("Gear_Level")
+        return table.concat(row, ",")
     end
     if action == "host-seed" then
         local stock_name, fatigue, expected = args:match("^(Player_FP_C /Game/.+)\t(%d+)\t([01])$")
@@ -120,8 +134,7 @@ local function run(action, args)
     assert(controller.MenuStack:GetArrayNum() == 0, "regeneration fixture requires gameplay input")
     set_fatigue(pawn.Save, fatigue)
     instance:Calc_CarryWeight()
-    local row = assert(SilverfishReadStockRegenerationInputs(world, true), "guest stock inputs unavailable")
-    return table.concat({row.boost, row.hunger, row.regen_count, row.hunger_count, row.attuned_count, row.amplification}, ",")
+    return table.concat(stock_inputs(instance, pawn), ",")
 end
 
 LoopInGameThreadWithDelay(40, function()

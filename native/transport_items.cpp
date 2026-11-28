@@ -2424,10 +2424,8 @@ namespace
         auto* base = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_item_path);
         if (!type || !base || !type->IsChildOf(base) || Clock::now() >= host_drop_scope.expires) return false;
         auto* use = base->GetFunctionByNameInChain(entries->use_primary);
-        auto* begin = base->GetFunctionByNameInChain(entries->begin_play);
-        if (!use || !begin || use->GetOuterPrivate() != base || begin->GetOuterPrivate() != base ||
-            type->GetFunctionByNameInChain(entries->use_primary) != use ||
-            type->GetFunctionByNameInChain(entries->begin_play) != begin ||
+        // Opening the recipe never spawns the item actor, whose BeginPlay may be authored by a child.
+        if (!use || use->GetOuterPrivate() != base || type->GetFunctionByNameInChain(entries->use_primary) != use ||
             stock_use_is_quest_objective(save, field<Unreal::FMapProperty>(save, STR("ActiveQuests")), type) != false)
             return false;
         auto* defaults = type->GetClassDefaultObject().Get();

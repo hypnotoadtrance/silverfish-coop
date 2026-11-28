@@ -940,7 +940,9 @@ namespace
         auto* effects = type->GetFunctionByNameInChain(Unreal::FName{STR("ApplyItemEffects"), Unreal::FNAME_Find});
         auto* contents = field<Unreal::FArrayProperty>(type, STR("Contents"));
         auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
-        if (!exact(defaults, type) || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+        constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+        if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+            defaults->GetClassPrivate() != type || defaults->IsUnreachable() || defaults->HasAnyFlags(destroyed) ||
             !stock || effects != stock || stock->GetOuterPrivate() != base || stock->GetNumParms() ||
             stock->GetParmsSize() || stock->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
             !entry || entry->GetMetaClass().Get() != item || entry->GetOffset_Internal() != 0 ||
