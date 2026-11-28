@@ -10,7 +10,7 @@ import re
 import traceback
 import uuid
 
-from tools.silverfish import direct_ip, link, native_host_save, native_inventory, runtime, service
+from tools.silverfish import direct_ip, link, native_host_save, native_inventory, runtime, service, steam_cloud
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control
 from tools.silverfish.embedded_engine import EmbeddedEngine, _current_startup, assert_private_saved_tree
@@ -106,6 +106,23 @@ def character_state(checkpoint, character):
     if isinstance(characters, dict):
         return characters[character]["state"]
     return next(entry["state"] for entry in characters if entry["character_id"] == character)
+
+
+def verify_created_campaign_outputs(scope, new_saves, prelink, final):
+    new_directory = native_host_save.directory(scope)
+    backup = scope.profile / "Saved" / "SaveGames" / steam_cloud.FOLDER / f"SFCoopBackup-{scope.id}.sav"
+    slots = {Path(path) for path in new_saves} - {backup}
+    assert slots and all(path.parent == new_directory for path in slots), new_saves
+    native_host_save.verify_record(scope, prelink["first_generation"])
+    native_host_save.verify_record(scope, final["final_generation"])
+    if str(backup) in new_saves:
+        with steam_cloud._open_backup(backup) as archive:
+            checkpoint, references, _ = steam_cloud._read_archive(archive, backup, scope.profile)
+            assert checkpoint["revision"] == final["final_revision"], checkpoint["revision"]
+            assert checkpoint["world"]["native_host_save"] == final["final_generation"], final
+            assert all(steam_cloud._verified(archive.read(name), record) for name, record in references.items())
+        return True
+    return False
 
 
 async def verify_creator_bootstrap(client):
@@ -511,14 +528,12 @@ async def run_host_plan(work, mailbox, saved, title_directory, host_plan):
             after = fingerprint(title.profile, work / "campaigns" / CAMPAIGN)
             assert all(after.get(path) == value for path, value in before.items())
             new_saves = after.keys() - before.keys()
-            new_directory = native_host_save.directory(scope)
-            assert new_saves and all(Path(path).parent == new_directory for path in new_saves)
-            native_host_save.verify_record(scope, prelink["first_generation"])
-            native_host_save.verify_record(scope, final["final_generation"])
+            backup = verify_created_campaign_outputs(scope, new_saves, prelink, final)
             runtime.write_json(shared / HOST_CREATOR_RESULT, {
                 "verified": True, "pid": pid, "creator": start, "prelink": prelink, "final": final,
                 "title_after_reopen": returned[-1], "title_after_creation": sequence,
                 "stock_title_scope_clear": True, "listener_closed": True,
+                "cloud_backup_verified": backup,
                 "previous_campaign_and_stock_saves_unchanged": True,
             })
     except Exception as error:
