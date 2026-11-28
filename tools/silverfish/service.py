@@ -6231,6 +6231,9 @@ class Client:
                 self.primary_scope = None
                 self.next_primary_renewal = now + 0.8
                 self.control.event("native_guest_primary_scope_rejected", reason=str(error))
+            # An inventory settlement can replace the magazine while the scope command is in flight.
+            scope, equipment = self.primary_input_context(active, self.last_game)
+            kind = equipment.get("kind")
         if not scope:
             self.primary_magazine = None
             self.primary_request = None

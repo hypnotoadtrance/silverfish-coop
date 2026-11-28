@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_inventory as inventory, party
 from tools.silverfish.campaign import CampaignStore
-from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
+from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL, THIRTY_06_FMJ
 from tools.silverfish.runtime import Bridge
 from tools.silverfish.travel import OBSERVATORY
 
@@ -127,6 +127,30 @@ class StackSplitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, {inventory.MERGE_KEY: {**proof, "state": "merged", "owner": "guest"}})
             self.assertEqual(replay, result)
             bridge.command.assert_awaited_once_with(inventory.MERGE, PAWN, GUID, destination, "3", "5", timeout=6)
+            host.checkpoint_native.assert_not_awaited()
+
+    async def test_compact_unload_updates_the_matching_published_magazine_once(self):
+        with TemporaryDirectory() as temporary, CampaignStore(temporary) as store:
+            host = self.host(store)
+            host.last_game[inventory.TAKE_AMMO_CAPABILITY] = 1
+            key = "native_guest_equipped_weapons"
+            weapon = {"kind": "obrez", "guid": GUID, "rounds": 4}
+            other = {"kind": "obrez", "guid": "A" * 32, "rounds": 3}
+            host.last_game[key] = {PAWN: weapon, "other": other}
+            proof = {"map": OBSERVATORY, "pawn": PAWN, "source_guid": GUID, "new_guid": "B" * 32,
+                     "quantity_before": 4, "remaining": 0, "split": 4, "class_path": THIRTY_06_FMJ.item_path,
+                     "weapon_class": "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C"}
+            result = {"state": "hosting", "map": OBSERVATORY, inventory.ACTION_REPLY_BYTES: 320,
+                      inventory.TAKE_AMMO_KEY: proof}
+            bridge = SimpleNamespace(command=AsyncMock(return_value=result))
+            target = f"{GUID}|4|{'B' * 32}"
+            with patch.object(inventory, "retain_guest_save", new=AsyncMock(return_value=True)):
+                receipt = await inventory.split_stack(host, bridge, "guest", target, OPERATION, unload=True)
+                self.assertEqual(host.last_game[key], {PAWN: {**weapon, "rounds": 0}, "other": other})
+                host.last_game[key][PAWN]["rounds"] = 1
+                self.assertEqual(await inventory.split_stack(host, bridge, "guest", target, OPERATION, unload=True), receipt)
+            self.assertEqual(host.last_game[key][PAWN]["rounds"], 1)
+            bridge.command.assert_awaited_once()
             host.checkpoint_native.assert_not_awaited()
 
     async def test_backpack_sort_is_qualified_to_one_guest_and_replays_once(self):

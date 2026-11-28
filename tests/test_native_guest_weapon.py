@@ -234,6 +234,27 @@ class NativeGuestWeaponProfilesTests(unittest.TestCase):
 
 
 class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scope_renewal_projects_the_magazine_after_concurrent_unload(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
+        scope = area, "guest", "A" * 32, "type33-scoped"
+        weapon = {"kind": scope[3], "guid": scope[2], "rounds": 1}
+        client = SimpleNamespace(guest_primary_input=True, host_session="host", zone_epoch="epoch",
+                                 primary_request=None, primary_scope=None, next_primary_renewal=0,
+                                 gameplay_seen=1, primary_magazine=None, primary_magazine_attempt=None,
+                                 last_game={}, control=Mock(), gameplay={"native_equipped_weapon": weapon})
+        client.primary_input_context = lambda active, game: (scope, client.gameplay["native_equipped_weapon"])
+
+        async def command(action, *args, timeout):
+            if action == "native-guest-primary-scope":
+                client.gameplay["native_equipped_weapon"] = {**weapon, "rounds": 0}
+                return {"native_guest_primary_scope": dict(zip(("map", "pawn", "guid", "kind"), scope, strict=True))}
+            return {}
+
+        client.bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        await service.Client.sync_primary_scope(client, True)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        self.assertEqual(client.bridge.command.await_args.args, ("native-guest-weapon-magazine", *scope, "0"))
+
     async def test_pump_reload_continues_on_the_same_scoped_item(self):
         guid = "A" * 32
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"

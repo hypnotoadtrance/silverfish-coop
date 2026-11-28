@@ -225,6 +225,12 @@ async def split_stack(host, bridge, character: str, target, operation: str, *, u
             raise RuntimeError("The native inventory action did not verify both exact stock rows")
         if ACTION_REPLY_BYTES not in snapshot:
             host.last_game, host.last_seen = snapshot, time.monotonic()
+        elif unload and host.last_game.get("map") == area:
+            equipped = host.last_game.get("native_guest_equipped_weapons", {})
+            weapon = equipped.get(pawn, {})
+            if weapon.get("guid") == source:
+                # The compact receipt owns this ammo change. The full game sample may still carry the old load.
+                host.last_game["native_guest_equipped_weapons"] = {**equipped, pawn: {**weapon, "rounds": quantity_after}}
         result = {key: {"state": "merged" if merge else "unloaded" if unload else "split", "owner": character, **proof}}
         candidate = party.load_party(host.party)
         receipts = candidate["receipts"].setdefault(character, [])
