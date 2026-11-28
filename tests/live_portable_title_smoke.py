@@ -10274,6 +10274,7 @@ if __name__ == "__main__":
             args.compact_world_view, args.guest_shop_lease, args.resident_cabinet_archive, args.second_legacy_work)):
         parser.error("Use --stock-host-prop-observer with two fresh private replicas and no other gameplay fixtures")
     resident_check_options = {"guest_shop_lease", "stock_unequip", "stock_split", "projected_nearby", "manage_saves",
+                              "stock_pause_exit",
                               "stock_inventory_fall",
                               "stock_food", "stock_personal_consumable", "stock_wipe_chooser",
                               "stock_campfire", "stock_npc_override", "stock_dock_population", "stock_streamed_npc",
