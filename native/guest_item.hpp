@@ -43,6 +43,20 @@ namespace silverfish::native_guest_item
     std::optional<EquipmentSelection> observe_local_equipment_selection(RC::Unreal::UObject* pawn,
         const RC::Unreal::UObject* expected_save);
 
+    struct DetachedEquipmentSelection
+    {
+        bool accepted{};
+        std::string_view status, kind;
+        int rounds{};
+        std::string ammo_class;
+        RC::Unreal::UObject* actor{};
+    };
+
+    DetachedEquipmentSelection select_detached_equipment(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, std::string_view guid);
+
+    bool still_equipped(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, RC::Unreal::UObject* actor);
+
     struct InventoryBootstrapCapture
     {
         std::string body;

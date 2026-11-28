@@ -1,4 +1,4 @@
-"""Verify the pinned Crossroads hinge through genuine guest Interact wrappers."""
+"""Verify the pinned Crossroads hinge through genuine stock Interact wrappers."""
 
 import asyncio
 import math
@@ -16,6 +16,7 @@ ACTOR = (
     f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1"
 )
 COMPLETE = "b-stock-door-proof.json"
+HOST_COMPLETE = "b-stock-door-host-proof.json"
 WORLDS = (True, False)
 APPROACH = b"stock_door_approach_positioned"
 PRESSED = b"stock_interact_pressed"
@@ -165,3 +166,78 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     assert checkpoint(engine)["revision"] == baseline_revision
     runtime.write_json(shared / COMPLETE, {**identity, "pid": engine.pid, "actor": ACTOR, "baseline": before,
                                          "operations": operations, "verified": True})
+
+
+def guest_presses_verified(shared, identity):
+    for side in ("a", "b"):
+        result = runtime.read_json(shared / f"{side}-stock-door-outcome.json")
+        if not same_visit(result, identity) or result.get("verified") is not True:
+            return False
+    return True
+
+
+async def observe_host_local(shared, fixture, client, identity):
+    matches = lambda row: same_visit(row, identity)
+    for index, opens in enumerate(WORLDS, 1):
+        settled = await message(shared / f"b-stock-door-host-settled-{index}.json", matches, timeout=12)
+        version = settled["version"]
+
+        def published_outcome():
+            frame = client.gameplay.get(native_stock_door.KEY, {})
+            row = frame.get("doors", {}).get(ACTOR, {})
+            if ((frame.get("map"), frame.get("epoch")) == (CROSSROADS, identity["visit"])
+                    and row.get(native_stock_door.OBSERVED) == version and row.get("open") is opens):
+                return row
+            return None
+
+        await wait_for(published_outcome, "the host-local hinge in the shared world frame", timeout=9)
+        await wait_for(lambda: status_door(client, opens), "the projected host-local hinge", timeout=9)
+        hinge = await sample(fixture, opens)
+        same_hinge(hinge, settled["hinge"])
+        runtime.write_json(shared / f"a-stock-door-host-settled-{index}.json",
+                           {**identity, "version": version, "hinge": hinge})
+
+
+async def press_host_local(shared, fixture, engine, host, identity, character, checkpoint):
+    matches = lambda row: same_visit(row, identity)
+    before = await sample(fixture, False)
+    pawn = host.last_game["pawns"]["local"]["name"]
+    baseline_revision = checkpoint(engine)["revision"]
+    version = host.last_game[native_stock_door.KEY][ACTOR][native_stock_door.OBSERVED]
+
+    def guest_receipts():
+        return {receipt["id"] for receipt in host.party["receipts"].get(character, ())
+                if receipt.get("result", {}).get(native_stock_door.RESULT, {}).get("actor") == ACTOR}
+
+    prior = guest_receipts()
+    operations = []
+    for index, opens in enumerate(WORLDS, 1):
+        for action in (8, 5):
+            approached = await fixture.action(action, pawn)
+            assert approached == APPROACH, approached
+            for _ in range(15):
+                result = await fixture.action(6)
+                if result not in RETRY:
+                    break
+                await asyncio.sleep(.1)
+            if result == PRESSED:
+                break
+            assert result in RETRY, result
+        assert result == PRESSED, result
+        row = await wait_for(lambda: status_door(host, opens, version), "the host-local settled hinge", timeout=8)
+        version = row[native_stock_door.OBSERVED]
+        hinge = await sample(fixture, opens)
+        assert hinge["collision"] == before["collision"]
+        runtime.write_json(shared / f"b-stock-door-host-settled-{index}.json",
+                           {**identity, "version": version, "hinge": hinge})
+        projected = await message(shared / f"a-stock-door-host-settled-{index}.json", matches, timeout=15)
+        assert projected["version"] == version, projected
+        same_hinge(hinge, projected["hinge"])
+        operations.append({"version": version, "host": hinge, "guest": projected["hinge"]})
+    assert guest_receipts() == prior
+    assert math.dist(before["knob"], operations[0]["host"]["knob"]) > 30, operations
+    same_hinge(before, operations[1]["host"])
+    assert checkpoint(engine)["revision"] == baseline_revision
+    runtime.write_json(shared / HOST_COMPLETE, {**identity, "pid": engine.pid, "actor": ACTOR,
+                                               "host_pawn": pawn, "baseline": before, "operations": operations,
+                                               "verified": True})

@@ -8,7 +8,7 @@ from tools.silverfish import native_crate_outcome, native_loot, native_world_loo
 from tools.silverfish.travel import OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
-from ._native_stock_door_live_fixture import PRESSED, RETRY, run_optional
+from ._native_stock_door_live_fixture import PRESSED, RETRY, run_optional as run_stock_optional
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
@@ -21,6 +21,25 @@ CLAIM_COMPLETE = "b-stock-crate-claim-proof.json"
 async def wait_message(shared, name, identity, *, timeout=12):
     return await message(shared / name, lambda row: (row.get("session"), row.get("visit"), row.get("map")) == (
         identity["session"], identity["visit"], OBSERVATORY), timeout=timeout)
+
+
+async def run_optional(shared, identity, side, run, *, name="crate", area=OBSERVATORY):
+    if name == "crate-claim":
+        try:
+            blocked = [seat for seat in ("a", "b") if not (
+                await wait_message(shared, f"{seat}-stock-crate-outcome.json", identity))["verified"]]
+        except BaseException:
+            run.close()
+            raise
+        if blocked:
+            run.close()
+            runtime.write_json(shared / f"{side}-stock-crate-claim-outcome.json", {
+                **identity, "verified": False, "blocked_by": "stock-crate-first-open", "failed_seats": blocked,
+            })
+            peer = {"a": "b", "b": "a"}[side]
+            await wait_message(shared, f"{peer}-stock-crate-claim-outcome.json", identity)
+            return
+    await run_stock_optional(shared, identity, side, run, name=name, area=area)
 
 
 def local_roll(control, operation=None):
@@ -77,8 +96,10 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     assert CRATE not in host.party.get(native_loot.STATE_KEY, {})
     await wait_message(shared, "a-stock-crate-ready.json", identity)
     for side, action in ((1, 10), (2, 11)):
-        assert await fixture.action(action, pawn) == b"stock_crate_approach_positioned"
-        runtime.write_json(shared / f"b-stock-crate-stage-{side}.json", identity)
+        result = await fixture.action(action, pawn)
+        assert result == b"stock_crate_approach_positioned", (action, result, pawn)
+        runtime.write_json(shared / f"b-stock-crate-stage-{side}.json",
+                           {**identity, "action": action, "result": result.decode("ascii")})
         pressed = await wait_message(shared, f"a-stock-crate-press-{side}.json", identity)
         if pressed["result"] == PRESSED.decode():
             break

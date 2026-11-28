@@ -125,6 +125,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             from . import _native_stock_door_live_fixture as doors
 
             await doors.run_optional(shared, identity, "a", doors.guest(shared, fixture, client, identity))
+            if doors.guest_presses_verified(shared, identity):
+                await doors.run_optional(shared, identity, "a", doors.observe_host_local(shared, fixture, client, identity),
+                                         name="door-host")
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     return identity
@@ -204,6 +207,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
             await doors.run_optional(shared, guest, "b", doors.host(shared, fixture, engine, host, guest,
                                                                    character, pawn, checkpoint))
+            if doors.guest_presses_verified(shared, guest):
+                await doors.run_optional(shared, guest, "b",
+                                         doors.press_host_local(shared, fixture, engine, host, guest, character, checkpoint),
+                                         name="door-host")
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     return pawn

@@ -12,7 +12,7 @@ GUEST_ACTIONS = ("native-guest-weapon-inspect", "native-guest-weapon-equip", "na
 SELECT_EQUIPMENT = "native-guest-weapon-select"
 COMPACT_ACTIONS = frozenset({SELECT_EQUIPMENT, "native-guest-weapon-equip", "native-guest-weapon-fire",
                              "native-guest-weapon-reload"})
-# These bridge refusals come from the Lua preflight, before it calls the native weapon operation.
+# These bridge refusals qualify the operation before stock equipment is changed.
 _PREFLIGHT_REFUSALS = frozenset({
     "A native weapon operation needs an exact guest and item GUID",
     "native_guest_weapon_fixtures_disabled",
@@ -166,12 +166,12 @@ def valid_primary_shot(kind: str, view: str) -> bool:
     return valid_shot_view(view)
 
 
-async def select_equipment(host, bridge, character: str, target: str | None, operation_id: str) -> dict:
+async def select_equipment(host, bridge, character: str, target: str | None, operation_id: str, *, resident=False) -> dict:
     if not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id):
         raise party.RuleError("invalid_operation_id")
     area = host.last_game.get("map")
     epoch, _, guid = target.partition("@") if isinstance(target, str) else ("", "", "")
-    if not GUID.fullmatch(guid) or epoch != host.zone_epoch:
+    if not GUID.fullmatch(guid) or guid == "0" * 32 or epoch != host.zone_epoch:
         raise party.RuleError("native_guest_selection_expired")
     if (not host.native_guest or not host.native_zones or host.native_profile is None or host.stopping
             or host.transitioning or host.native_checkpoint_unsafe or host.last_game.get("state") != "hosting"
@@ -183,11 +183,18 @@ async def select_equipment(host, bridge, character: str, target: str | None, ope
     if not scope.get("connected") or not (pawn := scope.get("pawn")):
         raise party.RuleError("native_guest_selection_unavailable")
 
-    await native_inventory.retain_guest_save(host, bridge, character, pawn)
+    retained = await native_inventory.retain_guest_save(host, bridge, character, pawn)
+    command = (SELECT_EQUIPMENT, pawn, guid)
+    if resident:
+        if not retained:
+            raise party.RuleError("native_guest_selection_unavailable")
+        if epoch != host.zone_epoch or area != host.last_game.get("map"):
+            raise party.RuleError("native_guest_selection_expired")
+        command += (character,)
     host.native_checkpoint_unsafe = True
     try:
         try:
-            snapshot = await combat_command(bridge, (SELECT_EQUIPMENT, pawn, guid), operation_id, timeout=3)
+            snapshot = await combat_command(bridge, command, operation_id, timeout=3)
         except LocalCommandReplyUnavailable as error:
             host.native_checkpoint_unsafe = False
             raise party.RuleError("native_guest_weapon_reply_unavailable") from error

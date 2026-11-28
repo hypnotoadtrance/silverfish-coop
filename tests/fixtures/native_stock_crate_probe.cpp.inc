@@ -2,6 +2,8 @@
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
 
+#include <numbers>
+
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
@@ -16,6 +18,133 @@ namespace
     {
         static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF");
         return allowed;
+    }
+
+    struct CrateFixtureFloor
+    {
+        U::UObject* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        U::UFunction* trace = find<U::UFunction>(STR("/Script/Engine.KismetSystemLibrary:LineTraceSingle"));
+        U::FObjectProperty* context = field<U::FObjectProperty>(trace, STR("WorldContextObject"));
+        U::FStructProperty* start = field<U::FStructProperty>(trace, STR("Start"));
+        U::FStructProperty* end = field<U::FStructProperty>(trace, STR("End"));
+        U::FArrayProperty* ignore = field<U::FArrayProperty>(trace, STR("ActorsToIgnore"));
+        U::FObjectProperty* ignored = ignore ? U::CastField<U::FObjectProperty>(ignore->GetInner()) : nullptr;
+        U::FStructProperty* hit = field<U::FStructProperty>(trace, STR("OutHit"));
+        U::FBoolProperty* self = field<U::FBoolProperty>(trace, STR("bIgnoreSelf"));
+        U::FBoolProperty* found = trace ? U::CastField<U::FBoolProperty>(trace->GetReturnProperty()) : nullptr;
+        U::UScriptStruct* hit_type = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
+        U::FStructProperty* point = field<U::FStructProperty>(hit_type, STR("ImpactPoint"));
+        U::FStructProperty* normal = field<U::FStructProperty>(hit_type, STR("ImpactNormal"));
+
+        bool qualified() const
+        {
+            const auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+            return library && library->HasAnyFlags(U::RF_ClassDefaultObject) && trace &&
+                trace->GetOuterPrivate() == library->GetClassPrivate() && trace->HasAnyFunctionFlags(U::FUNC_Native) &&
+                trace->GetNumParms() == 13 && trace->GetParmsSize() <= 512 &&
+                context && start && end && vector && start->GetStruct().Get() == vector &&
+                end->GetStruct().Get() == vector && start->GetSize() == sizeof(FixtureVector) &&
+                end->GetSize() == sizeof(FixtureVector) && ignored && hit && hit_type && hit->GetStruct().Get() == hit_type &&
+                self && found && point && normal && point->GetSize() == sizeof(FixtureVector) &&
+                normal->GetSize() == sizeof(FixtureVector);
+        }
+
+        std::optional<double> ground(U::AActor* guest, U::UObject* host, U::UObject* crate, double x, double y,
+                                     double top, double bottom) const
+        {
+            struct Parameters
+            {
+                alignas(16) std::array<std::byte, 512> storage{};
+                U::FArrayProperty* ignore;
+                U::FStructProperty* hit;
+                ~Parameters()
+                {
+                    hit->DestroyValue_InContainer(storage.data());
+                    ignore->DestroyValue_InContainer(storage.data());
+                }
+            } args{{}, ignore, hit};
+            auto* data = args.storage.data();
+            ignore->InitializeValue_InContainer(data);
+            hit->InitializeValue_InContainer(data);
+            const FixtureVector above{x, y, top}, below{x, y, bottom};
+            context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), guest);
+            std::memcpy(start->ContainerPtrToValuePtr<void>(data), above.data(), sizeof(above));
+            std::memcpy(end->ContainerPtrToValuePtr<void>(data), below.data(), sizeof(below));
+            self->SetPropertyValueInContainer(data, true);
+            U::FScriptArrayHelper actors(ignore, ignore->ContainerPtrToValuePtr<void>(data));
+            for (auto* actor : {static_cast<U::UObject*>(guest), host, crate})
+                ignored->SetObjectPropertyValue(actors.GetRawPtr(actors.AddValue()), actor);
+            library->ProcessEvent(trace, data);
+            if (!found->GetPropertyValueInContainer(data)) return {};
+            const auto* surface = hit->ContainerPtrToValuePtr<void>(data);
+            FixtureVector position{}, direction{};
+            std::memcpy(position.data(), point->ContainerPtrToValuePtr<void>(surface), sizeof(position));
+            std::memcpy(direction.data(), normal->ContainerPtrToValuePtr<void>(surface), sizeof(direction));
+            if (!std::isfinite(position[2]) || !std::isfinite(direction[2]) || direction[2] < .7 ||
+                position[2] < bottom || position[2] >= top - 1.) return {};
+            return position[2];
+        }
+    };
+
+    std::string stock_crate_approach(U::AActor* guest, U::UObject* host, U::UObject* crate, U::UObject* box,
+                                    const FixtureVector& point, bool retry)
+    {
+        constexpr auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        auto* capsule = object_field(guest, STR("CapsuleComponent"));
+        auto* camera = object_field(guest, STR("Camera"));
+        auto* half = find<U::UFunction>(STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"));
+        auto* result = half ? U::CastField<U::FFloatProperty>(half->GetReturnProperty()) : nullptr;
+        const auto extent = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+        CrateFixtureFloor ground;
+        if (!exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != guest ||
+            !live(camera) || camera->GetOuterPrivate() != guest || !result ||
+            half->GetOuterPrivate() != capsule->GetClassPrivate() || half->GetNumParms() != 1 ||
+            half->GetParmsSize() != sizeof(float) || result->GetOffset_Internal() ||
+            !half->HasAnyFunctionFlags(U::FUNC_Native) || !ground.qualified() || !extent || (*extent)[2] <= 0)
+            return "crate_fixture_floor_probe_schema_unavailable";
+        float half_height{};
+        capsule->ProcessEvent(half, &half_height);
+        if (!std::isfinite(half_height) || half_height < 20.f || half_height > 150.f)
+            return "crate_fixture_stock_capsule_unavailable";
+        const auto facing = guest->K2_GetActorRotation();
+        const auto original = guest->K2_GetActorLocation();
+        const auto forward = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
+        const auto bearing = forward ? std::atan2((*forward)[1], (*forward)[0]) : 0.;
+        constexpr std::array turns{0, 45, -45, 90, -90, 135, -135, 180};
+        unsigned floor_count{}, moves{};
+        auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
+        const auto publish = [&] {
+            if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
+                update->HasAnyFunctionFlags(U::FUNC_Native)) guest->ProcessEvent(update, nullptr);
+        };
+        for (const double distance : {125., 155., 195., 225.})
+        {
+            for (int turn : turns)
+            {
+                const double angle = bearing + turn * std::numbers::pi / 180.;
+                const double x = point[0] + distance * std::cos(angle), y = point[1] + distance * std::sin(angle);
+                if (retry && std::hypot(x - original.X(), y - original.Y()) < 65.) continue;
+                const auto floor = ground.ground(guest, host, crate, x, y, point[2] + 135., point[2] - 235.);
+                if (!floor) continue;
+                ++floor_count;
+                const double z = *floor + half_height + 2.;
+                if (!guest->K2_TeleportTo(U::FVector{x, y, z}, facing)) continue;
+                ++moves;
+                const auto actual = guest->K2_GetActorLocation();
+                const auto eye = zone_fixture_vector(camera, location);
+                if (!eye || (*eye)[2] <= point[2] + (*extent)[2] + 12. ||
+                    std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - z) > 18. ||
+                    std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1], (*eye)[2] - point[2]) > 235.) continue;
+                publish();
+                return "stock_crate_approach_positioned";
+            }
+        }
+        if (moves)
+        {
+            if (!guest->K2_TeleportTo(original, facing)) return "crate_fixture_stock_approach_rollback_failed";
+            publish();
+        }
+        return std::format("crate_fixture_stock_approach_not_found:floor={},teleports={}", floor_count, moves);
     }
 
     std::string stock_crate_pickup(const Seat& seat, std::string_view actor_name)
@@ -120,15 +249,6 @@ namespace
         auto* guest = peer.pawn;
         if (!guest || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
             !bool_field(guest, STR("Dead"), false)) return "crate_fixture_guest_not_exact";
-        const auto forward = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
-        if (!forward || std::abs((*forward)[2]) > .35) return "crate_fixture_stock_box_axes_unavailable";
-        const double distance = request.action == 10 ? 120. : -120.;
-        const U::FVector where{(*point)[0] + distance * (*forward)[0], (*point)[1] + distance * (*forward)[1],
-                              (*point)[2] + 45.};
-        if (!guest->K2_TeleportTo(where, guest->K2_GetActorRotation())) return "crate_fixture_stock_teleport_failed";
-        auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
-        if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
-            update->HasAnyFunctionFlags(U::FUNC_Native)) guest->ProcessEvent(update, nullptr);
-        return "stock_crate_approach_positioned";
+        return stock_crate_approach(guest, pawn, crate, box, *point, request.action == 11);
     }
 }

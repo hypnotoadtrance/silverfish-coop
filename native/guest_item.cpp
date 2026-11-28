@@ -3218,11 +3218,11 @@ namespace
         return 6;
     }
 
-    int select_stock_equipment(const Lua& lua)
+    auto select_equipment(Context& context) -> silverfish::native_guest_item::DetachedEquipmentSelection
     {
-        const auto refuse = [&](std::string_view reason) { return result(lua, false, reason); };
-        Context context;
-        if (!resolve(lua, context, nullptr).empty() || !ready_pawn(context) ||
+        using Selection = silverfish::native_guest_item::DetachedEquipmentSelection;
+        const auto refuse = [](std::string_view reason) { return Selection{false, reason}; };
+        if (!ready_pawn(context) ||
             std::ranges::any_of(smg_holds, [&](const SmgHold& hold) {
                 return hold.fenced && hold.pawn.Get() == context.pawn;
             })) return refuse("native_guest_selection_refused_owner");
@@ -3244,7 +3244,18 @@ namespace
             return ammo && ammo->GetPropertyValueInContainer(actor) == loaded &&
                 selected.ammo->GetPropertyValueInContainer(selected.item) == loaded;
         };
-        if (verifies(inventory)) return proof(lua, true, "equipped", loaded, loaded);
+        const auto selection = [&](const Inventory& selected) {
+            Selection result{true, "equipped", {}, loaded};
+            result.actor = equipped(context, selected);
+            if (const auto* profile = stock_magazine(context.weapon))
+            {
+                result.kind = profile->kind;
+                if (const auto* ammo = saved_magazine_round(*profile, context.weapon, selected))
+                    result.ammo_class = RC::to_utf8_string(std::wstring_view{ammo->item});
+            }
+            return result;
+        };
+        if (verifies(inventory)) return selection(inventory);
 
         EquipCall call;
         if (!call.valid(context.pawn)) return refuse("native_guest_selection_refused_schema");
@@ -3263,7 +3274,16 @@ namespace
         Inventory after;
         if (!ownership_current(context) || !locate(context, after).empty() || after.equipment_index != target ||
             !verifies(after)) return refuse("mutation_unverified_guest_equipment_selection");
-        return proof(lua, true, "equipped", loaded, loaded);
+        return selection(after);
+    }
+
+    int select_stock_equipment(const Lua& lua)
+    {
+        Context context;
+        if (!resolve(lua, context, nullptr).empty()) return result(lua, false, "native_guest_selection_refused_owner");
+        const auto selected = select_equipment(context);
+        return selected.accepted ? proof(lua, true, selected.status, selected.rounds, selected.rounds)
+                                 : result(lua, false, selected.status);
     }
 
     struct LocalSelection
@@ -5216,6 +5236,22 @@ std::optional<silverfish::native_guest_item::EquipmentSelection> silverfish::nat
     const auto& guid = local_selection.guid;
     return EquipmentSelection{
         local_selection.sequence, std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]), actor};
+}
+
+silverfish::native_guest_item::DetachedEquipmentSelection silverfish::native_guest_item::select_detached_equipment(
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid)
+{
+    Context context;
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !parse_guid(guid, context.guid) ||
+        !bind_detached_owner(context, pawn, save).empty()) return {false, "native_guest_selection_refused_owner"};
+    return select_equipment(context);
+}
+
+bool silverfish::native_guest_item::still_equipped(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* actor)
+{
+    return Unreal::IsInGameThreadRaw() && live(pawn) && live(save) && live(actor) &&
+        object(pawn, STR("EquipedItem")) == actor && object(pawn, STR("Save")) == save &&
+        boolean(actor, STR("bActorIsBeingDestroyed"), false);
 }
 
 silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_guest_item::capture_inventory_bootstrap(

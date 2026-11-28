@@ -5,20 +5,28 @@ namespace silverfish::stock_door_fixture
 {
     namespace U = RC::Unreal;
 
-    std::string_view press(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
-                          const char* private_flag)
+    template <bool host>
+    static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                                        const char* private_flag)
     {
-        auto& binding = resident.binding;
-        const auto now = Clock::now();
-        if (!env_flag(private_flag) || !fixture_enabled() ||
-            !available() || now >= binding.expires || binding.pawn.Get() != pawn ||
-            !live_scope(binding) || !resident_visit_matches() || !standing(pawn) || !live(knob))
-            return "door_fixture_guest_input_not_ready";
-        prune_resident_presses(now);
+        if (!env_flag(private_flag) || !fixture_enabled() || !available() || !standing(pawn) || !live(knob))
+            return "door_fixture_stock_input_not_ready";
+        Scope local;
+        if constexpr (host)
+        {
+            if (const auto failure = bind_scope(local, address(pawn), true, pawn); !failure.empty()) return failure;
+        }
+        const auto& binding = host ? local : resident.binding;
+        const auto current = [&] {
+            if (binding.pawn.Get() != pawn || !live_scope(binding)) return false;
+            return host || (Clock::now() < binding.expires && resident_visit_matches());
+        };
+        if (!current()) return host ? "door_fixture_stock_input_not_ready" : "door_fixture_guest_input_not_ready";
+        if constexpr (!host) prune_resident_presses(Clock::now());
         auto* action = binding.action.Get();
         auto* held = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
         ValueFactory factory;
-        if (event_depth || resident.count || resident_sequence == max_sequence ||
+        if (event_depth || (!host && (resident.count || resident_sequence == max_sequence)) ||
             !held || held->GetPropertyValueInContainer(pawn) || !binding.completed.function.Get() ||
             !factory.bind(action, binding.started.value->GetStruct().Get()))
             return "door_fixture_stock_input_not_ready";
@@ -84,18 +92,28 @@ namespace silverfish::stock_door_fixture
         {
             const auto before = resident_sequence;
             factory.dispatch(pawn, action, binding.started, true);
-            if (!live_scope(binding) || binding.pawn.Get() != pawn || !resident_visit_matches())
-                return "door_fixture_input_owner_changed";
+            if (!current()) return "door_fixture_input_owner_changed";
             factory.dispatch(pawn, action, binding.completed, false);
-            if (!live_scope(binding) || binding.pawn.Get() != pawn || !resident_visit_matches())
-                return "door_fixture_input_owner_changed";
+            if (!current()) return "door_fixture_input_owner_changed";
             held->SetPropertyValueInContainer(pawn, false);
-            result = resident_sequence == before + 1 && resident.count == 1 &&
-                resident.receipts[resident.first].focus.Get() == knob
+            result = (host || (resident_sequence == before + 1 && resident.count == 1 &&
+                resident.receipts[resident.first].focus.Get() == knob))
                 ? "stock_interact_pressed" : "door_fixture_exact_press_not_recorded";
         }
         restore.set(camera, saved);
         pawn->ProcessEvent(trace, nullptr);
         return result;
+    }
+
+    std::string_view press(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                          const char* private_flag)
+    {
+        return press_stock<false>(pawn, knob, target, private_flag);
+    }
+
+    std::string_view press_host(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                               const char* private_flag)
+    {
+        return press_stock<true>(pawn, knob, target, private_flag);
     }
 }

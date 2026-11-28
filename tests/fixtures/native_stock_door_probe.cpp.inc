@@ -4,6 +4,7 @@
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+    std::string_view press_host(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
 }
 
 namespace
@@ -106,26 +107,34 @@ namespace
         auto* panel = object_field(door, STR("DoorMesh"));
         if (!live(knob) || !live(panel) || knob->GetOuterPrivate() != door || panel->GetOuterPrivate() != door)
             return "door_fixture_exact_components_unavailable";
-        if (request.action == 6 && role == Role::client)
-            return std::string(silverfish::stock_door_fixture::press(pawn, knob, pose->knob_location,
-                                                                     "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
+        if (request.action == 6)
+        {
+            const auto press = role == Role::host ? silverfish::stock_door_fixture::press_host
+                                                  : silverfish::stock_door_fixture::press;
+            return std::string(press(pawn, knob, pose->knob_location, "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
+        }
         if ((request.action == 5 || request.action == 8) && role == Role::host)
         {
-            const auto roster = session::observe_host_roster(world, stock_door_map, stock.controller, pawn, 1);
-            if (!roster.roster || roster.roster->guests.size() != 1) return "door_fixture_roster_unavailable";
-            const auto& peer = roster.roster->guests.front();
-            auto* guest = peer.pawn;
-            if (!guest || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
-                !bool_field(guest, STR("Dead"), false)) return "door_fixture_guest_not_exact";
+            auto* approaching = pawn;
+            if (request.pawn != RC::to_utf8_string(pawn->GetFullName()))
+            {
+                const auto roster = session::observe_host_roster(world, stock_door_map, stock.controller, pawn, 1);
+                if (!roster.roster || roster.roster->guests.size() != 1) return "door_fixture_roster_unavailable";
+                const auto& peer = roster.roster->guests.front();
+                approaching = peer.pawn;
+                if (!approaching || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
+                    !bool_field(approaching, STR("Dead"), false)) return "door_fixture_guest_not_exact";
+            }
             const auto normal = door_fixture_normal(*pose);
             if (!normal) return "door_fixture_hinge_axes_unavailable";
             const double distance = request.action == 5 ? 128. : -128.;
             const auto& point = pose->knob_location;
             const U::FVector where{point[0] + distance * (*normal)[0], point[1] + distance * (*normal)[1], point[2]};
-            if (!guest->K2_TeleportTo(where, guest->K2_GetActorRotation())) return "door_fixture_stock_teleport_failed";
+            if (!approaching->K2_TeleportTo(where, approaching->K2_GetActorRotation()))
+                return "door_fixture_stock_teleport_failed";
             auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
             if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
-                update->HasAnyFunctionFlags(U::FUNC_Native)) guest->ProcessEvent(update, nullptr);
+                update->HasAnyFunctionFlags(U::FUNC_Native)) approaching->ProcessEvent(update, nullptr);
             return "stock_door_approach_positioned";
         }
         if (request.action != 7) return "door_fixture_wrong_role";

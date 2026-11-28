@@ -1705,7 +1705,8 @@ namespace silverfish::shared_loot
     std::optional<ResidentRoll> open_resident_crate(Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, Unreal::UObject* save)
     {
-        if (!Unreal::IsInGameThreadRaw() || !world || !live(press.component) || !live(press.pawn)) return {};
+        if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
+            opening || !world || !live(press.component) || !live(press.pawn)) return {};
         auto* actor = press.component->GetOuterPrivate();
         if (!resident_crate(actor, world) || object_field(actor, STR("Box")) != press.component) return {};
         const auto current = native_interaction_input::peek_resident_interaction();

@@ -2494,6 +2494,7 @@ class Host:
             return {"ok": False, "error": "native_session_leave_pending"}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
+            native_guest_weapon.SELECT_EQUIPMENT,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
@@ -2635,7 +2636,8 @@ class Host:
             elif action == native_guest_weapon.SELECT_EQUIPMENT:
                 async with self.smg_holds.lock if self.smg_holds is not None else contextlib.nullcontext():
                     result = await native_guest_weapon.select_equipment(
-                        self, bridge, character, target, request["operation_id"])
+                        self, bridge, character, target, request["operation_id"], resident=self.resident_native_host,
+                    )
             elif action == native_guest_weapon.SET_FIRE_MODE:
                 result = await native_guest_weapon.store_fire_mode(self, bridge, character, target)
             elif action in native_guest_weapon.GUEST_ACTIONS:

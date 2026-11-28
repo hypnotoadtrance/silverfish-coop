@@ -120,7 +120,7 @@ namespace
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release,
-        resident_door_dispatch, resident_door_project,
+        resident_door_dispatch, resident_door_project, resident_equipment_select,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
@@ -314,6 +314,9 @@ namespace
         if (id_end + 1 + payload.size() > native_reload_command_limit) return NativeCommand::none;
         if (owner == ResidentOwner::guest && action == guest_reload_project_action) return NativeCommand::reload_project;
         if (id_end + 1 + payload.size() > native_command_limit) return NativeCommand::none;
+        if (owner == ResidentOwner::host && resident_status_enabled && !coop_lua_registered &&
+            action == "native-guest-weapon-select")
+            return NativeCommand::resident_equipment_select;
         if (owner == ResidentOwner::host && resident_status_enabled && !coop_lua_registered &&
             action == "native-stock-door-guest-interact")
             return NativeCommand::resident_door_dispatch;
@@ -2254,6 +2257,46 @@ namespace
         peers = current;
     }
 
+    struct ResidentEquipmentReceipt
+    {
+        RC::Unreal::FWeakObjectPtr world, pawn, save, actor;
+        std::string operation, guid, ammo_class;
+        std::string_view kind, status;
+        int rounds{};
+        bool accepted{};
+    };
+    thread_local std::deque<ResidentEquipmentReceipt> resident_equipment;
+    thread_local std::vector<ResidentEquipmentReceipt> resident_held;
+
+    void append_resident_equipment(std::string& frame, const silverfish::session_observation::HostRoster& roster)
+    {
+        namespace session = silverfish::session_observation;
+        namespace items = silverfish::native_guest_item;
+        std::erase_if(resident_equipment, [&roster](const auto& receipt) {
+            return receipt.world.Get() != roster.world || !receipt.pawn.Get() || !receipt.save.Get();
+        });
+        std::erase_if(resident_held, [&](const auto& held) {
+            return held.world.Get() != roster.world ||
+                !items::still_equipped(held.pawn.Get(), held.save.Get(), held.actor.Get()) ||
+                std::ranges::none_of(roster.guests, [&](const auto& member) {
+                    return member.state == session::RosterMemberState::ready && member.pawn == held.pawn.Get();
+                });
+        });
+        for (const auto& member : roster.guests)
+        {
+            const auto current = std::ranges::find_if(resident_held, [&](const auto& held) {
+                return held.pawn.Get() == member.pawn;
+            });
+            if (current == resident_held.end() || current->kind.empty()) continue;
+            frame.append("native-guest-equipped-weapon\t");
+            append_status_field(frame, member.pawn_name);
+            frame.append("\t").append(current->guid).append("\t").append(current->kind).append("\t")
+                .append(std::to_string(current->rounds)).append("\t-\t");
+            append_status_field(frame, current->ammo_class.empty() ? "-" : current->ammo_class);
+            frame.push_back('\n');
+        }
+    }
+
     void discard_resident_escrows(RC::Unreal::UWorld* world = nullptr);
 
     bool tick_native_resident_host(RC::Unreal::UEngine* engine,
@@ -2290,6 +2333,8 @@ namespace
             pause::clear_host();
             zone::clear_resident_host();
             discard_resident_escrows();
+            resident_equipment.clear();
+            resident_held.clear();
             return false;
         }
         if (retiring)
@@ -2298,6 +2343,8 @@ namespace
             zone::clear_resident_host();
             clear_resident_doors();
             discard_resident_escrows();
+            resident_equipment.clear();
+            resident_held.clear();
         }
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + resident_status_period;
@@ -2414,6 +2461,7 @@ namespace
             if (observation->roster)
             {
                 append_ordinary_host_roster(frame, *observation->roster);
+                append_resident_equipment(frame, *observation->roster);
                 frame.append("native-paired-save-capture\t1\n");
                 frame.append(silverfish::native_host_guest_save::status_rows(
                     *observation->roster, connection.pawns.front().save, scope));
@@ -3613,6 +3661,77 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
+    void dispatch_resident_equipment(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view status, RC::Unreal::UEngine* engine)
+    {
+        namespace session = silverfish::session_observation;
+        namespace host = silverfish::native_host_resume;
+        namespace guests = silverfish::native_host_guest_save;
+        namespace items = silverfish::native_guest_item;
+        if (!claim_native_command(ticket, NativeCommand::resident_equipment_select, fields.size() == 6)) return;
+        const auto sequence = resident_status_sequence(status);
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto area = session::world_package(world);
+        const auto operation = fields[5];
+        ResidentEquipmentReceipt selected{};
+        selected.status = "native_guest_selection_refused_owner";
+        int clients{};
+        if (world && sequence && fields[2].size() <= 512 && operation.starts_with("op:") &&
+            native_scope_id(operation.substr(3)))
+        {
+            const auto observation = host::observe_ordinary(world, std::nullopt);
+            if (observation && observation->phase == session::Phase::hosting && observation->roster &&
+                observation->connection && !observation->connection->pawns.empty())
+            {
+                clients = observation->connection->clients;
+                const auto& roster = *observation->roster;
+                auto* stock = observation->connection->pawns.front().save;
+                auto* save = guests::find_live(roster, stock, observation->scope, fields[4], fields[2]);
+                const auto member = std::ranges::find(roster.guests, fields[2], &session::RosterMember::pawn_name);
+                if (save && member != roster.guests.end())
+                {
+                    const auto receipt = std::ranges::find_if(resident_equipment, [&](const auto& prior) {
+                        return prior.operation == operation && prior.world.Get() == world && prior.pawn.Get() == member->pawn &&
+                            prior.save.Get() == save;
+                    });
+                    if (receipt != resident_equipment.end())
+                    {
+                        if (receipt->guid == fields[3]) selected = *receipt;
+                        else selected.status = "native_guest_selection_refused_operation_conflict";
+                    }
+                    else
+                    {
+                        const auto result = items::select_detached_equipment(member->pawn, save, fields[3]);
+                        selected = {world, member->pawn, save, result.actor, std::string{operation}, std::string{fields[3]},
+                            result.ammo_class, result.kind, result.status, result.rounds, result.accepted};
+                        if (result.accepted || result.status.starts_with("mutation_unverified_"))
+                        {
+                            if (resident_equipment.size() >= 64) resident_equipment.pop_front();
+                            resident_equipment.push_back(selected);
+                            if (result.accepted)
+                            {
+                                const auto held = std::ranges::find_if(resident_held, [&](const auto& old) {
+                                    return old.pawn.Get() == member->pawn && old.world.Get() == world;
+                                });
+                                if (held == resident_held.end()) resident_held.push_back(selected);
+                                else *held = selected;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::string output{"native-guest-weapon-reply\t1\n"};
+        append_loot_columns(output, {"schema", "1"});
+        append_loot_columns(output, {"seq", std::to_string(sequence)});
+        append_loot_columns(output, {"ack", fields[0], "accepted", "stock guest equipment selection reported"});
+        append_loot_columns(output, {"session", "host", "hosting", area, std::to_string(clients), "0"});
+        const auto rounds = selected.accepted ? std::to_string(selected.rounds) : "-";
+        append_loot_columns(output, {"native-guest-weapon", area, "select", fields[2], fields[3],
+            selected.accepted ? "1" : "0", selected.status, "-", "-", rounds, rounds, "-", "-", "-", "-"});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+    }
+
     void dispatch_native_command(RC::Unreal::UEngine* engine)
     {
         if (native_queued.load(std::memory_order_acquire) == NativeCommand::none ||
@@ -3657,6 +3776,8 @@ namespace
             dispatch_guest_inventory(ticket, action, fields, *snapshot, engine, inventory_body);
         else if (action == NativeCommand::resident_door_dispatch || action == NativeCommand::resident_door_project)
             dispatch_resident_door(ticket, action, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_equipment_select)
+            dispatch_resident_equipment(ticket, fields, *snapshot, engine);
         else if (resident_loot_command(action))
         {
             if (action == NativeCommand::resident_world_loot_frame || action == NativeCommand::resident_world_loot_claim ||
@@ -4418,6 +4539,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool reload_project = native_action == NativeCommand::reload_project;
     const bool door_project = native_action == NativeCommand::resident_door_project;
     const bool door_dispatch = native_action == NativeCommand::resident_door_dispatch;
+    const bool resident_select = native_action == NativeCommand::resident_equipment_select;
     const bool inventory_apply = native_action == NativeCommand::inventory_apply;
     const bool inventory_capture = native_action == NativeCommand::inventory_capture;
     const bool resident_loot = resident_loot_command(native_action);
@@ -4425,7 +4547,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
-            !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot)) return 0;
+            !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
@@ -4435,6 +4557,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (reload_fixture && parsed->count != 3) ||
             (reload_project && parsed->count != 17) ||
             (door_project && parsed->count < 5) || (door_dispatch && parsed->count != 6) ||
+            (resident_select && parsed->count != 6) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
     if (inventory_apply)

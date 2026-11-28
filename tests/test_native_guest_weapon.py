@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import uuid
 import time
@@ -371,6 +372,55 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.native_checkpoint_unsafe)
         self.assertFalse(host.stopping)
         self.assertEqual(host.party["receipts"], {})
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_quick_slot_selection_uses_authenticated_owner_and_compact_reply(self):
+        host = self.host()
+        character, pawn, guid, operation = str(uuid.uuid4()), "exact pawn", "A" * 32, "b" * 32
+        party.add_player(host.party, character)
+        host.native_zones, host.zone_epoch, host.resident_native_host = True, "current", True
+        host.native_recipients = lambda: {character: {"connected": True, "pawn": pawn}}
+        host.authenticated_guest = lambda peer: ("guest", character) if peer == "peer" else None
+        host.guest_leave_pending = lambda peer: False
+        host.smg_holds, host.native_requests = None, asyncio.Queue()
+        host.native_request_ready = asyncio.Event()
+        host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
+        host.pickup_audio = SimpleNamespace(frame=lambda *args, **kwargs: None)
+        host.pending_guest_saves = {character: (pawn, {})}
+
+        status = "schema\t1\nseq\t20\nsession\thost\thosting\tzone\t1\t0\nnative-resident-host-status\t1\n"
+
+        async def reply(payload, timeout):
+            nonce, action, sent_pawn, item, sent_character, op = payload.decode().strip().split("\t")
+            self.assertEqual((action, sent_pawn, item, sent_character, op),
+                             (native_guest_weapon.SELECT_EQUIPMENT, pawn, guid, character, "op:" + operation))
+            return (native_guest_weapon.REPLY_HEADER + status + f"ack\t{nonce}\taccepted\tstock equipment selected\n"
+                    + f"native-guest-weapon\tzone\tselect\t{pawn}\t{guid}\t1\tequipped\t-\t-\t1\t1\t-\t-\t-\t-\n")
+
+        bridge = runtime.Bridge(Path("."), None)
+        command = AsyncMock(side_effect=reply)
+        bridge.local_bridge = SimpleNamespace(command=command, read_status=Mock(return_value=(
+            status + f"native-guest-equipped-weapon\t{pawn}\t{guid}\trusty-pistol\t1\n")))
+        host.last_game = bridge.snapshot()
+        host.last_game["native_guest_save_retention"] = True
+        before = host.last_game
+
+        request = {"action": native_guest_weapon.SELECT_EQUIPMENT, "target": f"current@{guid}", "operation_id": operation}
+        self.assertEqual(service.Host.guest_request(host, "unknown", request), {"ok": False, "error": "guest_not_active"})
+        rejected = service.Host.guest_request(host, "peer", dict(request, action=native_guest_weapon.RELOAD))
+        self.assertEqual(rejected, {"ok": False, "error": "native_host_action_unavailable"})
+        task = asyncio.create_task(service.Host.guest_request(host, "peer", request))
+        await asyncio.wait_for(host.native_request_ready.wait(), 1)
+        await service.Host.service_guest_native_requests(host, bridge)
+        result = await task
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["native_guest_weapon"]["guid"], guid)
+        self.assertIs(host.last_game, before)
+        self.assertEqual(host.last_game[native_guest_weapon.EQUIPPED][pawn],
+                         {"guid": guid, "kind": "rusty-pistol", "rounds": 1})
+        self.assertFalse(host.native_checkpoint_unsafe)
+        command.assert_awaited_once()
         host.checkpoint_native.assert_not_awaited()
 
     async def test_selector_choice_retains_the_enrolled_guest_save_without_a_checkpoint(self):
