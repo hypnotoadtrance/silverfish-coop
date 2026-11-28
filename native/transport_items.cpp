@@ -2425,13 +2425,14 @@ namespace
         return row && offers && index < Unreal::FScriptArrayHelper(offers, offers->ContainerPtrToValuePtr<void>(row)).Num();
     }
 
-    bool read_guest_blueprint(Unreal::UObject* manager, Unreal::UObject* save, Unreal::UObject* item_class, bool cursor,
-                              Iteration& iteration)
+    template <typename Finish>
+    bool open_guest_blueprint(Unreal::UObject* manager, Unreal::UObject* save, Unreal::UObject* item_class, bool cursor,
+        Unreal::UObject* world, Unreal::UObject* pawn, Unreal::UObject* controller, Iteration& iteration, Finish&& finish)
     {
         using Unreal::UObjectGlobals::StaticFindObject;
         auto* type = Unreal::Cast<Unreal::UClass>(item_class);
         auto* base = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_item_path);
-        if (!type || !base || !type->IsChildOf(base) || Clock::now() >= host_drop_scope.expires) return false;
+        if (!type || !base || !type->IsChildOf(base) || !live(world) || !live(pawn) || !live(controller)) return false;
         auto* use = base->GetFunctionByNameInChain(entries->use_primary);
         // Opening the recipe never spawns the item actor, whose BeginPlay may be authored by a child.
         if (!use || use->GetOuterPrivate() != base || type->GetFunctionByNameInChain(entries->use_primary) != use ||
@@ -2444,7 +2445,6 @@ namespace
         auto* title = field<Unreal::FTextProperty>(defaults, STR("Title"));
         auto* notes = field<Unreal::FTextProperty>(defaults, STR("Notes"));
         auto* widget = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_widget_path);
-        auto* pawn = scope.pawn.Get();
         auto* dead = field<Unreal::FBoolProperty>(pawn, STR("Dead"));
         auto* submerged = field<Unreal::FBoolProperty>(pawn, STR("HeadUnderWater"));
         if (!category || category->GetPropertyValueInContainer(defaults) != 9 || !stacks ||
@@ -2454,7 +2454,6 @@ namespace
         const int index = recipe->GetPropertyValueInContainer(defaults);
         if (!stock_blueprint_recipe(widget->GetClassDefaultObject().Get(), index)) return false;
 
-        auto* controller = scope.controller.Get();
         auto* library = StaticFindObject<Unreal::UObject*>(nullptr, nullptr, STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
         auto* create = StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
         const auto menu_name = Unreal::FName{STR("AddMenu")};
@@ -2483,9 +2482,9 @@ namespace
         if (!iteration.OriginalFunctionCallPrevented()) iteration.PreventOriginalFunctionCall();
         if (!iteration.OriginalFunctionCallPrevented()) return true;
         const Unreal::FWeakObjectPtr inventory_manager{manager};
-        CreateArgs args{scope.world.Get(), widget, controller};
+        CreateArgs args{world, widget, controller};
         library->ProcessEvent(create, &args);
-        if (!live(args.result) || args.result->GetClassPrivate() != widget || !same_widget_player(args.result) ||
+        if (!live(args.result) || args.result->GetClassPrivate() != widget || !same_widget_player(args.result, controller, pawn) ||
             inventory_manager.Get() != manager) return false;
         const Unreal::FWeakObjectPtr page{args.result};
         auto* page_index = field<Unreal::FIntProperty>(args.result, STR("CraftingIndex"));
@@ -2495,18 +2494,29 @@ namespace
         page_index->SetPropertyValueInContainer(args.result, index);
         page_title->CopyCompleteValue(page_title->ContainerPtrToValuePtr<void>(args.result), title->ContainerPtrToValuePtr<void>(defaults));
         page_text->CopyCompleteValue(page_text->ContainerPtrToValuePtr<void>(args.result), notes->ContainerPtrToValuePtr<void>(defaults));
-        if (cursor)
-        {
-            guest_use_cursor = {};
-            clear_stash_cursor(manager);
-        }
-        else manager->ProcessEvent(close, nullptr);
-        if (page.Get() != args.result || inventory_manager.Get() != manager || scope.controller.Get() != controller ||
-            canonical_host_save() != save || !qualified_drop_seat(false)) return true;
-        auto* screen = object_field(manager, STR("ParentScreen"));
-        if (exact_drop_screen(manager, screen, object_field(screen, STR("BackpackPanel"))))
+        if (!cursor) manager->ProcessEvent(close, nullptr);
+        if (inventory_manager.Get() == manager && finish() && page.Get() == args.result)
             controller->ProcessEvent(add, &args.result);
         return true;
+    }
+
+    bool read_guest_blueprint(Unreal::UObject* manager, Unreal::UObject* save, Unreal::UObject* item_class, bool cursor,
+                              Iteration& iteration)
+    {
+        if (Clock::now() >= host_drop_scope.expires) return false;
+        auto* controller = scope.controller.Get();
+        return open_guest_blueprint(manager, save, item_class, cursor, scope.world.Get(), scope.pawn.Get(),
+            controller, iteration, [&] {
+                if (cursor)
+                {
+                    guest_use_cursor = {};
+                    clear_stash_cursor(manager);
+                }
+                if (scope.controller.Get() != controller || canonical_host_save() != save || !qualified_drop_seat(false))
+                    return false;
+                auto* screen = object_field(manager, STR("ParentScreen"));
+                return exact_drop_screen(manager, screen, object_field(screen, STR("BackpackPanel")));
+            });
     }
 
     void queue_guest_stack_merge(Unreal::UObject* manager, Unreal::UObject* screen, Unreal::UObject* panel,
@@ -3341,12 +3351,20 @@ namespace
         std::string body;
     };
 
+    struct ResidentBlueprintDrag
+    {
+        Unreal::FWeakObjectPtr manager, item_class;
+        Guid guid{};
+        int count{};
+    };
+
     struct ResidentUseScope
     {
         Unreal::FWeakObjectPtr world, pawn, controller, instance, save, screen, manager, panel;
         std::uintptr_t manager_address{}; // Reject unrelated callbacks without resolving a weak pointer.
         std::string session, visit, map, scope;
         std::optional<ResidentUseAttempt> attempt;
+        ResidentBlueprintDrag blueprint_drag;
         std::deque<ResidentUseRecord> pending;
     };
 
@@ -3427,6 +3445,64 @@ namespace
         return found;
     }
 
+    bool resident_blueprint_avatar_slot(Unreal::UObject* manager, Unreal::UFunction* function, const void* parameters)
+    {
+        auto* target = field<Unreal::FObjectProperty>(function, STR("InventoryWidget"));
+        auto* index = field<Unreal::FIntProperty>(function, STR("Index"));
+        const auto input = [](Unreal::FProperty* parameter, int offset) {
+            return parameter && parameter->GetOffset_Internal() == offset && parameter->HasAnyPropertyFlags(Unreal::CPF_Parm) &&
+                !parameter->HasAnyPropertyFlags(Unreal::CPF_OutParm | Unreal::CPF_ReturnParm);
+        };
+        if (!parameters || function != manager->GetClassPrivate()->GetFunctionByNameInChain(entries->insert_item) ||
+            function->GetOuterPrivate() != manager->GetClassPrivate() ||
+            function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            function->GetNumParms() != 2 || function->GetReturnProperty() ||
+            function->GetParmsSize() < 12 || function->GetParmsSize() > 16 || !input(target, 0) || !input(index, 8))
+            return false;
+        auto* card = object_value(target, parameters);
+        return live(card) && card == object_field(resident_use.screen.Get(), STR("PlayerCard")) &&
+            same_widget_player(card, resident_use.controller.Get(), resident_use.pawn.Get());
+    }
+
+    bool resident_blueprint_type(Unreal::UClass* type)
+    {
+        auto* base = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_item_path);
+        return type && base && type->IsChildOf(base);
+    }
+
+    bool resident_read_blueprint(Iteration& iteration, Unreal::UObject* manager, Unreal::UObject* save,
+        const ItemView& item, Unreal::UClass* type, const Guid& guid, std::optional<ResidentUseRow> row, int count, bool cursor)
+    {
+        const auto drag = resident_use.blueprint_drag;
+        if (!resident_blueprint_type(type) || !row || (row->ammo && *row->ammo != count) ||
+            (cursor ? drag.manager.Get() != manager || drag.item_class.Get() != type || drag.guid != guid ||
+                drag.count != count : !row->ammo)) return false;
+        auto* finish_cursor = cursor ? stock_no_args(manager, row->ammo ? entries->clear_held : entries->return_item) : nullptr;
+        if (cursor && !finish_cursor) return false;
+
+        auto* controller = resident_use.controller.Get();
+        return open_guest_blueprint(manager, save, type, cursor, resident_use.world.Get(), resident_use.pawn.Get(),
+            controller, iteration, [&] {
+                const auto current = [&] {
+                    return current_resident_use() && resident_use.save.Get() == save &&
+                        resident_use.controller.Get() == controller && exact_resident_use_menu(manager);
+                };
+                if (!current()) return false;
+                if (cursor)
+                {
+                    resident_use.blueprint_drag = {};
+                    // A stock drag can move the real row to the cursor. Return
+                    // it by the inventory's normal route before opening Read.
+                    manager->ProcessEvent(finish_cursor, nullptr);
+                    if (!current()) return false;
+                    auto* holding = field<Unreal::FBoolProperty>(manager, STR("HoldingItem"));
+                    if (!holding || holding->GetPropertyValueInContainer(manager)) return false;
+                }
+                const auto retained = resident_use_row(save, item.structure, type, guid);
+                return retained && retained->ammo == count;
+            });
+    }
+
     bool resident_use_class_path(std::string_view path)
     {
         const auto separator = path.find('.');
@@ -3447,7 +3523,7 @@ namespace
     }
 
     void resident_use_pre(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
-        StockCall call, const Unreal::FFrame* frame = nullptr)
+        StockCall call, const void* parameters, const Unreal::FFrame* frame = nullptr)
     {
         if (!function || !context) return;
         if (auto& running = resident_use.attempt; running)
@@ -3460,24 +3536,29 @@ namespace
             iteration.OriginalFunctionCallPrevented()) return;
         const auto name = function->GetNamePrivate();
         const bool menu_use = name == entries->action_use;
-        if ((!menu_use && name != entries->use_held) || resident_use.pending.size() >= max_pending_resident_uses ||
-            !current_resident_use() || stock_no_args(context, name) != function || !exact_resident_use_menu(context)) return;
+        const bool taking = name == entries->finish_take;
+        const bool inserting = name == entries->insert_item;
+        if ((!menu_use && !taking && !inserting && name != entries->use_held) ||
+            !current_resident_use() || !exact_resident_use_menu(context)) return;
+        if (inserting ? !resident_blueprint_avatar_slot(context, function, parameters) :
+            stock_no_args(context, name) != function) return;
 
         auto* save = resident_use.save.Get();
-        const auto item = manager_item(context, name);
+        auto* hovered = taking ? object_field(context, STR("HoveredCard")) : nullptr;
+        const auto item = taking ? card_item(hovered) : manager_item(context, name);
         const GuidFields identity(item.structure);
+        if (taking) resident_use.blueprint_drag = {};
         if (!identity.valid() || !item.value || item.artifact) return;
         auto* type = Unreal::Cast<Unreal::UClass>(object_value(field<Unreal::FClassProperty>(item.structure, item_class_name), item.value));
-        if (!silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type)) return;
-        if (menu_use)
+        if (menu_use || taking)
         {
-            auto* menu = object_field(context, STR("ItemContextMenu"));
-            auto* card = object_field(menu, STR("Item Card"));
+            auto* menu = menu_use ? object_field(context, STR("ItemContextMenu")) : nullptr;
+            auto* card = menu_use ? object_field(menu, STR("Item Card")) : hovered;
             auto* controller = resident_use.controller.Get();
             auto* pawn = resident_use.pawn.Get();
-            if (!live(menu) || !live(card) || item.panel != resident_use.panel.Get() ||
-                object_field(menu, STR("ItemManager")) != context || object_field(card, STR("ItemManager")) != context ||
-                !same_widget_player(menu, controller, pawn) || !same_widget_player(card, controller, pawn) ||
+            if ((menu_use && (!live(menu) || object_field(menu, STR("ItemManager")) != context ||
+                !same_widget_player(menu, controller, pawn))) || !live(card) || item.panel != resident_use.panel.Get() ||
+                object_field(card, STR("ItemManager")) != context || !same_widget_player(card, controller, pawn) ||
                 !array_has_widget(item.panel, STR("Cards"), card, false)) return;
         }
         else
@@ -3489,7 +3570,17 @@ namespace
         if (guid == Guid{}) return;
         const auto row = resident_use_row(save, item.structure, type, guid);
         auto* card_ammo = field<Unreal::FIntProperty>(item.structure, item_ammo_name);
-        if (!row || !row->ammo || !card_ammo || *row->ammo != card_ammo->GetPropertyValueInContainer(item.value)) return;
+        if (!card_ammo || !row) return;
+        const int raw = card_ammo->GetPropertyValueInContainer(item.value);
+        if (taking)
+        {
+            if (row->ammo == raw && resident_blueprint_type(type))
+                resident_use.blueprint_drag = {context, type, guid, raw};
+            return;
+        }
+        if (resident_read_blueprint(iteration, context, save, item, type, guid, row, raw, !menu_use)) return;
+        if (inserting || row->ammo != raw || resident_use.pending.size() >= max_pending_resident_uses ||
+            !silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type)) return;
         const auto stacks = silverfish::drop_item_class::stacks(type);
         if (!stacks) return;
         const int actual = *row->ammo;
@@ -4875,14 +4966,14 @@ void silverfish::native_transport::install_hooks()
             if (Unreal::IsInGameThreadRaw())
             {
                 intercept(iteration, context, function, parameters);
-                resident_use_pre(iteration, context, function, StockCall::event);
+                resident_use_pre(iteration, context, function, StockCall::event, parameters);
             }
         }, {false, false, mod_name, STR("Guard reflected transport use")});
     const auto before_stock_use = []<StockCall call>(Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
         if (!Unreal::IsInGameThreadRaw()) return;
         auto* function = frame.Node();
         intercept(iteration, context, function, frame.Locals());
-        resident_use_pre(iteration, context, function, call, &frame);
+        resident_use_pre(iteration, context, function, call, frame.Locals(), &frame);
     };
     hooks[1] = Hook::RegisterProcessInternalPreCallback(
         [before_stock_use](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void* result) {

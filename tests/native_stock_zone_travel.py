@@ -353,10 +353,20 @@ async def prove_guest_personal_use(shared, fixture, client, identity):
         assert await fixture.action(19) == b"stock_inventory_tab_invoked"
     else:
         assert menu == b"stock-inventory\tclosed\t0", menu
+    blueprint = seed["blueprint"]
+    assert await fixture.action(30, blueprint) == b"stock_blueprint_read_seeded"
+    assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+    await wait_for(lambda: bool(client.last_game.get("native_inventory_view")), "stock blueprint card", timeout=6)
+    recipe = await fixture.action(31, blueprint)
+    recipe_fields = recipe.split(b"\t")
+    assert len(recipe_fields) == 3 and recipe_fields[:2] == [b"stock-blueprint-read", blueprint.encode("ascii")], recipe
+    recipe_index = int(recipe_fields[2])
+    assert recipe_index >= 0, recipe
+    assert await fixture.action(19) == b"stock_inventory_tab_invoked"
     assert fingerprint(client.bridge.process.profile) == before
     runtime.write_json(shared / "a-stock-use-applied.json", {
         **identity, "guid": guid, "food_before": float(start), "food_after": float(finish),
-        "operation_id": outcome["operation_id"],
+        "operation_id": outcome["operation_id"], "blueprint": blueprint, "recipe": recipe_index,
     })
 
 
@@ -364,15 +374,19 @@ async def prove_host_personal_use(shared, fixture, engine, host, identity, chara
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
     guid = uuid.uuid4().hex.upper()
+    blueprint = uuid.uuid4().hex.upper()
     witness = quick_slot_arguments(host, character, pawn, guid)
     seeded = await fixture.action(23, witness)
     assert seeded == b"stock_personal_use_seeded", seeded
-    runtime.write_json(shared / "b-stock-use-seed.json", {**identity, "guid": guid})
+    blueprint_witness = quick_slot_arguments(host, character, pawn, blueprint)
+    assert await fixture.action(30, blueprint_witness) == b"stock_blueprint_read_seeded"
+    runtime.write_json(shared / "b-stock-use-seed.json", {**identity, "guid": guid, "blueprint": blueprint})
     guest = await message(shared / "a-stock-use-applied.json", lambda row: quick_slot_match(identity, row), timeout=27)
-    assert guest["guid"] == guid
+    assert guest["guid"] == guid and guest["blueprint"] == blueprint
     body = await engine.bridge.capture_guest_inventory(
         host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
     assert guid.encode("ascii") not in body
+    assert body.count(blueprint.encode("ascii")) == 1
     vitals = await fixture.action(25, witness)
     tag, sep, value = vitals.partition(b"\t")
     assert tag == b"stock-personal-vitals" and sep and float(value) > 61.0, vitals
