@@ -5904,6 +5904,7 @@ class Client:
         self.stock_door_requests = {}
         self.stock_door_view = native_stock_door.GuestView()
         self.next_resident_door_projection = 0.0
+        self.next_resident_switch_projection = 0.0
         self.stock_switch_view = native_stock_switch.GuestView()
         self.stock_pickup_slots = asyncio.Semaphore(_LOCAL_STOCK_PICKUP_REQUESTS)
         self.last_broker_intent = 0
@@ -7242,11 +7243,20 @@ class Client:
 
     async def project_gameplay(self) -> None:
         now = time.monotonic()
-        resident_doors = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
-        if resident_doors and now >= self.next_resident_door_projection:
-            await self.project_resident_stock_doors(
-                self.gameplay.get(native_stock_door.KEY), self.stock_interaction_scope(),
-            )
+        resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        if resident:
+            visit = self.stock_interaction_scope()
+            if now >= self.next_resident_door_projection:
+                await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)
+            switches = self.gameplay.get(native_stock_switch.KEY)
+            if (switches and visit is not None and self.stock_interaction_scope() == visit
+                    and now >= self.next_resident_switch_projection):
+                try:
+                    self.last_game = await self.stock_switch_view.project_resident(self, switches)
+                except (OSError, RuntimeError, ValueError) as error:
+                    if self.stock_interaction_scope() == visit:
+                        self.next_resident_switch_projection = time.monotonic() + 0.5
+                        self.control.event("native_stock_switch_projection_deferred", reason=str(error))
         if (now >= self.next_projection and not self.needs_travel and not self.server_transitioning
                 and self.last_game.get("state") == "connected"):
             try:
@@ -7289,15 +7299,11 @@ class Client:
                         self.zone_epoch, self.host_session)
                     self.last_game = await native_player_avatar.project(
                         self.bridge, self.last_game, self.gameplay.get(native_player_avatar.KEY), self.zone_epoch)
-                    if not resident_doors:
+                    if not resident:
                         self.last_game = await native_stock_door.project(
                             self.bridge, self.last_game, self.gameplay.get(native_stock_door.KEY), self.zone_epoch)
-                    switches = self.gameplay.get(native_stock_switch.KEY)
-                    if resident_doors:
-                        self.last_game = await self.stock_switch_view.project_resident(self, switches)
-                    else:
                         self.last_game = await native_stock_switch.project(
-                            self.bridge, self.last_game, switches, self.zone_epoch)
+                            self.bridge, self.last_game, self.gameplay.get(native_stock_switch.KEY), self.zone_epoch)
                     self.last_game = await native_stock_enemy_drops.project_broker_cue(
                         self.bridge, self.last_game, self.gameplay.get(native_stock_enemy_drops.BROKER_CUE), self.zone_epoch)
                     await native_inventory_death.project_bags(self, self.bridge, self.invite["character_id"],

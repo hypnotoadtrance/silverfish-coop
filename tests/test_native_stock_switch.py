@@ -1,8 +1,8 @@
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_stock_door as doors, native_stock_switch as switches, runtime
+from tools.silverfish import native_stock_door as doors, native_stock_switch as switches, runtime, service
 
 
 class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
@@ -107,6 +107,25 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             switches.parse_resident_reply(reply.replace("Prop_Lantern_01_C_1", "Prop_Lantern_01_C_2"), command)
         with self.assertRaisesRegex(RuntimeError, "different guest"):
             switches.parse_resident_reply(reply.replace("Player_FP_C_1", "Player_FP_C_2"), command)
+
+    async def test_resident_power_projection_runs_when_legacy_projection_fails(self):
+        game = {"state": "connected", "native_resident_guest_status": True}
+        frame = {"map": "/CommunityMaps/Shelter", "switches": {}}
+        projected = {**game, switches.KEY: {}}
+        projection = AsyncMock(return_value=projected)
+        client = SimpleNamespace(
+            last_game=game, stock_interaction_scope=lambda: ("session", "visit", frame["map"], "pawn"),
+            next_resident_door_projection=0, next_resident_switch_projection=0, next_projection=0,
+            project_resident_stock_doors=AsyncMock(),
+            gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
+            bridge=SimpleNamespace(local_bridge=object()), control=SimpleNamespace(event=Mock()),
+            needs_travel=False, server_transitioning=False, viewer_role="guest",
+        )
+        with patch.object(service, "project_players", AsyncMock(side_effect=RuntimeError("unsupported command"))):
+            await service.Client.project_gameplay(client)
+        projection.assert_awaited_once_with(client, frame)
+        self.assertIs(client.last_game, projected)
+        client.control.event.assert_called_once_with("gameplay_projection_error", reason="unsupported command")
 
     def test_candle_variants_share_the_stock_switch_protocol(self):
         area = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"

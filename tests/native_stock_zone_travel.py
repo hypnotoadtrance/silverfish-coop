@@ -273,28 +273,35 @@ async def prove_host_shot(shared, engine, host, identity, character, pawn, check
     })
 
 
-async def await_stock_power(fixture, name, desired):
-    async with asyncio.timeout(10):
-        while True:
-            raw = await fixture.action(28, name)
-            if raw.split(b"\t")[:2] == [b"power", str(int(desired)).encode("ascii")]:
-                return raw
-            await asyncio.sleep(.08)
+async def await_stock_power(fixture, name, desired, client=None):
+    raw = None
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                raw = await fixture.action(28, name)
+                if raw.split(b"\t")[:2] == [b"power", str(int(desired)).encode("ascii")]:
+                    return raw
+                await asyncio.sleep(.08)
+    except TimeoutError as error:
+        expected = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {}).get(name) if client else None
+        cached = client.last_game.get(native_stock_switch.KEY, {}).get(name) if client else None
+        raise TimeoutError(f"{name} did not reach {desired}. Last stock read {raw!r}, "
+                           f"received host state {expected!r}, last projected state {cached!r}") from error
 
 
 async def prove_guest_power(shared, fixture, client, identity):
     initial = fingerprint(client.bridge.process.profile)
     test = await message(shared / "b-stock-power-placed.json", lambda row: quick_slot_match(identity, row), timeout=18)
     actor = test["actor"]
-    stock = await await_stock_power(fixture, actor, test["state"])
+    stock = await await_stock_power(fixture, actor, test["state"], client)
     assert stock.endswith(b"\tnone"), stock
     updated = not test["state"]
     press = await fixture.action(27, actor)
     assert press == b"stock_interact_pressed", press
-    await await_stock_power(fixture, actor, updated)
+    await await_stock_power(fixture, actor, updated, client)
     runtime.write_json(shared / "a-stock-power-pressed.json", {**identity, "actor": actor, "state": updated})
     await message(shared / "b-stock-power-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
-    await await_stock_power(fixture, actor, test["state"])
+    await await_stock_power(fixture, actor, test["state"], client)
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-power-applied.json", {**identity, "actor": actor})
 
