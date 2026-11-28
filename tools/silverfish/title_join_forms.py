@@ -255,8 +255,7 @@ class JoinForms:
                 return self._endpoint()
             if self._action == "steam-public":
                 await self._cancel_steam_route()
-                self._index = 0
-                return self._lobby_page()
+                return await self._search()
         await self.close()
         return None
 

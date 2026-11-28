@@ -20,6 +20,8 @@ from tools.silverfish.steam_transport import (
     _HEADER, _MAGIC,
 )
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
+from tools.silverfish.title_join_forms import JoinForms
+from tools.silverfish.title_join_settings import TitleJoinSettings
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
 from tools.silverfish.travel import OBSERVATORY
 
@@ -286,6 +288,76 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             guest.transport.pending_invites.put_nowait(LOBBY)
         self.assertFalse(title.poll_invite())
         self.assertIsNone(guest.transport.lobby)
+        self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_native_public_open_lobby_reaches_catalogue_and_transfers_exact_route(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        campaign = self.directory / "campaign"
+        store = self.enterContext(CampaignStore(campaign))
+        control = self.enterContext(Control(self.directory / "host-run", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
+                                          steam_profile=host.transport.peer_profile)
+        server = await link.start_host(
+            "127.0.0.1", 0, "127.0.0.1", 32123, identity,
+            authority.admit, authority.disconnected, on_request=authority.guest_request, enroll=enrollment,
+        )
+        self.addAsyncCleanup(server.close)
+        profile = self.directory / "guest-profile"
+        profile.mkdir()
+        settings = TitleJoinSettings(self.directory, mailbox, direct_profile=profile,
+                                     endpoint_fingerprint=guest.fingerprint_for, native_title=True, timeout=6)
+        generation = "a" * 32
+        forms = JoinForms(settings, lambda: generation, steam=guest.title_join)
+        self.addAsyncCleanup(settings.close)
+        self.addAsyncCleanup(forms.close)
+        lobby_key = f"lobby-{LOBBY}"
+        with patch.object(service, "staged_build", return_value=BUILD):
+            async with host.playing(role="host"):
+                await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+                browse = await forms.open("steam-public")
+                self.assertEqual(browse.name, "join-steam-public")
+                self.assertEqual(browse.choices[0].label, f"Fixture Host · {VERSION}")
+                self.assertIs(await forms.handle(f"lobby-{LOBBY + 1}", {}), browse)
+                self.assertIsNone(guest.transport.lobby)
+
+                catalogue = await forms.handle(lobby_key, {})
+                self.assertEqual((catalogue.name, catalogue.fields, catalogue.note),
+                                 ("join-catalogue", (), "Created by Fixture Guest"))
+                self.assertEqual([item.key for item in catalogue.choices], ["new-character", "back"])
+                guest_id, = CampaignStore.read_existing(campaign)["guests"]
+                self.assertTrue(enrollment.authorized(guest_id))
+                self.assertFalse(server.connected(guest_id))
+                character = store.create_linked_character(guest_id, "Public Scout", "b" * 32)["character_id"]
+
+                browse = await forms.handle("back", {})
+                self.assertEqual(browse.name, "join-steam-public")
+                self.assertIsNone(guest.transport.lobby)
+                self.assertEqual(guest_api.left, [LOBBY])
+                catalogue = await forms.handle(lobby_key, {})
+                character_key = f"character-{character}"
+                self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
+                self.assertIn(character_key, {item.key for item in catalogue.choices})
+                self.assertEqual((await forms.handle(character_key, {})).name, "join-confirm")
+                selection = await forms.handle("confirm", {})
+                draft, profile_name, selected = selection.join_settings
+                self.assertEqual((selection.action, profile_name, selected), ("join", "", character))
+                with self.assertRaisesRegex(ValueError, "title_join_stale_generation"):
+                    settings.resolve("c" * 32, draft, character)
+                details = settings.resolve(generation, draft, character).session(character)
+                route = guest._route
+                self.assertEqual((details["guest_id"], details["host"], details["port"]),
+                                 (guest_id, route.host, route.port))
+                self.assertEqual(guest.fingerprint_for(route.host, route.port), fingerprint)
+                await forms.close()
+                async with guest.playing(route.host, route.port, role="guest"):
+                    await guest.title_join.cancel_title_route(route)
+                    self.assertEqual(guest.transport.lobby, LOBBY)
+                self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
 
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):
