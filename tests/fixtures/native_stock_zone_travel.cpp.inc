@@ -452,6 +452,18 @@ namespace
         return quick_slot_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF");
     }
 
+    U::UClass* load_fixture_item_class(const U::TCHAR* path, const U::TCHAR* asset_path)
+    {
+        if (auto* type = find<U::UClass>(path)) return type;
+        const auto registry = U::UAssetRegistryHelpers::GetAssetRegistry();
+        auto* object = registry.ObjectPointer;
+        if (!object || object->GetClassPrivate() != find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl")))
+            return nullptr;
+        auto asset = static_cast<U::UAssetRegistry*>(object)->GetAssetByObjectPath(U::FName{asset_path, U::FNAME_Add});
+        if (!asset.PackageName().IsNone()) U::UAssetRegistryHelpers::GetAsset(asset);
+        return find<U::UClass>(path);
+    }
+
     std::string quick_slot_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         using Guid = std::array<std::uint32_t, 4>;
@@ -512,18 +524,20 @@ namespace
         {
             auto* pack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
             constexpr auto round_path = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
-            auto* round = find<U::UClass>(round_path);
+            auto* round = load_fixture_item_class(round_path, STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP"));
             auto* defaults = round ? round->GetClassDefaultObject().Get() : nullptr;
+            if (!live(round) || round->GetPathName() != round_path || !defaults || defaults->IsUnreachable() ||
+                defaults->GetClassPrivate() != round || !defaults->HasAnyFlags(U::RF_ClassDefaultObject))
+                return "stock_reload_fixture_ammo_class_unavailable";
             auto* count = field<U::FIntProperty>(defaults, STR("Ammo"));
             auto* unit_value = field<U::FIntProperty>(defaults, STR("Value"));
             auto* unit_weight = field<U::FDoubleProperty>(defaults, STR("Weight"));
             auto* value = field<U::FIntProperty>(layout, STR("Value_15_5D96101F4BADB44D9DC5F0BD5F8A35C9"));
             auto* weight = field<U::FDoubleProperty>(layout, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
-            if (!pack || pack->GetInner() == nullptr || !round || !live(defaults) ||
-                defaults->GetClassPrivate() != round || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
-                !bool_field(defaults, STR("Stacks"), true) || !count ||
-                count->GetPropertyValueInContainer(defaults) != 9 || !unit_value || !unit_weight || !value || !weight)
+            if (!pack || !count || !unit_value || !unit_weight || !value || !weight)
                 return "stock_reload_fixture_ammo_schema_unavailable";
+            if (!bool_field(defaults, STR("Stacks"), true) || count->GetPropertyValueInContainer(defaults) != 9)
+                return "stock_reload_fixture_ammo_quantity_unavailable";
             auto* pack_row = U::CastField<U::FStructProperty>(pack->GetInner());
             if (!pack_row || pack_row->GetStruct().Get() != layout) return "stock_reload_fixture_ammo_schema_unavailable";
             const auto reserve_value = unit_value->GetPropertyValueInContainer(defaults);
@@ -550,18 +564,9 @@ namespace
             return row->Identical(rows.GetRawPtr(0), staged.get()) ? "stock_reload_reserve_seeded" :
                 "stock_reload_fixture_ammo_readback_failed";
         }
-        auto* pistol = find<U::UClass>(quick_slot_pistol);
-        if (!pistol && request.action == 15)
-        {
-            const auto registry = U::UAssetRegistryHelpers::GetAssetRegistry();
-            auto* object = registry.ObjectPointer;
-            if (!object || object->GetClassPrivate() != find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl")))
-                return "quick_slot_fixture_stock_asset_registry_unavailable";
-            auto asset = static_cast<U::UAssetRegistry*>(object)->GetAssetByObjectPath(U::FName{
-                STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"), U::FNAME_Add});
-            if (!asset.PackageName().IsNone()) U::UAssetRegistryHelpers::GetAsset(asset);
-            pistol = find<U::UClass>(quick_slot_pistol);
-        }
+        auto* pistol = request.action == 15
+            ? load_fixture_item_class(quick_slot_pistol, STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"))
+            : find<U::UClass>(quick_slot_pistol);
         if (!live(pistol) || pistol->GetPathName() != quick_slot_pistol || !current())
             return "quick_slot_fixture_stock_rusty_pistol_unavailable";
         U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
