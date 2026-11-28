@@ -20,7 +20,7 @@ namespace silverfish::native_guest_health
     };
 
     // Borrow the live seat certified by the client damage guard.
-    std::optional<ClientSeat> client_damage_seat(std::string_view session, std::string_view epoch);
+    std::optional<ClientSeat> client_damage_seat(std::string_view session, std::string_view epoch, bool ordinary = false);
 
     struct OrdinaryDamage
     {

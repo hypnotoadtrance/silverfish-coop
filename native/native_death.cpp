@@ -129,6 +129,7 @@ namespace
     // An even generation has no Lua bridge. Refreshing the generation invalidates
     // game-thread authorization without touching Lua from another thread.
     std::atomic<std::uint64_t> bridge_generation{};
+    std::atomic<std::uint64_t> ordinary_damage_generation{1};
     std::atomic<bool> hooks_ready{};
     std::atomic<bool> scope_hooks_ready{};
     std::atomic<bool> client_damage_hooks_ready{};
@@ -1287,8 +1288,12 @@ namespace
 
     [[nodiscard]] bool qualified_client_damage(const ClientDamageScope& scope)
     {
-        if (!client_damage_hooks_ready.load(std::memory_order_acquire) || !ready() ||
-            scope.generation != bridge_generation.load(std::memory_order_acquire)) return false;
+        if (!client_damage_hooks_ready.load(std::memory_order_acquire)) return false;
+        if (scope.ordinary)
+        {
+            if (scope.generation != ordinary_damage_generation.load(std::memory_order_acquire)) return false;
+        }
+        else if (!ready() || scope.generation != bridge_generation.load(std::memory_order_acquire)) return false;
         auto* pawn = scope.pawn.object.Get();
         auto* controller = scope.owner.controller.Get();
         auto* player = scope.owner.player.Get();
@@ -1360,7 +1365,8 @@ namespace
                 scope.offhand_equip = equip;
             }
         }
-        scope.generation = bridge_generation.load(std::memory_order_acquire);
+        scope.generation = scope.ordinary ? ordinary_damage_generation.load(std::memory_order_acquire)
+                                          : bridge_generation.load(std::memory_order_acquire);
         return qualified_client_damage(scope);
     }
 
@@ -1390,7 +1396,7 @@ namespace
     [[nodiscard]] bool current_client_damage(const ClientDamageRequest& request)
     {
         const auto& scope = client_damage_scope;
-        return request.address && scope.pawn.address == request.address && scope.session == request.session &&
+        return request.address && !scope.ordinary && scope.pawn.address == request.address && scope.session == request.session &&
             scope.epoch == request.epoch && qualified_client_damage(scope);
     }
 
@@ -1425,7 +1431,7 @@ namespace
     int lua_clear_client_damage(const Lua& lua)
     {
         const bool cleared = Unreal::IsInGameThreadRaw() && lua.get_stack_size() == 0;
-        if (cleared) client_damage_scope = {};
+        if (cleared && !client_damage_scope.ordinary) client_damage_scope = {};
         lua.set_bool(cleared);
         return 1;
     }
@@ -1780,6 +1786,7 @@ namespace
             {
                 return;
             }
+            ordinary_damage_generation.fetch_add(1, std::memory_order_acq_rel);
             silverfish::native_zone::register_lua(lua);
             silverfish::native_transport::register_lua(lua);
             silverfish::native_guest_item::register_lua(lua);
@@ -1921,9 +1928,9 @@ namespace
 }
 
 std::optional<silverfish::native_guest_health::ClientSeat> silverfish::native_guest_health::client_damage_seat(
-    std::string_view session, std::string_view epoch)
+    std::string_view session, std::string_view epoch, bool ordinary)
 {
-    if (!Unreal::IsInGameThreadRaw() || client_damage_scope.session != session ||
+    if (!Unreal::IsInGameThreadRaw() || client_damage_scope.ordinary != ordinary || client_damage_scope.session != session ||
         client_damage_scope.epoch != epoch || !qualified_client_damage(client_damage_scope)) return {};
     return ClientSeat{client_damage_scope.pawn.object.Get(), client_damage_scope.owner.controller.Get(),
         client_damage_scope.world.Get(), client_damage_scope.instance.Get()};
@@ -1934,7 +1941,7 @@ std::optional<silverfish::native_guest_health::OrdinaryDamage> silverfish::nativ
     std::string_view session, std::string_view epoch)
 {
     if (!Unreal::IsInGameThreadRaw() || !client_damage_hooks_ready.load(std::memory_order_acquire) ||
-        !ready() || !seat.pawn || !client_damage_token(session) || !client_damage_token(epoch)) return {};
+        !seat.pawn || !client_damage_token(session) || !client_damage_token(epoch)) return {};
     auto& scope = client_damage_scope;
     const auto matches = [&](const ClientDamageScope& candidate) {
         return candidate.ordinary && candidate.pawn.object.Get() == seat.pawn &&
@@ -1960,7 +1967,9 @@ std::optional<silverfish::native_guest_health::OrdinaryDamage> silverfish::nativ
 
 void silverfish::native_guest_health::retire_ordinary_damage()
 {
-    if (Unreal::IsInGameThreadRaw() && client_damage_scope.ordinary) client_damage_scope = {};
+    if (!Unreal::IsInGameThreadRaw() || !client_damage_scope.ordinary) return;
+    ordinary_damage_generation.fetch_add(1, std::memory_order_acq_rel);
+    client_damage_scope = {};
 }
 
 bool silverfish::native_death::friendly_fire_pair(RC::Unreal::UObject* attacker, RC::Unreal::UObject* target)

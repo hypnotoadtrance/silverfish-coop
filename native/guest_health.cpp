@@ -281,7 +281,7 @@ std::optional<health::Prepared> health::prepare(std::span<const std::string_view
         const double lower = index == maximum ? 1 : index == sickness ? double((std::numeric_limits<std::int32_t>::min)()) : 0;
         if (value && (*value < lower || *value > upper[index])) return {};
     }
-    const auto seat = client_damage_seat(binding.session, binding.epoch);
+    const auto seat = client_damage_seat(binding.session, binding.epoch, binding.ordinary);
     if (!seat || !binding.current(*seat)) return {};
 
     if (operation.values[fatigue] || operation.values[intoxication] || operation.values[sickness])
@@ -311,7 +311,7 @@ std::optional<std::string> health::apply(const Prepared& operation)
     // The ticket has been claimed. Confirm the binding still owns the same
     // seat before writing to its private save.
     if (!binding.id || operation.binding != binding.id || !U::IsInGameThreadRaw()) return {};
-    const auto seat = client_damage_seat(binding.session, binding.epoch);
+    const auto seat = client_damage_seat(binding.session, binding.epoch, binding.ordinary);
     if (!seat || !binding.current(*seat)) return {};
     auto* pawn = seat->pawn;
     auto* save = binding.save.Get();
