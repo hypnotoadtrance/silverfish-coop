@@ -259,6 +259,28 @@ class TitleSession:
         return bool(_isolated_stock_title(snapshot, self._title_saved_directory)
                     and snapshot.get("save_scope", False) is None)
 
+    async def _wait_for_solo_return(self, previous_sequence: int) -> None:
+        if self._native_forms is None:
+            await self._bridge.wait_for(
+                lambda snapshot: self._solo_title(snapshot) and snapshot["sequence"] > previous_sequence,
+                timeout=_TITLE_RETURN_WAIT,
+            )
+            return
+
+        first = None
+        async with asyncio.timeout(_TITLE_RETURN_WAIT):
+            while self._bridge.process.poll() is None:
+                snapshot = self._native_forms.snapshot()
+                current = _stock_title(snapshot) if self._solo_title(snapshot) else None
+                if current is None or current[0] <= previous_sequence:
+                    first = None
+                elif first is None or first[1] != current[1]:
+                    first = current
+                elif current[0] > first[0]:
+                    return
+                await asyncio.sleep(self._poll_interval)
+        raise RuntimeError("The game exited before the native stock title returned")
+
     async def run(self) -> None:
         if self._handoff is not None:
             raise RuntimeError("This title supervisor is already running")
@@ -275,7 +297,7 @@ class TitleSession:
                                                 notice=self._notice)
                 if self._native_forms is not None:
                     offered = await self._native_forms.offer(self._handoff.generation if offered else None,
-                                                             actions, snapshot)
+                                                             actions, snapshot, notice=self._notice)
                 if self._host_campaigns is not None:
                     generation = self._handoff.generation if offered else None
                     self._host_campaigns.poll(generation)
@@ -516,11 +538,7 @@ class TitleSession:
         unsafe = (current and status.get("active") is True) or (child_generation is not None and not cleanup_proven)
         if self._resident and cleanup_proven:
             try:
-                # Save-scope release can finish before the title bridge sees the new stock menu.
-                await self._bridge.wait_for(
-                    lambda snapshot: self._solo_title(snapshot) and snapshot["sequence"] > original_title[0],
-                    timeout=_TITLE_RETURN_WAIT,
-                )
+                await self._wait_for_solo_return(original_title[0])
             except (OSError, RuntimeError, ValueError):
                 unsafe = True
             if not unsafe:

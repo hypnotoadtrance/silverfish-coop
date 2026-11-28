@@ -283,7 +283,7 @@ async def verify(engine, progress):
 
             progress["step"] = "join"
             await click("character-" + CREATED, "join-confirm", keys=("confirm",))
-            await click("confirm", "multiplayer")
+            await click("confirm", "multiplayer-recovery", keys=("join",))
             assert claims == [{"character": CREATED, "same_authenticated_route": True}]
             assert remote.attempt == captured and remote.connects == steam.opened == 1 and remote.reads == 2
             assert_private_saved_tree(engine.profile)

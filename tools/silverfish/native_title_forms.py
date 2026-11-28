@@ -21,6 +21,18 @@ _CREATOR_LIMIT = 8192
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,48}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _CHOICES = {"host": 1, "join": 2}
+_MULTIPLAYER = (
+    Choice("host", "Host Game"),
+    Choice("join", "Join by Direct IP"),
+    Choice("steam-public", "Public Steam Lobbies"),
+)
+_NOTICE_TEXT = {
+    "recover-host": "Session ended unexpectedly. Load your campaign to resume from the last save.",
+    "recover-join": "Session ended unexpectedly. Join the host again when ready.",
+    "start-host": "Could not start the campaign. Review the Host settings and try again.",
+    "start-join": "Could not join the campaign. Check the connection and try again.",
+}
+_NOTICE_PAGE = "multiplayer-recovery"
 _CREATOR_STAGES = {"opening", "creating", "returning", "captured", "cancelled", "failed"}
 _CREATOR_COMPLETE = {"captured", "cancelled", "failed"}
 
@@ -226,6 +238,7 @@ class NativeTitleForms:
         self._side = None
         self._page = None
         self._actions = ()
+        self._notice = self._shown_notice = None
         self._task = None
         self._creator = None
         self._join = JoinForms(settings, lambda: self._generation,
@@ -247,7 +260,7 @@ class NativeTitleForms:
         if menu is not None and menu["page"] not in ("unavailable", "scripted") and _isolated_stock_title(frame, self._saved):
             return {**frame, "save_scope": None}
 
-    async def offer(self, generation, actions, snapshot):
+    async def offer(self, generation, actions, snapshot, *, notice=None):
         lease = self._wire.lease
         if self._creator is None and self._lease and (lease != self._lease or generation != self._generation):
             await self.close()
@@ -256,6 +269,7 @@ class NativeTitleForms:
         if snapshot is None:
             return self._lease == lease and self._generation == generation
         self._generation, self._lease, self._actions = generation, lease, tuple(actions)
+        self._notice = notice
         bits = sum(_CHOICES[action] for action in actions)
         if self._steam is not None and "join" in actions:
             bits |= 4
@@ -276,6 +290,7 @@ class NativeTitleForms:
         previous, self._lease = self._lease, 0
         self._generation = None
         self._actions = ()
+        self._notice = self._shown_notice = None
         if previous:
             self._wire.offer(previous, 0)
         task, self._task = self._task, None
@@ -290,6 +305,24 @@ class NativeTitleForms:
             self._page = page
         else:
             await self._back()
+
+    def _multiplayer_routes(self):
+        return (*self._actions, "steam-public") if self._steam is not None and "join" in self._actions else self._actions
+
+    def _show_notice(self):
+        if self._page is not None or self._notice not in _NOTICE_TEXT or self._notice == self._shown_notice:
+            return False
+        focus = self._notice.rsplit("-", 1)[1]
+        if focus not in self._actions:
+            return False
+        routes = self._multiplayer_routes()
+        choices = tuple(choice for choice in _MULTIPLAYER if choice.key in routes)
+        page = Page(_NOTICE_PAGE, "Multiplayer", (*choices, Choice("back", "Back")),
+                    note=_NOTICE_TEXT[self._notice], focus=focus)
+        if not self._wire.reply(self._lease, 0, page):
+            return False
+        self._shown_notice, self._page = self._notice, page
+        return True
 
     async def service(self, handoff):
         if self._task is not None:
@@ -311,7 +344,8 @@ class NativeTitleForms:
         event = self._wire.action(self._lease)
         if event is not None:
             self._task = asyncio.create_task(self._handle(event, handoff))
-        elif self._steam is not None and self._join is not None and "join" in self._actions and self._steam.poll_invite():
+        elif (not self._show_notice() and self._steam is not None and self._join is not None
+              and "join" in self._actions and self._steam.poll_invite()):
             self._task = asyncio.create_task(self._invite())
 
     async def _invite(self):
@@ -329,9 +363,9 @@ class NativeTitleForms:
 
     async def _handle(self, event, handoff):
         try:
-            if (not self._page and event.page == "multiplayer" and not event.values and
-                    (event.key in self._actions or event.key == "steam-public" and "join" in self._actions
-                     and self._steam is not None)):
+            entry = self._page.name if self._page is not None else "multiplayer"
+            if (entry in ("multiplayer", _NOTICE_PAGE) and event.page == entry and not event.values
+                    and event.key in self._multiplayer_routes()):
                 if event.key == "host" and self._host is not None:
                     self._side = "host"
                     result = await self._host.open()
@@ -340,7 +374,7 @@ class NativeTitleForms:
                     result = await self._join.open(event.key)
                 else:
                     result = None
-            elif event.page in {"steam-invite-error", "unavailable"} and event.key == "back":
+            elif event.page in {"steam-invite-error", "unavailable", _NOTICE_PAGE} and event.key == "back":
                 result = None
             elif (self._page and event.page == self._page.name
                   and event.key in {item.key for item in self._page.choices}

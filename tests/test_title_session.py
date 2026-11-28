@@ -10,6 +10,8 @@ import uuid
 from test_title_handoff import ready
 from tools.silverfish import native_title_entry, runtime, service, title_host_campaigns, title_session
 from tools.silverfish.control import Control
+from tools.silverfish.native_title_forms import Action, NativeTitleForms
+from tools.silverfish.title_form_model import Choice, Page
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession, host_plan, join_plan
 from tools.silverfish.travel import OBSERVATORY
@@ -424,6 +426,56 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.wait(lambda: self.generation() and self.generation() != offer)
         self.assertEqual(self.status()["state"], "offered")
         self.assertIsNone(self.status()["last_failure"])
+
+    async def test_native_return_requires_two_exact_stock_samples_after_release(self):
+        saved = self.directory.resolve() / "game-user" / "Saved"
+        saved.mkdir(parents=True)
+
+        def frame(sequence, *, scope=None, new_menu=False):
+            current = ready(sequence)
+            current["save_scope"] = scope
+            current[native_title_entry.STARTUP_KEY] = dict(
+                map=current["map"], sequence=sequence, saved_directory=str(saved))
+            if new_menu:
+                current[native_title_entry.KEY]["widget"] += "_returned"
+            return current
+
+        forms = Mock()
+        forms.snapshot.side_effect = (
+            frame(40), frame(41, scope="campaign"), frame(42), frame(43, new_menu=True),
+            frame(43, new_menu=True), frame(44, new_menu=True),
+        )
+        self.bridge.wait_for = AsyncMock(side_effect=AssertionError("Native return used the Lua title bridge"))
+        session = TitleSession(self.bridge, {}, resident=True, on_title_ready=Mock(),
+                               title_saved_directory=saved, native_forms=forms, poll_interval=.005)
+        await session._wait_for_solo_return(40)
+        self.assertEqual(forms.snapshot.call_count, 6)
+        self.bridge.wait_for.assert_not_called()
+
+    async def test_native_failure_notice_offers_contextual_routes_once(self):
+        wire = Mock(lease=7)
+        wire.action.return_value = None
+        host_page = Page("host-menu", "Host Game", (Choice("new", "New Game"),))
+        host = Mock(open=AsyncMock(return_value=host_page), close=AsyncMock())
+        steam = Mock()
+        steam.poll_invite.return_value = False
+        forms = NativeTitleForms(wire, Mock(), self.directory, host=host, steam=steam)
+        handoff = Mock()
+        await forms.offer("a" * 32, ("host", "join"), {}, notice="recover-host")
+        await forms.service(handoff)
+        lease, serial, notice = wire.reply.call_args.args
+        self.assertEqual((lease, serial, notice.name, notice.focus), (7, 0, "multiplayer-recovery", "host"))
+        self.assertIn("Session ended unexpectedly", notice.note)
+        self.assertEqual([item.key for item in notice.choices], ["host", "join", "steam-public", "back"])
+
+        await forms._handle(Action(11, notice.name, "host", {}), handoff)
+        wire.reply.assert_called_with(7, 11, host_page)
+        host.open.assert_awaited_once_with()
+        await forms._handle(Action(12, host_page.name, "back", {}), handoff)
+        await forms.offer("a" * 32, ("host", "join"), {}, notice="recover-host")
+        wire.reply.reset_mock()
+        await forms.service(handoff)
+        wire.reply.assert_not_called()
 
     async def test_failed_ready_host_reoffers_campaign_only_when_cleanup_is_verified(self):
         saved = self.directory.resolve() / "game-user" / "Saved"

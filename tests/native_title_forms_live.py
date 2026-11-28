@@ -203,7 +203,7 @@ async def verify(engine, progress):
         await click("password-mode", "host-settings", focus="password-mode")
         await command("set", "password", "fixture-only-password")
         await click("friendly-fire", "host-settings", focus="friendly-fire")
-        await click("submit", "multiplayer", keys=("host", "join"))
+        await click("submit", "multiplayer-recovery", keys=("host", "join"), focus="host")
         assert requests and requests[-1]["role"] == "host", requests
 
         progress["step"] = "join"
@@ -212,7 +212,7 @@ async def verify(engine, progress):
         await command("set", "port", "31959")
         await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
         await click("character-" + CHARACTER, "join-confirm")
-        await click("confirm", "multiplayer", keys=("host", "join"))
+        await click("confirm", "multiplayer-recovery", keys=("host", "join"), focus="join")
         assert requests and requests[-1]["role"] == "join" and len(requests) == 2, requests
         assert catalogue.requests == [("127.0.0.1", "31959", False)]
 
@@ -227,11 +227,12 @@ async def verify(engine, progress):
         steam.invited = True
         await wait_menu("join-catalogue", keys=("character-" + CHARACTER,))
         await click("character-" + CHARACTER, "join-confirm")
-        await click("confirm", "multiplayer", keys=("steam-public",))
+        await click("confirm", "multiplayer-recovery", keys=("steam-public",), focus="join")
         assert requests[-1]["steam"] is True and steam.cancelled == [11, 13]
         assert catalogue.requests[-2:] == [("127.0.0.1", "31960", True)] * 2
 
         progress["step"] = "singleplayer"
+        await click("back", "multiplayer", keys=("modes",))
         await click("modes", "modes")
         await click("singleplayer", "singleplayer")
         assert hashes() == before, "The form exercise changed a copied stock save"
@@ -243,7 +244,7 @@ async def verify(engine, progress):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
-            "mock_public_and_invite": True,
+            "mock_public_and_invite": True, "native_failure_notices": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True, "copied_saves_unchanged": True}
 
 
