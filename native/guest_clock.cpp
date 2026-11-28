@@ -1,4 +1,5 @@
 #include "guest_clock.hpp"
+#include "guest_join.hpp"
 #include "world_path.hpp"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -20,6 +22,7 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UObjectHashTables.hpp>
@@ -42,6 +45,8 @@ namespace
     constexpr auto save_path = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
     constexpr auto widget_path =
         STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget_C");
+    constexpr auto widget_asset =
+        STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget");
     constexpr auto graph_path =
         STR("/Game/Classes/GUI/SubWidgets/Time_Location_Header_Widget.Time_Location_Header_Widget_C:ExecuteUbergraph_Time_Location_Header_Widget");
     constexpr auto tick_path =
@@ -157,17 +162,10 @@ namespace
                 object_field(view, STR("GameInstance")) == instance.Get();
         }
 
-        bool bind(Address pawn_address, Address controller_address, Address world_address)
+        bool bind(U::UObject* p, U::UObject* c, U::UWorld* w)
         {
-            U::UObject* p{};
-            U::UObjectGlobals::ForEachUObject([&](U::UObject* candidate, int, int) {
-                if (address(candidate) != pawn_address) return RC::LoopAction::Continue;
-                if (exact(candidate, pawn_path)) p = candidate;
-                return RC::LoopAction::Break;
-            });
-            if (!p) return false;
-            auto* w = static_cast<U::AActor*>(p)->GetWorld();
-            auto* c = object_field(p, STR("Controller"));
+            if (!exact(p, pawn_path) || !exact(c, controller_path) || !live(w) ||
+                !silverfish::world_path::object(std::wstring_view{w->GetPathName()})) return false;
             auto* d = object_field(w, STR("NetDriver"));
             auto* net = object_field(d, STR("ServerConnection"));
             auto* l = object_field(c, STR("Player"));
@@ -175,9 +173,7 @@ namespace
             auto* slot = object_field(game, STR("SaveSlot_Ref"));
             auto* local_class = find<U::UClass>(STR("/Script/Engine.LocalPlayer"));
             auto* conn_class = find<U::UClass>(STR("/Script/Engine.NetConnection"));
-            if (!live(w) || address(w) != world_address ||
-                !silverfish::world_path::object(std::wstring_view{w->GetPathName()}) ||
-                address(c) != controller_address || !exact(c, controller_path) || !exact(game, instance_path) ||
+            if (!exact(game, instance_path) ||
                 !exact(slot, save_path) || !live(l) || !local_class || !l->IsA(local_class) ||
                 !live(net) || !conn_class || !net->IsA(conn_class)) return false;
             pawn = p;
@@ -189,6 +185,20 @@ namespace
             instance = game;
             save = slot;
             return current();
+        }
+
+        bool bind(Address pawn_address, Address controller_address, Address world_address)
+        {
+            U::UObject* p{};
+            U::UObjectGlobals::ForEachUObject([&](U::UObject* candidate, int, int) {
+                if (address(candidate) != pawn_address) return RC::LoopAction::Continue;
+                if (exact(candidate, pawn_path)) p = candidate;
+                return RC::LoopAction::Break;
+            });
+            if (!p) return false;
+            auto* w = static_cast<U::AActor*>(p)->GetWorld();
+            auto* c = object_field(p, STR("Controller"));
+            return address(w) == world_address && address(c) == controller_address && bind(p, c, w);
         }
     };
 
@@ -258,6 +268,7 @@ namespace
         int hits{};
         U::FWeakObjectPtr last_widget{};
         std::string epoch, map, pawn;
+        bool ordinary{};
     } scope;
 
     std::atomic<std::uint64_t> generation{1};
@@ -324,6 +335,19 @@ namespace
     {
         return scope.sequence && scope.generation == generation.load(std::memory_order_acquire) &&
             Clock::now() < scope.expires && scope.seat.current();
+    }
+
+    bool load_widget()
+    {
+        if (find<U::UClass>(widget_path)) return true;
+        try
+        {
+            // UE4SS uses the stock asset registry for this synchronous class load.
+            U::FSoftObjectPath{U::FString{widget_path}}.TryLoad();
+            if (!find<U::UClass>(widget_path)) U::FSoftObjectPath{U::FString{widget_asset}}.TryLoad();
+        }
+        catch (const std::exception&) { return false; }
+        return find<U::UClass>(widget_path) != nullptr;
     }
 
     void project(Iteration& call, U::UObject* receiver, U::FFrame& frame, void*)
@@ -537,6 +561,48 @@ bool silverfish::native_guest_clock::apply_refresh(const PreparedRefresh& refres
     return refresh.generation == generation.load(std::memory_order_acquire);
 }
 
+std::string_view silverfish::native_guest_clock::apply_ordinary(U::UWorld* world, std::string_view epoch,
+    std::string_view map, std::int64_t sequence, std::int64_t milliseconds)
+{
+    namespace join = silverfish::native_guest_join;
+    if (!available() || !valid_epoch(epoch) || sequence < 1 || sequence > max_sequence || milliseconds < 0 || milliseconds > max_ms)
+        return "guest_clock_exact_frame_required";
+    if (!join::clock_visit_matches(world, epoch, map)) return "guest_clock_exact_client_unavailable";
+    const auto current_generation = generation.load(std::memory_order_acquire);
+    const bool same_visit = scope.ordinary && scope.generation == current_generation && scope.epoch == epoch && scope.map == map;
+    if (same_visit && sequence <= scope.sequence) return "guest_clock_frame_stale_or_wrong_epoch";
+    if (same_visit && scope.seat.world.Get() == world && scope.seat.visible_world() && scope.seat.current())
+    {
+        arm(sequence, milliseconds);
+        return {};
+    }
+
+    const auto owner = join::clock_seat(world, epoch, map);
+    Scope next;
+    if (!owner || !next.seat.bind(owner->pawn, owner->controller, world) || next.seat.driver.Get() != owner->driver ||
+        next.seat.connection.Get() != owner->connection || next.seat.save.Get() != owner->save || !next.seat.visible_world())
+        return "guest_clock_exact_client_unavailable";
+    if (!load_widget() || !next.schema.bind(next.seat)) return "guest_clock_exact_seat_or_widget_schema_unavailable";
+    if (current_generation != generation.load(std::memory_order_acquire) || !join::clock_visit_matches(world, epoch, map) ||
+        !next.seat.visible_world() || !next.seat.current()) return "guest_clock_exact_client_unavailable";
+    next.pawn = RC::to_string(owner->pawn->GetFullName());
+    if (!matches_identity(next.seat, map, next.pawn)) return "guest_clock_exact_frame_required";
+    next.generation = current_generation;
+    next.epoch = epoch;
+    next.map = map;
+    next.ordinary = true;
+    scope = std::move(next);
+    arm(sequence, milliseconds);
+    return {};
+}
+
+std::optional<silverfish::native_guest_clock::Report> silverfish::native_guest_clock::ordinary_report()
+{
+    if (!available() || !scope.ordinary || !scope.seat.visible_world() || !active() ||
+        !silverfish::native_guest_join::clock_visit_matches(static_cast<U::UWorld*>(scope.seat.world.Get()), scope.epoch, scope.map)) return {};
+    return Report{scope.epoch, scope.map, scope.pawn, scope.sequence, scope.milliseconds, scope.original, scope.hits};
+}
+
 void silverfish::native_guest_clock::install_hooks()
 {
     if (!enabled() || installed.load(std::memory_order_acquire)) return;
@@ -557,6 +623,11 @@ void silverfish::native_guest_clock::clear_scope()
 {
     generation.fetch_add(1, std::memory_order_acq_rel);
     if (U::IsInGameThreadRaw()) scope = {};
+}
+
+void silverfish::native_guest_clock::retire_ordinary()
+{
+    if (U::IsInGameThreadRaw() && scope.ordinary) clear_scope();
 }
 
 void silverfish::native_guest_clock::register_lua(RC::LuaMadeSimple::Lua& lua)

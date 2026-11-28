@@ -18,6 +18,7 @@ OBSERVATION = "native-resident-guest-no-lua-observation.json"
 HOST_OBSERVED = "native-resident-guest-no-lua-host-observed.json"
 PREFIX = "native-resident-guest-"
 STEPS = ("initial", "held", "rejoin", "released", "second", "second_released")
+CLOCK_MINUTE = {"initial": 6 * 60 + 17, "rejoin": 13 * 60 + 42, "second": 21 * 60 + 5}
 
 
 def workspace_for(mailbox):
@@ -51,6 +52,7 @@ async def verify(title, progress):
     shared = work.parent.parent / "pair"
     saved = title.profile / "Saved"
     assert_private_saved_tree(title.profile)
+    assert os.environ.get("SILVERFISH_COOP_NATIVE_GUEST_CLOCK") == "1", "Enable the stock guest clock for this proof"
     guest_directory = work / "clients" / title.session_directory.name
     guest_directory.mkdir(parents=True, exist_ok=True)
     assert guest_directory.resolve(strict=True) == guest_directory
@@ -65,6 +67,48 @@ async def verify(title, progress):
         progress["step"] = label
         runtime.write_json(shared / OBSERVATION, {"step": label, "pid": title.pid, **fields})
         await read_event(shared / HOST_OBSERVED, lambda row: row == {"step": label, "pid": title.pid})
+
+    async def project_clock(bridge, frame, scope, epoch, pawn, label):
+        progress["step"] = "clock_" + label
+        action, key = native_guest_clock.APPLY, native_guest_clock.KEY
+        assert key not in frame, frame.get(key)
+        area = frame["map"]
+        sequence = 1
+        milliseconds = CLOCK_MINUTE[label] * 60_000
+        identity = {"map": area, "pawn": pawn, "epoch": epoch, "sequence": sequence,
+                    "milliseconds": milliseconds}
+
+        def matches(row):
+            return all(row.get(field) == value for field, value in identity.items())
+
+        receipt = await bridge.command(action, epoch, str(sequence), area, str(milliseconds), timeout=2)
+        assert receipt["ack"]["message"] == "authenticated guest clock projection armed", receipt
+        assert receipt["native_guest_clock_snapshot_sequence"] >= frame["sequence"] and matches(receipt[key]), receipt
+        async with asyncio.timeout(1.5):
+            while True:
+                status = bridge.snapshot()
+                if status is not None and (published := status.get(key)) is not None:
+                    break
+                await asyncio.sleep(.025)
+        assert bridge.status_source == "memory" and matches(published), status
+        assert status["sequence"] >= receipt["native_guest_clock_snapshot_sequence"], status
+        assert (status["state"], status["map"], status["save_scope"], status["pawns"]["local"]["name"]) == (
+            "connected", area, scope.id, pawn), status
+        assert published["state"] in {"armed", "projected"}, published
+
+        refusals = {}
+        for kind, wrong_epoch, wrong_sequence, expected in (
+            ("stale_sequence", epoch, sequence, "guest_clock_frame_stale_or_wrong_epoch"),
+            ("wrong_visit", uuid.uuid4().hex, sequence + 1, "guest_clock_exact_client_unavailable"),
+        ):
+            try:
+                await bridge.command(action, wrong_epoch, str(wrong_sequence), area, str(milliseconds + 60_000), timeout=2)
+            except RuntimeError as error:
+                assert str(error) == expected, (kind, error)
+                refusals[kind] = expected
+            else:
+                raise AssertionError(f"The native clock accepted {kind}")
+        return {"reported": published, "status_sequence": status["sequence"], "refusals": refusals}
 
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
@@ -88,15 +132,17 @@ async def verify(title, progress):
         assert type(start.get("seed")) is int and type(start.get("milliseconds")) is int and start["milliseconds"] > 0, start
         packets = client.transport.game_packets_sent, client.transport.game_packets_received
         assert min(packets) > 0, packets
+        clock = await project_clock(client.bridge, frame, scope, client.zone_epoch, local, label)
         proof = {"scope": scope.id, "sequence": frame["sequence"], "pawn": local,
                  "world_start": start, "packets": list(packets), "relay_port": client.transport.address[1],
                  "stock_port": client.transport.unreal_local_port}
         await watch(label, **proof)
-        return proof
+        return {**proof, "clock": clock}
 
     def isolated(frame, scope):
         assert _isolated_stock_title(frame, saved) and frame["save_scope"] == scope, frame
         assert frame["native_resident_guest_status"] is True, frame
+        assert native_guest_clock.KEY not in frame, frame
         return frame["sequence"]
 
     evidence, commands = {}, []
@@ -119,7 +165,7 @@ async def verify(title, progress):
 
         async def observe(action, *args, **kwargs):
             result = await command(action, *args, **kwargs)
-            if action.startswith(PREFIX):
+            if action.startswith(PREFIX) and action != native_guest_clock.APPLY:
                 commands.append({"action": action.removeprefix(PREFIX), "scope": result["save_scope"],
                                  "sequence": result["sequence"], "message": result["ack"]["message"]})
             return result
@@ -175,7 +221,7 @@ async def verify(title, progress):
     assert evidence["released"]["sequence"] < evidence["second"]["sequence"] < evidence["second_released"]["sequence"]
     assert_private_saved_tree(title.profile)
     return {"verified": True, "pid": title.pid, "ordinary_attachment": True, "commands": commands,
-            "worlds": evidence, "wrong_scope_declined": True}
+            "worlds": evidence, "wrong_scope_declined": True, "clock_cleared_at_title": True}
 
 
 async def run_fixture(title):

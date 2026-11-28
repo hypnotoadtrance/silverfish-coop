@@ -1360,26 +1360,58 @@ namespace
         return true;
     }
 
-    void dispatch_native_clock(std::int64_t ticket, std::span<const std::string_view> fields, std::string_view snapshot)
+    void append_clock_row(std::string& frame, const silverfish::native_guest_clock::Report& report)
+    {
+        frame.append("native-guest-clock\t").append(report.map).append("\t").append(report.pawn).append("\t");
+        frame.append(report.epoch).append("\t").append(std::to_string(report.sequence)).append("\t");
+        frame.append(std::to_string(report.milliseconds)).append(report.hits ? "\tprojected\t" : "\tarmed\t");
+        frame.append(std::to_string(report.hits)).append("\t");
+        frame.append(report.hits ? std::to_string(report.original) : "-").push_back('\n');
+    }
+
+    void append_ordinary_clock_status(std::string& frame)
+    {
+        const auto report = silverfish::native_guest_clock::ordinary_report();
+        if (!report || !guest_status_sequence(frame, report->map) || frame.size() > reply_limit - 1024) return;
+        if (!frame.ends_with('\n')) frame.push_back('\n');
+        append_clock_row(frame, *report);
+    }
+
+    std::int64_t resident_status_sequence(std::string_view frame);
+
+    void dispatch_native_clock(std::int64_t ticket, std::span<const std::string_view> fields, std::string_view snapshot,
+                               RC::Unreal::UEngine* engine, bool native_guest_owner)
     {
         const auto request = parse_clock_command(fields);
         const auto sequence = request ? guest_status_sequence(snapshot, request->map) : 0;
         namespace clock = silverfish::native_guest_clock;
-        const auto prepared = sequence ? clock::prepare_refresh(request->epoch, request->map, request->sequence,
+        const auto prepared = sequence && !native_guest_owner ? clock::prepare_refresh(request->epoch, request->map, request->sequence,
             request->milliseconds) : std::nullopt;
-        if (!claim_native_command(ticket, NativeCommand::clock, prepared.has_value())) return;
+        const auto receipt_sequence = native_guest_owner ? resident_status_sequence(snapshot) : sequence;
+        const bool native = native_guest_owner ? request.has_value() && receipt_sequence > 0 : prepared.has_value();
+        if (!claim_native_command(ticket, NativeCommand::clock, native)) return;
 
-        auto refusal = prepared->refusal;
-        if (refusal.empty() && !clock::apply_refresh(*prepared))
-            refusal = "guest_clock_lease_readback_unavailable";
-        std::string output{"native-guest-clock-reply\t1\t"};
-        output.append(request->id).append("\t").append(std::to_string(sequence));
-        if (refusal.empty())
+        std::string_view refusal;
+        std::optional<clock::Report> report;
+        if (native_guest_owner)
         {
-            output.append("\taccepted\tauthenticated guest clock projection armed\nnative-guest-clock\t");
-            output.append(prepared->map).append("\t").append(prepared->pawn).append("\t");
-            output.append(prepared->epoch).append("\t").append(std::to_string(prepared->sequence)).append("\t");
-            output.append(std::to_string(prepared->milliseconds)).append("\tarmed\t0\t-\n");
+            refusal = sequence ? clock::apply_ordinary(silverfish::native_title_startup::command_world(engine),
+                request->epoch, request->map, request->sequence, request->milliseconds) : "guest_clock_exact_client_unavailable";
+            if (refusal.empty()) report = clock::ordinary_report();
+        }
+        else
+        {
+            refusal = prepared->refusal;
+            if (refusal.empty() && clock::apply_refresh(*prepared))
+                report = clock::Report{prepared->epoch, prepared->map, prepared->pawn, prepared->sequence, prepared->milliseconds, 0, 0};
+        }
+        if (refusal.empty() && !report) refusal = "guest_clock_lease_readback_unavailable";
+        std::string output{"native-guest-clock-reply\t1\t"};
+        output.append(request->id).append("\t").append(std::to_string(receipt_sequence));
+        if (report)
+        {
+            output.append("\taccepted\tauthenticated guest clock projection armed\n");
+            append_clock_row(output, *report);
         }
         else output.append("\terror\t").append(refusal).append("\n");
         const bool published = publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
@@ -1391,11 +1423,11 @@ namespace
         }
         ++clock_profile.accepted;
         clock_profile.id = request->id;
-        clock_profile.map = prepared->map;
-        clock_profile.pawn = prepared->pawn;
-        clock_profile.epoch = prepared->epoch;
-        clock_profile.clock_sequence = prepared->sequence;
-        clock_profile.status_sequence = sequence;
+        clock_profile.map = report->map;
+        clock_profile.pawn = report->pawn;
+        clock_profile.epoch = report->epoch;
+        clock_profile.clock_sequence = report->sequence;
+        clock_profile.status_sequence = receipt_sequence;
     }
 
     std::int64_t health_status_sequence(std::span<const std::string_view> fields, std::string_view snapshot)
@@ -1552,6 +1584,7 @@ namespace
                 frame.append("\t").append(*start.static_seed ? std::to_string(**start.static_seed) : "-");
             frame.push_back('\n');
         }
+        append_ordinary_clock_status(frame);
         auto snapshot = std::make_shared<const std::string>(std::move(frame));
         std::scoped_lock lock(mutex, status_mutex);
         if (!runtime_initialized || coop_lua_registered || native_resident_retiring || !resident_status_enabled)
@@ -2015,7 +2048,7 @@ namespace
             return;
         }
         const std::span<const std::string_view> fields{command_fields->values.data(), command_fields->count};
-        if (action == NativeCommand::clock) dispatch_native_clock(ticket, fields, *snapshot);
+        if (action == NativeCommand::clock) dispatch_native_clock(ticket, fields, *snapshot, engine, native_owner == ResidentOwner::guest);
         else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot);
         else if (resident_guest_command(action))
             dispatch_resident_guest(ticket, action, *command_fields, *snapshot, engine, native_owner == ResidentOwner::guest);
@@ -2102,9 +2135,9 @@ namespace
     int publish_status(const Lua& lua)
     {
         if (lua.get_stack_size() != 1 || !lua.is_string()) return 0;
-        const auto frame = lua.get_string();
-        return publish_status_frame(lua, !frame.empty() && frame.size() <= reply_limit
-            ? std::make_shared<const std::string>(frame) : nullptr);
+        const auto text = lua.get_string();
+        if (text.empty() || text.size() > reply_limit) return publish_status_frame(lua, nullptr);
+        return publish_status_frame(lua, std::make_shared<const std::string>(text));
     }
 
     bool append_session_row(std::string& frame, const SessionRows& rows, lua_Integer marker,
@@ -2181,7 +2214,8 @@ namespace
             frame.append(row, size);
             lua_pop(stack, 1);
         }
-        return !frame.empty() ? std::make_shared<const std::string>(std::move(frame)) : nullptr;
+        if (frame.empty()) return nullptr;
+        return std::make_shared<const std::string>(std::move(frame));
     }
 
     int publish_status_rows(const Lua& lua)
@@ -2720,10 +2754,15 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const auto native_title_action = native_title_attached ? classify_title_command({data, size}) : NativeCommand::none;
     if (native_title_attached && !title_command(native_title_action)) return 0;
     const auto native_action = native_title_attached ? native_title_action : classify_native_command({data, size});
-    if ((native_resident_owner == ResidentOwner::guest && !resident_guest_command(native_action)) ||
+    const bool resident_clock = native_resident_owner == ResidentOwner::guest && native_action == NativeCommand::clock;
+    if ((native_resident_owner == ResidentOwner::guest && !resident_guest_command(native_action) && !resident_clock) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action))) return 0;
-    if ((native_resident_owner != ResidentOwner::none || resident_host_command(native_action)) &&
-        (!parse_native_command({data, size}) || native_resident_owner == ResidentOwner::none)) return 0;
+    if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
+    if (native_resident_owner != ResidentOwner::none)
+    {
+        const auto parsed = parse_native_command({data, size});
+        if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}))) return 0;
+    }
     if (large_catalog.empty()) command.assign(data, size);
     else command = std::move(large_catalog);
     active_ticket = ++last_ticket;

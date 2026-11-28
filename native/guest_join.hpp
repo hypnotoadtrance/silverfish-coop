@@ -35,6 +35,16 @@ namespace silverfish::native_guest_join
     // The optional title context must come from the current qualified stock title.
     std::optional<OrdinaryStatus> observe_ordinary(RC::Unreal::UWorld* world,
         const std::optional<native_title_entry::Input>& title);
+
+    struct ClockSeat
+    {
+        RC::Unreal::AActor* pawn;
+        RC::Unreal::UObject *controller, *driver, *connection, *save;
+    };
+
+    // The authenticated worker already admitted this exact visit and private save.
+    bool clock_visit_matches(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map);
+    std::optional<ClockSeat> clock_seat(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map);
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);
     // The ordinary worker has already selected and prepared this exact save.
