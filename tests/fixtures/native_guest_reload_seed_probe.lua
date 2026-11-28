@@ -24,7 +24,6 @@ local factory_path = "/Game/Classes/Libraries/Fuctions_Lib/FL_Inventory.Default_
 local item_class = "Item_Class_3_2813641E42AA35FC0693029E4EE49F81"
 local item_guid = "GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"
 local item_ammo = "Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"
-local payload = "DataStruct_30_7A0DD7674F2FE505BF65209B6B2BCA59"
 local zero = string.rep("0", 32)
 local seeded, pending, last
 
@@ -73,71 +72,127 @@ local function context()
         and same(instance.SaveSlot_Ref, save) and instance.SaveAfterTransition == false
         and scope and #scope == 32 and scope ~= zero and valid(save:GetOuter())
         and save:GetOuter():GetFullName() == "Package /Engine/Transient", "expected the private guest save view")
-    return pawn, instance, save, scope
+    return pawn, instance, save, scope, driver.ServerConnection
+end
+
+local function same_visit(pawn, save, scope, connection)
+    return seeded and seeded.pawn == pawn:GetAddress() and seeded.pawn_name == pawn:GetFullName()
+        and seeded.save == save:GetAddress() and seeded.scope == scope
+        and seeded.connection == connection:GetAddress()
 end
 
 local function current()
-    local pawn, instance, save, scope = context()
-    assert(seeded and seeded.pawn == pawn:GetAddress() and seeded.save == save:GetAddress()
-        and seeded.scope == scope, "temporary item belongs to another guest visit")
+    local pawn, instance, save, scope, connection = context()
+    if not same_visit(pawn, save, scope, connection) then
+        seeded = nil
+        error("temporary item belongs to another guest visit", 0)
+    end
     return pawn, instance, save
 end
 
 local function seed(id)
+    local pawn, _, save, scope, connection = context()
+    if not same_visit(pawn, save, scope, connection) then seeded = nil end
     assert(not seeded, "clear the existing fixture item first")
-    local pawn, _, save, scope = context()
     assert(not valid(pawn.EquipedItem), "expected an empty hand before seeding")
-    local class = asset(pistol_path)
-    local slots, free = save.PlayerEquipment
+    seeded = {pawn = pawn:GetAddress(), pawn_name = pawn:GetFullName(), save = save:GetAddress(),
+        scope = scope, connection = connection:GetAddress(), original_index = save.PlayerEquipIndex}
+    pending = {id = id, action = "seed", ticks = 0}
+end
+
+local function fixture_slot(save)
+    if not seeded.guid then return end
+    local slots = save.PlayerEquipment
+    local found
     for index = 1, slots:GetArrayNum() do
         local row = slots[index]
-        assert(not same(row[item_class], class), "already carrying the stock pistol")
-        if not free and index <= 8 and not valid(row[item_class]) then free = index end
+        if valid(row[item_class]) and guid(row) == seeded.guid then
+            assert(not found and same(row[item_class], StaticFindObject(pistol_path)),
+                "fixture GUID no longer identifies a unique stock pistol")
+            found = index
+        end
     end
-    assert(free, "expected one empty weapon slot")
-    local defaults, out = class:GetCDO(), {}
-    assert(valid(defaults) and type(defaults.DataStruct) == "userdata", "stock weapon payload unavailable")
-    asset(factory_path):ItemActorToStruct(defaults, pawn, out)
+    if found then return slots[found], found end
+end
+
+local function equip_stock(pawn, instance, save)
+    local class, slots = asset(pistol_path), save.PlayerEquipment
+    local count = slots:GetArrayNum()
+    assert(count >= 8 and count <= 64, "unexpected equipment slots")
+    for index = 1, count do
+        assert(not same(slots[index][item_class], class), "already carrying the stock pistol")
+    end
+    local out, result = {}, {}
+    asset(factory_path):MakeDefaultItem(class, pawn, out)
     local row = out.Item or out
     assert(same(row[item_class], class), "stock item constructor returned the wrong class")
     local identity = guid(row)
     assert(identity ~= zero, "stock item constructor returned an empty GUID")
     row[item_ammo] = 0
-    seeded = {pawn = pawn:GetAddress(), save = save:GetAddress(), scope = scope,
-        index = free, original_index = save.PlayerEquipIndex, guid = identity}
-    slots[free] = row
-    slots[free][payload] = defaults.DataStruct
-    assert(guid(slots[free]) == identity, "stock equipment row changed during insertion")
-    pawn:Equip_NextItem(free - 1, false)
-    pending = {id = id, action = "seed", ticks = 0}
+    seeded.guid = identity
+    instance:EquipItemToLoadout(row, result)
+    local saved, index = fixture_slot(save)
+    seeded.index = index
+    assert(result.EquippedSuccessfully == true or result[1] == true,
+        "stock loadout refused the pistol")
+    assert(saved and index <= 8 and saved[item_ammo] == 0, "stock loadout did not store the unloaded pistol")
+end
+
+local function remove_stock()
+    local pawn, instance, save = current()
+    local row = fixture_slot(save)
+    assert(not valid(pawn.EquipedItem) or exact(pawn.EquipedItem, pistol_path),
+        "refusing to clear while another item is held")
+    if row then instance:RemoveItemFromLoadout(row) end
+    assert(not fixture_slot(save), "stock loadout did not remove the fixture GUID")
 end
 
 local function clear(id)
-    local pawn, instance, save = current()
-    local row = save.PlayerEquipment[seeded.index]
-    assert(same(row[item_class], StaticFindObject(pistol_path)) and guid(row) == seeded.guid,
-        "refusing to remove a different item")
-    assert(not valid(pawn.EquipedItem) or exact(pawn.EquipedItem, pistol_path),
-        "refusing to clear while another item is held")
-    instance:RemoveItemFromLoadout(row)
-    assert(not valid(save.PlayerEquipment[seeded.index][item_class]), "stock loadout did not clear the fixture slot")
+    remove_stock()
     pending = {id = id, action = "clear", ticks = 0}
 end
 
-local function readback(action)
-    local pawn, _, save = current()
+local function readback(request)
+    local pawn, instance, save = current()
     local held = pawn.EquipedItem
-    if action == "clear" then
+    if request.action ~= "seed" then
         if valid(held) and not held:IsActorBeingDestroyed() then return end
         save.PlayerEquipIndex = seeded.original_index
-        return seeded.guid
+        return seeded.guid or zero
     end
-    if not exact(held, pistol_path) or held:IsActorBeingDestroyed() then return end
-    local row = save.PlayerEquipment[seeded.index]
-    assert(pawn.Save.PlayerEquipIndex == seeded.index - 1 and guid(row) == seeded.guid
-        and same(held:GetWorld(), pawn:GetWorld()) and (same(held.User, pawn) or same(held:GetOwner(), pawn)),
+    local can_equip = pawn:Check_CanUseEquipment()
+    if not seeded.guid then
+        if can_equip ~= true then return end
+        equip_stock(pawn, instance, save)
+        request.equipped_at = request.ticks
+        held = pawn.EquipedItem
+    end
+    if not valid(held) then
+        if not request.selected and request.ticks >= request.equipped_at + 3 and can_equip == true then
+            local row, index = fixture_slot(save)
+            assert(row and index == seeded.index, "fixture slot changed before stock selection")
+            request.selected = true
+            pawn:Equip_NextItem(index - 1, false)
+        end
+        return
+    end
+    if not exact(held, pistol_path) or held:IsActorBeingDestroyed() or held.HeldByPlayer ~= true then return end
+    local row, index = fixture_slot(save)
+    assert(row and index == seeded.index and save.PlayerEquipIndex == index - 1 and held:HasAuthority()
+        and same(held:GetWorld(), pawn:GetWorld()) and same(held.User, pawn) and same(held:GetOwner(), pawn)
+        and same(held.Instigator, pawn) and held.Ammo == 0 and row[item_ammo] == 0,
         "stock pistol equipped to a different pawn or inventory row")
     return seeded.guid
+end
+
+local function diagnostic()
+    local pawn, _, save = current()
+    local actor = pawn.EquipedItem
+    return ("held=%s holder=%s current_slot=%s fixture_slot=%s guid=%s can_equip=%s blocked=%s using_item=%s reloading=%s")
+        :format(valid(actor) and actor:GetFullName() or "-", valid(actor) and tostring(actor.HeldByPlayer) or "-",
+            tostring(save.PlayerEquipIndex), tostring(seeded.index), seeded.guid or "-",
+            tostring(pawn:Check_CanUseEquipment()), tostring(pawn.IsWeaponBlocked),
+            tostring(pawn.UsingItem), tostring(pawn.Reloading))
 end
 
 local function finish(id, ok, result)
@@ -150,11 +205,26 @@ LoopInGameThreadWithDelay(40, function()
     if pending then
         local request = pending
         request.ticks = request.ticks + 1
-        local ok, result = pcall(readback, request.action)
+        local ok, result = pcall(readback, request)
         if ok and not result and request.ticks < 75 then return end
-        if request.action == "clear" and ok and result then seeded = nil end
         pending = nil
-        finish(request.id, ok and result ~= nil, result or "stock equipment did not settle")
+        if ok and result then
+            if request.action ~= "seed" then seeded = nil end
+            finish(request.id, request.action ~= "rollback", request.failure or result)
+            return
+        end
+        local failure = result or "stock equipment did not settle"
+        local qualified, state = pcall(diagnostic)
+        if qualified then failure = tostring(failure) .. " [" .. state .. "]" end
+        if request.action == "seed" and seeded then
+            local removed, reason = pcall(remove_stock)
+            if removed then
+                pending = {id = request.id, action = "rollback", ticks = 45, failure = failure}
+                return
+            end
+            failure = tostring(failure) .. " [cleanup " .. tostring(reason) .. "]"
+        end
+        finish(request.id, false, request.failure and (request.failure .. " [cleanup " .. tostring(failure) .. "]") or failure)
         return
     end
     local file = io.open(prefix .. "command.tsv", "rb")
