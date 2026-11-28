@@ -8,6 +8,8 @@
 #include <utility>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <LuaType/LuaAActor.hpp>
+#include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
@@ -27,8 +29,11 @@ namespace
     constexpr auto controller_path = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C");
     constexpr auto save_path = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
     constexpr auto instance_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
+    constexpr auto net_driver_path = STR("/Script/Engine.NetDriver");
+    constexpr auto net_connection_path = STR("/Script/Engine.NetConnection");
     constexpr std::string_view title = "/Game/Classes/Maps/MainMenu_P";
     constexpr int max_players = 16;
+    constexpr int max_roster_connections = 16;
 
     struct PhaseOwner
     {
@@ -136,6 +141,81 @@ namespace
         return U::IsInGameThreadRaw() && U::UnrealInitializer::ShouldUseHashTables();
     }
 
+    template <typename Wrapper>
+    auto live_wrapper(const Lua& lua, int index, const char* type)
+    {
+        using Object = decltype(lua.get_userdata<Wrapper>(index, true).get_remote_cpp_object());
+        auto* stack = lua.get_lua_state();
+        if (!luaL_testudata(stack, index, type)) return Object{};
+        lua_getfield(stack, index, "IsValid");
+        if (!lua_iscfunction(stack, -1))
+        {
+            lua_pop(stack, 1);
+            return Object{};
+        }
+        lua_pushvalue(stack, index);
+        const bool valid = lua_pcall(stack, 1, 1, 0) == LUA_OK && lua_toboolean(stack, -1);
+        lua_pop(stack, 1);
+        return valid ? lua.get_userdata<Wrapper>(index, true).get_remote_cpp_object() : Object{};
+    }
+
+    int lua_observe_host_roster(const Lua& lua)
+    {
+        auto* stack = lua.get_lua_state();
+        const auto unavailable = [stack](std::string_view reason) {
+            lua_pushnil(stack);
+            lua_pushlstring(stack, reason.data(), reason.size());
+            return 2;
+        };
+        if (!available() || lua_gettop(stack) != 5) return unavailable("reflection_unavailable");
+        if (lua_type(stack, 2) != LUA_TSTRING) return unavailable("host_unavailable");
+        auto* world = live_wrapper<RC::LuaType::UWorld>(lua, 1, "UWorld");
+        auto* controller = live_wrapper<RC::LuaType::AActor>(lua, 3, "AActor");
+        auto* pawn = live_wrapper<RC::LuaType::AActor>(lua, 4, "AActor");
+        if (!world || !controller || !pawn) return unavailable("host_unavailable");
+
+        int integral{};
+        const auto count = lua_tointegerx(stack, 5, &integral);
+        if (lua_type(stack, 5) != LUA_TNUMBER || !integral || count < 0 || count > max_roster_connections)
+            return unavailable("connection_count_unqualified");
+        const auto result = session::observe_host_roster(world, stack_text(stack, 2), controller, pawn, static_cast<int>(count));
+        if (!result.roster) return unavailable(result.reason);
+        const auto& roster = *result.roster;
+
+        const auto address_field = [stack](const char* name, const U::UObject* object) {
+            lua_pushinteger(stack, static_cast<lua_Integer>(reinterpret_cast<std::uintptr_t>(object)));
+            lua_setfield(stack, -2, name);
+        };
+        const auto text_field = [stack](const char* name, std::string_view value) {
+            lua_pushlstring(stack, value.data(), value.size());
+            lua_setfield(stack, -2, name);
+        };
+        lua_createtable(stack, 0, 4);
+        address_field("world", roster.world);
+        address_field("driver", roster.driver);
+        text_field("driver_name", roster.driver_name);
+        lua_createtable(stack, static_cast<int>(roster.guests.size()), 0);
+        lua_Integer index{1};
+        for (const auto& guest : roster.guests)
+        {
+            const bool ready = guest.state == session::RosterMemberState::ready;
+            lua_createtable(stack, 0, ready ? 6 : 5);
+            address_field("address", guest.connection);
+            text_field("name", guest.connection_name);
+            text_field("status", ready ? "ready" : "joining");
+            text_field("controller", guest.controller_name.empty() ? "-" : std::string_view{guest.controller_name});
+            text_field("pawn", guest.pawn_name.empty() ? "-" : std::string_view{guest.pawn_name});
+            if (ready && guest.pawn)
+            {
+                RC::LuaType::auto_construct_object(lua, guest.pawn);
+                lua_setfield(stack, -2, "pawn_object");
+            }
+            lua_rawseti(stack, -2, index++);
+        }
+        lua_setfield(stack, -2, "guests");
+        return 1;
+    }
+
     bool live(U::UObject* object)
     {
         constexpr auto excluded = static_cast<U::EObjectFlags>(
@@ -154,6 +234,17 @@ namespace
         auto* type = loaded_class(path);
         cache = type;
         return type;
+    }
+
+    std::string stock_world_map(U::UWorld* world)
+    {
+        if (!live(world)) return {};
+        static U::FWeakObjectPtr world_class;
+        const auto* type = cached_class(world_class, STR("/Script/Engine.World"));
+        if (!type || world->GetClassPrivate() != type) return {};
+        const auto path = world->GetPathName();
+        if (!silverfish::world_path::object(std::wstring_view{path})) return {};
+        return RC::to_string(path.substr(0, path.find('.')));
     }
 
     template <typename Property>
@@ -178,6 +269,11 @@ namespace
     {
         auto* element = property ? U::CastField<U::FObjectProperty>(property->GetInner()) : nullptr;
         return element && element->GetArrayDim() == 1 ? element : nullptr;
+    }
+
+    bool member_connection(U::UObject* connection, const U::UClass* type, U::UObject* driver)
+    {
+        return live(connection) && connection->IsA(type) && object_field(connection, STR("Driver")) == driver;
     }
 
     bool false_field(U::UObject* object, const U::TCHAR* name)
@@ -267,7 +363,7 @@ namespace
         return actor_role && actor_role->GetPropertyValueInContainer(actor) == role;
     }
 
-    U::UObject* local_controller(U::UWorld* world, U::UClass* type, int role)
+    U::UObject* local_controller(U::UWorld* world, U::UClass* type, int role, bool require_ready = true)
     {
         static U::FWeakObjectPtr instance_class, local_class;
         auto* game_type = cached_class(instance_class, instance_path);
@@ -283,7 +379,7 @@ namespace
         if (!live(player) || !player->IsA(player_type)) return nullptr;
         auto* controller = object_field(player, STR("PlayerController"));
         return controlled_actor(controller, type, world, role) && object_field(controller, STR("Player")) == player &&
-            false_field(controller, STR("Loading")) ? controller : nullptr;
+            (!require_ready || false_field(controller, STR("Loading"))) ? controller : nullptr;
     }
 
     U::AActor* possessed_pawn(U::UObject* controller, U::UWorld* world, int role)
@@ -291,6 +387,40 @@ namespace
         auto* pawn = object_field(controller, STR("Pawn"));
         return controlled_actor(pawn, stock_pawn_class(), world, role) && object_field(pawn, STR("Controller")) == controller
             ? static_cast<U::AActor*>(pawn) : nullptr;
+    }
+
+    std::string roster_name(U::UObject* object, std::string_view prefix = {})
+    {
+        if (!object) return {};
+        auto name = RC::to_string(object->GetFullName());
+        if (name.empty() || name.size() > 512 || name.contains("Default__") || !name.starts_with(prefix) ||
+            std::ranges::any_of(name, [](unsigned char value) { return value < 32 || value == 127; })) return {};
+        return name;
+    }
+
+    void read_roster_participant(session::RosterMember& member, U::UWorld* world, U::UObject* local)
+    {
+        auto* connection = member.connection;
+        auto* controller = object_field(connection, STR("PlayerController"));
+        if (controller == local || !controlled_actor(controller, local->GetClassPrivate(), world, 3) ||
+            object_field(controller, STR("Player")) != connection || object_field(connection, STR("OwningActor")) != controller)
+            return;
+        if (auto* property = controller->GetPropertyByNameInChain(STR("NetConnection")))
+        {
+            auto* reciprocal = U::CastField<U::FObjectProperty>(property);
+            if (!reciprocal || reciprocal->GetArrayDim() != 1) return;
+            auto* observed = object_value(reciprocal, controller);
+            if (live(observed) && observed != connection) return;
+        }
+
+        member.controller_name = roster_name(controller, "PlayerControler_FP_C ");
+        if (member.controller_name.empty()) return;
+        member.controller = controller;
+        auto* pawn = possessed_pawn(controller, world, 3);
+        member.pawn_name = roster_name(pawn, "Player_FP_C ");
+        if (member.pawn_name.empty()) return;
+        member.pawn = pawn;
+        member.state = session::RosterMemberState::ready;
     }
 
     bool append_pawn(session::Snapshot& snapshot, U::AActor* actor, U::UObject* controller, bool read_health)
@@ -447,6 +577,7 @@ void session::register_phase_lua(Lua& lua)
 {
     lua.register_function("SilverfishUpdateNativeSessionPhase", lua_update_phase);
     lua.register_function("SilverfishObserveNativeSessionPhase", lua_observe_phase);
+    lua.register_function("SilverfishObserveNativeHostRoster", lua_observe_host_roster);
 }
 
 bool silverfish::session_observation::read_pawn(U::UWorld* world, U::AActor* actor, bool read_health, Pawn& result)
@@ -457,18 +588,14 @@ bool silverfish::session_observation::read_pawn(U::UWorld* world, U::AActor* act
 std::optional<silverfish::session_observation::Snapshot> silverfish::session_observation::observe(
     U::UWorld* world, Seat seat, std::string_view expected_map, bool read_health)
 {
-    if (!available() || !live(world)) return {};
-    static U::FWeakObjectPtr world_class, controller_class, net_driver_class, net_connection_class;
-    const auto* world_type = cached_class(world_class, STR("/Script/Engine.World"));
-    if (!world_type || world->GetClassPrivate() != world_type) return {};
+    if (!available()) return {};
+    static U::FWeakObjectPtr controller_class, net_driver_class, net_connection_class;
     const bool host = seat == Seat::host;
-    const auto path = world->GetPathName();
-    if (!world_path::object(std::wstring_view{path})) return {};
-    auto map = RC::to_string(path.substr(0, path.find('.')));
-    if (map == title || (host && expected_map.empty()) || (!expected_map.empty() && map != expected_map)) return {};
+    auto map = stock_world_map(world);
+    if (map.empty() || map == title || (host && expected_map.empty()) || (!expected_map.empty() && map != expected_map)) return {};
 
-    auto* driver_type = cached_class(net_driver_class, STR("/Script/Engine.NetDriver"));
-    auto* connection_type = cached_class(net_connection_class, STR("/Script/Engine.NetConnection"));
+    auto* driver_type = cached_class(net_driver_class, net_driver_path);
+    auto* connection_type = cached_class(net_connection_class, net_connection_path);
     auto* driver = object_field(world, STR("NetDriver"));
     if (!driver_type || !connection_type || !live(driver) || !driver->IsA(driver_type) ||
         object_field(driver, STR("World")) != world) return {};
@@ -477,10 +604,7 @@ std::optional<silverfish::session_observation::Snapshot> silverfish::session_obs
     auto* element = array_element(clients_slot);
     if (!server_slot || !element) return {};
     auto* server = object_value(server_slot, driver);
-    const auto current_connection = [&](U::UObject* connection) {
-        return live(connection) && connection->IsA(connection_type) && object_field(connection, STR("Driver")) == driver;
-    };
-    if (host ? server != nullptr : !current_connection(server)) return {};
+    if (host ? server != nullptr : !member_connection(server, connection_type, driver)) return {};
     U::FScriptArrayHelper clients(clients_slot, clients_slot->ContainerPtrToValuePtr<void>(driver));
     if (clients.Num() < 0 || clients.Num() >= max_players) return {};
     const auto timeout = connection_timeout(driver);
@@ -500,7 +624,7 @@ std::optional<silverfish::session_observation::Snapshot> silverfish::session_obs
         for (int index = 0; index < clients.Num(); ++index)
         {
             auto* connection = object_value(element, clients.GetRawPtr(index));
-            if (!current_connection(connection)) return {};
+            if (!member_connection(connection, connection_type, driver)) return {};
             auto* peer = object_field(connection, STR("PlayerController"));
             if (!controlled_actor(peer, controller_type, world, 3) || peer == controller ||
                 object_field(peer, STR("Player")) != connection) return {};
@@ -514,4 +638,63 @@ std::optional<silverfish::session_observation::Snapshot> silverfish::session_obs
     }
     finish_roster(snapshot.pawns);
     return snapshot;
+}
+
+session::HostRosterResult session::observe_host_roster(U::UWorld* world, std::string_view expected_map,
+    U::UObject* expected_controller, U::AActor* expected_pawn, std::optional<int> expected_clients)
+{
+    if (!available()) return {{}, "reflection_unavailable"};
+    auto map = stock_world_map(world);
+    if (map.empty() || map == title || map != expected_map) return {{}, "host_unavailable"};
+    static U::FWeakObjectPtr controller_class, net_driver_class, net_connection_class;
+    auto* controller_type = cached_class(controller_class, controller_path);
+    auto* controller = controller_type ? local_controller(world, controller_type, 3, false) : nullptr;
+    auto* pawn = controller ? possessed_pawn(controller, world, 3) : nullptr;
+    if (!pawn || (expected_controller && expected_controller != controller) || (expected_pawn && expected_pawn != pawn))
+        return {{}, "host_unavailable"};
+    auto controller_name = roster_name(controller, "PlayerControler_FP_C ");
+    auto pawn_name = roster_name(pawn, "Player_FP_C ");
+    if (controller_name.empty() || pawn_name.empty()) return {{}, "host_unavailable"};
+
+    auto* driver_type = cached_class(net_driver_class, net_driver_path);
+    auto* driver = object_field(world, STR("NetDriver"));
+    if (!driver_type || !live(driver) || !driver->IsA(driver_type) || object_field(driver, STR("World")) != world)
+        return {{}, "listen_driver_unavailable"};
+    auto* server_slot = field<U::FObjectProperty>(driver, STR("ServerConnection"));
+    if (!server_slot || live(object_value(server_slot, driver)))
+        return {{}, "listen_driver_unavailable"};
+    auto driver_name = roster_name(driver);
+    if (driver_name.empty()) return {{}, "listen_driver_identity_unavailable"};
+
+    auto* clients_slot = field<U::FArrayProperty>(driver, STR("ClientConnections"));
+    auto* element = array_element(clients_slot);
+    if (!element) return {{}, "reflection_unavailable"};
+    U::FScriptArrayHelper clients(clients_slot, clients_slot->ContainerPtrToValuePtr<void>(driver));
+    const int count = clients.Num();
+    if (count < 0 || count > max_roster_connections || (expected_clients && count != *expected_clients))
+        return {{}, "connection_count_unqualified"};
+    auto* connection_type = count ? cached_class(net_connection_class, net_connection_path) : nullptr;
+    if (count && !connection_type) return {{}, "connection_class_unavailable"};
+
+    HostRoster observed{world, driver, controller, pawn, std::move(map), std::move(driver_name),
+        std::move(controller_name), std::move(pawn_name)};
+    observed.guests.reserve(static_cast<std::size_t>(count));
+    for (int index = 0; index < count; ++index)
+    {
+        auto* connection = object_value(element, clients.GetRawPtr(index));
+        if (!member_connection(connection, connection_type, driver)) return {{}, "connection_membership_unqualified"};
+        auto name = roster_name(connection);
+        if (name.empty() || std::ranges::any_of(observed.guests, [&](const auto& prior) {
+                return prior.connection == connection || prior.connection_name == name;
+            })) return {{}, "connection_identity_ambiguous"};
+
+        RosterMember row{.connection = connection, .connection_name = std::move(name)};
+        read_roster_participant(row, world, controller);
+        if (row.state == RosterMemberState::ready && std::ranges::any_of(observed.guests, [&](const auto& prior) {
+                return prior.state == RosterMemberState::ready &&
+                    (prior.controller_name == row.controller_name || prior.pawn_name == row.pawn_name);
+            })) return {{}, "participant_identity_ambiguous"};
+        observed.guests.push_back(std::move(row));
+    }
+    return {std::move(observed), {}};
 }

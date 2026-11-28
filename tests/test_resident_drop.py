@@ -47,6 +47,7 @@ class ResidentDropTests(unittest.TestCase):
         sources = {f"mod/SilverfishCoop/Scripts/{name}": data for name, data in self.scripts.items()}
         sources["mod/SilverfishCoop/Scripts/authored_loot_registry.lua"] = b"return {}\n"
         sources["mod/SilverfishCoop/Scripts/native_host_save_source.lua"] = b"return {}\n"
+        sources["mod/SilverfishCoop/Scripts/native_roster_source.lua"] = b"return {}\n"
         self.enterContext(patch.object(release_bundle, "_sources", return_value=sources))
         manifest = b'{"schema":1}'
         self.runtime_folder = "runtime-" + sha256(manifest).hexdigest()[:16]
@@ -96,6 +97,8 @@ class ResidentDropTests(unittest.TestCase):
             self.assertNotIn((binary / runtime.MOD_SCRIPTS / "authored_loot_registry.lua").as_posix(), archive.namelist())
             self.assertNotIn("native_host_save_source.lua", stage["lua_files"])
             self.assertNotIn((binary / runtime.MOD_SCRIPTS / "native_host_save_source.lua").as_posix(), archive.namelist())
+            self.assertNotIn("native_roster_source.lua", stage["lua_files"])
+            self.assertNotIn((binary / runtime.MOD_SCRIPTS / "native_roster_source.lua").as_posix(), archive.namelist())
             self.assertEqual(stage["cpp_death_lab"]["addon"], sha256(self.gameplay.read_bytes()).hexdigest())
             descriptor = json.loads(archive.read((embedded / "resident-portable.json").as_posix()))
             self.assertEqual(set(descriptor), {"schema", "shipping_sha256", "features", "isolated_features"})

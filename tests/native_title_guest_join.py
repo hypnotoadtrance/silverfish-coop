@@ -65,6 +65,24 @@ def host_world_start(raw, map_name):
     return {"map": map_name, "seed": seed, "clock_ms": clock, "static_seed": static}
 
 
+def qualified_roster(frame, count):
+    roster = frame.get("native_roster", {})
+    assert roster.get("state") == "qualified" and roster.get("count") == count, roster
+    assert re.fullmatch(r"d[1-9][0-9]*", roster.get("driver", "")), roster
+    assert isinstance(roster.get("connections"), list) and len(roster["connections"]) == count, roster
+    return roster
+
+
+def ready_roster_peer(frame, pawn, map_name):
+    roster = qualified_roster(frame, 1)
+    member, = roster["connections"]
+    assert (member["state"], member["pawn"]) == ("ready", pawn), member
+    assert re.fullmatch(r"c[1-9][0-9]*", member["id"]), member
+    assert member["connection"].startswith("IpConnection "), member
+    assert member["controller"].startswith(f"PlayerControler_FP_C {map_name}."), member
+    return {"driver": roster["driver"], **member}
+
+
 def profile_saves(profile):
     saved = profile / "Saved"
     return {path.relative_to(saved).as_posix(): runtime._file_sha256(path)
@@ -213,8 +231,12 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
             assert all(count > 0 for count in traffic.values()), stats
             peer_key = "initial_host_peer" if source_action else "host_peer"
             traffic_key = "initial_game_packets" if source_action else "game_packets"
+            identified = ready_roster_peer(frame, rows[0][1], map_name)
+            assert identified["driver"] == (source_driver if source_action else proof["zone"]["driver"]), identified
+            if not source_action:
+                assert identified["id"] != proof["initial_host_peer"]["roster"]["id"], identified
             proof.setdefault(peer_key, {"slot": 1, "pawn": rows[0][1], "sequence": frame["sequence"],
-                                        "loopback_relay_port": route[1]})
+                                        "loopback_relay_port": route[1], "roster": identified})
             proof.setdefault(traffic_key, traffic)
             if source_action:
                 return {"accepted": True, "host_peer": proof[peer_key], "next_epoch": next_epoch}
@@ -223,6 +245,7 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
         if action == "native-pair-hold-ready":
             if not frame or not host_state(frame, OBSERVATORY, 0) or rows or "initial_host_peer" not in proof:
                 return ready
+            assert qualified_roster(frame, 0)["driver"] == source_driver
             proof.setdefault("source_peer_retired", frame["sequence"])
             guest_held.set()
             return {"accepted": True, "source_peer_retired": proof["source_peer_retired"]}
@@ -242,11 +265,13 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
             prior = proof["host_peer"]
             assert rows == [[str(prior["slot"]), prior["pawn"]]]
             assert route == (LOOPBACK, prior["loopback_relay_port"])
+            assert ready_roster_peer(frame, prior["pawn"], CROSSROADS) == prior["roster"]
             proof["same_peer"] = True
             return {"accepted": True, "host_peer": prior}
         if action == "native-pair-left" and proof.get("same_peer"):
             if not frame or not host_state(frame, CROSSROADS, 0) or rows or frame["sequence"] <= proof["host_peer"]["sequence"]:
                 return ready
+            assert qualified_roster(frame, 0)["driver"] == proof["zone"]["driver"]
             proof.setdefault("host_peer_retired", frame["sequence"])
             return {"accepted": True, "host_peer_retired": proof["host_peer_retired"]}
         return {"accepted": False, "reason": "unexpected_native_pair_action"}
@@ -262,6 +287,7 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
 
     initial = await game.wait_for(lambda frame: host_state(frame, OBSERVATORY, 0), timeout, interval=.025)
     assert not read_rows(lane, "native-host-peer")
+    source_driver = qualified_roster(initial, 0)["driver"]
     identity = link.make_server_identity()
     async with AsyncExitStack() as stack:
         relay = await link.start_host(LOOPBACK, 0, LOOPBACK, port, identity, admit, retired, on_request=on_request)
@@ -300,6 +326,8 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                 assert len(rows) == 1 and rows[0][:4] == [hosted["scope"], hosted["generation"], CROSSROADS, str(port)], rows
                 assert len(rows[0]) == 5 and pawn_name(rows[0][4], CROSSROADS), rows
                 assert not status_rows(raw, "native-host-peer")
+                destination_driver = qualified_roster(arrival, 0)["driver"]
+                assert destination_driver != source_driver
                 arrival_world = host_world_start(raw, CROSSROADS)
                 assert arrival_world["seed"] == descriptor["seed"], arrival_world
                 udp_ownership.verify_loopback_socket(engine.pid, port)
@@ -314,7 +342,7 @@ async def verify_guest_of_native_host(engine, hosted, *, timeout=30) -> dict:
                     await asyncio.sleep(.025)
             destination_stats = relay.statistics()
             current_host = {**hosted, **arrival_world, "pawn": rows[0][4], "sequence": arrival["sequence"]}
-            proof["zone"] = {"host": current_host, "receipts": {**zone_receipts, "travel": travel},
+            proof["zone"] = {"host": current_host, "driver": destination_driver, "receipts": {**zone_receipts, "travel": travel},
                              "outgoing_peer_relay_port_closed": True, "incoming_peer_relay_port": route[1],
                              "source_scope_and_generation_retained": True, "copied_saves_unchanged_during_travel": True}
             future = {**descriptor, **arrival_world, "epoch": next_epoch}

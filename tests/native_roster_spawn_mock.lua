@@ -1,6 +1,10 @@
 -- Invoke from the repository root with the pinned Lua CLI.
 package.path = "mod/SilverfishCoop/Scripts/?.lua;" .. package.path
+local installed = false
 os.getenv = function(name)
+    if name == "SILVERFISH_COOP_RESIDENT_TITLE" or name == "SILVERFISH_COOP_EMBEDDED_ENGINE" then
+        return installed and "1" or nil
+    end
     return name == "SILVERFISH_COOP_NATIVE_DEATH" and "cpp" or "1"
 end
 
@@ -119,13 +123,18 @@ state.guests = {{pawn = guest, controller_object = guest_controller, name = gues
     controller = guest_controller:GetFullName()}}
 local prior = table.concat(roster.rows(state, "hosting", row), "\n")
 local native_reads = 0
-local returned_pawn = guest:GetAddress()
-function SilverfishReadNativeReadyRoster(scope, pawn, controller, clients)
-    assert(scope == world:GetAddress() and pawn == host:GetAddress() and controller == local_controller:GetAddress())
-    if clients ~= 1 then return end
+local reject_native = false
+installed = true
+function SilverfishObserveNativeHostRoster(scope, map_name, controller, pawn, clients)
+    assert(scope == world and map_name == map and pawn == host and controller == local_controller)
     native_reads = native_reads + 1
-    return driver:GetAddress(), driver:GetFullName(),
-        {{connection:GetAddress(), connection:GetFullName(), guest_controller:GetAddress(), returned_pawn}}
+    if reject_native then return nil, "participant_identity_ambiguous" end
+    local guests = {}
+    if clients == 1 then
+        guests[1] = {address = connection:GetAddress(), name = connection:GetFullName(), status = "ready",
+            controller = guest_controller:GetFullName(), pawn = guest:GetFullName(), pawn_object = guest}
+    end
+    return {world = world:GetAddress(), driver = driver:GetAddress(), driver_name = driver:GetFullName(), guests = guests}
 end
 local full_reads = 0
 function driver.ClientConnections:GetArrayNum()
@@ -134,9 +143,16 @@ function driver.ClientConnections:GetArrayNum()
 end
 assert(table.concat(roster.rows(state, "hosting", row), "\n") == prior and native_reads == 1 and full_reads == 0)
 assert(observe_roster()[1] == receipt[1], "Native census lost the recovered pawn wrapper")
-returned_pawn = host:GetAddress()
-assert(table.concat(roster.rows(state, "hosting", row), "\n") == prior and full_reads == 1,
-    "A native row outside the current observation must use the exact census")
+reject_native = true
+local refused = table.concat(roster.rows(state, "hosting", row), "\n")
+assert(refused:find("participant_identity_ambiguous", 1, true) and full_reads == 0,
+    "A native roster refusal must preserve the refusal without re-reading stock wrappers")
+reject_native = false
+local observe_native = SilverfishObserveNativeHostRoster
+SilverfishObserveNativeHostRoster = nil
+local missing = table.concat(roster.rows(state, "hosting", row), "\n")
+assert(missing:find("native_roster_binding_unavailable", 1, true) and full_reads == 0)
+SilverfishObserveNativeHostRoster = observe_native
 state.guests = {}
 driver.ClientConnections[1], state.clients = nil, 0
 assert(#observe_roster() == 0 and checks == 3)

@@ -6,6 +6,7 @@
 #include "session_observation.hpp"
 #include "zone_exit.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <utility>
@@ -39,26 +40,52 @@ namespace
         std::string map;
         std::wstring package;
     };
+    struct Peer
+    {
+        U::FWeakObjectPtr connection;
+        std::uint64_t id;
+        session::RosterMemberState state;
+        std::string name, controller, pawn;
+
+        bool same_status(const Peer& other) const
+        {
+            return id == other.id && state == other.state && name == other.name &&
+                controller == other.controller && pawn == other.pawn;
+        }
+    };
+    struct Roster
+    {
+        std::uint64_t driver_id{};
+        std::string driver_name;
+        std::vector<Peer> peers;
+    };
     struct Host
     {
         std::string id, generation, map, pawn;
         std::wstring package;
         U::FWeakObjectPtr source, stock_save, hosted_world;
         std::uint16_t port{};
-        int clients{};
         Stage stage{Stage::opening};
         Clock::time_point deadline{}, next_poll{};
         bool load_seen{};
         std::string_view error;
-        std::vector<std::pair<int, std::string>> peers;
         std::optional<save::HostCapture> checkpoint;
         U::FWeakObjectPtr hosted_driver;
         std::optional<Zone> zone;
         std::optional<fresh::WorldStart> world_start;
+        Roster roster;
+        std::string_view roster_error;
     };
     thread_local std::optional<Host> host;
+    thread_local std::uint64_t next_driver_id{}, next_connection_id{};
 
     save::TitleResult refused(std::string_view reason) { return {false, false, reason}; }
+
+    bool pawn_matches_save(U::UWorld* world, U::AActor* pawn)
+    {
+        session::Pawn local;
+        return session::read_pawn(world, pawn, true, local) && local.save == host->stock_save.Get();
+    }
 
     std::optional<session::Snapshot> observe_host(U::UWorld* world, std::string_view map)
     {
@@ -69,9 +96,7 @@ namespace
         auto observed = session::observe(world, session::Seat::host, map, false);
         if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty() ||
             observed->pawns.front().guest_slot != 0) return {};
-        session::Pawn local;
-        if (!session::read_pawn(world, observed->pawns.front().actor, true, local) ||
-            local.save != host->stock_save.Get()) return {};
+        if (!pawn_matches_save(world, observed->pawns.front().actor)) return {};
         return observed;
     }
 
@@ -91,15 +116,43 @@ namespace
         session::update_phase(session::PhaseAction::leave);
     }
 
-    bool refresh_peers(const session::Snapshot& observed)
+    bool roster_unavailable(std::string_view reason)
     {
-        std::vector<std::pair<int, std::string>> current;
-        for (const auto& pawn : observed.pawns)
-            if (pawn.guest_slot != 0) current.emplace_back(pawn.guest_slot, pawn.name);
-        if (host->clients == observed.clients && host->peers == current) return false;
-        host->clients = observed.clients;
-        host->peers = std::move(current);
-        return true;
+        return std::exchange(host->roster_error, reason) != reason;
+    }
+
+    bool refresh_roster(U::UWorld* world)
+    {
+        if (!world || world != host->hosted_world.Get() ||
+            !save::host_resume_installed(world, host->id, host->stock_save.Get()))
+            return roster_unavailable("host_unavailable");
+        auto result = session::observe_host_roster(world, host->map);
+        if (!result.roster) return roster_unavailable(result.reason);
+        auto& observed = *result.roster;
+        if (observed.driver != host->hosted_driver.Get()) return roster_unavailable("listen_driver_unavailable");
+        if (!pawn_matches_save(world, observed.pawn)) return roster_unavailable("host_unavailable");
+
+        const auto& previous = host->roster;
+        const bool same_driver = previous.driver_id && previous.driver_name == observed.driver_name;
+        Roster current{same_driver ? previous.driver_id : ++next_driver_id, std::move(observed.driver_name)};
+        current.peers.reserve(observed.guests.size());
+        for (auto& member : observed.guests)
+        {
+            // Weak identity survives a phase change on the same connection and
+            // excludes new UObjects which reuse a retired connection's address.
+            const auto prior = same_driver ? std::ranges::find_if(previous.peers, [&member](const Peer& peer) {
+                return peer.connection.Get() == member.connection && peer.name == member.connection_name;
+            }) : previous.peers.end();
+            const auto id = prior == previous.peers.end() ? ++next_connection_id : prior->id;
+            current.peers.push_back(Peer{U::FWeakObjectPtr{member.connection}, id, member.state,
+                std::move(member.connection_name), std::move(member.controller_name), std::move(member.pawn_name)});
+        }
+        const bool changed = !same_driver || !host->roster_error.empty() || host->pawn != observed.pawn_name ||
+            !std::ranges::equal(previous.peers, current.peers, &Peer::same_status);
+        host->roster = std::move(current);
+        host->roster_error = {};
+        host->pawn = std::move(observed.pawn_name);
+        return changed;
     }
 
     void restore_hosting_phase()
@@ -115,6 +168,8 @@ namespace
     {
         const auto phase = session::observe_phase({observed.map, true, true, false, true, true});
         if (!phase || phase->phase != session::Phase::hosting) return false;
+        if (host->hosted_world.Get() != observed.world || host->hosted_driver.Get() != observed.driver)
+            host->roster = {};
         host->map = observed.map;
         host->hosted_world = observed.world;
         host->hosted_driver = observed.driver;
@@ -122,7 +177,7 @@ namespace
         host->zone.reset();
         host->pawn = observed.pawns.front().name;
         host->world_start = fresh::read_world_start(host->stock_save.Get());
-        refresh_peers(observed);
+        refresh_roster(observed.world);
         host->error = {};
         return true;
     }
@@ -146,6 +201,45 @@ namespace
         if (host->error == error) return false;
         host->error = error;
         return true;
+    }
+
+    void append_roster_rows(std::string& row)
+    {
+        const auto& roster = host->roster;
+        const auto count = std::to_string(roster.peers.size());
+        if (!host->roster_error.empty())
+        {
+            row.append("native-roster-state\tunavailable\t-\t").append(count).push_back('\t');
+            silverfish::local_bridge::append_status_text(row, host->roster_error);
+            row.push_back('\n');
+            return;
+        }
+
+        row.append("native-roster-state\tqualified\td").append(std::to_string(roster.driver_id));
+        row.append("\t").append(count).append("\t\n");
+        std::vector<std::string_view> ready_pawns;
+        ready_pawns.reserve(roster.peers.size());
+        for (const auto& peer : roster.peers)
+        {
+            const bool ready = peer.state == session::RosterMemberState::ready;
+            row.append(ready ? "native-roster\tready\tc" : "native-roster\tjoining\tc");
+            row.append(std::to_string(peer.id)).push_back('\t');
+            silverfish::local_bridge::append_status_text(row, peer.name);
+            row.push_back('\t');
+            silverfish::local_bridge::append_status_text(row, peer.controller.empty() ? "-" : peer.controller);
+            row.push_back('\t');
+            silverfish::local_bridge::append_status_text(row, peer.pawn.empty() ? "-" : peer.pawn);
+            row.push_back('\n');
+            if (ready) ready_pawns.push_back(peer.pawn);
+        }
+        std::ranges::sort(ready_pawns);
+        std::size_t slot{};
+        for (const auto pawn : ready_pawns)
+        {
+            row.append("native-host-peer\t").append(std::to_string(++slot)).push_back('\t');
+            silverfish::local_bridge::append_status_text(row, pawn);
+            row.push_back('\n');
+        }
     }
 }
 
@@ -226,9 +320,8 @@ save::TitleResult resume::change_zone(U::UWorld* world, std::string_view id,
         restore_hosting_phase();
         return refused("The stock host world change was refused");
     }
-    // Old peer and pawn names belong to the source on nonseamless travel.
-    host->clients = 0;
-    host->peers.clear();
+    // Do not publish source peers during nonseamless travel. Their weak IDs
+    // can still be used if the source remains live and the request rolls back.
     host->pawn.clear();
     host->world_start.reset();
     host->error = {};
@@ -298,9 +391,7 @@ bool resume::poll(U::UWorld* world, const std::optional<native_title_entry::Inpu
     if (host->stage == Stage::hosting)
     {
         host->next_poll = now + peer_poll_period;
-        if (host->hosted_world.Get() != world) return false;
-        const auto observed = observe_host(world, host->map);
-        return observed && refresh_peers(*observed);
+        return refresh_roster(world);
     }
     host->next_poll = now + startup_poll_period;
     if (host->load_seen && host->stage == Stage::opening)
@@ -322,7 +413,7 @@ bool resume::poll(U::UWorld* world, const std::optional<native_title_entry::Inpu
                 restore_hosting_phase();
                 host->pawn = observed->pawns.front().name;
                 host->world_start = fresh::read_world_start(host->stock_save.Get());
-                refresh_peers(*observed);
+                refresh_roster(world);
                 host->error = "The stock host world change did not leave the source";
                 return true;
             }
@@ -357,7 +448,8 @@ std::string resume::status_rows()
     std::string row{"session\thost\t"};
     if (host->stage == Stage::hosting)
     {
-        row.append("hosting\t").append(host->map).append("\t").append(std::to_string(host->clients)).append("\t0\n");
+        row.append("hosting\t").append(host->map).append("\t");
+        row.append(std::to_string(host->roster.peers.size())).append("\t0\n");
         row.append("native-host-resume\t").append(host->id).append("\t").append(host->generation).append("\t");
         row.append(host->map).append("\t").append(std::to_string(host->port)).append("\t");
         silverfish::local_bridge::append_status_text(row, host->pawn);
@@ -368,12 +460,7 @@ std::string resume::status_rows()
             row.append(std::to_string(start->seed)).append("\t").append(std::to_string(start->milliseconds)).push_back('\t');
             row.append(start->static_seed ? std::to_string(*start->static_seed) : "-").push_back('\n');
         }
-        for (const auto& [slot, pawn] : host->peers)
-        {
-            row.append("native-host-peer\t").append(std::to_string(slot)).push_back('\t');
-            silverfish::local_bridge::append_status_text(row, pawn);
-            row.push_back('\n');
-        }
+        append_roster_rows(row);
         if (const auto& saved = host->checkpoint)
         {
             row.append("native-host-save\tcaptured\t").append(saved->slot).append("\t").append(saved->map).push_back('\t');

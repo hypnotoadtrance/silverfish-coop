@@ -1947,29 +1947,32 @@ def instrument_spawn_context(source):
 
 
 def instrument_ready_roster(source):
-    if "local function ready_census(" not in source:
+    if "SilverfishObserveNativeHostRoster" not in source:
         return source
     anchor = "function native_roster.rows(state, phase, status_row)\n"
     if source.count(anchor) != 1:
         raise ValueError("The stock roster timing anchor changed")
-    fixture = """
+    reference = (Path(__file__).resolve().parents[1] / "mod/SilverfishCoop/Scripts/native_roster_source.lua").read_text(
+        encoding="utf-8")
+    fixture = "local exact_census = (function()\n" + reference + "\nend)()\n" + """
 local roster_sample
 
 function SilverfishProfileReadyRoster()
     local state, stamp = assert(roster_sample), SilverfishBridgeProfileStamp
-    local fast, exact = assert(ready_census(state), "native roster was not used"), assert(census(state))
+    local fast, exact = assert(census(state), "native roster was not used"), assert(exact_census(state))
     assert(fast.world == exact.world and fast.driver == exact.driver and fast.driver_name == exact.driver_name)
     assert(#fast.guests == #exact.guests and #fast.guests > 0)
     for index, guest in ipairs(fast.guests) do
         local other = exact.guests[index]
         assert(guest.address == other.address and guest.name == other.name and guest.status == other.status
             and guest.pawn == other.pawn and guest.controller == other.controller
-            and same(guest.pawn_object, other.pawn_object))
+            and guest.pawn_object:GetAddress() == other.pawn_object:GetAddress())
     end
-    local world, pawn, controller = fast.world, state.local_pawn.pawn:GetAddress(), state.controller:GetAddress()
-    assert(SilverfishReadNativeReadyRoster(world + 1, pawn, controller, state.clients) == nil
-        and SilverfishReadNativeReadyRoster(world, pawn + 1, controller, state.clients) == nil
-        and SilverfishReadNativeReadyRoster(world, pawn, controller, state.clients + 1) == nil)
+    local world, pawn, controller = state.world, state.local_pawn.pawn, state.controller
+    local observe = SilverfishObserveNativeHostRoster
+    assert(observe(world, "/Game/Classes/Maps/MainMenu_P", controller, pawn, state.clients) == nil
+        and observe(world, state.map, pawn, controller, state.clients) == nil
+        and observe(world, state.map, controller, pawn, state.clients + 1) == nil)
     local function measure(read)
         local heap, started = collectgarbage("count"), stamp()
         for _ = 1, 16 do assert(read(state)) end
@@ -1978,10 +1981,10 @@ function SilverfishProfileReadyRoster()
     local running = collectgarbage("isrunning")
     collectgarbage("stop")
     local ok, answer = pcall(function()
-        local native1, native_heap1 = measure(ready_census)
-        local lua1, lua_heap1 = measure(census)
-        local lua2, lua_heap2 = measure(census)
-        local native2, native_heap2 = measure(ready_census)
+        local native1, native_heap1 = measure(census)
+        local lua1, lua_heap1 = measure(exact_census)
+        local lua2, lua_heap2 = measure(exact_census)
+        local native2, native_heap2 = measure(census)
         return ("%d,%d,%.3f,%.3f,%.3f,%.3f"):format(#fast.guests, 32,
             native1 + native2, lua1 + lua2, native_heap1 + native_heap2, lua_heap1 + lua_heap2)
     end)

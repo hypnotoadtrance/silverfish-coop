@@ -76,6 +76,36 @@ namespace silverfish::session_observation
         std::vector<Pawn> pawns;
     };
 
+    enum class RosterMemberState { joining, ready };
+
+    // Roster object pointers are borrowed for the synchronous game-thread caller.
+    struct RosterMember
+    {
+        RC::Unreal::UObject *connection{}, *controller{};
+        RC::Unreal::AActor* pawn{};
+        RosterMemberState state{RosterMemberState::joining};
+        std::string connection_name, controller_name, pawn_name;
+    };
+
+    struct HostRoster
+    {
+        RC::Unreal::UWorld* world{};
+        RC::Unreal::UObject *driver{}, *controller{};
+        RC::Unreal::AActor* pawn{};
+        std::string map, driver_name, controller_name, pawn_name;
+        // Includes joining connections in the stock driver array order.
+        std::vector<RosterMember> guests;
+    };
+
+    struct HostRosterResult
+    {
+        std::optional<HostRoster> roster;
+        std::string_view reason;
+    };
+
     bool read_pawn(RC::Unreal::UWorld* world, RC::Unreal::AActor* actor, bool read_health, Pawn& result);
     std::optional<Snapshot> observe(RC::Unreal::UWorld* world, Seat seat, std::string_view expected_map, bool read_health);
+    HostRosterResult observe_host_roster(RC::Unreal::UWorld* world, std::string_view expected_map,
+        RC::Unreal::UObject* expected_controller = nullptr, RC::Unreal::AActor* expected_pawn = nullptr,
+        std::optional<int> expected_clients = {});
 }
