@@ -10444,7 +10444,7 @@ if __name__ == "__main__":
     parser.add_argument("--stock-ammo-kit", action="store_true",
                         help="verify opening a stock ammo kit in the guest backpack")
     parser.add_argument("--stock-lightning", action="store_true",
-                        help="verify one stock lightning strike and thunder across a private Crossroads pair")
+                        help="verify two stock lightning strikes and flash cleanup across a private Crossroads pair")
     parser.add_argument("--stock-storm-ambience", action="store_true",
                         help="verify active stock storms across fresh join and reconnect in one private pair")
     parser.add_argument("--stock-canister", action="store_true",
