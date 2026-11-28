@@ -10,4 +10,5 @@ namespace silverfish::native_title_startup
     void uninstall_hooks();
     bool command_attachment_ready();
     std::optional<native_title_entry::Input> command_context(RC::Unreal::UEngine* engine);
+    RC::Unreal::UWorld* command_world(RC::Unreal::UEngine* engine);
 }

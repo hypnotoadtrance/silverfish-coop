@@ -270,6 +270,11 @@ bool silverfish::native_listener_bind::arm_host(U::UWorld* world, std::string_vi
     return true;
 }
 
+void silverfish::native_listener_bind::cancel_host(U::UWorld* world, std::uint16_t port)
+{
+    if (U::IsInGameThreadRaw() && port && pending.port == port && pending.source.Get() == world) pending = {};
+}
+
 void silverfish::native_listener_bind::install_hooks()
 {
     const auto game = GetModuleHandleW(nullptr);

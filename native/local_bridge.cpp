@@ -2,6 +2,7 @@
 #include "guest_clock.hpp"
 #include "guest_health.hpp"
 #include "local_catalog_ticket.hpp"
+#include "host_resume.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "title_startup.hpp"
@@ -76,7 +77,7 @@ namespace
     constexpr std::string_view guest_health_action = "native-guest-health-project";
 
     enum class State { idle, queued, taken, running, replied, too_large };
-    enum class NativeCommand { none, clock, health, title_select, title_release };
+    enum class NativeCommand { none, clock, health, title_select, title_release, host_resume, host_leave };
     std::mutex mutex;
     std::mutex status_mutex;
     std::condition_variable changed;
@@ -1070,21 +1071,45 @@ namespace
 
     bool title_command(NativeCommand action)
     {
-        return action == NativeCommand::title_select || action == NativeCommand::title_release;
+        return action == NativeCommand::title_select || action == NativeCommand::title_release ||
+            action == NativeCommand::host_resume || action == NativeCommand::host_leave;
+    }
+
+    bool native_scope_id(std::string_view id)
+    {
+        return id.size() == 32 && id.find_first_not_of('0') != id.npos && std::ranges::all_of(id, [](char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        });
+    }
+
+    std::optional<std::uint16_t> host_port(std::string_view field)
+    {
+        std::uint16_t port{};
+        const auto end = field.data() + field.size();
+        const auto result = std::from_chars(field.data(), end, port);
+        if (result.ec != std::errc{} || result.ptr != end || port == 0) return {};
+        return port;
     }
 
     NativeCommand classify_title_command(std::string_view payload)
     {
-        if (payload.size() > 160) return NativeCommand::none;
+        if (payload.size() > 256) return NativeCommand::none;
         const auto fields = parse_native_command(payload);
-        if (!fields || fields->count != 3) return NativeCommand::none;
-        const auto id = fields->values[2];
-        if (id.size() != 32 || !std::ranges::all_of(id, [](char ch) {
-            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-        })) return NativeCommand::none;
+        if (!fields || fields->count < 3 || !native_scope_id(fields->values[2])) return NativeCommand::none;
         const auto action = fields->values[1];
+        if (action == "native-host-resume" && fields->count == 6)
+        {
+            constexpr std::string_view prefix = "SFCoop_";
+            const auto name = fields->values[3];
+            const auto map = fields->values[4];
+            if (name.starts_with(prefix) && native_scope_id(name.substr(prefix.size())) &&
+                map == "/Game/Classes/Maps/Maps_OverWorld/Observitory_P" && host_port(fields->values[5]))
+                return NativeCommand::host_resume;
+        }
+        if (fields->count != 3) return NativeCommand::none;
         if (action == "native-save-scope-select") return NativeCommand::title_select;
         if (action == "native-save-scope-release") return NativeCommand::title_release;
+        if (action == "native-host-leave") return NativeCommand::host_leave;
         return NativeCommand::none;
     }
 
@@ -1095,7 +1120,12 @@ namespace
         const auto scope = silverfish::native_save_scope::selected_id();
         std::string prefix = "schema\t1\nseq\t" + std::to_string(sequence) + '\n';
         std::string body;
-        if (rows && rows->startup)
+        if (silverfish::native_host_resume::active())
+        {
+            body = silverfish::native_host_resume::status_rows();
+            body.append("native-save-scope\t").append(scope.empty() ? "-" : scope).append("\n");
+        }
+        else if (rows && rows->startup)
         {
             body = "session\tidle\tready\t/Game/Classes/Maps/MainMenu_P\t0\t0\n";
             body.append("native-save-scope\t").append(scope.empty() ? "-" : scope).append("\n");
@@ -2023,12 +2053,22 @@ namespace silverfish::local_bridge
     {
         namespace title_startup = native_title_startup;
         namespace save = native_save_scope;
+        namespace host = native_host_resume;
+        if (!RC::Unreal::IsInGameThreadRaw()) return;
+        save::cleanup_retired_host_resume();
         const bool retiring = native_title_retiring.load(std::memory_order_acquire);
         if (!retiring && !native_title_needs_status.load(std::memory_order_acquire) &&
-            !title_command(native_queued.load(std::memory_order_acquire))) return;
-        if (!RC::Unreal::IsInGameThreadRaw()) return;
+            !title_command(native_queued.load(std::memory_order_acquire)) && !host::observation_due()) return;
         if (retiring)
         {
+            if (host::active())
+            {
+                const auto title = title_startup::command_context(engine);
+                auto* world = title ? title->world : title_startup::command_world(engine);
+                host::poll(world, title);
+                host::close(world, title);
+                if (host::active()) return;
+            }
             const auto scope = save::selected_id();
             if (!scope.empty())
             {
@@ -2053,11 +2093,13 @@ namespace silverfish::local_bridge
             }
         }
         const auto input = title_startup::command_context(engine);
+        auto* world = input ? input->world : host::active() ? title_startup::command_world(engine) : nullptr;
+        const bool host_changed = host::poll(world, input);
         const auto next_sequence = native_title_sequence + 1;
         const auto rows = input ? native_title_entry::rows(*input, next_sequence) : std::nullopt;
         if (!ticket)
         {
-            if (rows && rows->startup)
+            if (host_changed || (rows && rows->startup && native_title_needs_status.load(std::memory_order_relaxed)))
                 publish_native_title_status(0, ++native_title_sequence, {}, rows, {});
             return;
         }
@@ -2065,23 +2107,30 @@ namespace silverfish::local_bridge
         const auto fields = parse_native_command(payload);
         if (!fields || !claim_native_command(ticket, action, true)) return;
         save::TitleResult result{false, false, "The stock title is unavailable"};
-        if (input && rows && rows->startup)
+        const auto scope = fields->values[2];
+        if (action == NativeCommand::host_leave)
+            result = host::leave(world, scope);
+        else if (input && rows && rows->startup && !host::active())
         {
-            const auto scope = fields->values[2];
-            result = action == NativeCommand::title_select ? save::select_at_title(input->world, scope)
+            if (action == NativeCommand::host_resume)
+                result = host::begin(*input, scope, fields->values[3], fields->values[4], host_port(fields->values[5]).value());
+            else result = action == NativeCommand::title_select ? save::select_at_title(input->world, scope)
                 : save::release_at_title(input->world, input->controller, scope);
         }
         publish_native_title_status(ticket, ++native_title_sequence, fields->values[0], rows, result);
     }
 
-    void retire_native_title()
+    void native_title_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote)
     {
+        const bool game_thread = RC::Unreal::IsInGameThreadRaw();
+        if (game_thread && native_host_resume::preserve_load(source, map, listen, remote)) return;
         {
             std::scoped_lock lock(mutex, status_mutex);
             if (!native_title_attached && !native_title_retiring.load(std::memory_order_relaxed)) return;
             detach_worker();
         }
-        if (!RC::Unreal::IsInGameThreadRaw()) return;
+        if (!game_thread) return;
+        native_host_resume::abandon();
         native_save_scope::clear();
         native_title_retiring.store(false, std::memory_order_release);
     }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +66,17 @@ namespace
     };
 
     std::optional<GuestReference> retired_guest;
+
+    struct HostResume
+    {
+        std::shared_ptr<const Route> route;
+        U::FWeakObjectPtr instance, save, previous_save;
+        std::wstring slot;
+        bool previous_autosave{}, owns_previous_reference{}, owns_save_reference{};
+    };
+
+    std::optional<HostResume> host_resume;
+    std::atomic<bool> retired_host_resume{};
 
     struct Target
     {
@@ -184,7 +196,7 @@ namespace
         bool at_title{};
     };
 
-    std::optional<SaveWorld> save_world(U::UWorld* world, std::string_view* reason = nullptr)
+    std::optional<SaveWorld> save_world(U::UWorld* world, std::string_view* reason = nullptr, bool listen_host = false)
     {
         const auto refuse = [reason](std::string_view error) -> std::optional<SaveWorld> {
             if (reason) *reason = error;
@@ -213,16 +225,19 @@ namespace
         if (!driver_field) return refuse("guest_save_net_driver_schema");
         auto* driver = driver_field->GetObjectPropertyValue(driver_field->ContainerPtrToValuePtr<void>(world));
         const bool at_title = world->GetPathName() == STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P");
-        if (at_title ? driver != nullptr : !live(driver) || object(driver, STR("World")) != world ||
-            !live(object(driver, STR("ServerConnection")))) return refuse("guest_save_net_driver_scope");
-        return SaveWorld{instance, at_title};
+        if (at_title) return driver == nullptr ? std::optional{SaveWorld{instance, true}}
+            : refuse("guest_save_net_driver_scope");
+        if (!live(driver) || object(driver, STR("World")) != world) return refuse("guest_save_net_driver_scope");
+        auto* connection = field<U::FObjectProperty>(driver, STR("ServerConnection"));
+        if (!connection) return refuse("guest_save_net_driver_scope");
+        auto* server = connection->GetObjectPropertyValue(connection->ContainerPtrToValuePtr<void>(driver));
+        if (listen_host ? server != nullptr : !live(server)) return refuse("guest_save_net_driver_scope");
+        return SaveWorld{instance, false};
     }
 
-    std::optional<GuestFields> guest_fields(U::UWorld* world, std::string_view* reason = nullptr)
+    std::optional<GuestFields> save_fields(const SaveWorld& current, std::string_view* reason)
     {
-        const auto current = save_world(world, reason);
-        if (!current) return {};
-        auto* instance = current->instance;
+        auto* instance = current.instance;
 
         static U::FWeakObjectPtr save_type;
         auto* save_class = loaded_class(save_type, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C"));
@@ -235,7 +250,13 @@ namespace
             if (reason) *reason = "guest_save_view_schema";
             return {};
         }
-        return GuestFields{instance, save_class, save, slot, autosave, step, current->at_title};
+        return GuestFields{instance, save_class, save, slot, autosave, step, current.at_title};
+    }
+
+    std::optional<GuestFields> guest_fields(U::UWorld* world, std::string_view* reason = nullptr, bool listen_host = false)
+    {
+        const auto current = save_world(world, reason, listen_host);
+        return current ? save_fields(*current, reason) : std::nullopt;
     }
 
     U::UObject* create_guest_save(U::UClass* save_class, std::string_view& reason)
@@ -273,9 +294,10 @@ namespace
         return entry && entry->GetArrayDim() == 1 ? references : nullptr;
     }
 
-    // GameInstance's reflected references keep the one private Save alive if
-    // stock swaps SaveSlot_Ref between a client visit and a return to title.
-    bool reference_guest(U::UObject* instance, U::UObject* save, bool retain)
+    // GameInstance's reflected references retain a scoped save through stock
+    // slot swaps. Work with a pre-existing reference only when its ownership
+    // can be recorded separately from a reference added by this call.
+    bool reference_save(U::UObject* instance, U::UObject* save, bool retain, bool* added = nullptr)
     {
         if (!live(instance) || !live(save)) return !retain;
         auto* references = save_references(instance);
@@ -285,7 +307,7 @@ namespace
         for (int index = 0; index < objects.Num(); ++index)
         {
             if (entry->GetObjectPropertyValue(objects.GetRawPtr(index)) != save) continue;
-            if (retain) return false;
+            if (retain) return added != nullptr;
             objects.RemoveValues(index, 1);
             return true;
         }
@@ -294,7 +316,11 @@ namespace
         if (index < 0 || index >= objects.Num()) return false;
         auto* storage = objects.GetRawPtr(index);
         entry->SetObjectPropertyValue(storage, save);
-        if (entry->GetObjectPropertyValue(storage) == save) return true;
+        if (entry->GetObjectPropertyValue(storage) == save)
+        {
+            if (added) *added = true;
+            return true;
+        }
         objects.RemoveValues(index, 1);
         return false;
     }
@@ -302,7 +328,7 @@ namespace
     bool release_retired_guest()
     {
         if (!retired_guest) return true;
-        if (!U::IsInGameThreadRaw() || !reference_guest(retired_guest->instance.Get(), retired_guest->save.Get(), false))
+        if (!U::IsInGameThreadRaw() || !reference_save(retired_guest->instance.Get(), retired_guest->save.Get(), false))
             return false;
         retired_guest.reset();
         return true;
@@ -316,6 +342,44 @@ namespace
             guest.reset();
         }
         release_retired_guest();
+    }
+
+    bool restore_host_locked(U::UObject* required_instance, bool& mutated)
+    {
+        if (!host_resume) return true;
+        if (!U::IsInGameThreadRaw()) return false;
+        auto& resume = *host_resume;
+        auto* instance = resume.instance.Get();
+        if (required_instance && instance != required_instance) return false;
+        if (live(instance))
+        {
+            const auto fields = save_fields({instance, true}, nullptr);
+            if (!fields) return false;
+            auto* save = resume.save.Get();
+            const bool restore_save = save && fields->current_save() == save;
+            auto* previous = resume.previous_save.Get();
+            if (restore_save && (!live(previous) || previous->GetClassPrivate() != fields->save_class)) return false;
+            // The stock title may already have replaced the SaveSlot_Ref.
+            // Repair our binding only if it is still the one we installed.
+            if (restore_save) fields->set_save(previous);
+            const bool restore_autosave = !fields->current_autosave() && resume.previous_autosave;
+            if (restore_autosave) fields->autosave->SetPropertyValueInContainer(instance, true);
+            mutated = mutated || restore_save || restore_autosave;
+            if ((restore_save && fields->current_save() != previous) || (restore_autosave && !fields->current_autosave())) return false;
+            if (resume.owns_save_reference && !reference_save(instance, save, false)) return false;
+            resume.owns_save_reference = false;
+            if (resume.owns_previous_reference && !reference_save(instance, previous, false)) return false;
+        }
+        host_resume.reset();
+        retired_host_resume.store(false, std::memory_order_release);
+        mutated = true;
+        return true;
+    }
+
+    void retire_host_resume()
+    {
+        bool mutated{};
+        if (!restore_host_locked(nullptr, mutated)) retired_host_resume.store(true, std::memory_order_release);
     }
 
     U::UObject* install_guest(const GuestFields& fields)
@@ -334,7 +398,8 @@ namespace
         std::shared_ptr<const Route> lease;
         {
             std::scoped_lock lock{lifecycle};
-            if (!selected || selected->id != id || creating_guest || guest_restored) return refuse("guest_save_route_unavailable");
+            if (!selected || selected->id != id || creating_guest || guest_restored || host_resume)
+                return refuse("guest_save_route_unavailable");
             if (guest)
             {
                 auto* save = install_guest(*fields);
@@ -370,7 +435,7 @@ namespace
         auto* previous = current->current_save();
         GuestView snapshot{current->instance, save, live(previous) ? previous : nullptr,
             L"SFCoopGuest_" + RC::to_wstring(id), std::wstring{current->current_slot()}, current->current_autosave()};
-        if (!reference_guest(current->instance, save, true)) return refuse("guest_save_reference_readback");
+        if (!reference_save(current->instance, save, true)) return refuse("guest_save_reference_readback");
         guest.emplace(std::move(snapshot));
         if (!install_guest(*current)) return refuse("guest_save_install_readback");
         created = true;
@@ -414,7 +479,7 @@ namespace
             (restore_save && fields.current_save() != previous) || fields.current_autosave() != guest->previous_autosave ||
             (restore_travel && fields.travel_step->GetPropertyValueInContainer(fields.instance) != *guest->previous_travel_step))
             return refuse("guest_save_restore_readback");
-        if (!reference_guest(fields.instance, save, false)) return refuse("guest_save_reference_release");
+        if (!reference_save(fields.instance, save, false)) return refuse("guest_save_reference_release");
         guest.reset();
         guest_restored = true;
         mutated = true;
@@ -465,7 +530,8 @@ namespace
     std::shared_ptr<const Route> host_route(std::string_view id)
     {
         std::scoped_lock lock{lifecycle};
-        return selected && selected->id == id && installed && !guest && !creating_guest && !guest_restored ? selected : nullptr;
+        return selected && selected->id == id && installed && !guest && !creating_guest && !guest_restored && !host_resume
+            ? selected : nullptr;
     }
 
     scope::HostGenerationResult load_generation(U::UWorld* world, std::string_view id, std::string_view generation)
@@ -731,6 +797,8 @@ namespace
             std::scoped_lock lock{lifecycle};
             if (selected) return "Release the current co-op save scope first";
             if (!release_retired_guest()) return "The previous co-op guest save could not be released";
+            bool restored{};
+            if (!restore_host_locked(nullptr, restored)) return "The previous co-op host save could not be released";
             before = generation;
         }
 
@@ -766,7 +834,7 @@ namespace
 
     bool release_locked(std::string_view id)
     {
-        if (!selected || selected->id != id || creating_guest || guest) return false;
+        if (!selected || selected->id != id || creating_guest || guest || host_resume) return false;
         selected.reset();
         ++generation;
         return true;
@@ -822,6 +890,12 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
             const auto fields = guest_fields(world, &reason);
             if (!fields || !restore_guest_locked(*fields, id, reason, mutated)) return {false, mutated, reason};
         }
+        if (host_resume)
+        {
+            const auto fields = guest_fields(world);
+            if (!fields || host_resume->route != selected || !restore_host_locked(fields->instance, mutated))
+                return {false, mutated, "The co-op host save could not be restored"};
+        }
         if (!release_locked(id)) return {false, mutated, scope_mismatch};
     }
 
@@ -832,6 +906,80 @@ scope::TitleResult scope::release_at_title(U::UWorld* world, U::UObject* control
 scope::HostGenerationResult scope::load_host_generation(U::UWorld* world, std::string_view id, std::string_view generation)
 {
     return load_generation(world, id, generation);
+}
+
+scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::string_view id, std::string_view generation)
+{
+    if (!U::IsInGameThreadRaw()) return {nullptr, "host_save_resume_title_unavailable"};
+    const auto fields = guest_fields(world);
+    const auto lease = host_route(id);
+    if (!fields || !fields->at_title || !lease) return {nullptr, "host_save_resume_title_unavailable"};
+    auto* previous = fields->current_save();
+    const std::wstring slot{fields->current_slot()};
+    const auto autosave = fields->current_autosave();
+    const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
+    const auto load = load_generation(world, id, generation);
+    if (!load.save) return load;
+
+    const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
+    std::scoped_lock lock{lifecycle};
+    if (!current || !current->at_title || current->instance != instance_ref.Get() || previous_ref.Get() != previous ||
+        current->current_save() != previous || current->current_slot() != slot || current->current_autosave() != autosave ||
+        selected != lease || guest || creating_guest || guest_restored || host_resume ||
+        !live(load.save) || load.save->GetClassPrivate() != current->save_class)
+        return {nullptr, "host_save_resume_scope_changed"};
+
+    host_resume.emplace(HostResume{lease, current->instance, load.save, previous, slot, autosave});
+    const auto refuse = [&current](std::string_view reason) -> HostGenerationResult {
+        bool restored{};
+        if (!restore_host_locked(current->instance, restored)) return {nullptr, "host_save_resume_rollback_failed"};
+        return {nullptr, reason};
+    };
+    if (!reference_save(current->instance, previous, true, &host_resume->owns_previous_reference) ||
+        !reference_save(current->instance, load.save, true, &host_resume->owns_save_reference))
+        return refuse("host_save_resume_reference_failed");
+    // Keep the exact previous Save and the loaded generation alive until
+    // this title owns neither the pending travel nor its active host scope.
+    current->set_save(load.save);
+    current->autosave->SetPropertyValueInContainer(current->instance, false);
+    if (!current->installed(load.save, slot)) return refuse("host_save_resume_install_readback");
+    return load;
+}
+
+bool scope::host_resume_installed(U::UWorld* world, std::string_view id, const U::UObject* expected_save)
+{
+    if (!U::IsInGameThreadRaw() || !expected_save) return false;
+    const auto fields = guest_fields(world, nullptr, true);
+    if (!fields) return false;
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || !host_resume || host_resume->route != selected ||
+        fields->instance != host_resume->instance.Get() || host_resume->save.Get() != expected_save ||
+        fields->current_save() != expected_save) return false;
+    return !fields->at_title || (!fields->current_autosave() && fields->current_slot() == host_resume->slot);
+}
+
+scope::TitleResult scope::rollback_host_resume_at_title(U::UWorld* world, std::string_view id)
+{
+    if (!U::IsInGameThreadRaw()) return {false, false, title_required};
+    const auto fields = guest_fields(world);
+    if (!fields || !fields->at_title) return {false, false, title_required};
+    std::scoped_lock lock{lifecycle};
+    if (!selected || selected->id != id || (host_resume && host_resume->route != selected))
+        return {false, false, scope_mismatch};
+    bool mutated{};
+    if (!restore_host_locked(fields->instance, mutated)) return {false, mutated, "The co-op host save could not be restored"};
+    return {true, mutated, "The co-op host save was restored"};
+}
+
+void scope::cleanup_retired_host_resume()
+{
+    if (!retired_host_resume.load(std::memory_order_acquire) || !U::IsInGameThreadRaw()) return;
+    std::scoped_lock lock{lifecycle};
+    // Retry an off-thread retirement on the next game tick. Any failure on
+    // that thread gets another chance at selection, outside the tick path.
+    retired_host_resume.store(false, std::memory_order_release);
+    bool mutated{};
+    if (!selected) restore_host_locked(nullptr, mutated);
 }
 
 void silverfish::native_save_scope::register_lua(Lua& lua)
@@ -862,6 +1010,7 @@ void silverfish::native_save_scope::clear()
     std::scoped_lock lock{lifecycle};
     selected.reset();
     retire_guest();
+    retire_host_resume();
     ++generation;
 }
 
@@ -870,6 +1019,7 @@ void silverfish::native_save_scope::uninstall_hooks()
     std::scoped_lock lock{lifecycle};
     selected.reset();
     retire_guest();
+    retire_host_resume();
     ++generation;
     remove_hooks();
 }

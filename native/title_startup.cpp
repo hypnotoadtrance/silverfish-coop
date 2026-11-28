@@ -16,6 +16,8 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/FURL.hpp>
+#include <Unreal/FWorldContext.hpp>
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UEngine.hpp>
 #include <Unreal/UObjectHashTables.hpp>
@@ -99,10 +101,12 @@ namespace
         return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(owner)) : nullptr;
     }
 
-    std::optional<title::Input> current_title(U::UEngine* engine)
+    struct ViewportWorld { U::UWorld* world; U::UObject* instance; U::UObject* viewport; };
+
+    std::optional<ViewportWorld> current_viewport_world(U::UEngine* engine)
     {
         if (!U::UnrealInitializer::ShouldUseHashTables() || !live(engine)) return {};
-        static U::FWeakObjectPtr engine_class, viewport_class, world_class, instance_class, local_class;
+        static U::FWeakObjectPtr engine_class, viewport_class, world_class, instance_class;
         if (engine->GetClassPrivate() != loaded_class(engine_class, STR("/Script/Engine.GameEngine"))) return {};
         auto* viewport = object(engine, STR("GameViewport"));
         auto* instance = object(engine, STR("GameInstance"));
@@ -114,9 +118,17 @@ namespace
 
         auto* world = object(viewport, STR("World"));
         if (!live(world) || world->GetClassPrivate() != loaded_class(world_class, STR("/Script/Engine.World")) ||
-            world->GetPathName() != title_world || object(world, STR("OwningGameInstance")) != instance)
+            object(world, STR("OwningGameInstance")) != instance)
             return {};
+        return ViewportWorld{static_cast<U::UWorld*>(world), instance, viewport};
+    }
 
+    std::optional<title::Input> current_title(U::UEngine* engine)
+    {
+        const auto context = current_viewport_world(engine);
+        if (!context || context->world->GetPathName() != title_world) return {};
+        const auto [world, instance, viewport] = *context;
+        static U::FWeakObjectPtr local_class;
         auto* players = field<U::FArrayProperty>(instance, STR("LocalPlayers"));
         auto* player_field = players ? U::CastField<U::FObjectProperty>(players->GetInner()) : nullptr;
         if (!player_field || player_field->GetArrayDim() != 1) return {};
@@ -131,7 +143,7 @@ namespace
 
         // The shared observer qualifies the controller, empty session, exact
         // menu ownership and the top, mounted and visible stock widget.
-        return title::Input{static_cast<U::UWorld*>(world), controller, title::Phase::ready};
+        return title::Input{world, controller, title::Phase::ready};
     }
 
     void retire()
@@ -208,14 +220,25 @@ std::optional<title::Input> silverfish::native_title_startup::command_context(U:
     return observation && observation->ready() ? input : std::nullopt;
 }
 
+U::UWorld* silverfish::native_title_startup::command_world(U::UEngine* engine)
+{
+    if (!U::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire)) return nullptr;
+    const auto current = current_viewport_world(engine);
+    return current ? current->world : nullptr;
+}
+
 void silverfish::native_title_startup::install_hooks()
 {
     if (installed.load(std::memory_order_relaxed) || !qualified_boot()) return;
     next_sample = {};
     travel_hook = Hooks::RegisterLoadMapPreCallback(
-        [](auto&, U::UEngine*, U::FWorldContext&, U::FURL, U::UPendingNetGame*, U::FString&) {
+        [](auto&, U::UEngine*, U::FWorldContext& context, U::FURL url, U::UPendingNetGame* pending, U::FString&) {
             retire();
-            local_bridge::retire_native_title();
+            const bool listen = std::ranges::any_of(url.Op, [](const auto& option) {
+                return std::wstring_view{*option} == L"listen";
+            });
+            local_bridge::native_title_load(context.GetThisCurrentWorld().Get(), *url.Map,
+                listen, pending || !url.Host.IsEmpty());
         },
         {false, true, mod_name, STR("Retire native startup title before travel")});
     if (travel_hook == Hooks::ERROR_ID) return;

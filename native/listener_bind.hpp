@@ -10,6 +10,7 @@ namespace silverfish::native_listener_bind
 {
     // The caller supplies its current game-thread world. The next matching listen load owns the arm.
     bool arm_host(RC::Unreal::UWorld* world, std::string_view destination, std::uint16_t port);
+    void cancel_host(RC::Unreal::UWorld* world, std::uint16_t port);
     void install_hooks();
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);
