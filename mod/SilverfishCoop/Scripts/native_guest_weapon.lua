@@ -498,6 +498,8 @@ function guest_weapon.command(fields, state, phase)
     local underbarrel = (view and view:sub(1, 5) == "loki:") or (action == "reload" and fields[5] == "loki")
     local shot_view = view and require("guest_shot_view").parse(underbarrel and view:sub(6) or view)
     local underbarrel_reload = underbarrel and action == "reload" and #fields == 5
+    local same_ammo = action == "reload" and fields[#fields] == "same-ammo"
+        and (#fields == 5 or (#fields == 6 and underbarrel))
     local selected_round = action == "reload" and #fields == 6 and (fields[5] == "primary" or fields[5] == "loki")
         and fields[6]:match("^/Game/Classes/Items/[%w_./%-]+_C$") and fields[6]
     if underbarrel then
@@ -506,7 +508,8 @@ function guest_weapon.command(fields, state, phase)
     end
     local equipped_target = action == "reload" and guid == "equipped"
     observation = nil
-    if not enabled or (#fields ~= 4 and not seed_profile and not shot_view and not underbarrel_reload and not selected_round)
+    if not enabled or (#fields ~= 4 and not seed_profile and not shot_view and not underbarrel_reload
+            and not selected_round and not same_ammo)
         or phase ~= "hosting"
         or (not equipped_target and (not guid or #guid ~= 32 or guid:find("[^0-9A-F]"))) then
         error("A native weapon operation needs an exact guest and item GUID", 0)
@@ -537,7 +540,8 @@ function guest_weapon.command(fields, state, phase)
     end
 
     local pawn_address, save_address = pawn:GetAddress(), detached:GetAddress()
-    local arguments = seed_profile and {fields[5]} or shot_view or selected_round and {selected_round} or {}
+    local arguments = seed_profile and {fields[5]} or shot_view or selected_round and {selected_round}
+        or same_ammo and {"same-ammo"} or {}
     if selected_round then
         local class = StaticFindObject(selected_round)
         if not class or not class:IsValid() then LoadAsset(selected_round) end
@@ -557,7 +561,7 @@ function guest_weapon.command(fields, state, phase)
             refusal = spratt and scoped_reason and reason or ("stock_" .. shot_tag .. "_shot_ticket_check_failed")
         end
     end
-    local ok, status, first, second, fifth, sixth
+    local ok, status, first, second, fifth, sixth, transfer
     if refusal then
         ok, status = false, refusal
     elseif restore then
@@ -570,7 +574,7 @@ function guest_weapon.command(fields, state, phase)
             ok, status, first, second, fifth, sixth = table.unpack(result, 2, result.n)
         end
     else
-        ok, status, first, second, fifth, sixth = invoke(pawn_address, save_address, guid, table.unpack(arguments))
+        ok, status, first, second, fifth, sixth, transfer = invoke(pawn_address, save_address, guid, table.unpack(arguments))
     end
     local before, after, actor_ammo, stored_ammo, projectiles, reserve_before, reserve_after, ammo_class
     if action == "fire" then projectiles = fifth end
@@ -599,14 +603,16 @@ function guest_weapon.command(fields, state, phase)
     observation = { map = state.map, action = action, pawn = name, guid = guid,
         ok = ok == true, status = status, before = before, after = after,
         actor_ammo = actor_ammo, stored_ammo = stored_ammo, projectiles = projectiles,
-        reserve_before = reserve_before, reserve_after = reserve_after, ammo_class = ammo_class }
+        reserve_before = reserve_before, reserve_after = reserve_after, ammo_class = ammo_class,
+        transfer = ok and same_ammo and transfer or nil }
     return "native guest weapon operation reported", pawn, detached
 end
 
 local function weapon_result_row(row, status_row)
-    return status_row("native-guest-weapon", row.map, row.action, row.pawn, row.guid, row.ok and 1 or 0,
+    local text = status_row("native-guest-weapon", row.map, row.action, row.pawn, row.guid, row.ok and 1 or 0,
         row.status, row.before or "-", row.after or "-", row.actor_ammo or "-", row.stored_ammo or "-",
         row.projectiles or "-", row.reserve_before or "-", row.reserve_after or "-", row.ammo_class or "-")
+    return row.transfer and text .. "\t" .. row.transfer or text
 end
 
 local function equipped_row(state, name, pawn, save, status_row)

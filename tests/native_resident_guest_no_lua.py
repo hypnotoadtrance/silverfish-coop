@@ -1,6 +1,7 @@
 """Exercise the ordinary resident guest lane with the co-op Lua module disabled."""
 
 import asyncio
+from hashlib import file_digest
 import os
 import re
 import uuid
@@ -21,6 +22,26 @@ STEPS = ("initial", "held", "rejoin", "released", "second", "second_released")
 CLOCK_MINUTE = {"initial": 6 * 60 + 17, "rejoin": 13 * 60 + 42, "second": 21 * 60 + 5}
 HEALTH_REFUSED = "The connected guest health view refused the sample"
 RELOAD_FIXTURE = "native-guest-reload-input-fixture"
+RELOAD_ACTION = "native-guest-weapon-reload"
+RELOAD_PROJECTION = "native_guest_reload_projection"
+RELOAD_STEPS = ("reload_seed", "reload_armed", "reload_checked")
+
+
+def save_fingerprint(profile, campaign=None):
+    """Detect changes or same-content rewrites to any game save during the input."""
+    saved = profile / "Saved" / "SaveGames"
+    assert saved.is_dir() and saved.resolve(strict=True) == saved, saved
+    candidates = [path for path in saved.rglob("*.sav") if path.name != "Config.sav"]
+    if campaign is not None:
+        candidates.extend(path for path in (campaign / "campaign.json", campaign / "campaign.previous.json")
+                          if path.is_file())
+    fingerprints = {}
+    for path in candidates:
+        assert path.is_file() and path.resolve(strict=True) == path, path
+        with path.open("rb") as stream:
+            fingerprints[path] = (path.stat().st_mtime_ns, file_digest(stream, "sha256").hexdigest())
+    assert fingerprints
+    return fingerprints
 
 
 def workspace_for(mailbox):
@@ -59,7 +80,10 @@ async def verify(title, progress):
     guest_directory.mkdir(parents=True, exist_ok=True)
     assert guest_directory.resolve(strict=True) == guest_directory
     request = await read_event(shared / REQUEST, lambda row: True, timeout=45)
-    assert set(request) == {"port"} and type(request["port"]) is int and 1 <= request["port"] <= 65535, request
+    assert set(request) in ({"port"}, {"port", "reload_workflow"}), request
+    assert type(request["port"]) is int and 1 <= request["port"] <= 65535, request
+    full_reload = request.get("reload_workflow", False)
+    assert type(full_reload) is bool, request
     build = service.staged_build(work)
     connection = await direct_ip.connect(guest_directory, "127.0.0.1", request["port"], "", build, service.PROTOCOL)
     profile = connection.session()
@@ -69,7 +93,8 @@ async def verify(title, progress):
     async def watch(label, **fields):
         progress["step"] = label
         runtime.write_json(shared / OBSERVATION, {"step": label, "pid": title.pid, **fields})
-        await read_event(shared / HOST_OBSERVED, lambda row: row == {"step": label, "pid": title.pid})
+        return await read_event(shared / HOST_OBSERVED,
+                                lambda row: (row.get("step"), row.get("pid")) == (label, title.pid))
 
     async def project_clock(bridge, frame, scope, epoch, pawn, label):
         progress["step"] = "clock_" + label
@@ -176,10 +201,11 @@ async def verify(title, progress):
         return {"identity": identity, "applied": applied["health"], "restored": restored["health"], "maximum": maximum,
                 "independent_readback": changed["pawns"]["local"]["health"], "wrong_visit_and_pawn_refused": True}
 
-    async def reload_test_item(bridge, action):
+    async def reload_test_item(bridge, action, *fields):
         prefix = bridge.directory / "native-guest-reload-seed"
         request = uuid.uuid4().hex
-        runtime.write_text(prefix.with_name(prefix.name + "-command.tsv"), f"{request}\t{action}", newline="")
+        payload = "\t".join((request, action, *fields))
+        runtime.write_text(prefix.with_name(prefix.name + "-command.tsv"), payload, newline="")
         answer = prefix.with_name(prefix.name + "-reply.tsv")
         async with asyncio.timeout(6):
             while True:
@@ -231,6 +257,114 @@ async def verify(title, progress):
         return {"wrappers": status["stock_wrappers"], "intent": queued, "cleared_on_holster": True,
                 "equipment": equipped["native_guest_equipment_selection"]}
 
+    async def reload_stock_workflow(client, frame, scope, pawn):
+        bridge = client.bridge
+        area = frame["map"]
+        attempt = uuid.uuid4().hex
+        identity = {"id": attempt, "scope": scope.id, "session": client.host_session,
+                    "visit": client.zone_epoch, "map": area, "pawn": pawn}
+        prepared = await watch(RELOAD_STEPS[0], **identity)
+        assert prepared["id"] == attempt and prepared["scope"] == scope.id, prepared
+        guid, reserve = prepared["weapon_guid"], prepared["reserve_guid"]
+        assert all(re.fullmatch(r"[0-9A-F]{32}", value) for value in (guid, reserve)) and guid != reserve
+        host_pawn = prepared["host_pawn"]
+        assert host_pawn.startswith(f"Player_FP_C {area}.") and host_pawn != pawn, prepared
+        assert (prepared["rounds"], prepared["reserve"]) == (7, 9), prepared
+
+        async def authenticated(action, target, operation=None):
+            return await client.gameplay_action(action, operation or uuid.uuid4().hex, target)
+
+        equipped = (await authenticated("native-guest-weapon-equip", guid))["native_guest_weapon"]
+        assert (equipped["pawn"], equipped["map"], equipped["guid"], equipped["actor_ammo"],
+                equipped["stored_ammo"]) == (host_pawn, area, guid, 7, 7), equipped
+        local_guid = await reload_test_item(bridge, "canonical", scope.id, guid, reserve)
+        worker = None
+        failure = None
+        try:
+            assert local_guid == guid, local_guid
+
+            def exact_equipment(status):
+                selected = status.get("native_guest_equipment_selection", {})
+                return (selected.get("map"), selected.get("pawn"), selected.get("guid")) == (area, pawn, guid)
+
+            await bridge.wait_for(exact_equipment, timeout=3)
+            assert await reload_test_item(bridge, "read") == "7,7,9"
+            armed = await watch(RELOAD_STEPS[1], **identity)
+            assert (armed["id"], armed["weapon_guid"], armed["reserve_guid"]) == (attempt, guid, reserve), armed
+            local_saves = save_fingerprint(title.profile)
+
+            worker = asyncio.create_task(client.run())
+            async with asyncio.timeout(5):
+                while client.gameplay.get("native_equipped_weapon", {}).get("guid") != guid:
+                    if worker.done():
+                        worker.result()
+                        raise AssertionError("The guest worker stopped before the reload")
+                    await asyncio.sleep(.02)
+
+            press = await bridge.command(RELOAD_FIXTURE, pawn, timeout=2)
+            stock = press["native_guest_reload_fixture"]
+            assert (stock["map"], stock["pawn"], stock["stock_wrappers"]) == (area, pawn, 2), stock
+            sequence = stock["sequence"]
+            async with asyncio.timeout(6):
+                while True:
+                    if worker.done():
+                        worker.result()
+                        raise AssertionError("The guest worker stopped before the reload receipt")
+                    match = next((row for row in client.control._event_tail(64) if row.get("sequence") == sequence
+                                  and row["event"] in ("native_guest_reload_input", "native_guest_reload_input_rejected")),
+                                 None)
+                    if match:
+                        break
+                    await asyncio.sleep(.025)
+            assert match["event"] == "native_guest_reload_input" and match["input_source"] == "memory_input", match
+            receipt = match["native_guest_weapon"]
+            assert (receipt["map"], receipt["pawn"], receipt["guid"], receipt["before"], receipt["after"],
+                    receipt["reserve_before"], receipt["reserve_after"]) == (area, host_pawn, guid, 7, 8, 9, 8), receipt
+            operation = match["operation_id"]
+            native = match[RELOAD_PROJECTION]
+            assert (native["operation"], native["guid"], native["rounds"], native["reserve"]) == (
+                operation, guid, 8, 8), native
+            assert type(native["revision"]) is int and native["revision"] > 0, native
+            assert isinstance(native["clip"], str) and native["clip"].startswith("/Game/"), native
+            assert await reload_test_item(bridge, "read") == "8,8,8"
+
+            replay = await authenticated(RELOAD_ACTION, f"{guid}@{client.zone_epoch}", operation)
+            assert replay["native_guest_weapon"] == receipt, replay
+            assert await reload_test_item(bridge, "read") == "8,8,8"
+            canonical = (await authenticated("native-guest-weapon-inspect", guid))["native_guest_weapon"]
+            assert (canonical["map"], canonical["pawn"], canonical["guid"], canonical["actor_ammo"],
+                    canonical["stored_ammo"]) == (area, host_pawn, guid, 8, 8), canonical
+            checked = await watch(RELOAD_STEPS[2], **identity, operation=operation)
+            assert (checked["id"], checked["operation"], checked["reserve"], checked["no_save_writes"]) == (
+                attempt, operation, 8, True), checked
+            assert save_fingerprint(title.profile) == local_saves, "The guest stock reload changed a save"
+            return {"stock": stock, "canonical": receipt, "guest": native, "host_save_fingerprint_unchanged": True,
+                    "guest_save_fingerprint_unchanged": True, "duplicate_replayed_without_debit": True,
+                    "independent_host_readback": canonical, "reserve_guid": reserve}
+        except Exception as error:
+            failure = error
+            raise
+        finally:
+            if worker is not None:
+                worker.cancel()
+            try:
+                await reload_test_item(bridge, "clear")
+            except (AssertionError, OSError, RuntimeError, ValueError) as cleanup:
+                if failure is None:
+                    raise
+                failure.add_note(f"Fixture cleanup also failed: {cleanup}")
+            finally:
+                if worker is not None:
+                    try:
+                        await worker
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as worker_error:
+                        if failure is None:
+                            raise
+                        if worker_error is not failure:
+                            failure.add_note(f"The ordinary guest worker also failed: {worker_error}")
+
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
         try:
@@ -257,15 +391,18 @@ async def verify(title, progress):
                  "world_start": start, "packets": list(packets), "relay_port": client.transport.address[1],
                  "stock_port": client.transport.unreal_local_port}
         await watch(label, **proof)
+        reload = ((reload_stock_workflow, (client, frame, scope, local)) if full_reload and label == "second"
+                  else (project_reload, (client.bridge, frame, label, local)))
         for check, verify, args in (
             ("clock", project_clock, (client.bridge, frame, scope, client.zone_epoch, local, label)),
             ("health", project_health, (client, scope, label, OBSERVATORY, local)),
-            ("reload", project_reload, (client.bridge, frame, label, local)),
+            ("reload", *reload),
         ):
             try:
                 proof[check] = await verify(*args)
             except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
-                check_errors[f"{label}_{check}"] = {"type": type(error).__name__, "detail": str(error)[:1024]}
+                detail = "\n".join((str(error), *getattr(error, "__notes__", ())))
+                check_errors[f"{label}_{check}"] = {"type": type(error).__name__, "detail": detail[:1024]}
         return proof
 
     def isolated(frame, scope):
@@ -318,7 +455,8 @@ async def verify(title, progress):
                     isolated(engine.bridge.snapshot(), scope.id)
                 transport = await link.start_client(game_pid=engine.pid)
                 client = service.Client(control, transport, invite, engine.bridge,
-                                        allowed_maps=frozenset({OBSERVATORY}))
+                                        allowed_maps=frozenset({OBSERVATORY}),
+                                        guest_primary_input=full_reload and label == "second")
                 await client.connect(queue=True)
                 evidence[label] = await visit(client, scope, label)
                 if index == 0:

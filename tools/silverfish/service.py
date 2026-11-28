@@ -66,7 +66,7 @@ from . import native_prototype_drill
 from . import native_dead_drop, native_savlo_locker, native_subway_valve
 from .travel import (AUTHORED_EXITS, AUTHORED_MAPS, BLACK_OCEAN, BOROUGH, CISTERN, CROSSROADS, DEAD_BRIDGE, GOLD_NEXUS,
                      NOTHING, OBSERVATORY, PLAYTEST_MAPS, SLATE, travel_decision)
-from .runtime import (Bridge, MAP, MENU, WORLD_WEATHER_FIELDS, game_environment, launch, native_death_backend, qualified_authored_routes, read_json, spare_udp_port, staged_build,
+from .runtime import (Bridge, MAP, MENU, NATIVE_RESIDENT_GUEST_STATUS, WORLD_WEATHER_FIELDS, game_environment, launch, native_death_backend, qualified_authored_routes, read_json, spare_udp_port, staged_build,
                       split_crate_input_outcomes, staged_guest_controls,
                       staged_script, stop_game, verify_loopback_socket, write_json, write_text)
 from .udp_ownership import owns_udp_port
@@ -5594,6 +5594,7 @@ class Client:
         self.game_visit: tuple[str, str, str] | None = None
         self.last_reload_intent = 0
         self.tube_reload = None
+        self.native_reload_projection_sequence = 0
         self.last_equipment_selection = None
         self.equipment_selection_retry = None, 0.0
         self.last_flare_intent = 0
@@ -6010,6 +6011,18 @@ class Client:
                             native_host_dig_live.COLLECT)
               or action in native_stock_door.PRY_ACTIONS.values()):
             target = f"{self.zone_epoch}@{target}"
+        native_reload = None
+        if action == native_guest_weapon.RELOAD and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            visit = self.stock_interaction_scope()
+            if visit is None or not isinstance(target, str):
+                raise RuntimeError("native_guest_reload_visit_unavailable")
+            parts = target.split("@")
+            if (len(parts) not in (2, 3) or not native_guest_weapon.GUID.fullmatch(parts[0])
+                    or parts[1] != epoch or parts[2:] not in ([], ["loki"])):
+                raise ValueError("native_guest_reload_stock_round_required")
+            self.native_reload_projection_sequence += 1
+            native_reload = visit, self.native_reload_projection_sequence
+            target = f"{target}@{native_guest_weapon.SAME_AMMO}"
         request = {"action": action, "operation_id": operation_id, "target": target}
         if merchant is not None:
             request["merchant"] = merchant
@@ -6025,7 +6038,19 @@ class Client:
         if not reply.get("ok"):
             raise ValueError(reply.get("error", "interaction_refused"))
         if (self.last_game.get("map"), self.zone_epoch, self.host_session) == (area, epoch, session) and epoch:
-            if action == "native-guest-weapon-reload" and isinstance(weapon := reply.get("native_guest_weapon"), dict):
+            if native_reload is not None and isinstance(weapon := reply.get("native_guest_weapon"), dict):
+                visit, revision = native_reload
+                try:
+                    projected = await native_guest_weapon.project_ordinary_reload(self, visit, operation_id, revision, weapon)
+                except (OSError, RuntimeError, ValueError) as error:
+                    self.control.event("native_guest_reload_projection_unavailable", operation_id=operation_id,
+                                       reason=str(error))
+                else:
+                    if projected is not None:
+                        reply[native_guest_weapon.RELOAD_PROJECTION] = projected
+                        if clip := projected.get("clip"):
+                            self.control.event("native_guest_reload_view_played", operation_id=operation_id, clip=clip)
+            elif action == native_guest_weapon.RELOAD and isinstance(weapon := reply.get("native_guest_weapon"), dict):
                 pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 guid, previous = weapon.get("guid"), weapon.get("before")
                 if (pawn and weapon.get("map") == area and isinstance(guid, str)
@@ -6135,6 +6160,7 @@ class Client:
         underbarrel = fresh and intent.get("barrel") == "loki"
         magazine = guest_weapon_profiles.SINGLE_RELOAD_MAGAZINES.get(kind) if not underbarrel else None
         scope = self.host_session, self.zone_epoch, area, pawn, receiver
+        ordinary = game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         primary = game.get("native_guest_primary_scope", {})
         pump_trigger_held = (magazine and primary.get("pump_trigger_held")
                              and (primary.get("map"), primary.get("pawn"), primary.get("guid")) == (area, pawn, receiver))
@@ -6144,7 +6170,12 @@ class Client:
             if fresh:
                 self.last_reload_intent = sequence
             return
-        if magazine and self.primary_scope != (area, pawn, receiver, kind):
+        if ordinary:
+            local = game.get("native_guest_equipment_selection", {})
+            if (local.get("map"), local.get("pawn"), local.get("guid")) != (area, pawn, receiver):
+                self.tube_reload = None
+                return
+        elif magazine and self.primary_scope != (area, pawn, receiver, kind):
             self.tube_reload = None
             return
 
@@ -6174,14 +6205,15 @@ class Client:
         input_source = "memory_input" if captured is not None else "stock_status" if fresh else "tube_continuation"
         timing = {"capture_to_send_ms": max(0, round(time.time() * 1000) - captured)} if captured is not None else {}
         try:
-            result = await self.gameplay_action("native-guest-weapon-reload", operation, target)
+            result = await self.gameplay_action(native_guest_weapon.RELOAD, operation, target)
             self.control.event("native_guest_reload_input", operation_id=operation, sequence=sequence,
                                input_source=input_source, **timing, **result)
         except (ValueError, OSError, RuntimeError) as error:
             self.control.event("native_guest_reload_input_rejected", operation_id=operation, sequence=sequence, reason=str(error))
             return
         proof = result.get("native_guest_weapon", {})
-        if magazine and proof.get("guid") == receiver and proof["after"] < magazine.capacity and proof["reserve_after"] > 0:
+        if (magazine and (not ordinary or native_guest_weapon.RELOAD_PROJECTION in result)
+                and proof.get("guid") == receiver and proof["after"] < magazine.capacity and proof["reserve_after"] > 0):
             # The stock pump graph uses a half-second insert cadence and stops
             # when either the tube fills or the matching reserve is exhausted.
             self.tube_reload = scope, sequence, step + 1, time.monotonic() + 0.5
@@ -6206,7 +6238,7 @@ class Client:
         return ((area, pawn, guid, kind) if eligible else None), equipment
 
     async def sync_primary_scope(self, active: bool) -> None:
-        if not self.guest_primary_input:
+        if not self.guest_primary_input or self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
             return
         scope, equipment = self.primary_input_context(active, self.last_game)
         kind = equipment.get("kind")
@@ -7792,8 +7824,10 @@ class Client:
             pawn = game.get("pawns", {}).get("local", {}).get("name")
             current = self.stock_interaction_scope()
             scope = current if current and game.get("state") == "connected" and current[2:] == (area, pawn) else None
-            primary = game.get("native_guest_primary_scope", {})
-            weapon = primary.get("map"), primary.get("pawn"), primary.get("guid")
+            selection_key = ("native_guest_equipment_selection" if game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                             else "native_guest_primary_scope")
+            selected = game.get(selection_key, {})
+            weapon = selected.get("map"), selected.get("pawn"), selected.get("guid")
             if pending_reload and pending_reload[0] != (scope, weapon):
                 pending_reload = None
             intent = self.bridge.take_guest_reload_input(area, pawn)
@@ -7816,7 +7850,8 @@ class Client:
                 if collector.done():
                     await collector
                 initial_scope = scope
-                await self.service_primary_input(scope is not None, game)
+                if game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True:
+                    await self.service_primary_input(scope is not None, game)
                 capture()
                 if scope == initial_scope and scope is not None:
                     latest = game
@@ -7852,7 +7887,7 @@ class Client:
                   if resident and self.invite.get("native_loot_input") else None)
         crate_lids = asyncio.create_task(self.crate_lids.run(self)) if crates is not None else None
         combat = (asyncio.create_task(self.run_stock_combat_inputs())
-                  if resident and self.guest_primary_input else None)
+                  if resident and (self.guest_primary_input or self.bridge.resident_guest_native_status is True) else None)
         cues = asyncio.create_task(self.run_weapon_cues()) if resident else None
         world_loot = asyncio.create_task(self.run_world_loot()) if resident else None
         prop_poses = (asyncio.create_task(self.prop_carry.stream_local_poses())
@@ -7956,7 +7991,8 @@ class Client:
                 await self.mindcore_carry.poll(active)
             self.prop_carry.poll(active)
             await self.sync_primary_scope(active)
-            if self.bridge.local_bridge is None or not self.guest_primary_input:
+            if (self.bridge.local_bridge is None
+                    or not self.guest_primary_input and self.bridge.resident_guest_native_status is not True):
                 await self.service_primary_input(active, self.last_game)
                 await self.service_reload_input(active)
             if self.bridge.local_bridge is None:

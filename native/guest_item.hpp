@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -40,6 +41,24 @@ namespace silverfish::native_guest_item
     // alive for this game-thread read. The receiver is borrowed.
     std::optional<EquipmentSelection> observe_local_equipment_selection(RC::Unreal::UObject* pawn,
         const RC::Unreal::UObject* expected_save);
+
+    struct ReloadAmmoDebit
+    {
+        std::string_view guid;
+        std::int32_t before, after;
+    };
+
+    struct ReloadProjection
+    {
+        std::string_view session, visit, map, scope, pawn, guid, ammo_class;
+        std::uint64_t revision;
+        std::int32_t rounds_before, rounds_after, reserve_before, reserve_after;
+        bool underbarrel;
+        std::span<const ReloadAmmoDebit> stacks;
+    };
+
+    // Apply one authenticated same-ammo host settlement to the selected guest save.
+    std::string_view project_ordinary_reload(RC::Unreal::UWorld* world, const ReloadProjection& projection);
     RC::Unreal::UObject* active_loki_barrel(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     std::string shared_contact_identity(RC::Unreal::UObject* target);
     RC::Unreal::UObject* shared_npc_target(std::string_view identity, RC::Unreal::UWorld* world);

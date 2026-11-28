@@ -16,6 +16,7 @@ if not title or #case ~= 8 or #bridge_id ~= 32 then return end
 local prefix = mailbox .. "/native-guest-reload-seed-"
 local observatory = "World /Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"
 local pistol_path = "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
+local reserve_path = "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"
 local pawn_path = "/Game/Classes/Player/Player_FP.Player_FP_C"
 local controller_path = "/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"
 local instance_path = "/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C"
@@ -45,6 +46,11 @@ end
 local function guid(row)
     local id = row[item_guid]
     return ("%08X%08X%08X%08X"):format(id.A & 0xffffffff, id.B & 0xffffffff, id.C & 0xffffffff, id.D & 0xffffffff)
+end
+
+local function guid_parts(id)
+    return {A = tonumber(id:sub(1, 8), 16), B = tonumber(id:sub(9, 16), 16),
+        C = tonumber(id:sub(17, 24), 16), D = tonumber(id:sub(25, 32), 16)}
 end
 
 local function context()
@@ -90,13 +96,15 @@ local function current()
     return pawn, instance, save
 end
 
-local function seed(id)
+local function seed(id, wanted_scope, weapon, reserve)
     local pawn, _, save, scope, connection = context()
+    assert(not wanted_scope or scope == wanted_scope, "expected the requested private guest scope")
     if not same_visit(pawn, save, scope, connection) then seeded = nil end
     assert(not seeded, "clear the existing fixture item first")
     assert(not valid(pawn.EquipedItem), "expected an empty hand before seeding")
     seeded = {pawn = pawn:GetAddress(), pawn_name = pawn:GetFullName(), save = save:GetAddress(),
-        scope = scope, connection = connection:GetAddress(), original_index = save.PlayerEquipIndex}
+        scope = scope, connection = connection:GetAddress(), original_index = save.PlayerEquipIndex,
+        wanted_guid = weapon, wanted_reserve = reserve}
     pending = {id = id, action = "seed", ticks = 0}
 end
 
@@ -115,6 +123,50 @@ local function fixture_slot(save)
     if found then return slots[found], found end
 end
 
+local function fixture_reserve(save)
+    if not seeded.reserve then return end
+    local backpack = save.PlayerBackpack
+    local found
+    for index = 1, backpack:GetArrayNum() do
+        local row = backpack[index]
+        if valid(row[item_class]) and guid(row) == seeded.reserve then
+            assert(not found and same(row[item_class], StaticFindObject(reserve_path)),
+                "fixture GUID no longer identifies a unique stock ammo stack")
+            found = index
+        end
+    end
+    if found then return backpack[found] end
+end
+
+local function seed_reserve(pawn, instance, save)
+    local class = asset(reserve_path)
+    local backpack = save.PlayerBackpack
+    local count = backpack:GetArrayNum()
+    assert(count < 64, "unexpected fixture backpack size")
+    for index = 1, count do
+        assert(not same(backpack[index][item_class], class), "already carrying stock 9mm Ball")
+    end
+    local world, position = pawn:GetWorld(), pawn:K2_GetActorLocation()
+    local ammo = world:SpawnActor(class, {X = position.X, Y = position.Y, Z = position.Z + 30},
+        {Pitch = 0, Yaw = 0, Roll = 0})
+    assert(valid(ammo) and same(ammo:GetClass(), class) and same(ammo:GetWorld(), world)
+        and ammo:HasAuthority() and ammo.Ammo == 9, "stock ammo fixture actor did not qualify")
+    local ok, reason = pcall(function()
+        ammo:SetActorEnableCollision(false)
+        instance:AddItemToInventory(ammo, false)
+    end)
+    if valid(ammo) then ammo:K2_DestroyActor() end
+    assert(ok, reason)
+    backpack = save.PlayerBackpack
+    local row = backpack:GetArrayNum() == count + 1 and backpack[count + 1]
+    assert(row and same(row[item_class], class) and row[item_ammo] == 9,
+        "stock inventory did not add the expected reserve stack")
+    seeded.reserve = guid(row)
+    row[item_guid] = guid_parts(seeded.wanted_reserve)
+    seeded.reserve = seeded.wanted_reserve
+    assert(fixture_reserve(save), "local stock reserve GUID did not match the canonical ammo")
+end
+
 local function equip_stock(pawn, instance, save)
     local class, slots = asset(pistol_path), save.PlayerEquipment
     local count = slots:GetArrayNum()
@@ -126,16 +178,19 @@ local function equip_stock(pawn, instance, save)
     asset(factory_path):MakeDefaultItem(class, pawn, out)
     local row = out.Item or out
     assert(same(row[item_class], class), "stock item constructor returned the wrong class")
+    if seeded.wanted_guid then row[item_guid] = guid_parts(seeded.wanted_guid) end
     local identity = guid(row)
     assert(identity ~= zero, "stock item constructor returned an empty GUID")
-    row[item_ammo] = 0
+    local rounds = seeded.wanted_guid and 7 or 0
+    row[item_ammo] = rounds
     seeded.guid = identity
     instance:EquipItemToLoadout(row, result)
     local saved, index = fixture_slot(save)
     seeded.index = index
     assert(result.EquippedSuccessfully == true or result[1] == true,
         "stock loadout refused the pistol")
-    assert(saved and index <= 8 and saved[item_ammo] == 0, "stock loadout did not store the unloaded pistol")
+    assert(saved and index <= 8 and saved[item_ammo] == rounds, "stock loadout did not store the fixture pistol")
+    if seeded.wanted_reserve then seed_reserve(pawn, instance, save) end
 end
 
 local function remove_stock()
@@ -155,6 +210,9 @@ local function remove_stock()
         pawn.EquipedItem = nil
         held:K2_DestroyActor()
     end
+    local reserve = fixture_reserve(save)
+    if reserve then instance:RemoveItem(reserve[item_guid], 0, {}, {}) end
+    assert(not fixture_reserve(save), "stock inventory did not remove the fixture reserve")
 end
 
 local function clear(id)
@@ -192,6 +250,16 @@ local function finish(id, ok, result)
     response:close()
 end
 
+local function read_stock()
+    local pawn, _, save = current()
+    local row, index = fixture_slot(save)
+    local held, reserve = pawn.EquipedItem, fixture_reserve(save)
+    assert(row and reserve and save.PlayerEquipIndex == index - 1 and valid(held)
+        and same(held:GetClass(), row[item_class]) and same(held:GetWorld(), pawn:GetWorld()),
+        "stock reload fixture view did not match the selected receiver and reserve")
+    return ("%d,%d,%d"):format(row[item_ammo], held.Ammo, reserve[item_ammo])
+end
+
 LoopInGameThreadWithDelay(40, function()
     if pending then
         local request = pending
@@ -220,12 +288,18 @@ LoopInGameThreadWithDelay(40, function()
     end
     local file = io.open(prefix .. "command.tsv", "rb")
     if not file then return end
-    local raw = file:read(128)
+    local raw = file:read(192)
     file:close()
-    local id, action = (raw or ""):match("^([a-f0-9]+)\t([a-z]+)\r?\n?$")
+    local id, action, scope, weapon, reserve = (raw or ""):match(
+        "^([a-f0-9]+)\t(canonical)\t([a-f0-9]+)\t([A-F0-9]+)\t([A-F0-9]+)\r?\n?$")
+    if not id then id, action = (raw or ""):match("^([a-f0-9]+)\t([a-z]+)\r?\n?$") end
     if not id or #id ~= 32 or id == zero or id == last then return end
-    if action ~= "seed" and action ~= "clear" then return end
+    if action == "canonical" then
+        if not scope or #scope ~= 32 or #weapon ~= 32 or #reserve ~= 32 or weapon == reserve
+            or weapon == zero or reserve == zero then return end
+    elseif action ~= "seed" and action ~= "clear" and action ~= "read" then return end
     last = id
-    local ok, result = pcall(action == "seed" and seed or clear, id)
-    if not ok then finish(id, false, result) end
+    local run = action == "seed" or action == "canonical"
+    local ok, result = pcall(run and seed or action == "read" and read_stock or clear, id, scope, weapon, reserve)
+    if not ok or action == "read" then finish(id, ok, result) end
 end)

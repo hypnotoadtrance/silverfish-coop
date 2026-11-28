@@ -8,7 +8,8 @@ from unittest.mock import ANY, AsyncMock, Mock, call, patch
 import uuid
 
 from tools.silverfish import (
-    gameplay_snapshot, guest_request_scope, native_flashlight, native_loot, native_pickup_audio,
+    gameplay_snapshot, guest_request_scope, guest_weapon_profiles, native_flashlight, native_guest_weapon,
+    native_loot, native_pickup_audio,
     native_player_avatar, native_stock_door, native_world_loot,
     runtime, service,
 )
@@ -385,6 +386,56 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                     if not lane.done():
                         lane.cancel()
                         await asyncio.gather(lane, return_exceptions=True)
+
+    async def test_native_reload_projects_only_on_the_visit_that_requested_it(self):
+        session, epoch, character = "a" * 32, "b" * 32, uuid.UUID(hex="c" * 32)
+        pawn, guid, stack = "Player_FP_C guest", "D" * 32, "E" * 32
+        ammo = guest_weapon_profiles.NINE_MM_BALL.item_path
+        weapon = {"map": OBSERVATORY, "guid": guid, "status": "equipped", "before": 7, "after": 8,
+                  "reserve_before": 9, "reserve_after": 8, "transfer": f"same@{ammo}@{stack},9,8"}
+        edge = {"map": OBSERVATORY, "pawn": pawn, "guid": guid, "sequence": 3, "barrel": "primary"}
+        for left_visit in (False, True):
+            with self.subTest(left_visit=left_visit):
+                requested = asyncio.Event()
+                reply_available = asyncio.Event()
+
+                async def request(payload, **_options):
+                    self.assertEqual((payload["action"], payload["target"]),
+                                     (native_guest_weapon.RELOAD, f"{guid}@{epoch}@same-ammo"))
+                    requested.set()
+                    await reply_available.wait()
+                    return {"ok": True, "native_guest_weapon": weapon.copy()}
+
+                client = self.guest(AsyncMock(side_effect=request))
+                client.invite["character_id"] = str(character)
+                client.transport.connected = True
+                client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
+                client.last_game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": pawn}},
+                                    runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "native_guest_reload_intent": edge,
+                                    "native_guest_equipment_selection": dict(edge, sequence=1)}
+                client.gameplay = {"native_equipped_weapon": {"guid": guid, "kind": "rusty-pistol"}}
+                client.bridge.input_namespace = uuid.NAMESPACE_OID
+                operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{pawn}:reload:3").hex
+                proof = {"operation": operation, "guid": guid, "revision": 1, "rounds": 8, "reserve": 8, "clip": None}
+                client.bridge.command = AsyncMock(return_value={native_guest_weapon.RELOAD_PROJECTION: proof})
+                worker = asyncio.create_task(client.service_reload_input(True))
+                try:
+                    await asyncio.wait_for(requested.wait(), .5)
+                    if left_visit:
+                        client.zone_epoch = "f" * 32
+                    reply_available.set()
+                    await asyncio.wait_for(worker, .5)
+                finally:
+                    if not worker.done():
+                        worker.cancel()
+                        await asyncio.gather(worker, return_exceptions=True)
+                if left_visit:
+                    client.bridge.command.assert_not_awaited()
+                else:
+                    client.bridge.command.assert_awaited_once_with(
+                        native_guest_weapon.RELOAD_PROJECT, OBSERVATORY, session, epoch, character.hex, pawn,
+                        operation, guid, ammo, "primary", "1", "7", "8", "9", "8", f"{stack},9,8",
+                        timeout=1.5, update_status=False)
 
     async def test_slow_snapshot_does_not_hold_guest_input_loop_or_start_duplicate(self):
         release = asyncio.Event()

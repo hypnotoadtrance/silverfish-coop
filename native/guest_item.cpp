@@ -1,6 +1,7 @@
 #include "guest_item.hpp"
 #include "campaign_npc.hpp"
 #include "drop_item_class.hpp"
+#include "guest_join.hpp"
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
 #include "interaction_input.hpp"
@@ -139,6 +140,7 @@ namespace
     constexpr std::array guid_names{STR("A"), STR("B"), STR("C"), STR("D")};
     constexpr std::int32_t magazine_fixture = 7;
     constexpr int max_inventory = 4096;
+    constexpr std::size_t max_reload_debits = 64;
     constexpr int max_clients = 4;
 
     template <typename T>
@@ -2051,6 +2053,29 @@ namespace
         std::int32_t debit{};
     };
 
+    struct ReloadRevision
+    {
+        std::string session, visit, scope;
+        std::uint64_t revision{};
+    };
+    thread_local ReloadRevision projected_reload;
+
+    std::string settled_reload_debits(Unreal::UClass* ammo, std::span<const ReserveStack> stacks)
+    {
+        auto receipt = "same@" + RC::to_utf8_string(ammo->GetPathName()) + '@';
+        std::size_t count{};
+        for (const auto& stack : stacks)
+        {
+            if (!stack.debit) continue;
+            if (count == max_reload_debits) return {};
+            if (count++) receipt.push_back(';');
+            const auto& guid = stack.guid;
+            receipt.append(std::format("{:08X}{:08X}{:08X}{:08X},{},{}", guid[0], guid[1], guid[2], guid[3],
+                stack.units, stack.units - stack.debit));
+        }
+        return count ? std::move(receipt) : std::string{};
+    }
+
     bool snapshot_reserve(const Context& context, const Inventory& inventory, Unreal::UClass* ammo_class,
                           std::vector<ReserveStack>& stacks, std::int32_t& total)
     {
@@ -2226,6 +2251,8 @@ namespace
     int reload(const Lua& lua, const Context& context, Inventory inventory, bool underbarrel, std::string_view requested_round)
 
     {
+        const bool same_ammo_only = requested_round == "same-ammo";
+        if (same_ammo_only) requested_round = {};
         auto* receiver = equipped(context, inventory);
         if (!receiver) return reload_proof(lua, false, "guest_weapon_actor_not_equipped");
         auto* actor = underbarrel ? mounted_loki(receiver, context.pawn) : receiver;
@@ -2299,7 +2326,7 @@ namespace
             return reload_proof(lua, false, "guest_weapon_reserve_unqualified", before, before);
         if (before == cap && !changed_round)
             return reload_proof(lua, false, "magazine_full", before, before, reserve_before, reserve_before);
-        if (requested_round.empty() && before == 0 && reserve_before == 0)
+        if (!same_ammo_only && requested_round.empty() && before == 0 && reserve_before == 0)
         {
             // Stock FindAmmo_InInventory checks the Backpack in slot order
             // when an empty weapon has run out of its currently selected round.
@@ -2363,6 +2390,9 @@ namespace
         }
         if (needed != 0 || !ownership_current(context))
             return reload_proof(lua, false, "guest_weapon_reload_precondition_changed", before, before, reserve_before, reserve_before);
+        const auto debit_receipt = same_ammo_only ? settled_reload_debits(ammo_class, stacks) : std::string{};
+        if (same_ammo_only && debit_receipt.empty())
+            return reload_proof(lua, false, "guest_weapon_reload_projection_unavailable", before, before, reserve_before, reserve_before);
 
         if (changed_round)
         {
@@ -2438,8 +2468,11 @@ namespace
         const bool returned_verified = !returned ||
             (backpack.Num() > 0 && inventory.type->Identical(returned.get(), backpack.GetRawPtr(backpack.Num() - 1)));
         const bool settled = proven && returned_verified;
-        return reload_proof(lua, settled, settled ? "reloaded" : "mutation_unverified_guest_weapon_reload_stacks",
-                            loaded_before, observed, reserve_before, reserve_after);
+        const auto fields = reload_proof(lua, settled, settled ? "reloaded" : "mutation_unverified_guest_weapon_reload_stacks",
+                                        loaded_before, observed, reserve_before, reserve_after);
+        if (!settled || !same_ammo_only) return fields;
+        lua.set_string(debit_receipt);
+        return fields + 1;
     }
 
     const profiles::StockAmmo* reserve_fixture_profile(const Context& context)
@@ -4978,6 +5011,159 @@ std::optional<silverfish::native_guest_item::EquipmentSelection> silverfish::nat
         local_selection.sequence, std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]), actor};
 }
 
+std::string_view silverfish::native_guest_item::project_ordinary_reload(
+    Unreal::UWorld* world, const ReloadProjection& projection)
+{
+    constexpr std::string_view invalid = "guest_reload_projection_unavailable";
+    constexpr std::string_view wrong_owner = "guest_reload_projection_owner_unavailable";
+    constexpr std::string_view wrong_weapon = "guest_reload_projection_weapon_changed";
+    constexpr std::string_view wrong_reserve = "guest_reload_projection_reserve_changed";
+    if (!Unreal::IsInGameThreadRaw() || projection.revision == 0 || projection.revision >= (1ULL << 53) ||
+        projection.stacks.empty() || projection.stacks.size() > max_reload_debits ||
+        projection.rounds_before < 0 || projection.rounds_after <= projection.rounds_before ||
+        projection.reserve_after < 0 || projection.reserve_before <= projection.reserve_after ||
+        projection.rounds_after - projection.rounds_before != projection.reserve_before - projection.reserve_after)
+        return invalid;
+
+    const auto current_visit = [&] {
+        return native_guest_join::ordinary_visit_matches(
+            world, projection.session, projection.visit, projection.map, projection.scope);
+    };
+    if (!current_visit()) return wrong_owner;
+    if (projected_reload.session == projection.session && projected_reload.visit == projection.visit &&
+        projected_reload.scope == projection.scope && projection.revision <= projected_reload.revision)
+        return "guest_reload_projection_stale";
+
+    const auto snapshot = session_observation::observe(world, session_observation::Seat::guest, projection.map, false);
+    const auto visit = snapshot ? native_guest_join::ordinary_visit(*snapshot) : std::nullopt;
+    if (!visit || snapshot->pawns.front().name != projection.pawn) return wrong_owner;
+    Context context;
+    context.world = world;
+    context.pawn = snapshot->pawns.front().actor;
+    context.controller = snapshot->controller;
+    context.instance = object(world, STR("OwningGameInstance"));
+    context.save = visit->save;
+    if (!live(context.save) || context.save->GetClassPrivate() != find<Unreal::UClass>(save_path) ||
+        object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save ||
+        !ready_pawn(context)) return wrong_owner;
+    if (!parse_guid(projection.guid, context.guid)) return invalid;
+
+    auto* receiver = object(context.pawn, STR("EquipedItem"));
+    context.weapon = live(receiver) ? qualified_weapon(receiver->GetClassPrivate()) : nullptr;
+    Inventory view;
+    if (!context.weapon || !locate(context, view).empty() || !view.item || equipped(context, view) != receiver)
+        return wrong_weapon;
+    auto* actor = projection.underbarrel ? active_loki_barrel(context.pawn, receiver) : receiver;
+    if (!actor || (!projection.underbarrel && object(receiver, STR("InputIntercept")))) return wrong_weapon;
+
+    const auto* bolt = projection.underbarrel ? nullptr : stock_bolt(context.weapon);
+    const auto* receiver_profile = stock_magazine(context.weapon);
+    const auto* profile = projection.underbarrel ? &loki_magazine : receiver_profile;
+    auto* ammo = mounted_ammo(actor);
+    const auto* round = profile ? magazine_round(*profile, ammo) : nullptr;
+    auto* rounds = field<Unreal::FIntProperty>(actor, STR("Ammo"));
+    auto* capacity = field<Unreal::FIntProperty>(actor, STR("MagSize"));
+    auto* update = find<Unreal::UFunction>(projection.underbarrel ? loki_base_update : update_mag_path);
+    AmmoStackSchema stack_schema;
+    if (!ammo || RC::to_utf8_string(ammo->GetPathName()) != projection.ammo_class || !stack_schema.read(ammo, view) ||
+        !rounds || !capacity || !update || actor->GetFunctionByNameInChain(Unreal::FName{STR("Update_Mag")}) != update ||
+        update->GetNumParms() != 0 || update->GetParmsSize() != 0 || update->GetReturnProperty() ||
+        !ordinary_magazine_payload(receiver_profile, context, view, receiver) ||
+        (bolt && (!stock_bolt_shape(actor, *bolt) || !bolt_round(actor, ammo, stock_projectile(actor)) ||
+                  !mounted_payload_matches(receiver, view))) ||
+        (profile && (!round || !stock_magazine_shape(actor, *profile) ||
+            !stock_round_matches(actor, ammo, stock_projectile(actor, round->projectile_count), round))) ||
+        (projection.underbarrel && round != saved_magazine_round(loki_magazine, context.weapon, view, true)))
+        return wrong_weapon;
+    const auto stored = [&](const Inventory& current) {
+        return projection.underbarrel ? loki_rounds(current) : current.ammo->GetPropertyValueInContainer(current.item);
+    };
+    if (projection.rounds_after > capacity->GetPropertyValueInContainer(actor) ||
+        rounds->GetPropertyValueInContainer(actor) != projection.rounds_before || stored(view) != projection.rounds_before)
+        return wrong_weapon;
+
+    std::vector<ReserveStack> stacks;
+    std::int32_t reserve{};
+    if (!snapshot_reserve(context, view, ammo, stacks, reserve) || reserve != projection.reserve_before)
+        return wrong_reserve;
+    std::int64_t spent{};
+    for (const auto& delta : projection.stacks)
+    {
+        Guid guid{};
+        if (!parse_guid(delta.guid, guid) || delta.before <= delta.after || !stack_schema.qualifies(delta.after))
+            return invalid;
+        const auto stack = std::ranges::find(stacks, guid, &ReserveStack::guid);
+        if (stack == stacks.end() || stack->debit || stack->units != delta.before) return wrong_reserve;
+        stack->debit = delta.before - delta.after;
+        spent += stack->debit;
+    }
+    if (spent != reserve - projection.reserve_after) return invalid;
+
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    auto* backpack = view.backpack->ContainerPtrToValuePtr<void>(context.save);
+    const Value previous(view.backpack->AllocateAndInitializeValue(), {view.backpack});
+    const Value staged(view.backpack->AllocateAndInitializeValue(), {view.backpack});
+    const Value selected(view.type->AllocateAndInitializeValue(), {view.type});
+    if (!previous || !staged || !selected) return invalid;
+    view.backpack->CopyCompleteValue(previous.get(), backpack);
+    view.backpack->CopyCompleteValue(staged.get(), backpack);
+    view.type->CopyCompleteValue(selected.get(), view.item);
+    Unreal::FScriptArrayHelper staged_rows(view.backpack, staged.get());
+    for (const auto& stack : stacks | std::views::reverse)
+    {
+        if (!stack.debit) continue;
+        const auto after = stack.units - stack.debit;
+        if (after == 0)
+            staged_rows.RemoveValues(stack.index, 1);
+        else
+        {
+            auto* row = staged_rows.GetRawPtr(stack.index);
+            view.ammo->SetPropertyValueInContainer(row, after);
+            stack_schema.set_totals(row, after);
+        }
+    }
+
+    const Unreal::FWeakObjectPtr pawn_handle{context.pawn}, save_handle{context.save},
+        receiver_handle{receiver}, actor_handle{actor};
+    const auto still_selected = [&](Inventory& current) {
+        return current_visit() && pawn_handle.Get() == context.pawn && save_handle.Get() == context.save &&
+            receiver_handle.Get() == receiver && actor_handle.Get() == actor &&
+            object(context.controller, STR("Pawn")) == context.pawn &&
+            object(context.pawn, STR("Save")) == context.save && object(context.instance, STR("SaveSlot_Ref")) == context.save &&
+            locate(context, current).empty() && current.item && equipped(context, current) == receiver &&
+            (projection.underbarrel ? active_loki_barrel(context.pawn, receiver) == actor
+                                    : !object(receiver, STR("InputIntercept")));
+    };
+
+    // All writes and stock readback run in the same world turn. Retire this
+    // revision before stock callbacks so a reentrant submit cannot debit twice.
+    projected_reload = {std::string{projection.session}, std::string{projection.visit},
+        std::string{projection.scope}, projection.revision};
+    view.backpack->CopyCompleteValue(backpack, staged.get());
+    if (!projection.underbarrel)
+        view.ammo->SetPropertyValueInContainer(view.item, projection.rounds_after);
+    rounds->SetPropertyValueInContainer(actor, projection.rounds_after);
+    actor->ProcessEvent(update, nullptr);
+
+    Inventory after;
+    if (still_selected(after) && after.backpack->Identical(backpack, staged.get()))
+    {
+        const auto primary_before = view.ammo->GetPropertyValueInContainer(selected.get());
+        if (rounds->GetPropertyValueInContainer(actor) == projection.rounds_after && stored(after) == projection.rounds_after &&
+            mounted_ammo(actor) == ammo && ordinary_magazine_payload(receiver_profile, context, after, receiver) &&
+            (!projection.underbarrel || (after.ammo->GetPropertyValueInContainer(after.item) == primary_before &&
+                saved_magazine_round(loki_magazine, context.weapon, after, true) == round))) return {};
+
+        // Restore both stock stores only while the same detached save and slot
+        // still own the staged values. A replacement visit is never touched.
+        after.backpack->CopyCompleteValue(backpack, previous.get());
+        after.type->CopyCompleteValue(after.item, selected.get());
+        rounds->SetPropertyValueInContainer(actor, projection.rounds_before);
+        actor->ProcessEvent(update, nullptr);
+    }
+    return "mutation_unverified_guest_reload_projection";
+}
+
 Unreal::UObject* silverfish::native_guest_item::active_loki_barrel(Unreal::UObject* pawn, Unreal::UObject* receiver)
 {
     auto* child = mounted_loki(receiver, pawn);
@@ -5247,6 +5433,7 @@ void silverfish::native_guest_item::shutdown()
     if (tap_birth_hook != Hook::ERROR_ID) Hook::UnregisterCallback(tap_birth_hook);
     tap_birth_hook = Hook::ERROR_ID;
     local_selection = {};
+    projected_reload = {};
     for (auto& callback : flare_hooks)
     {
         if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);

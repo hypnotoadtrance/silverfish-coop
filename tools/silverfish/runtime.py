@@ -1912,7 +1912,7 @@ class Bridge:
                         if report["pawn"] in projected or report["action"] != "project":
                             raise ValueError("Invalid stock helmet projection receipt")
                         projected[report["pawn"]] = report
-                elif fields[0] == "native-guest-weapon" and len(fields) in (12, 14, 15):
+                elif fields[0] == "native-guest-weapon" and len(fields) in (12, 14, 15, 16):
                     data["native_guest_weapon"] = {
                         "map": fields[1], "action": fields[2], "pawn": fields[3], "guid": fields[4],
                         "ok": fields[5] == "1", "status": fields[6],
@@ -1920,8 +1920,10 @@ class Bridge:
                            for key, value in zip(("before", "after", "actor_ammo", "stored_ammo", "projectiles",
                                                   "reserve_before", "reserve_after"), fields[7:])},
                     }
-                    if len(fields) == 15 and fields[14] != "-":
+                    if len(fields) >= 15 and fields[14] != "-":
                         data["native_guest_weapon"]["ammo_class"] = fields[14]
+                    if len(fields) == 16 and fields[2] == "reload":
+                        data["native_guest_weapon"]["transfer"] = fields[15]
                 elif fields[0] == "native-rest" and len(fields) == 19:
                     data["native_rest"] = {
                         "map": fields[1], "pawn": fields[2], "actor": fields[3], "bed": fields[4], "level": fields[5],
@@ -4317,6 +4319,7 @@ class Bridge:
         long_fields = (range(7, len(fields), 3) if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
                        (5, 6) if action == native_board_contract.MENU_OPEN else
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
+                       (16,) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
                        (9,) if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)
                        and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
@@ -4342,6 +4345,8 @@ class Bridge:
         elif catalog_body is not None:
             raise ValueError("A catalog payload requires a stash or merchant view command")
         if self.local_bridge is None:
+            if action == native_guest_weapon.RELOAD_PROJECT:
+                raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
                 status = await self.wait_for(lambda state: state.get("ack", {}).get("id") == fields[0], timeout,
@@ -4432,6 +4437,8 @@ class Bridge:
                 return self._local_world_view_reply(raw, fields)
             if action == GUEST_HEALTH_PROJECT and raw.startswith(GUEST_HEALTH_REPLY + "\t"):
                 return self._local_guest_health_reply(raw, fields)
+            if action == native_guest_weapon.RELOAD_PROJECT:
+                return native_guest_weapon.parse_reload_projection(raw, fields)
             if action == native_player_avatar.PROJECT and raw.startswith(native_player_avatar.REPLY + "\t"):
                 return self._local_avatar_outfit_reply(raw, fields)
             if (action in (native_player_avatar.HOST_AIM, native_player_avatar.GUEST_SPRINTS)

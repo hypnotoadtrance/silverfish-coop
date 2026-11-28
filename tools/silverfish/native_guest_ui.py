@@ -301,6 +301,9 @@ class GuestView:
 
     async def sync(self, client, active):
         game = client.last_game
+        if game.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True:
+            # The native guest owner cannot consume the Lua inventory projection.
+            return
         if not active or not game.get("save_scope") or not client.zone_epoch:
             await self.close()
             return

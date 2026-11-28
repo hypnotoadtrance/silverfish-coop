@@ -62,6 +62,7 @@
 #include "guest_lightning.hpp"
 #include "guest_health.hpp"
 #include "guest_primary_input.hpp"
+#include "guest_reload_view.hpp"
 #include "guest_consumable.hpp"
 #include "guest_regen.hpp"
 #include "guest_movement.hpp"
@@ -1673,6 +1674,7 @@ namespace
             silverfish::native_guest_clock::uninstall_hooks();
             silverfish::native_guest_lightning::uninstall_hooks();
             silverfish::native_guest_primary_input::uninstall_hooks();
+            silverfish::native_guest_reload_view::uninstall_hooks();
             silverfish::native_host_dig::uninstall_hooks();
             silverfish::native_guest_sickness::uninstall_hooks();
             silverfish::native_guest_melee::uninstall_hooks();
@@ -1732,6 +1734,7 @@ namespace
             silverfish::native_guest_lightning::install_hooks();
             silverfish::local_bridge::install_native_dispatch();
             silverfish::native_guest_primary_input::install_hooks();
+            silverfish::native_guest_reload_view::install_hooks();
             silverfish::native_host_dig::install_hooks();
             silverfish::native_guest_sickness::install_hooks();
             silverfish::native_guest_consumable::install_hooks();
