@@ -2,6 +2,14 @@
 
 This page records native integration tests across development builds. Check the [known issues list](KNOWN-ISSUES.md) for the latest status and the [release index](RELEASES.md) for the downloadable builds.
 
+## Private package without Lua
+
+The isolated development ZIP built from `0dc4f47f` contained zero Lua files. Two offline Direct IP processes started from that ZIP using its pinned native descriptors. One process hosted, joined the other process, and hosted again. The pair exercised stock Tab, sidearm drag and selection, crate opening and pickup, and both Observatory–Crossroads stock exit overlaps. The returning guest pressed R and both seats recorded the same magazine and reserve change. Both original and copied singleplayer saves kept their hashes. [Private package setup](../bootstrap/README.md) · [Grouped trial](../tests/native_stock_zone_travel.py)
+
+The guest also ate Canned Peaches through stock inventory. Their food rose by 12 during that action. The admitted detached host save recorded the same increase and the same item's removal. The checkpoint revision and save file fingerprints stayed unchanged until the normal save boundary. An earlier run reached the host settlement but the fixture expected the inventory to stay open after eating. The first script-free trial also exposed a worker gate that silently skipped native stock crossings when expanded Lua routes were disabled. The final trial exercised both corrections. [Personal use settlement](../tools/silverfish/native_resident_consumable.py)
+
+Private ZIP coverage is limited to the tested routes. The public candidate continues to use Lua for features including combat actions, trade and quest routes, and many world interactions. The paired test used loopback and did not measure foreground frame pacing or Steam latency.
+
 ## Replication and travel pacing
 
 On development build `9ca57961`, two isolated Direct IP processes ran with co-op Lua disabled on both seats. The guest opened and closed stock Tab, then dragged the selected Rusty Pistol to the backpack and back to its sidearm slot. The host recorded the same item GUID, slot, and ammunition at each step. The stock inventory selected the pistol when the guest put it back. A round trip through Crossroads preserved the exact selection in both new map visits.
