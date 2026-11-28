@@ -29,10 +29,19 @@ namespace silverfish::native_title_forms
         std::string scope, attempt;
     };
 
+    struct FixtureCommand
+    {
+        std::uint64_t lease, serial;
+        std::string key, value;
+        bool set_field{};
+    };
+
     bool enabled();
     void mount();
     void retire();
     unsigned offered();
     bool enqueue(std::string_view page, std::string_view key, std::span<const Values::value_type> values = {});
     std::optional<Update> take_update();
+    std::optional<FixtureCommand> take_fixture();
+    void finish_fixture(FixtureCommand& command, bool accepted);
 }

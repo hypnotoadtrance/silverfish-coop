@@ -8,6 +8,7 @@
 
 #include <array>
 #include <chrono>
+#include <exception>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaAActor.hpp>
@@ -362,6 +363,22 @@ void menu::tick(U::UEngine* engine)
         }
         (void)change_offer(input, forms::offered());
         if (auto update = forms::take_update()) apply_form(input, std::move(*update));
+        if (auto fixture = forms::take_fixture())
+        {
+            bool accepted{};
+            if (form_lease_open && page != Page::handoff && !silverfish::native_save_scope::active())
+            {
+                const auto stock = title::observe(input);
+                if (stock && stock->ready() && stock->menu == stock_menu.Get())
+                {
+                    const std::array<std::string_view, 3> args{
+                        fixture->set_field ? "set" : "click", fixture->key, fixture->value};
+                    try { accepted = fixture_command(std::span{args}.first(fixture->set_field ? 3 : 2), input); }
+                    catch (const std::exception&) {} // Reject the fixture if a reflected title control fails.
+                }
+            }
+            forms::finish_fixture(*fixture, accepted);
+        }
     }
     if (page != Page::handoff)
     {

@@ -15,6 +15,7 @@ namespace
     constexpr std::uint32_t maximum_action_bytes = 132 * 1024;
     constexpr std::uint32_t maximum_page_bytes = 140 * 1024;
     constexpr std::size_t choice_limit = 12, field_limit = 4, value_limit = 32 * 1024;
+    constexpr std::size_t fixture_packet_limit = value_limit + 54;
 
     std::mutex mutex;
     using Clock = std::chrono::steady_clock;
@@ -25,6 +26,37 @@ namespace
     bool pending_guest_creator{};
     std::string pending_action;
     std::optional<forms::Update> update;
+
+    using FixtureTicket = std::pair<std::uint64_t, std::uint64_t>;
+    std::uint64_t next_fixture_serial{};
+    std::optional<forms::FixtureCommand> pending_fixture;
+    std::optional<FixtureTicket> running_fixture;
+    std::optional<std::pair<FixtureTicket, int>> fixture_receipt;
+
+    bool flag(const wchar_t* name)
+    {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1';
+    }
+
+    bool fixtures_enabled()
+    {
+        return forms::enabled() && flag(L"SILVERFISH_COOP_HEADLESS") && flag(L"SILVERFISH_COOP_TITLE_FIXTURES");
+    }
+
+    FixtureTicket ticket(const forms::FixtureCommand& command) { return {command.lease, command.serial}; }
+
+    void clear_fixture_value(forms::FixtureCommand& command)
+    {
+        if (!command.value.empty()) SecureZeroMemory(command.value.data(), command.value.size());
+        command.value.clear();
+    }
+
+    void discard_fixture()
+    {
+        if (pending_fixture) clear_fixture_value(*pending_fixture);
+        pending_fixture.reset();
+    }
 
     bool key_valid(std::string_view value)
     {
@@ -69,6 +101,27 @@ namespace
         const auto text = source.substr(0, end);
         source.remove_prefix(end + 1);
         return text;
+    }
+
+    struct FixtureFields { std::string_view key, value; bool set_field{}; };
+
+    std::optional<FixtureFields> decode_fixture(std::string_view packet)
+    {
+        if (!packet.ends_with('\n')) return {};
+        const auto entry = line(packet);
+        if (!packet.empty()) return {};
+        if (entry.starts_with("click\t"))
+        {
+            std::array<std::string_view, 2> columns;
+            if (fixed_columns(entry, columns) && key_valid(columns[1])) return FixtureFields{columns[1], {}, false};
+        }
+        else if (entry.starts_with("set\t"))
+        {
+            std::array<std::string_view, 3> columns;
+            if (fixed_columns(entry, columns) && key_valid(columns[1]) && line_valid(columns[2], value_limit))
+                return FixtureFields{columns[1], columns[2], true};
+        }
+        return {};
     }
 
     std::optional<forms::Update> decode(std::string_view packet)
@@ -138,9 +191,7 @@ namespace
 
 bool forms::enabled()
 {
-    wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"SILVERFISH_COOP_NATIVE_TITLE_FORMS", value, 2) == 1 && value[0] == L'1' &&
-        GetEnvironmentVariableW(L"SILVERFISH_COOP_UNIFIED_TITLE", value, 2) == 1 && value[0] == L'1';
+    return flag(L"SILVERFISH_COOP_NATIVE_TITLE_FORMS") && flag(L"SILVERFISH_COOP_UNIFIED_TITLE");
 }
 
 void forms::mount()
@@ -151,6 +202,7 @@ void forms::mount()
     actions = 0;
     clear_pending();
     update.reset();
+    discard_fixture();
 }
 
 void forms::retire()
@@ -160,6 +212,7 @@ void forms::retire()
     actions = 0;
     clear_pending();
     update.reset();
+    discard_fixture();
 }
 
 unsigned forms::offered()
@@ -188,6 +241,47 @@ std::optional<forms::Update> forms::take_update()
 {
     std::lock_guard lock(mutex);
     return std::exchange(update, {});
+}
+
+std::optional<forms::FixtureCommand> forms::take_fixture()
+{
+    std::lock_guard lock(mutex);
+    if (!pending_fixture || pending_fixture->lease != lease || running_fixture) return {};
+    running_fixture = ticket(*pending_fixture);
+    return std::exchange(pending_fixture, {});
+}
+
+void forms::finish_fixture(FixtureCommand& command, bool accepted)
+{
+    clear_fixture_value(command);
+    std::lock_guard lock(mutex);
+    if (running_fixture != ticket(command)) return;
+    // A valid final click can retire this lease as it starts the game.
+    fixture_receipt = std::pair{*running_fixture, accepted ? 1 : -1};
+    running_fixture.reset();
+}
+
+extern "C" __declspec(dllexport) std::uint64_t SilverfishTitleFormFixtureSubmitV1(
+    std::uint64_t expected, const char* packet, std::uint32_t length)
+{
+    if (!expected || !packet || !length || length > fixture_packet_limit || !fixtures_enabled()) return 0;
+    const auto fields = decode_fixture({packet, length});
+    if (!fields) return 0;
+    std::lock_guard lock(mutex);
+    if (lease != expected || pending_fixture || running_fixture) return 0;
+    const auto serial = ++next_fixture_serial;
+    pending_fixture.emplace(forms::FixtureCommand{expected, serial, std::string{fields->key},
+        std::string{fields->value}, fields->set_field});
+    return serial;
+}
+
+extern "C" __declspec(dllexport) int SilverfishTitleFormFixtureResultV1(std::uint64_t expected, std::uint64_t serial)
+{
+    if (!expected || !serial || !fixtures_enabled()) return -2;
+    const FixtureTicket requested{expected, serial};
+    std::lock_guard lock(mutex);
+    if (fixture_receipt && fixture_receipt->first == requested) return fixture_receipt->second;
+    return running_fixture == requested || (pending_fixture && ticket(*pending_fixture) == requested) ? 0 : -2;
 }
 
 extern "C" __declspec(dllexport) std::uint64_t SilverfishTitleFormLeaseV1()
