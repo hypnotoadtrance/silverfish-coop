@@ -5,6 +5,7 @@ import ctypes
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 import traceback
 import uuid
@@ -16,7 +17,9 @@ from tools.silverfish.embedded_engine import EmbeddedEngine, _current_startup, a
 from tools.silverfish.local_bridge import _loaded_bridge_library
 from tools.silverfish.title_form_model import Selection
 from tools.silverfish.title_handoff import _isolated_stock_title
+from tools.silverfish.title_host_campaigns import campaign_entries
 from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
 
 
 CAMPAIGN = "native-detached-save-proof"
@@ -26,6 +29,15 @@ HOST_TITLE_RESULT = "native-host-detached-save-title.json"
 HOST_STARTUP_ERROR = "native-host-detached-save-startup-error.json"
 SETTINGS = "native-host-detached-save-settings.json"
 STOCK_PAUSE_FLAG = "SILVERFISH_COOP_NATIVE_HOST_PAUSE_PROOF"
+STOCK_HOST_CREATOR_FLAG = "SILVERFISH_COOP_NATIVE_HOST_CREATOR_PROOF"
+NEW_CAMPAIGN = "native-host-creator-proof"
+HOST_CREATOR_START = "native-host-creator-start.json"
+HOST_CREATOR_PRELINK = "native-host-creator-prelink.json"
+HOST_CREATOR_END = "native-host-creator-end.json"
+HOST_CREATOR_RESULT = "native-host-creator-proof.json"
+HOST_CREATOR_ERROR = "native-host-creator-error.json"
+HOST_EDITOR = "/Game/Classes/Maps/CharacterSelect_Map_P"
+TUTORIAL_DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 STARTING_HEALTH = 83
 REJOIN_CHALLENGE = 173
 CREATOR_NAME = "Juniper Étoile"
@@ -63,7 +75,7 @@ async def wait_for(read, label, *, timeout=15):
         raise AssertionError(f"The ordinary detached save proof timed out waiting for {label}") from error
 
 
-async def message(path, matches=lambda value: True):
+async def message(path, matches=lambda value: True, *, timeout=30):
     def read():
         try:
             row = runtime.read_json(path, limit=16_384)
@@ -71,7 +83,7 @@ async def message(path, matches=lambda value: True):
             return None
         return row if matches(row) else None
 
-    return await wait_for(read, path.name, timeout=30)
+    return await wait_for(read, path.name, timeout=timeout)
 
 
 def workspace(work, role):
@@ -193,10 +205,129 @@ async def stock_pause_exit(host, pause_exit, action, before, current):
     return event["receipt"], {"reason": action, "steps": steps, "operation_id": event["operation_id"]}
 
 
+async def launch_stock_host_creator(work, engine, scope, *, on_progress):
+    """Supply stock editor clicks over the bridge already owned by host_game."""
+    shared = workspace(work, "host")
+    campaign = work / "campaigns" / NEW_CAMPAIGN
+    bridge = engine.bridge
+    assert engine.session_directory == campaign and engine.profile == scope.profile
+    assert bridge.resident_host_native_status and bridge.local_bridge is not None
+    before = fingerprint(engine.profile)
+    mounted = asyncio.get_running_loop().create_future()
+    actions = []
+
+    def progress(frame):
+        on_progress(frame)
+        if not mounted.done() and frame["native_stock_creator"]["state"] == "creating":
+            assert (frame["map"], frame["save_scope"]) == (HOST_EDITOR, scope.id), frame
+            mounted.set_result(frame)
+
+    async def drive():
+        frame = await asyncio.wait_for(mounted, 25)
+        assert not await asyncio.to_thread(owns_udp_port, engine.pid, engine.internal_port)
+        assert fingerprint(engine.profile) == before
+        options = await message(shared / SETTINGS)
+        assert not await asyncio.to_thread(owns_udp_port, engine.pid, options["port"])
+
+        async def press(action, expected):
+            reply = await bridge.command("native-resident-host-creator-fixture", scope.id, action, timeout=7)
+            assert reply["save_scope"] == scope.id and reply["sequence"] >= frame["sequence"], reply
+            assert (reply["ack"]["result"], reply["ack"]["message"]) == ("accepted", expected), reply
+            actions.append({"action": action, "receipt": expected, "sequence": reply["sequence"]})
+
+        async with asyncio.timeout(8):
+            while True:
+                try:
+                    await press("observe", "page=0")
+                    break
+                except RuntimeError as error:
+                    if str(error) != "stock_creator_menu_unavailable":
+                        raise
+                    await asyncio.sleep(.05)
+        for action, expected in (("preset", "page=4"), ("next", "page=3")):
+            await press(action, expected)
+        assert fingerprint(engine.profile) == before
+        await press("finish", "stock_finish_invoked")
+        return frame
+
+    async with asyncio.TaskGroup() as tasks:
+        editor = tasks.create_task(drive())
+        hosted = await engine.create_stock_host(scope, on_progress=progress)
+        assert hosted is not None, "The stock host editor cancelled before finishing"
+    start = editor.result()
+    creator = hosted["native_stock_creator"]
+    slot, area = creator["working_slot"], creator["map"]
+    assert start["native_stock_creator"]["working_slot"] == slot and area in {TUTORIAL_DOCK, OBSERVATORY}, hosted
+    assert hosted["sequence"] > actions[-1]["sequence"] and engine.initial_host_world.save_scope == scope.id
+    working = native_host_save.directory(scope) / f"{slot}.sav"
+    after = fingerprint(engine.profile)
+    assert after == {**before, str(working): after[str(working)]}, "Stock creation changed another Unreal save"
+    runtime.write_json(shared / HOST_CREATOR_START, {
+        "pid": engine.pid, "scope": scope.id, "map": area, "actions": actions, "working_slot": slot,
+        "working_sha256": after[str(working)][1], "creating_sequence": start["sequence"],
+        "hosting_sequence": hosted["sequence"], "other_game_saves_unchanged": True,
+    })
+    return hosted
+
+
+def verify_stock_host_creator_prelink(work, engine, host, port):
+    """Check the first immutable save and normal Load Game entry before public bind."""
+    shared = workspace(work, "host")
+    assert engine.session_directory == work / "campaigns" / NEW_CAMPAIGN
+    start = runtime.read_json(shared / HOST_CREATOR_START)
+    scope = host.native_profile
+    assert (start["pid"], start["scope"]) == (engine.pid, scope.id)
+    assert type(port) is int and 1 <= port <= 65535 and port != engine.internal_port
+    assert not owns_udp_port(engine.pid, port)
+    assert host.relay is None
+    frame = host.last_game
+    assert (frame["state"], frame["map"], frame["save_scope"]) == ("hosting", start["map"], scope.id), frame
+    assert frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is True and frame["remote_clients"] == 0, frame
+    checkpoint = CampaignStore.read_existing(
+        engine.session_directory / "save",
+        verify_world=service.verify_travel_checkpoint,
+        verify_checkpoint=lambda data: native_host_save.verify_checkpoint(engine.profile, data),
+    )
+    first = checkpoint["world"]["native_host_save"]
+    assert checkpoint["revision"] == 1 and not checkpoint["characters"], checkpoint
+    assert first["map"] == start["map"] and first["slot"] != start["working_slot"], first
+    assert native_host_save.checkpoint_profile(engine.profile, checkpoint) == scope
+    catalogue = campaign_entries(engine.session_directory, engine.profile / "Saved")
+    selected = [entry for entry in catalogue if entry.name == NEW_CAMPAIGN]
+    assert len(selected) == 1 and selected[0].campaign_id == scope.id and selected[0].revision == 1, catalogue
+    runtime.write_json(shared / HOST_CREATOR_PRELINK, {
+        "pid": engine.pid, "scope": scope.id, "port": port, "session": host.control.generation,
+        "revision": checkpoint["revision"], "first_generation": first,
+        "catalogue_entry": selected[0].name, "verified_before_public_bind": True,
+    })
+
+
+async def observe_created_host(work, engine, host):
+    shared = workspace(work, "host")
+    prelink = runtime.read_json(shared / HOST_CREATOR_PRELINK)
+    assert prelink["session"] == host.control.generation and prelink["port"] == host.port
+    relay = await wait_for(lambda: host.relay, "the public listener for the newly created campaign")
+    await asyncio.to_thread(verify_loopback_socket, engine.pid, host.port)
+    final = await host.end_session(engine.bridge, relay)
+    checkpoint = CampaignStore.read_existing(engine.session_directory / "save",
+        verify_world=service.verify_travel_checkpoint)
+    assert checkpoint["revision"] == final["revision"] > prelink["revision"], final
+    last = checkpoint["world"]["native_host_save"]
+    native_host_save.verify_record(host.native_profile, last)
+    assert last["map"] == prelink["first_generation"]["map"], last
+    runtime.write_json(shared / HOST_CREATOR_END, {
+        "pid": engine.pid, "scope": host.native_profile.id, "session": host.control.generation,
+        "final_generation": last, "final_revision": final["revision"], "public_listener_verified": True,
+    })
+
+
 async def observe_host(work, engine, host, *, pause_exit=None):
     """Observe the real host worker without replacing admission or checkpoint handlers."""
     shared = workspace(work, "host")
     profile, campaign = engine.profile, engine.session_directory
+    if os.environ.get(STOCK_HOST_CREATOR_FLAG) == "1" and campaign == work / "campaigns" / NEW_CAMPAIGN:
+        await observe_created_host(work, engine, host)
+        return
     assert campaign == work / "campaigns" / CAMPAIGN
     assert engine.bridge.resident_host_native_status and engine.bridge.status_source == "memory"
     assert_private_saved_tree(profile)
@@ -320,7 +451,7 @@ async def observe_host(work, engine, host, *, pause_exit=None):
 
 
 async def run_host_plan(work, mailbox, saved, title_directory, host_plan):
-    """Submit the same typed Load Game selection used by the resident title."""
+    """Submit the typed Load Game and optional New Game selections on one host process."""
     shared = workspace(work, "host")
     pid = os.getpid()
     stage = "settings"
@@ -361,8 +492,38 @@ async def run_host_plan(work, mailbox, saved, title_directory, host_plan):
                 "pid": pid, "phase": label, "initial": initial, "returns": returned,
                 "capture_reopened_without_relaunch": len(returned) == 2, "stock_title_scope_clear": True,
             })
+
+        if os.environ.get(STOCK_HOST_CREATOR_FLAG) == "1":
+            stage = "creator_start"
+            before = fingerprint(title.profile, work / "campaigns" / CAMPAIGN)
+            selection = Selection("host", host_settings=(NEW_CAMPAIGN, "127.0.0.1", str(port)), stock_creator=True)
+            await host_plan.resolve_claim(selection).start()
+            stage = "creator_title_return"
+            sequence = await title_ready()
+            assert sequence > returned[-1]
+            assert not await asyncio.to_thread(owns_udp_port, pid, port)
+            start, prelink, final = (runtime.read_json(shared / path) for path in
+                                    (HOST_CREATOR_START, HOST_CREATOR_PRELINK, HOST_CREATOR_END))
+            assert start["pid"] == prelink["pid"] == final["pid"] == pid
+            assert start["scope"] == prelink["scope"] == final["scope"]
+            assert prelink["session"] == final["session"]
+            scope = native_host_save.SaveScope(title.profile, final["scope"])
+            after = fingerprint(title.profile, work / "campaigns" / CAMPAIGN)
+            assert all(after.get(path) == value for path, value in before.items())
+            new_saves = after.keys() - before.keys()
+            new_directory = native_host_save.directory(scope)
+            assert new_saves and all(Path(path).parent == new_directory for path in new_saves)
+            native_host_save.verify_record(scope, prelink["first_generation"])
+            native_host_save.verify_record(scope, final["final_generation"])
+            runtime.write_json(shared / HOST_CREATOR_RESULT, {
+                "verified": True, "pid": pid, "creator": start, "prelink": prelink, "final": final,
+                "title_after_reopen": returned[-1], "title_after_creation": sequence,
+                "stock_title_scope_clear": True, "listener_closed": True,
+                "previous_campaign_and_stock_saves_unchanged": True,
+            })
     except Exception as error:
-        runtime.write_json(shared / HOST_STARTUP_ERROR, {
+        failure = HOST_CREATOR_ERROR if stage.startswith("creator_") else HOST_STARTUP_ERROR
+        runtime.write_json(shared / failure, {
             "pid": pid, "stage": stage, "error_type": type(error).__name__,
             "message": str(error)[:1024],
             "traceback": traceback.format_exc(limit=8)[-4096:],
