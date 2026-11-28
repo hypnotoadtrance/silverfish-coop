@@ -1,7 +1,9 @@
 #include "guest_melee.hpp"
+#include "campaign_npc.hpp"
 #include "guest_item.hpp"
 #include "enemy_loot_registry.hpp"
 #include "guest_regen.hpp"
+#include "session_observation.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -343,6 +346,51 @@ namespace
         U::UObject* first{};
     };
 
+    std::optional<int> player_contact_id(U::UObject* pawn);
+    bool placed_destructible(U::UObject* candidate, U::UWorld* world);
+    bool placed_physics_prop(U::UObject* candidate, U::UWorld* world);
+
+    std::optional<TraceProof> local_pawn_contact(U::UObject* weapon, U::UObject* pawn, const SweepHit& hit,
+        const Vector& origin, const Vector& end, const Vector& direction, float width)
+    {
+        TraceCall query;
+        if (!query.bind(STR("/Script/Engine.KismetSystemLibrary:SphereTraceMultiForObjects"), 14)) return {};
+        auto* objects = parameter<U::FArrayProperty>(query.fn, STR("ObjectTypes"));
+        auto* kind = objects ? U::CastField<U::FByteProperty>(objects->GetInner()) : nullptr;
+        auto* radius = parameter<U::FFloatProperty>(query.fn, STR("Radius"));
+        auto* hits = parameter<U::FArrayProperty>(query.fn, STR("OutHits"));
+        auto* entry = hits ? U::CastField<U::FStructProperty>(hits->GetInner()) : nullptr;
+        if (!kind || kind->GetOffset_Internal() != 0 || !radius || !entry || entry->GetStruct().Get() != hit.type ||
+            !hits->HasAnyPropertyFlags(U::CPF_OutParm)) return {};
+
+        TraceBuffer arguments;
+        query.inputs(arguments, weapon, pawn, origin, end, false);
+        arguments.initialize(objects);
+        arguments.initialize(hits);
+        auto* data = arguments.values.data();
+        U::FScriptArrayHelper kinds(objects, objects->ContainerPtrToValuePtr<void>(data));
+        // Standard Pawn object query. Guest replicas do not have the listen
+        // host's melee channel response, which follows its friendly-fire rule.
+        kind->SetPropertyValue(kinds.GetRawPtr(kinds.AddValue()), 2);
+        radius->SetPropertyValueInContainer(data, width);
+        query.library->ProcessEvent(query.fn, data);
+        U::FScriptArrayHelper results(hits, hits->ContainerPtrToValuePtr<void>(data));
+        if (results.Num() < 1 || results.Num() > max_stock_sweep_contacts) return {};
+        for (int index = 0; index < results.Num(); ++index)
+        {
+            const auto* row = results.GetRawPtr(index);
+            auto* component = hit.component->GetPropertyValueInContainer(row).Get();
+            auto* player = live(component) ? component->GetOuterPrivate() : nullptr;
+            if (player == pawn || !player_contact_id(player) || object(player, STR("CapsuleComponent")) != component)
+                continue;
+            auto point = read_vector(hit.impact, row, impact_vector_path);
+            if (hit.penetrating->GetPropertyValueInContainer(row))
+                point = origin;
+            if (point) return TraceProof{origin, direction, *point, component};
+        }
+        return {};
+    }
+
     struct TraceDiagnostic
     {
         std::optional<Vector> origin, direction;
@@ -352,7 +400,8 @@ namespace
 
     std::optional<TraceProof> stock_trace(U::UObject* pipe, U::UObject* pawn, U::UObject* enemy,
                                           std::string_view* refusal = nullptr, TraceDiagnostic* diagnostic = nullptr,
-                                          double reach = sweep_range, float sweep_width = sweep_radius)
+                                          double reach = sweep_range, float sweep_width = sweep_radius,
+                                          bool local_contact = false)
     {
         const auto reject = [&](std::string_view reason) -> std::optional<TraceProof> {
             if (refusal) *refusal = reason;
@@ -417,23 +466,50 @@ namespace
             return reject("line_too_near");
 
         TraceBuffer area;
-        sphere.inputs(area, pipe, pawn, *origin, ahead(contact, *direction, -sweep_width), false);
+        const auto end = ahead(contact, *direction, -sweep_width);
+        const auto accept_local = [&](TraceProof proof) -> std::optional<TraceProof> {
+            if (refusal) *refusal = "ready";
+            if (diagnostic) diagnostic->reason = "ready";
+            return proof;
+        };
+        const auto find_local_player = [&]() -> std::optional<TraceProof> {
+            if (const auto player = local_pawn_contact(pipe, pawn, hit, *origin, end, *direction, sweep_width))
+                return accept_local(*player);
+            return reject("sphere_empty");
+        };
+        sphere.inputs(area, pipe, pawn, *origin, end, false);
         area.initialize(hits);
         data = area.values.data();
         radius->SetPropertyValueInContainer(data, sweep_width);
         channel->SetPropertyValueInContainer(data, 6);
         sphere.library->ProcessEvent(sphere.fn, data);
         U::FScriptArrayHelper contacted(hits, hits->ContainerPtrToValuePtr<void>(data));
-        if (contacted.Num() < 1) return reject("sphere_empty");
+        if (contacted.Num() < 1) return local_contact ? find_local_player() : reject("sphere_empty");
         // Several hit components can belong to the same stock NPC, especially with armor and weapons equipped.
         if (contacted.Num() > (enemy ? 16 : max_stock_sweep_contacts)) return reject("sphere_bounds");
         U::UObject* first{};
         Vector point{};
+        auto* world = local_contact ? static_cast<U::AActor*>(pawn)->GetWorld() : nullptr;
+        auto* npc = local_contact ? find<U::UClass>(npc_class) : nullptr;
         for (int index = 0; index < contacted.Num(); ++index)
         {
             const auto* row = contacted.GetRawPtr(index);
             if (diagnostic) diagnostic->component = hit.component->GetPropertyValueInContainer(row).Get();
             auto* component = hit.contact_component(row, reach);
+            if (local_contact)
+            {
+                const bool overlap = hit.penetrating->GetPropertyValueInContainer(row);
+                if (!component && overlap) component = hit.component->GetPropertyValueInContainer(row).Get();
+                auto* target = live(component) ? component->GetOuterPrivate() : nullptr;
+                if (live(target) && target != pawn && (player_contact_id(target) ||
+                    (npc && target->IsA(npc) && boolean(target, STR("Alive"), true)) || placed_destructible(target, world) ||
+                    (placed_physics_prop(target, world) && object(target, STR("PropMesh")) == component)))
+                {
+                    const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
+                    if (impact) return accept_local(TraceProof{*origin, *direction, *impact, component});
+                }
+                continue;
+            }
             if (!component) return reject("sphere_contact");
             auto* owner = component->GetOuterPrivate();
             if (!live(owner) || (enemy && owner != enemy)) return reject("sphere_other_actor");
@@ -446,6 +522,7 @@ namespace
                 point = *impact;
             }
         }
+        if (local_contact) return find_local_player();
         if (refusal) *refusal = "ready";
         if (diagnostic) diagnostic->reason = "ready";
         return TraceProof{*origin, *direction, point, first};
@@ -714,6 +791,8 @@ namespace
         bool breach{};
     };
 
+    constexpr std::string_view player_identity_prefix = "player:";
+
     struct GuestContactProbe
     {
         U::FWeakObjectPtr pawn, weapon;
@@ -737,8 +816,23 @@ namespace
         GuestMeleeContact result;
     };
     std::deque<LocalContact> local_contacts;
+    std::array<U::FWeakObjectPtr, 4> reported_seats;
     std::int64_t serial{};
     std::array callbacks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
+
+    void remember_reported_seat(U::UObject* pawn, U::UWorld* world)
+    {
+        const auto existing = std::ranges::find_if(reported_seats, [pawn](const auto& entry) {
+            return entry.Get() == pawn;
+        });
+        if (existing != reported_seats.end()) return;
+        const auto available = std::ranges::find_if(reported_seats, [world](const auto& entry) {
+            auto* pawn = entry.Get();
+            return !live(pawn) || static_cast<U::AActor*>(pawn)->GetWorld() != world ||
+                !object(pawn, STR("Controller"));
+        });
+        if (available != reported_seats.end()) *available = U::FWeakObjectPtr{pawn};
+    }
 
     bool owner_current(const Swing& expected, bool require_ready = true)
     {
@@ -794,6 +888,19 @@ namespace
             boolean(candidate, STR("BeingHeld"), false);
     }
 
+    std::optional<int> player_contact_id(U::UObject* pawn)
+    {
+        const auto* player = find<U::UClass>(player_class);
+        const auto* state_base = find<U::UClass>(STR("/Script/Engine.PlayerState"));
+        if (!live(pawn) || !player || pawn->GetClassPrivate() != player || !state_base) return {};
+        auto* state = object(pawn, STR("PlayerState"));
+        if (!live(state) || !state->IsA(state_base)) return {};
+        auto* field_id = field<U::FIntProperty>(state, STR("PlayerId"));
+        if (!field_id || field_id->GetArrayDim() != 1) return {};
+        const auto value = field_id->GetPropertyValueInContainer(state);
+        return value >= 0 ? std::optional{value} : std::nullopt;
+    }
+
     bool placed_destructible(U::UObject* candidate, U::UWorld* world)
     {
         auto* base = find<U::UClass>(destructible_class);
@@ -801,6 +908,42 @@ namespace
         auto* actor = static_cast<U::AActor*>(candidate);
         return actor->HasAnyFlags(U::RF_WasLoaded) && silverfish::native_zone::visible_actor_level(actor, world) &&
             boolean(actor, STR("bReplicates"), false) && boolean(actor, STR("bActorIsBeingDestroyed"), false);
+    }
+
+    bool placed_physics_prop(U::UObject* candidate, U::UWorld* world)
+    {
+        if (!physics_prop_target(candidate)) return false;
+        auto* actor = static_cast<U::AActor*>(candidate);
+        return actor->HasAnyFlags(U::RF_WasLoaded) &&
+            silverfish::campaign_npc::is_actor_in_visible_world(actor, world);
+    }
+
+    U::UObject* reported_melee_target(std::string_view identity, U::UWorld* world)
+    {
+        if (identity.starts_with(player_identity_prefix))
+        {
+            identity.remove_prefix(player_identity_prefix.size());
+            int id{};
+            const auto parsed = std::from_chars(identity.data(), identity.data() + identity.size(), id);
+            if (parsed.ec != std::errc{} || parsed.ptr != identity.data() + identity.size() || id < 0) return nullptr;
+            namespace session = silverfish::session_observation;
+            const auto roster = session::observe_host_roster(world, session::world_package(world));
+            if (!roster.roster) return nullptr;
+            U::UObject* match = player_contact_id(roster.roster->pawn) == id ? roster.roster->pawn : nullptr;
+            for (const auto& member : roster.roster->guests)
+            {
+                if (member.state != session::RosterMemberState::ready || player_contact_id(member.pawn) != id) continue;
+                if (match) return nullptr;
+                match = member.pawn;
+            }
+            return match;
+        }
+        if (auto* target = silverfish::native_guest_item::shared_npc_target(identity, world)) return target;
+        if (!identity.starts_with("/Game/") || !identity.contains(":PersistentLevel.")) return nullptr;
+        const auto path = RC::to_generic_string(identity);
+        auto* target = find<U::UObject>(path.c_str());
+        return live(target) && target->GetPathName() == path &&
+            (placed_destructible(target, world) || placed_physics_prop(target, world)) ? target : nullptr;
     }
 
     bool qualified_enemy(U::UObject* candidate, U::UWorld* world)
@@ -1181,14 +1324,16 @@ namespace
         const bool ordinary = swing.mode == SwingMode::ordinary;
         auto* world = static_cast<U::UWorld*>(swing.world.Get());
         auto* enemy = swing.damage.target.Get();
-        const bool same_passives = swing.passive_free && passives_unchanged(swing);
-        if (swing.reports_npc && !same_passives)
+        if (swing.reports_npc)
         {
+            // This is the observer's animation. Only the owning animation
+            // can select a target and emit a contact for this stroke.
             call.PreventOriginalFunctionCall();
             ++swing.qualified;
             swing.damage.fenced_miss = true;
             return;
         }
+        const bool same_passives = swing.passive_free && passives_unchanged(swing);
         if (!same_passives || (!ordinary && (!qualified_enemy(enemy, world) ||
                 !nonlethal_health(enemy_health(enemy)) ||
                 health(swing.canonical.Get()) != swing.host_health || health(swing.save.Get()) != swing.guest_health)))
@@ -1206,15 +1351,6 @@ namespace
         if (trace) swing.damage.contact_candidate = enemy;
         bool allowed = trace && (!ordinary || combat_target(enemy, world, true, swing.pawn.Get(),
                                                             &swing.damage.contact_status));
-        if (allowed && swing.reports_npc)
-        {
-            auto* npc = find<U::UClass>(npc_class);
-            if (npc && enemy->IsA(npc))
-            {
-                swing.damage.contact_status = "guest_reports_npc";
-                allowed = false;
-            }
-        }
         if (swing.fixture)
         {
             auto& staged = *swing.fixture;
@@ -1403,16 +1539,16 @@ namespace
         attack.animation = animation;
         attack.contact = frame.Node();
         auto selected = stock_attack(attack, frame.Locals()) ?
-            stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius) : std::nullopt;
+            stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius, local) : std::nullopt;
         std::string identity;
         std::optional<GuestMeleeContact> contact;
         if (selected)
         {
             auto* receiver = selected->first->GetOuterPrivate();
-            identity = silverfish::native_guest_item::shared_contact_identity(receiver);
+            if (const auto id = player_contact_id(receiver)) identity = std::format("player:{}", *id);
+            else identity = silverfish::native_guest_item::shared_contact_identity(receiver);
             if (identity.empty()) status = "contact_identity_unavailable";
-            auto* base = find<U::UClass>(npc_class);
-            if (local && !identity.empty() && base && receiver->IsA(base) && boolean(receiver, STR("Alive"), true))
+            if (local && !identity.empty())
                 contact = guest_stock_damage(pawn, weapon, frame, *selected, identity);
             // The reflected component is only valid in this call.
             selected->first = nullptr;
@@ -1726,7 +1862,7 @@ namespace
         const auto pawn_address = lua.get_integer();
         auto* slot = available_swing(pawn_address);
         if (!slot || slot->pending || slot == contact_in_progress ||
-            (slot->input.active && slot->status.starts_with("mutation_unverified_")) ||
+            (slot->input.active && !slot->reports_npc && slot->status.starts_with("mutation_unverified_")) ||
             (!ordinary && slot->serial && slot->pipe.Get() &&
                 reinterpret_cast<std::uintptr_t>(slot->pawn.Get()) == static_cast<std::uintptr_t>(pawn_address)))
             return proof(lua, false, "native_guest_melee_fixture_already_bound");
@@ -1794,8 +1930,15 @@ namespace
         candidate.contact = contact;
         candidate.hit = hit;
         candidate.graph = graph;
-        if (!owner_current(candidate) || !idle(candidate))
+        if (!owner_current(candidate))
             return proof(lua, false, "native_guest_melee_stock_pose_unqualified");
+        if (candidate.reports_npc)
+        {
+            if (!selected_melee_item(save, pipe->GetClassPrivate(), candidate.guid, nullptr))
+                return proof(lua, false, "native_guest_melee_guid_or_passives_unqualified");
+            remember_reported_seat(pawn, world);
+        }
+        if (!idle(candidate)) return proof(lua, false, "native_guest_melee_stock_pose_unqualified");
         if constexpr (ordinary && !input)
         {
             auto* combo_step = field<U::FIntProperty>(anim, STR("ComboStep"));
@@ -1808,12 +1951,13 @@ namespace
         if (!std::isfinite(candidate.host_health) || candidate.host_health <= 1.0 ||
             !std::isfinite(candidate.guest_health) || candidate.guest_health <= 1.0)
             return proof(lua, false, "native_guest_melee_stock_health_unqualified");
-        Passives passives;
-        candidate.passive_free = passives.canonical(game, candidate.cache) && passives.character(save) &&
-            selected_melee_item(save, pipe->GetClassPrivate(), candidate.guid, &passives);
-        if (!candidate.passive_free &&
-            (!candidate.reports_npc || !selected_melee_item(save, pipe->GetClassPrivate(), candidate.guid, nullptr)))
-            return proof(lua, false, "native_guest_melee_guid_or_passives_unqualified");
+        if (!candidate.reports_npc)
+        {
+            Passives passives;
+            candidate.passive_free = passives.canonical(game, candidate.cache) && passives.character(save) &&
+                selected_melee_item(save, pipe->GetClassPrivate(), candidate.guid, &passives);
+            if (!candidate.passive_free) return proof(lua, false, "native_guest_melee_guid_or_passives_unqualified");
+        }
         if constexpr (damage)
         {
             auto* enemy = ordinary ? nullptr : placed_enemy(world);
@@ -2014,12 +2158,72 @@ namespace
         return 0;
     }
 
+    bool make_reported_melee_hit(U::UObject* target, U::UObject* component, const Vector& point,
+        const Vector& heading, U::FStructProperty* result, void* destination)
+    {
+        auto* statics = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        auto* call = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:MakeHitResult"));
+        auto* actor = parameter<U::FObjectProperty>(call, STR("HitActor"));
+        auto* primitive = parameter<U::FObjectProperty>(call, STR("HitComponent"));
+        auto* blocking = parameter<U::FBoolProperty>(call, STR("bBlockingHit"));
+        auto* time = parameter<U::FFloatProperty>(call, STR("Time"));
+        auto* returned = parameter<U::FStructProperty>(call, STR("ReturnValue"));
+        const std::array points{parameter<U::FStructProperty>(call, STR("Location")),
+            parameter<U::FStructProperty>(call, STR("ImpactPoint"))};
+        const std::array normals{parameter<U::FStructProperty>(call, STR("Normal")),
+            parameter<U::FStructProperty>(call, STR("ImpactNormal"))};
+        const SweepHit fields;
+        if (!statics || !call || call->GetOuterPrivate() != statics->GetClassPrivate() ||
+            !call->HasAnyFunctionFlags(U::FUNC_Native) || call->GetNumParms() != 19 ||
+            call->GetParmsSize() > sizeof(TraceBuffer::values) || !actor || !primitive || !blocking || !time || !returned ||
+            call->GetReturnProperty() != returned || !fields.bound() || returned->GetStruct().Get() != fields.type ||
+            result->GetStruct().Get() != fields.type ||
+            !std::ranges::all_of(points, [](auto* prop) { return vector_field(prop); }) ||
+            !std::ranges::all_of(normals, [](auto* prop) { return vector_field(prop); })) return false;
+
+        TraceBuffer arguments;
+        arguments.initialize(returned);
+        auto* data = arguments.values.data();
+        actor->SetObjectPropertyValue(actor->ContainerPtrToValuePtr<void>(data), target);
+        primitive->SetObjectPropertyValue(primitive->ContainerPtrToValuePtr<void>(data), component);
+        blocking->SetPropertyValueInContainer(data, true);
+        time->SetPropertyValueInContainer(data, 1.0f);
+        const Vector normal{-heading[0], -heading[1], -heading[2]};
+        for (auto* property : points) std::memcpy(property->ContainerPtrToValuePtr<void>(data), point.data(), sizeof(Vector));
+        for (auto* property : normals) std::memcpy(property->ContainerPtrToValuePtr<void>(data), normal.data(), sizeof(Vector));
+        statics->ProcessEvent(call, data);
+        const auto* hit = returned->ContainerPtrToValuePtr<void>(data);
+        if (!fields.blocking->GetPropertyValueInContainer(hit) ||
+            fields.component->GetPropertyValueInContainer(hit).Get() != component) return false;
+        result->CopyCompleteValue(destination, hit);
+        return true;
+    }
+
     bool copy_reported_melee_hit(U::UObject* target, const GuestMeleeContact& report,
-                                U::FStructProperty* result, void* destination)
+        U::FStructProperty* result, void* destination, bool replay_point, U::UObject* expected_component)
     {
         auto* component_type = find<U::UClass>(STR("/Script/Engine.PrimitiveComponent"));
         const auto center = enemy_origin(target);
         if (!component_type || !center) return false;
+        const auto components = static_cast<U::AActor*>(target)->K2_GetComponentsByClass(component_type);
+        if (components.Num() <= 0 || components.Num() > 128) return false;
+        const auto name = RC::to_generic_string(report.component);
+        U::UObject* component{};
+        for (int i = 0; i < components.Num(); ++i)
+        {
+            auto* candidate = components[i];
+            if (!live(candidate) || candidate->GetOuterPrivate() != target || candidate->GetFName().ToString() != name) continue;
+            if (component) return false;
+            component = candidate;
+        }
+        if (!component || (expected_component && component != expected_component)) return false;
+
+        const Vector contact{(*center)[0] + report.offset[0], (*center)[1] + report.offset[1],
+            (*center)[2] + report.offset[2]};
+        if (replay_point)
+            return make_reported_melee_hit(target, component, contact, report.direction, result, destination);
+
+        // NPC damage resolves armor and bone from the reported component.
         auto* trace = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:K2_LineTraceComponent"));
         auto* start = parameter<U::FStructProperty>(trace, STR("TraceStart"));
         auto* end = parameter<U::FStructProperty>(trace, STR("TraceEnd"));
@@ -2033,23 +2237,6 @@ namespace
             !hit->HasAnyPropertyFlags(U::CPF_OutParm) || hit->GetStruct().Get() != fields.type ||
             result->GetStruct().Get() != fields.type || !complex || !found || trace->GetReturnProperty() != found)
             return false;
-        const auto components = static_cast<U::AActor*>(target)->K2_GetComponentsByClass(component_type);
-        if (components.Num() <= 0 || components.Num() > 128) return false;
-        const auto name = RC::to_generic_string(report.component);
-        U::UObject* component{};
-        for (int i = 0; i < components.Num(); ++i)
-        {
-            auto* candidate = components[i];
-            if (!live(candidate) || candidate->GetOuterPrivate() != target || candidate->GetFName().ToString() != name) continue;
-            if (component) return false;
-            component = candidate;
-        }
-        if (!component) return false;
-
-        // Keep the same stock component for damage and resistance selection. A
-        // second trace against only that component rebuilds the local HitResult.
-        const Vector contact{(*center)[0] + report.offset[0], (*center)[1] + report.offset[1],
-            (*center)[2] + report.offset[2]};
         const auto component_center = component_vector(component, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         for (const auto& anchor : {std::optional{contact}, component_center})
         {
@@ -2073,6 +2260,82 @@ namespace
             }
         }
         return false;
+    }
+
+    void reported_prop_impulse(U::UObject* target, const void* hit, const Vector& force)
+    {
+        const SweepHit fields;
+        auto* component = fields.bound() ? fields.component->GetPropertyValueInContainer(hit).Get() : nullptr;
+        if (!live(component) || component->GetOuterPrivate() != target || object(target, STR("PropMesh")) != component)
+            return;
+        const auto position = read_vector(fields.impact, hit, impact_vector_path);
+        auto* call = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:AddImpulseAtLocation"));
+        auto* impulse = parameter<U::FStructProperty>(call, STR("Impulse"));
+        auto* location = parameter<U::FStructProperty>(call, STR("Location"));
+        auto* bone = parameter<U::FNameProperty>(call, STR("BoneName"));
+        if (!position || !call || !call->HasAnyFunctionFlags(U::FUNC_Native) || call->GetNumParms() != 3 ||
+            call->GetReturnProperty() || call->GetParmsSize() > sizeof(TraceBuffer::values) ||
+            !vector_field(impulse) || !vector_field(location) || !bone) return;
+        TraceBuffer arguments;
+        auto* data = arguments.values.data();
+        std::memcpy(impulse->ContainerPtrToValuePtr<void>(data), force.data(), sizeof(Vector));
+        std::memcpy(location->ContainerPtrToValuePtr<void>(data), position->data(), sizeof(Vector));
+        bone->SetPropertyValueInContainer(data, U::FName{});
+        component->ProcessEvent(call, data);
+    }
+
+    void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact)
+    {
+        auto* weapon = object(pawn, STR("EquipedItem"));
+        auto* type = find<U::UScriptStruct>(attack_path);
+        auto* attacks = field<U::FArrayProperty>(weapon, STR("ComboAttacks"));
+        auto* rows = attacks ? U::CastField<U::FStructProperty>(attacks->GetInner()) : nullptr;
+        auto* charge = field<U::FStructProperty>(weapon, STR("ChargedAttack"));
+        auto* knockback = field<U::FDoubleProperty>(type, knockback_name);
+        auto* breach = field<U::FBoolProperty>(type, breach_name);
+        if (!silverfish::native_guest_melee::ordinary_weapon(weapon) || object(weapon, STR("User")) != pawn ||
+            !type || !rows || rows->GetStruct().Get() != type || !knockback || !breach) return;
+        const auto matches = [&](const void* attack) {
+            return attack && knockback->GetPropertyValueInContainer(attack) == report.knockback &&
+                breach->GetPropertyValueInContainer(attack) == report.breach;
+        };
+        U::FScriptArrayHelper authored(attacks, attacks->ContainerPtrToValuePtr<void>(weapon));
+        if (authored.Num() < 1 || authored.Num() > 16) return;
+        const void* selected = nullptr;
+        for (int index = 0; index < authored.Num() && !selected; ++index)
+            if (const auto* row = authored.GetRawPtr(index); matches(row)) selected = row;
+        if (!selected && charge && charge->GetStruct().Get() == type)
+        {
+            const auto* row = charge->ContainerPtrToValuePtr<void>(weapon);
+            if (matches(row)) selected = row;
+        }
+        if (!selected) return;
+
+        auto* library = find<U::UObject>(effects_default);
+        auto* call = find<U::UFunction>(STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C:MeleeHitFX"));
+        auto* attack = parameter<U::FStructProperty>(call, STR("Attack"));
+        auto* result = parameter<U::FStructProperty>(call, STR("Hit"));
+        auto* force = parameter<U::FDoubleProperty>(call, STR("Knockback"));
+        auto* effects = parameter<U::FBoolProperty>(call, STR("SpecialEffects"));
+        auto* instigator = parameter<U::FObjectProperty>(call, STR("Instigator"));
+        auto* context = parameter<U::FObjectProperty>(call, STR("__WorldContext"));
+        if (!library || !call || call->GetOuterPrivate() != library->GetClassPrivate() ||
+            call->GetNumParms() != 6 || call->GetReturnProperty() || call->GetParmsSize() > sizeof(TraceBuffer::values) ||
+            !attack || attack->GetStruct().Get() != type || !result || result->GetStruct().Get() != hit->GetStruct().Get() ||
+            !force || !effects || !instigator || !context) return;
+        TraceBuffer arguments;
+        arguments.initialize(attack);
+        arguments.initialize(result);
+        auto* data = arguments.values.data();
+        attack->CopyCompleteValue(attack->ContainerPtrToValuePtr<void>(data), selected);
+        result->CopyCompleteValue(result->ContainerPtrToValuePtr<void>(data), impact);
+        force->SetPropertyValueInContainer(data, report.knockback);
+        // The stock graph publishes the normal material and impact cues. Its
+        // FireStarter branch reads the shared GameInstance, so keep it off here.
+        effects->SetPropertyValueInContainer(data, false);
+        instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(data), pawn);
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), weapon);
+        library->ProcessEvent(call, data);
     }
 
     int apply_reported_melee(const Lua& lua)
@@ -2104,8 +2367,10 @@ namespace
         report.breach = breach == 1;
         for (auto& value : report.damage) if (!read(value, 100000.0)) return reply("reported_contact_damage");
 
-        auto* bound = swing_for_pawn(pawn_address);
-        auto* pawn = bound ? bound->pawn.Get() : nullptr;
+        const auto reported = std::ranges::find_if(reported_seats, [pawn_address](const auto& entry) {
+            return reinterpret_cast<std::uintptr_t>(entry.Get()) == static_cast<std::uintptr_t>(pawn_address);
+        });
+        auto* pawn = reported != reported_seats.end() ? reported->Get() : nullptr;
         if (!live(pawn)) return reply("reported_contact_guest");
         auto* save = object(pawn, STR("Save"));
         auto* game = object(pawn, STR("As Game Instance FP"));
@@ -2113,11 +2378,17 @@ namespace
         if (reinterpret_cast<std::uintptr_t>(save) != static_cast<std::uintptr_t>(save_address) ||
             !silverfish::native_guest_regen::qualifies_detached_guest(pawn, save, object(game, STR("SaveSlot_Ref"))) ||
             !silverfish::native_guest_melee::ordinary_world(world)) return reply("reported_contact_guest");
-        auto* target = silverfish::native_guest_item::shared_npc_target(report.identity, world);
-        auto* base = find<U::UClass>(npc_class);
-        if (!base || !target || !target->IsA(base) || !combat_target(target, world, true, pawn))
+        auto* target = reported_melee_target(report.identity, world);
+        std::string_view refusal = "reported_contact_target";
+        if (!target || !combat_target(target, world, true, pawn, &refusal))
+        {
+            if (refusal == "friendly_fire_unavailable") return reply("reported_contact_friendly_fire_disabled");
             return reply("reported_contact_target");
-        auto* call = combat_damage(target, false, false);
+        }
+        const bool player = report.identity.starts_with(player_identity_prefix);
+        const bool destructible = !player && placed_destructible(target, world);
+        const bool prop = !player && !destructible && placed_physics_prop(target, world);
+        auto* call = combat_damage(target, destructible, prop, player);
         auto* damage = parameter<U::FStructProperty>(call, STR("Damage"));
         auto* hit = parameter<U::FStructProperty>(call, STR("Hit"));
         auto* force = parameter<U::FStructProperty>(call, STR("ImpactForce"));
@@ -2135,7 +2406,10 @@ namespace
         args.initialize(damage);
         args.initialize(hit);
         auto* storage = args.values.data();
-        if (!copy_reported_melee_hit(target, report, hit, hit->ContainerPtrToValuePtr<void>(storage)))
+        auto* expected_component = prop ? object(target, STR("PropMesh")) : nullptr;
+        auto* impact = hit->ContainerPtrToValuePtr<void>(storage);
+        if ((prop && !live(expected_component)) ||
+            !copy_reported_melee_hit(target, report, hit, impact, prop || player || destructible, expected_component))
             return reply("reported_contact_component");
         auto* channels = damage->ContainerPtrToValuePtr<void>(storage);
         for (std::size_t i = 0; i < report.damage.size(); ++i)
@@ -2146,13 +2420,18 @@ namespace
         instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(storage), pawn);
         breacher->SetPropertyValueInContainer(storage, report.breach);
         const U::FWeakObjectPtr lifetime{target};
-        const auto before = enemy_health(target);
+        const auto before = target_health(target, player);
+        reported_melee_effect(pawn, report, hit, impact);
+        if (lifetime.Get() != target) return reply("reported_contact_target");
         target->ProcessEvent(call, storage);
         auto* remaining = lifetime.Get();
+        if (prop && live(remaining)) reported_prop_impulse(remaining, impact, impulse);
+        const auto after = live(remaining) ? std::max(0.0, target_health(remaining, player)) : 0.0;
         lua.set_string("reported_contact_applied");
         lua.set_number(before);
-        lua.set_number(live(remaining) ? enemy_health(remaining) : 0.0);
-        lua.set_number(total->GetPropertyValueInContainer(storage));
+        lua.set_number(after);
+        lua.set_number(player || destructible || prop ? std::max(0.0, before - after) :
+            total->GetPropertyValueInContainer(storage));
         lua.set_bool(lethal->GetPropertyValueInContainer(storage));
         return 5;
     }
@@ -2319,5 +2598,6 @@ void silverfish::native_guest_melee::uninstall_hooks()
     local_contact_pawn = U::FWeakObjectPtr{};
     local_contact_weapon = U::FWeakObjectPtr{};
     local_contacts.clear();
+    reported_seats = {};
     fenced_pipes.clear();
 }

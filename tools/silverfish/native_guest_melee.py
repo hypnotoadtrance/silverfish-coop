@@ -94,6 +94,8 @@ def input_record(raw: bytes):
 def contact_identity(value):
     if re.fullmatch(r"npc:[1-9][0-9]{0,4}", value) and int(value[4:]) <= 65535:
         return True
+    if re.fullmatch(r"player:(?:0|[1-9][0-9]{0,9})", value) and int(value[7:]) <= 2147483647:
+        return True
     # A streamed actor can belong to a different level package in the same
     # visit. Native resolution verifies the actor's live world and level.
     return len(value) <= 256 and re.fullmatch(r"/[\w]+/[\w./]+:PersistentLevel\.[\w]+", value, re.ASCII) is not None
@@ -282,11 +284,13 @@ class AuthorityInput:
         self.host.native_checkpoint_unsafe = self.host.stopping = True
         raise RuntimeError(reason)
 
-    def _proof(self, snapshot, scope=None):
+    def _proof(self, snapshot, scope=None, *, presentation_only=False):
         frame = (snapshot.get(INPUTS_KEY, {}).get(str(scope.frame["serial"])) if scope else None)
         if frame is None:
             frame = snapshot.get(INPUT_KEY, {})
         if (scope is None or scope.observes(frame)) and frame.get("status", "").startswith(DIRTY):
+            if presentation_only or scope and scope.reports_npc:
+                return frame
             self._fail(frame["status"])
         if scope is not None and scope.observes(frame):
             if any(frame[key] < scope.frame[key] for key in ("presses", "releases", "contacts", "hits", "charged", "combo")):
@@ -307,6 +311,10 @@ class AuthorityInput:
             else:
                 frame = self._proof(host.last_game, scope)
             if scope.observes(frame):
+                if scope.reports_npc and frame["status"].startswith(DIRTY):
+                    host.control.event("native_guest_melee_presentation_unavailable", character_id=character, **frame)
+                    self.scopes.pop(character)
+                    continue
                 if frame["presses"] == frame["releases"]:
                     scope.held = None
                 if frame["status"] in TERMINAL:
@@ -351,6 +359,14 @@ class AuthorityInput:
                 raise party.RuleError("native_guest_melee_save_retention_unavailable")
         elif not scope or scope.held != stroke:
             raise party.RuleError("native_guest_melee_exact_edge_required")
+        if reports_npc:
+            # The authenticated owner can supply contacts even while its observer
+            # animation refuses an edge. Only the stock client notify selects hits.
+            now = time.monotonic()
+            self.report_scopes = {key: until for key, until in self.report_scopes.items() if until > now and key[1] == epoch}
+            self.report_scopes[(character, epoch, pawn, guid)] = now + 12
+            if len(self.report_scopes) > 64:
+                self.report_scopes.pop(next(iter(self.report_scopes)))
         prior_presses, prior_releases = (scope.frame["presses"], scope.frame["releases"]) if scope else (0, 0)
         if scope:
             command = INPUT + "-edge", str(scope.frame["serial"]), edge
@@ -364,10 +380,19 @@ class AuthorityInput:
         except RuntimeError as error:
             if isinstance(error, LocalCommandNotSubmitted) or str(error).startswith("native_guest_melee_"):
                 raise party.RuleError(str(error)) from error
+            if reports_npc:
+                self.scopes.pop(character, None)
+                raise party.RuleError("native_guest_melee_presentation_unavailable") from error
             self._fail(str(error))
         except (OSError, ValueError, TimeoutError) as error:
+            if reports_npc:
+                self.scopes.pop(character, None)
+                raise party.RuleError("native_guest_melee_presentation_unavailable") from error
             self._fail(str(error))
-        frame = self._proof(snapshot, scope)
+        frame = self._proof(snapshot, scope, presentation_only=reports_npc)
+        if reports_npc and frame.get("status", "").startswith(DIRTY):
+            self.scopes.pop(character, None)
+            raise party.RuleError("native_guest_melee_presentation_unavailable")
         if (snapshot.get("state"), snapshot.get("map"), frame.get("map"), frame.get("pawn"), frame.get("guid")) != (
                 "hosting", area, area, pawn, guid) or (scope is not None and not scope.observes(frame)):
             self._fail("The stock melee edge did not report its exact owner")
@@ -376,12 +401,6 @@ class AuthorityInput:
             self._fail("The stock melee input did not execute the exact edge")
         if scope is None:
             scope = self.scopes[character] = InputScope(character, epoch, area, pawn, guid, frame, reports_npc=reports_npc)
-        if reports_npc:
-            now = time.monotonic()
-            self.report_scopes = {key: until for key, until in self.report_scopes.items() if until > now and key[1] == epoch}
-            self.report_scopes[(character, epoch, pawn, guid)] = now + 12
-            if len(self.report_scopes) > 64:
-                self.report_scopes.pop(next(iter(self.report_scopes)))
         scope.held = stroke if edge == "press" else None
         result = {INPUT_KEY: frame}
         if snapshot.get(REPLY_RECOVERED):

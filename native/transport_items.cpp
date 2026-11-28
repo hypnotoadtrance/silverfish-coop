@@ -30,6 +30,7 @@
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
@@ -64,6 +65,8 @@ namespace
     constexpr auto item_path = STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct");
     constexpr auto consumable_path = STR("/Game/Classes/Items/Consumable_Master_BP.Consumable_Master_BP_C");
     constexpr auto health_item_path = STR("/Game/Classes/Items/HealthItem_Master_BP.HealthItem_Master_BP_C");
+    constexpr auto blueprint_item_path = STR("/Game/Classes/Items/Item_BluePrint_Master.Item_BluePrint_Master_C");
+    constexpr auto blueprint_widget_path = STR("/Game/Classes/GUI/BluePrint_Widget.BluePrint_Widget_C");
     constexpr auto save_path = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
     constexpr auto instance_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
     constexpr auto guid_path = STR("/Script/CoreUObject.Guid");
@@ -1271,6 +1274,7 @@ namespace
     }
 
     [[nodiscard]] Unreal::UFunction* stock_no_args(Unreal::UObject* object, const Unreal::FName& name);
+    std::optional<bool> stock_use_is_quest_objective(Unreal::UObject* save, Unreal::FMapProperty* map, Unreal::UClass* item);
 
     [[nodiscard]] std::optional<int> drop_equipment_index(Unreal::UObject* manager, Unreal::UObject* slot)
     {
@@ -2344,6 +2348,111 @@ namespace
         return item_class;
     }
 
+    bool stock_blueprint_recipe(Unreal::UObject* widget_defaults, int index)
+    {
+        auto* handle = field<Unreal::FStructProperty>(widget_defaults, STR("CraftingRecipie"));
+        auto* schema = handle ? handle->GetStruct().Get() : nullptr;
+        if (!schema || schema->GetPathName() != STR("/Script/Engine.DataTableRowHandle") || index < 0) return false;
+        auto* table_field = field<Unreal::FObjectProperty>(schema, STR("DataTable"));
+        auto* row_name = field<Unreal::FNameProperty>(schema, STR("RowName"));
+        const auto* reference = handle->ContainerPtrToValuePtr<void>(widget_defaults);
+        auto* table_object = object_value(table_field, reference);
+        if (!row_name || !live(table_object) || !exact_class(table_object, STR("/Script/Engine.DataTable"))) return false;
+        auto* table = static_cast<Unreal::UDataTable*>(table_object);
+        auto* row_type = table->GetRowStruct().Get();
+        if (!row_type || row_type->GetPathName() != STR("/Game/Classes/Libraries/Structs/Trade_Inventory_Struct.Trade_Inventory_Struct"))
+            return false;
+        const auto* row = table->FindRowUnchecked(row_name->GetPropertyValueInContainer(reference));
+        auto* offers = field<Unreal::FArrayProperty>(row_type, STR("TradeOffers_6_AAB7177E4D8899D984DE8F8674A7990F"));
+        return row && offers && index < Unreal::FScriptArrayHelper(offers, offers->ContainerPtrToValuePtr<void>(row)).Num();
+    }
+
+    bool read_guest_blueprint(Unreal::UObject* manager, Unreal::UObject* save, Unreal::UObject* item_class, bool cursor,
+                              Iteration& iteration)
+    {
+        using Unreal::UObjectGlobals::StaticFindObject;
+        auto* type = Unreal::Cast<Unreal::UClass>(item_class);
+        auto* base = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_item_path);
+        if (!type || !base || !type->IsChildOf(base) || Clock::now() >= host_drop_scope.expires) return false;
+        auto* use = base->GetFunctionByNameInChain(entries->use_primary);
+        auto* begin = base->GetFunctionByNameInChain(entries->begin_play);
+        if (!use || !begin || use->GetOuterPrivate() != base || begin->GetOuterPrivate() != base ||
+            type->GetFunctionByNameInChain(entries->use_primary) != use ||
+            type->GetFunctionByNameInChain(entries->begin_play) != begin ||
+            stock_use_is_quest_objective(save, field<Unreal::FMapProperty>(save, STR("ActiveQuests")), type) != false)
+            return false;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* category = field<Unreal::FByteProperty>(defaults, STR("ItemType"));
+        auto* stacks = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
+        auto* recipe = field<Unreal::FIntProperty>(defaults, STR("Crafting Index"));
+        auto* title = field<Unreal::FTextProperty>(defaults, STR("Title"));
+        auto* notes = field<Unreal::FTextProperty>(defaults, STR("Notes"));
+        auto* widget = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_widget_path);
+        auto* pawn = scope.pawn.Get();
+        auto* dead = field<Unreal::FBoolProperty>(pawn, STR("Dead"));
+        auto* submerged = field<Unreal::FBoolProperty>(pawn, STR("HeadUnderWater"));
+        if (!category || category->GetPropertyValueInContainer(defaults) != 9 || !stacks ||
+            stacks->GetPropertyValueInContainer(defaults) || !recipe || !title || !notes || !widget ||
+            !dead || dead->GetPropertyValueInContainer(pawn) || !submerged || submerged->GetPropertyValueInContainer(pawn))
+            return false;
+        const int index = recipe->GetPropertyValueInContainer(defaults);
+        if (!stock_blueprint_recipe(widget->GetClassDefaultObject().Get(), index)) return false;
+
+        auto* controller = scope.controller.Get();
+        auto* library = StaticFindObject<Unreal::UObject*>(nullptr, nullptr, STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
+        auto* create = StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
+        const auto menu_name = Unreal::FName{STR("AddMenu")};
+        auto* add = controller ? controller->GetFunctionByNameInChain(menu_name) : nullptr;
+        auto* close = cursor ? nullptr : stock_no_args(manager, Unreal::FName{STR("CloseContextMenu")});
+        struct CreateArgs { Unreal::UObject* world; Unreal::UClass* type; Unreal::UObject* controller; Unreal::UObject* result{}; };
+        const auto param = [](auto* property, std::size_t offset) {
+            return property && property->GetOffset_Internal() == offset && property->HasAnyPropertyFlags(Unreal::CPF_Parm) &&
+                !property->HasAnyPropertyFlags(Unreal::CPF_OutParm | Unreal::CPF_ReturnParm);
+        };
+        auto* output = field<Unreal::FObjectProperty>(create, STR("ReturnValue"));
+        if (!library || !create || create->GetOuterPrivate() != library->GetClassPrivate() ||
+            !create->HasAllFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Static) ||
+            create->GetNumParms() != 4 || create->GetParmsSize() != sizeof(CreateArgs) ||
+            !param(field<Unreal::FObjectProperty>(create, STR("WorldContextObject")), offsetof(CreateArgs, world)) ||
+            !param(field<Unreal::FClassProperty>(create, STR("WidgetType")), offsetof(CreateArgs, type)) ||
+            !param(field<Unreal::FObjectProperty>(create, STR("OwningPlayer")), offsetof(CreateArgs, controller)) ||
+            !output || output != create->GetReturnProperty() || output->GetOffset_Internal() != offsetof(CreateArgs, result) ||
+            !add || add->GetOuterPrivate() != controller->GetClassPrivate() || add->GetNumParms() != 1 ||
+            add->GetParmsSize() != sizeof(Unreal::UObject*) || add->GetReturnProperty() ||
+            add->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            !param(field<Unreal::FObjectProperty>(add, STR("Menu")), 0) || (!cursor && !close)) return false;
+
+        // Stock blueprints only display a recipe and return the backpack row.
+        // Open that stock page without spawning a transient item or taking its card.
+        if (!iteration.OriginalFunctionCallPrevented()) iteration.PreventOriginalFunctionCall();
+        if (!iteration.OriginalFunctionCallPrevented()) return true;
+        const Unreal::FWeakObjectPtr inventory_manager{manager};
+        CreateArgs args{scope.world.Get(), widget, controller};
+        library->ProcessEvent(create, &args);
+        if (!live(args.result) || args.result->GetClassPrivate() != widget || !same_widget_player(args.result) ||
+            inventory_manager.Get() != manager) return false;
+        const Unreal::FWeakObjectPtr page{args.result};
+        auto* page_index = field<Unreal::FIntProperty>(args.result, STR("CraftingIndex"));
+        auto* page_title = field<Unreal::FTextProperty>(args.result, STR("Title"));
+        auto* page_text = field<Unreal::FTextProperty>(args.result, STR("Page_Text"));
+        if (!page_index || !page_title || !page_text) return false;
+        page_index->SetPropertyValueInContainer(args.result, index);
+        page_title->CopyCompleteValue(page_title->ContainerPtrToValuePtr<void>(args.result), title->ContainerPtrToValuePtr<void>(defaults));
+        page_text->CopyCompleteValue(page_text->ContainerPtrToValuePtr<void>(args.result), notes->ContainerPtrToValuePtr<void>(defaults));
+        if (cursor)
+        {
+            guest_use_cursor = {};
+            clear_stash_cursor(manager);
+        }
+        else manager->ProcessEvent(close, nullptr);
+        if (page.Get() != args.result || inventory_manager.Get() != manager || scope.controller.Get() != controller ||
+            canonical_host_save() != save || !qualified_drop_seat(false)) return true;
+        auto* screen = object_field(manager, STR("ParentScreen"));
+        if (exact_drop_screen(manager, screen, object_field(screen, STR("BackpackPanel"))))
+            controller->ProcessEvent(add, &args.result);
+        return true;
+    }
+
     void queue_guest_stack_merge(Unreal::UObject* manager, Unreal::UObject* screen, Unreal::UObject* panel,
                                  Unreal::UObject* save, const ItemView& held, Unreal::UFunction* function,
                                  const void* parameters, Clock::time_point now)
@@ -2513,6 +2622,8 @@ namespace
             : (target_slot && *target_slot < 8 ? target_slot : std::nullopt);
         const auto action = destination ? std::string_view{"equip"}
             : item_class && matches_player && !worn ? stock_backpack_use(item_class) : std::string_view{};
+        if (action.empty() && !worn && matches_player && guid == guest_use_cursor.held && guest_use_cursor.source.Get() == panel &&
+            read_guest_blueprint(manager, save, item_class, true, iteration)) return true;
         if (action == missing_contact_use && guid == guest_use_cursor.held &&
             show_missing_contact_confirmation(manager, save, item, Unreal::Cast<Unreal::UClass>(item_class), guid, true))
         {
@@ -2736,6 +2847,21 @@ namespace
                 {
                     intercept_backpack_action(iteration, context, function, true, use);
                     return;
+                }
+                if (item_class && guarded_inventory())
+                {
+                    auto* menu = object_field(context, STR("ItemContextMenu"));
+                    auto* card = object_field(menu, STR("Item Card"));
+                    auto* screen = object_field(context, STR("ParentScreen"));
+                    auto* panel = object_field(screen, STR("BackpackPanel"));
+                    Guid guid{};
+                    auto* save = canonical_host_save();
+                    if (exact_class(menu, context_menu_path) && same_widget_player(menu) &&
+                        object_field(menu, STR("ItemManager")) == context && same_widget_player(card) &&
+                        object_field(card, STR("ItemManager")) == context && candidate.panel == panel &&
+                        array_has_widget(panel, STR("Cards"), card, false) &&
+                        exact_guest_cursor_item(save, candidate, guid) == item_class &&
+                        read_guest_blueprint(context, save, item_class, false, iteration)) return;
                 }
             }
             entry = name == entries->action_use ? "action_use" : name == entries->quick_move ? "quick_move" :

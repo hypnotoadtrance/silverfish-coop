@@ -21,7 +21,10 @@ async def action(host, bridge, actor: str, verb: str, target: str | None) -> dic
         area, _, _ = native_board_contract.scope(host, actor, board)
         jammer_board = (board == native_flood_jammer.OBSERVATORY_BOUNTY_BOARD
                         and target in native_flood_jammer.OBSERVATORY_BOUNTIES)
-        if target in AUTHORED_BOARD_ACTIONS and board != native_computer_board.BOARDS.get(area) and not jammer_board:
+        collection = native_computer_board.CONTRACTS.get(target)
+        outside_collection_scope = collection is not None and area not in collection.board_maps
+        if (target in AUTHORED_BOARD_ACTIONS and not jammer_board
+                and (board != native_computer_board.BOARDS.get(area) or outside_collection_scope)):
             if verb == "native-quest-start":
                 return await native_board_contract.perform(host, bridge, actor, "start", target, board=board, visit=visit)
             raise party.RuleError("native_board_contract_requires_authored_board")

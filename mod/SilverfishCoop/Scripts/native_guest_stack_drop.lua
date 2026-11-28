@@ -104,6 +104,12 @@ local function clone_save(save)
     end
 end
 
+local function refresh_host_traits(pawn, save, class, equipped)
+    if type(SilverfishRefreshNativeHostDropTraits) == "function" then
+        SilverfishRefreshNativeHostDropTraits(pawn:GetAddress(), save:GetAddress(), class, equipped)
+    end
+end
+
 local function debit_pending(state, phase, pawn, save, frozen, slot, guid, count, class, kept, kept_count, equipment_slot, ammo)
     local instance = host_save.canonical_host(state, phase)
     if not valid(instance) then error("native_guest_stack_drop_exact_host_unavailable", 0) end
@@ -136,7 +142,10 @@ local function debit_pending(state, phase, pawn, save, frozen, slot, guid, count
         end
         local applied, status, actual_slot, actual_class, actual_ammo = debit(table.unpack(arguments))
         if applied == true and status == "debited" and actual_slot == equipment_slot and actual_class == class
-            and (not quick or actual_ammo == ammo) then return end
+            and (not quick or actual_ammo == ammo) then
+            refresh_host_traits(pawn, save, class, true)
+            return
+        end
         if applied == false and type(status) == "string"
             and (status:match("^native_guest_armor_") or status:match("^native_inventory_unequip_refused_")) then
             escrow.release_escrow(slot)
@@ -153,6 +162,7 @@ local function debit_pending(state, phase, pawn, save, frozen, slot, guid, count
         end
         error("mutation_unverified_native_guest_stack_drop_pending_debit", 0)
     end
+    refresh_host_traits(pawn, save, class, false)
 end
 
 local function transfer(fields, state, phase)
@@ -212,6 +222,7 @@ local function transfer(fields, state, phase)
     end
     if not called or type(ok) ~= "boolean" or type(status) ~= "string" or not status:match("^[a-z0-9_]+$")
         or count ~= (ok and 1 or 0) then error("mutation_unverified_native_guest_stack_drop_settlement_call", 0) end
+    if memory and ok then refresh_host_traits(pawn, save, class, false) end
     if pending and ok then escrow.release_escrow(source) end
     settlement = {map = state.map, operation = operation, pawn = name, id = id, source = source,
         replacement = replacement, ok = ok, status = status, count = count, stack_merge = merged}

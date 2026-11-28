@@ -5,6 +5,7 @@
 #include "guest_item.hpp"
 #include "guest_regen.hpp"
 #include "interaction_input.hpp"
+#include "world_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -384,6 +386,70 @@ namespace
             !fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net);
     }
 
+    U::UFunction* stock_no_args(U::UObject* owner, const U::TCHAR* name)
+    {
+        if (!live(owner)) return nullptr;
+        auto* type = owner->GetClassPrivate();
+        auto* call = type->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find});
+        return stock_function(call, type, 0) && !call->GetParmsSize() ? call : nullptr;
+    }
+
+    void refresh_open_character_info(U::UObject* pawn)
+    {
+        auto* controller = object(pawn, STR("Controller"));
+        auto* stack = field<U::FArrayProperty>(controller, STR("MenuStack"));
+        auto* element = stack ? U::CastField<U::FObjectProperty>(stack->GetInner()) : nullptr;
+        if (!element || element->GetArrayDim() != 1) return;
+        U::FScriptArrayHelper menus(stack, stack->ContainerPtrToValuePtr<void>(controller));
+        if (menus.Num() != 1) return;
+        auto* inventory = element->GetObjectPropertyValue(menus.GetRawPtr(0));
+        if (!live(inventory) || inventory->GetClassPrivate() !=
+            find<U::UClass>(STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C"))) return;
+        auto* info = object(inventory, STR("PlayerInfoBox"));
+        if (auto* refresh = stock_no_args(info, STR("RefreshPassives"))) info->ProcessEvent(refresh, nullptr);
+    }
+
+    int refresh_host_traits(const Lua& lua)
+    {
+        if (!enabled() || !U::IsInGameThreadRaw() || lua.get_stack_size() != 4 ||
+            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_string(3) || !lua.is_bool(4)) return 0;
+        const auto pawn_address = lua.get_integer(), save_address = lua.get_integer();
+        const auto class_name = lua.get_string();
+        const bool equipped = lua.get_bool();
+        const std::string_view path{class_name};
+        const auto dot = path.find('.');
+        if (dot == path.npos || !silverfish::world_path::package(path.substr(0, dot)) ||
+            !path.ends_with("_C") || path.size() > 300) return 0;
+
+        auto* pawn = silverfish::native_interaction_input::current_local_pawn(pawn_address);
+        if (!live(pawn) || !byte(pawn, STR("Role"), 3)) return 0;
+        auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
+        auto* instance = object(world, STR("OwningGameInstance"));
+        auto* save = object(pawn, STR("Save"));
+        if (!live(instance) || !live(save) || !matches(save, save_address) ||
+            object(instance, STR("SaveSlot_Ref")) != save) return 0;
+
+        const std::wstring wide{path.begin(), path.end()};
+        auto* type = find<U::UClass>(wide.c_str());
+        auto* base = find<U::UClass>(item_path);
+        if (!live(type) || !base || !type->IsChildOf(base) || type->GetPathName() != wide) return 0;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        if (!defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(U::RF_ClassDefaultObject))
+            return 0;
+        if (!equipped && !byte(defaults, STR("ItemType"), 0) && !boolean(defaults, STR("ForcePassives_InBackPack"), true))
+            return 0;
+        auto* effects = field<U::FArrayProperty>(defaults, STR("PassiveEffects"));
+        if (!effects || !U::CastField<U::FStrProperty>(effects->GetInner())) return 0;
+        U::FScriptArrayHelper authored(effects, effects->ContainerPtrToValuePtr<void>(defaults));
+        if (authored.Num() <= 0) return 0;
+        if (auto* recalculate = stock_no_args(instance, STR("Calc_CarryWeight")))
+        {
+            instance->ProcessEvent(recalculate, nullptr);
+            refresh_open_character_info(pawn);
+        }
+        return 0;
+    }
+
     using Position = std::array<double, 3>;
 
     bool exact_actor(U::UObject* actor, U::UClass* klass, U::UWorld* world)
@@ -656,6 +722,7 @@ void silverfish::native_guest_stack_drop::register_lua(Lua& lua)
     if (!enabled()) return;
     lua.register_function("SilverfishProbeNativeGuestStackDrop", probe);
     lua.register_function("SilverfishNativeGenericInventoryDrop", generic_drop_capability);
+    lua.register_function("SilverfishRefreshNativeHostDropTraits", refresh_host_traits);
 }
 
 void silverfish::native_guest_stack_drop::uninstall_hooks()

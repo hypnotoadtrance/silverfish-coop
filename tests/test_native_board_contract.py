@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_board_contract as board, native_computer_board, native_quest, native_rewards, party, runtime
-from tools.silverfish.travel import SHOPKEEP
+from tools.silverfish.travel import OBSERVATORY, SHOPKEEP
 
 
 EYE = "Clt_Eye_02"
@@ -34,6 +34,23 @@ def result(quest, verb, mode, before, expected, *, cash=0, xp=0, guid="-", board
 
 
 class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_simmi_collection_offer_can_start_through_the_stock_board(self):
+        host = self.host()
+        host.zone_epoch = VISIT
+        area = OBSERVATORY
+        host.last_game["map"] = area
+        stock_board = native_computer_board.BOARDS[area]
+        quest = native_computer_board.BRANDY.quest_id
+        selected = board.menu_target(VISIT, stock_board, quest)
+        bridge = SimpleNamespace()
+        with (patch.object(board, "scope", return_value=(area, PAWN, stock_board)),
+              patch.object(board, "perform", new_callable=AsyncMock, return_value={"quest_id": quest, "step": 1}) as start):
+            accepted = await native_quest.action(host, bridge, "guest", "native-quest-start", selected)
+            start.assert_awaited_once_with(host, bridge, "guest", "start", quest, board=stock_board, visit=VISIT)
+            self.assertEqual(accepted["step"], 1)
+            with self.assertRaisesRegex(party.RuleError, "native_board_contract_requires_authored_board"):
+                await native_quest.action(host, bridge, "guest", "native-quest-turnin", selected)
+
     def test_namespaced_id_preserves_selection_and_followup_delimiters(self):
         quest = "Workshop.Supply-Run"
         self.assertEqual(board.menu_selection(board.menu_target(VISIT, BOARD, quest)), (VISIT, BOARD, quest))

@@ -1,5 +1,10 @@
 #include "guest_regen.hpp"
 
+#include "enemy_loot.hpp"
+#include "guest_sickness.hpp"
+#include "save_scope.hpp"
+#include "session_observation.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -9,6 +14,7 @@
 
 #include <Helpers/String.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
@@ -47,6 +53,12 @@ namespace
     bool enabled()
     {
         return opt_in("SILVERFISH_COOP_NATIVE_GUEST_SAVE") && opt_in("SILVERFISH_COOP_NATIVE_GUEST_REGEN");
+    }
+
+    bool stock_input_fixture()
+    {
+        return opt_in("SILVERFISH_COOP_HEADLESS") && (opt_in("SILVERFISH_COOP_TITLE_FIXTURES") ||
+            opt_in("SILVERFISH_COOP_NATIVE_FIXTURES"));
     }
 
     template <typename T>
@@ -596,6 +608,66 @@ namespace
             end.food <= start.food && end.food >= std::max(0.0, start.food - 0.004) - 1e-7;
     }
 
+    int sample_stock_inputs(const Lua& lua)
+    {
+        namespace census = silverfish::session_observation;
+        namespace saves = silverfish::native_save_scope;
+        auto* stack = lua.get_lua_state();
+        if (!U::IsInGameThreadRaw() || !stock_input_fixture() || lua_gettop(stack) != 2 ||
+            !luaL_testudata(stack, 1, "UWorld") || !lua_isboolean(stack, 2)) return 0;
+        const bool guest = lua_toboolean(stack, 2);
+        lua_getfield(stack, 1, "IsValid");
+        if (!lua_iscfunction(stack, -1)) return 0;
+        lua_pushvalue(stack, 1);
+        if (lua_pcall(stack, 1, 1, 0) != LUA_OK || !lua_toboolean(stack, -1)) return 0;
+        lua_pop(stack, 1);
+        auto* world = lua.get_userdata<RC::LuaType::UWorld>(1, true).get_remote_cpp_object();
+        const auto id = saves::selected_id();
+        if (id.empty()) return 0;
+        const auto current = census::observe(world, guest ? census::Seat::guest : census::Seat::host,
+            census::world_package(world), true);
+        if (!current || current->pawns.empty()) return 0;
+        const auto& local = current->pawns.front();
+        auto* save = local.save;
+        if (!save || object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != save ||
+            (guest && !saves::prepared_guest_matches(world, id, save))) return 0;
+
+        auto* boost = field<U::FDoubleProperty>(local.actor, STR("Stimmed_RegenBoost"));
+        auto* hunger = field<U::FIntProperty>(local.actor, STR("HungerStack"));
+        auto* delta = field<U::FDoubleProperty>(local.actor, STR("DeltaT"));
+        if (!boost || !hunger || !delta) return 0;
+        const auto stock_boost = boost->GetPropertyValueInContainer(local.actor);
+        const auto stock_hunger = hunger->GetPropertyValueInContainer(local.actor);
+        const auto stock_delta = delta->GetPropertyValueInContainer(local.actor);
+        std::int32_t regen_count{}, hunger_count{}, attuned_count{}, amplification{};
+        using silverfish::native_enemy_loot::count_save_passive;
+        if (!std::isfinite(stock_boost) || !std::isfinite(stock_delta) ||
+            !count_save_passive(save, U::FName{STR("RegenBoost"), U::FNAME_Find}, regen_count) ||
+            !count_save_passive(save, U::FName{STR("Hunger"), U::FNAME_Find}, hunger_count) ||
+            !count_save_passive(save, U::FName{STR("AttunedMadness"), U::FNAME_Find}, attuned_count) ||
+            !silverfish::native_guest_sickness::read_passive_amplification(save, amplification)) return 0;
+
+        lua_createtable(stack, 0, 8);
+        lua.set_string(local.name);
+        lua_setfield(stack, -2, "pawn");
+        const auto number = [&](const char* key, double value) {
+            lua_pushnumber(stack, value);
+            lua_setfield(stack, -2, key);
+        };
+        const auto integer = [&](const char* key, int value) {
+            lua_pushinteger(stack, value);
+            lua_setfield(stack, -2, key);
+        };
+        number("boost", stock_boost);
+        integer("hunger", stock_hunger);
+        number("delta", stock_delta);
+        integer("regen_count", regen_count);
+        integer("hunger_count", hunger_count);
+        integer("attuned_count", attuned_count);
+        integer("amplification", amplification);
+        return 1;
+    }
+
     struct Entry
     {
         Address requested{};
@@ -797,6 +869,8 @@ void silverfish::native_guest_regen::register_lua(RC::LuaMadeSimple::Lua& lua)
 {
     if (opt_in("SILVERFISH_COOP_NATIVE_GUEST_SAVE"))
         lua.register_function("SilverfishCertifyNativeDetachedSave", certify_detached_save);
+    if (stock_input_fixture())
+        lua.register_function("SilverfishReadStockRegenerationInputs", sample_stock_inputs);
     if (!enabled()) return;
     lua.register_function("SilverfishPulseNativeGuestRegen", pulse);
     lua.register_function("SilverfishClearNativeGuestRegen", clear);
