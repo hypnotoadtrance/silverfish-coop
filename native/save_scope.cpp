@@ -25,6 +25,11 @@
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
 namespace
 {
     namespace U = RC::Unreal;
@@ -72,6 +77,7 @@ namespace
         std::shared_ptr<const Route> route;
         U::FWeakObjectPtr instance, save, previous_save;
         std::wstring slot;
+        double previous_travel_step{};
         bool previous_autosave{}, owns_previous_reference{}, owns_save_reference{};
     };
 
@@ -364,8 +370,13 @@ namespace
             if (restore_save) fields->set_save(previous);
             const bool restore_autosave = !fields->current_autosave() && resume.previous_autosave;
             if (restore_autosave) fields->autosave->SetPropertyValueInContainer(instance, true);
-            mutated = mutated || restore_save || restore_autosave;
-            if ((restore_save && fields->current_save() != previous) || (restore_autosave && !fields->current_autosave())) return false;
+            const bool restore_step = fields->travel_step && resume.previous_travel_step != 0.0 &&
+                fields->travel_step->GetPropertyValueInContainer(instance) == 0.0;
+            if (restore_step) fields->travel_step->SetPropertyValueInContainer(instance, resume.previous_travel_step);
+            mutated = mutated || restore_save || restore_autosave || restore_step;
+            if ((restore_save && fields->current_save() != previous) || (restore_autosave && !fields->current_autosave()) ||
+                (restore_step && fields->travel_step->GetPropertyValueInContainer(instance) != resume.previous_travel_step))
+                return false;
             if (resume.owns_save_reference && !reference_save(instance, save, false)) return false;
             resume.owns_save_reference = false;
             if (resume.owns_previous_reference && !reference_save(instance, previous, false)) return false;
@@ -546,6 +557,11 @@ namespace
             return {nullptr, "host_save_generation_previous_save_unavailable"};
         const auto lease = host_route(id);
         if (!lease) return {nullptr, "host_save_generation_route_unavailable"};
+        const auto generation_name = RC::to_wstring(generation);
+        const auto filename = lease->directory + generation_name + L".sav";
+        const auto attributes = GetFileAttributesW(filename.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+            return {nullptr, "host_save_generation_load_failed"};
 
         static U::FWeakObjectPtr receiver_cache, function_cache, save_type;
         auto* receiver = loaded<U::UObject>(receiver_cache, statics_path);
@@ -568,7 +584,7 @@ namespace
 
         // The exact stock slot hook adds the selected campaign prefix. Keep
         // its lock free so the reflected load can call that hook normally.
-        Arguments arguments{U::FString{RC::to_wstring(generation)}};
+        Arguments arguments{U::FString{generation_name}};
         const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
         receiver->ProcessEvent(function, &arguments);
         const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
@@ -913,23 +929,26 @@ scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::st
     if (!U::IsInGameThreadRaw()) return {nullptr, "host_save_resume_title_unavailable"};
     const auto fields = guest_fields(world);
     const auto lease = host_route(id);
-    if (!fields || !fields->at_title || !lease) return {nullptr, "host_save_resume_title_unavailable"};
+    if (!fields || !fields->at_title || !fields->travel_step || !lease) return {nullptr, "host_save_resume_title_unavailable"};
     auto* previous = fields->current_save();
     const std::wstring slot{fields->current_slot()};
     const auto autosave = fields->current_autosave();
+    const auto step = fields->travel_step->GetPropertyValueInContainer(fields->instance);
+    if (!std::isfinite(step)) return {nullptr, "host_save_resume_travel_step_unavailable"};
     const U::FWeakObjectPtr world_ref{world}, instance_ref{fields->instance}, previous_ref{previous};
     const auto load = load_generation(world, id, generation);
     if (!load.save) return load;
 
     const auto current = guest_fields(U::Cast<U::UWorld>(world_ref.Get()));
     std::scoped_lock lock{lifecycle};
-    if (!current || !current->at_title || current->instance != instance_ref.Get() || previous_ref.Get() != previous ||
+    if (!current || !current->at_title || !current->travel_step || current->instance != instance_ref.Get() ||
+        current->travel_step->GetPropertyValueInContainer(current->instance) != step || previous_ref.Get() != previous ||
         current->current_save() != previous || current->current_slot() != slot || current->current_autosave() != autosave ||
         selected != lease || guest || creating_guest || guest_restored || host_resume ||
         !live(load.save) || load.save->GetClassPrivate() != current->save_class)
         return {nullptr, "host_save_resume_scope_changed"};
 
-    host_resume.emplace(HostResume{lease, current->instance, load.save, previous, slot, autosave});
+    host_resume.emplace(HostResume{lease, current->instance, load.save, previous, slot, step, autosave});
     const auto refuse = [&current](std::string_view reason) -> HostGenerationResult {
         bool restored{};
         if (!restore_host_locked(current->instance, restored)) return {nullptr, "host_save_resume_rollback_failed"};
@@ -942,7 +961,9 @@ scope::HostGenerationResult scope::prepare_host_resume(U::UWorld* world, std::st
     // this title owns neither the pending travel nor its active host scope.
     current->set_save(load.save);
     current->autosave->SetPropertyValueInContainer(current->instance, false);
-    if (!current->installed(load.save, slot)) return refuse("host_save_resume_install_readback");
+    current->travel_step->SetPropertyValueInContainer(current->instance, 0.0);
+    if (!current->installed(load.save, slot) || current->travel_step->GetPropertyValueInContainer(current->instance) != 0.0)
+        return refuse("host_save_resume_install_readback");
     return load;
 }
 
