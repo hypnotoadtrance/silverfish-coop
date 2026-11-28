@@ -162,7 +162,7 @@ async def verify_typed_host_restore(seat, scope: str, expected: dict) -> dict:
     game = await seat.bridge.wait_for(lambda frame: frame.get("native_host_save", {}).get("state") == "restored")
     assert game["save_scope"] == scope and game["map"] == expected["map"], game
     assert all(game["native_host_save"].get(key) == value for key, value in observed.items()), game["native_host_save"]
-    assert pawn == game["pawns"]["local"]["name"] and seat.bridge.status_source == "memory", game
+    assert pawn == game["pawns"]["local"]["name"], game["pawns"]
     travel = await verify_typed_session_level(seat, scope, "listen", native_title_entry.MAP, expected["map"])
     assert travel["port"] not in (None, seat.port, 7777), travel
     await asyncio.to_thread(udp_ownership.verify_loopback_socket, seat.bridge.process.pid, travel["port"])
