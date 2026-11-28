@@ -1,0 +1,180 @@
+"""Exercise the ordinary resident guest lane with the co-op Lua module disabled."""
+
+import asyncio
+import os
+import re
+import uuid
+
+from tools.silverfish import direct_ip, link, native_guest_clock, native_host_save, runtime, service
+from tools.silverfish.control import Control
+from tools.silverfish.embedded_engine import EmbeddedEngine, assert_private_saved_tree
+from tools.silverfish.title_handoff import _isolated_stock_title
+from tools.silverfish.travel import OBSERVATORY
+
+
+RESULT = "native-resident-guest-no-lua.json"
+REQUEST = "native-resident-guest-no-lua-host.json"
+OBSERVATION = "native-resident-guest-no-lua-observation.json"
+HOST_OBSERVED = "native-resident-guest-no-lua-host-observed.json"
+PREFIX = "native-resident-guest-"
+STEPS = ("initial", "held", "rejoin", "released", "second", "second_released")
+
+
+def workspace_for(mailbox):
+    if len(mailbox.parents) <= 6:
+        raise ValueError("Use the isolated guest workspace")
+    work = mailbox.parents[4]
+    if (work.name != "ordinary-guest-cold" or work.parent.name != "guest"
+            or not re.fullmatch(r"ordinary-guest-[0-9a-f]{8}", work.parent.parent.name)
+            or not (work.parent.parent / "pair").is_dir()
+            or work.parent.parent.resolve(strict=True) != work.parent.parent):
+        raise ValueError("Use the isolated guest workspace")
+    return work
+
+
+async def read_event(path, matches, *, timeout=25):
+    async with asyncio.timeout(timeout):
+        while True:
+            try:
+                result = runtime.read_json(path, limit=8192)
+            except (FileNotFoundError, PermissionError):
+                pass
+            else:
+                if matches(result):
+                    return result
+            await asyncio.sleep(.05)
+
+
+async def verify(title, progress):
+    mailbox = title.bridge.directory
+    work = workspace_for(mailbox)
+    shared = work.parent.parent / "pair"
+    saved = title.profile / "Saved"
+    assert_private_saved_tree(title.profile)
+    guest_directory = work / "clients" / title.session_directory.name
+    guest_directory.mkdir(parents=True, exist_ok=True)
+    assert guest_directory.resolve(strict=True) == guest_directory
+    request = await read_event(shared / REQUEST, lambda row: True, timeout=45)
+    assert set(request) == {"port"} and type(request["port"]) is int and 1 <= request["port"] <= 65535, request
+    build = service.staged_build(work)
+    connection = await direct_ip.connect(guest_directory, "127.0.0.1", request["port"], "", build, service.PROTOCOL)
+    profile = connection.session()
+    assert profile["native_zones"] is True
+
+    async def watch(label, **fields):
+        progress["step"] = label
+        runtime.write_json(shared / OBSERVATION, {"step": label, "pid": title.pid, **fields})
+        await read_event(shared / HOST_OBSERVED, lambda row: row == {"step": label, "pid": title.pid})
+
+    async def visit(client, scope, label, *, renew=False):
+        progress["step"] = "joining_" + label
+        await client.open_game_link(timeout=20, renew_endpoint=renew)
+        frame = client.last_game
+        local = frame.get("pawns", {}).get("local", {}).get("name")
+        start = frame.get(native_guest_clock.WORLD_START, {})
+        visit_id = client.host_session, client.zone_epoch, client.expected_zone
+        assert (frame["state"], frame["map"], frame["server_connection"], frame["save_scope"]) == (
+            "connected", OBSERVATORY, True, scope.id), frame
+        assert frame["native_resident_guest_status"] is True and isinstance(local, str), frame
+        assert local.startswith(f"Player_FP_C {OBSERVATORY}."), frame
+        assert client.game_visit == visit_id == (start.get("session"), start.get("epoch"), start.get("map")), start
+        assert type(start.get("seed")) is int and type(start.get("milliseconds")) is int and start["milliseconds"] > 0, start
+        packets = client.transport.game_packets_sent, client.transport.game_packets_received
+        assert min(packets) > 0, packets
+        proof = {"scope": scope.id, "sequence": frame["sequence"], "pawn": local,
+                 "world_start": start, "packets": list(packets), "relay_port": client.transport.address[1],
+                 "stock_port": client.transport.unreal_local_port}
+        await watch(label, **proof)
+        return proof
+
+    def isolated(frame, scope):
+        assert _isolated_stock_title(frame, saved) and frame["save_scope"] == scope, frame
+        assert frame["native_resident_guest_status"] is True, frame
+        return frame["sequence"]
+
+    evidence, commands = {}, []
+    for index, (label, released) in enumerate((("initial", "released"), ("second", "second_released"))):
+        progress["step"] = "creating_" + label
+        name = f"Native guest lifecycle {index + 1}"
+        created = await service._character_catalog(profile, name, uuid.uuid4().hex)
+        assert created["ok"] and created["character"]["name"] == name, created
+        character = created["character"]["character_id"]
+        scope = native_host_save.SaveScope(title.profile, uuid.UUID(character).hex)
+        invite = service.validate_invite(connection.session(character), build)
+        engine = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=guest_directory)
+        progress["step"] = "attaching_" + label
+        await engine.observe_title()
+        before = isolated(engine.bridge.snapshot(), None)
+        assert engine.bridge.resident_guest_native_status is True
+        engine.attach_local_bridge()
+        assert engine.bridge.resident_guest_lifecycle is True and engine.bridge.local_bridge is not None
+        command = engine.bridge.command
+
+        async def observe(action, *args, **kwargs):
+            result = await command(action, *args, **kwargs)
+            if action.startswith(PREFIX):
+                commands.append({"action": action.removeprefix(PREFIX), "scope": result["save_scope"],
+                                 "sequence": result["sequence"], "message": result["ack"]["message"]})
+            return result
+
+        engine.bridge.command = observe
+        transport = None
+        try:
+            with Control(guest_directory / "run", resident=True) as control:
+                await engine.select_save_scope(scope)
+                assert isolated(engine.bridge.snapshot(), scope.id) > before
+                if index == 0:
+                    try:
+                        await engine.bridge.command(PREFIX + "release", uuid.uuid4().hex, timeout=5)
+                    except RuntimeError as error:
+                        assert "scope" in str(error).casefold(), str(error)
+                    else:
+                        raise AssertionError("The native bridge released a different guest scope")
+                    isolated(engine.bridge.snapshot(), scope.id)
+                transport = await link.start_client(game_pid=engine.pid)
+                client = service.Client(control, transport, invite, engine.bridge,
+                                        allowed_maps=frozenset({OBSERVATORY}))
+                await client.connect(queue=True)
+                evidence[label] = await visit(client, scope, label)
+                if index == 0:
+                    await client.leave_for_rejoin(client.last_game)
+                    held = isolated(client.last_game, scope.id)
+                    assert held > evidence[label]["sequence"]
+                    await watch("held", scope=scope.id, sequence=held)
+                    evidence["held"] = {"scope": scope.id, "sequence": held}
+                    evidence["rejoin"] = await visit(client, scope, "rejoin", renew=True)
+                    assert evidence[label]["world_start"].keys() == evidence["rejoin"]["world_start"].keys()
+                    assert all(evidence[label]["world_start"][field] == evidence["rejoin"]["world_start"][field]
+                               for field in ("session", "epoch", "map", "seed"))
+                ready = await engine.release()
+                sequence = isolated(ready, None)
+                assert sequence > evidence["rejoin" if index == 0 else label]["sequence"]
+                assert engine.returncode == 0 and engine.bridge.local_bridge is None
+                evidence[released] = {"scope": None, "sequence": sequence}
+        finally:
+            if transport is not None:
+                await transport.close()
+            if engine.bridge.local_bridge is not None:
+                engine.bridge.local_bridge.close()
+        await watch(released, **evidence[released])
+
+    expected = ["select", "join", "return", "join", "return", "release", "select", "join", "return", "release"]
+    assert [row["action"] for row in commands] == expected, commands
+    assert all(row["message"] == "client travel requested" for row in commands if row["action"] == "join"), commands
+    assert evidence["initial"]["scope"] != evidence["second"]["scope"]
+    assert evidence["released"]["sequence"] < evidence["second"]["sequence"] < evidence["second_released"]["sequence"]
+    assert_private_saved_tree(title.profile)
+    return {"verified": True, "pid": title.pid, "ordinary_attachment": True, "commands": commands,
+            "worlds": evidence, "wrong_scope_declined": True}
+
+
+async def run_fixture(title):
+    progress = {"step": "startup"}
+    receipt = title.bridge.directory / RESULT
+    try:
+        result = await verify(title, progress)
+    except Exception as failure:
+        runtime.write_json(receipt, {"verified": False, "pid": title.pid, **progress,
+                                     "error_type": type(failure).__name__, "error": str(failure)[:1024]})
+        raise
+    runtime.write_json(receipt, result)

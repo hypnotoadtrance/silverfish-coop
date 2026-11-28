@@ -1,6 +1,7 @@
 #pragma once
 
 #include "save_scope.hpp"
+#include "session_observation.hpp"
 #include "title_entry.hpp"
 
 #include <cstdint>
@@ -17,6 +18,23 @@ namespace silverfish::native_guest_join
     bool ordinary_active();
     bool observation_due();
     bool awaiting_rejoin();
+
+    struct OrdinaryStatus
+    {
+        session_observation::Role role{session_observation::Role::client};
+        session_observation::Phase phase{session_observation::Phase::joining};
+        std::string map;
+        int clients{};
+        bool server{};
+        std::optional<session_observation::Snapshot> connection;
+        std::optional<native_save_scope::GuestStart> world_start;
+        std::string_view diagnostic;
+    };
+
+    // Backend objects and world-start strings are borrowed for a synchronous game-thread read.
+    // The optional title context must come from the current qualified stock title.
+    std::optional<OrdinaryStatus> observe_ordinary(RC::Unreal::UWorld* world,
+        const std::optional<native_title_entry::Input>& title);
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);
     // The ordinary worker has already selected and prepared this exact save.

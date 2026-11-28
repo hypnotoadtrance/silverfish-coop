@@ -585,6 +585,11 @@ bool silverfish::session_observation::read_pawn(U::UWorld* world, U::AActor* act
     return available() && live(world) && read_stock_pawn(world, actor, read_health, result);
 }
 
+std::string session::world_package(U::UWorld* world)
+{
+    return available() ? stock_world_map(world) : std::string{};
+}
+
 std::optional<silverfish::session_observation::Snapshot> silverfish::session_observation::observe(
     U::UWorld* world, Seat seat, std::string_view expected_map, bool read_health)
 {

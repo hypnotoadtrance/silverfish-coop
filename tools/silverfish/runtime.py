@@ -111,6 +111,7 @@ CPP_MOD_NAME = "SilverfishCoopNative"
 CPP_RUNTIME_DLL = Path("ue4ss/UE4SS.dll")
 CPP_ADDON_DLL = Path(f"ue4ss/Mods/{CPP_MOD_NAME}/dlls/main.dll")
 GUEST_UI_MEMORY = "native_guest_ui_memory"
+NATIVE_RESIDENT_GUEST_STATUS = "native_resident_guest_status"
 GUEST_UI_PROJECTION_BYTES = "native_guest_ui_projection_reply_bytes"
 GUEST_UI_MAX_BYTES = 20_000
 GUEST_HEALTH_PROJECT = "native-guest-health-project"
@@ -980,6 +981,7 @@ class Bridge:
         self.status_error: str | None = None
         self.local_bridge = None
         self.resident_guest_lifecycle = False
+        self.resident_guest_native_status = False
         self.resident_status = None
         self._local_interaction_records = deque(maxlen=64)
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
@@ -1671,6 +1673,10 @@ class Bridge:
                     if len(fields) != 2 or "save_scope" in data or not re.fullmatch(r"-|[a-f0-9]{32}", fields[1]):
                         raise ValueError("Invalid co-op save scope status")
                     data["save_scope"] = None if fields[1] == "-" else fields[1]
+                elif fields[0] == "native-resident-guest-status":
+                    if fields != ["native-resident-guest-status", "1"] or NATIVE_RESIDENT_GUEST_STATUS in data:
+                        raise ValueError("Invalid native resident guest status marker")
+                    data[NATIVE_RESIDENT_GUEST_STATUS] = True
                 elif fields[0] == "native-guest-world-start":
                     key = native_guest_clock.WORLD_START
                     if (len(fields) not in (6, 7) or key in data or data.get("mode") != "client"

@@ -104,6 +104,7 @@ namespace silverfish::session_observation
     };
 
     bool read_pawn(RC::Unreal::UWorld* world, RC::Unreal::AActor* actor, bool read_health, Pawn& result);
+    std::string world_package(RC::Unreal::UWorld* world);
     std::optional<Snapshot> observe(RC::Unreal::UWorld* world, Seat seat, std::string_view expected_map, bool read_health);
     HostRosterResult observe_host_roster(RC::Unreal::UWorld* world, std::string_view expected_map,
         RC::Unreal::UObject* expected_controller = nullptr, RC::Unreal::AActor* expected_pawn = nullptr,

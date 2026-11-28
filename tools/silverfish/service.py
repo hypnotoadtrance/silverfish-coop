@@ -5830,9 +5830,11 @@ class Client:
         if state.get("state") != "ready" or cover is not None:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
-                presentation = (cover,) if cover is not None else ()
-                await self.bridge.command("native-guest-return-presentation", scope, *presentation)
-                arguments = ("covered",) if cover is not None else ()
+                arguments = ()
+                if getattr(self.bridge, "resident_guest_native_status", False) is not True:
+                    presentation = (cover,) if cover is not None else ()
+                    await self.bridge.command("native-guest-return-presentation", scope, *presentation)
+                    arguments = ("covered",) if cover is not None else ()
                 left = await self.bridge.command("native-resident-guest-return", scope, *arguments)
             else:
                 arguments = (MENU, cover) if cover is not None else ()
@@ -6699,10 +6701,14 @@ class Client:
         self.source_fade = None
         if destination := getattr(self, "loading_zone", None):
             self.loading_zone = None
+            if getattr(self.bridge, "resident_guest_native_status", False) is True:
+                return
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 await self.bridge.command("native-zone-loading-clear", destination, timeout=2)
 
     async def start_guest_zone_loading(self, source_visit: tuple[str, str, str], destination: str) -> None:
+        if getattr(self.bridge, "resident_guest_native_status", False) is True:
+            return
         if self.loading_zone != destination:
             await self.clear_zone_loading()
         self.loading_zone = destination
@@ -8175,7 +8181,11 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                     work, directory, "client", headless, None, game_options)
                 process, bridge = embedded, embedded.bridge
                 embedded.attach_local_bridge()
-                bridge.resident_guest_lifecycle = resident_engine is not None and game_options["native_zones"]
+                if getattr(bridge, "resident_guest_native_status", False) is True:
+                    if not invite.get("native_zones"):
+                        raise RuntimeError("The native guest bridge requires an authenticated campaign visit")
+                else:
+                    bridge.resident_guest_lifecycle = resident_engine is not None and game_options["native_zones"]
                 await embedded.select_save_scope(
                     native_host_save.SaveScope(embedded.profile, uuid.UUID(invite["character_id"]).hex))
                 transport = await link.start_client(game_pid=process.pid if resident_engine is not None else None)

@@ -298,13 +298,28 @@ class EmbeddedEngine:
                 snapshot = native_title_entry.parse_native_startup(*raw) if raw else None
                 current = _isolated_stock_title(snapshot, self._saved_directory)
                 # The native sample sequence is independent of command receipts.
-                bridge_title = _stock_title(self.bridge.snapshot()) if current and command_baseline else None
+                bridge_frame = self.bridge.snapshot() if current and command_baseline else None
+                bridge_title = _stock_title(bridge_frame)
+                native_guest_status = (bridge_title is not None
+                                       and bridge_frame.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True)
+                if native_guest_status:
+                    # Only the exact in-process producer can opt this lease out of Lua commands.
+                    bridge_title = (_isolated_stock_title(bridge_frame, self._saved_directory)
+                                    if getattr(self.bridge, "resident_status", None) is not None
+                                    and self.bridge.status_source == "memory" and "save_scope" in bridge_frame
+                                    and bridge_frame["save_scope"] is None
+                                    else None)
+                    if bridge_title and self.internal_port is not None:
+                        raise RuntimeError("The native guest status producer cannot start a host session")
                 if not current or command_baseline and (not bridge_title or bridge_title[1] != current[1]):
                     first = None
                 elif first is None or first[1] != current[1]:
                     first = current
                 elif current[0] > first[0]:
                     sequence = bridge_title[0] if bridge_title else None
+                    if native_guest_status:
+                        self.bridge.resident_guest_native_status = True
+                        self.bridge.resident_guest_lifecycle = True
                     if (os.environ.get("SILVERFISH_COOP_HEADLESS") == "1"
                             and os.environ.get("SILVERFISH_COOP_TITLE_FIXTURES") == "1"):
                         runtime.write_json(self.bridge.directory / TITLE_STARTUP_FIXTURE, {
@@ -343,6 +358,8 @@ class EmbeddedEngine:
         if self._state != "active" or self.bridge.local_bridge is not None:
             raise RuntimeError("The active engine lease already owns its command bridge")
         self.bridge.local_bridge = LocalBridge.connect(_current_startup(()).image)
+        if getattr(self.bridge, "resident_guest_native_status", False) is True and self.bridge.local_bridge is None:
+            raise RuntimeError("The native guest status producer did not open the ordinary game bridge")
 
     async def select_save_scope(self, scope: native_host_save.SaveScope) -> None:
         if self._state != "active" or self._save_scope is not None or scope.profile != self._saved_directory.parent:
@@ -376,7 +393,8 @@ class EmbeddedEngine:
                 assert_private_saved_tree(self._saved_directory.parent)
                 resident_guest = getattr(self.bridge, "resident_guest_lifecycle", False) and self._save_scope is not None
                 if resident_guest:
-                    await self.bridge.command("native-guest-return-presentation", self._save_scope, timeout=timeout)
+                    if getattr(self.bridge, "resident_guest_native_status", False) is not True:
+                        await self.bridge.command("native-guest-return-presentation", self._save_scope, timeout=timeout)
                     status = await self.bridge.command("native-resident-guest-return", self._save_scope, timeout=timeout)
                 else:
                     status = await self.bridge.command("leave", timeout=timeout)

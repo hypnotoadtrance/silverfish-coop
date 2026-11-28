@@ -70,7 +70,7 @@ namespace
         std::vector<std::string> earlier_visits;
         // A rejoin does not consume its authorization until the new pawn binds.
         std::unique_ptr<Guest> held_visit;
-        bool ordinary{};
+        bool ordinary{}, ordinary_return_requested{};
 
         save::GuestStart start() const
         {
@@ -199,7 +199,9 @@ namespace
         if (save::selected_id() != guest->id || !guest->save.Get())
             return report_error("The returning guest save scope changed before rejoin");
 
+        const bool ordinary_return_requested = guest->ordinary_return_requested;
         if (auto held = std::move(guest->held_visit)) guest.emplace(std::move(*held));
+        guest->ordinary_return_requested = ordinary_return_requested;
         if (!guest->rejoin && !guest->ordinary) return report_error("The returning guest authorization was lost");
 
         // Stock has already torn down the old client world. Keep the scoped
@@ -229,6 +231,51 @@ bool join::observation_due()
 }
 
 bool join::awaiting_rejoin() { return guest && guest->stage == Stage::held_title && !guest->closing; }
+
+std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
+    const std::optional<title::Input>& current_title)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary_active()) return {};
+    OrdinaryStatus result;
+    result.map = census::world_package(world);
+    result.diagnostic = guest->error;
+    if (save::selected_id() != guest->id || !guest->save.Get())
+    {
+        result.phase = census::Phase::disconnected;
+        result.diagnostic = "The native guest status lost its private save scope";
+        return result;
+    }
+
+    const bool held_title = current_title && current_title->world == world && result.map == title_map &&
+        guest->stage == Stage::held_title && guest->source.Get() == world &&
+        save::guest_owned_at_title(world, guest->id, guest->save.Get());
+    if (held_title && guest->ordinary_return_requested)
+    {
+        result.role = census::Role::idle;
+        result.phase = census::Phase::ready;
+        census::observe_phase({result.map, true, false, false, false, true});
+        return result;
+    }
+
+    if (guest->stage == Stage::connected && guest->world.Get() == world)
+    {
+        auto connection = observe(world, true);
+        if (connection && guest_view_matches(world) && connection->pawns.front().save == guest->save.Get())
+        {
+            result.phase = census::Phase::connected;
+            result.clients = connection->clients;
+            result.server = true;
+            result.connection = std::move(connection);
+            if (guest->world_start) result.world_start = guest->start();
+            census::observe_phase({result.map, true, true, true, true, true});
+            return result;
+        }
+    }
+
+    if (guest->stage != Stage::joining)
+        result.phase = guest->ordinary_return_requested ? census::Phase::leaving : census::Phase::disconnected;
+    return result;
+}
 
 save::TitleResult join::begin(const title::Input& current, std::string_view id, const save::GuestStart& start,
     std::uint16_t port)
@@ -336,9 +383,13 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
         return refused("The co-op save scope did not match");
     if (!world || !current || current->world != world || !guest->save.Get())
         return refused("The current native guest view is unavailable");
+    const auto acknowledge_return = [](save::TitleResult result) {
+        if (result.accepted) guest->ordinary_return_requested = true;
+        return result;
+    };
     if (guest->stage == Stage::held_title)
         return guest->source.Get() == world && save::guest_owned_at_title(world, id, guest->save.Get())
-            ? save::TitleResult{true, false, "stock native guest title already holds the save"}
+            ? acknowledge_return({true, false, "stock native guest title already holds the save"})
             : refused("The stock guest return title was unavailable");
 
     if (guest->stage == Stage::disconnected && guest->world.Get() != world &&
@@ -347,17 +398,17 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
         const auto report = title::observe(*current);
         if (!report || !report->ready()) return refused("The stock guest return title was unavailable");
         start_return();
-        if (finish_return(*current)) return {true, true, "stock native guest title holds the save"};
+        if (finish_return(*current)) return acknowledge_return({true, true, "stock native guest title holds the save"});
         return refused("The stock guest return title was unavailable");
     }
 
     const auto result = request_leave(world, current);
-    if (result.accepted) return result;
+    if (result.accepted) return acknowledge_return(result);
     const bool exact_source = guest->world.Get() == world || (guest->stage == Stage::joining && guest->source.Get() == world);
     if (!exact_source || !connection_retired(world) || !travel::request_local_title(world, current->controller))
         return result;
     if (!returning_to_title()) start_return();
-    return {true, true, "stock native guest return to title requested"};
+    return acknowledge_return({true, true, "stock native guest return to title requested"});
 }
 
 save::TitleResult join::finish_ordinary(const title::Input& current, std::string_view id)
