@@ -80,7 +80,13 @@ namespace
         if (auto* existing = find<U::UClass>(wrapper_class)) return existing;
         // Same asset registry load used by UE4SS LoadAsset, for this one cooked class.
         auto* registry_object = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
-        if (!exact(registry_object, STR("/Script/AssetRegistry.AssetRegistryImpl")))
+        auto* registry_class = find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl"));
+        auto* registry_default = find(STR("/Script/AssetRegistry.Default__AssetRegistryImpl"));
+        constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        if (!registry_object || !registry_class || registry_object->GetClassPrivate() != registry_class ||
+            (!live(registry_object) && !(registry_object == registry_default && !registry_object->IsUnreachable() &&
+                registry_object->HasAnyFlags(U::RF_ClassDefaultObject) &&
+                !registry_object->HasAnyFlags(destroyed))))
         {
             failure = "wrapper_asset_registry";
             return nullptr;
@@ -445,7 +451,9 @@ namespace
         return {};
     }
 
-    std::optional<Vec> viewport_size(U::UObject* controller)
+    struct ViewportMetrics { bool qualified{}; std::optional<Vec> size; };
+
+    ViewportMetrics viewport_size(U::UObject* controller)
     {
         auto* layout = find(STR("/Script/UMG.Default__WidgetLayoutLibrary"));
         auto* size = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportSize"));
@@ -466,8 +474,8 @@ namespace
         layout->ProcessEvent(size, &metrics);
         layout->ProcessEvent(scale, &dpi);
         if (!(metrics.result.x >= 1 && metrics.result.x <= 16384 && metrics.result.y >= 1 && metrics.result.y <= 16384 &&
-            dpi.result >= .25f && dpi.result <= 8.0f)) return {};
-        return Vec{metrics.result.x / dpi.result, metrics.result.y / dpi.result};
+            dpi.result >= .25f && dpi.result <= 8.0f)) return {true, {}};
+        return {true, Vec{metrics.result.x / dpi.result, metrics.result.y / dpi.result}};
     }
 
     bool position_in_viewport(U::UObject* view, Vec position)
@@ -553,6 +561,7 @@ struct surface::Surface::State
     std::optional<std::size_t> pending;
     Clock::time_point next_reflow{};
     double height{};
+    bool bootstrap_layout{};
 
     bool matches(const title::Input& input) const
     {
@@ -566,21 +575,27 @@ struct surface::Surface::State
         auto* view = overlay.Get();
         auto* rail_slot = rail.Get();
         if (!exact(rail_slot, canvas_slot) || !exact(view, wrapper_class)) return "layout_owner";
-        const auto size = viewport_size(controller);
-        if (!size) return "layout_viewport_size";
-        if (extent && extent->x == size->x && extent->y == size->y) return {};
+        const auto metrics = viewport_size(controller);
+        if (!metrics.qualified) return "layout_viewport_signature";
+        if (!metrics.size && (extent || bootstrap_layout)) return {};
+        if (metrics.size && extent && extent->x == metrics.size->x && extent->y == metrics.size->y) return {};
+
+        // A newly mounted viewport can report zero until its first layout pass.
+        // Leave the measured extent unset so the next reflow can replace this size.
+        const Vec size = metrics.size.value_or(Vec{1280, 720});
 
         constexpr auto width = content_width + 2 * padding;
-        const auto margin = std::min({12.0, size->x / 8, size->y / 8});
-        const auto scale = std::min({1.0, (size->x - 2 * margin) / width, (size->y - 2 * margin) / height});
-        const auto rail_width = std::min(size->x, std::max(width * scale, size->x * .26));
+        const auto margin = std::min({12.0, size.x / 8, size.y / 8});
+        const auto scale = std::min({1.0, (size.x - 2 * margin) / width, (size.y - 2 * margin) / height});
+        const auto rail_width = std::min(size.x, std::max(width * scale, size.x * .26));
         const auto x = std::max(0.0, (rail_width - width * scale) / 2);
-        const auto y = std::max(margin, size->y * .59 - height * scale);
-        if (!place(rail_slot, {-x / scale, -y / scale}, {rail_width / scale, size->y / scale}, -1)) return "layout_rail";
+        const auto y = std::max(margin, size.y * .59 - height * scale);
+        if (!place(rail_slot, {-x / scale, -y / scale}, {rail_width / scale, size.y / scale}, -1)) return "layout_rail";
         if (!plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderScale"), STR("Scale"), vector_struct, Vec{scale, scale}))
             return "layout_scale";
         if (!position_in_viewport(view, {x, y})) return "layout_position";
-        extent = size;
+        extent = metrics.size;
+        bootstrap_layout = !metrics.size;
         return {};
     }
 

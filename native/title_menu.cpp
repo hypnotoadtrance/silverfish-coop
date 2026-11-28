@@ -118,7 +118,7 @@ namespace
 
     void on_event(U::UObject* object, U::UFunction* function)
     {
-        if (rendering || !object || !function || !U::IsInGameThreadRaw()) return;
+        if (!U::IsInGameThreadRaw() || rendering || !object || !function) return;
         if (world.Get())
         {
             if (page != Page::scripted && page != Page::unavailable)
