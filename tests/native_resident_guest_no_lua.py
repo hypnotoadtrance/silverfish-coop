@@ -147,14 +147,29 @@ async def verify(title, progress):
             assert abs(reply["health"] - value) <= .0001 and reply["max_health"] == maximum, reply
             return reply
 
-        requested = original - 2
+        requested = original - min(10, original / 4)
         await require_health_refusal(bridge, (area, client.host_session, uuid.uuid4().hex, scope.id, pawn), requested, maximum)
         await require_health_refusal(bridge, (*identity[:-1], pawn + "_wrong"), requested, maximum)
         applied = await set_health(requested)
+        samples = []
+
+        def observe_projection(game):
+            member = game.get("pawns", {}).get("local", {})
+            sequence, sampled = game.get("sequence", 0), member.get("health")
+            if sequence <= applied["sequence"] or (not isinstance(sampled, (int, float))
+                    or game.get("save_scope") != scope.id or member.get("name") != pawn):
+                return False
+            if not samples or sequence > samples[-1][0]:
+                samples.append((sequence, sampled))
+            # The stock pawn can regenerate between the verified command and this later frame.
+            return requested - .0001 <= sampled < original
+
         try:
-            changed = await bridge.wait_for(lambda game: game.get("sequence", 0) > applied["sequence"]
-                                            and abs(game["pawns"]["local"]["health"] - requested) <= .0001, timeout=3)
-            assert changed["pawns"]["local"]["name"] == pawn and changed["save_scope"] == scope.id, changed
+            try:
+                changed = await bridge.wait_for(observe_projection, timeout=1, interval=.015)
+            except TimeoutError as error:
+                raise AssertionError(f"Health receipt applied {applied['health']} from {original}, "
+                                     f"then sampled {samples[:4]} through {samples[-2:]}") from error
         finally:
             restored = await set_health(original)
         return {"identity": identity, "applied": applied["health"], "restored": restored["health"], "maximum": maximum,
