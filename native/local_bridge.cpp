@@ -1931,18 +1931,17 @@ namespace
     {
         namespace reload = silverfish::native_guest_reload_input;
         namespace startup = silverfish::native_title_startup;
-        const bool prepare = fields.size() == 4;
         if (!claim_native_command(ticket, NativeCommand::reload_fixture,
-                                  (fields.size() == 3 || prepare) && resident_status_sequence(snapshot) > 0)) return;
+                                  fields.size() == 3 && resident_status_sequence(snapshot) > 0)) return;
 
         auto* world = startup::command_world(engine);
         const auto map = silverfish::session_observation::world_package(world);
-        const auto proof = reload::probe_ordinary(world, fields[2], prepare ? fields[3] : std::string_view{});
-        observe_resident_ack(fields[0], {proof.accepted, false, proof.accepted && !prepare ?
+        const auto proof = reload::probe_ordinary(world, fields[2]);
+        observe_resident_ack(fields[0], {proof.accepted, false, proof.accepted ?
             "stock guest reload input verified" : proof.message});
         std::shared_ptr<const std::string> frame;
         tick_native_resident_guest(engine, &frame);
-        if (frame && proof.accepted && !prepare)
+        if (frame && proof.accepted)
         {
             std::string reply{*frame};
             reply.append("native-guest-reload-fixture\t").append(map).push_back('\t');
@@ -3178,7 +3177,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
         const auto parsed = parse_native_command(inventory_apply ? header : request);
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
             (resident_health && parsed->count < 9) ||
-            (reload_fixture && parsed->count != 3 && (parsed->count != 4 || parsed->values[3].empty())) ||
+            (reload_fixture && parsed->count != 3) ||
             (reload_project && parsed->count != 17) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
