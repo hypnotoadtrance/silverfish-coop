@@ -62,3 +62,19 @@ class GuestClockTests(unittest.IsolatedAsyncioTestCase):
         stale.bridge.command.return_value = client.bridge.command.return_value
         await GuestClockView().sync(stale)
         self.assertNotIn(clock.KEY, stale.last_game)
+
+    def test_widget_receipt_matches_the_clock_and_preserves_the_exact_saved_time(self):
+        fields = ("1" * 32, clock.FIXTURE, "2" * 32, "1", AREA, "22620000")
+        header = f"{clock.REPLY}\t1\t{fields[0]}\t42\taccepted\tstock guest time widget verified\n"
+        proof = f"native-guest-clock\t{AREA}\texact guest pawn\t{fields[2]}\t1\t22620000\tprojected\t1\t42100\n"
+        widget = "native-guest-clock-widget\t421000123\t421000123\tDAY 0  06:17\n"
+        result = runtime.Bridge._local_guest_clock_reply(header + proof + widget, fields)
+        self.assertEqual(result["native_guest_clock_widget"], {"text": "DAY 0  06:17", "saved_ticks": 421000123})
+        for invalid in (
+            widget.replace("421000123\tDAY", "421000124\tDAY"),
+            widget.replace("421000123", "421010123"),
+            widget.replace("DAY", "\tDAY"),
+            "",
+        ):
+            with self.assertRaises(RuntimeError):
+                runtime.Bridge._local_guest_clock_reply(header + proof + invalid, fields)

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
@@ -38,4 +39,15 @@ namespace silverfish::native_guest_clock
         std::int64_t sequence, std::int64_t milliseconds);
     // Borrowed until the next scope change on the game thread.
     std::optional<Report> ordinary_report();
+
+    struct FixtureProof
+    {
+        std::string_view refusal;
+        std::string text;
+        std::int64_t saved_ticks_before{}, saved_ticks_after{};
+    };
+
+    bool ordinary_fixture_enabled();
+    FixtureProof run_ordinary_fixture(RC::Unreal::UWorld* world, std::string_view epoch, std::string_view map,
+        std::int64_t sequence);
 }

@@ -84,17 +84,23 @@ async def verify(title, progress):
         receipt = await bridge.command(action, epoch, str(sequence), area, str(milliseconds), timeout=2)
         assert receipt["ack"]["message"] == "authenticated guest clock projection armed", receipt
         assert receipt["native_guest_clock_snapshot_sequence"] >= frame["sequence"] and matches(receipt[key]), receipt
+        drawn = await bridge.command(native_guest_clock.FIXTURE, epoch, str(sequence), area, str(milliseconds), timeout=2)
+        projected, widget = drawn[key], drawn["native_guest_clock_widget"]
+        hours, minutes = divmod(CLOCK_MINUTE[label], 60)
+        assert matches(projected) and projected["state"] == "projected" and projected["calls"] >= 1, drawn
+        assert f"{hours:02d}:{minutes:02d}" in widget["text"], drawn
         async with asyncio.timeout(1.5):
             while True:
                 status = bridge.snapshot()
-                if status is not None and (published := status.get(key)) is not None:
+                if (status is not None and (published := status.get(key)) is not None
+                        and published["calls"] >= projected["calls"]):
                     break
                 await asyncio.sleep(.025)
         assert bridge.status_source == "memory" and matches(published), status
         assert status["sequence"] >= receipt["native_guest_clock_snapshot_sequence"], status
         assert (status["state"], status["map"], status["save_scope"], status["pawns"]["local"]["name"]) == (
             "connected", area, scope.id, pawn), status
-        assert published["state"] in {"armed", "projected"}, published
+        assert published["state"] == "projected", published
 
         refusals = {}
         for kind, wrong_epoch, wrong_sequence, expected in (
@@ -108,7 +114,7 @@ async def verify(title, progress):
                 refusals[kind] = expected
             else:
                 raise AssertionError(f"The native clock accepted {kind}")
-        return {"reported": published, "status_sequence": status["sequence"], "refusals": refusals}
+        return {"reported": published, "widget": widget, "status_sequence": status["sequence"], "refusals": refusals}
 
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label

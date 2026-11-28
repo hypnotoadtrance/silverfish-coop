@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -23,8 +24,10 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FSoftObjectPath.hpp>
+#include <Unreal/FText.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -499,6 +502,36 @@ namespace
         return 0;
     }
 
+    std::string_view tick_fixture(U::UObject* widget)
+    {
+        if (!active() || !scope.schema.widget_matches(scope.seat, widget))
+            return "guest_clock_fixture_widget_unqualified";
+        auto* function = scope.schema.tick;
+        auto* geometry = field<U::FStructProperty>(function, STR("MyGeometry"));
+        auto* delta = field<U::FFloatProperty>(function, STR("InDeltaTime"));
+        alignas(16) std::array<std::byte, 64> params{};
+        if (function->GetNumParms() != 2 || function->GetReturnProperty() ||
+            function->GetParmsSize() < 60 || function->GetParmsSize() > params.size() ||
+            !geometry || geometry->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/SlateCore.Geometry")) ||
+            geometry->GetOffset_Internal() != 0 || geometry->GetSize() != 56 || !geometry->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !delta || delta->GetOffset_Internal() != 56 || !delta->HasAnyPropertyFlags(U::CPF_Parm))
+            return "guest_clock_fixture_tick_schema_unavailable";
+        const auto before = scope.hits;
+        const auto admitted_generation = scope.generation;
+        const auto sequence = scope.sequence;
+        const auto owner = scope.seat.save;
+        auto* saved = scope.schema.saved_time->ContainerPtrToValuePtr<void>(owner.Get());
+        const auto original = ticks(saved);
+        geometry->InitializeValue_InContainer(params.data());
+        delta->SetPropertyValueInContainer(params.data(), 0.0f);
+        widget->ProcessEvent(function, params.data());
+        geometry->DestroyValue_InContainer(params.data());
+        const bool verified = scope.generation == admitted_generation && scope.sequence == sequence && active() &&
+            owner.Get() && owner.Get() == scope.seat.save.Get() && scope.hits == before + 1 &&
+            scope.last_widget.Get() == widget && ticks(saved) == original;
+        return verified ? std::string_view{} : "guest_clock_fixture_tick_unverified";
+    }
+
     int probe(const Lua& lua)
     {
         if (!available() || !fixtures() || lua.get_stack_size() != 1 || !lua.is_integer(1) || !active())
@@ -510,27 +543,83 @@ namespace
             if (live(candidate) && candidate->GetClassPrivate() == scope.schema.widget) widget = candidate;
             return RC::LoopAction::Break;
         });
-        if (!widget || !scope.schema.widget_matches(scope.seat, widget))
-            return result(lua, false, "guest_clock_fixture_widget_unqualified");
-        auto* function = scope.schema.tick;
-        auto* geometry = field<U::FStructProperty>(function, STR("MyGeometry"));
-        auto* delta = field<U::FFloatProperty>(function, STR("InDeltaTime"));
-        alignas(16) std::array<std::byte, 64> params{};
-        if (function->GetNumParms() != 2 || function->GetReturnProperty() ||
-            function->GetParmsSize() < 60 || function->GetParmsSize() > params.size() ||
-            !geometry || geometry->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/SlateCore.Geometry")) ||
-            geometry->GetOffset_Internal() != 0 || geometry->GetSize() != 56 || !geometry->HasAnyPropertyFlags(U::CPF_Parm) ||
-            !delta || delta->GetOffset_Internal() != 56 || !delta->HasAnyPropertyFlags(U::CPF_Parm))
-            return result(lua, false, "guest_clock_fixture_tick_schema_unavailable");
-        const auto before = scope.hits;
-        auto* saved = scope.schema.saved_time->ContainerPtrToValuePtr<void>(scope.seat.save.Get());
-        const auto original = ticks(saved);
-        geometry->InitializeValue_InContainer(params.data());
-        delta->SetPropertyValueInContainer(params.data(), 0.0f);
-        widget->ProcessEvent(function, params.data());
-        geometry->DestroyValue_InContainer(params.data());
-        const bool verified = scope.hits == before + 1 && scope.last_widget.Get() == widget && ticks(saved) == original;
-        return result(lua, verified, verified ? "stock_widget_tick_verified" : "guest_clock_fixture_tick_unverified");
+        const auto refusal = tick_fixture(widget);
+        return result(lua, refusal.empty(), refusal.empty() ? "stock_widget_tick_verified" : refusal);
+    }
+
+    bool native_fixture_call(U::UFunction* function, std::size_t parameters, std::size_t size)
+    {
+        return live(function) && function->GetNumParms() == parameters && function->GetParmsSize() == size &&
+            function->HasAnyFunctionFlags(U::FUNC_Native) && !function->HasAnyFunctionFlags(U::FUNC_Net);
+    }
+
+    bool pointer_parameter(U::FProperty* property, std::size_t offset, bool output = false)
+    {
+        return property && property->GetSize() == sizeof(void*) &&
+            property->GetOffset_Internal() == offset && property->HasAnyPropertyFlags(U::CPF_Parm) &&
+            (output ? property->HasAnyPropertyFlags(U::CPF_ReturnParm)
+                    : !property->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm));
+    }
+
+    bool object_parameter(U::FObjectProperty* property, U::UClass* type, std::size_t offset, bool output = false)
+    {
+        return type && pointer_parameter(property, offset, output) && property->GetPropertyClass().Get() == type;
+    }
+
+    U::UObject* scratch_clock_widget()
+    {
+        struct CreateArgs { U::UObject* context; U::UClass* type; U::UObject* controller; U::UObject* result{}; };
+        auto* library = find<U::UObject>(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
+        auto* create = find<U::UFunction>(STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
+        auto* base = find<U::UClass>(STR("/Script/UMG.UserWidget"));
+        auto* kind = field<U::FClassProperty>(create, STR("WidgetType"));
+        auto* output = field<U::FObjectProperty>(create, STR("ReturnValue"));
+        if (!library || !library->HasAnyFlags(U::RF_ClassDefaultObject) || !base || !scope.schema.widget->IsChildOf(base) ||
+            !native_fixture_call(create, 4, sizeof(CreateArgs)) || create->GetOuterPrivate() != library->GetClassPrivate() ||
+            !create->HasAnyFunctionFlags(U::FUNC_Static) ||
+            !object_parameter(field<U::FObjectProperty>(create, STR("WorldContextObject")),
+                find<U::UClass>(STR("/Script/CoreUObject.Object")), offsetof(CreateArgs, context)) ||
+            !pointer_parameter(kind, offsetof(CreateArgs, type)) || kind->GetMetaClass().Get() != base ||
+            !object_parameter(field<U::FObjectProperty>(create, STR("OwningPlayer")),
+                find<U::UClass>(STR("/Script/Engine.PlayerController")), offsetof(CreateArgs, controller)) ||
+            !object_parameter(output, base, offsetof(CreateArgs, result), true) || output != create->GetReturnProperty())
+            return nullptr;
+        CreateArgs args{scope.seat.pawn.Get(), scope.schema.widget, scope.seat.controller.Get()};
+        library->ProcessEvent(create, &args);
+        return live(args.result) && args.result->GetClassPrivate() == args.type ? args.result : nullptr;
+    }
+
+    bool offscreen(U::UObject* widget)
+    {
+        auto* function = find<U::UFunction>(STR("/Script/UMG.Widget:IsInViewport"));
+        auto* output = function ? U::CastField<U::FBoolProperty>(function->GetReturnProperty()) : nullptr;
+        const auto* type = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
+        if (!live(widget) || !type || !widget->IsA(type) || !native_fixture_call(function, 1, 1) ||
+            !output || output->GetArrayDim() != 1 || output->GetOffset_Internal() != 0 ||
+            !output->IsNativeBool() || output->GetByteOffset() != 0) return false;
+        std::uint8_t result{};
+        widget->ProcessEvent(function, &result);
+        return !output->GetPropertyValueInContainer(&result);
+    }
+
+    std::string stock_clock_text(U::UObject* label)
+    {
+        auto* function = find<U::UFunction>(STR("/Script/UMG.TextBlock:GetText"));
+        auto* output = function ? U::CastField<U::FTextProperty>(function->GetReturnProperty()) : nullptr;
+        const auto size = U::FText::StaticSize();
+        if (!exact(label, STR("/Script/UMG.TextBlock")) || !function || function->GetOuterPrivate() != label->GetClassPrivate() ||
+            size <= 0 || size > U::FText::MaxStorageSize || !native_fixture_call(function, 1, size) || !output ||
+            output->GetArrayDim() != 1 || output->GetOffset_Internal() != 0 || output->GetSize() != size ||
+            !output->HasAllPropertyFlags(U::CPF_Parm | U::CPF_ReturnParm)) return {};
+        alignas(8) std::array<std::byte, U::FText::MaxStorageSize> data{};
+        output->InitializeValue_InContainer(data.data());
+        label->ProcessEvent(function, data.data());
+        const auto value = U::FText::StealFromBuffer(data.data());
+        auto text = RC::to_string(value.ToString());
+        if (text.size() > 512) return {};
+        for (auto& byte : text)
+            if (std::iscntrl(static_cast<unsigned char>(byte))) byte = ' ';
+        return text;
     }
 }
 
@@ -601,6 +690,51 @@ std::optional<silverfish::native_guest_clock::Report> silverfish::native_guest_c
     if (!available() || !scope.ordinary || !scope.seat.visible_world() || !active() ||
         !silverfish::native_guest_join::clock_visit_matches(static_cast<U::UWorld*>(scope.seat.world.Get()), scope.epoch, scope.map)) return {};
     return Report{scope.epoch, scope.map, scope.pawn, scope.sequence, scope.milliseconds, scope.original, scope.hits};
+}
+
+bool silverfish::native_guest_clock::ordinary_fixture_enabled()
+{
+    return installed.load(std::memory_order_acquire) && fixtures();
+}
+
+silverfish::native_guest_clock::FixtureProof silverfish::native_guest_clock::run_ordinary_fixture(
+    U::UWorld* world, std::string_view epoch, std::string_view map, std::int64_t sequence)
+{
+    if (!ordinary_fixture_enabled()) return {"guest_clock_fixture_scope_unavailable"};
+    const auto report = ordinary_report();
+    if (!report || scope.seat.world.Get() != world || report->epoch != epoch || report->map != map ||
+        report->sequence != sequence) return {"guest_clock_fixture_scope_unavailable"};
+    const auto saved = scope.seat.save;
+    auto* saved_time = scope.schema.saved_time;
+    const auto admitted_generation = scope.generation;
+    const auto minutes = report->milliseconds / 60'000;
+    const auto before = ticks(saved_time->ContainerPtrToValuePtr<void>(saved.Get()));
+    const auto widget = U::FWeakObjectPtr{scratch_clock_widget()};
+    if (!offscreen(widget.Get())) return {"guest_clock_fixture_widget_unavailable"};
+    if (!widget.Get() || scope.generation != admitted_generation || scope.sequence != sequence || !active())
+        return {"guest_clock_fixture_scope_unavailable"};
+
+    // WidgetBlueprintLibrary.Create does not run the offscreen Construct event.
+    // Initialize only this new widget's stock reference before its real Tick.
+    auto* instance = scope.seat.instance.Get();
+    auto* instance_field = field<U::FObjectProperty>(widget.Get(), STR("GameInstance"));
+    auto* type = instance_field ? instance_field->GetPropertyClass().Get() : nullptr;
+    if (!instance || !type || !instance->IsA(type)) return {"guest_clock_fixture_instance_unavailable"};
+    instance_field->SetObjectPropertyValue(instance_field->ContainerPtrToValuePtr<void>(widget.Get()), instance);
+    const auto text_block = U::FWeakObjectPtr{object_field(widget.Get(), STR("TextBlock_Name"))};
+    if (!exact(text_block.Get(), STR("/Script/UMG.TextBlock"))) return {"guest_clock_fixture_widget_unavailable"};
+    if (const auto refusal = tick_fixture(widget.Get()); !refusal.empty()) return {refusal};
+    auto text = stock_clock_text(text_block.Get());
+    const auto current = ordinary_report();
+    if (!current || scope.generation != admitted_generation || current->sequence != sequence ||
+        !saved.Get() || scope.seat.save.Get() != saved.Get() || scope.schema.saved_time != saved_time)
+        return {"guest_clock_fixture_scope_unavailable"};
+    const auto after = ticks(saved_time->ContainerPtrToValuePtr<void>(saved.Get()));
+    if (after != before || current->original != before / ticks_per_ms)
+        return {"guest_clock_fixture_saved_time_changed"};
+    const auto expected = std::format("{:02}:{:02}", (minutes / 60) % 24, minutes % 60);
+    if (text.find(expected) == std::string::npos) return {"guest_clock_fixture_stock_text_unverified"};
+    return {{}, std::move(text), before, after};
 }
 
 void silverfish::native_guest_clock::install_hooks()

@@ -82,12 +82,13 @@ namespace
     constexpr std::uint32_t guest_interaction_pawn_limit = 512;
     constexpr std::size_t native_command_limit = 1536;
     constexpr std::string_view guest_clock_action = "native-guest-clock-apply";
+    constexpr std::string_view guest_clock_fixture_action = "native-guest-clock-fixture";
     constexpr std::string_view guest_health_action = "native-guest-health-project";
 
     enum class State { idle, queued, taken, running, replied, too_large };
     enum class NativeCommand
     {
-        none, clock, health, title_select, title_release, title_menu_fixture,
+        none, clock, clock_fixture, health, title_select, title_release, title_menu_fixture,
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
@@ -218,7 +219,7 @@ namespace
         });
     }
 
-    NativeCommand classify_native_command(std::string_view payload)
+    NativeCommand classify_native_command(std::string_view payload, bool resident_guest)
     {
         if (payload.size() > native_command_limit ||
             !native_dispatch_installed.load(std::memory_order_acquire)) return NativeCommand::none;
@@ -229,6 +230,7 @@ namespace
         if (action_end == payload.npos) return NativeCommand::none;
         const auto action = payload.substr(0, action_end);
         if (action == guest_clock_action) return NativeCommand::clock;
+        if (resident_guest && action == guest_clock_fixture_action) return NativeCommand::clock_fixture;
         if (action == guest_health_action) return NativeCommand::health;
         for (const auto& [name, command] : resident_guest_actions)
             if (action == name) return command;
@@ -1308,9 +1310,11 @@ namespace
         }
     }
 
-    std::optional<ClockCommand> parse_clock_command(std::span<const std::string_view> fields)
+    std::optional<ClockCommand> parse_clock_command(std::span<const std::string_view> fields,
+                                                   NativeCommand action = NativeCommand::clock)
     {
-        if (fields.size() != 6 || fields[1] != guest_clock_action || fields[2].empty() ||
+        const auto expected = action == NativeCommand::clock_fixture ? guest_clock_fixture_action : guest_clock_action;
+        if (fields.size() != 6 || fields[1] != expected || fields[2].empty() ||
             fields[2].size() > 128 || fields[4].empty()) return {};
         const auto sequence = unsigned_field(fields[3]);
         const auto milliseconds = unsigned_field(fields[5]);
@@ -1378,6 +1382,46 @@ namespace
     }
 
     std::int64_t resident_status_sequence(std::string_view frame);
+
+    void dispatch_clock_fixture(std::int64_t ticket, std::span<const std::string_view> fields,
+                                std::string_view snapshot, RC::Unreal::UEngine* engine)
+    {
+        namespace clock = silverfish::native_guest_clock;
+        const auto request = parse_clock_command(fields, NativeCommand::clock_fixture);
+        const auto sequence = resident_status_sequence(snapshot);
+        if (!claim_native_command(ticket, NativeCommand::clock_fixture, request.has_value() && sequence > 0)) return;
+
+        const auto matches = [&request](const clock::Report& report) {
+            return report.map == request->map && report.epoch == request->epoch &&
+                report.sequence == request->sequence && report.milliseconds == request->milliseconds;
+        };
+        std::string_view refusal = "guest_clock_fixture_exact_sample_required";
+        std::string output{"native-guest-clock-reply\t1\t"};
+        output.append(request->id).append("\t").append(std::to_string(sequence));
+        if (const auto armed = clock::ordinary_report(); armed && matches(*armed))
+        {
+            const auto proof = clock::run_ordinary_fixture(silverfish::native_title_startup::command_world(engine),
+                request->epoch, request->map, request->sequence);
+            refusal = proof.refusal;
+            if (refusal.empty())
+            {
+                const auto projected = clock::ordinary_report();
+                const bool safe_text = !proof.text.empty() && proof.text.size() <= 512 &&
+                    std::ranges::none_of(proof.text, [](unsigned char ch) { return ch < 32 || ch == 127; });
+                if (projected && matches(*projected) && projected->hits == armed->hits + 1 &&
+                    proof.saved_ticks_before == proof.saved_ticks_after && safe_text)
+                {
+                    output.append("\taccepted\tstock guest time widget verified\n");
+                    append_clock_row(output, *projected);
+                    output.append("native-guest-clock-widget\t").append(std::to_string(proof.saved_ticks_before))
+                        .append("\t").append(std::to_string(proof.saved_ticks_after)).append("\t").append(proof.text).push_back('\n');
+                }
+                else refusal = "guest_clock_fixture_readback_unavailable";
+            }
+        }
+        if (!refusal.empty()) output.append("\terror\t").append(refusal).push_back('\n');
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+    }
 
     void dispatch_native_clock(std::int64_t ticket, std::span<const std::string_view> fields, std::string_view snapshot,
                                RC::Unreal::UEngine* engine, bool native_guest_owner)
@@ -2049,6 +2093,7 @@ namespace
         }
         const std::span<const std::string_view> fields{command_fields->values.data(), command_fields->count};
         if (action == NativeCommand::clock) dispatch_native_clock(ticket, fields, *snapshot, engine, native_owner == ResidentOwner::guest);
+        else if (action == NativeCommand::clock_fixture) dispatch_clock_fixture(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot);
         else if (resident_guest_command(action))
             dispatch_resident_guest(ticket, action, *command_fields, *snapshot, engine, native_owner == ResidentOwner::guest);
@@ -2753,15 +2798,18 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (!attached || state != State::idle || last_ticket == std::numeric_limits<std::int64_t>::max()) return 0;
     const auto native_title_action = native_title_attached ? classify_title_command({data, size}) : NativeCommand::none;
     if (native_title_attached && !title_command(native_title_action)) return 0;
-    const auto native_action = native_title_attached ? native_title_action : classify_native_command({data, size});
-    const bool resident_clock = native_resident_owner == ResidentOwner::guest && native_action == NativeCommand::clock;
-    if ((native_resident_owner == ResidentOwner::guest && !resident_guest_command(native_action) && !resident_clock) ||
+    const bool resident_guest = native_resident_owner == ResidentOwner::guest;
+    const auto native_action = native_title_attached ? native_title_action : classify_native_command({data, size}, resident_guest);
+    const bool clock_fixture = native_action == NativeCommand::clock_fixture;
+    if (clock_fixture && !silverfish::native_guest_clock::ordinary_fixture_enabled()) return 0;
+    const bool resident_clock = resident_guest && (native_action == NativeCommand::clock || clock_fixture);
+    if ((resident_guest && !resident_guest_command(native_action) && !resident_clock) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action))) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none)
     {
         const auto parsed = parse_native_command({data, size});
-        if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}))) return 0;
+        if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action))) return 0;
     }
     if (large_catalog.empty()) command.assign(data, size);
     else command = std::move(large_catalog);

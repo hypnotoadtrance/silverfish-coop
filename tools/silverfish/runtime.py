@@ -4090,7 +4090,8 @@ class Bridge:
         _, _, nonce, sequence, result, message = rows[0]
         if result != "accepted":
             raise RuntimeError(message or "The resident guest clock update was refused")
-        if len(rows) != 2 or len(fields) != 6 or len(rows[1]) != 9:
+        fixture = len(fields) == 6 and fields[1] == native_guest_clock.FIXTURE
+        if len(rows) != (3 if fixture else 2) or len(fields) != 6 or len(rows[1]) != 9:
             raise RuntimeError("The resident guest clock receipt was malformed")
         epoch, revision, area, milliseconds = fields[2:]
         row = rows[1]
@@ -4104,8 +4105,20 @@ class Bridge:
             raise RuntimeError("The resident guest clock receipt was malformed") from error
         if not 0 <= proof["calls"] <= 100000 or (proof["calls"] > 0) != (proof["state"] == "projected"):
             raise RuntimeError("The resident guest clock receipt contained invalid readback")
-        return {"state": "connected", "map": area, "native_guest_clock_snapshot_sequence": int(sequence),
-                "ack": {"id": nonce, "result": result, "message": message}, native_guest_clock.KEY: proof}
+        verified = {"state": "connected", "map": area, "native_guest_clock_snapshot_sequence": int(sequence),
+                    "ack": {"id": nonce, "result": result, "message": message}, native_guest_clock.KEY: proof}
+        if fixture:
+            widget = rows[2]
+            if (len(widget) != 4 or widget[0] != "native-guest-clock-widget"
+                    or not 0 < len(widget[3].encode("utf-8")) <= 512
+                    or any(ord(char) < 32 or ord(char) == 127 for char in widget[3])
+                    or widget[1] != widget[2] or not 0 < len(widget[1]) <= 19
+                    or not widget[1].isascii() or not widget[1].isdecimal()
+                    or not 0 <= (saved_ticks := int(widget[1])) < 2**63
+                    or proof["state"] != "projected" or saved_ticks // 10_000 != proof["original_client_milliseconds"]):
+                raise RuntimeError("The stock guest clock widget receipt could not be verified")
+            verified["native_guest_clock_widget"] = {"text": widget[3], "saved_ticks": saved_ticks}
+        return verified
 
     @staticmethod
     def _local_board_menu_reply(raw: str, fields: tuple[str, ...]) -> dict:
@@ -4441,7 +4454,7 @@ class Bridge:
                 return native_loose_pickup.parse_quest_reply(raw, fields)
             if action in native_prop_carry.COMPACT_ACTIONS and raw.startswith(native_prop_carry.REPLY + "\t"):
                 return native_prop_carry.parse_local_reply(raw, fields)
-            if action == native_guest_clock.APPLY and raw.startswith(native_guest_clock.REPLY + "\t"):
+            if action in (native_guest_clock.APPLY, native_guest_clock.FIXTURE) and raw.startswith(native_guest_clock.REPLY + "\t"):
                 return self._local_guest_clock_reply(raw, fields)
             status = self._parse_status(raw)
             if not status or status.get("ack", {}).get("id") != fields[0]:
