@@ -5,6 +5,7 @@ import ctypes
 from hashlib import sha256
 import os
 import re
+import uuid
 
 from tools.silverfish import native_host_save, runtime
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
@@ -13,13 +14,16 @@ from tools.silverfish.local_bridge import _loaded_bridge_library
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
-    STARTER_BAG, character_state, message, wait_for, worker_events,
+    STARTER_BAG, character_state, fingerprint, message, wait_for, worker_events,
 )
 
 
 STOCK_ZONE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"
 STOCK_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
 STOCK_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
+STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
+QUICK_SLOT_RECEIPT = "b-stock-quick-slot-proof.json"
+QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
                     (route.source, route.destination, route.entrance, route.kind) == (*leg, "Obsv_Etr", "overlap"))
                for leg in ((OBSERVATORY, CROSSROADS), (CROSSROADS, OBSERVATORY)))
@@ -88,10 +92,102 @@ async def local_inventory(fixture, name):
     return stock_inventory(profile, guid, name)
 
 
+def quick_slot_match(identity, row):
+    return (row.get("session"), row.get("visit"), row.get("map")) == (
+        identity["session"], identity["visit"], identity["map"])
+
+
+def quick_slot_row(reply, guid, selected=True):
+    tag, identity, index, selection, actor = reply.decode("ascii").split("\t")
+    assert (tag, identity, index) == ("quick-slot", guid, "1"), reply
+    assert (selection == index) == selected and actor.startswith("Wep_RustyPistol_C ") == selected, reply
+    return {"guid": guid, "slot": int(index), "selected": int(selection), "actor": actor}
+
+
+def quick_slot_arguments(host, character, pawn, guid):
+    return "|".join((host.last_game["save_scope"], character, pawn, guid))
+
+
+async def quick_slot_canonical(engine, host, character, pawn, guid, area):
+    body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, area, character, pawn)
+    header, *rows = body.splitlines()
+    layout, _, _, selected, _ = header.split(b"\t")
+    assert layout == b"inventory-layout" and selected == b"1", header
+    row, = [entry.split(b"\t", 5) for entry in rows
+            if entry.startswith(b"item\tequipment\t1\t" + guid.encode("ascii") + b"\t")]
+    assert row[4] == QUICK_SLOT_PISTOL and b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=7" in row[5], row
+    return sha256(row[5]).hexdigest()
+
+
+async def observe_guest_sidearm(fixture, client, identity, guid, *, after=0):
+    def observed():
+        report = client.last_game.get("native_guest_equipment_selection", {})
+        if (report.get("map"), report.get("pawn"), report.get("guid")) == (
+                identity["map"], identity["pawn"], guid) and report["sequence"] > after:
+            return report
+        return None
+
+    stock = await wait_for(observed, "the stock guest sidearm selection", timeout=8)
+    readback = quick_slot_row(await fixture.action(17, guid), guid)
+    return {**readback, "pawn": stock["pawn"], "selection_sequence": stock["sequence"]}
+
+
+async def prove_guest_quick_slot(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    expected = await message(shared / "b-stock-quick-slot-stage.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    guid = expected["guid"]
+    quick_slot_row(await fixture.action(15, guid), guid, selected=False)
+    pressed = await fixture.action(16, guid)
+    assert pressed == b"stock_sidearm_started", pressed
+    local = await observe_guest_sidearm(fixture, client, identity, guid)
+
+    def settled():
+        return next((entry for entry in worker_events(client.control)
+                     if entry.get("event") == "native_guest_equipment_selected"
+                     and entry.get("sequence") == local["selection_sequence"]), None)
+
+    proof = await wait_for(settled, "the authenticated host quick-slot receipt", timeout=9)
+    canonical = proof["native_guest_weapon"]
+    assert (canonical["map"], canonical["pawn"], canonical["guid"], canonical["status"], canonical["stored_ammo"]) == (
+        OBSERVATORY, expected["host_pawn"], guid, "equipped", 7), canonical
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-quick-slot-applied.json", {**identity, "local": local, "host_receipt": canonical})
+
+
+async def prove_host_quick_slot(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    guid = uuid.uuid4().hex.upper()
+    arguments = quick_slot_arguments(host, character, pawn, guid)
+    quick_slot_row(await fixture.action(15, arguments), guid, selected=False)
+    runtime.write_json(shared / "b-stock-quick-slot-stage.json", {**identity, "guid": guid, "host_pawn": pawn})
+    result = await message(shared / "a-stock-quick-slot-applied.json", lambda row: quick_slot_match(identity, row),
+                           timeout=23)
+    canonical = quick_slot_row(await fixture.action(17, arguments), guid)
+    canonical["payload_sha256"] = await quick_slot_canonical(engine, host, character, pawn, guid, OBSERVATORY)
+    assert canonical["guid"] == result["local"]["guid"]
+    assert fingerprint(engine.profile, engine.session_directory) == before and checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / QUICK_SLOT_RECEIPT, {**identity, "verified": True, "pid": engine.pid,
+        "guest": result["local"], "host": canonical, "no_save_writes": True})
+
+
+def quick_slot_proof(shared):
+    try:
+        return runtime.read_json(shared / QUICK_SLOT_RECEIPT)
+    except FileNotFoundError:
+        return None
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
     runtime.write_json(shared / "a-travel-0.json", {**identity, "map": OBSERVATORY, "inventory": before})
+    if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        initial = {**identity, "map": OBSERVATORY}
+        await run_optional(shared, initial, "a", prove_guest_quick_slot(shared, fixture, client, initial),
+                           name="quick-slot", area=OBSERVATORY)
     if os.environ.get(STOCK_CRATE_FLAG) == "1":
         from . import _native_stock_crate_live_fixture as crates
 
@@ -120,6 +216,13 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         identity = {**old, "map": route.destination, "visit": client.zone_epoch, "sequence": sequence,
                     "pawn": frame["pawns"]["local"]["name"], "inventory": inventory}
         assert identity["pawn"] != old["pawn"]
+        if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
+            try:
+                old_selection = old.get("quick_slot", {}).get("selection_sequence", seed["guest"]["selection_sequence"])
+                identity["quick_slot"] = await observe_guest_sidearm(fixture, client, identity, seed["guest"]["guid"],
+                                                                    after=old_selection)
+            except (AssertionError, RuntimeError, TimeoutError) as error:
+                identity["quick_slot"] = {"error": repr(error)}
         runtime.write_json(shared / f"a-travel-{index}.json", identity)
         if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
             from . import _native_stock_door_live_fixture as doors
@@ -139,6 +242,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
+    if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_quick_slot(shared, fixture, engine, host, guest,
+                                                                     character, pawn, checkpoint),
+                           name="quick-slot", area=OBSERVATORY)
     if os.environ.get(STOCK_CRATE_FLAG) == "1":
         from . import _native_stock_crate_live_fixture as crates
 
@@ -201,6 +310,17 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         legs.append({"departure": event, "arrival": arrival, "arrival_visit": visit, "source_driver": driver,
                      "destination_driver": old_driver, "guest_pawn": target, "guest_save": guest_save,
                      "verified_inventory": inventory})
+        if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
+            try:
+                guid = seed["host"]["guid"]
+                payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination)
+                local = guest["quick_slot"]
+                assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
+                assert payload == seed["host"]["payload_sha256"]
+                legs[-1]["quick_slot"] = {"verified": True, "guid": guid, "guest": local, "canonical_slot": 1,
+                                          "payload_sha256": payload}
+            except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
+                legs[-1]["quick_slot"] = {"verified": False, "error": repr(error)}
         pawn = target
         if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
             from . import _native_stock_door_live_fixture as doors

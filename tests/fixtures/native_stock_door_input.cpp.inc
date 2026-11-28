@@ -5,6 +5,25 @@ namespace silverfish::stock_door_fixture
 {
     namespace U = RC::Unreal;
 
+    std::string_view select_stock_sidearm(U::UObject* pawn)
+    {
+        const auto& binding = resident.binding;
+        if (!env_flag("SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF") || !fixture_enabled() || !available() ||
+            binding.pawn.Get() != pawn || !live_scope(binding) || !resident_visit_matches() || !standing(pawn) ||
+            Clock::now() >= binding.expires || event_depth)
+            return "stock_quick_slot_input_owner_unavailable";
+        auto* action = find<U::UObject>(STR("/Game/Classes/Player/Player_Inputs/IA_Slot_SideArm.IA_Slot_SideArm"));
+        const auto wrapper = live(action) ? bind_wrapper(pawn->GetClassPrivate(), action, STR(
+            "/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Slot_SideArm_K2Node_EnhancedInputActionEvent_26"), 2)
+            : Wrapper{};
+        ValueFactory factory;
+        if (!wrapper.function.Get() || !factory.bind(action, wrapper.value->GetStruct().Get()))
+            return "stock_quick_slot_started_wrapper_unavailable";
+        factory.dispatch(pawn, action, wrapper, true);
+        return binding.pawn.Get() == pawn && live_scope(binding) && resident_visit_matches()
+            ? "stock_sidearm_started" : "stock_quick_slot_input_owner_changed";
+    }
+
     template <bool host>
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
                                         const char* private_flag)
