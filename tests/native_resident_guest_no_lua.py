@@ -34,8 +34,10 @@ def save_fingerprint(profile, campaign=None):
     assert saved.is_dir() and saved.resolve(strict=True) == saved, saved
     candidates = [path for path in saved.rglob("*.sav") if path.name != "Config.sav"]
     if campaign is not None:
-        candidates.extend(path for path in (campaign / "campaign.json", campaign / "campaign.previous.json")
+        checkpoint = campaign / "save"
+        candidates.extend(path for path in (checkpoint / "campaign.json", checkpoint / "campaign.previous.json")
                           if path.is_file())
+        assert checkpoint / "campaign.json" in candidates, checkpoint
     fingerprints = {}
     for path in candidates:
         assert path.is_file() and path.resolve(strict=True) == path, path
@@ -331,12 +333,26 @@ async def verify(title, progress):
             assert (receipt["map"], receipt["pawn"], receipt["guid"], receipt["before"], receipt["after"],
                     receipt["reserve_before"], receipt["reserve_after"]) == (area, host_pawn, guid, 7, 8, 9, 8), receipt
             operation = match["operation_id"]
-            native = match[RELOAD_PROJECTION]
+            assert re.fullmatch(r"[0-9a-f]{32}", operation), match
+            native = match.get(RELOAD_PROJECTION)
+            refused = next((entry for entry in reversed(client.control._event_tail(64))
+                            if entry["event"] == "native_guest_reload_projection_unavailable"
+                            and entry.get("operation_id") == operation), None)
+            diagnosis = {"operation": operation, "input_sequence": sequence, "canonical": receipt,
+                         "projection": native, "projection_refusal": refused}
+            progress["reload_diagnostic"] = diagnosis
+            try:
+                diagnosis["local_stock"] = await reload_test_item(bridge, "read")
+            except (AssertionError, OSError, RuntimeError, ValueError) as read_error:
+                diagnosis["local_stock_error"] = str(read_error)
+            assert native is not None, (f"Native reload projection missing for {operation}. "
+                                        f"Refusal {refused['reason'] if refused else 'no refusal event'}. "
+                                        f"Local stock {diagnosis.get('local_stock', diagnosis.get('local_stock_error'))}")
             assert (native["operation"], native["guid"], native["rounds"], native["reserve"]) == (
                 operation, guid, 8, 8), native
             assert type(native["revision"]) is int and native["revision"] > 0, native
             assert isinstance(native["clip"], str) and native["clip"].startswith("/Game/"), native
-            assert await reload_test_item(bridge, "read") == "8,8,8"
+            assert diagnosis.get("local_stock") == "8,8,8", diagnosis
 
             replay = await authenticated(RELOAD_ACTION, f"{guid}@{client.zone_epoch}", operation)
             assert replay["native_guest_weapon"] == receipt, replay
