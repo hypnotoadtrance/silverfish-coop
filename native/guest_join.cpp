@@ -3,10 +3,16 @@
 #include "listener_bind.hpp"
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
+#include "world_path.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <memory>
+#include <utility>
+#include <vector>
 
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -25,7 +31,19 @@ namespace
     constexpr auto transition_poll = std::chrono::milliseconds{50};
     constexpr auto connection_poll = std::chrono::milliseconds{250};
 
-    enum class Stage { joining, connected, disconnected, leaving };
+    enum class Stage { joining, connected, disconnected, leaving, returning_for_rejoin, held_title };
+
+    struct Rejoin
+    {
+        std::string visit, map;
+        std::uint16_t port;
+
+        bool matches(std::string_view next_visit, std::string_view destination, std::uint16_t endpoint) const
+        {
+            return visit == next_visit && map == destination && port == endpoint;
+        }
+    };
+
     struct Guest
     {
         std::string id, session, visit, map;
@@ -41,6 +59,10 @@ namespace
         bool returning{}, closing{};
         Clock::time_point deadline{}, next_poll{};
         std::string_view error;
+        std::optional<Rejoin> rejoin;
+        std::vector<std::string> earlier_visits;
+        // A rejoin does not consume its authorization until the new pawn binds.
+        std::unique_ptr<Guest> held_visit;
 
         save::GuestStart start() const { return {session, visit, map, seed, milliseconds, static_seed}; }
         travel::GuestConnection network() const { return {driver.Get(), server.Get()}; }
@@ -48,6 +70,18 @@ namespace
     thread_local std::optional<Guest> guest;
 
     save::TitleResult refused(std::string_view reason) { return {false, false, reason}; }
+
+    bool visit_id(std::string_view id)
+    {
+        return id.size() == 32 && id.find_first_not_of('0') != id.npos && std::ranges::all_of(id, [](char byte) {
+            return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+        });
+    }
+
+    bool returning_to_title()
+    {
+        return guest->stage == Stage::leaving || guest->stage == Stage::returning_for_rejoin;
+    }
 
     std::optional<census::Snapshot> observe(U::UWorld* world, bool read_save)
     {
@@ -59,9 +93,10 @@ namespace
         return current;
     }
 
-    void start_leaving()
+    void start_return()
     {
-        guest->stage = Stage::leaving;
+        const bool rejoining = !guest->closing && (guest->rejoin || guest->held_visit);
+        guest->stage = rejoining ? Stage::returning_for_rejoin : Stage::leaving;
         guest->returning = false;
         guest->deadline = Clock::now() + timeout;
         guest->next_poll = {};
@@ -71,7 +106,7 @@ namespace
 
     save::TitleResult request_leave(U::UWorld* world, const std::optional<title::Input>& at_title)
     {
-        if (guest->stage == Stage::leaving) return {true, false, "stock guest return already requested"};
+        if (returning_to_title()) return {true, false, "stock guest return already requested"};
         auto departure = std::optional<travel::Prepared>{};
         if (at_title && guest->source.Get() == world && guest->stage == Stage::joining)
             departure = travel::prepare_pending_guest_return(*at_title);
@@ -82,29 +117,25 @@ namespace
         }
         if (!departure) return refused("The stock guest return to title is unavailable");
         if (!travel::request(*departure)) return refused("The stock guest return to title was refused");
-        if (guest->stage != Stage::leaving) start_leaving();
+        if (!returning_to_title()) start_return();
         return {true, true, "stock native guest return to title requested"};
     }
 
-    bool finish_return(const title::Input& current)
+    save::TitleResult release_title(const title::Input& current)
     {
-        auto error = std::string_view{};
+        save::TitleResult result;
         if (const auto id = save::selected_id(); id == guest->id)
+            result = save::release_at_title(current.world, current.controller, guest->id);
+        else if (id.empty())
         {
-            const auto result = save::release_at_title(current.world, current.controller, guest->id);
-            if (!result.accepted) error = result.message;
+            const auto error = title::refresh_singleplayer(current);
+            result = error.empty() ? save::TitleResult{true, true, "restored stock singleplayer save"} : refused(error);
         }
-        else if (id.empty()) error = title::refresh_singleplayer(current);
-        else error = "The returning guest save scope changed";
-        if (!error.empty())
-        {
-            if (guest->error == error) return false;
-            guest->error = error;
-            return true;
-        }
+        else result = refused("The returning guest save scope changed");
+        if (!result.accepted) return result;
         census::reset_phase();
         guest.reset();
-        return true;
+        return result;
     }
 
     bool report_error(std::string_view message)
@@ -113,22 +144,61 @@ namespace
         guest->error = message;
         return true;
     }
+
+    bool finish_return(const title::Input& current)
+    {
+        if (guest->stage != Stage::returning_for_rejoin || guest->closing)
+        {
+            const auto result = release_title(current);
+            return result.accepted || report_error(result.message);
+        }
+        if (save::selected_id() != guest->id || !guest->save.Get())
+            return report_error("The returning guest save scope changed before rejoin");
+
+        if (auto held = std::move(guest->held_visit)) guest.emplace(std::move(*held));
+        if (!guest->rejoin) return report_error("The returning guest authorization was lost");
+
+        // Stock has already torn down the old client world. Keep the scoped
+        // save allocation until the authorized visit consumes it or we leave.
+        guest->source = current.world;
+        guest->world.Reset();
+        guest->driver.Reset();
+        guest->server.Reset();
+        guest->return_source.Reset();
+        guest->returning = false;
+        guest->pawn.clear();
+        guest->connection.clear();
+        guest->error = {};
+        guest->stage = Stage::held_title;
+        census::reset_phase();
+        return true;
+    }
 }
 
 bool join::active() { return guest.has_value(); }
 
-bool join::observation_due() { return guest && Clock::now() >= guest->next_poll; }
+bool join::observation_due()
+{
+    return guest && (guest->stage != Stage::held_title || guest->closing) && Clock::now() >= guest->next_poll;
+}
+
+bool join::awaiting_rejoin() { return guest && guest->stage == Stage::held_title && !guest->closing; }
 
 save::TitleResult join::begin(const title::Input& current, std::string_view id, const save::GuestStart& start,
     std::uint16_t port)
 {
-    if (guest) return refused("A native guest join is already active");
+    const bool rejoining = awaiting_rejoin();
+    if (guest && !rejoining) return refused("A native guest join is already active");
     if (save::selected_id() != id) return refused("The co-op save scope did not match");
+    auto* held_save = rejoining ? guest->save.Get() : nullptr;
+    if (rejoining && (!held_save || current.world != guest->source.Get() || guest->id != id ||
+        guest->session != start.session || !guest->rejoin || !guest->rejoin->matches(start.visit, start.map, port)))
+        return refused("The native guest rejoin did not match the authorized visit");
     const auto departure = travel::prepare_guest(current, port);
     if (!departure) return refused("The stock guest travel request is unavailable");
     const auto staged = save::prepare_guest_start(current.world, current.controller, id, start);
     const auto rollback = [&] (std::string_view reason) -> save::TitleResult {
-        if (staged.mutated)
+        if (staged.mutated && !rejoining)
         {
             const auto released = save::release_at_title(current.world, current.controller, id);
             if (!released.accepted) return released;
@@ -136,18 +206,57 @@ save::TitleResult join::begin(const title::Input& current, std::string_view id, 
         return {false, staged.mutated, reason};
     };
     if (!staged.save) return rollback(staged.reason);
+    if (rejoining && staged.save != held_save) return rollback("The private guest save changed before rejoin");
     if (!silverfish::native_listener_bind::arm_guest(current.world))
         return rollback("The private co-op guest socket is unavailable");
+    auto previous = rejoining ? std::make_unique<Guest>(std::move(*guest)) : nullptr;
     guest.emplace(Guest{std::string{id}, std::string{start.session}, std::string{start.visit}, std::string{start.map},
         {start.map.begin(), start.map.end()}, start.seed, start.milliseconds, start.static_seed, port,
         U::FWeakObjectPtr{current.world}, U::FWeakObjectPtr{staged.save}});
+    guest->held_visit = std::move(previous);
     guest->deadline = Clock::now() + timeout;
     if (census::update_phase(census::PhaseAction::join) && travel::request(*departure))
-        return {true, true, "stock native guest travel requested"};
-    guest.reset();
+        return {true, true, rejoining ? "stock native guest rejoin requested" : "stock native guest travel requested"};
+    if (auto held = std::move(guest->held_visit)) guest.emplace(std::move(*held));
+    else guest.reset();
     census::reset_phase();
     silverfish::native_listener_bind::cancel_guest(current.world);
     return rollback("The stock guest travel request was refused");
+}
+
+save::TitleResult join::prepare_rejoin(U::UWorld* world, std::string_view id,
+    std::string_view session, std::string_view current_visit, std::string_view next_visit,
+    std::string_view destination, std::uint16_t port)
+{
+    if (!U::IsInGameThreadRaw() || !guest || guest->closing || guest->id != id || save::selected_id() != id)
+        return refused("The co-op save scope did not match");
+    if (guest->session != session || guest->visit != current_visit)
+        return refused("The native guest visit did not match");
+    if (guest->rejoin)
+        return guest->rejoin->matches(next_visit, destination, port)
+            ? save::TitleResult{true, false, "stock native guest rejoin already authorized"}
+            : refused("A different native guest rejoin is already authorized");
+    if (!visit_id(next_visit) || next_visit == current_visit || !silverfish::world_path::package(destination) ||
+        destination == title_map || !port || std::ranges::any_of(guest->earlier_visits, [next_visit](const std::string& visit) {
+            return visit == next_visit;
+        }))
+        return refused("The next native guest visit was invalid");
+    if (guest->stage != Stage::connected || guest->world.Get() != world)
+        return refused("The native guest is not connected in the current visit");
+    const auto current = observe(world, false);
+    if (!current || !save::guest_view_matches(world, id, guest->save.Get()))
+        return refused("The scoped native guest connection or pawn save was lost");
+    const auto departure = travel::prepare_guest_return(world, current->controller, guest->network());
+    if (!departure) return refused("The stock guest return to title is unavailable");
+
+    guest->rejoin.emplace(Rejoin{std::string{next_visit}, std::string{destination}, port});
+    if (!travel::request(*departure))
+    {
+        guest->rejoin.reset();
+        return refused("The stock guest return to title was refused");
+    }
+    if (!returning_to_title()) start_return();
+    return {true, true, "stock native guest return for rejoin requested"};
 }
 
 save::TitleResult join::leave(U::UWorld* world, const std::optional<title::Input>& current,
@@ -156,17 +265,38 @@ save::TitleResult join::leave(U::UWorld* world, const std::optional<title::Input
     if (!guest || guest->id != id || save::selected_id() != id)
         return refused("The co-op save scope did not match");
     if (guest->session != session || guest->visit != visit) return refused("The native guest visit did not match");
-    return request_leave(world, current);
+    if (guest->stage == Stage::held_title)
+    {
+        if (!current || current->world != world || guest->source.Get() != world)
+            return refused("The stock guest return title was unavailable");
+        guest->rejoin.reset();
+        start_return();
+        guest->returning = true;
+        const auto result = release_title(*current);
+        if (!result.accepted) report_error(result.message);
+        return result;
+    }
+    if (guest->stage == Stage::returning_for_rejoin)
+    {
+        guest->rejoin.reset();
+        guest->held_visit.reset();
+        guest->stage = Stage::leaving;
+        return {true, true, "stock native guest return will release the save scope"};
+    }
+    auto held = std::move(guest->held_visit);
+    const auto result = request_leave(world, current);
+    if (!result.accepted) guest->held_visit = std::move(held);
+    return result;
 }
 
 bool join::accept_load(U::UWorld* source, std::wstring_view map, bool listen,
     std::wstring_view host, int port, U::UPendingNetGame* pending)
 {
     if (!guest || !source || listen || save::selected_id() != guest->id) return false;
-    if (map == title_package && !pending && host.empty() &&
-        (guest->source.Get() == source || guest->world.Get() == source))
+    if (map == title_package && !pending && host.empty() && guest->stage != Stage::held_title &&
+        (guest->world.Get() == source || (guest->stage != Stage::connected && guest->source.Get() == source)))
     {
-        if (guest->stage != Stage::leaving) start_leaving();
+        if (!returning_to_title()) start_return();
         guest->return_source = source;
         guest->returning = true;
         return true;
@@ -194,7 +324,13 @@ bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
     if (!guest || Clock::now() < guest->next_poll) return false;
     const auto now = Clock::now();
     guest->next_poll = now + (guest->stage == Stage::connected ? connection_poll : transition_poll);
-    if (guest->stage == Stage::leaving)
+    if (guest->stage == Stage::held_title)
+    {
+        if (!guest->closing || !current) return false;
+        const auto result = release_title(*current);
+        return result.accepted || report_error(result.message);
+    }
+    if (returning_to_title())
     {
         if (current && guest->returning && current->world != guest->return_source.Get()) return finish_return(*current);
         return now >= guest->deadline && report_error("The native guest did not return to the stock title");
@@ -220,6 +356,11 @@ bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
                 guest->pawn = observed->pawns.front().name;
                 guest->connection = RC::to_string(observed->server_connection->GetFullName());
                 guest->error = {};
+                if (auto held = std::move(guest->held_visit))
+                {
+                    guest->earlier_visits = std::move(held->earlier_visits);
+                    guest->earlier_visits.push_back(std::move(held->visit));
+                }
                 return true;
             }
             if (now >= guest->deadline) return report_error(bound.reason);
@@ -254,12 +395,23 @@ std::string join::status_rows()
     {
         case Stage::joining: row.append("joining\t"); break;
         case Stage::connected: row.append("connected\t"); break;
-        case Stage::disconnected: row.append("disconnected\t"); break;
-        case Stage::leaving: row.append("leaving\t"); break;
+        case Stage::disconnected:
+        case Stage::held_title: row.append("disconnected\t"); break;
+        case Stage::leaving:
+        case Stage::returning_for_rejoin: row.append("leaving\t"); break;
     }
     const bool connected = guest->stage == Stage::connected;
     const bool in_world = guest->world.Get() != nullptr;
     row.append(in_world ? std::string_view{guest->map} : title_map).append(connected ? "\t0\t1\n" : "\t0\t0\n");
+    const auto& authorization = guest->held_visit ? *guest->held_visit : *guest;
+    if (authorization.rejoin && (guest->stage == Stage::returning_for_rejoin || guest->stage == Stage::held_title))
+    {
+        const auto& plan = *authorization.rejoin;
+        row.append("native-guest-rejoin\t").append(guest->stage == Stage::held_title ? "ready" : "returning");
+        row.append("\t").append(authorization.id).append("\t").append(authorization.session);
+        row.append("\t").append(authorization.visit).append("\t").append(plan.visit).append("\t").append(plan.map);
+        row.append("\t").append(std::to_string(plan.port)).push_back('\n');
+    }
     if (connected)
     {
         const auto static_text = !guest->static_seed ? "~" : !*guest->static_seed ? "-" : std::to_string(**guest->static_seed);

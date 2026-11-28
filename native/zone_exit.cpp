@@ -1992,6 +1992,13 @@ namespace
 
 namespace silverfish::native_zone
 {
+    bool cooked_campaign_world(std::string_view package)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !world_path::package(package) ||
+            package == "/Game/Classes/Maps/MainMenu_P") return false;
+        return map_package_status(RC::to_wstring(package)) == "world";
+    }
+
     bool visible_actor_level(Unreal::AActor* actor, Unreal::UWorld* world)
     {
         return active_exit_level(actor, world);

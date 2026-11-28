@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 namespace RC::LuaMadeSimple
 {
     class Lua;
@@ -13,6 +15,8 @@ namespace RC::Unreal
 
 namespace silverfish::native_zone
 {
+    // Qualify a campaign destination against the installed cooked Asset Registry on the game thread.
+    bool cooked_campaign_world(std::string_view package);
     bool visible_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     void install_hooks();
     void uninstall_hooks();

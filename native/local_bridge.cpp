@@ -7,7 +7,9 @@
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "title_startup.hpp"
+#include "world_path.hpp"
 #include "world_scene.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -78,7 +80,11 @@ namespace
     constexpr std::string_view guest_health_action = "native-guest-health-project";
 
     enum class State { idle, queued, taken, running, replied, too_large };
-    enum class NativeCommand { none, clock, health, title_select, title_release, host_resume, host_capture, host_leave, guest_join, guest_leave };
+    enum class NativeCommand
+    {
+        none, clock, health, title_select, title_release,
+        host_resume, host_capture, host_leave, guest_join, guest_rejoin, guest_leave
+    };
     std::mutex mutex;
     std::mutex status_mutex;
     std::condition_variable changed;
@@ -1074,7 +1080,8 @@ namespace
     {
         return action == NativeCommand::title_select || action == NativeCommand::title_release ||
             action == NativeCommand::host_resume || action == NativeCommand::host_capture || action == NativeCommand::host_leave ||
-            action == NativeCommand::guest_join || action == NativeCommand::guest_leave;
+            action == NativeCommand::guest_join || action == NativeCommand::guest_rejoin ||
+            action == NativeCommand::guest_leave;
     }
 
     bool native_scope_id(std::string_view id)
@@ -1107,8 +1114,6 @@ namespace
         return port && *port ? port : std::nullopt;
     }
 
-    constexpr std::string_view native_proof_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
-
     struct NativeGuestPlan
     {
         silverfish::native_save_scope::GuestStart start;
@@ -1119,7 +1124,7 @@ namespace
     {
         const auto& value = fields.values;
         if ((fields.count != 9 && fields.count != 10) || !native_scope_id(value[3]) || !native_scope_id(value[4]) ||
-            value[5] != native_proof_map) return {};
+            !silverfish::world_path::package(value[5])) return {};
         const auto port = loopback_port(value[6]);
         const auto seed = title_number<std::int32_t>(value[7]);
         const auto milliseconds = title_number<std::int64_t>(value[8]);
@@ -1137,7 +1142,7 @@ namespace
 
     NativeCommand classify_title_command(std::string_view payload)
     {
-        if (payload.size() > 256) return NativeCommand::none;
+        if (payload.size() > 384) return NativeCommand::none;
         const auto fields = parse_native_command(payload);
         if (!fields || fields->count < 3 || !native_scope_id(fields->values[2])) return NativeCommand::none;
         const auto action = fields->values[1];
@@ -1145,12 +1150,16 @@ namespace
         {
             const auto name = fields->values[3];
             const auto map = fields->values[4];
-            if (stock_generation(name) && map == native_proof_map && loopback_port(fields->values[5]))
+            if (stock_generation(name) && silverfish::world_path::package(map) && loopback_port(fields->values[5]))
                 return NativeCommand::host_resume;
         }
         if (action == "native-host-capture" && fields->count == 4 && stock_generation(fields->values[3]))
             return NativeCommand::host_capture;
         if (action == "native-guest-join" && parse_native_guest_plan(*fields)) return NativeCommand::guest_join;
+        if (action == "native-guest-rejoin" && fields->count == 8 && native_scope_id(fields->values[3]) &&
+            native_scope_id(fields->values[4]) && native_scope_id(fields->values[5]) &&
+            silverfish::world_path::package(fields->values[6]) && loopback_port(fields->values[7]))
+            return NativeCommand::guest_rejoin;
         if (action == "native-guest-leave" && fields->count == 5 && native_scope_id(fields->values[3]) &&
             native_scope_id(fields->values[4])) return NativeCommand::guest_leave;
         if (fields->count != 3) return NativeCommand::none;
@@ -2176,13 +2185,30 @@ namespace silverfish::local_bridge
             result = host::leave(world, scope);
         else if (action == NativeCommand::guest_leave)
             result = guest::leave(world, input, scope, fields->values[3], fields->values[4]);
-        else if (input && rows && rows->startup && !host::active() && !guest::active())
+        else if (action == NativeCommand::guest_rejoin)
+        {
+            if (native_zone::cooked_campaign_world(fields->values[6]))
+                result = guest::prepare_rejoin(world, scope, fields->values[3], fields->values[4],
+                    fields->values[5], fields->values[6], loopback_port(fields->values[7]).value());
+            else result = {false, false, "The requested campaign map is unavailable"};
+        }
+        else if (input && rows && rows->startup && !host::active() &&
+            (!guest::active() || (action == NativeCommand::guest_join && guest::awaiting_rejoin())))
         {
             if (action == NativeCommand::host_resume)
-                result = host::begin(*input, scope, fields->values[3], fields->values[4], loopback_port(fields->values[5]).value());
+            {
+                if (native_zone::cooked_campaign_world(fields->values[4]))
+                    result = host::begin(*input, scope, fields->values[3], fields->values[4], loopback_port(fields->values[5]).value());
+                else result = {false, false, "The requested campaign map is unavailable"};
+            }
             else if (action == NativeCommand::guest_join)
             {
-                if (const auto plan = parse_native_guest_plan(*fields)) result = guest::begin(*input, scope, plan->start, plan->port);
+                if (const auto plan = parse_native_guest_plan(*fields))
+                {
+                    if (native_zone::cooked_campaign_world(plan->start.map))
+                        result = guest::begin(*input, scope, plan->start, plan->port);
+                    else result = {false, false, "The requested campaign map is unavailable"};
+                }
             }
             else result = action == NativeCommand::title_select ? save::select_at_title(input->world, scope)
                 : save::release_at_title(input->world, input->controller, scope);

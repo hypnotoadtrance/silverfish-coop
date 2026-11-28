@@ -10,7 +10,7 @@ from tools.silverfish import native_host_save, native_title_entry, runtime, udp_
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
 from tools.silverfish.local_bridge import LocalBridge, LocalCommandNotSubmitted, NativeTitleStartup
 from tools.silverfish.title_handoff import _isolated_stock_title
-from tools.silverfish.travel import CROSSROADS, OBSERVATORY
+from tools.silverfish.travel import OBSERVATORY
 
 
 GENERATION = "SFCoop_5397f2853ba94f13bc51ef46c15b50c6"
@@ -137,7 +137,7 @@ async def verify_native_title_host_resume(engine, source: Path, *, timeout=20) -
         for label, scope_id, generation, map_name, requested_port, may_refuse_submit in (
             ("wrong_scope", next_scope.id, GENERATION, OBSERVATORY, str(port), False),
             ("missing_generation", scope.id, native_host_save.new_slot(), OBSERVATORY, str(port), False),
-            ("unsupported_map", scope.id, GENERATION, CROSSROADS, str(port), True),
+            ("missing_map", scope.id, GENERATION, "/Game/Classes/Maps/CoopMissingProofMap", str(port), False),
             ("invalid_port", scope.id, GENERATION, OBSERVATORY, "0", True),
         ):
             sequence = await command(label, "native-host-resume", scope_id, generation, map_name, requested_port,
