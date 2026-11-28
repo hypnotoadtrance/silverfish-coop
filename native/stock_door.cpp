@@ -182,12 +182,18 @@ namespace
 
     std::optional<Hinge> qualify(const Door::Seat& seat, U::UObject* actor, std::string_view* diagnostic = nullptr)
     {
-        if (diagnostic) *diagnostic = "stock_door_actor_owner_unavailable";
+        if (diagnostic) *diagnostic = "stock_door_actor_class_unavailable";
         auto* type = find<U::UClass>(base_path);
-        if (!type || !live(actor) || !actor->IsA(type) ||
-            !(actor_in_world(actor, seat.world, 3) || (seat.server && actor_in_world(actor, seat.world, 1))) ||
-            !actor->HasAnyFlags(U::RF_WasLoaded) ||
-            static_cast<U::AActor*>(actor)->GetLevel() != object(seat.world, STR("PersistentLevel"))) return {};
+        if (!type || !live(actor) || !actor->IsA(type)) return {};
+        if (diagnostic) *diagnostic = "stock_door_actor_level_unavailable";
+        auto* ending = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+        auto* level = object(seat.world, STR("PersistentLevel"));
+        if (!live(level) || !ending || ending->GetPropertyValueInContainer(actor) ||
+            static_cast<U::AActor*>(actor)->GetLevel() != level) return {};
+        // Guests project the stock visual actor in the exact persistent
+        // level of their admitted connection. Only dispatch requires authority.
+        if (diagnostic) *diagnostic = "stock_door_actor_authority_unavailable";
+        if (!seat.server && (!actor_in_world(actor, seat.world, 3) || !actor->HasAnyFlags(U::RF_WasLoaded))) return {};
         auto* root = object(actor, STR("RootComponent"));
         auto* arrow = object(actor, STR("Arrow"));
         auto* panel = object(actor, STR("DoorMesh"));
