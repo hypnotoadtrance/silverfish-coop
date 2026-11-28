@@ -63,6 +63,7 @@ async def verify(title, progress):
     connection = await direct_ip.connect(guest_directory, "127.0.0.1", request["port"], "", build, service.PROTOCOL)
     profile = connection.session()
     assert profile["native_zones"] is True
+    check_errors = {}
 
     async def watch(label, **fields):
         progress["step"] = label
@@ -177,13 +178,19 @@ async def verify(title, progress):
         assert type(start.get("seed")) is int and type(start.get("milliseconds")) is int and start["milliseconds"] > 0, start
         packets = client.transport.game_packets_sent, client.transport.game_packets_received
         assert min(packets) > 0, packets
-        clock = await project_clock(client.bridge, frame, scope, client.zone_epoch, local, label)
-        health = await project_health(client, scope, label, OBSERVATORY, local)
         proof = {"scope": scope.id, "sequence": frame["sequence"], "pawn": local,
                  "world_start": start, "packets": list(packets), "relay_port": client.transport.address[1],
                  "stock_port": client.transport.unreal_local_port}
         await watch(label, **proof)
-        return {**proof, "clock": clock, "health": health}
+        for check, verify, args in (
+            ("clock", project_clock, (client.bridge, frame, scope, client.zone_epoch, local, label)),
+            ("health", project_health, (client, scope, label, OBSERVATORY, local)),
+        ):
+            try:
+                proof[check] = await verify(*args)
+            except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
+                check_errors[f"{label}_{check}"] = {"type": type(error).__name__, "detail": str(error)[:1024]}
+        return proof
 
     def isolated(frame, scope):
         assert _isolated_stock_title(frame, saved) and frame["save_scope"] == scope, frame
@@ -240,8 +247,11 @@ async def verify(title, progress):
                     await client.leave_for_rejoin(client.last_game)
                     held = isolated(client.last_game, scope.id)
                     assert held > evidence[label]["sequence"]
-                    health = evidence[label]["health"]
-                    await require_health_refusal(engine.bridge, health["identity"], health["applied"], health["maximum"])
+                    if health := evidence[label].get("health"):
+                        try:
+                            await require_health_refusal(engine.bridge, health["identity"], health["applied"], health["maximum"])
+                        except (AssertionError, OSError, RuntimeError, ValueError) as error:
+                            check_errors["held_health"] = {"type": type(error).__name__, "detail": str(error)[:1024]}
                     await watch("held", scope=scope.id, sequence=held)
                     evidence["held"] = {"scope": scope.id, "sequence": held}
                     evidence["rejoin"] = await visit(client, scope, "rejoin", renew=True)
@@ -269,8 +279,9 @@ async def verify(title, progress):
     assert evidence["initial"]["scope"] != evidence["second"]["scope"]
     assert evidence["released"]["sequence"] < evidence["second"]["sequence"] < evidence["second_released"]["sequence"]
     assert_private_saved_tree(title.profile)
-    return {"verified": True, "pid": title.pid, "ordinary_attachment": True, "commands": commands,
-            "worlds": evidence, "wrong_scope_declined": True, "clock_cleared_at_title": True}
+    return {"verified": not check_errors, "pid": title.pid, "ordinary_attachment": True, "commands": commands,
+            "worlds": evidence, "wrong_scope_declined": True, "clock_cleared_at_title": True,
+            "check_errors": check_errors}
 
 
 async def run_fixture(title):
