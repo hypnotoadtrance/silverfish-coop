@@ -91,11 +91,12 @@ namespace
         return type && field && field->GetStruct().Get() == type;
     }
 
-    bool callable(U::UFunction* function, U::UObject* object, int count, int size)
+    bool callable(U::UFunction* function, U::UObject* object, int count, int size, int storage = 0)
     {
         auto* owner = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
         return owner && live(object) && object->IsA(owner) && function->GetFunc() &&
-            function->GetNumParms() == count && function->GetParmsSize() == size &&
+            function->GetNumParms() == count && function->GetParmsSize() >= size &&
+            function->GetParmsSize() <= (storage ? storage : size) &&
             function->HasAnyFunctionFlags(U::FUNC_Native) && !function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Static);
     }
 
@@ -124,24 +125,27 @@ namespace
     }
 
     bool teleport_arrival(const session::HostRoster& roster, const TransformPart& position, const TransformPart& rotation,
-        U::UScriptStruct* vector, U::UScriptStruct* rotator)
+        U::UScriptStruct* vector, U::UScriptStruct* rotator, std::string_view& diagnostic)
     {
         static U::FWeakObjectPtr teleport_cache, control_cache;
         auto* teleport = loaded<U::UFunction>(teleport_cache, STR("/Script/Engine.Actor:K2_TeleportTo"));
         auto* aim = loaded<U::UFunction>(control_cache, STR("/Script/Engine.Controller:SetControlRotation"));
         constexpr int transform_size = sizeof(TransformPart);
         constexpr int result_offset = 2 * transform_size;
-        if (!callable(teleport, roster.pawn, 3, result_offset + 1) ||
+        struct Parameters { TransformPart position, orientation; std::uint8_t moved{}; };
+        diagnostic = "The stock arrival teleport schema did not match";
+        if (!callable(teleport, roster.pawn, 3, result_offset + 1, sizeof(Parameters)) ||
             !transform_parameter(teleport, STR("DestLocation"), 0, vector) ||
-            !transform_parameter(teleport, STR("DestRotation"), transform_size, rotator) ||
-            !callable(aim, roster.controller, 1, transform_size) || aim->GetReturnProperty() ||
-            !transform_parameter(aim, STR("NewRotation"), 0, rotator)) return false;
+            !transform_parameter(teleport, STR("DestRotation"), transform_size, rotator)) return false;
         auto* result = U::CastField<U::FBoolProperty>(teleport->GetReturnProperty());
         if (!result || result->GetArrayDim() != 1 || result->GetOffset_Internal() != result_offset ||
             result->GetSize() != 1) return false;
-        struct Parameters { TransformPart position, orientation; std::uint8_t moved{}; };
+        diagnostic = "The stock arrival control rotation schema did not match";
+        if (!callable(aim, roster.controller, 1, transform_size) || aim->GetReturnProperty() ||
+            !transform_parameter(aim, STR("NewRotation"), 0, rotator)) return false;
         Parameters parameters{position, rotation};
         const U::FWeakObjectPtr pawn{roster.pawn}, controller{roster.controller};
+        diagnostic = "The stock arrival teleport did not retain the destination pawn";
         roster.pawn->ProcessEvent(teleport, &parameters);
         if (!result->GetPropertyValueInContainer(&parameters) ||
             pawn.Get() != roster.pawn || controller.Get() != roster.controller ||
@@ -446,14 +450,16 @@ bool travel::request(const Prepared& prepared)
 }
 
 std::optional<travel::Arrival> travel::place_overlap_arrival(const session::HostRoster& roster,
-    std::string_view tag, bool allow_stock_spawn)
+    std::string_view tag, bool allow_stock_spawn, std::string_view& diagnostic)
 {
+    diagnostic = "The destination listen seat could not place the travelling host";
     if (!available() || tag.empty() || tag.size() > 64 || tag == "None" ||
         !current_stock_host(roster.world, roster.controller, roster.driver)) return {};
     session::Pawn local;
     if (object_property(roster.controller, STR("Pawn")) != roster.pawn ||
         !session::read_pawn(roster.world, roster.pawn, false, local)) return {};
     const auto fallback = [&](std::string_view reason) -> std::optional<Arrival> {
+        diagnostic = reason;
         if (!allow_stock_spawn) return {};
         return Arrival{local.name, "stock-spawn:" + std::string{reason}, {local.x, local.y, local.z}};
     };
@@ -475,7 +481,7 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
         auto* property = U::CastField<U::FStrProperty>(candidate->GetPropertyByNameInChain(STR("EntranceTag")));
         if (!property || property->GetArrayDim() != 1) return;
         const auto name = property->GetPropertyValueInContainer(candidate);
-        if (std::wstring_view{*name, static_cast<std::size_t>(name.Len())} == entrance &&
+        if (name.Len() == entrance.size() && std::wstring_view{*name, entrance.size()} == entrance &&
             silverfish::native_zone::visible_actor_level(candidate, roster.world))
         {
             duplicate |= marker != nullptr;
@@ -505,9 +511,11 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
         return fallback("arrival-arrow-unavailable");
     const bool persistent = marker->GetOuterPrivate() == object_property(roster.world, STR("PersistentLevel"));
     const auto full_name = RC::to_utf8_string(marker->GetFullName());
+    diagnostic = "The stock arrival marker name was unavailable";
     if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos ||
-        !teleport_arrival(roster, *position, *rotation, vector, rotator))
+        !teleport_arrival(roster, *position, *rotation, vector, rotator, diagnostic))
         return {};
+    diagnostic = "The stock arrival teleport did not reach the entrance marker";
     if (!session::read_pawn(roster.world, roster.pawn, false, local)) return {};
     const double x = local.x - (*position)[0], y = local.y - (*position)[1], z = local.z - (*position)[2];
     if (x * x + y * y + z * z > 200.0 * 200.0) return {};

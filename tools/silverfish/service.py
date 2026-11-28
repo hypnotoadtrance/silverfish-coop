@@ -1568,6 +1568,7 @@ class Host:
                                    reason=str(error)[:256],
                                    observed_map=last_frame.get("map"), observed_state=last_frame.get("state"),
                                    host_pawn=bool(last_frame.get("pawns", {}).get("local")),
+                                   diagnostic=last_frame.get("diagnostic"),
                                    status_error=bridge.status_error)
             self.stopping = True
             raise

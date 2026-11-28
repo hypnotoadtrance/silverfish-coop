@@ -61,7 +61,7 @@ namespace silverfish::native_host_travel
     // Success means stock OpenLevel was called. Observe the new world separately.
     bool request(const Prepared& prepared);
     std::optional<Arrival> place_overlap_arrival(const session_observation::HostRoster& roster,
-        std::string_view tag, bool allow_stock_spawn);
+        std::string_view tag, bool allow_stock_spawn, std::string_view& diagnostic);
     // Return a qualified local controller to the stock title after its connection is gone.
     bool request_local_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller);
     void register_lua(RC::LuaMadeSimple::Lua& lua);

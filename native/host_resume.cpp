@@ -294,15 +294,33 @@ namespace
         session::HostRoster roster;
     };
 
-    std::optional<OrdinaryHostSeat> observe_ordinary_host(U::UWorld* world, std::string_view map)
+    std::optional<OrdinaryHostSeat> observe_ordinary_host(U::UWorld* world, std::string_view map,
+        std::string_view* diagnostic = nullptr)
     {
         auto* stock = ordinary->save.Get();
-        if (!world || !stock || !save::host_resume_installed(world, ordinary->id, stock)) return {};
+        if (!world || !stock || !save::host_resume_installed(world, ordinary->id, stock))
+        {
+            if (diagnostic) *diagnostic = "The destination did not retain the scoped host save";
+            return {};
+        }
         auto census = session::observe_host_roster(world, map);
-        auto observed = census.roster ? session::read_host_snapshot(*census.roster) : std::nullopt;
-        if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty()) return {};
+        if (!census.roster)
+        {
+            if (diagnostic) *diagnostic = census.reason;
+            return {};
+        }
+        auto observed = session::read_host_snapshot(*census.roster);
+        if (!observed || !observed->driver || observed->server_connection || observed->pawns.empty())
+        {
+            if (diagnostic) *diagnostic = "The destination host listener has no qualified local pawn";
+            return {};
+        }
         const auto& local = observed->pawns.front();
-        if (local.guest_slot != 0 || local.save != stock) return {};
+        if (local.guest_slot != 0 || local.save != stock)
+        {
+            if (diagnostic) *diagnostic = "The destination host pawn did not adopt its scoped save";
+            return {};
+        }
         return OrdinaryHostSeat{std::move(*observed), std::move(*census.roster)};
     }
 
@@ -755,7 +773,8 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
     if (ordinary->stage == OrdinaryStage::changing_zone && ordinary->load_seen && ordinary->travel &&
         result.map == ordinary->travel->destination.map && world != ordinary->source.Get())
     {
-        auto observed = observe_ordinary_host(world, result.map);
+        ordinary->diagnostic = "The destination did not expose its scoped host pawn and listener";
+        auto observed = observe_ordinary_host(world, result.map, &ordinary->diagnostic);
         if (observed && observed->roster.driver != ordinary->travel->source_driver.Get() &&
             observed->roster.guests.empty())
         {
@@ -768,22 +787,28 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             }
             if (!change.placement)
                 change.placement = travel::place_overlap_arrival(observed->roster, change.entrance,
-                    now >= change.placement_deadline);
+                    now >= change.placement_deadline, ordinary->diagnostic);
             const auto phase = session::observe_phase({result.map, true, true, false, true, true});
-            if (change.placement && phase && phase->phase == session::Phase::hosting &&
-                guests::retire_travel_source(observed->roster, ordinary->save.Get(), ordinary->id, ordinary->map))
+            if (change.placement)
             {
-                ordinary->arrival = std::move(change.placement);
-                ordinary->map = result.map;
-                ordinary->package = std::move(change.destination.package);
-                ordinary->arrival_world = world;
-                ordinary->travel.reset();
-                ordinary->restored.reset();
-                ordinary->checkpoint.reset();
-                ordinary->stage = OrdinaryStage::hosting;
-                ordinary->diagnostic = {};
-                // Refresh the pawn position on the destination after stock teleport.
-                if (auto placed = observe_ordinary_host(world, result.map)) adopt(std::move(*placed));
+                if (!phase || phase->phase != session::Phase::hosting)
+                    ordinary->diagnostic = "The destination did not acquire the native host session phase";
+                else if (!guests::retire_travel_source(observed->roster, ordinary->save.Get(), ordinary->id, ordinary->map))
+                    ordinary->diagnostic = "The destination could not retire the committed source guest roster";
+                else
+                {
+                    ordinary->arrival = std::move(change.placement);
+                    ordinary->map = result.map;
+                    ordinary->package = std::move(change.destination.package);
+                    ordinary->arrival_world = world;
+                    ordinary->travel.reset();
+                    ordinary->restored.reset();
+                    ordinary->checkpoint.reset();
+                    ordinary->stage = OrdinaryStage::hosting;
+                    ordinary->diagnostic = {};
+                    // Refresh the pawn position on the destination after stock teleport.
+                    if (auto placed = observe_ordinary_host(world, result.map)) adopt(std::move(*placed));
+                }
             }
         }
     }
@@ -837,7 +862,8 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
     }
     else if (ordinary->stage == OrdinaryStage::changing_zone && now >= ordinary->deadline)
     {
-        ordinary->diagnostic = "The native host did not complete the stock zone transition";
+        if (ordinary->diagnostic.empty())
+            ordinary->diagnostic = "The native host did not complete the stock zone transition";
         if (current_stock_title(world, current)) hold_ordinary_title();
         else if (world == ordinary->source.Get() && result.map == ordinary->map)
         {
