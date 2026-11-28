@@ -14,6 +14,7 @@ from tools.silverfish.travel import OBSERVATORY
 
 
 RESULT = "native-resident-guest-no-lua.json"
+PROGRESS = "native-resident-guest-no-lua-progress.json"
 REQUEST = "native-resident-guest-no-lua-host.json"
 OBSERVATION = "native-resident-guest-no-lua-observation.json"
 HOST_OBSERVED = "native-resident-guest-no-lua-host-observed.json"
@@ -89,12 +90,21 @@ async def verify(title, progress):
     profile = connection.session()
     assert profile["native_zones"] is True
     check_errors = {}
+    progress["check_errors"] = check_errors
+
+    def record_check_error(key, error):
+        detail = "\n".join((str(error), *getattr(error, "__notes__", ())))
+        check_errors[key] = {"type": type(error).__name__, "detail": detail[:1024]}
+        runtime.write_json(mailbox / PROGRESS, {"pid": title.pid, **progress})
 
     async def watch(label, **fields):
         progress["step"] = label
         runtime.write_json(shared / OBSERVATION, {"step": label, "pid": title.pid, **fields})
-        return await read_event(shared / HOST_OBSERVED,
-                                lambda row: (row.get("step"), row.get("pid")) == (label, title.pid))
+        reply = await read_event(shared / HOST_OBSERVED,
+                                 lambda row: (row.get("step"), row.get("pid")) == (label, title.pid))
+        if "error" in reply:
+            raise AssertionError(f"Host watcher failed at {label}: {reply['error']}")
+        return reply
 
     async def project_clock(bridge, frame, scope, epoch, pawn, label):
         progress["step"] = "clock_" + label
@@ -401,8 +411,7 @@ async def verify(title, progress):
             try:
                 proof[check] = await verify(*args)
             except (AssertionError, KeyError, OSError, RuntimeError, ValueError) as error:
-                detail = "\n".join((str(error), *getattr(error, "__notes__", ())))
-                check_errors[f"{label}_{check}"] = {"type": type(error).__name__, "detail": detail[:1024]}
+                record_check_error(f"{label}_{check}", error)
         return proof
 
     def isolated(frame, scope):
@@ -467,7 +476,7 @@ async def verify(title, progress):
                         try:
                             await require_health_refusal(engine.bridge, health["identity"], health["applied"], health["maximum"])
                         except (AssertionError, OSError, RuntimeError, ValueError) as error:
-                            check_errors["held_health"] = {"type": type(error).__name__, "detail": str(error)[:1024]}
+                            record_check_error("held_health", error)
                     await watch("held", scope=scope.id, sequence=held)
                     evidence["held"] = {"scope": scope.id, "sequence": held}
                     evidence["rejoin"] = await visit(client, scope, "rejoin", renew=True)
