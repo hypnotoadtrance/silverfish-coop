@@ -4,6 +4,8 @@ This page records native integration tests across development builds. Check the 
 
 ## Replication and travel pacing
 
+On development build `ce1656d1`, an isolated Direct IP pair verified native guest health binding with co-op Lua disabled on the guest. The scoped C++ command applied the requested health on initial join, reconnect, and a second character. The following stock frame showed the change as regeneration resumed. The probe restored the original health, rejected requests for a different pawn or visit, and rejected the old guest request after return to title. The copied singleplayer saves matched. [Guest lifecycle proof](../tests/native_resident_guest_no_lua.py)
+
 On development build `7f3f49b2`, the ordinary C++ guest ran the stock clock widget's Tick with the co-op Lua module disabled. The isolated Direct IP pair checked the time shown by the stock widget on initial join, reconnect, and a second character. It checked the raw saved time before and after each Tick, rejected stale samples and samples from a different visit, and verified that the clock state cleared at the title. [Guest lifecycle proof](../tests/native_resident_guest_no_lua.py)
 
 In a separate isolated launch of the same build, the ordinary C++ host loaded a copied Observatory checkpoint with co-op Lua disabled. The host published the active map, saved time, world seeds, game rules, and faction reputation through the in-memory bridge. The proof matched those values against the checkpoint, verified that the scene rows cleared on return to title, and matched the copied saves byte for byte. [Host lifecycle proof](../tests/native_resident_host_no_lua.py)
