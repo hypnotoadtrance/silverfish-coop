@@ -26,7 +26,10 @@ _PORTABLE = "resident-portable.json"
 _SCRIPT_SOURCE = "mod/SilverfishCoop/Scripts/"
 _RUNTIME_SOURCE = layout.RUNTIME + "/"
 _RUNTIME_MANIFEST = _RUNTIME_SOURCE + install_stage.MANIFEST
-_REQUIRED_GAMEPLAY_BINDINGS = ("SilverfishSetNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement")
+_REQUIRED_GAMEPLAY_BINDINGS = (
+    "SilverfishSetNativeGuestWorldStart", "SilverfishSetNativePropCarryMovement",
+    "SilverfishAuthoredLootProfile", "SilverfishAuthoredLootIndices", "SilverfishAuthoredLootLayout",
+)
 
 _START = r"""Project Silverfish Co-op | Windows co-op trial {version}
 
@@ -153,7 +156,7 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
     loader = install_stock._pinned(ue4ss / runtime.CPP_RUNTIME_DLL, install_stock.UE4SS_OFFICIAL[runtime.CPP_RUNTIME_DLL])
 
     scripts = {Path(name.removeprefix(_SCRIPT_SOURCE)): data for name, data in sources.items()
-               if name.startswith(_SCRIPT_SOURCE)}
+               if name.startswith(_SCRIPT_SOURCE) and name != _SCRIPT_SOURCE + "authored_loot_registry.lua"}
     stage = {
         "schema": 1, "game_build": _GAME_BUILD, "stock_files": 1 + len(runtime.STOCK_PACKAGES),
         "mod_version": version,

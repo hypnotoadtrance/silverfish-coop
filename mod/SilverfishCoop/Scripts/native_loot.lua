@@ -6,6 +6,9 @@ local catalog_indices = SilverfishAuthoredLootIndices
 local catalog_layout = SilverfishAuthoredLootLayout
 local native_catalog = type(catalog_profile) == "function" and type(catalog_indices) == "function"
     and type(catalog_layout) == "function"
+if not native_catalog and os.getenv("SILVERFISH_COOP_INSTALLED_TITLE") == "1" then
+    error("The installed co-op runtime is missing the native loot catalog", 0)
+end
 local registry = not native_catalog and require("authored_loot_registry") or nil
 
 local crate_class = "/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C"

@@ -27,7 +27,7 @@ class ResidentDropTests(unittest.TestCase):
         gameplay[64:70] = b"PE\0\0\x64\x86"
         gameplay[87] = 0x20
         gameplay[88:90] = b"\x0b\x02"
-        gameplay.extend(b"SilverfishSetNativeGuestWorldStart\0SilverfishSetNativePropCarryMovement\0")
+        gameplay.extend(b"\0".join(name.encode("ascii") for name in resident_drop._REQUIRED_GAMEPLAY_BINDINGS) + b"\0")
         self.gameplay = self.write(self.root / "native.dll", gameplay)
 
         self.ue4ss = self.root / "UE4SS"
@@ -45,6 +45,7 @@ class ResidentDropTests(unittest.TestCase):
             "authored_wall_routes.lua": b"return {}\n",
         }
         sources = {f"mod/SilverfishCoop/Scripts/{name}": data for name, data in self.scripts.items()}
+        sources["mod/SilverfishCoop/Scripts/authored_loot_registry.lua"] = b"return {}\n"
         self.enterContext(patch.object(release_bundle, "_sources", return_value=sources))
         manifest = b'{"schema":1}'
         self.runtime_folder = "runtime-" + sha256(manifest).hexdigest()[:16]
@@ -90,6 +91,8 @@ class ResidentDropTests(unittest.TestCase):
             self.assertTrue(all(archive.read(path.as_posix()) == b"" for path in activation))
             stage = json.loads(archive.read(runtime.PORTABLE_STAGE_MANIFEST.as_posix()))
             self.assertEqual(stage["lua_files"]["main.lua"], sha256(b"return true\n").hexdigest())
+            self.assertNotIn("authored_loot_registry.lua", stage["lua_files"])
+            self.assertNotIn((binary / runtime.MOD_SCRIPTS / "authored_loot_registry.lua").as_posix(), archive.namelist())
             self.assertEqual(stage["cpp_death_lab"]["addon"], sha256(self.gameplay.read_bytes()).hexdigest())
             descriptor = json.loads(archive.read((embedded / "resident-portable.json").as_posix()))
             self.assertEqual(set(descriptor), {"schema", "shipping_sha256", "features", "isolated_features"})
