@@ -1,6 +1,7 @@
 #include "interaction_input.hpp"
 #include "content_paths.hpp"
 #include "critter_view.hpp"
+#include "guest_join.hpp"
 #include "mosby_station_input.hpp"
 #include "mindcore_input.hpp"
 #include "npc_barter.hpp"
@@ -246,6 +247,16 @@ namespace
         Unreal::FWeakObjectPtr focus{};
     };
 
+    struct ResidentInteraction
+    {
+        Scope binding;
+        Unreal::FWeakObjectPtr save;
+        std::string session, visit, map, scope;
+        std::array<Receipt, pending_limit> receipts{};
+        std::size_t first{}, count{}, event_depth{};
+        Unreal::FWeakObjectPtr event_focus;
+    };
+
     struct ScopedInteraction
     {
         Unreal::FWeakObjectPtr actor{}, component{}, pawn{};
@@ -308,6 +319,8 @@ namespace
     std::atomic<std::uint64_t> generation{1};
     std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
     Scope scope;
+    ResidentInteraction resident;
+    std::uint64_t resident_sequence{};
     PropCarryMovement prop_movement;
     ScopedInteraction wire_board, dialogue_input, valve_input, stash_input, lantern_input;
     ScopedInteraction lantern_ignition;
@@ -438,7 +451,7 @@ namespace
         return wrapper;
     }
 
-    std::string_view bind_scope(Scope& next, Address requested, bool host)
+    std::string_view bind_scope(Scope& next, Address requested, bool host, Unreal::UObject* known_pawn = nullptr)
     {
         auto* pawn_type = find<Unreal::UClass>(pawn_path);
         auto* controller_type = find<Unreal::UClass>(controller_path);
@@ -450,11 +463,18 @@ namespace
         if (!pawn_type || !controller_type || !instance_type || !player_type || !connection_type ||
             !action_type || !live(action) || action->GetClassPrivate() != action_type)
             return "stock_interact_class_unavailable";
-        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
-            if (address(candidate) != requested) return RC::LoopAction::Continue;
-            if (live(candidate) && candidate->GetClassPrivate() == pawn_type) next.pawn = candidate;
-            return RC::LoopAction::Break;
-        });
+        if (known_pawn)
+        {
+            if (live(known_pawn) && known_pawn->GetClassPrivate() == pawn_type) next.pawn = known_pawn;
+        }
+        else
+        {
+            Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
+                if (address(candidate) != requested) return RC::LoopAction::Continue;
+                if (live(candidate) && candidate->GetClassPrivate() == pawn_type) next.pawn = candidate;
+                return RC::LoopAction::Break;
+            });
+        }
         auto* pawn = next.pawn.Get();
         if (!pawn) return "stock_interact_exact_pawn_unavailable";
         auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
@@ -1343,35 +1363,85 @@ namespace
     }
 
 
-    bool exact_dispatch(Unreal::UObject* pawn, Unreal::UFunction* function)
+    bool exact_dispatch(Unreal::UObject* pawn, Unreal::UFunction* function, const Scope& current = scope)
     {
-        return pawn && function && pawn == scope.pawn.Get() && function == scope.started.function.Get();
+        return pawn && function && pawn == current.pawn.Get() && function == current.started.function.Get();
     }
 
-    Unreal::FWeakObjectPtr pressed_focus(Unreal::UObject* pawn)
+    Unreal::FWeakObjectPtr pressed_focus(Unreal::UObject* pawn, bool host)
     {
         // The stock focus can change before the co-op input queue is drained.
-        if (scope.host) return {};
+        if (host) return {};
         auto* can_interact = field<Unreal::FBoolProperty>(pawn, STR("CanInteract"));
         if (!can_interact || !can_interact->GetPropertyValueInContainer(pawn)) return {};
         auto* component = object_field(pawn, STR("InteractionTarget_Component"));
         return live(component) ? Unreal::FWeakObjectPtr{component} : Unreal::FWeakObjectPtr{};
     }
 
+    bool action_source_matches(const Scope& binding, const void* parameters)
+    {
+        return parameters && binding.started.source->GetObjectPropertyValue(
+            binding.started.source->ContainerPtrToValuePtr<void>(parameters)) == binding.action.Get();
+    }
+
+    bool valid_press(Iteration& iteration, const Scope& binding, Unreal::UObject* pawn, const void* parameters,
+        Clock::time_point now)
+    {
+        if (!parameters || iteration.OriginalFunctionCallPrevented() || now >= binding.expires ||
+            !live_scope(binding) || !standing(pawn) || !action_source_matches(binding, parameters))
+            return false;
+        const auto elapsed = binding.started.elapsed->GetPropertyValueInContainer(parameters);
+        const auto triggered = binding.started.triggered->GetPropertyValueInContainer(parameters);
+        return std::isfinite(elapsed) && elapsed >= 0 && std::isfinite(triggered) && triggered >= 0;
+    }
+
     void record(Iteration& iteration, Unreal::UObject* pawn, const void* parameters, Unreal::FWeakObjectPtr focus)
     {
         const auto now = Clock::now();
-        if (!parameters || iteration.OriginalFunctionCallPrevented() || now >= scope.expires ||
-            !live_scope(scope) || !standing(pawn) || sequence == max_sequence ||
-            scope.started.source->GetObjectPropertyValue(
-                scope.started.source->ContainerPtrToValuePtr<void>(parameters)) != scope.action.Get()) return;
-        const auto elapsed = scope.started.elapsed->GetPropertyValueInContainer(parameters);
-        const auto triggered = scope.started.triggered->GetPropertyValueInContainer(parameters);
-        if (!std::isfinite(elapsed) || elapsed < 0 || !std::isfinite(triggered) || triggered < 0) return;
+        if (sequence == max_sequence || !valid_press(iteration, scope, pawn, parameters, now)) return;
         discard_expired(now);
         if (count == pending_limit) return;
         receipts[(first + count) % pending_limit] = {++sequence, now + receipt_lifetime, focus};
         ++count;
+    }
+
+    bool resident_visit_matches()
+    {
+        auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
+        auto* pawn = resident.binding.pawn.Get();
+        auto* save = resident.save.Get();
+        return live(save) && object_field(pawn, STR("Save")) == save &&
+            silverfish::native_guest_join::ordinary_visit_matches(world, resident.session, resident.visit,
+                                                                 resident.map, resident.scope);
+    }
+
+    void discard_resident_press()
+    {
+        resident.first = (resident.first + 1) % pending_limit;
+        --resident.count;
+    }
+
+    void prune_resident_presses(Clock::time_point now)
+    {
+        while (resident.count)
+        {
+            const auto& press = resident.receipts[resident.first];
+            if (now < press.expires && live(press.focus.Get())) break;
+            discard_resident_press();
+        }
+    }
+
+    void record_resident(Iteration& iteration, Unreal::UObject* pawn, const void* parameters,
+        Unreal::FWeakObjectPtr focus)
+    {
+        const auto now = Clock::now();
+        if (!live(focus.Get()) || resident_sequence == max_sequence ||
+            !valid_press(iteration, resident.binding, pawn, parameters, now) || !resident_visit_matches()) return;
+        prune_resident_presses(now);
+        if (resident.count == pending_limit) return;
+        resident.receipts[(resident.first + resident.count) % pending_limit] = {
+            ++resident_sequence, now + receipt_lifetime, focus};
+        ++resident.count;
     }
 
     bool current_prop_grip(const PropCarryMovement& bound, Clock::time_point now)
@@ -1440,6 +1510,13 @@ namespace
     void event_pre(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, void* parameters)
     {
         if (!available()) return;
+        if (resident.binding.generation && exact_dispatch(pawn, function, resident.binding))
+        {
+            if (resident.event_depth++ == 0)
+                resident.event_focus = action_source_matches(resident.binding, parameters)
+                    ? pressed_focus(pawn, false) : Unreal::FWeakObjectPtr{};
+            return;
+        }
         if (lean_trace.active) observe_lean_dispatch(iteration, pawn, function, parameters, LeanTraceStage::event_pre);
         if (function && function == prop_movement.notify && pawn == prop_movement.actor.Get())
         {
@@ -1457,9 +1534,8 @@ namespace
         if (event_depth++ == 0)
         {
             event_consumed = false;
-            event_source_matches = parameters && scope.started.source->GetObjectPropertyValue(
-                scope.started.source->ContainerPtrToValuePtr<void>(parameters)) == scope.action.Get();
-            event_focus = event_source_matches ? pressed_focus(pawn) : Unreal::FWeakObjectPtr{};
+            event_source_matches = action_source_matches(scope, parameters);
+            event_focus = event_source_matches ? pressed_focus(pawn, scope.host) : Unreal::FWeakObjectPtr{};
             if (event_source_matches && !iteration.OriginalFunctionCallPrevented() &&
                 ((sewer_answering && queue_sewer_dialogue(pawn)) || (!event_focus.Get() && queue_visible_lantern_press(pawn))))
             {
@@ -1473,6 +1549,15 @@ namespace
     void event_post(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, void* parameters)
     {
         if (!available()) return;
+        if (resident.binding.generation && exact_dispatch(pawn, function, resident.binding))
+        {
+            if (resident.event_depth && --resident.event_depth == 0)
+            {
+                record_resident(iteration, pawn, parameters, resident.event_focus);
+                resident.event_focus.Reset();
+            }
+            return;
+        }
         if (lean_trace.active) observe_lean_dispatch(iteration, pawn, function, parameters, LeanTraceStage::event_post);
         if (!exact_dispatch(pawn, function) || !event_depth) return;
         if (--event_depth != 0) return;
@@ -1486,11 +1571,16 @@ namespace
         // ProcessEvent owns its whole synchronous dispatch, including the VM.
         // Script-to-script invocations can reach the wrapper without ProcessEvent.
         if (!available() || frame.Object() != pawn) return;
+        if (resident.binding.generation && exact_dispatch(pawn, frame.Node(), resident.binding))
+        {
+            if (!resident.event_depth) record_resident(iteration, pawn, frame.Locals(), pressed_focus(pawn, false));
+            return;
+        }
         if (lean_trace.active)
             observe_lean_dispatch(iteration, pawn, frame.Node(), frame.Locals(), LeanTraceStage::script_pre);
         if (exact_dispatch(pawn, frame.Node()))
         {
-            if (!event_depth) record(iteration, pawn, frame.Locals(), pressed_focus(pawn));
+            if (!event_depth) record(iteration, pawn, frame.Locals(), pressed_focus(pawn, scope.host));
         }
         else route_interaction(iteration, pawn, frame.Node(), frame.Locals());
     }
@@ -3279,6 +3369,80 @@ namespace
 
 namespace silverfish::native_interaction_input
 {
+    bool configure_resident_interaction(const session_observation::Snapshot& snapshot)
+    {
+        if (!available()) return false;
+        const auto now = Clock::now();
+        const auto visit = native_guest_join::ordinary_visit(snapshot);
+        if (!visit || (now < scope.expires && live_scope(scope)))
+        {
+            clear_resident_interaction();
+            return false;
+        }
+        auto* pawn = snapshot.pawns.front().actor;
+        if (!live(pawn) || !live(visit->save) || object_field(pawn, STR("Save")) != visit->save)
+        {
+            clear_resident_interaction();
+            return false;
+        }
+
+        auto& current = resident.binding;
+        if (current.pawn.Get() == pawn && current.world.Get() == snapshot.world &&
+            current.controller.Get() == snapshot.controller && current.driver.Get() == snapshot.driver &&
+            current.server.Get() == snapshot.server_connection && resident.save.Get() == visit->save &&
+            resident.session == visit->session && resident.visit == visit->visit &&
+            resident.map == visit->map && resident.scope == visit->scope && live_scope(current))
+        {
+            if (now >= current.expires) resident.first = resident.count = 0;
+            current.expires = now + lease;
+            return true;
+        }
+        clear_resident_interaction();
+        Scope next;
+        if (!bind_scope(next, 0, false, pawn).empty() || next.world.Get() != snapshot.world ||
+            next.controller.Get() != snapshot.controller || next.driver.Get() != snapshot.driver ||
+            next.server.Get() != snapshot.server_connection)
+            return false;
+        next.expires = now + lease;
+        resident.binding = next;
+        resident.save = visit->save;
+        resident.session = visit->session;
+        resident.visit = visit->visit;
+        resident.map = visit->map;
+        resident.scope = visit->scope;
+        return true;
+    }
+
+    std::optional<ResidentPress> peek_resident_interaction()
+    {
+        if (!available() || !resident.count) return {};
+        const auto now = Clock::now();
+        auto* pawn = resident.binding.pawn.Get();
+        if (now >= resident.binding.expires || !live_scope(resident.binding) ||
+            !standing(pawn) || !resident_visit_matches())
+        {
+            clear_resident_interaction();
+            return {};
+        }
+        prune_resident_presses(now);
+        if (!resident.count) return {};
+        const auto& press = resident.receipts[resident.first];
+        return ResidentPress{press.sequence, pawn, press.focus.Get()};
+    }
+
+    bool consume_resident_interaction(std::uint64_t sequence)
+    {
+        const auto press = peek_resident_interaction();
+        if (!press || press->sequence != sequence) return false;
+        discard_resident_press();
+        return true;
+    }
+
+    void clear_resident_interaction()
+    {
+        if (Unreal::IsInGameThreadRaw()) resident = {};
+    }
+
     bool has_current_host_press(Unreal::UObject* pawn)
     {
         return available() && scope.host && event_depth && event_source_matches && !event_consumed && pawn &&
@@ -3312,8 +3476,11 @@ namespace silverfish::native_interaction_input
 
     bool guest_interaction_in_reach(Unreal::UObject* pawn, Unreal::UObject* actor, Unreal::UObject* component)
     {
-        return pawn && current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) == pawn && standing(pawn) &&
-            actor && component && interaction_in_reach(pawn, actor, component);
+        if (!pawn || !actor || !component || !standing(pawn)) return false;
+        const bool current_resident = Clock::now() < resident.binding.expires &&
+            resident.binding.pawn.Get() == pawn && live_scope(resident.binding) && resident_visit_matches();
+        return (current_resident || current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) == pawn) &&
+            interaction_in_reach(pawn, actor, component);
     }
 
     bool consume_current_press(Unreal::UObject* pawn)
@@ -3328,7 +3495,9 @@ namespace silverfish::native_interaction_input
 
     void install_hooks()
     {
-        if (!env_flag(environment) || installed.load(std::memory_order_acquire)) return;
+        const bool resident_guest = env_flag("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") ||
+            env_flag("SILVERFISH_COOP_NATIVE_GUEST_STATUS");
+        if ((!env_flag(environment) && !resident_guest) || installed.load(std::memory_order_acquire)) return;
         callbacks[0] = Hook::RegisterProcessEventPreCallback(
             event_pre, {false, false, owner, STR("Bracket stock local interact input")});
         callbacks[1] = Hook::RegisterProcessEventPostCallback(
@@ -3425,6 +3594,7 @@ namespace silverfish::native_interaction_input
         lean_trace = {};
         if (!Unreal::IsInGameThreadRaw()) return;
         scope = {};
+        clear_resident_interaction();
         prop_movement = {};
         wire_board = {};
         stock_board_action = {};

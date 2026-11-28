@@ -2490,7 +2490,7 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
-        if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and action != native_guest_inventory.ACTION:
+        if self.resident_native_host and action not in (native_guest_inventory.ACTION, native_stock_door.ACTION):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
             try:
@@ -2670,7 +2670,9 @@ class Host:
             elif action == native_ladder.ACTION:
                 result = await native_ladder.apply(self, bridge, character, target)
             elif action == native_stock_door.ACTION:
-                result = await self.stock_doors.dispatch(self, bridge, character, target, request["operation_id"], future)
+                result = await self.stock_doors.dispatch(
+                    self, bridge, character, target, request["operation_id"], future, resident=self.resident_native_host,
+                )
                 if result is None:
                     return
             elif action in native_stock_switch.ACTIONS:
@@ -4668,9 +4670,16 @@ class Host:
     async def run(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
         self.relay = transport
         if self.resident_native_host:
+            world_updates = (asyncio.create_task(self.relay_gameplay_changes(transport))
+                             if isinstance(transport, link.HostLink) else None)
             try:
                 await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
             finally:
+                self.stock_doors.close()
+                if world_updates is not None:
+                    world_updates.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await world_updates
                 if pause_exit is not None:
                     pause_exit.close()
             return
@@ -4731,6 +4740,7 @@ class Host:
             if bridge.process.poll() is not None:
                 raise RuntimeError(f"Host game exited with code {bridge.process.returncode}")
             await self.observe(bridge, transport)
+            self.stock_doors.settle(self, bridge.stock_door_confirmations())
             if pause_exit is not None and not self.stopping:
                 pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 can_end = (not (self.transitioning or self.native_checkpoint_unsafe or self.party.get("wipe"))
@@ -5863,6 +5873,7 @@ class Client:
         self.pending_lockpick_unlocks: dict[int, str] = {}
         self.stock_door_requests = {}
         self.stock_door_view = native_stock_door.GuestView()
+        self.next_resident_door_projection = 0.0
         self.stock_switch_view = native_stock_switch.GuestView()
         self.stock_pickup_slots = asyncio.Semaphore(_LOCAL_STOCK_PICKUP_REQUESTS)
         self.last_broker_intent = 0
@@ -6236,6 +6247,11 @@ class Client:
             raise RuntimeError("game_connection_unavailable")
         area, epoch, session = self.last_game.get("map"), self.zone_epoch, self.host_session
         authored_visit = None
+        door_visit = None
+        if action == native_stock_door.ACTION and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            door_visit = self.stock_interaction_scope()
+            if door_visit is None:
+                raise RuntimeError("stock_door_scope_unavailable")
         if action == native_authored_pickup.ACTION:
             if pawn := self.last_game.get("pawns", {}).get("local", {}).get("name"):
                 authored_visit = session, epoch, area, pawn
@@ -6331,8 +6347,9 @@ class Client:
                 path = native_loose_pickup.target_path(target.partition("@")[0]) if target else None
                 if path and (claimed.get("map"), claimed.get("actor"), claimed.get("epoch")) == (area, path, epoch):
                     self.loose_pickup_view.confirm(self.gameplay, (session, epoch, area), path)
-            if target and (action == native_stock_door.ACTION or action in native_stock_door.PRY_ACTIONS.values()
-                           or action == native_loot.LOCKPICK and native_stock_door.DELTA in reply):
+            if target and (door_visit is None or self.stock_interaction_scope() == door_visit) and (
+                    action == native_stock_door.ACTION or action in native_stock_door.PRY_ACTIONS.values()
+                    or action == native_loot.LOCKPICK and native_stock_door.DELTA in reply):
                 actor = (target.split("@", 2)[1] if action == native_loot.LOCKPICK
                          else target.rsplit("@", 1)[-1].partition("|")[0])
                 if (self.last_game.get("map"), self.zone_epoch, self.host_session) == (area, epoch, session):
@@ -6340,7 +6357,9 @@ class Client:
                                                         area, epoch, actor)
                 else:
                     delta = None
-                if delta and not self.needs_travel and not self.server_transitioning:
+                if delta and door_visit is not None:
+                    await self.project_resident_stock_doors(delta, door_visit)
+                elif delta and not self.needs_travel and not self.server_transitioning:
                     game = self.last_game
                     try:
                         projected = await native_stock_door.project(self.bridge, game, delta, epoch)
@@ -7149,8 +7168,31 @@ class Client:
         if project:
             await self.project_gameplay()
 
+    async def project_resident_stock_doors(self, frame, visit) -> None:
+        game = self.last_game
+        if (not frame or visit is None or self.stock_interaction_scope() != visit
+                or game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True):
+            return
+        session, epoch, _, pawn = visit
+        try:
+            projected = await native_stock_door.project(
+                self.bridge, game, frame, epoch, resident_visit=(session, epoch, game.get("save_scope"), pawn),
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            if self.stock_interaction_scope() == visit:
+                self.next_resident_door_projection = time.monotonic() + 0.5
+                self.control.event("native_stock_door_projection_deferred", reason=str(error))
+        else:
+            if self.last_game is game and self.stock_interaction_scope() == visit:
+                self.last_game = projected
+
     async def project_gameplay(self) -> None:
         now = time.monotonic()
+        resident_doors = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        if resident_doors and now >= self.next_resident_door_projection:
+            await self.project_resident_stock_doors(
+                self.gameplay.get(native_stock_door.KEY), self.stock_interaction_scope(),
+            )
         if (now >= self.next_projection and not self.needs_travel and not self.server_transitioning
                 and self.last_game.get("state") == "connected"):
             try:
@@ -7193,8 +7235,9 @@ class Client:
                         self.zone_epoch, self.host_session)
                     self.last_game = await native_player_avatar.project(
                         self.bridge, self.last_game, self.gameplay.get(native_player_avatar.KEY), self.zone_epoch)
-                    self.last_game = await native_stock_door.project(
-                        self.bridge, self.last_game, self.gameplay.get(native_stock_door.KEY), self.zone_epoch)
+                    if not resident_doors:
+                        self.last_game = await native_stock_door.project(
+                            self.bridge, self.last_game, self.gameplay.get(native_stock_door.KEY), self.zone_epoch)
                     self.last_game = await native_stock_switch.project(
                         self.bridge, self.last_game, self.gameplay.get(native_stock_switch.KEY), self.zone_epoch)
                     self.last_game = await native_stock_enemy_drops.project_broker_cue(
@@ -7628,6 +7671,13 @@ class Client:
             return self.host_session, self.zone_epoch, area, pawn
         return None
 
+    def resident_stock_door_inputs(self, visit):
+        save_scope = self.last_game.get("save_scope")
+        for session, epoch, scope, area, pawn, sequence, target in self.bridge.stock_door_presses():
+            if visit == (session, epoch, area, pawn) and save_scope == scope:
+                operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
+                yield operation, target
+
     async def run_stock_interactions(self) -> None:
         interact = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         controls = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
@@ -7675,6 +7725,9 @@ class Client:
                     await ladder_worker
                 self.prop_carry.poll_local_edges(scope)
                 inputs = self.bridge.interactions() if self.bridge.stock_interaction_ready(crates=False) else ()
+                if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+                    inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])]
+                    inputs.extend(self.resident_stock_door_inputs(scope))
                 if scope is not None:
                     for operation, target in inputs:
                         loot = native_world_loot.target_parts(target)
@@ -7884,8 +7937,9 @@ class Client:
         if self.stock_interaction_scope() != scope:
             return
         if self.bridge.local_bridge is not None and (actor := native_stock_door.target_actor(target)):
-            if actor not in self.stock_door_requests and len(self.stock_door_requests) < 4:
-                self.stock_door_requests[actor] = asyncio.create_task(self.finish_stock_interaction(scope, operation, target))
+            key = (scope, actor) if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True else actor
+            if key not in self.stock_door_requests and len(self.stock_door_requests) < 4:
+                self.stock_door_requests[key] = asyncio.create_task(self.finish_stock_interaction(scope, operation, target))
                 await asyncio.sleep(0)
             else:
                 self.control.event("interaction_rejected", operation_id=operation, reason="stock_door_in_motion")

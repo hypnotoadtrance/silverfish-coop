@@ -16,6 +16,23 @@ from tools.silverfish.travel import OBSERVATORY
 
 
 class LocalBridgeInputTests(unittest.TestCase):
+    def test_resident_door_press_retains_the_exact_visit_and_direction(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        pawn = "Player_FP_C guest"
+        leaf = OBSERVATORY.rsplit("/", 1)[1]
+        target = f"stock-door:BasicDoor_Master_BP_C {OBSERVATORY}.{leaf}:PersistentLevel.BasicDoor_Master_BP_C_1|open"
+        tokens = ("a" * 32, "b" * 32, "c" * 32)
+        row = ["native-stock-door-press", *tokens, OBSERVATORY, pawn, "1", target]
+        wrong_map = row[:4] + ["/Game/Other_Map", *row[5:]]
+        missing_direction = [*row[:-1], target.removesuffix("|open")]
+        door_records = ["\t".join(record).encode("ascii") for record in (row, wrong_map, missing_direction)]
+        bridge.local_bridge = Mock(input_ready=Mock(side_effect=[True, False, False]),
+                                   read_input=Mock(return_value=[b"interact\t8", *door_records]))
+        self.assertEqual(bridge.interactions()[0][1], None)
+        self.assertTrue(bridge.stock_interaction_ready())
+        self.assertEqual(bridge.stock_door_presses(), [(*tokens, OBSERVATORY, pawn, 1, target)])
+        self.assertFalse(bridge.stock_interaction_ready())
+
     def test_guest_reload_fifo_keeps_only_newest_fresh_matching_intent(self):
         bridge = runtime.Bridge(Path("unused"), None)
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"

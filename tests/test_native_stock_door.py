@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
-from tools.silverfish import native_stock_door as door, party, runtime
+from tools.silverfish import native_stock_door as door, party, runtime, service
 from tools.silverfish.travel import CROSSROADS
 
 
@@ -90,6 +90,28 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             await self.interact()
         self.bridge.command.assert_awaited_once()
         self.assertEqual(self.host.party["receipts"]["guest"], [])
+
+    async def test_resident_dispatch_requires_desired_state_and_passes_authenticated_character(self):
+        local = "Player_FP_C local host"
+        self.host.last_game["pawns"] = {"local": {"name": local}}
+        self.bridge.command.return_value = {
+            **self.host.last_game, door.LOCAL_SCOPE: local,
+            "ack": {"id": "c" * 32, "message": door.UNCHANGED},
+        }
+        future = asyncio.get_running_loop().create_future()
+
+        async def request(target):
+            return await self.actions.dispatch(self.host, self.bridge, "guest", f"{self.epoch}@{target}",
+                                               self.operation, future, resident=True)
+
+        with self.assertRaisesRegex(party.RuleError, "^stock_door_scope_unavailable$"):
+            await request(self.actor)
+        self.bridge.command.assert_not_awaited()
+        reply = await request(f"{self.actor}|closed")
+        self.assertEqual(reply[door.RESULT], {"actor": self.actor, "open": False})
+        self.bridge.command.assert_awaited_once_with(
+            door.DISPATCH, self.actor, "guest pawn", "closed", "guest", timeout=4,
+        )
 
     async def test_native_settlement_matches_dispatch_and_preserves_the_world_snapshot(self):
         dispatch = "c" * 32
@@ -365,3 +387,54 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         response.update(sequence=9, actor=untouched)
         with self.assertRaisesRegex(RuntimeError, "did not match"):
             await door.project(bridge, game, frame, self.epoch)
+
+    async def test_resident_projection_seeds_unknown_doors_in_bounded_visit_batches(self):
+        session, save_scope = "c" * 32, "d" * 32
+        pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        visit = session, self.epoch, save_scope, pawn
+        game = {"state": "connected", "map": CROSSROADS, "sequence": 8, "save_scope": save_scope,
+                "pawns": {"local": {"name": pawn}}}
+        opened = dict(self.closed, open=True, yaw=90)
+        actors = [self.actor.replace("_1719", f"_Door_{index}") for index in range(15)]
+        frame = {"map": CROSSROADS, "epoch": self.epoch, "sequence": 9, "doors": dict.fromkeys(actors, opened)}
+
+        async def command(action, area, scope, *rows, timeout):
+            message = "\t".join(("0" * 32, action, area, scope, *rows)) + "\n"
+            self.assertLessEqual(len(message.encode()), 1536)
+            self.assertLessEqual(len(rows), 13)
+            self.assertEqual((action, area, scope), (door.PROJECT, CROSSROADS, "@".join(visit)))
+            names = [row.partition("|")[0] for row in rows]
+            return dict(game, native_stock_doors=dict.fromkeys(names, opened), sequence=9,
+                        ack={"message": "stock door flags and hinge transform synchronized"},
+                        **{door.LOCAL_SCOPE: pawn})
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        wrong_scope = (session, self.epoch, "e" * 32, pawn)
+        self.assertIs(await door.project(bridge, game, frame, self.epoch, resident_visit=wrong_scope), game)
+        bridge.command.assert_not_awaited()
+        current = await door.project(bridge, game, frame, self.epoch, resident_visit=visit)
+        self.assertGreater(len(current[door.KEY]), 0)
+        self.assertLess(len(current[door.KEY]), len(actors))
+        while len(current[door.KEY]) < len(actors):
+            updated = await door.project(bridge, current, frame, self.epoch, resident_visit=visit)
+            self.assertGreater(len(updated[door.KEY]), len(current[door.KEY]))
+            current = updated
+        self.assertIs(await door.project(bridge, current, frame, self.epoch, resident_visit=visit), current)
+
+    def test_resident_press_keeps_exact_session_visit_save_and_pawn(self):
+        session, save_scope, pawn = "c" * 32, "d" * 32, "local pawn"
+        target = f"{door.TARGET_PREFIX}{self.actor}|open"
+        valid = session, self.epoch, save_scope, CROSSROADS, pawn, 3, target
+        client = service.Client.__new__(service.Client)
+        client.last_game = {"save_scope": save_scope}
+        client.bridge = SimpleNamespace(stock_door_presses=lambda: [
+            ("e" * 32, *valid[1:]), (session, "e" * 32, *valid[2:]),
+            (*valid[:2], "e" * 32, *valid[3:]), (*valid[:3], "/Game/Wrong", *valid[4:]),
+            (*valid[:4], "departed pawn", *valid[5:]), valid,
+        ])
+        visit = session, self.epoch, CROSSROADS, pawn
+        self.assertEqual(list(client.resident_stock_door_inputs(None)), [])
+        pressed, = client.resident_stock_door_inputs(visit)
+        self.assertIsNotNone(party.REQUEST_ID.fullmatch(pressed[0]))
+        self.assertEqual(pressed[1], target)
+        self.assertEqual(list(client.resident_stock_door_inputs(visit)), [pressed])

@@ -1,0 +1,550 @@
+#include "stock_door.hpp"
+#include "interaction_input.hpp"
+#include "world_path.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <exception>
+#include <ranges>
+#include <utility>
+
+#include <Helpers/String.hpp>
+#include <Unreal/AActor.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Transform.hpp>
+#include <Unreal/UFunctionStructs.hpp>
+#include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace Door = silverfish::native_stock_door;
+    using Vector = std::array<double, 3>;
+    using Clock = std::chrono::steady_clock;
+
+    constexpr auto base_path = STR("/Game/Assets/StaticMeshes/Doors/BasicDoor_Master.BasicDoor_Master_C");
+    constexpr auto pawn_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
+    constexpr auto controller_path = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C");
+    constexpr auto scene_path = STR("/Script/Engine.SceneComponent");
+    constexpr auto vector_path = STR("/Script/CoreUObject.Vector");
+    constexpr auto rotator_path = STR("/Script/CoreUObject.Rotator");
+    constexpr auto pivot_epsilon = .05;
+    constexpr auto motion_limit = std::chrono::seconds{2};
+
+    template<typename T> T* find(const U::TCHAR* path)
+    {
+        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
+    }
+
+    template<typename T> T* field(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* value = owner ? U::CastField<T>(owner->GetPropertyByNameInChain(name)) : nullptr;
+        return value && value->GetArrayDim() == 1 ? value : nullptr;
+    }
+
+    U::UObject* read_object(U::FObjectProperty* property, const void* storage)
+    {
+        return property && storage ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(storage)) : nullptr;
+    }
+
+    U::UObject* object(U::UObject* owner, const U::TCHAR* name)
+    {
+        return read_object(field<U::FObjectProperty>(owner, name), owner);
+    }
+
+    bool live(U::UObject* value)
+    {
+        constexpr auto excluded = static_cast<U::EObjectFlags>(U::RF_ClassDefaultObject | U::RF_ArchetypeObject |
+            U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        return value && !value->IsUnreachable() && !value->HasAnyFlags(excluded);
+    }
+
+    bool exact(U::UObject* value, const U::TCHAR* path)
+    {
+        return live(value) && value->GetClassPrivate() == find<U::UClass>(path);
+    }
+
+    bool actor_in_world(U::UObject* value, U::UWorld* world, int role)
+    {
+        auto* type = find<U::UClass>(STR("/Script/Engine.Actor"));
+        auto* ending = field<U::FBoolProperty>(value, STR("bActorIsBeingDestroyed"));
+        auto* actor_role = field<U::FByteProperty>(value, STR("Role"));
+        return live(value) && type && value->IsA(type) && ending && !ending->GetPropertyValueInContainer(value) &&
+            actor_role && actor_role->GetPropertyValueInContainer(value) == role &&
+            static_cast<U::AActor*>(value)->GetWorld() == world;
+    }
+
+    bool own_seat(const Door::Seat& seat)
+    {
+        if (!U::IsInGameThreadRaw() || !live(seat.world) || !live(seat.driver) ||
+            !exact(seat.controller, controller_path) || !exact(seat.pawn, pawn_path) || !live(seat.save)) return false;
+        const int role = seat.server ? 2 : 3;
+        auto* player = object(seat.controller, STR("Player"));
+        auto* local_player = find<U::UClass>(STR("/Script/Engine.LocalPlayer"));
+        auto* instance = object(seat.world, STR("OwningGameInstance"));
+        auto* locals = field<U::FArrayProperty>(instance, STR("LocalPlayers"));
+        auto* entry = locals ? U::CastField<U::FObjectProperty>(locals->GetInner()) : nullptr;
+        if (!entry || !live(player) || !local_player || !player->IsA(local_player) || !actor_in_world(seat.pawn, seat.world, role) ||
+            !actor_in_world(seat.controller, seat.world, role) || object(seat.pawn, STR("Controller")) != seat.controller ||
+            object(seat.controller, STR("Pawn")) != seat.pawn || object(player, STR("PlayerController")) != seat.controller ||
+            object(seat.world, STR("NetDriver")) != seat.driver || object(seat.driver, STR("World")) != seat.world ||
+            object(seat.driver, STR("ServerConnection")) != seat.server ||
+            (seat.server && (!live(seat.server) || object(seat.server, STR("Driver")) != seat.driver)) ||
+            object(instance, STR("SaveSlot_Ref")) != seat.save || object(seat.pawn, STR("Save")) != seat.save) return false;
+        U::FScriptArrayHelper array(locals, locals->ContainerPtrToValuePtr<void>(instance));
+        return array.Num() == 1 && read_object(entry, array.GetRawPtr(0)) == player;
+    }
+
+    bool standing(U::UObject* pawn)
+    {
+        auto* dead = field<U::FBoolProperty>(pawn, STR("Dead"));
+        return dead && !dead->GetPropertyValueInContainer(pawn);
+    }
+
+    bool remote_member(const Door::Seat& seat, U::UObject* pawn, U::UObject* save)
+    {
+        auto* controller = object(pawn, STR("Controller"));
+        auto* connection = object(controller, STR("Player"));
+        auto* connection_type = find<U::UClass>(STR("/Script/Engine.NetConnection"));
+        auto* clients = field<U::FArrayProperty>(seat.driver, STR("ClientConnections"));
+        auto* entry = clients ? U::CastField<U::FObjectProperty>(clients->GetInner()) : nullptr;
+        if (!entry || !connection_type || !live(connection) || !connection->IsA(connection_type) ||
+            !exact(pawn, pawn_path) || !exact(controller, controller_path) || !live(save) || save == seat.save ||
+            pawn == seat.pawn || !actor_in_world(pawn, seat.world, 3) || !standing(pawn) ||
+            !actor_in_world(controller, seat.world, 3) || object(controller, STR("Pawn")) != pawn ||
+            object(connection, STR("Driver")) != seat.driver || object(pawn, STR("Save")) != save) return false;
+        U::FScriptArrayHelper array(clients, clients->ContainerPtrToValuePtr<void>(seat.driver));
+        if (array.Num() < 1 || array.Num() > 16) return false;
+        int matches{};
+        for (int index = 0; index < array.Num(); ++index)
+            if (read_object(entry, array.GetRawPtr(index)) == connection) ++matches;
+        return matches == 1;
+    }
+
+    bool bounded(const Vector& value, double limit)
+    {
+        return std::ranges::all_of(value, [limit](double x) { return std::isfinite(x) && std::abs(x) <= limit; });
+    }
+
+    bool position_matches(const Vector& a, const Vector& b)
+    {
+        return std::ranges::equal(a, b, [](double x, double y) { return std::abs(x - y) <= pivot_epsilon; });
+    }
+
+    bool pose_matches(const Door::Outcome& a, const Door::Outcome& b)
+    {
+        return a.locked == b.locked && a.broken == b.broken && a.open == b.open &&
+            position_matches(a.location, b.location) && std::ranges::equal(a.rotation, b.rotation,
+                [](double x, double y) { return std::abs(std::remainder(x - y, 360.0)) <= pivot_epsilon; });
+    }
+
+    bool structure(U::FStructProperty* property, const U::TCHAR* path, std::size_t size)
+    {
+        auto* type = property ? property->GetStruct().Get() : nullptr;
+        return type && type == find<U::UScriptStruct>(path) && property->GetSize() == size;
+    }
+
+    Vector vector(U::FStructProperty* property, const void* storage)
+    {
+        Vector value{};
+        std::memcpy(value.data(), property->ContainerPtrToValuePtr<void>(storage), sizeof(value));
+        return value;
+    }
+
+    struct Hinge
+    {
+        U::UObject *actor{}, *arrow{}, *panel{}, *knob{};
+        U::FBoolProperty *locked{}, *broken{}, *open{};
+        U::FStructProperty *rotation{}, *location{};
+        Vector pivot;
+    };
+
+    const U::FTransform_As500Plus* door_transform(U::UObject* actor, const U::TCHAR* name)
+    {
+        auto* value = field<U::FStructProperty>(actor, name);
+        return structure(value, STR("/Script/CoreUObject.Transform"), sizeof(U::FTransform_As500Plus))
+            ? value->ContainerPtrToValuePtr<U::FTransform_As500Plus>(actor) : nullptr;
+    }
+
+    Vector position(const U::FTransform_As500Plus& transform)
+    {
+        return {transform.Translation.X, transform.Translation.Y, transform.Translation.Z};
+    }
+
+    std::optional<Hinge> qualify(const Door::Seat& seat, U::UObject* actor)
+    {
+        auto* type = find<U::UClass>(base_path);
+        if (!type || !live(actor) || !actor->IsA(type) ||
+            !(actor_in_world(actor, seat.world, 3) || (seat.server && actor_in_world(actor, seat.world, 1))) ||
+            !actor->HasAnyFlags(U::RF_WasLoaded) ||
+            static_cast<U::AActor*>(actor)->GetLevel() != object(seat.world, STR("PersistentLevel"))) return {};
+        auto* root = object(actor, STR("RootComponent"));
+        auto* arrow = object(actor, STR("Arrow"));
+        auto* panel = object(actor, STR("DoorMesh"));
+        auto* knob = object(actor, STR("Box_Knob"));
+        auto* damage = field<U::FBoolProperty>(actor, STR("Broken"));
+        auto* powered = field<U::FBoolProperty>(actor, STR("UnlockWhenPowered"));
+        auto* sister = field<U::FObjectProperty>(actor, STR("SisterDoor"));
+        if (!live(root) || !exact(arrow, STR("/Script/Engine.ArrowComponent")) ||
+            !exact(panel, STR("/Script/Engine.StaticMeshComponent")) || !exact(knob, STR("/Script/Engine.BoxComponent")) ||
+            arrow->GetOuterPrivate() != actor || panel->GetOuterPrivate() != actor || knob->GetOuterPrivate() != actor ||
+            object(arrow, STR("AttachParent")) != root || object(panel, STR("AttachParent")) != arrow ||
+            object(knob, STR("AttachParent")) != panel || !damage || damage->GetPropertyValueInContainer(actor) ||
+            !powered || powered->GetPropertyValueInContainer(actor) || !sister || read_object(sister, actor)) return {};
+        const auto* open = door_transform(actor, STR("OpenTransform"));
+        const auto* closed = door_transform(actor, STR("CloseTransform"));
+        // Sliding doors have different stock endpoint translations.
+        if (!open || !closed || !bounded(position(*open), 10000) || !position_matches(position(*open), position(*closed)))
+            return {};
+        const auto& a = open->Rotation;
+        const auto& b = closed->Rotation;
+        const double dot = std::abs(a.X*b.X + a.Y*b.Y + a.Z*b.Z + a.W*b.W);
+        if (!std::isfinite(dot) || dot >= .999999) return {};
+        Hinge hinge{actor, arrow, panel, knob, field<U::FBoolProperty>(actor, STR("Locked")),
+            field<U::FBoolProperty>(actor, STR("LockBroken")), field<U::FBoolProperty>(actor, STR("Open")),
+            field<U::FStructProperty>(arrow, STR("RelativeRotation")),
+            field<U::FStructProperty>(arrow, STR("RelativeLocation")), position(*closed)};
+        if (!hinge.locked || !hinge.broken || !hinge.open || !structure(hinge.rotation, rotator_path, sizeof(Vector)) ||
+            !structure(hinge.location, vector_path, sizeof(Vector))) return {};
+        return hinge;
+    }
+
+    bool name_token(std::string_view value)
+    {
+        return !value.empty() && std::ranges::all_of(value, [](char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        });
+    }
+
+    std::optional<Hinge> locate(const Door::Seat& seat, std::string_view actor)
+    {
+        const auto split = actor.find(' ');
+        if (actor.size() > 384 || split == actor.npos || !name_token(actor.substr(0, split))) return {};
+        const auto source = actor.substr(split + 1);
+        auto prefix = RC::to_utf8_string(seat.world->GetPathName());
+        prefix.append(":PersistentLevel.");
+        if (!source.starts_with(prefix) || !name_token(source.substr(prefix.size()))) return {};
+        const auto target = RC::to_wstring(source);
+        auto* found = find<U::UObject>(target.c_str());
+        if (!found || RC::to_utf8_string(found->GetFullName()) != actor) return {};
+        return qualify(seat, found);
+    }
+
+    std::optional<Door::Outcome> pose(const Hinge& hinge)
+    {
+        Door::Outcome out{hinge.locked->GetPropertyValueInContainer(hinge.actor),
+            hinge.broken->GetPropertyValueInContainer(hinge.actor), hinge.open->GetPropertyValueInContainer(hinge.actor),
+            vector(hinge.rotation, hinge.arrow), vector(hinge.location, hinge.arrow)};
+        if (!bounded(out.rotation, 360) || !bounded(out.location, 10000) ||
+            !position_matches(out.location, hinge.pivot)) return {};
+        return out;
+    }
+
+    std::optional<Vector> world_position(U::UObject* component)
+    {
+        auto* fn = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        auto* result = fn ? U::CastField<U::FStructProperty>(fn->GetReturnProperty()) : nullptr;
+        if (!structure(result, vector_path, sizeof(Vector)) || !fn->HasAnyFunctionFlags(U::FUNC_Native) ||
+            fn->GetNumParms() != 1 || fn->GetParmsSize() != sizeof(Vector) || result->GetOffset_Internal()) return {};
+        Vector coordinates{};
+        component->ProcessEvent(fn, coordinates.data());
+        return bounded(coordinates, 1e8) ? std::optional{coordinates} : std::nullopt;
+    }
+
+    bool byte_enum(U::FProperty* property, const U::TCHAR* type)
+    {
+        if (!property || property->GetSize() != 1) return false;
+        U::UEnum* enumeration{};
+        if (auto* byte = U::CastField<U::FByteProperty>(property)) enumeration = byte->GetIntPropertyEnum();
+        else if (auto* value = U::CastField<U::FEnumProperty>(property)) enumeration = value->GetEnum().Get();
+        return enumeration && enumeration->GetPathName() == type;
+    }
+
+    std::optional<Door::Outcome> observe(const Hinge& hinge)
+    {
+        auto current = pose(hinge);
+        if (!current) return {};
+        const auto panel = world_position(hinge.panel);
+        const auto knob = world_position(hinge.knob);
+        auto* collision = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"));
+        auto* result = collision ? collision->GetReturnProperty() : nullptr;
+        if (!panel || !knob || !byte_enum(result, STR("/Script/Engine.ECollisionEnabled")) ||
+            !collision->HasAnyFunctionFlags(U::FUNC_Native) || collision->GetNumParms() != 1 ||
+            collision->GetParmsSize() != 1 || result->GetOffset_Internal()) return {};
+        hinge.panel->ProcessEvent(collision, &current->collision);
+        if (current->collision > 5) return {};
+        current->panel_location = *panel;
+        current->knob_location = *knob;
+        return current;
+    }
+
+    template<typename T> T* input(U::UFunction* fn, const U::TCHAR* name)
+    {
+        auto* value = field<T>(fn, name);
+        if (!value || !value->HasAllPropertyFlags(U::CPF_Parm) ||
+            value->HasAnyPropertyFlags(U::CPF_ReturnParm | U::CPF_OutParm) || value->GetOffset_Internal() < 0 ||
+            value->GetOffset_Internal() + value->GetSize() > fn->GetParmsSize()) return nullptr;
+        return value;
+    }
+
+    struct Motion
+    {
+        U::FWeakObjectPtr world, driver, pawn, save, actor, hinge;
+        Clock::time_point expires;
+        bool open{};
+        bool broken{};
+        Vector pivot;
+        std::optional<Door::Outcome> goal;
+
+        bool belongs(const Door::Seat& seat, const Hinge& door) const
+        {
+            return world.Get() == seat.world && driver.Get() == seat.driver && pawn.Get() == seat.pawn &&
+                save.Get() == seat.save && actor.Get() == door.actor && hinge.Get() == door.arrow;
+        }
+    };
+
+    // Match the worker's bound outstanding operations, with no world census.
+    thread_local std::array<Motion, 8> motions;
+    thread_local Motion* dispatching{};
+    U::FWeakObjectPtr move_hook_function;
+    U::CallbackId move_hook = U::InvalidCallbackId;
+
+    bool observe_stock_motion()
+    {
+        if (move_hook != U::InvalidCallbackId && move_hook_function.Get()) return true;
+        auto* fn = find<U::UFunction>(STR("/Script/Engine.KismetSystemLibrary:MoveComponentTo"));
+        if (!fn || fn->GetOuterPrivate() != find<U::UClass>(STR("/Script/Engine.KismetSystemLibrary")) ||
+            !fn->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) || !fn->GetFunc() ||
+            fn->GetNumParms() != 9 || fn->GetReturnProperty() || fn->GetParmsSize() > 192) return false;
+        auto* component = input<U::FObjectProperty>(fn, STR("Component"));
+        auto* location = input<U::FStructProperty>(fn, STR("TargetRelativeLocation"));
+        auto* rotation = input<U::FStructProperty>(fn, STR("TargetRelativeRotation"));
+        auto* duration = input<U::FFloatProperty>(fn, STR("OverTime"));
+        auto* action = input<U::FProperty>(fn, STR("MoveAction"));
+        auto* latent = input<U::FStructProperty>(fn, STR("LatentInfo"));
+        auto* latent_type = latent ? latent->GetStruct().Get() : nullptr;
+        auto* link = field<U::FIntProperty>(latent_type, STR("Linkage"));
+        auto* target = field<U::FObjectProperty>(latent_type, STR("CallbackTarget"));
+        if (!component || component->GetPropertyClass().Get() != find<U::UClass>(scene_path) ||
+            !structure(location, vector_path, sizeof(Vector)) || !structure(rotation, rotator_path, sizeof(Vector)) ||
+            !duration || !byte_enum(action, STR("/Script/Engine.EMoveComponentAction")) || !latent_type ||
+            latent_type != find<U::UScriptStruct>(STR("/Script/Engine.LatentActionInfo")) || !link || !target) return false;
+
+        try
+        {
+            move_hook = fn->RegisterPreHook(
+                [fn, component, location, rotation, duration, action, latent, link, target](
+                    U::UnrealScriptFunctionCallableContext& call, void*) {
+                    if (!U::IsInGameThreadRaw() || !dispatching ||
+                        (call.TheStack.Node() != fn && call.TheStack.CurrentNativeFunction() != fn)) return;
+                    const auto* parameters = call.TheStack.Locals();
+                    auto& motion = *dispatching;
+                    if (!parameters || !motion.actor.Get() || !motion.hinge.Get() ||
+                        read_object(component, parameters) != motion.hinge.Get() ||
+                        *action->ContainerPtrToValuePtr<std::uint8_t>(parameters) != 0) return;
+                    const auto* continuation = latent->ContainerPtrToValuePtr<void>(parameters);
+                    // Cooked BasicDoor_Master open/close MoveComponentTo continuations.
+                    if (read_object(target, continuation) != motion.actor.Get() ||
+                        link->GetPropertyValueInContainer(continuation) != (motion.open ? 163 : 15)) return;
+                    const auto seconds = duration->GetPropertyValue(duration->ContainerPtrToValuePtr<float>(parameters));
+                    const auto destination = vector(location, parameters);
+                    const auto angles = vector(rotation, parameters);
+                    if (!std::isfinite(seconds) || seconds < .06 || seconds > 3 ||
+                        !bounded(destination, 10000) || !position_matches(destination, motion.pivot) ||
+                        !bounded(angles, 360)) return;
+                    motion.goal = Door::Outcome{false, motion.broken, motion.open, angles, destination};
+                });
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+        if (move_hook == U::InvalidCallbackId) return false;
+        move_hook_function = fn;
+        return true;
+    }
+
+    U::UFunction* interaction(const Hinge& door)
+    {
+        auto* base = find<U::UClass>(base_path);
+        auto* fn = base ? base->GetFunctionByNameInChain(STR("SendInteractionToActor")) : nullptr;
+        if (!fn || fn->GetOuterPrivate() != base || fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            door.actor->GetClassPrivate()->GetFunctionByNameInChain(fn->GetFName()) != fn ||
+            fn->GetNumParms() != 2 || fn->GetParmsSize() != 2 * sizeof(void*) || fn->GetReturnProperty()) return nullptr;
+        auto* pawn = input<U::FObjectProperty>(fn, STR("Player"));
+        auto* hit = input<U::FObjectProperty>(fn, STR("HitComponent"));
+        return pawn && hit && pawn->GetOffset_Internal() == 0 && hit->GetOffset_Internal() == sizeof(void*) &&
+            pawn->GetPropertyClass().Get() == find<U::UClass>(pawn_path) &&
+            hit->GetPropertyClass().Get() == find<U::UClass>(scene_path) ? fn : nullptr;
+    }
+
+    bool set_hinge(const Hinge& door, const Door::Outcome& expected)
+    {
+        auto* fn = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_SetRelativeLocationAndRotation"));
+        auto* location = input<U::FStructProperty>(fn, STR("NewLocation"));
+        auto* rotation = input<U::FStructProperty>(fn, STR("NewRotation"));
+        auto* sweep = input<U::FBoolProperty>(fn, STR("bSweep"));
+        auto* hit = field<U::FStructProperty>(fn, STR("SweepHitResult"));
+        auto* teleport = input<U::FBoolProperty>(fn, STR("bTeleport"));
+        alignas(16) std::array<std::byte, 320> parameters{};
+        if (!fn || fn->GetOuterPrivate() != find<U::UClass>(scene_path) ||
+            !fn->HasAnyFunctionFlags(U::FUNC_Native) || fn->GetNumParms() != 5 || fn->GetReturnProperty() ||
+            fn->GetParmsSize() > parameters.size() || !structure(location, vector_path, sizeof(Vector)) ||
+            location->GetOffset_Internal() || !structure(rotation, rotator_path, sizeof(Vector)) ||
+            rotation->GetOffset_Internal() != 0x18 || !sweep || sweep->GetOffset_Internal() != 0x30 ||
+            !hit || hit->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/Engine.HitResult")) ||
+            !hit->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm) || hit->GetOffset_Internal() != 0x38 ||
+            hit->GetOffset_Internal() + hit->GetSize() > fn->GetParmsSize() ||
+            !teleport || teleport->GetOffset_Internal() != 0x130) return false;
+        struct InitializedHit
+        {
+            U::FStructProperty* type;
+            void* parameters;
+            ~InitializedHit() { type->DestroyValue_InContainer(parameters); }
+        };
+        hit->InitializeValue_InContainer(parameters.data());
+        const InitializedHit initialized{hit, parameters.data()};
+        std::memcpy(location->ContainerPtrToValuePtr<void>(parameters.data()), expected.location.data(), sizeof(Vector));
+        std::memcpy(rotation->ContainerPtrToValuePtr<void>(parameters.data()), expected.rotation.data(), sizeof(Vector));
+        sweep->SetPropertyValueInContainer(parameters.data(), false);
+        teleport->SetPropertyValueInContainer(parameters.data(), true);
+        door.arrow->ProcessEvent(fn, parameters.data());
+        return true;
+    }
+
+    Door::Dispatch in_progress(const Motion& motion)
+    {
+        return {Door::Stage::pending, motion.open ? "stock hinged door interaction dispatched closed"
+                                                 : "stock hinged door interaction dispatched open", {}, motion.goal};
+    }
+}
+
+namespace silverfish::native_stock_door
+{
+    std::optional<Intent> from_press(const Seat& seat, U::UObject* knob)
+    {
+        if (!seat.server || !own_seat(seat) || !standing(seat.pawn) ||
+            !exact(knob, STR("/Script/Engine.BoxComponent"))) return {};
+        const auto door = qualify(seat, knob->GetOuterPrivate());
+        if (!door || door->knob != knob ||
+            !native_interaction_input::guest_interaction_in_reach(seat.pawn, door->actor, knob)) return {};
+        const auto state = pose(*door);
+        if (!state || state->locked) return {};
+        auto name = RC::to_utf8_string(door->actor->GetFullName());
+        const auto space = name.find(' ');
+        if (name.size() > 384 || space == name.npos || !name_token(std::string_view{name}.substr(0, space))) return {};
+        return Intent{std::move(name), !state->open};
+    }
+
+    std::optional<Outcome> read(const Seat& seat, std::string_view actor)
+    {
+        const auto door = own_seat(seat) ? locate(seat, actor) : std::nullopt;
+        return door ? observe(*door) : std::nullopt;
+    }
+
+    Dispatch dispatch(const Seat& seat, U::UObject* guest_pawn,
+        U::UObject* exact_detached_save, std::string_view actor, bool open)
+    {
+        const auto refused = [](std::string_view reason) { return Dispatch{Stage::refused, reason}; };
+        if (seat.server || !own_seat(seat) || !remote_member(seat, guest_pawn, exact_detached_save))
+            return refused("stock_door_guest_unavailable");
+        const auto door = locate(seat, actor);
+        const auto before = door ? pose(*door) : std::nullopt;
+        if (!before) return refused("stock_door_guest_unavailable");
+        if (before->locked) return refused("stock_door_locked");
+
+        const auto now = Clock::now();
+        Motion* free{};
+        for (auto& motion : motions)
+        {
+            if (motion.expires <= now || !motion.actor.Get() || motion.world.Get() != seat.world ||
+                motion.driver.Get() != seat.driver)
+            {
+                if (!free) free = &motion;
+                continue;
+            }
+            if (!motion.belongs(seat, *door)) continue;
+            if (!motion.goal || !pose_matches(*before, *motion.goal))
+                return motion.open == open ? in_progress(motion) : refused("stock_door_in_motion");
+            free = &motion;
+        }
+
+        if (before->open == open)
+        {
+            const auto current = observe(*door);
+            return current ? Dispatch{Stage::settled, "stock hinged door outcome unchanged", current}
+                           : refused("stock_door_guest_readback_unavailable");
+        }
+        auto* fn = interaction(*door);
+        if (!free || dispatching || !fn || !observe_stock_motion()) return refused("stock_door_guest_unavailable");
+
+        *free = {seat.world, seat.driver, seat.pawn, seat.save, door->actor, door->arrow,
+            now + motion_limit, open, before->broken, door->pivot};
+        struct DispatchGuard
+        {
+            ~DispatchGuard() { dispatching = nullptr; }
+        } guard;
+        dispatching = free;
+        std::array<U::UObject*, 2> parameters{guest_pawn, door->knob};
+        door->actor->ProcessEvent(fn, parameters.data());
+        return dispatching == free && own_seat(seat) && free->belongs(seat, *door)
+            ? in_progress(*free) : refused("stock_door_guest_unavailable");
+    }
+
+    std::optional<Outcome> settled(const Seat& seat, std::string_view actor, bool open)
+    {
+        if (seat.server || !own_seat(seat)) return {};
+        const auto door = locate(seat, actor);
+        if (!door) return {};
+        const auto now = Clock::now();
+        const auto matching = std::ranges::find_if(motions, [&](const Motion& motion) {
+            return motion.expires > now && motion.open == open && motion.goal && motion.belongs(seat, *door);
+        });
+        if (matching == motions.end()) return {};
+        const auto actual = pose(*door);
+        return actual && pose_matches(*actual, *matching->goal) ? observe(*door) : std::nullopt;
+    }
+
+    std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected)
+    {
+        if (!seat.server || expected.locked || !own_seat(seat) ||
+            !bounded(expected.location, 10000) || !bounded(expected.rotation, 360)) return "stock_door_projection_scope_unavailable";
+        const auto door = locate(seat, actor);
+        const auto before = door ? pose(*door) : std::nullopt;
+        if (!before || before->locked || before->broken != expected.broken ||
+            !position_matches(expected.location, door->pivot)) return "stock_door_projection_pose_unavailable";
+        if (pose_matches(*before, expected)) return {};
+        if (!set_hinge(*door, expected)) return "stock_door_projection_transform_unavailable";
+        if (!own_seat(seat) || !live(door->actor) || !live(door->arrow)) return "stock_door_projection_owner_changed";
+        door->open->SetPropertyValueInContainer(door->actor, expected.open);
+        if (const auto actual = pose(*door); actual && pose_matches(*actual, expected)) return {};
+        if (set_hinge(*door, *before) && own_seat(seat) && live(door->actor))
+            door->open->SetPropertyValueInContainer(door->actor, before->open);
+        return "stock_door_projection_readback";
+    }
+
+    void clear_scope()
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        dispatching = nullptr;
+        motions = {};
+    }
+
+    void shutdown()
+    {
+        clear_scope();
+        auto* function = static_cast<U::UFunction*>(move_hook_function.Get());
+        if (function && move_hook != U::InvalidCallbackId) function->UnregisterHook(move_hook);
+        move_hook = U::InvalidCallbackId;
+        move_hook_function.Reset();
+    }
+}

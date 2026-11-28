@@ -1,0 +1,50 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace RC::Unreal { class UObject; class UWorld; }
+
+namespace silverfish::native_stock_door
+{
+    // All pointers are borrowed from the caller's exact game-thread resident seat.
+    struct Seat
+    {
+        RC::Unreal::UWorld* world{};
+        RC::Unreal::UObject *driver{}, *server{}, *controller{}, *pawn{}, *save{};
+    };
+
+    struct Intent
+    {
+        std::string actor;
+        bool open{};
+    };
+
+    struct Outcome
+    {
+        bool locked{}, broken{}, open{};
+        std::array<double, 3> rotation{}, location{}, panel_location{}, knob_location{};
+        std::uint8_t collision{};
+    };
+
+    enum class Stage { refused, pending, settled };
+    struct Dispatch
+    {
+        Stage stage{Stage::refused};
+        std::string_view reason;
+        std::optional<Outcome> current, goal;
+    };
+
+    // The input owner supplies the exact component captured by the stock press.
+    std::optional<Intent> from_press(const Seat& seat, RC::Unreal::UObject* knob);
+    std::optional<Outcome> read(const Seat& seat, std::string_view actor);
+    Dispatch dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
+        RC::Unreal::UObject* exact_detached_save, std::string_view actor, bool open);
+    std::optional<Outcome> settled(const Seat& seat, std::string_view actor, bool open);
+    std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected);
+    void clear_scope();
+    void shutdown();
+}

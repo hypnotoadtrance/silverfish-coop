@@ -6,6 +6,7 @@
 #include "guest_reload_input.hpp"
 #include "guest_reload_view.hpp"
 #include "host_guest_save.hpp"
+#include "interaction_input.hpp"
 #include "local_catalog_ticket.hpp"
 #include "host_resume.hpp"
 #include "host_travel.hpp"
@@ -16,6 +17,7 @@
 #include "title_menu.hpp"
 #include "stock_creator.hpp"
 #include "stock_creator_fixture.hpp"
+#include "stock_door.hpp"
 #include "world_path.hpp"
 #include "world_scene.hpp"
 #include "zone_exit.hpp"
@@ -114,6 +116,7 @@ namespace
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release,
+        resident_door_dispatch, resident_door_project,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
     };
     constexpr std::array resident_guest_actions{
@@ -273,6 +276,12 @@ namespace
         const auto action = payload.substr(0, action_end);
         if (owner == ResidentOwner::guest && action == guest_reload_project_action) return NativeCommand::reload_project;
         if (id_end + 1 + payload.size() > native_command_limit) return NativeCommand::none;
+        if (owner == ResidentOwner::host && resident_status_enabled && !coop_lua_registered &&
+            action == "native-stock-door-guest-interact")
+            return NativeCommand::resident_door_dispatch;
+        if (owner == ResidentOwner::guest && resident_status_enabled && !coop_lua_registered &&
+            action == "native-stock-door-project")
+            return NativeCommand::resident_door_project;
         if (owner != ResidentOwner::guest && action == guest_inventory_capture_action) return NativeCommand::inventory_capture;
         if (owner == ResidentOwner::guest && action == guest_inventory_apply_action) return NativeCommand::inventory_apply;
         if (action == guest_clock_action) return NativeCommand::clock;
@@ -1709,6 +1718,118 @@ namespace
             .append(std::to_string(offer.press)).push_back('\n');
     }
 
+    namespace door = silverfish::native_stock_door;
+    namespace door_input = silverfish::native_interaction_input;
+
+    struct ResidentDoor
+    {
+        std::string actor;
+        std::optional<door::Outcome> pose;
+        std::uint64_t version{};
+        std::optional<bool> pending;
+        BridgeClock::time_point expires;
+    };
+
+    struct ResidentDoorScope
+    {
+        RC::Unreal::FWeakObjectPtr world, driver, pawn, save;
+        std::vector<ResidentDoor> doors;
+    };
+    thread_local ResidentDoorScope resident_doors;
+
+    void clear_resident_doors()
+    {
+        resident_doors = {};
+        door::clear_scope();
+        door_input::clear_resident_interaction();
+    }
+
+    door::Seat resident_door_seat(const silverfish::session_observation::Snapshot& session,
+                                 RC::Unreal::UObject* save)
+    {
+        const auto pawn = session.pawns.front().actor;
+        if (resident_doors.world.Get() != session.world || resident_doors.driver.Get() != session.driver ||
+            resident_doors.pawn.Get() != pawn || resident_doors.save.Get() != save)
+        {
+            clear_resident_doors();
+            resident_doors = {session.world, session.driver, pawn, save};
+        }
+        return {session.world, session.driver, session.server_connection, session.controller, pawn, save};
+    }
+
+    ResidentDoor* track_resident_door(std::string_view actor)
+    {
+        auto& rows = resident_doors.doors;
+        if (auto found = std::ranges::find(rows, actor, &ResidentDoor::actor); found != rows.end()) return &*found;
+        if (rows.size() == 240) return nullptr;
+        return &rows.emplace_back(ResidentDoor{std::string{actor}});
+    }
+
+    void append_door_outcome(std::string& frame, std::string_view area, std::string_view actor,
+                            const door::Outcome& pose, std::uint64_t version = 0)
+    {
+        frame.append("native-stock-door\t").append(area).push_back('\t');
+        append_status_field(frame, actor);
+        frame.append(pose.locked ? "\t1" : "\t0").append(pose.broken ? "\t1" : "\t0")
+            .append(pose.open ? "\t1" : "\t0");
+        for (const auto* part : {&pose.rotation, &pose.location, &pose.panel_location, &pose.knob_location})
+            for (const auto value : *part)
+            {
+                frame.push_back('\t');
+                silverfish::local_bridge::append_status_number(frame, value);
+            }
+        frame.push_back('\t');
+        frame.append(std::to_string(pose.collision));
+        if (version) frame.append("\t").append(std::to_string(version));
+        frame.push_back('\n');
+    }
+
+    void append_resident_doors(std::string& frame, const door::Seat& seat, std::string_view area,
+                               std::uint64_t sequence, BridgeClock::time_point now)
+    {
+        for (auto& row : resident_doors.doors)
+        {
+            if (row.pending)
+            {
+                if (now >= row.expires) row.pending.reset();
+                else if (auto actual = door::settled(seat, row.actor, *row.pending))
+                {
+                    row.pose = std::move(actual);
+                    row.version = sequence;
+                    row.pending.reset();
+                }
+            }
+            if (row.pose) append_door_outcome(frame, area, row.actor, *row.pose, seat.server ? 0 : row.version);
+        }
+    }
+
+    void publish_resident_door_presses(const door::Seat& seat,
+        const silverfish::session_observation::Snapshot& connection,
+        const silverfish::native_guest_join::OrdinaryVisit& visit)
+    {
+        if (!door_input::configure_resident_interaction(connection)) return;
+        for (int count = 0; count < 8; ++count)
+        {
+            const auto press = door_input::peek_resident_interaction();
+            if (!press || press->pawn != seat.pawn) return;
+            if (auto intent = door::from_press(seat, press->component))
+            {
+                std::string row{"native-stock-door-press\t"};
+                for (const auto token : {visit.session, visit.visit, visit.scope, visit.map,
+                                        std::string_view{connection.pawns.front().name}})
+                {
+                    append_status_field(row, token);
+                    row.push_back('\t');
+                }
+                row.append(std::to_string(press->sequence)).append("\tstock-door:");
+                append_status_field(row, intent->actor);
+                row.append(intent->open ? "|open\n" : "|closed\n");
+                if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+            }
+            if (!door_input::consume_resident_interaction(press->sequence)) return;
+        }
+    }
+
     bool tick_native_resident_guest(RC::Unreal::UEngine* engine,
                                     std::shared_ptr<const std::string>* reply_frame = nullptr)
     {
@@ -1731,7 +1852,11 @@ namespace
                 (!retiring && (coop_lua_registered || !resident_status_enabled ||
                 native_title_attached || native_title_retiring.load(std::memory_order_relaxed)))) return false;
         }
-        if (retiring) pause::clear_guest();
+        if (retiring)
+        {
+            pause::clear_guest();
+            clear_resident_doors();
+        }
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + resident_status_period;
         const auto current = startup::command_context(engine);
@@ -1800,6 +1925,9 @@ namespace
             {
                 namespace items = silverfish::native_guest_item;
                 const auto& pawn = connection.pawns.front();
+                const auto seat = resident_door_seat(connection, visit->save);
+                publish_resident_door_presses(seat, connection, *visit);
+                append_resident_doors(frame, seat, visit->map, sequence, now);
                 if (observation->phase == session::Phase::connected)
                     pause_offer = pause::observe_guest(connection.world, connection.driver,
                         connection.server_connection, connection.controller, pawn.actor);
@@ -1869,7 +1997,11 @@ namespace
             }
         }
         if (pause_offer) append_pause_offer(frame, "guest", *pause_offer);
-        else pause::clear_guest();
+        else
+        {
+            pause::clear_guest();
+            clear_resident_doors();
+        }
         if (observation && observation->world_start)
         {
             const auto& start = *observation->world_start;
@@ -2006,6 +2138,7 @@ namespace
         {
             pause::clear_host();
             zone::clear_resident_host();
+            clear_resident_doors();
         }
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + resident_status_period;
@@ -2115,6 +2248,9 @@ namespace
         {
             const auto& connection = *observation->connection;
             append_native_pawn_rows(frame, connection);
+            if (!connection.pawns.empty())
+                append_resident_doors(frame, resident_door_seat(connection, connection.pawns.front().save),
+                    observation->map, sequence, now);
             if (observation->roster)
             {
                 append_ordinary_host_roster(frame, *observation->roster);
@@ -2788,6 +2924,139 @@ namespace
         return 1;
     }
 
+    template <std::size_t Count>
+    std::optional<std::array<std::string_view, Count>> door_fields(std::string_view text, char separator)
+    {
+        std::array<std::string_view, Count> fields;
+        for (std::size_t index = 0; index < fields.size(); ++index)
+        {
+            const auto end = text.find(separator);
+            if ((end == text.npos) != (index + 1 == fields.size()) || end == 0 || text.empty()) return {};
+            fields[index] = text.substr(0, end);
+            if (end != text.npos) text.remove_prefix(end + 1);
+        }
+        return fields;
+    }
+
+    std::optional<door::Outcome> requested_door_pose(const std::array<std::string_view, 10>& fields)
+    {
+        if (fields.front().size() > 384) return {};
+        for (std::size_t index = 1; index <= 3; ++index)
+            if (fields[index] != "0" && fields[index] != "1") return {};
+        door::Outcome expected{fields[1] == "1", fields[2] == "1", fields[3] == "1"};
+        for (std::size_t axis = 0; axis < 3; ++axis)
+        {
+            const auto angle = title_number<double>(fields[4 + axis]);
+            const auto offset = title_number<double>(fields[7 + axis]);
+            if (!angle || !offset || !std::isfinite(*angle) || !std::isfinite(*offset) ||
+                std::abs(*angle) > 360 || std::abs(*offset) > 10000) return {};
+            expected.rotation[axis] = *angle;
+            expected.location[axis] = *offset;
+        }
+        return expected;
+    }
+
+    void dispatch_resident_door(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, std::string_view status, RC::Unreal::UEngine* engine)
+    {
+        namespace host = silverfish::native_host_resume;
+        namespace guest = silverfish::native_guest_join;
+        namespace session = silverfish::session_observation;
+        const bool projecting = action == NativeCommand::resident_door_project;
+        if (!claim_native_command(ticket, action, projecting ? fields.size() >= 5 : fields.size() == 6)) return;
+        const auto sequence = resident_status_sequence(status);
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto area = session::world_package(world);
+        std::string local, rows;
+        std::string message = "stock_door_scope_unavailable";
+        bool accepted{};
+        if (sequence > 0 && world && projecting && area == fields[2])
+        {
+            const auto visit = door_fields<4>(fields[3], '@');
+            const auto observed = visit ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
+            if (observed && observed->phase == session::Phase::connected && observed->connection &&
+                !observed->connection->pawns.empty())
+            {
+                const auto& connection = *observed->connection;
+                const auto lease = guest::ordinary_visit(connection);
+                local = connection.pawns.front().name;
+                if (lease && std::array{lease->session, lease->visit, lease->scope, std::string_view{local}} == *visit)
+                {
+                    accepted = true;
+                    message = "stock door flags and hinge transform synchronized";
+                    const auto seat = resident_door_seat(connection, lease->save);
+                    for (std::size_t index = 4; index < fields.size(); ++index)
+                    {
+                        const auto row = door_fields<10>(fields[index], '|');
+                        const auto expected = row ? requested_door_pose(*row) : std::nullopt;
+                        if (expected && door::apply(seat, row->front(), *expected).empty())
+                            if (const auto actual = door::read(seat, row->front()))
+                            {
+                                if (auto* tracked = track_resident_door(row->front())) tracked->pose = actual;
+                                append_door_outcome(rows, area, row->front(), *actual);
+                                continue;
+                            }
+                        message.append("|").append(std::to_string(index - 3));
+                    }
+                }
+            }
+        }
+        else if (sequence > 0 && world && !projecting && (fields[4] == "open" || fields[4] == "closed"))
+        {
+            const auto observed = host::observe_ordinary(world, std::nullopt);
+            if (observed && observed->phase == session::Phase::hosting && observed->connection && observed->roster &&
+                !observed->connection->pawns.empty())
+            {
+                const auto& connection = *observed->connection;
+                local = connection.pawns.front().name;
+                const auto seat = resident_door_seat(connection, connection.pawns.front().save);
+                const auto member = std::ranges::find(observed->roster->guests, fields[3],
+                                                     &session::RosterMember::pawn_name);
+                if (member != observed->roster->guests.end() && fields[2].size() <= 384)
+                {
+                    auto* save = silverfish::native_host_guest_save::find_live(*observed->roster, seat.save,
+                        observed->scope, fields[5], fields[3]);
+                    auto* tracked = save && door::read(seat, fields[2]) ? track_resident_door(fields[2]) : nullptr;
+                    if (tracked)
+                    {
+                        const bool open = fields[4] == "open";
+                        const auto dispatched = door::dispatch(seat, member->pawn, save, tracked->actor, open);
+                        message = dispatched.reason;
+                        if (dispatched.stage == door::Stage::settled && dispatched.current)
+                        {
+                            tracked->pose = dispatched.current;
+                            tracked->version = sequence;
+                            tracked->pending.reset();
+                            append_door_outcome(rows, area, tracked->actor, *tracked->pose, sequence);
+                            accepted = true;
+                        }
+                        else if (dispatched.stage == door::Stage::pending && dispatched.goal)
+                        {
+                            tracked->pending = open;
+                            tracked->expires = BridgeClock::now() + std::chrono::seconds{2};
+                            for (const auto* part : {&dispatched.goal->rotation, &dispatched.goal->location})
+                                for (const auto value : *part)
+                                {
+                                    message.push_back('|');
+                                    silverfish::local_bridge::append_status_number(message, value);
+                                }
+                            accepted = true;
+                        }
+                    }
+                }
+            }
+        }
+        std::string reply{"native-stock-interaction-reply\t1\t"};
+        reply.append(fields[0]).append(projecting ? "\tconnected\t" : "\thosting\t").append(area).push_back('\t');
+        reply.append(std::to_string(sequence)).push_back('\t');
+        append_status_field(reply, local.empty() ? "-" : local);
+        reply.append(accepted ? "\taccepted\t" : "\terror\t");
+        append_status_field(reply, message);
+        reply.push_back('\n');
+        reply.append(rows);
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
     void dispatch_native_command(RC::Unreal::UEngine* engine)
     {
         if (native_queued.load(std::memory_order_acquire) == NativeCommand::none ||
@@ -2829,6 +3098,8 @@ namespace
         else if (action == NativeCommand::reload_project) dispatch_reload_projection(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::inventory_capture || action == NativeCommand::inventory_apply)
             dispatch_guest_inventory(ticket, action, fields, *snapshot, engine, inventory_body);
+        else if (action == NativeCommand::resident_door_dispatch || action == NativeCommand::resident_door_project)
+            dispatch_resident_door(ticket, action, fields, *snapshot, engine);
         else if (resident_guest_command(action))
             dispatch_resident_guest(ticket, action, *command_fields, *snapshot, engine, native_owner == ResidentOwner::guest);
         else dispatch_resident_host(ticket, action, *command_fields, *snapshot, engine);
@@ -3581,13 +3852,15 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_clock = resident_guest && (native_action == NativeCommand::clock || clock_fixture);
     const bool resident_health = resident_guest && native_action == NativeCommand::health;
     const bool reload_project = native_action == NativeCommand::reload_project;
+    const bool door_project = native_action == NativeCommand::resident_door_project;
+    const bool door_dispatch = native_action == NativeCommand::resident_door_dispatch;
     const bool inventory_apply = native_action == NativeCommand::inventory_apply;
     const bool inventory_capture = native_action == NativeCommand::inventory_capture;
     if (inventory_ticket != inventory_apply) return 0;
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
-                          && !reload_fixture && !reload_project && !inventory_apply) ||
+                          && !reload_fixture && !reload_project && !inventory_apply && !door_project) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
-            !host_guest_command(native_action) && !inventory_capture)) return 0;
+            !host_guest_command(native_action) && !inventory_capture && !door_dispatch)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
@@ -3596,6 +3869,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_health && parsed->count < 9) ||
             (reload_fixture && parsed->count != 3) ||
             (reload_project && parsed->count != 17) ||
+            (door_project && parsed->count < 5) || (door_dispatch && parsed->count != 6) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
     if (inventory_apply)
@@ -3807,6 +4081,7 @@ namespace silverfish::local_bridge
             if (!native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty())) return false;
             native_session_exit_input::clear_host();
             native_zone::clear_resident_host();
+            clear_resident_doors();
             return true;
         }
         if (game_thread && native_stock_creator::active())
@@ -3870,6 +4145,7 @@ namespace silverfish::local_bridge
         if (native_dispatch_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(native_dispatch_hook);
         native_dispatch_hook = Hooks::ERROR_ID;
         native_stock_creator::uninstall_hooks();
+        native_stock_door::shutdown();
     }
 
     bool queue_input(std::string record)

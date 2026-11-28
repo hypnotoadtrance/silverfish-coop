@@ -1013,6 +1013,7 @@ class Bridge:
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
         self._local_door_confirmations: deque[bytes] = deque()
+        self._local_door_presses: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
         self._local_zone_records = deque(maxlen=64)
         self._local_authored_zone_records = deque(maxlen=64)
@@ -1100,6 +1101,7 @@ class Bridge:
     def _take_local_inputs(self, pending: deque[bytes]) -> list[bytes]:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
         room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
+                        len(self._local_door_presses),
                         len(self._local_primary_records), len(self._local_reload_records), len(self._local_held_fire_records),
                         len(self._local_host_camera_records),
                         len(self._local_death_records), len(self._local_zone_records),
@@ -1115,6 +1117,8 @@ class Bridge:
                     self._local_crate_records.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
                     self._local_door_confirmations.append(record)
+                elif record.startswith(b"native-stock-door-press\t"):
+                    self._local_door_presses.append(record)
                 elif record.startswith(b"downed\t"):
                     self._local_death_records.append(record)
                 elif record.startswith(b"request\t"):
@@ -1154,12 +1158,29 @@ class Bridge:
     def stock_door_confirmations(self):
         return self._take_local_inputs(self._local_door_confirmations)
 
+    def stock_door_presses(self) -> list[tuple[str, str, str, str, str, int, str]]:
+        presses = []
+        for raw in self._take_local_inputs(self._local_door_presses):
+            fields = raw.decode("ascii", errors="replace").split("\t")
+            if len(fields) != 8:
+                continue
+            _, session, visit, scope, area, pawn, sequence, target = fields
+            actor = native_stock_door.target_actor(target)
+            press = _held_input_sequence(sequence)
+            if (press and all(re.fullmatch(r"[0-9a-f]{32}", value) and value != "0" * 32
+                              for value in (session, visit, scope))
+                    and pawn.startswith("Player_FP_C ") and len(pawn) <= 512
+                    and target.rpartition("|")[2] in {"open", "closed"}
+                    and native_stock_door.matches_area(actor, area)):
+                presses.append((session, visit, scope, area, pawn, press, target))
+        return presses
+
     def native_crate_inputs(self) -> list[bytes]:
         return self._take_local_inputs(self._local_crate_records)
 
     def stock_interaction_ready(self, *, crates=False) -> bool:
         pending = self._local_crate_records if crates else self._local_interaction_records
-        return bool(pending
+        return bool(pending or not crates and self._local_door_presses
                     or self.local_bridge is not None and self.local_bridge.input_ready())
 
     def native_melee_input_requests(self):

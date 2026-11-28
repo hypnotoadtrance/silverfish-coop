@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 namespace RC::LuaMadeSimple
 {
@@ -13,8 +14,22 @@ namespace RC::Unreal
     class UWorld;
 }
 
+namespace silverfish::session_observation { struct Snapshot; }
+
 namespace silverfish::native_interaction_input
 {
+    // The snapshot and returned object pointers are borrowed on the game thread.
+    struct ResidentPress
+    {
+        std::uint64_t sequence{};
+        RC::Unreal::UObject* pawn{};
+        RC::Unreal::UObject* component{};
+    };
+    bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
+    std::optional<ResidentPress> peek_resident_interaction();
+    bool consume_resident_interaction(std::uint64_t sequence);
+    void clear_resident_interaction();
+
     bool has_current_host_press(RC::Unreal::UObject* pawn);
     RC::Unreal::UWorld* current_listen_world();
     bool consume_current_press(RC::Unreal::UObject* pawn);

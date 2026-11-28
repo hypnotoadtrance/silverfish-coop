@@ -36,6 +36,8 @@ _ACTOR = re.compile(r"[A-Za-z0-9_-]+ (/[A-Za-z0-9_/]+)\.([A-Za-z0-9_]+):Persiste
 _FLAGS = ("locked", "broken", "open")
 _ANGLES = ("pitch", "yaw", "roll")
 _OFFSET = ("x", "y", "z")
+_RESIDENT_COMMAND_BYTES = 1536
+_RESIDENT_PROJECT_ROWS = 13
 
 
 def actor_map(actor):
@@ -198,31 +200,52 @@ def observation_covers(row, settled_at, confirmed):
     return observed > settled_at or (observed == settled_at and matches(row, confirmed))
 
 
-async def project(bridge, game, frame, epoch):
+async def project(bridge, game, frame, epoch, *, resident_visit=None):
     area = game.get("map")
     if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
             or game.get("state") != "connected"):
         return game
     local = game.get(KEY, {})
     doors = frame.get("doors")
-    if not local or not isinstance(doors, dict) or len(doors) > 240:
+    if (resident_visit is None and not local) or not isinstance(doors, dict) or len(doors) > 240:
         return game
+    arguments = [area]
+    if resident_visit is not None:
+        session, visit, scope, pawn = resident_visit
+        if (visit != epoch or scope != game.get("save_scope")
+                or pawn != game.get("pawns", {}).get("local", {}).get("name")
+                or not all(isinstance(token, str) and party.REQUEST_ID.fullmatch(token)
+                           for token in (session, visit, scope))
+                or not isinstance(pawn, str) or not pawn or len(pawn.encode("utf-8")) > 512
+                or any(separator in pawn for separator in ("@", "\t", "\r", "\n", "\0"))):
+            return game
+        arguments.append("@".join(resident_visit))
+    limit = 24 if resident_visit is None else _RESIDENT_PROJECT_ROWS
+    size = len("\t".join(("0" * 32, PROJECT, *arguments)).encode("utf-8")) + 1
     batch = []
     for name, expected in doors.items():
-        if (name not in local or not matches_area(name, area) or not isinstance(expected, dict)
+        eligible = (name in local and matches_area(name, area)
+                    if resident_visit is None else actor_map(name) == area)
+        if (not eligible or not isinstance(expected, dict)
                 or any(type(expected.get(flag)) is not bool for flag in _FLAGS)
                 or any(type(expected.get(axis)) not in (float, int) or not -360 <= expected[axis] <= 360 for axis in _ANGLES)
                 or any(type(expected.get(axis)) not in (float, int) or not -10000 <= expected[axis] <= 10000 for axis in _OFFSET)
-                or matches(local[name], expected)):
+                or matches(local.get(name, {}), expected)):
             continue
+        row = "|".join((name, *("1" if expected[flag] else "0" for flag in _FLAGS),
+                        *(str(expected[key]) for key in (*_ANGLES, *_OFFSET))))
+        size += 1 + len(row.encode("utf-8"))
+        if resident_visit is not None and size > _RESIDENT_COMMAND_BYTES:
+            break
+        arguments.append(row)
         batch.append((name, expected))
-        if len(batch) == 24:
+        if len(batch) == limit:
             break
     if not batch:
         return game
-    args = ("|".join((name, *("1" if row[flag] else "0" for flag in _FLAGS),
-                       *(str(row[key]) for key in (*_ANGLES, *_OFFSET)))) for name, row in batch)
-    result = await bridge.command(PROJECT, area, *args, timeout=4)
+    result = await bridge.command(PROJECT, *arguments, timeout=4)
+    if resident_visit is not None and LOCAL_SCOPE not in result:
+        raise RuntimeError("Stock hinged door projection did not verify the resident guest")
     after = result.get(KEY, {})
     message = result.get("ack", {}).get("message", "")
     suffix = message.split("|")[1:] if message.startswith("stock door flags and hinge transform synchronized|") else []
@@ -337,7 +360,7 @@ class Interactions:
         self.published_source = sequence, doors
         return self.published
 
-    async def dispatch(self, host, bridge, character, requested, operation, future):
+    async def dispatch(self, host, bridge, character, requested, operation, future, *, resident=False):
         epoch, _, target = requested.partition("@") if isinstance(requested, str) else ("", "", "")
         actor, separator, direction = target.partition("|")
         if separator and direction not in {"open", "closed"}:
@@ -346,6 +369,7 @@ class Interactions:
         area = game.get("map")
         player = host.party["players"].get(character)
         if (not epoch or epoch != host.zone_epoch or not matches_area(actor, area) or not player
+                or resident and (not direction or actor_map(actor) != area)
                 or host.transitioning or host.stopping or not party.REQUEST_ID.fullmatch(operation)):
             raise party.RuleError("stock_door_scope_unavailable")
         fingerprint = [ACTION, requested, None]
@@ -379,7 +403,8 @@ class Interactions:
             return None
         if len(self.pending) >= 8:
             raise party.RuleError("stock_door_in_motion")
-        motion, reply = await _start_motion(host, bridge, member["pawn"], area, epoch, actor, direction, requests)
+        motion, reply = await _start_motion(host, bridge, member["pawn"], area, epoch, actor, direction, requests,
+                                            resident_character=character if resident else None)
         if motion.settled(reply):
             if reply.get("ack", {}).get("message") == UNCHANGED:
                 self._confirm_scope(area, epoch)
@@ -442,9 +467,12 @@ class Interactions:
         self.published_source = None
 
 
-async def _start_motion(host, bridge, pawn, area, epoch, actor, direction, requests):
+async def _start_motion(host, bridge, pawn, area, epoch, actor, direction, requests, *, resident_character=None):
+    args = (actor, pawn, direction) if direction else (actor, pawn)
+    if resident_character is not None:
+        args += (resident_character,)
     try:
-        reply = await bridge.command(DISPATCH, actor, pawn, *(direction,) if direction else (), timeout=4)
+        reply = await bridge.command(DISPATCH, *args, timeout=4)
     except RuntimeError as error:
         if str(error) in {"stock_door_locked", "stock_door_in_motion"} or str(error).startswith("stock_door_guest_"):
             raise party.RuleError(str(error)) from error
@@ -454,6 +482,8 @@ async def _start_motion(host, bridge, pawn, area, epoch, actor, direction, reque
     sequence = reply.get("sequence")
     if ((reply.get("state"), reply.get("map")) != ("hosting", area) or type(sequence) is not int or sequence <= 0):
         raise RuntimeError("The host did not report the door state at dispatch")
+    if resident_character is not None and LOCAL_SCOPE not in reply:
+        raise RuntimeError("The host did not verify the resident door dispatch")
     if LOCAL_SCOPE in reply and (host.zone_epoch != epoch or not matches_local_scope(host.last_game, reply)):
         raise party.RuleError("stock_door_scope_unavailable")
     now = time.monotonic()
