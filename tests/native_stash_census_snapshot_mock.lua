@@ -218,10 +218,49 @@ world.GetFullName = function() return "World " .. map .. ".Observitory_P" end
 world.OwningGameInstance = instance
 state.local_pawn, state.controller = {pawn = host}, controller
 statics.GetGameInstance = function() return world.OwningGameInstance end
-statics.DoesSaveGameExist = function() return false end
-statics.SaveGameToSlot = function() return true end
-statics.LoadGameFromSlot = function() return restored end
-host_save.capture(state, "hosting", "SFCoop_" .. token)
+local native_slot, source_slot = "SFCoop_" .. token, "SFCoop_" .. other_token
+local source_writes = 0
+statics.DoesSaveGameExist = function(_, slot, user)
+    assert(slot == source_slot and user == 0)
+    return false
+end
+statics.SaveGameToSlot = function(_, save, slot, user)
+    assert(save == stock and slot == source_slot and user == 0)
+    source_writes = source_writes + 1
+    return true
+end
+statics.LoadGameFromSlot = function(_, slot, user)
+    assert(slot == source_slot and user == 0)
+    return restored
+end
+
+local environment, getenv = {SILVERFISH_COOP_NATIVE_ZONE = "1", SILVERFISH_COOP_RESIDENT_TITLE = "1"}, os.getenv
+os.getenv = function(key) return environment[key] end
+local function capture_refused(slot, message)
+    local success, reason = pcall(host_save.capture, state, "hosting", slot, true)
+    assert(not success and reason == message and source_writes == 0, tostring(reason))
+    assert(not package.loaded.native_host_save_source)
+end
+capture_refused(source_slot, "The native host save capture is unavailable")
+environment.SILVERFISH_COOP_RESIDENT_TITLE = nil
+function SilverfishSelectedNativeSaveScope() return token end
+capture_refused(source_slot, "The native host save capture is unavailable")
+function SilverfishCaptureNativeHostGeneration(w, c, p, slot, area, typed)
+    assert(w == world and c == controller and p == host and area == map and typed == true)
+    if slot == source_slot then return nil, "host_save_capture_exists", false end
+    return {slot = slot, map = map, pawn = "Host", seed = 42, backpack_count = 2, equipment_count = 3,
+        eather_remainder = 0.25}
+end
+assert(host_save.capture(state, "hosting", native_slot, true) == "canonical stock host save captured")
+capture_refused(source_slot, "host_save_capture_exists")
+local captured = host_save.rows(state, "hosting", row)[1]
+assert(table.concat(captured, "\t") == table.concat({"native-host-save", "captured", native_slot, map,
+    "Host", 42, 2, 3, "0.25"}, "\t"))
+
+SilverfishSelectedNativeSaveScope, SilverfishCaptureNativeHostGeneration = nil, nil
+assert(host_save.capture(state, "hosting", source_slot) == "canonical stock host save captured")
+assert(source_writes == 1 and package.loaded.native_host_save_source)
+os.getenv = getenv
 local _, observed = stash.rows(state, "hosting", row)
 local function status_row(...) return table.concat({...}, "\t") end
 local function save_row(context) return host_save.rows(state, "hosting", status_row, context)[1] end

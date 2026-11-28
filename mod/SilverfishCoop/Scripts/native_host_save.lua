@@ -1,4 +1,5 @@
 local host_save = {}
+local save_scope = require("native_save_scope")
 
 local main_menu = "/Game/Classes/Maps/MainMenu_P"
 local statics_path = "/Script/Engine.Default__GameplayStatics"
@@ -111,35 +112,36 @@ function host_save.prepare_extraction(state, phase, keep_text, drops_text, shrin
     return "canonical stock extraction settings prepared before travel"
 end
 
+local function source_capture_allowed()
+    return not save_scope.selected() and os.getenv("SILVERFISH_COOP_RESIDENT_TITLE") ~= "1"
+        and os.getenv("SILVERFISH_COOP_EMBEDDED_ENGINE") ~= "1"
+        and (os.getenv("SILVERFISH_COOP_NATIVE_ZONE") == "1" or os.getenv("SILVERFISH_COOP_NATIVE_GUEST_SAVE") == "1")
+end
+
 function host_save.capture(state, phase, slot, typed_inventory)
     if not generation_slot(slot) then error("An exact co-op save generation slot is required", 0) end
     local instance, pawn, statics = host_save.canonical_host(state, phase)
     if not instance then error("The authoritative host does not have a canonical stock save", 0) end
-    local save = instance.SaveSlot_Ref
-    local observed = summary(save)
-    local rules, extraction = save.GameRules, {}
-    for index, field in ipairs(extraction_fields) do extraction[index] = rules[field] end
-    if statics:DoesSaveGameExist(slot, 0) ~= false then error("The co-op save generation already exists", 0) end
-    if statics:SaveGameToSlot(save, slot, 0) ~= true then error("Stock save serialization failed", 0) end
-
-    local verified = statics:LoadGameFromSlot(slot, 0)
-    if not exact(verified, save_path) or same(verified, save) or not same(instance.SaveSlot_Ref, save)
-        or not same(pawn.Save, save) then
-        error("The co-op save generation failed stock readback", 0)
+    local save, map, name = instance.SaveSlot_Ref, state.map, pawn:GetFullName()
+    local readback, carry
+    if source_capture_allowed() then
+        -- The source runner launches with a dedicated Unreal user directory.
+        local source = require("native_host_save_source")
+        readback = source.capture(instance, pawn, statics, slot, typed_inventory, summary, extraction_fields)
+        carry = eather_remainder(instance)
+    else
+        local capture = SilverfishCaptureNativeHostGeneration
+        if type(capture) ~= "function" then error("The native host save capture is unavailable", 0) end
+        local result, reason = capture(state.world, state.controller, pawn, slot, map, typed_inventory == true)
+        if not result then error(reason or "The native host save capture did not verify", 0) end
+        if result.slot ~= slot or result.map ~= map or result.pawn ~= name then
+            error("The native host save capture did not match the current host", 0)
+        end
+        readback = { seed = result.seed, backpack = result.backpack_count, equipment = result.equipment_count }
+        carry = result.eather_remainder
     end
-    local readback = summary(verified)
-    if observed.seed ~= readback.seed or observed.backpack ~= readback.backpack or observed.equipment ~= readback.equipment
-        or not matches_extraction(verified, extraction) then
-        error("The co-op save generation summary did not survive stock serialization", 0)
-    end
-    local verify = SilverfishVerifyNativeStashSave
-    if typed_inventory and type(verify) ~= "function"
-        or type(verify) == "function" and (typed_inventory or save.Stashes:GetArrayNum() > 0 or verified.Stashes:GetArrayNum() > 0)
-        and verify(save:GetAddress(), verified:GetAddress()) ~= true then
-        error("The canonical stash and backpack did not survive stock serialization", 0)
-    end
-    receipt = { kind = "captured", slot = slot, map = state.map, pawn = pawn:GetFullName(),
-        instance = instance:GetAddress(), save = save:GetAddress(), summary = readback, carry = eather_remainder(instance) }
+    receipt = { kind = "captured", slot = slot, map = map, pawn = name, instance = instance:GetAddress(),
+        save = save:GetAddress(), summary = readback, carry = carry }
     return "canonical stock host save captured"
 end
 

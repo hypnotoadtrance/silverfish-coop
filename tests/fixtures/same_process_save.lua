@@ -402,6 +402,32 @@ local function install_lifecycle_witness()
     if type(prepare) ~= "function" or type(rebind) ~= "function" or type(remember) ~= "function" or type(restore) ~= "function"
         or type(release) ~= "function" or type(refresh) ~= "function" or type(selected) ~= "function" then return end
 
+    local capture_host = SilverfishCaptureNativeHostGeneration
+    local host_captures = {}
+    if type(capture_host) == "function" then
+        SilverfishCaptureNativeHostGeneration = function(world, controller, pawn, slot, map, typed_inventory)
+            local scope = selected()
+            local result = table.pack(capture_host(world, controller, pawn, slot, map, typed_inventory))
+            local receipt = result[1]
+            if scope and selected() == scope and type(receipt) == "table" and receipt.slot == slot
+                and receipt.map == map then
+                local slots = host_captures[scope] or {}
+                local prior = slots[slot]
+                slots[slot] = {count = prior and prior.count + 1 or 1, receipt = receipt}
+                host_captures[scope] = slots
+            end
+            return table.unpack(result, 1, result.n)
+        end
+    end
+
+    function SilverfishReadSameProcessHostCapture(id, slot)
+        local slots = host_captures[id]
+        local capture = slots and slots[slot]
+        require_that(selected() == nil and capture, "no matching native host capture for " .. slot)
+        local receipt = capture.receipt
+        return table.concat({capture.count, receipt.slot, receipt.map, receipt.seed, receipt.pawn}, ":")
+    end
+
     local pending_guest, finished
     local save_type = "BlueprintGeneratedClass " .. save_path
     local crossroads_world = "World /Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P"

@@ -13,6 +13,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from live_multi_smoke import saved_hashes
 from tools.silverfish import native_host_save, native_title_entry, runtime, udp_ownership
+from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.travel import OBSERVATORY
 from tools.silverfish.win_job import GameProcess
 
@@ -67,6 +68,14 @@ def same_process_save_overlay(source: str) -> str:
             error("Read the private native save lifecycle at an unscoped stock title", 0)
         end
         return SilverfishReadSameProcessSaveLifecycle(context.world, fields[3])
+    end
+
+    if command == "native-host-capture-route-proof" then
+        if #fields ~= 4 or role ~= "idle" or not native_title_entry.probe(state, current_phase)
+            or type(SilverfishReadSameProcessHostCapture) ~= "function" then
+            error("Read the private host capture at an unscoped stock title", 0)
+        end
+        return SilverfishReadSameProcessHostCapture(fields[3], fields[4])
     end
 
     if command == "native-same-process-save-proof" then
@@ -127,7 +136,7 @@ def _proof_hashes(case):
 
 
 async def verify_installed_save_lifecycle(host, guest, session) -> dict:
-    """Check native guest allocation, travel, scope release and stock Continue."""
+    """Check the C++ host checkpoint, guest save view, travel and stock Continue."""
     keys = ("guest_view_installed", "guest_restored_while_scoped", "save", "slot", "autosave",
             "travel_step", "travel_step_remembered", "previous_save_rebound", "previous_slot_rebound",
             "previous_travel_rebound", "scope_released", "native_continue", "continue_cache", "stale_scope_refused")
@@ -161,7 +170,24 @@ async def verify_installed_save_lifecycle(host, guest, session) -> dict:
         verify_seat(host, "host", session["campaign_id"], session["host_pid"]),
         verify_seat(guest, "guest", session["character_id"], session["guest_pid"]),
     )
-    return {"host": first, "guest": second}
+    checkpoint = CampaignStore.read_existing(
+        host.campaign / "save", verify_checkpoint=lambda data: native_host_save.verify_checkpoint(host.profile, data)
+    )
+    assert checkpoint["campaign_id"] == session["campaign_id"] and checkpoint["revision"] == session["revision"]
+    host_save = checkpoint["world"]["native_host_save"]
+    character = session["character_id"]
+    guest_save = checkpoint["characters"][character]["state"]["native_guest_save"]
+    storage = native_host_save.checkpoint_profile(host.profile, checkpoint)
+    assert isinstance(storage, native_host_save.SaveScope) and storage.id == first["scope_id"]
+    assert guest_save["character_id"] == character and guest_save["slot"] != host_save["slot"]
+
+    response = await host.bridge.command("native-host-capture-route-proof", first["scope_id"], host_save["slot"])
+    count, slot, map_name, seed, pawn = response["ack"]["message"].split(":", 4)
+    assert count == "1" and slot == host_save["slot"] and map_name == host_save["map"], response["ack"]
+    assert pawn, response["ack"]
+    return {"host": first, "guest": second,
+            "host_capture": {"successful_calls_for_generation": int(count), "seed": int(seed), "pawn": pawn, **host_save},
+            "paired_guest_checkpoint": guest_save}
 
 
 async def verify_installed_save_scope(seat) -> dict:

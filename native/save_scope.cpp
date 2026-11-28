@@ -1,5 +1,6 @@
 #include "save_scope.hpp"
 #include "inventory_census.hpp"
+#include "session_observation.hpp"
 #include "title_entry.hpp"
 #include "world_path.hpp"
 
@@ -16,6 +17,7 @@
 #include <string_view>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <LuaType/LuaAActor.hpp>
 #include <LuaType/LuaUObject.hpp>
 #include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
@@ -837,11 +839,33 @@ namespace
         return value && std::isfinite(*value) && *value >= 0 && *value < 1 ? value : std::nullopt;
     }
 
-    std::shared_ptr<const Route> capture_route(std::string_view id, U::UObject* instance, U::UObject* save)
+    enum class CaptureOwner { native_resume, ordinary_host };
+
+    std::shared_ptr<const Route> capture_route(std::string_view id, U::UObject* instance, U::UObject* save,
+        CaptureOwner owner)
     {
         std::scoped_lock lock{lifecycle};
-        return selected && selected->id == id && installed && host_resume && host_resume->route == selected &&
-            host_resume->instance.Get() == instance && host_resume->save.Get() == save ? selected : nullptr;
+        if (!selected || selected->id != id || !installed || guest || creating_guest || guest_restored) return nullptr;
+        if (owner == CaptureOwner::ordinary_host) return host_resume ? nullptr : selected;
+        return host_resume && host_resume->route == selected && host_resume->instance.Get() == instance &&
+            host_resume->save.Get() == save ? selected : nullptr;
+    }
+
+    bool capture_phase(std::string_view map, CaptureOwner owner)
+    {
+        if (owner == CaptureOwner::native_resume) return true;
+        namespace session = silverfish::session_observation;
+        const auto phase = session::observe_phase({map, true, true, false, true, true});
+        return phase && phase->scope.role == session::Role::host && phase->phase == session::Phase::hosting;
+    }
+
+    std::optional<bool> has_stashes(U::UObject* save)
+    {
+        auto* stashes = field<U::FArrayProperty>(save, STR("Stashes"));
+        if (!stashes) return {};
+        U::FScriptArrayHelper rows(stashes, stashes->ContainerPtrToValuePtr<void>(save));
+        const auto count = rows.Num();
+        return count >= 0 ? std::optional<bool>{count > 0} : std::nullopt;
     }
 
     bool unused_generation(const std::wstring& path)
@@ -1293,20 +1317,21 @@ bool scope::host_resume_installed(U::UWorld* world, std::string_view id, const U
     return !fields->at_title || (!fields->current_autosave() && fields->current_slot() == host_resume->slot);
 }
 
-scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
-    std::string_view id, std::string_view generation, std::string_view expected_map)
+static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
+    std::string_view id, std::string_view generation, std::string_view expected_map, CaptureOwner owner, bool typed_inventory)
 {
     if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation_slot(generation) ||
-        !world_path::package(expected_map) || !controller || !expected_pawn)
+        !silverfish::world_path::package(expected_map) || !controller || !expected_pawn)
         return {{}, "host_save_capture_values"};
     const auto binding = current_local_pawn(world, true);
-    if (!binding || binding->controller != controller || binding->pawn != expected_pawn || !world_matches_map(world, expected_map))
+    if (!binding || binding->controller != controller || binding->pawn != expected_pawn ||
+        !world_matches_map(world, expected_map) || !capture_phase(expected_map, owner))
         return {{}, "host_save_capture_pawn"};
     auto* instance = binding->fields.instance;
     auto* stock = binding->fields.current_save();
     if (!live(stock) || stock->GetClassPrivate() != binding->fields.save_class || binding->current_save() != stock)
         return {{}, "host_save_capture_owner"};
-    const auto lease = capture_route(id, instance, stock);
+    const auto lease = capture_route(id, instance, stock, owner);
     if (!lease) return {{}, "host_save_capture_scope"};
 
     const auto directory = lease->directory.substr(0, lease->directory.size() - 1);
@@ -1320,6 +1345,8 @@ scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UOb
 
     const auto summary = host_summary(stock);
     if (!summary) return {{}, "host_save_capture_summary"};
+    const auto source_stashes = has_stashes(stock);
+    if (!source_stashes) return {{}, "host_save_capture_inventory"};
     std::string_view reason;
     const auto calls = stock_capture_calls(reason);
     if (!calls) return {{}, reason};
@@ -1331,7 +1358,8 @@ scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UOb
         const auto current = current_local_pawn(world, true);
         return current && current->controller == controller && current->pawn == expected_pawn &&
             current->fields.instance == instance && current->fields.current_save() == stock && current->current_save() == stock &&
-            world_matches_map(world, expected_map) && capture_route(id, instance, stock) == lease;
+            world_matches_map(world, expected_map) && capture_phase(expected_map, owner) &&
+            capture_route(id, instance, stock, owner) == lease;
     };
     const CaptureSlot capture_slot{scoped_slot};
     if (calls->already_saved(scoped_slot) || !unused_generation(file)) return {{}, "host_save_capture_exists"};
@@ -1350,9 +1378,63 @@ scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UOb
         return {{}, "host_save_capture_readback", true};
     if (host_summary(loaded) != summary || host_summary(stock) != summary)
         return {{}, "host_save_capture_summary_readback", true};
-    if (!inventory_census::verify_stash_snapshot(stock, loaded)) return {{}, "host_save_capture_inventory_readback", true};
-    return {HostCapture{std::string{generation}, std::string{expected_map}, RC::to_string(expected_pawn->GetFullName()),
+    const auto loaded_stashes = has_stashes(loaded);
+    if (!loaded_stashes || ((typed_inventory || *source_stashes || *loaded_stashes) &&
+        !silverfish::inventory_census::verify_stash_snapshot(stock, loaded)))
+        return {{}, "host_save_capture_inventory_readback", true};
+    return {scope::HostCapture{std::string{generation}, std::string{expected_map}, RC::to_string(expected_pawn->GetFullName()),
         summary->seed, summary->backpack, summary->equipment, stock_eather_remainder(instance)}, {}, true};
+}
+
+static int lua_capture_host_generation(const Lua& lua)
+{
+    auto* stack = lua.get_lua_state();
+    if (!U::IsInGameThreadRaw() || lua_gettop(stack) != 6 || lua_type(stack, 4) != LUA_TSTRING ||
+        lua_type(stack, 5) != LUA_TSTRING || !lua_isboolean(stack, 6)) return 0;
+    const auto slot = stack_id(stack, 4, 6);
+    const auto map = stack_id(stack, 5, 6);
+    const auto typed_inventory = lua_toboolean(stack, 6) != 0;
+    auto* world = wrapped<RC::LuaType::UWorld>(lua, 1, "UWorld");
+    auto* controller = wrapped<RC::LuaType::AActor>(lua, 2, "AActor");
+    auto* pawn = wrapped<RC::LuaType::AActor>(lua, 3, "AActor");
+    const auto captured = capture_generation(world, controller, pawn, scope::selected_id(), slot, map,
+        CaptureOwner::ordinary_host, typed_inventory);
+    if (!captured.capture)
+    {
+        lua_pushnil(stack);
+        lua_pushlstring(stack, captured.reason.data(), captured.reason.size());
+        lua_pushboolean(stack, captured.wrote);
+        return 3;
+    }
+
+    const auto& result = *captured.capture;
+    lua_createtable(stack, 0, 7);
+    const auto text_field = [stack](const char* name, const std::string& value) {
+        lua_pushlstring(stack, value.data(), value.size());
+        lua_setfield(stack, -2, name);
+    };
+    const auto integer_field = [stack](const char* name, std::int32_t value) {
+        lua_pushinteger(stack, value);
+        lua_setfield(stack, -2, name);
+    };
+    text_field("slot", result.slot);
+    text_field("map", result.map);
+    text_field("pawn", result.pawn);
+    integer_field("seed", result.seed);
+    integer_field("backpack_count", result.backpack_count);
+    integer_field("equipment_count", result.equipment_count);
+    if (result.eather_remainder)
+    {
+        lua_pushnumber(stack, *result.eather_remainder);
+        lua_setfield(stack, -2, "eather_remainder");
+    }
+    return 1;
+}
+
+scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
+    std::string_view id, std::string_view generation, std::string_view expected_map)
+{
+    return capture_generation(world, controller, expected_pawn, id, generation, expected_map, CaptureOwner::native_resume, true);
 }
 
 scope::TitleResult scope::rollback_host_resume_at_title(U::UWorld* world, std::string_view id)
@@ -1384,6 +1466,7 @@ void silverfish::native_save_scope::register_lua(Lua& lua)
     lua.register_function("SilverfishSelectNativeSaveScope", lua_select);
     lua.register_function("SilverfishReleaseNativeSaveScope", lua_release);
     lua.register_function("SilverfishSelectedNativeSaveScope", lua_selected);
+    lua.register_function("SilverfishCaptureNativeHostGeneration", lua_capture_host_generation);
     lua.register_function("SilverfishPrepareNativeGuestSaveView", lua_prepare_guest);
     lua.register_function("SilverfishRebindNativeGuestSaveView", lua_rebind_guest);
     lua.register_function("SilverfishRememberNativeGuestTravelStep", lua_remember_travel_step);
