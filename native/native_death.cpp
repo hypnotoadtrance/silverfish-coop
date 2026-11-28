@@ -83,6 +83,7 @@
 #include "save_copy.hpp"
 #include "save_scope.hpp"
 #include "shared_loot.hpp"
+#include "loot_catalog.hpp"
 #include "stock_rest.hpp"
 #include "title_entry.hpp"
 #include "title_startup.hpp"
@@ -1779,6 +1780,7 @@ namespace
             silverfish::native_stock_rest::register_lua(lua);
             silverfish::native_session_exit_input::register_lua(lua);
             silverfish::shared_loot::register_lua(lua);
+            silverfish::loot_catalog::register_lua(lua);
             silverfish::loot_escrow::register_lua(lua);
             silverfish::inventory_census::register_lua(lua);
             silverfish::inventory_wipe::register_lua(lua);

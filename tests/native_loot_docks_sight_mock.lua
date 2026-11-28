@@ -1,3 +1,4 @@
+package.path = "mod/SilverfishCoop/Scripts/?.lua;" .. package.path
 local flags = {SILVERFISH_COOP_HEADLESS = "1", SILVERFISH_COOP_NATIVE_FIXTURES = "1"}
 os.getenv = function(name) return flags[name] end
 
@@ -15,6 +16,9 @@ package.loaded.authored_cash_catalog = {}
 
 local world, pawn, crate, box, sibling, trace = object(1), object(2), object(3), object(4), object(5), object(6)
 local camera, capsule, camera_class, capsule_class, box_class = object(7), object(8), object(9), object(10), object(11)
+world.PersistentLevel = object(12)
+crate.GetOuter = function() return world.PersistentLevel end
+crate.IsActorBeingDestroyed = function() return false end
 local center = {X = 0, Y = 0, Z = 77}
 local pos = {X = 999, Y = 1000, Z = 120}
 local rotation = {Pitch = 0, Yaw = 90, Roll = 0}

@@ -1,7 +1,12 @@
 local loot = {}
 local guest_save = require("guest_save")
-local registry = require("authored_loot_registry")
 local world_path = require("world_path")
+local catalog_profile = SilverfishAuthoredLootProfile
+local catalog_indices = SilverfishAuthoredLootIndices
+local catalog_layout = SilverfishAuthoredLootLayout
+local native_catalog = type(catalog_profile) == "function" and type(catalog_indices) == "function"
+    and type(catalog_layout) == "function"
+local registry = not native_catalog and require("authored_loot_registry") or nil
 
 local crate_class = "/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C"
 local cabinet_class = "/Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP_C"
@@ -25,24 +30,49 @@ local max_inventory, max_effects = 4096, 256
 local crate_fixture_trace_color = {R = 0, G = 0, B = 0, A = 1}
 local docks_map = "/Game/Classes/Maps/Maps_OverWorld/Docks_01_P"
 
-local maps, names, discovered, layouts = {}, {}, {}, {}
+local maps, names, authored, discovered, layouts = {}, {}, {}, {}, {}
 local layout_fields = {"paired_doors", "spawner_names", "stock_alarm", "open_pitch", "open_roll", "open_yaw",
     "lid_ignores_channel", "door_locations"}
-for _, profile in ipairs(registry) do
-    maps[profile.map] = maps[profile.map] or {}
-    table.insert(maps[profile.map], profile)
-    names[profile.name] = profile
+local function intern(profile)
+    authored[profile.index], names[profile.name] = profile, profile
     profile.world = profile.path:match("^(.-):PersistentLevel%.")
     profile.capacity = profile.capacity or ((profile.small_cabinet or profile.office_desk) and 4 or 2)
-    if profile.actor_class and not layouts[profile.actor_class] then
-        layouts[profile.actor_class] = {}
-        for _, name in ipairs(layout_fields) do layouts[profile.actor_class][name] = profile[name] end
+    return profile
+end
+
+if registry then
+    for _, profile in ipairs(registry) do
+        intern(profile)
+        maps[profile.map] = maps[profile.map] or {}
+        table.insert(maps[profile.map], profile)
+        if profile.actor_class and not layouts[profile.actor_class] then
+            layouts[profile.actor_class] = {}
+            for _, name in ipairs(layout_fields) do layouts[profile.actor_class][name] = profile[name] end
+        end
     end
 end
 
+local function authored_at(map, index)
+    local profile = authored[index]
+    if profile then return profile.map == map and profile or nil, true end
+    if not native_catalog or not map then return nil, false end
+    local row, known = catalog_profile(map, index)
+    return row and intern(row), known
+end
+
 function loot.profiles(map)
-    if map then maps[map] = maps[map] or {} end
-    return maps[map] or {}
+    if not map then return {} end
+    local profiles = maps[map]
+    if profiles then return profiles end
+    profiles = {}
+    if native_catalog then
+        for _, index in ipairs(catalog_indices(map) or {}) do
+            local profile = authored_at(map, index)
+            if profile then table.insert(profiles, profile) end
+        end
+    end
+    maps[map] = profiles
+    return profiles
 end
 
 local function discover(map, target)
@@ -67,7 +97,12 @@ local function discover(map, target)
     local profile = {index = index, name = name, full_name = full_name, path = path, world = map .. "." .. leaf, map = map,
         actor_class = class, salt = salt, capacity = capacity, discovered = true, streamed = streamed,
         guarantee_spawn = guaranteed}
-    for key, value in pairs(layouts[stock_class] or {}) do profile[key] = value end
+    local layout = layouts[stock_class]
+    if not layout and native_catalog then
+        layout = catalog_layout(stock_class) or {}
+        layouts[stock_class] = layout
+    end
+    for key, value in pairs(layout or {}) do profile[key] = value end
     local profiles = loot.profiles(map)
     if previous then
         discovered[previous.index] = nil
@@ -82,13 +117,19 @@ local function discover(map, target)
 end
 
 function loot.profile_at(map, index)
-    local profile = registry[index] or discovered[index] or discover(map, index)
-    return profile and profile.map == map and profile or nil
+    local profile, known = authored_at(map, index)
+    if known then return profile end
+    local dynamic = discovered[index] or discover(map, index)
+    return dynamic and dynamic.map == map and dynamic or nil
 end
 
 function loot.profile(map, name)
     local profile = name == nil and loot.profiles(map)[1] or names[name]
     if not profile and type(name) == "string" and map then
+        if native_catalog then
+            local row, known = catalog_profile(map, name)
+            if known then return row and intern(row) end
+        end
         local source = name:match("^%S+ %S+ (%S+)$") or name:match("^%S+ (%S+)$")
         local parent, path = (source or ""):match("^([^|]+)|([^|]+)$")
         if parent == map and world_path.level_actor_package(path) then
