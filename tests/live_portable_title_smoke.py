@@ -53,6 +53,7 @@ from portable_dead_drop import (allow_resident_contract_xp, allow_resident_dead_
 from portable_dock_pursuit import verify_dock_pursuit
 from portable_held_mask import verify_stock_held_mask
 from portable_blueprint_read import verify_stock_blueprint_read
+from portable_broker_safehouse import verify_stock_broker_safehouse
 from portable_eye_board import verify_stock_eye_stacks
 from portable_guest_world_start import GuestWorldStartProof, resident_events, wait_resident_status
 from portable_guest_title_recovery import verify_stock_guest_title_recovery
@@ -4556,6 +4557,14 @@ async def verify_stock_take_ammo(host: Seat, guest: Seat, pawn: str, *, shotguns
         if source == "equipped":
             previous_equipped = slot, guid
             expected_rounds = starting_rounds
+            magazine = profiles[kind]
+            if magazine and not tube:
+                # Earlier weapons in this campaign can leave another matching stack.
+                stacks = [row["quantity"] for row in inventory["items"]
+                          if row["source"] == "backpack" and row["class_path"] == expected.item_path]
+                assert stacks and all(quantity > 0 for quantity in stacks), inventory
+                available = stacks[0] if magazine.reload_first_stack else sum(stacks)
+                expected_rounds = min(magazine.capacity, available)
             resumed_at = 0
             if kind == "pump-shotgun":
                 first_seq = await start_input("reload")
@@ -8916,7 +8925,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                  stock_dead_drops: bool = False, dead_drop_cases: tuple[str, ...] = DEAD_DROP_CASES,
                  stock_board_offers: bool = False, stock_streamed_board: bool = False, stock_quarry_photo: bool = False,
                  stock_host_corpse_carry: bool = False, stock_flashlights: bool = False, stock_simmi_jammers: bool = False,
-                 stock_fine_vintage: bool = False,
+                 stock_fine_vintage: bool = False, stock_broker_safehouse: bool = False,
                  stock_blueprint_read: bool = False, stock_guest_regen_traits: bool = False,
                  stock_weather_travel: bool = False, stock_lightning: bool = False, stock_storm_ambience: bool = False,
                  crossroads_profile: bool = False, crossroads_gc_trial: bool | str = False,
@@ -9200,6 +9209,8 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
          "stock_buried_placements", verify_stock_buried_placements),
         (stock_simmi_jammers, "simmi", "stock_simmi_jammers",
          lambda host, guest, pawn: verify_stock_simmi_jammers(host, guest, pawn, portable_probe_command)),
+        (stock_broker_safehouse, "stock_broker_safehouse", "stock_broker_safehouse",
+         lambda host, guest, pawn: verify_stock_broker_safehouse(host, guest, pawn, portable_probe_command)),
         (stock_fine_vintage, "stock_fine_vintage", "stock_fine_vintage",
          lambda host, guest, _pawn: accept_fine_vintage(host, guest, portable_probe_command)),
         (stock_acid_pool, "lab_east_wing_acid", "stock_acid_pool",
@@ -9407,6 +9418,10 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             for game in games:
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableWeatherTravelProbe",
                                                      fixture="portable_weather_travel_probe.lua"))
+        if stock_broker_safehouse:
+            for game in games:
+                probes.enter_context(installed_probe(game, mod="SilverfishPortableBrokerSafehouseProbe",
+                                                     fixture="portable_broker_safehouse_probe.lua"))
         if stock_guest_regen_traits:
             for game in games:
                 probes.enter_context(installed_probe(game, mod="SilverfishPortableGuestRegenTraitsProbe",
@@ -9593,7 +9608,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
                                                      fixture="portable_npc_override_probe.lua"))
         if (tutorial_dock_combat or tutorial_dock_melee or stock_dock_population
                 or stock_bandage_revisit or stock_shovel or stock_buried_placements
-                or stock_simmi_jammers or stock_weather_travel or stock_lightning
+                or stock_simmi_jammers or stock_broker_safehouse or stock_weather_travel or stock_lightning
                 or stock_warehouse_switch or stock_warehouse_board or stock_bottle or stock_friendly_fire or oil_lamps_check
                 or stardust_handoff_check
                 or stock_critters or stock_placed_item
@@ -9687,7 +9702,7 @@ async def verify(work: Path, first_game: Path, second_game: Path, original: Path
             proof["nonmirrored_startup_overlay"] = {
                 str(game): probes.enter_context(nonmirrored_startup_overlay(game)) for game in games
             }
-        if guest_shop_lease:
+        if guest_shop_lease or stock_shop_unload_kit:
             overlays = [probes.enter_context(shop_lease_overlay(game)) for game in games]
             proof["shop_lease_overlay"] = dict(zip(map(str, games), overlays, strict=True))
             for key in ("script_source_overlay", "manifest_overlay_sha256"):
@@ -10270,6 +10285,8 @@ if __name__ == "__main__":
                         help="accept and redeem a live custom quest at a streamed stock board with a large host journal")
     parser.add_argument("--stock-simmi-jammers", action="store_true",
                         help="Complete all three stock Simmi jammer bounties through the installed title")
+    parser.add_argument("--stock-broker-safehouse", action="store_true",
+                        help="verify the stock Broker dialogue can turn in the Safe-House quest")
     parser.add_argument("--stock-fine-vintage", action="store_true",
                         help="Accept Fine Vintage from Simmi's stock dialogue and verify both stock journals")
     parser.add_argument("--stock-eye-stacks", action="store_true",
@@ -10532,7 +10549,7 @@ if __name__ == "__main__":
                               "stock_interaction_feedback",
                               "stock_loki_control", "stock_loki_guest",
                               "stock_host_corpse_carry", "stock_host_prop_observer", "stock_streamed_pickup", "stock_flashlights", "stock_simmi_jammers",
-                              "stock_fine_vintage", "stock_guest_regen_traits", "stock_shop_unload_kit",
+                              "stock_fine_vintage", "stock_broker_safehouse", "stock_guest_regen_traits", "stock_shop_unload_kit",
                               "stock_weather_travel", "stock_lightning", "stock_crossroads_door", "stock_dock_gate",
                               "stock_storm_ambience",
                               "stock_melee_family", "stock_melee_edges", "stock_warehouse_switch", "stock_warehouse_board", "stock_bottle",
@@ -10594,7 +10611,7 @@ if __name__ == "__main__":
             args.stock_avatar_lean, args.stock_footsteps,
             args.stock_loki_control, args.stock_loki_guest,
             args.stock_host_corpse_carry, args.stock_flashlights, args.stock_simmi_jammers, args.stock_fine_vintage,
-            args.stock_weather_travel,
+            args.stock_weather_travel, args.stock_broker_safehouse,
             args.crossroads_profile, args.stock_lightning, args.stock_crossroads_door, args.stock_dock_gate,
             args.stock_crossroads_recovery, args.stock_discovered_overlap, args.stock_authored_quest_placement,
             args.stock_storm_ambience,
@@ -10660,7 +10677,7 @@ if __name__ == "__main__":
                        stock_flashlights=args.stock_flashlights,
                        stock_blueprint_read=args.stock_blueprint_read,
                        stock_simmi_jammers=args.stock_simmi_jammers,
-                       stock_fine_vintage=args.stock_fine_vintage,
+                       stock_fine_vintage=args.stock_fine_vintage, stock_broker_safehouse=args.stock_broker_safehouse,
                        stock_weather_travel=args.stock_weather_travel,
                        crossroads_profile=args.crossroads_profile, crossroads_gc_trial=args.crossroads_gc_trial,
                        crossroads_host_maintenance_trial=args.crossroads_host_maintenance_trial, rendered=args.rendered,
