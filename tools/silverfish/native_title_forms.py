@@ -299,7 +299,11 @@ class NativeTitleForms:
             await task
         if self._creator is not None:
             visit = self._creator
-            receipt = self._wire.creator_status(visit.attempt)
+            try:
+                receipt = self._wire.creator_status(visit.attempt)
+            except ValueError:
+                self._task = asyncio.create_task(self._resume_creator(visit, None))
+                return
             if (receipt and receipt.stage in _CREATOR_COMPLETE
                     or receipt is None and time.monotonic() - visit.submitted_at > 20):
                 self._task = asyncio.create_task(self._resume_creator(visit, receipt))

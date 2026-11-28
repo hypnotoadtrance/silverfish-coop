@@ -105,7 +105,9 @@ namespace
         if (!result.accepted)
         {
             run.diagnostic = result.message;
-            return false;
+            // The scope may already have been released before the stock
+            // menu refresh failed. Retry only while this run still owns it.
+            if (!save::selected_id().empty()) return false;
         }
         run.owns_scope = false;
         return true;
@@ -177,7 +179,8 @@ void title_guest::tick(U::UEngine* engine)
         }
         using Stage = creator::Stage;
         const auto stage = observed->stage;
-        if (stage == Stage::creating)
+        const bool editor_ready = stage == Stage::creating && creator::qualified_guest_editor(world, run.scope);
+        if (editor_ready)
         {
             std::optional<FixtureRequest> command;
             {
@@ -214,10 +217,19 @@ void title_guest::tick(U::UEngine* engine)
             run.editor_active = false;
             run.terminal = terminal;
             run.character = character;
+            if (stage == Stage::captured && (!run.character || run.character->name.empty() ||
+                !field_text(run.character->name) || run.character->model.empty() ||
+                !field_text(run.character->model) || run.character->profile.empty() ||
+                !field_text(run.character->profile)))
+            {
+                run.terminal = "failed";
+                run.character.reset();
+                run.diagnostic = "The stock editor did not produce a complete character";
+            }
         }
         else
         {
-            const auto label = stage == Stage::creating ? "creating" :
+            const auto label = editor_ready ? "creating" :
                 stage == Stage::returning ? "returning" : "opening";
             publish(run, label, action_completed);
             return;

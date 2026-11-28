@@ -531,7 +531,15 @@ std::optional<creator::Observation> creator::observe(U::UWorld* world, const std
         else if (attempt.mode == CreatorMode::guest && !attempt.editor_panel.Get())
         {
             auto* panel = editor_panel(world, attempt.instance.Get());
-            if (panel && attempt.observe_editor(panel)) attempt.editor_panel = panel;
+            if (panel)
+            {
+                if (attempt.observe_editor(panel))
+                {
+                    attempt.editor_panel = panel;
+                    attempt.diagnostic = {};
+                }
+                else attempt.diagnostic = "The stock guest editor could not lock campaign controls";
+            }
         }
     }
     if ((attempt.stage == Stage::travelling && attempt.load_seen) || attempt.stage == Stage::verified)
