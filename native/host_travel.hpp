@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -10,12 +11,18 @@
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; class UPendingNetGame; class UWorld; }
 namespace silverfish::native_title_entry { struct Input; }
+namespace silverfish::session_observation { struct HostRoster; }
 
 namespace silverfish::native_host_travel
 {
     struct GuestConnection
     {
         RC::Unreal::UObject *driver{}, *server{};
+    };
+    struct Arrival
+    {
+        std::string actor, placement;
+        std::array<double, 3> position;
     };
 
     class Prepared
@@ -53,6 +60,8 @@ namespace silverfish::native_host_travel
     std::optional<GuestConnection> observe_pending_guest(RC::Unreal::UPendingNetGame* pending);
     // Success means stock OpenLevel was called. Observe the new world separately.
     bool request(const Prepared& prepared);
+    std::optional<Arrival> place_overlap_arrival(const session_observation::HostRoster& roster,
+        std::string_view tag, bool allow_stock_spawn);
     // Return a qualified local controller to the stock title after its connection is gone.
     bool request_local_title(RC::Unreal::UWorld* world, RC::Unreal::UObject* controller);
     void register_lua(RC::LuaMadeSimple::Lua& lua);

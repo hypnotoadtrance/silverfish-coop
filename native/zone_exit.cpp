@@ -1,5 +1,7 @@
 #include "zone_exit.hpp"
 #include "authored_exit_registry.hpp"
+#include "local_bridge.hpp"
+#include "session_observation.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -42,6 +44,7 @@ namespace
     namespace Unreal = RC::Unreal;
     namespace Hook = Unreal::Hook;
     namespace Authored = silverfish::authored_exits;
+    namespace Session = silverfish::session_observation;
     using Iteration = Hook::TCallbackIterationData<void>;
     using Lua = RC::LuaMadeSimple::Lua;
     using Clock = std::chrono::steady_clock;
@@ -284,6 +287,8 @@ namespace
         bool accepting{};
         bool request_latched{};
         Unreal::FWeakObjectPtr local;
+        Unreal::FWeakObjectPtr resident_controller;
+        std::string resident_id;
         GameRoster roster;
         Unreal::FWeakObjectPtr fixture;
         Unreal::FWeakObjectPtr world;
@@ -353,9 +358,9 @@ namespace
         return env_flag("SILVERFISH_COOP_NATIVE_ZONE");
     }
 
-    RC::StringViewType expanded_world(RC::StringViewType map)
+    RC::StringViewType expanded_world(RC::StringViewType map, bool expanded)
     {
-        if (!env_flag("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES")) return {};
+        if (!expanded) return {};
         const auto outgoing = Authored::for_world(map);
         if (!outgoing.empty()) return outgoing.front().source_world;
         const auto incoming = std::ranges::find(Authored::routes, map, &Authored::Route::destination_world);
@@ -448,28 +453,30 @@ namespace
         return nullptr;
     }
 
-    const char* bind_game_roster(Scope& scope)
+    const char* bind_game_roster(Scope& scope, bool roster_ready)
     {
         auto& roster = scope.roster;
         auto* world = scope.world.Get();
         roster.world_driver = field<Unreal::FObjectProperty>(world, STR("NetDriver"));
         auto* driver = read_object(roster.world_driver, world);
-        if (!live_object(driver)) return "Waiting for the current world network driver";
+        if (!live_object(driver) || (!scope.resident_id.empty() && roster.driver.Get() != driver))
+            return "Waiting for the current world network driver";
         roster.driver = driver;
         roster.server_connection = field<Unreal::FObjectProperty>(driver, STR("ServerConnection"));
         roster.client_connections = field<Unreal::FArrayProperty>(driver, STR("ClientConnections"));
         if (!roster.server_connection || !roster.client_connections) return "The network driver connection fields are unavailable";
         roster.connection_entry = Unreal::CastField<Unreal::FObjectProperty>(roster.client_connections->GetInner());
         if (!roster.connection_entry) return "The Unreal client connection array is unavailable";
-        if (!roster.count) return game_roster_failure(scope);
-
         auto* player_controller = find<Unreal::UClass>(STR("/Script/Engine.PlayerController"));
         auto* net_connection = find<Unreal::UClass>(STR("/Script/Engine.NetConnection"));
+        if (!roster.count && scope.resident_id.empty()) return game_roster_failure(scope);
         roster.pawn_controller = field<Unreal::FObjectProperty>(scope.pawn_class, STR("Controller"));
         roster.controller_player = field<Unreal::FObjectProperty>(player_controller, STR("Player"));
         roster.controller_pawn = field<Unreal::FObjectProperty>(player_controller, STR("Pawn"));
         if (!net_connection || !roster.pawn_controller || !roster.controller_player || !roster.controller_pawn)
             return "The remote pawn's possession fields are unavailable";
+        if (!roster_ready)
+            return read_object(roster.server_connection, driver) ? "The native zone requires the listen host" : nullptr;
         for (auto& remote : std::span{roster.remotes}.first(roster.count))
         {
             auto* pawn = remote.pawn.Get();
@@ -480,6 +487,9 @@ namespace
             {
                 return "Waiting for a remote pawn's network controller";
             }
+            if (!scope.resident_id.empty() &&
+                (remote.controller.Get() != controller || remote.connection.Get() != connection))
+                return "The live connection no longer matches the admitted zone roster";
             remote.controller = controller;
             remote.connection = connection;
         }
@@ -492,6 +502,16 @@ namespace
         auto* player = read_object(field<Unreal::FObjectProperty>(controller, STR("Player")), controller);
         auto* local_player = find<Unreal::UClass>(STR("/Script/Engine.LocalPlayer"));
         return player && local_player && player->IsA(local_player);
+    }
+
+    bool owns_local_pawn(const Scope& current, Unreal::UObject* pawn)
+    {
+        if (!is_local_pawn(pawn)) return false;
+        if (current.resident_id.empty()) return true;
+        auto* controller = current.resident_controller.Get();
+        return live_object(controller) && pawn == current.local.Get() &&
+            read_object(current.roster.pawn_controller, pawn) == controller &&
+            read_object(current.roster.controller_pawn, controller) == pawn;
     }
 
     double distance_squared(Unreal::UObject* one, Unreal::UObject* two)
@@ -780,6 +800,7 @@ namespace
     bool is_expanded_exit(const Scope& current, Unreal::UObject* actor, Unreal::UWorld* world, const Authored::Route& route)
     {
         return route.mode == Authored::Mode::overlap && live_object(actor) && actor->GetClassPrivate() == current.exit_class &&
+               (current.resident_id.empty() || actor->HasAnyFlags(Unreal::RF_WasLoaded)) &&
                in_persistent_level(actor, world);
     }
 
@@ -882,8 +903,13 @@ namespace
         scope.event = "request_unavailable";
     }
 
+    const char* configure_stock(Scope& next, Unreal::UWorld* world, std::uint64_t current_generation,
+                                bool accepting, bool roster_ready);
+
     const char* configure(Address local_address, Address exit_address, bool host, bool accepting, std::span<const Address> remote_addresses)
     {
+        if (!scope.resident_id.empty() && scope.generation == generation.load(std::memory_order_acquire))
+            return "The native host owns the zone scope";
         if (!local_address || remote_addresses.size() > max_remote_players || (!host && !remote_addresses.empty()))
             return "The native zone roster does not match the session role";
         std::array<Address, max_remote_players> sorted{};
@@ -949,6 +975,15 @@ namespace
         if (found_remotes != roster.size()) return "Waiting for the remote zone pawns";
         if (exit_address && !fixture) return "The cached exit no longer identifies a live level exit";
         if (exit_address && actor_world(fixture) != world) return "Waiting for the exit in the active world";
+        next.host = host;
+        return configure_stock(next, world, current_generation, accepting, true);
+    }
+
+    const char* configure_stock(Scope& next, Unreal::UWorld* world, std::uint64_t current_generation,
+                                bool accepting, bool roster_ready)
+    {
+        auto* local = next.local.Get();
+        auto* fixture = next.fixture.Get();
         const auto map = world->GetPathName();
         for (const auto& route : routes)
         {
@@ -959,11 +994,12 @@ namespace
             }
         }
         next.world = world;
-        next.authored_world.assign(expanded_world(map));
-        if (!next.route && next.authored_world.empty())
+        const bool expanded = !next.resident_id.empty() || env_flag("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES");
+        next.authored_world.assign(expanded_world(map, expanded));
+        if ((!next.route || !next.resident_id.empty()) && next.authored_world.empty())
         {
             const auto package = RC::StringViewType{map}.substr(0, map.rfind(STR('.')));
-            if (!env_flag("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES") || !campaign_map_package(package) ||
+            if (!expanded || !campaign_map_package(package) ||
                 (scope.world.Get() != world && map_package_status(package) != "world"))
                 return "This world has no qualified co-op routes";
             next.authored_world = map;
@@ -976,7 +1012,6 @@ namespace
         }
 
         next.instance = read_object(field<Unreal::FObjectProperty>(world, STR("OwningGameInstance")), world);
-        next.host = host;
         next.role = field<Unreal::FByteProperty>(next.pawn_class, STR("Role"));
         next.overlap = find<Unreal::UFunction>(overlap_path);
         next.activate = find<Unreal::UFunction>(activate_path);
@@ -997,7 +1032,9 @@ namespace
         next.entrance_tag = field<Unreal::FStrProperty>(fixture, STR("Entrance Tag"));
         if (!next.instance.Get() || !next.role || !next.prep || !next.load)
             return "The native travel functions or game instance are unavailable";
-        if (const auto* failure = bind_game_roster(next)) return failure;
+        if (const auto* failure = bind_game_roster(next, roster_ready)) return failure;
+        if (!next.resident_id.empty() && !owns_local_pawn(next, local))
+            return "The local pawn no longer matches the admitted zone controller";
         const auto countdown = std::find_if(countdown_routes.begin(), countdown_routes.end(),
             [&](const CountdownRoute& candidate) { return map == candidate.world; });
         if (countdown != countdown_routes.end())
@@ -1033,14 +1070,14 @@ namespace
         next.generation = current_generation;
         next.expires = Clock::now() + ttl;
         next.accepting = accepting;
-        scope = next;
+        scope = std::move(next);
         return nullptr;
     }
 
     bool active_host(Unreal::UObject* local)
     {
         return live_object(local) && scope.host && scope.accepting && Clock::now() < scope.expires &&
-               actor_world(local) == scope.world.Get() && !game_roster_failure(scope) && is_local_pawn(local) &&
+               actor_world(local) == scope.world.Get() && !game_roster_failure(scope) && owns_local_pawn(scope, local) &&
                scope.role->GetPropertyValueInContainer(local) == 3;
     }
 
@@ -1115,17 +1152,54 @@ namespace
         // The exact stock overlap commits the route. Keep that decision while the
         // source checkpoints, provided the world, pawn, exit and live roster still match.
         if (!scope.request_latched || !crossing.ticket || !world || !scope.host ||
-            !live_object(local) || actor_world(local) != world || !is_local_pawn(local) ||
+            !live_object(local) || actor_world(local) != world || !owns_local_pawn(scope, local) ||
             scope.role->GetPropertyValueInContainer(local) != 3 || game_roster_failure(scope)) return false;
         if (auto* door = crossing.door.Get())
         {
             auto* locked = field<Unreal::FBoolProperty>(door, STR("Locked"));
-            return locked && !locked->GetPropertyValueInContainer(door) && allows_distance(scope, local) &&
-                exit && discover_door_child(door, world) == exit && discover_door_route(door, exit) == crossing.discovered;
+            if (!locked || locked->GetPropertyValueInContainer(door) || !allows_distance(scope, local) || !exit) return false;
+            if (crossing.route)
+                return expanded_route(scope, door) == crossing.route && matching_door_child(door, crossing.route) == exit;
+            return discover_door_child(door, world) == exit && discover_door_route(door, exit) == crossing.discovered;
         }
-        return crossing.route
-            ? is_expanded_exit(scope, exit, world, *crossing.route) && matches_expanded_exit(exit, *crossing.route)
-            : discover_exit(exit, crossing.box.Get(), world) == crossing.discovered;
+        if (!crossing.route) return discover_exit(exit, crossing.box.Get(), world) == crossing.discovered;
+        auto* box = crossing.box.Get();
+        return expanded_route(scope, exit) == crossing.route && is_expanded_exit(scope, exit, world, *crossing.route) &&
+            matches_expanded_exit(exit, *crossing.route) &&
+            live_object(box) && box->GetOuterPrivate() == exit &&
+            box == read_object(field<Unreal::FObjectProperty>(exit, STR("Box")), exit);
+    }
+
+    std::optional<silverfish::native_zone::ExitRequest> read_resident_crossing()
+    {
+        if (!crossing_current(scope.local.Get()))
+        {
+            revoke_crossing();
+            return {};
+        }
+        const auto& crossing = scope.crossing;
+        const auto* route = crossing.route;
+        const RC::StringViewType source = route ? route->source_world : RC::StringViewType{scope.authored_world};
+        const bool door = crossing.door.Get() != nullptr;
+        if (route)
+            return silverfish::native_zone::ExitRequest{crossing.ticket,
+                RC::to_utf8_string(source.substr(0, source.rfind(STR('.')))), RC::to_utf8_string(route->destination_package),
+                RC::to_utf8_string(route->entrance), RC::to_utf8_string(route->source_actor),
+                door ? "door" : "overlap", route->travel_time_step};
+
+        auto* actor = door ? crossing.door.Get() : crossing.actor.Get();
+        return silverfish::native_zone::ExitRequest{crossing.ticket,
+            RC::to_utf8_string(source.substr(0, source.rfind(STR('.')))), RC::to_utf8_string(crossing.discovered.destination),
+            RC::to_utf8_string(crossing.discovered.entrance), RC::to_utf8_string(actor->GetName()),
+            door ? "discovered-door" : "discovered-overlap", crossing.discovered.time_step};
+    }
+
+    bool resident_crossing_owner(Unreal::UWorld* world, std::string_view id, std::int64_t ticket)
+    {
+        return Unreal::IsInGameThreadRaw() && world && !id.empty() && ticket > 0 &&
+            scope.resident_id == id && scope.world.Get() == world &&
+            scope.generation == generation.load(std::memory_order_acquire) &&
+            scope.crossing.ticket == ticket && scope.crossing.published;
     }
 
     Unreal::UObject* exit_by_name(std::string_view name)
@@ -1505,6 +1579,7 @@ namespace
         const auto* authored = expanded_route(scope, door);
         auto* child = matching_door_child(door, authored);
         std::optional<DiscoveredExit> discovered;
+        if (!authored && !scope.resident_id.empty()) child = nullptr;
         if (!child && !authored)
         {
             child = discover_door_child(door, static_cast<Unreal::UWorld*>(scope.world.Get()));
@@ -1565,9 +1640,11 @@ namespace
             detail = "stock_door_locked";
         else if (child != context)
             detail = "stock_door_child_changed";
-        else if (discovered && (discover_door_route(door, child) != discovered ||
-            crossing_sequence >= (std::int64_t{1} << 53) - 1))
+        else if (discovered && discover_door_route(door, child) != discovered)
             detail = "stock_door_route_changed";
+        else if ((discovered || (authored && !scope.resident_id.empty())) &&
+            crossing_sequence >= (std::int64_t{1} << 53) - 1)
+            detail = "stock_door_request_unavailable";
         else if (Clock::now() >= scope.pending_expires)
             detail = "stock_power_late";
         else if (!host_is_ready(local))
@@ -1580,11 +1657,12 @@ namespace
             scope.door_detail = detail;
             return;
         }
-        if (discovered)
+        if (discovered || (authored && !scope.resident_id.empty()))
         {
             scope.crossing.actor = context;
             scope.crossing.door = door;
-            scope.crossing.discovered = *discovered;
+            scope.crossing.route = authored;
+            if (discovered) scope.crossing.discovered = *discovered;
             scope.crossing.ticket = ++crossing_sequence;
             scope.request_latched = true;
         }
@@ -1732,7 +1810,8 @@ namespace
         auto* other = is_overlap ? read_object(scope.overlap_actor, locals) : nullptr;
         if (other && other->GetClassPrivate() != scope.pawn_class) return;
         if (is_overlap && other && other == local_pawn && host_is_ready(other) &&
-            !expanded_route(scope, context) && !is_route_exit(scope, context, static_cast<Unreal::UWorld*>(world)))
+            !expanded_route(scope, context) &&
+            (!scope.resident_id.empty() || !is_route_exit(scope, context, static_cast<Unreal::UWorld*>(world))))
         {
             auto* box = read_object(scope.overlap_component, locals);
             if (discover_exit(context, box, static_cast<Unreal::UWorld*>(world)))
@@ -1791,6 +1870,7 @@ namespace
         {
             if (crossing_sequence >= (std::int64_t{1} << 53) - 1) return;
             scope.crossing.actor = context;
+            scope.crossing.box = component;
             scope.crossing.route = authored;
             scope.crossing.ticket = ++crossing_sequence;
         }
@@ -1906,7 +1986,8 @@ namespace
 
     int lua_take_authored_route(const Lua& lua)
     {
-        if (!Unreal::IsInGameThreadRaw() || scope.generation != generation.load(std::memory_order_acquire)) return 0;
+        if (!Unreal::IsInGameThreadRaw() || scope.generation != generation.load(std::memory_order_acquire) ||
+            !scope.resident_id.empty()) return 0;
         const auto* route = scope.authored_request;
         const auto& crossing = scope.crossing;
         const bool discovered = crossing.ticket && !crossing.route && !crossing.published;
@@ -2000,6 +2081,106 @@ namespace
 
 namespace silverfish::native_zone
 {
+    bool configure_resident_host(const Session::HostRoster& roster, std::string_view id)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire)) return false;
+        const auto current_generation = generation.load(std::memory_order_acquire);
+        const auto decline = [] {
+            if (!scope.resident_id.empty())
+            {
+                scope.accepting = false;
+                scope.approach = {};
+                revoke_crossing();
+            }
+            return false;
+        };
+        auto* local = roster.pawn;
+        auto* world = roster.world;
+        if (id.empty() || !world || !roster.driver || !roster.controller || !live_object(local) ||
+            actor_world(local) != world || roster.guests.size() > max_remote_players) return decline();
+        if (scope.generation == current_generation && scope.local.Get() && scope.resident_id.empty()) return false;
+
+        const bool complete = std::ranges::all_of(roster.guests, [](const Session::RosterMember& member) {
+            return member.state == Session::RosterMemberState::ready && member.pawn && member.controller && member.connection;
+        });
+        const bool same_host = scope.generation == current_generation && scope.resident_id == id &&
+            scope.local.Get() == local && scope.world.Get() == world && scope.roster.driver.Get() == roster.driver &&
+            scope.resident_controller.Get() == roster.controller;
+        if (same_host)
+        {
+            if (!owns_local_pawn(scope, local)) return decline();
+            scope.expires = Clock::now() + ttl;
+            if (!complete) return decline();
+            if (std::ranges::equal(scope.roster.players(), roster.guests,
+                [](const RemotePlayer& current, const Session::RosterMember& member) {
+                    return current.pawn.Get() == member.pawn && current.controller.Get() == member.controller &&
+                        current.connection.Get() == member.connection;
+                }))
+            {
+                scope.accepting = !game_roster_failure(scope);
+                return scope.accepting || decline();
+            }
+        }
+        decline();
+        Scope next;
+        next.pawn_class = find<Unreal::UClass>(pawn_path);
+        next.exit_class = find<Unreal::UClass>(exit_path);
+        if (!next.pawn_class || local->GetClassPrivate() != next.pawn_class) return false;
+        next.host = true;
+        next.local = local;
+        next.resident_controller = roster.controller;
+        next.resident_id = id;
+        next.roster.driver = roster.driver;
+        if (complete)
+        {
+            next.roster.count = roster.guests.size();
+            for (std::size_t index = 0; index < next.roster.count; ++index)
+            {
+                const auto& member = roster.guests[index];
+                next.roster.remotes[index] = {member.pawn, member.controller, member.connection};
+            }
+        }
+        return !configure_stock(next, world, current_generation, complete, complete) && complete;
+    }
+
+    bool publish_resident_request()
+    {
+        if (!Unreal::IsInGameThreadRaw() || scope.resident_id.empty() ||
+            scope.generation != generation.load(std::memory_order_acquire) || !scope.request_latched ||
+            !scope.crossing.ticket || scope.crossing.published) return false;
+
+        const auto request = read_resident_crossing();
+        if (!request) return false;
+        const auto ticket = std::to_string(request->ticket);
+        std::string record{"authored-request\t"};
+        record.append(ticket).append("\t").append(request->source).append("\t").append(request->destination)
+            .append("\t").append(request->entrance).append("\t").append(request->actor).append("\t").append(request->kind)
+            .append("\t").append(request->travel_time_step ? std::to_string(*request->travel_time_step) : "-")
+            .append("\t").append(ticket);
+        if (!local_bridge::queue_input(std::move(record))) return false;
+        scope.crossing.published = true;
+        scope.authored_request = nullptr;
+        return true;
+    }
+
+    std::optional<ExitRequest> resident_request(Unreal::UWorld* world, std::string_view id, std::int64_t ticket)
+    {
+        return resident_crossing_owner(world, id, ticket) ? read_resident_crossing() : std::nullopt;
+    }
+
+    bool release_resident_request(Unreal::UWorld* world, std::string_view id, std::int64_t ticket)
+    {
+        if (!resident_crossing_owner(world, id, ticket)) return false;
+        scope.approach = {};
+        revoke_crossing();
+        return true;
+    }
+
+    void clear_resident_host()
+    {
+        if (Unreal::IsInGameThreadRaw() && !scope.resident_id.empty()) clear_scope();
+    }
+
     bool cooked_campaign_world(std::string_view package)
     {
         if (!Unreal::IsInGameThreadRaw() || !world_path::package(package) ||

@@ -125,6 +125,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
+    "native-resident-host-travel", "native-resident-host-travel-release",
 }
 _NATIVE_HOST_GUEST_SAVE_ACTIONS = {
     "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
@@ -1555,7 +1556,8 @@ class Bridge:
             crossing = None
             if len(fields) == 9:
                 token = fields[8]
-                if (kind not in ("overlap", "discovered-overlap", "discovered-door") or not token.isascii() or not token.isdigit() or len(token) > 16
+                if (kind not in ("overlap", "door", "discovered-overlap", "discovered-door")
+                        or not token.isascii() or not token.isdigit() or len(token) > 16
                         or not 0 < int(token) < 2**53):
                     continue
                 crossing = int(token)

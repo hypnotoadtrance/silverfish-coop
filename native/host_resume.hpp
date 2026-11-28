@@ -1,15 +1,19 @@
 #pragma once
 
+#include "host_guest_save.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "title_entry.hpp"
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
 namespace silverfish::native_stock_creator { struct Observation; }
+namespace silverfish::native_host_travel { struct Arrival; }
+namespace silverfish::native_zone { struct ExitRequest; }
 
 namespace silverfish::native_host_resume
 {
@@ -40,6 +44,7 @@ namespace silverfish::native_host_resume
         std::string_view diagnostic;
         std::string_view creator_working_slot;
         const native_save_scope::HostCapture* captured{};
+        const native_host_travel::Arrival* arrival{};
     };
 
     bool ordinary_active();
@@ -47,6 +52,9 @@ namespace silverfish::native_host_resume
         std::string_view generation, std::string_view map, std::uint16_t port, std::optional<double> carry);
     native_save_scope::TitleResult capture_ordinary(RC::Unreal::UWorld* world, std::string_view id,
         std::string_view generation, std::string_view expected_map);
+    native_save_scope::TitleResult change_ordinary_zone(RC::Unreal::UWorld* world, std::string_view id,
+        const native_zone::ExitRequest& route, std::string_view host_generation,
+        std::span<const native_host_guest_save::TravelSave> guests);
     native_save_scope::TitleResult adopt_creator_host(RC::Unreal::UWorld* world,
         const native_stock_creator::Observation& observed);
     bool accept_ordinary_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);

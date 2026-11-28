@@ -204,17 +204,25 @@ class MultiHost(Host):
         if transport:
             transport.restrict_game_routes(set())
 
-    async def reopen_zone_guests(self, transport, roles: dict[str, str], prior: dict[str, dict]) -> None:
+    async def reopen_zone_guests(self, transport, roles: dict[str, str], prior: dict[str, dict], *,
+                                 committed: dict[str, dict] | None = None) -> None:
+        if committed is not None:
+            states = {entry["character_id"]: entry["state"] for entry in self.store.status()["characters"]}
+            if set(committed) != set(roles.values()) - {"host"} or any(
+                states.get(character, {}).get("native_guest_save") != frame for character, frame in committed.items()
+            ):
+                raise RuntimeError("A returning guest no longer owns its committed source generation")
         if transport:
             await transport.refresh_game_routes()
+        if committed is None:
+            states = {entry["character_id"]: entry["state"] for entry in self.store.status()["characters"]}
         self.returning_guests.clear()
-        states = {entry["character_id"]: entry["state"] for entry in self.store.status()["characters"]}
         for member in self.members.members:
             member.restore = {}
             member.spawn_near_host = True
             if member.role in roles:
                 state = states[member.character_id]
-                frame = state.get("native_guest_save")
+                frame = committed[member.character_id] if committed is not None else state.get("native_guest_save")
                 if frame:
                     member.restore["native_guest_save"] = frame
                 elif appearance := state.get("creator_appearance"):
@@ -222,7 +230,7 @@ class MultiHost(Host):
                     if profile := state.get("creator_profile"):
                         member.restore["creator_profile"] = profile
                 health = prior.get(member.role, {}).get("health")
-                if health is not None:
+                if health is not None and committed is None:
                     member.restore["health"] = health
                 self.returning_guests.append(member.guest_id)
         self._reserve_next_return()

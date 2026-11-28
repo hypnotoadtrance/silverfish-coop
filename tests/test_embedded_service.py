@@ -15,6 +15,8 @@ from tools.silverfish.travel import OBSERVATORY
 
 
 class StockBridge:
+    resident_host_native_status = False
+
     def __init__(self, directory, process, profile, events):
         self.directory = directory
         self.process = process

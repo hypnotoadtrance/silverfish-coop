@@ -397,6 +397,43 @@ U::UObject* guest::find_live(const session::HostRoster& roster, U::UObject* stoc
     return entry && binding_live(*entry, roster) ? entry->detached.Get() : nullptr;
 }
 
+bool guest::travel_checkpoint_matches(const session::HostRoster& roster, U::UObject* stock,
+    std::string_view scope, std::span<const TravelSave> guests)
+{
+    auto* instance = exact_host(roster, stock, scope);
+    if (!instance || guests.size() != roster.guests.size()) return false;
+    if (!campaign) return guests.empty();
+    if (!exact_campaign(instance, stock, scope) || guests.size() != campaign->guests.size()) return false;
+    // A committed source inventory must cover every exact outgoing pawn.
+    return std::ranges::all_of(campaign->guests, [&](const Entry& owner) {
+        const auto record = std::ranges::find(guests, owner.character, &TravelSave::character);
+        const auto& frame = owner.frame;
+        return record != guests.end() && binding_live(owner, roster) && frame && frame->captured &&
+            frame->map == roster.map && frame->pawn == owner.pawn_name && frame->slot == record->generation;
+    });
+}
+
+bool guest::retire_travel_source(const session::HostRoster& destination, U::UObject* stock,
+    std::string_view scope, std::string_view source)
+{
+    auto* instance = exact_host(destination, stock, scope);
+    if (!instance || source == destination.map || !destination.guests.empty()) return false;
+    if (!campaign) return true;
+    if (!exact_campaign(instance, stock, scope) ||
+        std::ranges::any_of(campaign->guests, [&](const Entry& owner) {
+            return owner.world.Get() == destination.world || owner.map != source || !owner.frame ||
+                !owner.frame->captured || owner.frame->map != source;
+        })) return false;
+    // Source actors can still be reachable during level teardown. Release
+    // only our GameInstance references and leave their save pointers alone.
+    while (!campaign->guests.empty())
+    {
+        if (!save::reference_detached_guest_save(instance, campaign->guests.back().detached.Get(), false)) return false;
+        campaign->guests.pop_back();
+    }
+    return true;
+}
+
 save::TitleResult guest::retain(const session::HostRoster& roster, U::UObject* stock, std::string_view scope,
     std::string_view character, std::string_view pawn)
 {

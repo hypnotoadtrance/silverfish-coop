@@ -10,11 +10,13 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <utility>
 #include <vector>
 
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/AActor.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
@@ -28,6 +30,7 @@ namespace
     namespace session = silverfish::session_observation;
     namespace travel = silverfish::native_host_travel;
     namespace listener = silverfish::native_listener_bind;
+    namespace guests = silverfish::native_host_guest_save;
     namespace title = silverfish::native_title_entry;
     using Clock = std::chrono::steady_clock;
 
@@ -82,7 +85,7 @@ namespace
     thread_local std::optional<Host> host;
     thread_local std::uint64_t next_driver_id{}, next_connection_id{};
 
-    enum class OrdinaryStage { opening, hosting, returning, at_title };
+    enum class OrdinaryStage { opening, hosting, changing_zone, returning, at_title };
     struct RestoredSummary
     {
         std::int32_t seed{}, backpack_count{}, equipment_count{};
@@ -92,6 +95,16 @@ namespace
     {
         save::HostCapture receipt;
         U::FWeakObjectPtr world, pawn;
+    };
+    struct OrdinaryTravel
+    {
+        Zone destination;
+        std::string entrance;
+        U::FWeakObjectPtr source_driver;
+        double previous_time{}, requested_time{};
+        Clock::time_point placement_deadline{};
+        U::FWeakObjectPtr placement_world;
+        std::optional<travel::Arrival> placement;
     };
     struct OrdinaryHost
     {
@@ -107,6 +120,8 @@ namespace
         std::string creator_working_slot;
         U::FWeakObjectPtr creator_arrival_driver;
         std::optional<OrdinaryCheckpoint> checkpoint;
+        std::optional<OrdinaryTravel> travel;
+        std::optional<travel::Arrival> arrival;
     };
     thread_local std::optional<OrdinaryHost> ordinary;
 
@@ -298,8 +313,27 @@ namespace
         return observed && observed->ready();
     }
 
+    U::FDoubleProperty* ordinary_travel_time()
+    {
+        auto* instance = ordinary->instance.Get();
+        auto* property = instance
+            ? U::CastField<U::FDoubleProperty>(instance->GetPropertyByNameInChain(STR("Travel_TimeStep"))) : nullptr;
+        return property && property->GetArrayDim() == 1 ? property : nullptr;
+    }
+
+    void cancel_ordinary_travel()
+    {
+        if (!ordinary->travel) return;
+        if (auto* time = ordinary_travel_time(); time &&
+            time->GetPropertyValueInContainer(ordinary->instance.Get()) == ordinary->travel->requested_time)
+            time->SetPropertyValueInContainer(ordinary->instance.Get(), ordinary->travel->previous_time);
+        listener::cancel_host(U::Cast<U::UWorld>(ordinary->source.Get()), ordinary->port);
+        ordinary->travel.reset();
+    }
+
     void hold_ordinary_title()
     {
+        cancel_ordinary_travel();
         listener::cancel_host(U::Cast<U::UWorld>(ordinary->source.Get()), ordinary->port);
         ordinary->stage = OrdinaryStage::at_title;
         session::reset_phase();
@@ -575,6 +609,53 @@ save::TitleResult resume::capture_ordinary(U::UWorld* world, std::string_view id
     return {true, captured.wrote, "canonical stock host save captured"};
 }
 
+save::TitleResult resume::change_ordinary_zone(U::UWorld* world, std::string_view id,
+    const silverfish::native_zone::ExitRequest& route, std::string_view host_generation,
+    std::span<const guests::TravelSave> members)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary || ordinary->id != id || save::selected_id() != id ||
+        ordinary->stage != OrdinaryStage::hosting || ordinary->map != route.source || world != ordinary->arrival_world.Get())
+        return refused("travel_source_changed");
+    if (route.kind != "overlap" || route.entrance.empty() || route.source == route.destination ||
+        !silverfish::native_zone::cooked_campaign_world(route.destination)) return refused("exit_crossing_unavailable");
+    const auto seat = observe_ordinary_host(world, route.source);
+    const auto& checkpoint = ordinary->checkpoint;
+    if (!seat || !checkpoint || checkpoint->world.Get() != world ||
+        checkpoint->pawn.Get() != seat->roster.pawn || checkpoint->receipt.map != route.source ||
+        checkpoint->receipt.slot != host_generation ||
+        !guests::travel_checkpoint_matches(seat->roster, ordinary->save.Get(), id, members))
+        return refused("travel_source_changed");
+
+    auto* instance = ordinary->instance.Get();
+    auto* time = ordinary_travel_time();
+    const auto departure = travel::prepare_host_travel(world, seat->roster.controller, seat->roster.driver, route.destination);
+    if (!time || !departure) return refused("travel_source_changed");
+    const auto previous = time->GetPropertyValueInContainer(instance);
+    const double step = route.travel_time_step.value_or(0);
+    if (!std::isfinite(previous) || step < 0 || !listener::arm_host(world, route.destination, ordinary->port))
+        return refused("travel_source_changed");
+
+    ordinary->source = world;
+    ordinary->travel.emplace(OrdinaryTravel{
+        {route.destination, {route.destination.begin(), route.destination.end()}},
+        route.entrance, seat->roster.driver, previous, step,
+    });
+    ordinary->stage = OrdinaryStage::changing_zone;
+    ordinary->load_seen = false;
+    ordinary->deadline = Clock::now() + transition_timeout;
+    ordinary->diagnostic = {};
+    time->SetPropertyValueInContainer(instance, step);
+    const auto phase = session::update_phase(session::PhaseAction::host_travel, route.destination);
+    if (time->GetPropertyValueInContainer(instance) != step || !phase || phase->role != session::Role::host ||
+        phase->leaving || phase->listen_port != ordinary->port || !travel::request(*departure))
+    {
+        cancel_ordinary_travel();
+        restore_ordinary_hosting(ordinary->map);
+        return refused("travel_source_changed");
+    }
+    return {true, true, "zone travel requested"};
+}
+
 save::TitleResult resume::adopt_creator_host(U::UWorld* world, const native_stock_creator::Observation& observed)
 {
     if (!U::IsInGameThreadRaw() || ordinary || host || !world || !observed.port ||
@@ -613,15 +694,17 @@ bool resume::accept_ordinary_load(U::UWorld* source, std::wstring_view map, bool
     if (!ordinary || ordinary->stage == OrdinaryStage::hosting) return true;
     if (save::selected_id() != ordinary->id || remote) return false;
     const bool has_source = source && ordinary->source.Get() == source;
-    if (ordinary->stage == OrdinaryStage::opening)
+    if (ordinary->stage == OrdinaryStage::opening || ordinary->stage == OrdinaryStage::changing_zone)
     {
-        if (listen && has_source && map == ordinary->package && !ordinary->load_seen && Clock::now() < ordinary->deadline)
+        const auto& package = ordinary->travel ? ordinary->travel->destination.package : ordinary->package;
+        if (listen && has_source && map == package && !ordinary->load_seen && Clock::now() < ordinary->deadline)
         {
             ordinary->load_seen = true;
             return true;
         }
         if (!listen && map == title_package && ordinary->load_seen)
         {
+            cancel_ordinary_travel();
             ordinary->stage = OrdinaryStage::returning;
             ordinary->deadline = Clock::now() + transition_timeout;
             ordinary->diagnostic = "The stock host load returned to title";
@@ -669,6 +752,41 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             }
         }
     }
+    if (ordinary->stage == OrdinaryStage::changing_zone && ordinary->load_seen && ordinary->travel &&
+        result.map == ordinary->travel->destination.map && world != ordinary->source.Get())
+    {
+        auto observed = observe_ordinary_host(world, result.map);
+        if (observed && observed->roster.driver != ordinary->travel->source_driver.Get() &&
+            observed->roster.guests.empty())
+        {
+            auto& change = *ordinary->travel;
+            if (change.placement_world.Get() != world)
+            {
+                change.placement_world = world;
+                change.placement_deadline = now + std::chrono::seconds{2};
+                change.placement.reset();
+            }
+            if (!change.placement)
+                change.placement = travel::place_overlap_arrival(observed->roster, change.entrance,
+                    now >= change.placement_deadline);
+            const auto phase = session::observe_phase({result.map, true, true, false, true, true});
+            if (change.placement && phase && phase->phase == session::Phase::hosting &&
+                guests::retire_travel_source(observed->roster, ordinary->save.Get(), ordinary->id, ordinary->map))
+            {
+                ordinary->arrival = std::move(change.placement);
+                ordinary->map = result.map;
+                ordinary->package = std::move(change.destination.package);
+                ordinary->arrival_world = world;
+                ordinary->travel.reset();
+                ordinary->restored.reset();
+                ordinary->checkpoint.reset();
+                ordinary->stage = OrdinaryStage::hosting;
+                ordinary->diagnostic = {};
+                // Refresh the pawn position on the destination after stock teleport.
+                if (auto placed = observe_ordinary_host(world, result.map)) adopt(std::move(*placed));
+            }
+        }
+    }
     if (ordinary->stage == OrdinaryStage::hosting)
     {
         if (!result.connection)
@@ -686,6 +804,7 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             if (checkpoint && checkpoint->world.Get() == world &&
                 checkpoint->pawn.Get() == result.connection->pawns.front().actor && checkpoint->receipt.map == result.map)
                 result.captured = &checkpoint->receipt;
+            if (world == ordinary->arrival_world.Get() && ordinary->arrival) result.arrival = &*ordinary->arrival;
         }
         else if (result.map == title_map && current_stock_title(world, current)) hold_ordinary_title();
     }
@@ -716,6 +835,22 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             if (!rollback.accepted) ordinary->diagnostic = rollback.message;
         }
     }
+    else if (ordinary->stage == OrdinaryStage::changing_zone && now >= ordinary->deadline)
+    {
+        ordinary->diagnostic = "The native host did not complete the stock zone transition";
+        if (current_stock_title(world, current)) hold_ordinary_title();
+        else if (world == ordinary->source.Get() && result.map == ordinary->map)
+        {
+            if (auto source = observe_ordinary_host(world, result.map);
+                source && ordinary->travel && source->roster.driver == ordinary->travel->source_driver.Get())
+            {
+                cancel_ordinary_travel();
+                restore_ordinary_hosting(result.map);
+                adopt(std::move(*source));
+                result.phase = session::Phase::hosting;
+            }
+        }
+    }
     if (ordinary->stage == OrdinaryStage::returning) result.phase = session::Phase::leaving;
     if (ordinary->stage == OrdinaryStage::at_title && result.map == title_map && current_stock_title(world, current))
         result.phase = session::Phase::ready;
@@ -733,7 +868,8 @@ save::TitleResult resume::return_ordinary(U::UWorld* world, const std::optional<
         return {true, false, "The stock title is already available"};
     }
     if (ordinary->stage == OrdinaryStage::returning) return {true, false, "leaving session"};
-    const bool failed_arrival = ordinary->stage == OrdinaryStage::opening && ordinary->load_seen &&
+    const bool failed_arrival = (ordinary->stage == OrdinaryStage::opening || ordinary->stage == OrdinaryStage::changing_zone) &&
+        ordinary->load_seen &&
         Clock::now() >= ordinary->deadline;
     if (ordinary->stage != OrdinaryStage::hosting && !failed_arrival)
         return refused("The native host world is unavailable");
@@ -745,6 +881,7 @@ save::TitleResult resume::return_ordinary(U::UWorld* world, const std::optional<
         session::read_pawn(world, observed.roster->pawn, true, local) && local.save == stock;
     if (!exact) return refused("The stock return to title is unavailable");
 
+    cancel_ordinary_travel();
     ordinary->stage = OrdinaryStage::returning;
     ordinary->source = world;
     ordinary->load_seen = false;

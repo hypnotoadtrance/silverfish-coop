@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,8 +16,24 @@ namespace RC::Unreal
     class UWorld;
 }
 
+namespace silverfish::session_observation { struct HostRoster; }
+
 namespace silverfish::native_zone
 {
+    struct ExitRequest
+    {
+        std::int64_t ticket{};
+        std::string source, destination, entrance, actor, kind;
+        std::optional<std::int32_t> travel_time_step;
+    };
+
+    // Borrow the exact admitted host roster for the current game-thread call.
+    bool configure_resident_host(const session_observation::HostRoster& roster, std::string_view scope);
+    bool publish_resident_request();
+    std::optional<ExitRequest> resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
+    bool release_resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
+    void clear_resident_host();
+
     // Qualify a campaign destination against the installed cooked Asset Registry on the game thread.
     bool cooked_campaign_world(std::string_view package);
     std::optional<std::string> creator_destination(std::string_view target);

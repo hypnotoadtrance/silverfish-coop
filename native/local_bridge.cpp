@@ -8,6 +8,7 @@
 #include "host_guest_save.hpp"
 #include "local_catalog_ticket.hpp"
 #include "host_resume.hpp"
+#include "host_travel.hpp"
 #include "save_scope.hpp"
 #include "session_exit_input.hpp"
 #include "session_observation.hpp"
@@ -112,6 +113,7 @@ namespace
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
+        resident_host_travel, resident_host_travel_release,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
     };
     constexpr std::array resident_guest_actions{
@@ -126,7 +128,9 @@ namespace
         std::pair{"native-resident-host-return", NativeCommand::resident_host_return},
         std::pair{"native-resident-host-release", NativeCommand::resident_host_release},
         std::pair{"native-resident-host-creator-open", NativeCommand::resident_host_creator_open},
-        std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture}
+        std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture},
+        std::pair{"native-resident-host-travel", NativeCommand::resident_host_travel},
+        std::pair{"native-resident-host-travel-release", NativeCommand::resident_host_travel_release}
     };
     constexpr std::array host_guest_actions{
         std::pair{host_guest_bind_action, NativeCommand::host_guest_bind},
@@ -1973,10 +1977,12 @@ namespace
         namespace title = silverfish::native_title_entry;
         namespace session = silverfish::session_observation;
         namespace pause = silverfish::native_session_exit_input;
+        namespace zone = silverfish::native_zone;
         if ((!native_selectable_requested() && native_resident_requested() != ResidentOwner::host) ||
             !native_dispatch_installed.load(std::memory_order_acquire))
         {
             pause::clear_host();
+            zone::clear_resident_host();
             return false;
         }
 
@@ -1993,9 +1999,14 @@ namespace
         if (unavailable)
         {
             pause::clear_host();
+            zone::clear_resident_host();
             return false;
         }
-        if (retiring) pause::clear_host();
+        if (retiring)
+        {
+            pause::clear_host();
+            zone::clear_resident_host();
+        }
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + resident_status_period;
 
@@ -2091,6 +2102,15 @@ namespace
         }
         else pause::clear_host();
         if (pause_offer) append_pause_offer(frame, "host", *pause_offer);
+        if (hosting && observation->roster && !scope.empty() && scope == observation->scope)
+        {
+            if (zone::configure_resident_host(*observation->roster, scope))
+            {
+                frame.append("native-zone-party-guard\t1\n");
+                zone::publish_resident_request();
+            }
+        }
+        else zone::clear_resident_host();
         if (hosting)
         {
             const auto& connection = *observation->connection;
@@ -2106,6 +2126,19 @@ namespace
             {
                 frame.append("native-stock-creator\tverified\t").append(observation->map).push_back('\t');
                 frame.append(observation->creator_working_slot).push_back('\n');
+            }
+            if (const auto* arrival = observation->arrival)
+            {
+                frame.append("native-authored-arrival\t").append(observation->map).push_back('\t');
+                append_status_field(frame, arrival->actor);
+                frame.push_back('\t');
+                append_status_field(frame, arrival->placement);
+                for (const auto coordinate : arrival->position)
+                {
+                    frame.push_back('\t');
+                    silverfish::local_bridge::append_status_number(frame, coordinate);
+                }
+                frame.push_back('\n');
             }
             const auto append_host_save = [&frame](std::string_view state, std::string_view generation,
                                                    std::string_view map, std::string_view pawn, const auto& saved) {
@@ -2431,6 +2464,8 @@ namespace
         namespace save = silverfish::native_save_scope;
         namespace startup = silverfish::native_title_startup;
         namespace creator = silverfish::native_stock_creator;
+        namespace guests = silverfish::native_host_guest_save;
+        namespace zone = silverfish::native_zone;
         const auto reject = [](std::string_view message) { return save::TitleResult{false, false, message}; };
         const auto& value = fields.values;
         if (action == NativeCommand::resident_host_capture || host_guest_command(action))
@@ -2443,6 +2478,36 @@ namespace
         if (fields.count < 3 || !native_scope_id(value[2])) return reject("The co-op save scope did not match");
         const auto input = startup::command_context(engine);
         const auto scope = value[2];
+        if (action == NativeCommand::resident_host_travel_release && fields.count == 4)
+        {
+            const auto ticket = unsigned_field(value[3]);
+            if (ticket && *ticket && zone::release_resident_request(startup::command_world(engine), scope, *ticket))
+                return {true, true, "zone travel request released"};
+            return reject("exit_crossing_unavailable");
+        }
+        if (action == NativeCommand::resident_host_travel &&
+            fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
+        {
+            const auto ticket = unsigned_field(value[6]);
+            const auto step = value[7] == "-" ? std::nullopt : title_number<std::int32_t>(value[7]);
+            if (!ticket || !*ticket || (value[7] != "-" && (!step || *step < 0)) || !stock_generation(value[8]))
+                return reject("exit_crossing_unavailable");
+            auto* world = startup::command_world(engine);
+            const auto request = zone::resident_request(world, scope, *ticket);
+            if (!request || request->source != value[3] || request->destination != value[4] ||
+                request->entrance != value[5] || request->travel_time_step != step)
+                return reject("exit_crossing_unavailable");
+            std::array<guests::TravelSave, 3> saves;
+            const auto count = (fields.count - 9) / 2;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto index = 9 + 2 * i;
+                if (value[index].size() != 36 || !stock_generation(value[index + 1]))
+                    return reject("travel_source_changed");
+                saves[i] = {value[index], value[index + 1]};
+            }
+            return host::change_ordinary_zone(world, scope, *request, value[8], std::span{saves}.first(count));
+        }
         if (action == NativeCommand::resident_host_creator_fixture && fields.count == 4)
         {
             if (!environment_enabled(L"SILVERFISH_COOP_HEADLESS") ||
@@ -3741,6 +3806,7 @@ namespace silverfish::local_bridge
         {
             if (!native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty())) return false;
             native_session_exit_input::clear_host();
+            native_zone::clear_resident_host();
             return true;
         }
         if (game_thread && native_stock_creator::active())

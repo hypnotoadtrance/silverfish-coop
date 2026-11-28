@@ -305,6 +305,7 @@ class Host:
         self.guest_pawn = None
         self.last_game = {}
         self.stopping = False
+        self._resident_travel_source: tuple[str, str] | None = None
         self.last_seen = 0.0
         self.fixtures = fixtures
         self.native_backend = native_backend
@@ -1220,9 +1221,13 @@ class Host:
         if self.enrollment:
             self.enrollment.begin_travel()
 
-    async def reopen_zone_guests(self, transport, roles: dict[str, str], prior: dict[str, dict]) -> None:
+    async def reopen_zone_guests(self, transport, roles: dict[str, str], prior: dict[str, dict], *,
+                                 committed: dict[str, dict] | None = None) -> None:
         guest = self.guest
         character = roles.get("guest")
+        if committed is not None and character:
+            if character not in committed or self.saved_native_guest() != committed[character]:
+                raise RuntimeError("The returning guest no longer owns its committed source generation")
         if transport is not None:
             await transport.refresh_game_routes()
         if self.enrollment and character and guest:
@@ -1234,8 +1239,10 @@ class Host:
         self.awaiting_zone_guest = roles.get("guest")
         self.guest_pawn = None
         if self.guest:
-            self.guest["restore"] = {"health": prior.get("guest", {}).get("health")} if self.native_guest else {}
-            if frame := self.saved_native_guest():
+            self.guest["restore"] = ({"health": prior.get("guest", {}).get("health")}
+                                     if self.native_guest and committed is None else {})
+            frame = committed.get(character) if committed is not None else self.saved_native_guest()
+            if frame:
                 self.guest["restore"]["native_guest_save"] = frame
 
     def travel_refusal(self, destination: str, roles: dict[str, str], *, respawning: bool = False,
@@ -1276,6 +1283,26 @@ class Host:
             characters.append(character_id)
         return census.driver, tuple(exact_guests), tuple(characters)
 
+    def committed_travel_departure(self, revision: int, source: str,
+                                   characters: tuple[str, ...]) -> tuple[str, dict[str, dict]]:
+        status = self.store.status()
+        world = status["world"]
+        host = world.get("native_host_save", {})
+        host_slot = host.get("slot")
+        if (status["revision"] != revision or world.get("map") != source or host.get("map") != source
+                or not isinstance(host_slot, str) or not native_host_save.SLOT.fullmatch(host_slot)):
+            raise RuntimeError("The source host checkpoint does not match the native departure")
+        saves = {row["character_id"]: row["state"].get("native_guest_save") for row in status["characters"]}
+        guests = {}
+        for character in characters:
+            frame = saves.get(character)
+            slot = frame.get("slot") if isinstance(frame, dict) else None
+            if (not isinstance(slot, str) or not native_host_save.SLOT.fullmatch(slot)
+                    or frame.get("map") != source or frame.get("character_id") != character):
+                raise RuntimeError("The source guest checkpoint does not match the native departure")
+            guests[character] = frame
+        return host_slot, guests
+
     async def travel(self, bridge: Bridge, transport, destination: str, *, respawning: bool = False,
                      entrance: str | None = None) -> dict:
         if not respawning and self.item_travel_pending():
@@ -1301,6 +1328,10 @@ class Host:
                           matrix_plan: dict | None = None, authored_plan: AuthoredRoute | None = None,
                           respawn_plan: dict | None = None, source_flushed: bool = False,
                           recheck_party: bool = False, exit_crossing: int | None = None) -> dict:
+        resident_travel = self.resident_native_host
+        if resident_travel and (authored_plan is None or authored_plan.kind != "overlap" or exit_crossing is None
+                                or not recheck_party):
+            return {"ok": False, "error": "exit_crossing_unavailable"}
         # Stardust departure settles the trigger before opening its debit and travel transaction.
         if (holds := getattr(self, "smg_holds", None)) and not (dream_plan and dream_plan["phase"] == "departing"):
             await holds.settle(bridge, stop_all=True)
@@ -1309,7 +1340,11 @@ class Host:
         guests = self.travelling_guests()
         departure_proof = None
         self.control.event("zone_travel_requested", source=current, destination=destination)
-        if self.world_flush_supported and not source_flushed:
+        if resident_travel:
+            source_revision = await self.checkpoint_native(
+                bridge, require_guest_frames=frozenset(roles.values()) - {"host"},
+            )
+        elif self.world_flush_supported and not source_flushed:
             await self.flush_native_world(bridge)
             await self.checkpoint_native(bridge)
         elif (self.native_profile is not None or self.native_guest and any(
@@ -1359,8 +1394,13 @@ class Host:
             if exit_crossing is not None and not departure_proof:
                 return {"ok": False, "error": "exit_crossing_unavailable"}
         recovery_pending = bool(gold_guid or blue_plan or dream_plan or random_plan or matrix_plan or respawn_plan)
-        stock_loading = (departure_proof is not None and (authored_plan is not None or entrance is not None)
+        stock_loading = (not resident_travel and departure_proof is not None and (authored_plan is not None or entrance is not None)
                          and source_frame.get("native_zone_loading_support") is True and not recovery_pending)
+        if resident_travel:
+            if not departure_proof or not self.native_profile:
+                return {"ok": False, "error": "native_roster_unavailable"}
+            host_slot, committed_guests = self.committed_travel_departure(source_revision, current, characters)
+            source_guest_pawns = dict(zip(characters, exact_guests[3::4], strict=True))
 
         def defer_departure(reason: str) -> dict:
             # Item travel and party respawns can already have a committed source checkpoint.
@@ -1391,15 +1431,26 @@ class Host:
             if authored_plan:
                 authorization = ("authored", str(authored_plan.travel_time_step or 0))
             cqc_profile = native_enemy_loot.BY_MAP.get(current) if getattr(self, "native_dead_bridge_enemy_loot", False) else None
-            pending_capacity = len(cqc_profile.actors) if cqc_profile else 0
+            pending_capacity = len(cqc_profile.actors) if cqc_profile and not resident_travel else 0
             stage = "departure"
-            command, arguments = ("travel-party", departure_proof) if departure_proof else ("travel", authorization)
+            if resident_travel:
+                command = "native-resident-host-travel"
+                step = "-" if authored_plan.travel_time_step is None else str(authored_plan.travel_time_step)
+                departure_args = [self.native_profile.id, current, destination, entrance, str(exit_crossing),
+                                  step, host_slot]
+                for character, saved in committed_guests.items():
+                    departure_args.extend((character, saved["slot"]))
+            else:
+                command, arguments = ("travel-party", departure_proof) if departure_proof else ("travel", authorization)
+                departure_args = [destination, *arguments]
             for attempt in range(pending_capacity + 1):
                 hold = transport.hold_game_routes() if transport else contextlib.nullcontext()
                 with hold:
                     try:
-                        departure = await bridge.command(command, destination, *arguments)
-                    except (OSError, RuntimeError, ValueError):
+                        departure = await bridge.command(command, *departure_args)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        if resident_travel and str(error) in {"travel_source_changed", "exit_crossing_unavailable"}:
+                            return defer_departure(str(error))
                         self.begin_zone_guests(transport)
                         raise
                     message = departure.get("ack", {}).get("message")
@@ -1432,13 +1483,17 @@ class Host:
                     return defer_departure(native_enemy_loot.PENDING)
             stage = "destination_listener"
             observed = await bridge.wait_for(
-                lambda game: game.get("state") == "hosting" and game.get("map") == destination,
+                lambda game: game.get("state") == "hosting" and game.get("map") == destination
+                and (not resident_travel or game.get(NATIVE_RESIDENT_HOST_STATUS) is True
+                     and game.get("save_scope") == self.native_profile.id
+                     and game["sequence"] > departure["sequence"]),
                 timeout=22,
             )
             await asyncio.to_thread(verify_loopback_socket, bridge.process.pid, self.internal_port)
             stage = "arrival"
             if authored_plan:
-                observed = await self.authored_arrival(bridge, authored_plan)
+                observed = (self.verify_authored_arrival(observed, authored_plan) if resident_travel
+                            else await self.authored_arrival(bridge, authored_plan))
             elif matrix_plan:
                 guid = matrix_plan["guid"]
                 observed = await matrix_service.place(bridge, observed, guid, native_matrix.anchor(self.party, guid))
@@ -1465,36 +1520,23 @@ class Host:
                     raise RuntimeError("The authored arrival was acknowledged in the wrong world")
             self.last_game = observed
             self.last_seen = time.monotonic()
-            stage = "guest_rejoin"
-            returning_guests = self.enrollment is not None and any(role != "host" for role in roles)
-            hold = transport.hold_game_routes() if transport and returning_guests else contextlib.nullcontext()
-            with hold:
-                if returning_guests:
-                    # The destination can report hosting before its native roster becomes readable.
-                    source_driver = departure_proof[2] if departure_proof else source_frame.get("native_roster", {}).get("driver")
-                    arrival_sequence = observed["sequence"]
-                    arrival_pawn = observed.get("pawns", {}).get("local", {}).get("name")
-
-                    def listener_ready(frame):
-                        try:
-                            census = _census(frame)
-                        except ValueError:
-                            return False
-                        pawn = frame.get("pawns", {}).get("local", {}).get("name")
-                        return (census.map == destination and census.sequence >= arrival_sequence
-                                and census.driver != source_driver and not census.connections
-                                and isinstance(pawn, str) and bool(pawn)
-                                and (arrival_pawn is None or pawn == arrival_pawn))
-
-                    if not listener_ready(observed):
-                        self.last_game = await bridge.wait_for(listener_ready, timeout=7)
-                        self.last_seen = time.monotonic()
-                await self.reopen_zone_guests(transport, roles, guests)
-            if dream_plan:
-                await self.ensure_dream_stack(bridge, dream_plan)
-            self.zone_epoch = uuid.uuid4().hex
-            self.zone_fade_from = current if stock_loading else None
-            self.marker_ready = False
+            source_driver = departure_proof[2] if departure_proof else source_frame.get("native_roster", {}).get("driver")
+            if resident_travel:
+                # A disconnect while OpenLevel was in flight can queue an already
+                # committed source pawn. The destination may only capture its own roster.
+                for character, pawn in source_guest_pawns.items():
+                    for states in (self.pending_guest_saves, self.resident_guest_states):
+                        queued = states.get(character)
+                        if queued and queued[0] == pawn and queued[1].get("map") == current:
+                            states.pop(character)
+            else:
+                stage = "guest_rejoin"
+                await self.reopen_travel_roster(bridge, transport, roles, guests, observed, source_driver)
+                if dream_plan:
+                    await self.ensure_dream_stack(bridge, dream_plan)
+                self.zone_epoch = uuid.uuid4().hex
+                self.zone_fade_from = current if stock_loading else None
+                self.marker_ready = False
             candidate = native_gold.arrive(self.party, gold_guid, observed["map"]) if gold_guid else None
             if blue_plan:
                 candidate = native_blue.arrive(self.party, blue_plan["guid"], observed["map"])
@@ -1511,6 +1553,14 @@ class Host:
             revision = await self.checkpoint_native(bridge, candidate)
             if candidate is not None:
                 self.party = candidate
+            if resident_travel:
+                stage = "guest_rejoin"
+                await self.reopen_travel_roster(
+                    bridge, transport, roles, guests, observed, source_driver, committed=committed_guests,
+                )
+                self.zone_epoch = uuid.uuid4().hex
+                self.zone_fade_from = None
+                self.marker_ready = False
         except (OSError, RuntimeError, ValueError) as error:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 last_frame = bridge.snapshot() or {}
@@ -1533,6 +1583,37 @@ class Host:
         return {"ok": True, "map": destination, "entrance": entrance,
                 "travel_epoch": self.zone_epoch, "revision": revision}
 
+    async def reopen_travel_roster(self, bridge: Bridge, transport, roles: dict[str, str], guests: dict[str, dict],
+                                  observed: dict, source_driver: str | None, *,
+                                  committed: dict[str, dict] | None = None) -> None:
+        returning_guests = self.enrollment is not None and any(role != "host" for role in roles)
+        hold = transport.hold_game_routes() if transport and returning_guests else contextlib.nullcontext()
+        with hold:
+            if returning_guests:
+                # The destination can report hosting before its native roster becomes readable.
+                destination = observed["map"]
+                arrival_sequence = observed["sequence"]
+                arrival_pawn = observed.get("pawns", {}).get("local", {}).get("name")
+
+                def listener_ready(frame):
+                    try:
+                        census = _census(frame)
+                    except ValueError:
+                        return False
+                    pawn = frame.get("pawns", {}).get("local", {}).get("name")
+                    return (census.map == destination and census.sequence >= arrival_sequence
+                            and census.driver != source_driver and not census.connections
+                            and isinstance(pawn, str) and bool(pawn)
+                            and (arrival_pawn is None or pawn == arrival_pawn))
+
+                if not listener_ready(self.last_game):
+                    self.last_game = await bridge.wait_for(listener_ready, timeout=7)
+                    self.last_seen = time.monotonic()
+            if committed is None:
+                await self.reopen_zone_guests(transport, roles, guests)
+            else:
+                await self.reopen_zone_guests(transport, roles, guests, committed=committed)
+
     async def authored_arrival(self, bridge: Bridge, route: AuthoredRoute) -> dict:
         tag = getattr(route, "arrival_entrance", None) or route.entrance
         door = route.kind == "door" and not route.discovered
@@ -1551,6 +1632,12 @@ class Host:
                 break
             # Streamed actors may become visible a few frames after the listener.
             await asyncio.sleep(0.2)
+        return self.verify_authored_arrival(snapshot, route)
+
+    def verify_authored_arrival(self, snapshot: dict, route: AuthoredRoute) -> dict:
+        tag = getattr(route, "arrival_entrance", None) or route.entrance
+        door = route.kind == "door" and not route.discovered
+        proof = snapshot.get("native_authored_arrival", {})
         basename = route.destination.rsplit("/", 1)[-1]
         level = f"{route.destination}.{basename}:PersistentLevel."
         actor, placement = proof.get("actor"), proof.get("placement")
@@ -1589,7 +1676,14 @@ class Host:
                     (route.discovered or route.kind == "overlap") and self.last_game.get("native_zone_party_guard"))):
             return {"ok": False, "error": "exit_crossing_unavailable"}
         roles = self.roles()
-        if route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS:
+        resident_travel = self.resident_native_host
+        if resident_travel:
+            if (getattr(self, "native_checkpoint_unsafe", False) or route.kind != "overlap"
+                    or exit_crossing is None or route.destination not in self.allowed_maps
+                    or (route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS)
+                    or (not route.discovered and route not in AUTHORED_ROUTES)):
+                return {"ok": False, "error": "authored_route_unavailable"}
+        elif route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS:
             if not await native_map_preflight.register(bridge, route.destination):
                 return {"ok": False, "error": "destination_package_unavailable"}
             preflight = native_map_preflight.Preflight(route.destination, self.zone_epoch, set(roles.values()) - {"host"})
@@ -1606,10 +1700,14 @@ class Host:
         if refusal := self.travel_refusal(route.destination, roles, exit_crossing=exit_crossing):
             return refusal
         self.transitioning = True
+        if resident_travel:
+            self._resident_travel_source = self.zone_epoch, route.source
         try:
             return await self.switch_zone(bridge, transport, route.destination, route.entrance,
                                           roles, authored_plan=route, recheck_party=True, exit_crossing=exit_crossing)
         finally:
+            if resident_travel:
+                self._resident_travel_source = None
             self.transitioning = False
 
     async def checked_cube(self, bridge: Bridge, cube: str, operation: str, guid: str) -> tuple[dict, dict]:
@@ -2160,6 +2258,10 @@ class Host:
         return start
 
     def snapshot_for_guest(self, guest_id: str, role: str) -> dict:
+        if (source := getattr(self, "_resident_travel_source", None)) and self.last_game.get("map") != source[1]:
+            # Destination gameplay cannot use the old epoch while its checkpoint is pending.
+            return {"ok": True, "gameplay": {}, "zone_epoch": source[0], "viewer_role": role,
+                    "zone": source[1], "travel_in_progress": True}
         gameplay = self.public_gameplay()
         gameplay[native_loot.ROLL_REVISION] = self.crate_publication.observe(
             gameplay.get(native_loot.STATE_KEY, {}), (self.last_game.get("map"), self.zone_epoch))
@@ -4419,12 +4521,36 @@ class Host:
                 self.control.event("native_death_rejected", operation_id=operation_id, reason=str(error))
         self.pending_native_deaths = pending
 
-    async def release_native_exit(self, bridge: Bridge, source: str) -> None:
+    async def release_native_exit(self, bridge: Bridge, source: str, *, crossing: int | None = None) -> None:
         if self.stopping or self.last_game.get("state") != "hosting" or self.last_game.get("map") != source:
             return
-        arguments = (source,) if self.last_game.get("native_zone_party_guard") else ()
+        if self.resident_native_host:
+            if crossing is None or self.native_profile is None:
+                return
+            command = "native-resident-host-travel-release"
+            arguments = self.native_profile.id, str(crossing)
+        else:
+            command = "native-exit-release"
+            arguments = (source,) if self.last_game.get("native_zone_party_guard") else ()
         with contextlib.suppress(OSError, RuntimeError):
-            await bridge.command("native-exit-release", *arguments, timeout=3)
+            await bridge.command(command, *arguments, timeout=3)
+
+    async def service_authored_zone_requests(self, bridge: Bridge, transport) -> None:
+        if not self.expanded_zones:
+            return
+        for sequence, route, crossing in bridge.authored_zone_requests():
+            try:
+                result = await self.travel_authored(bridge, transport, route, exit_crossing=crossing)
+            except (OSError, RuntimeError, ValueError) as error:
+                if not self.resident_native_host or self.stopping:
+                    raise
+                result = {"ok": False, "error": str(error)}
+            self.control.event("native_authored_zone_request", sequence=sequence, source=route.source,
+                               destination=route.destination, actor=route.actor, entrance=route.entrance,
+                               kind=route.kind, travel_time_step=route.travel_time_step, discovered=route.discovered,
+                               exit_crossing=crossing, result=result)
+            if not result["ok"]:
+                await self.release_native_exit(bridge, route.source, crossing=crossing)
 
     def refresh_native_zone_heartbeat(self, bridge: Bridge, now: float) -> None:
         if now < self.next_zone_heartbeat or now - self.last_seen >= 1:
@@ -4457,15 +4583,7 @@ class Host:
                 self.control.event("native_rest_input_denied", operation_id=operation_id, reason=str(error))
                 if self.stopping:
                     return
-        if self.expanded_zones:
-            for sequence, route, crossing in bridge.authored_zone_requests():
-                result = await self.travel_authored(bridge, transport, route, exit_crossing=crossing)
-                self.control.event("native_authored_zone_request", sequence=sequence, source=route.source,
-                                   destination=route.destination, actor=route.actor, entrance=route.entrance,
-                                   kind=route.kind, travel_time_step=route.travel_time_step, discovered=route.discovered,
-                                   exit_crossing=crossing, result=result)
-                if not result["ok"]:
-                    await self.release_native_exit(bridge, route.source)
+        await self.service_authored_zone_requests(bridge, transport)
         if self.matrix_supported:
             for request in bridge.native_matrix_requests():
                 try:
@@ -4624,6 +4742,7 @@ class Host:
                 self.remember_resident_guest_states()
                 if self.guest_inventory_snapshots.transfers:
                     self.guest_inventory_snapshots.expire()
+                await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
             self.publish_host_status(transport, bridge)
@@ -5403,7 +5522,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                               native_profile=native_profile,
                               verify_native_roster=resident_native or staged_script(work, "native_roster.lua"),
                               persist_native_guest=persist_guest, matrix_supported=matrix_supported,
-                              world_flush_supported=bool(authored and native_profile and staged_script(work, "native_world_flush.lua")),
+                              world_flush_supported=bool(authored and native_profile and not resident_native
+                                                         and staged_script(work, "native_world_flush.lua")),
                               expanded_zones=expanded_zones,
                               native_shop_view=native_shop_view, native_loot_input=native_loot_input,
                               guest_regen=guest_regen, guest_sickness=guest_sickness, guest_mre=guest_mre,

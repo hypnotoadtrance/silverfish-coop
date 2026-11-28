@@ -4,13 +4,14 @@ import time
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish import native_enemy_loot, native_loot
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.link import HostLink
 from tools.silverfish.native_roster import RosterEnrollment
-from tools.silverfish.runtime import Bridge
+from tools.silverfish.runtime import Bridge, NATIVE_RESIDENT_HOST_STATUS
 from tools.silverfish.service import Host
 
 from tools.silverfish.travel import PLAYTEST_MAPS, travel_decision
@@ -135,7 +136,7 @@ class AuthoredCrossingEventTests(unittest.TestCase):
         self.assertEqual((sequence, route.kind, route.discovered, ticket), (5, "door", True, 2))
         self.assertEqual((route.entrance, route.arrival_actor, route.travel_time_step), ("BackDoor", "-", 12))
 
-    def test_only_exact_stock_overlaps_carry_a_positive_ticket(self):
+    def test_exact_stock_exits_carry_a_positive_ticket(self):
         overlap = next(route for route in AUTHORED_ROUTES if route.kind == "overlap")
         door = next(route for route in AUTHORED_ROUTES if route.kind == "door")
 
@@ -149,7 +150,8 @@ class AuthoredCrossingEventTests(unittest.TestCase):
             (bridge.directory / "native-authored-exit-events").write_text(
                 event(1, door) + event(2, overlap) + event(3, overlap, "17") + event(4, door, "18")
                 + event(5, overlap, "0") + event(6, overlap, str(2**53)), encoding="utf-8", newline="")
-            self.assertEqual(bridge.authored_zone_requests(), [(1, door, None), (2, overlap, None), (3, overlap, 17)])
+            self.assertEqual(bridge.authored_zone_requests(),
+                             [(1, door, None), (2, overlap, None), (3, overlap, 17), (4, door, 18)])
             self.assertEqual(bridge.authored_zone_requests(), [])
             standard = f"request\t7\t{SOURCE}\t{DESTINATION}".encode()
             pending = [event(1, door).strip().encode(), standard, event(3, overlap, "17").strip().encode(),
@@ -160,7 +162,7 @@ class AuthoredCrossingEventTests(unittest.TestCase):
             # Other collectors can drain the native FIFO first without losing either exit type.
             self.assertEqual(bridge.native_crate_inputs(), [])
             self.assertEqual(bridge.native_zone_requests(), [(7, SOURCE, DESTINATION, None)])
-            self.assertEqual(bridge.authored_zone_requests(), [(1, door, None), (3, overlap, 17)])
+            self.assertEqual(bridge.authored_zone_requests(), [(1, door, None), (3, overlap, 17), (4, door, 18)])
             self.assertEqual(bridge.native_zone_requests(), [])
             self.assertEqual(bridge.authored_zone_requests(), [])
 
@@ -364,6 +366,125 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             "PlayerControler_FP_C guest-controller", "Player_FP_C guest-pawn")
         host.begin_zone_guests.assert_not_called()
         self.assertFalse(host.transitioning)
+        self.assertFalse(host.stopping)
+
+    def resident_crossing(self):
+        route = next(route for route in AUTHORED_ROUTES if route.kind == "overlap")
+        host = self.host(route.source, route.destination)
+        host.native_profile = SimpleNamespace(id="1" * 32)
+        host.zone_epoch = "2" * 32
+        host.internal_port = 17000
+        host.pending_guest_saves = {}
+        host.resident_guest_states = {}
+        character = "5c862b18-581d-4135-9843-d6f4c47d411d"
+        host.roles.return_value = {"host": "host", "guest": character}
+
+        def source(sequence):
+            return {**self.frame(route.source, sequence, 400, guarded=True), NATIVE_RESIDENT_HOST_STATUS: True,
+                    "save_scope": host.native_profile.id}
+
+        host.last_game = source(1)
+        host_slot = "SFCoop_" + "3" * 32
+        guest_frame = {"slot": "SFCoop_" + "4" * 32, "map": route.source, "character_id": character}
+        host.store = Mock()
+        host.store.status.return_value = {
+            "revision": 10, "world": {"map": route.source, "native_host_save": {"map": route.source, "slot": host_slot}},
+            "characters": [{"character_id": character, "state": {"native_guest_save": guest_frame}}],
+        }
+        bridge = Mock(command=AsyncMock(), wait_for=AsyncMock())
+        arguments = ("native-resident-host-travel", host.native_profile.id, route.source, route.destination,
+                     route.entrance, "17", str(route.travel_time_step), host_slot, character, guest_frame["slot"])
+        return host, bridge, route, source, guest_frame, arguments
+
+    async def test_resident_crossing_keeps_source_visit_until_destination_checkpoint(self):
+        host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
+        character = guest_frame["character_id"]
+        source_visit = host.zone_epoch
+        source_pawn = source(1)["pawns"]["guest"]["name"]
+        host.enrollment = RosterEnrollment()
+        transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+        transport.restrict_game_routes({"peer"})
+        host.begin_zone_guests.side_effect = lambda relay: relay.restrict_game_routes(set())
+        area = route.destination
+        arrival = {
+            **self.frame(area, 5, 0, driver="d2", guarded=True),
+            NATIVE_RESIDENT_HOST_STATUS: True, "save_scope": host.native_profile.id, "remote_clients": 0,
+            "native_roster": {"state": "qualified", "driver": "d2", "count": 0, "connections": []},
+            "native_authored_arrival": {
+                "destination": area, "actor": f"LevelExit_Spawn_BP_C {area}.{area.rsplit('/', 1)[-1]}:PersistentLevel.Marker",
+                "placement": "arrow", "location": [1, 2, 3],
+            },
+        }
+        del arrival["pawns"]["guest"]
+
+        async def checkpoint(_bridge, _candidate=None, *, require_guest_frames=frozenset()):
+            if host.last_game["map"] == route.source:
+                self.assertEqual(require_guest_frames, {character})
+                host.last_game = source(2)
+                return 10
+            self.assertEqual(host.snapshot_for_guest("peer", "guest"), {
+                "ok": True, "zone_epoch": source_visit, "zone": route.source, "viewer_role": "guest",
+                "travel_in_progress": True, "gameplay": {},
+            })
+            self.assertFalse(transport._native_route_permitted("peer"))
+            self.assertNotIn(character, host.pending_guest_saves)
+            host.reopen_zone_guests.assert_not_awaited()
+            return 11
+
+        async def wait_for(predicate, *, timeout):
+            if bridge.wait_for.await_count == 1:
+                self.assertFalse(predicate(source(2)))
+                self.assertTrue(predicate(source(3)))
+                return source(3)
+            self.assertFalse(predicate(dict(arrival, sequence=4)))
+            self.assertFalse(predicate(dict(arrival, save_scope="wrong")))
+            self.assertTrue(predicate(arrival))
+            return arrival
+
+        async def depart(*args):
+            self.assertEqual(args, arguments)
+            self.assertFalse(transport._native_route_permitted("peer"))
+            host.pending_guest_saves[character] = (source_pawn, {"map": route.source})
+            return {"sequence": 4, "ack": {"message": "zone travel requested"}}
+
+        host.checkpoint_native.side_effect = checkpoint
+        host.reopen_zone_guests = AsyncMock()
+        bridge.wait_for.side_effect = wait_for
+        bridge.command.side_effect = depart
+        with patch("tools.silverfish.service.verify_loopback_socket"):
+            result = await host.travel_authored(bridge, transport, route, exit_crossing=17)
+
+        self.assertEqual(result, {"ok": True, "map": area, "entrance": route.entrance,
+                                  "travel_epoch": host.zone_epoch, "revision": 11})
+        self.assertNotEqual(host.zone_epoch, source_visit)
+        self.assertIsNone(host._resident_travel_source)
+        host.reopen_zone_guests.assert_awaited_once_with(
+            transport, host.roles(), {"guest": {"map": route.source, "location": [400, 0, 0], "health": 100}},
+            committed={character: guest_frame},
+        )
+        host.flush_native_world.assert_not_awaited()
+        bridge.command.assert_awaited_once()
+
+    async def test_refused_resident_crossing_releases_that_crossing_without_retiring_the_roster(self):
+        host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
+
+        async def checkpoint(_bridge, *, require_guest_frames):
+            self.assertEqual(require_guest_frames, {guest_frame["character_id"]})
+            host.last_game = source(2)
+            return 10
+
+        host.checkpoint_native.side_effect = checkpoint
+        bridge.authored_zone_requests.return_value = [(1, route, 17)]
+        bridge.wait_for.return_value = source(3)
+        bridge.command.side_effect = [RuntimeError("exit_crossing_unavailable"), {}]
+
+        await host.service_authored_zone_requests(bridge, None)
+
+        self.assertEqual(bridge.command.await_args_list, [
+            call(*arguments), call("native-resident-host-travel-release", host.native_profile.id, "17", timeout=3),
+        ])
+        host.begin_zone_guests.assert_not_called()
+        self.assertEqual(host.last_game["map"], route.source)
         self.assertFalse(host.stopping)
 
     async def test_discovered_route_requires_a_native_ticket_and_installed_destination(self):
