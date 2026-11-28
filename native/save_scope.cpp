@@ -666,7 +666,6 @@ namespace
     }
 
     struct LoadArguments { U::FString slot; std::int32_t user{}; U::UObject* save{}; };
-    struct ExistsArguments { U::FString slot; std::int32_t user{}; std::uint8_t found{}; };
     struct SaveArguments { U::UObject* save; U::FString slot; std::int32_t user{}; std::uint8_t success{}; };
 
     struct StockLoadCall
@@ -717,17 +716,8 @@ namespace
     struct StockCaptureCalls
     {
         StockLoadCall load;
-        U::UFunction* exists;
         U::UFunction* serialize;
-        U::FBoolProperty* exists_result;
         U::FBoolProperty* serialize_result;
-
-        bool already_saved(const std::wstring& slot) const
-        {
-            ExistsArguments arguments{U::FString{slot}};
-            load.receiver->ProcessEvent(exists, &arguments);
-            return exists_result->GetPropertyValueInContainer(&arguments);
-        }
 
         bool write(U::UObject* save, const std::wstring& slot) const
         {
@@ -741,30 +731,25 @@ namespace
     {
         const auto load = stock_loader(reason);
         if (!load) return {};
-        static U::FWeakObjectPtr exists_cache, save_cache;
-        auto* exists = loaded<U::UFunction>(exists_cache, exists_slot_path);
+        static U::FWeakObjectPtr save_cache;
         auto* save = loaded<U::UFunction>(save_cache, save_slot_path);
-        constexpr auto exists_size = offsetof(ExistsArguments, found) + sizeof(std::uint8_t);
         constexpr auto save_size = offsetof(SaveArguments, success) + sizeof(std::uint8_t);
-        if (!stock_function(load->receiver, exists, 3, exists_size, sizeof(ExistsArguments)) ||
-            !stock_function(load->receiver, save, 4, save_size, sizeof(SaveArguments)))
+        if (!stock_function(load->receiver, save, 4, save_size, sizeof(SaveArguments)))
         {
             reason = "host_save_capture_signature";
             return {};
         }
-        auto* exists_result = stock_bool_result(exists, offsetof(ExistsArguments, found));
         auto* save_result = stock_bool_result(save, offsetof(SaveArguments, success));
         auto* profile = field<U::FObjectProperty>(save, STR("SaveGameObject"));
-        if (!exists_result || !save_result || !profile || !profile->HasAnyPropertyFlags(U::CPF_Parm) ||
+        if (!save_result || !profile || !profile->HasAnyPropertyFlags(U::CPF_Parm) ||
             profile->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || profile->GetSize() != sizeof(U::UObject*) ||
             profile->GetOffset_Internal() != offsetof(SaveArguments, save) || profile->GetPropertyClass().Get() != load->base ||
-            !slot_arguments(exists, 0, offsetof(ExistsArguments, slot), offsetof(ExistsArguments, user)) ||
             !slot_arguments(save, 1, offsetof(SaveArguments, slot), offsetof(SaveArguments, user)))
         {
             reason = "host_save_capture_fields";
             return {};
         }
-        return StockCaptureCalls{*load, exists, save, exists_result, save_result};
+        return StockCaptureCalls{*load, save, save_result};
     }
 
     std::shared_ptr<const Route> host_route(std::string_view id)
@@ -1370,11 +1355,11 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
             world_matches_map(world, expected_map) && capture_phase(expected_map, owner) &&
             capture_route(id, instance, stock, owner) == lease;
     };
-    const CaptureSlot capture_slot{scoped_slot};
-    if (calls->already_saved(scoped_slot)) return {{}, "host_save_capture_stock_exists"};
-    if (const auto problem = generation_path_problem(file); !problem.empty()) return {{}, problem};
     if (!owns_save()) return {{}, "host_save_capture_scope_changed"};
 
+    // Check the exact Windows path the scoped stock slot will write.
+    if (const auto problem = generation_path_problem(file); !problem.empty()) return {{}, problem};
+    const CaptureSlot capture_slot{scoped_slot};
     // Pass the qualified private slot to stock even if teardown runs during
     // ProcessEvent. The routing hook accepts this exact scoped argument.
     if (!calls->write(stock, scoped_slot)) return {{}, "host_save_capture_serialization", true};
