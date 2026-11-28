@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 import struct
@@ -15,7 +16,7 @@ from tools.silverfish import (
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.steam_transport import (
-    SteamTransport, _BUILD_KEY, _CALLBACK_ENTER, _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST,
+    SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_ENTER, _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST,
     _HEADER, _MAGIC,
 )
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
@@ -212,13 +213,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(GUEST), output.read_text())
         self.assertNotIn(str(GUEST + 20), output.read_text())
 
-    async def start(self, peer):
+    async def start(self, peer, *, native_title=False):
         api = self.platform.client(peer)
         transport = SteamTransport(api, build=BUILD, version=VERSION)
         bridge = self.directory / str(peer)
         bridge.mkdir()
         pump = asyncio.create_task(transport.run())
-        session = steam_session.SteamSession(transport, bridge, pump)
+        session = steam_session.SteamSession(transport, bridge, pump, native_title=native_title)
         inbox = asyncio.create_task(session.receive_invites())
 
         async def stop():
@@ -234,6 +235,58 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             while not (value := predicate()):
                 await asyncio.sleep(.02)
         return value
+
+    async def test_native_title_admits_only_current_invites_and_discovered_lobbies_in_memory(self):
+        _, host, _ = await self.start(HOST)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        title = guest.title_join
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="public")
+
+        with patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as join:
+            with self.assertRaises(SteamTransportError):
+                await title.open_lobby(LOBBY)
+            row, = await title.public_lobbies()
+            self.assertEqual((row.lobby, row.version, row.compatible), (LOBBY, VERSION, True))
+            with self.assertRaises(SteamTransportError):
+                await title.open_lobby(LOBBY + 1)
+            join.assert_not_called()
+
+            self.platform.metadata[_BUILD_KEY] = f"rc-abc1234:{'2' * 64}"
+            with self.assertRaises(SteamBuildMismatch) as rejected:
+                await title.open_lobby(LOBBY)
+            self.assertEqual(rejected.exception.host_version, "rc-abc1234")
+            self.assertIsNone(guest.transport.lobby)
+            join.reset_mock()
+
+            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+            await self.ready(title.poll_invite)
+            join.assert_not_called()
+            with self.assertRaises(SteamBuildMismatch):
+                await title.take_invite()
+            self.assertFalse(title.poll_invite())
+
+        self.platform.metadata[_BUILD_KEY] = f"{VERSION}:{BUILD}"
+        await title.public_lobbies()
+        stale = await title.open_lobby(LOBBY)
+        await title.cancel_title_route(replace(stale))
+        self.assertEqual(guest.fingerprint_for(stale.host, stale.port), fingerprint)
+        await title.cancel_title_route(stale)
+        self.assertIsNone(guest.transport.lobby)
+
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+        await self.ready(title.poll_invite)
+        route = await title.take_invite()
+        self.assertIsNotNone(route)
+        self.assertIsNone(await title.take_invite())
+        await title.cancel_title_route(stale)
+        async with guest.playing(route.host, route.port, role="guest"):
+            await title.cancel_title_route(route)
+            self.assertEqual(guest.fingerprint_for(route.host, route.port), fingerprint)
+            guest.transport.pending_invites.put_nowait(LOBBY)
+        self.assertFalse(title.poll_invite())
+        self.assertIsNone(guest.transport.lobby)
+        self.assertEqual(list(mailbox.iterdir()), [])
 
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):
         host_api, host, host_bridge = await self.start(HOST)

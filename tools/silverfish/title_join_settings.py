@@ -99,15 +99,24 @@ def _parse(operation_id: str, fields: bytes) -> _Request:
 def _endpoint(payload: bytes) -> tuple[str, int, str, str | None]:
     try:
         address, port, password, *verification = payload.decode("utf-8").split("\t")
-        if verification and (len(verification) != 1 or not re.fullmatch(r"[0-9a-f]{64}", verification[0])):
+        if len(verification) > 1:
+            raise ValueError
+    except ValueError:
+        raise _DraftError("invalid_endpoint") from None
+    return _endpoint_values(address, port, password, verification[0] if verification else None)
+
+
+def _endpoint_values(address: str, port: str, password: str, fingerprint: str | None):
+    try:
+        if fingerprint is not None and not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
             raise ValueError
         if len(address) > 45 or "%" in address or not re.fullmatch(r"[1-9][0-9]{0,4}", port):
             raise ValueError
         if int(port) > 65535:
             raise ValueError
         direct_ip._password_bytes(password)
-        return str(ip_address(address)), int(port), password, verification[0] if verification else None
-    except ValueError:
+        return str(ip_address(address)), int(port), password, fingerprint
+    except (TypeError, ValueError):
         raise _DraftError("invalid_endpoint") from None
 
 
@@ -182,6 +191,14 @@ class _Pending:
     created_file: bool
 
 
+@dataclass(frozen=True)
+class NativeJoinCatalog:
+    import_id: str
+    characters: Roster
+    creator: str | None
+    creator_image: str = field(repr=False)
+
+
 class TitleJoinSettings:
     """Poll the one-slot form mailbox without waiting for the catalog network calls.
 
@@ -193,7 +210,7 @@ class TitleJoinSettings:
     def __init__(self, work: Path, bridge: Path, *, catalog: Catalog | None = None, timeout: float = 25,
                  direct_profile: Path | None = None, qualify_connection: Callable[[dict], None] | None = None,
                  saved: Path | None = None, endpoint_fingerprint: Callable[[str, int], str | None] | None = None,
-                 profile_avatars=None):
+                 profile_avatars=None, native_title: bool = False):
         self._work, self._bridge = _exact_existing(work), _exact_existing(bridge)
         if bridge == work or not bridge.is_relative_to(work):
             raise ValueError("The title Join mailbox must be inside the private co-op workspace")
@@ -217,9 +234,11 @@ class TitleJoinSettings:
         self._paths, self._retired = set(), set()
         self._pending = self._outbox = None
         self._closed = False
+        self._native_title = native_title
+        self._native_connecting = False
         self._creator_directory = None
         self._creator_file = bridge / "title-join-creator-scope.txt"
-        if saved is not None and direct_profile is not None:
+        if saved is not None and direct_profile is not None and not native_title:
             from . import native_host_save, runtime
 
             identifier = secrets.token_hex(16)
@@ -238,6 +257,47 @@ class TitleJoinSettings:
         self._operations.clear()
         self._outbox = None
         _remove(self.response_path)
+
+    def begin_native(self, generation: str) -> None:
+        if (self._closed or not self._native_title or self._direct_profile is None
+                or not _token(generation)):
+            raise _DraftError("title_join_stale_generation")
+        if generation != self._generation:
+            self._generation = generation
+            self._resolved = None
+            self._imports.clear()
+
+    def disarm_native(self) -> None:
+        """End a native title offer after its selected connection has been resolved."""
+        if self._native_title:
+            self._generation = None
+            self._resolved = None
+            self._imports.clear()
+
+    async def connect_native(self, generation: str, address: str, port: str, password: str = "",
+                             fingerprint: str | None = None) -> NativeJoinCatalog:
+        """Discover, authenticate and register an exact roster without a form mailbox."""
+        if self._closed or not self._native_title or generation != self._generation or not _token(generation):
+            raise _DraftError("title_join_stale_generation")
+        if self._native_connecting:
+            raise _DraftError("request_pending")
+        endpoint = _endpoint_values(address, port, password, fingerprint)
+        draft = _Direct(secrets.token_hex(16))
+        self._native_connecting = True
+        self._imports.clear()
+        try:
+            roster, creator, image = await self._connect_endpoint(draft, endpoint)
+        except (direct_ip.HostTrustRequired, _DraftError):
+            raise
+        except (OSError, RuntimeError, ValueError):
+            raise _DraftError("catalog_unavailable") from None
+        finally:
+            self._native_connecting = False
+        if self._closed or generation != self._generation:
+            raise _DraftError("title_join_stale_generation")
+        draft.characters = roster
+        self._imports[draft.identity] = draft
+        return NativeJoinCatalog(draft.identity, roster, creator, image)
 
     def _forget_task(self, task):
         self._retired.discard(task)
@@ -328,9 +388,12 @@ class TitleJoinSettings:
             return characters, creator, image
 
     async def _connect(self, draft: _Direct, payload: bytes):
+        return await self._connect_endpoint(draft, _endpoint(payload))
+
+    async def _connect_endpoint(self, draft, endpoint):
         from .service import PROTOCOL, staged_build, validate_invite
 
-        address, port, password, fingerprint = _endpoint(payload)
+        address, port, password, fingerprint = endpoint
         steam_fingerprint = self._endpoint_fingerprint(address, port) if self._endpoint_fingerprint else None
         if steam_fingerprint is not None:
             if fingerprint is not None and fingerprint != steam_fingerprint:
@@ -451,7 +514,7 @@ class TitleJoinSettings:
 
     def poll(self, generation: str | None) -> None:
         """Consume a request or publish its result. Pass None when the offer is disarmed."""
-        if self._closed:
+        if self._closed or self._native_title:
             return
         if generation is not None and not _token(generation):
             raise ValueError("Invalid title Join offer generation")
@@ -511,6 +574,9 @@ class TitleJoinSettings:
     async def close(self) -> None:
         """Disarm the mailbox and discard private invitation files after the role ends."""
         self._closed = True
+        if self._native_title:
+            self.disarm_native()
+            return
         self._resolved = None
         self._switch(None)
         try:

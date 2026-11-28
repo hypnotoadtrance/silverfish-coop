@@ -267,6 +267,9 @@ class EmbeddedEngine:
     def profile(self) -> Path:
         return self._saved_directory.parent
 
+    def read_native_title(self):
+        return self._native_title.read() if self._native_title is not None else None
+
     @classmethod
     async def acquire(cls, work: Path, directory: Path, *, role: str, internal_port: int | None = None,
                       required_env: Mapping[str, str | None] | None = None, timeout: float = 12) -> "EmbeddedEngine":
@@ -300,7 +303,7 @@ class EmbeddedEngine:
         first = None
         async with asyncio.timeout(timeout):
             while True:
-                raw = self._native_title.read()
+                raw = self.read_native_title()
                 snapshot = native_title_entry.parse_native_startup(*raw) if raw else None
                 current = _isolated_stock_title(snapshot, self._saved_directory)
                 # The native sample sequence is independent of command receipts.

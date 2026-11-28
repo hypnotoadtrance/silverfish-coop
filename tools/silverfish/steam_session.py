@@ -14,7 +14,7 @@ import zlib
 from . import runtime, steam_browser, steam_network_report
 from .campaign import valid_steam_account
 from .embedded_engine import _exact_existing
-from .steam_transport import SteamBuildMismatch
+from .steam_transport import PublicLobby, SteamBuildMismatch, SteamRoute, SteamTransportError
 
 
 APP_ID = 2941710
@@ -29,6 +29,7 @@ JOIN_CANCEL = "steam-coop-join-cancel.tsv"
 BROWSER_CANCEL = "steam-coop-browser-cancel.tsv"
 JOIN_OPENED = "steam-coop-join-opened.tsv"
 _DEFERRED_INVITE_TIMEOUT = 12.0
+_TITLE_OFFER_LIFETIME = 60.0
 
 
 def _status(bridge: Path, state: str, **details):
@@ -70,10 +71,110 @@ def _avatar_hex(pixels: bytes) -> str:
             + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")).hex()
 
 
+class _TitleSteamJoin:
+    """Keep Steam title offers on the resident worker that owns the relay."""
+
+    def __init__(self, session):
+        self._session = session
+        self._public: dict[int, PublicLobby] = {}
+        self._public_expires = 0.0
+        self._invite: tuple[int, float] | None = None
+
+    def _available(self) -> bool:
+        session = self._session
+        return not session._role and not session.pump.done() and session.transport.lobby is None
+
+    def _newest_invite(self) -> int | None:
+        queue = self._session.transport.pending_invites
+        newest = None
+        with suppress(asyncio.QueueEmpty):
+            while True:
+                newest = queue.get_nowait()
+        return newest
+
+    def _ready_invite(self) -> int | None:
+        newest = self._newest_invite()
+        if not self._available():
+            self._invite = None
+            return None
+        now = time.monotonic()
+        if newest is not None:
+            self._invite = newest, now + _TITLE_OFFER_LIFETIME
+        if self._invite is None:
+            return None
+        lobby, expires = self._invite
+        if now >= expires:
+            self._invite = None
+            return None
+        return None if self._session.transport.waiting_for_lobby_callback(lobby) else lobby
+
+    def poll_invite(self) -> bool:
+        return self._ready_invite() is not None and not self._session._lock.locked()
+
+    def _reset_offers(self):
+        self._public.clear()
+        self._public_expires = 0.0
+        self._invite = None
+        self._newest_invite()
+
+    def _require_idle(self):
+        if not self._available():
+            raise SteamTransportError("The Steam title lobby is unavailable.")
+        if self._session._route is not None:
+            self._session._leave()
+
+    async def public_lobbies(self) -> tuple[PublicLobby, ...]:
+        session = self._session
+        async with session._lock:
+            self._public.clear()
+            self._require_idle()
+            rows = await session.transport.public_lobbies()
+            self._require_idle()
+            self._public = {row.lobby: row for row in rows}
+            self._public_expires = time.monotonic() + _TITLE_OFFER_LIFETIME
+            return rows
+
+    async def _join(self, lobby: int) -> SteamRoute:
+        session = self._session
+        self._require_idle()
+        self._reset_offers()
+        try:
+            route = await session.transport.join(lobby)
+            if session._role or session.pump.done() or session.transport.lobby != route.lobby:
+                raise SteamTransportError("The Steam title lobby was closed before it was ready.")
+        except BaseException:
+            session._leave()
+            raise
+        session._route = route
+        self._reset_offers()
+        return route
+
+    async def open_lobby(self, lobby: int) -> SteamRoute:
+        async with self._session._lock:
+            row = self._public.get(lobby) if type(lobby) is int else None
+            if row is None or time.monotonic() >= self._public_expires:
+                raise SteamTransportError("The public lobby selection expired.")
+            if not row.compatible:
+                raise SteamBuildMismatch(row.version)
+            return await self._join(lobby)
+
+    async def take_invite(self) -> SteamRoute | None:
+        async with self._session._lock:
+            lobby = self._ready_invite()
+            return None if lobby is None else await self._join(lobby)
+
+    async def cancel_title_route(self, route: SteamRoute) -> None:
+        session = self._session
+        async with session._lock:
+            if session._route is route and not session._role:
+                session._leave()
+
+
 class SteamSession:
     """Own at most one Steam lobby for this resident game's lifetime."""
 
-    def __init__(self, transport, title_bridge: Path, pump: asyncio.Task, *, work: Path | None = None):
+    def __init__(self, transport, title_bridge: Path, pump: asyncio.Task, *, work: Path | None = None,
+                 native_title: bool = False):
         self.transport, self.title_bridge, self.pump = transport, title_bridge, pump
         self.work = work
         self._lock = asyncio.Lock()
@@ -82,12 +183,18 @@ class SteamSession:
         self._nonce = None
         self._browser_nonce = None
         self._expires = 0
+        self.title_join = _TitleSteamJoin(self) if native_title else None
+
+    def _route_for(self, address: str, port: int) -> SteamRoute | None:
+        route = self._route
+        if (route is not None and (route.host, route.port) == (address, port)
+                and (self.title_join is None or self.transport.lobby == route.lobby)):
+            return route
+        return None
 
     def fingerprint_for(self, address: str, port: int) -> str | None:
-        route = self._route
-        if route is not None and (route.host, route.port) == (address, port):
-            return route.fingerprint
-        return None
+        route = self._route_for(address, port)
+        return route.fingerprint if route is not None else None
 
     async def profile_avatars(self, accounts) -> dict[str, str]:
         pending = {account for account in accounts if valid_steam_account(account)}
@@ -111,7 +218,8 @@ class SteamSession:
     def _leave(self):
         self._route = self._nonce = self._browser_nonce = None
         self._expires = 0
-        _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
+        if self.title_join is None:
+            _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
         with suppress(OSError, RuntimeError):
             self.transport.leave()
 
@@ -120,6 +228,8 @@ class SteamSession:
         return cancel == f"1\t{nonce}\tcancel\n".encode("ascii")
 
     async def receive_invites(self):
+        if self.title_join is not None:
+            return
         deferred_invite = None
         while not self.pump.done():
             if self._browser_nonce and not self._role and self._browser_cancelled(self._browser_nonce):
@@ -157,6 +267,8 @@ class SteamSession:
                 deferred_invite = lobby, time.monotonic() + _DEFERRED_INVITE_TIMEOUT
 
     async def open_lobby(self, lobby: int, *, browser_nonce: str | None = None) -> bool:
+        if self.title_join is not None:
+            return False
         async with self._lock:
             if self._role or self._nonce or self.pump.done():
                 return False
@@ -206,19 +318,24 @@ class SteamSession:
         self._role = role
         try:
             async with self._lock:
-                route = self._route
-                guest_route = role == "guest" and route is not None and (route.host, route.port) == (address, port)
+                guest_route = role == "guest" and self._route_for(address, port) is not None
                 if not guest_route:
                     self._leave()
                 if role == "guest" and not guest_route:
                     network_run = None
-                _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
+                if self.title_join is None:
+                    _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
+                else:
+                    self.title_join._reset_offers()
             async with steam_network_report.capture(self.work, network_run, self.transport, role):
                 yield
         finally:
             self._leave()
+            if self.title_join is not None:
+                self.title_join._reset_offers()
             self._role = None
-            _status(self.title_bridge, "ready" if not self.pump.done() else "unavailable")
+            if self.title_join is None:
+                _status(self.title_bridge, "ready" if not self.pump.done() else "unavailable")
 
     @asynccontextmanager
     async def host_panel(self, bridge: Path, bind: str, port: int, certificate: str, control, *, access: str,
@@ -286,9 +403,10 @@ class SteamSession:
 
 
 @asynccontextmanager
-async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool):
+async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool, native_title: bool = False):
     """Keep Steam failures optional so Direct IP can start in ordinary installations."""
-    _remove(bridge, AVAILABLE)
+    if not native_title:
+        _remove(bridge, AVAILABLE)
     if not enabled:
         yield None
         return
@@ -306,13 +424,14 @@ async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool):
         version = runtime.release_version(metadata) or f"dev-{build[:7]}"
         api = Steamworks.open(path)
     except (OSError, ValueError, RuntimeError):
-        _status(bridge, "unavailable", reason="steam_initialization")
+        if not native_title:
+            _status(bridge, "unavailable", reason="steam_initialization")
         yield None
         return
 
     transport = SteamTransport(api, build=build, version=version)
     pump = asyncio.create_task(transport.run())
-    session = SteamSession(transport, bridge, pump, work=work)
+    session = SteamSession(transport, bridge, pump, work=work, native_title=native_title)
     try:
         cold_lobby = parse_launch_lobby(argv)
         with suppress(OSError, ValueError, RuntimeError):
@@ -321,6 +440,9 @@ async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool):
                 cold_lobby = steam_lobby if cold_lobby in (None, steam_lobby) else None
         if cold_lobby is not None:
             transport.pending_invites.put_nowait(cold_lobby)
+        if native_title:
+            yield session
+            return
         _remove(bridge, BROWSER_CANCEL)
         _status(bridge, "ready")
         with suppress(OSError):
@@ -337,7 +459,8 @@ async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool):
             with suppress(asyncio.CancelledError):
                 await browser
     finally:
-        _remove(bridge, AVAILABLE, BROWSER_CANCEL)
+        if not native_title:
+            _remove(bridge, AVAILABLE, BROWSER_CANCEL)
         session._leave()
         pump.cancel()
         with suppress(asyncio.CancelledError, OSError, RuntimeError, ValueError):

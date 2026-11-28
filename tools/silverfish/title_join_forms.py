@@ -1,0 +1,260 @@
+"""Build the native title's authenticated Join pages in the embedded worker."""
+
+from collections.abc import Callable, Mapping
+import time
+from typing import Protocol
+
+from . import direct_ip
+from .steam_transport import PublicLobby, SteamBuildMismatch, SteamRoute
+from .title_form_model import Choice, Field, Page, Selection
+from .title_join_settings import NativeJoinCatalog, TitleJoinSettings, _DraftError
+
+
+class TitleSteamJoin(Protocol):
+    """The resident Steam worker owns discovered lobbies and admitted routes."""
+
+    async def public_lobbies(self) -> tuple[PublicLobby, ...]: ...
+    async def open_lobby(self, lobby: int) -> SteamRoute: ...
+    async def take_invite(self) -> SteamRoute | None: ...
+    async def cancel_title_route(self, route: SteamRoute) -> None: ...
+
+
+_PAGE_SIZE = 7
+_LOBBY_LIFETIME = 60.0
+_BACK = Choice("back", "Back")
+_PASSWORD_FAILURES = {
+    "direct_password_required": "Enter the host's password.",
+    "direct_wrong_password": "Incorrect password. Try again.",
+}
+_FAILURES = {
+    "invalid_endpoint": "Enter a numeric IP address and a valid UDP port.",
+    "direct_join_disabled": "The host has disabled Direct IP.",
+    "direct_password_rate_limited": "Too many password attempts. Try again shortly.",
+    "direct_campaign_changed": "The host changed campaigns. Connect again.",
+    "direct_host_unreachable": "Could not reach the host.",
+    "direct_host_identity_changed": "The host identity changed. Connect again to review it.",
+    "direct_identity_verification_failed": "Could not verify the host's identity. Connect again.",
+    "incompatible_game_or_protocol": "The host and guest builds are incompatible.",
+    "invite_refused": "The host refused this connection.",
+    "catalog_invalid": "The character catalogue could not be verified.",
+    "request_pending": "A connection is already in progress.",
+}
+
+
+def _bounded_text(value: str, limit: int) -> str:
+    text = value.encode("utf-8")
+    return value if len(text) <= limit else text[:limit - 3].decode("utf-8", "ignore") + "…"
+
+
+class JoinForms:
+    def __init__(self, settings: TitleJoinSettings, generation: Callable[[], str | None], *,
+                 default_port: int = 7777, steam: TitleSteamJoin | None = None):
+        self._settings = settings
+        self._generation = generation
+        self._default_port = str(default_port)
+        self._steam = steam
+        self._offer = self._action = None
+        self._page: Page | None = None
+        self._route: SteamRoute | None = None
+        self._transferred = False
+        self._address, self._port = "", self._default_port
+        self._fingerprint = None
+        self._catalogue: NativeJoinCatalog | None = None
+        self._character: tuple[str, str] | None = None
+        self._lobbies: tuple[PublicLobby, ...] = ()
+        self._lobbies_expires = 0.0
+        self._index = 0
+
+    async def open(self, action: str) -> Page:
+        await self.close()
+        if action not in {"join", "steam-public", "steam-invite"}:
+            raise ValueError("Unknown native Join action")
+        self._offer = self._generation()
+        self._settings.begin_native(self._offer)
+        self._action = action
+        if action == "join":
+            return self._endpoint()
+        if self._steam is None:
+            return self._show("join-steam-unavailable", "Join via Steam", (_BACK,),
+                              note="Steam networking is unavailable.", focus="back")
+        if action == "steam-public":
+            return await self._search()
+        try:
+            self._route = await self._steam.take_invite()
+        except SteamBuildMismatch:
+            return self._show("join-steam-unavailable", "Join via Steam", (_BACK,),
+                              note="The lobby is running an incompatible build.", focus="back")
+        except (OSError, RuntimeError, ValueError):
+            self._route = None
+        if self._route is None:
+            return self._show("join-steam-unavailable", "Join via Steam", (_BACK,),
+                              note="This Steam invitation is no longer available.", focus="back")
+        return await self._connect()
+
+    async def close(self) -> None:
+        try:
+            if not self._transferred:
+                await self._cancel_steam_route()
+        finally:
+            self._offer = self._action = self._page = None
+            self._route = None
+            self._transferred = False
+            self._address, self._port = "", self._default_port
+            self._fingerprint = None
+            self._catalogue = self._character = None
+            self._lobbies = ()
+            self._lobbies_expires = 0.0
+            self._index = 0
+
+    async def _cancel_steam_route(self):
+        if self._route is not None and self._steam is not None:
+            route, self._route = self._route, None
+            await self._steam.cancel_title_route(route)
+
+    def _show(self, name, heading, choices, *, fields=(), note="", focus=""):
+        self._page = Page(name, heading, tuple(choices), fields=fields, note=note, focus=focus)
+        return self._page
+
+    def _endpoint(self, note=""):
+        return self._show("join-address", "Join by Direct IP", (Choice("connect", "Connect"), _BACK),
+                          fields=(Field("address", "Host IP", self._address[:45]),
+                                  Field("port", "UDP port", self._port[:5])),
+                          note=note, focus="address")
+
+    def _password(self, note):
+        return self._show("join-password", "Join via Steam" if self._route else "Join by Direct IP",
+                          (Choice("connect", "Join"), _BACK),
+                          fields=(Field("password", "Password", password=True),), note=note, focus="password")
+
+    def _retry(self, note):
+        if self._route is None:
+            return self._endpoint(note)
+        return self._show("join-steam-retry", "Join via Steam", (Choice("connect", "Try again"), _BACK),
+                          note=note, focus="connect")
+
+    def _paged(self, items, key, label):
+        page, offset = self._index, self._index * _PAGE_SIZE
+        choices = [Choice(key(item), _bounded_text(label(item), 120)) for item in items[offset:offset + _PAGE_SIZE]]
+        if page:
+            choices.append(Choice("previous", "Previous page"))
+        if offset + _PAGE_SIZE < len(items):
+            choices.append(Choice("next", "Next page"))
+        return choices
+
+    def _catalogue_page(self):
+        catalogue = self._catalogue
+        rows = catalogue.characters
+        choices = self._paged(rows, lambda row: "character-" + row[0], lambda row: row[1])
+        note = f"Created by {catalogue.creator}" if catalogue.creator else ""
+        if not rows:
+            note = "No saved characters. Character creation is unavailable in this menu."
+        return self._show("join-catalogue", "Choose a character", (*choices, _BACK), note=note,
+                          focus=choices[0].key if choices else "back")
+
+    def _lobby_page(self, note=""):
+        def label(row):
+            version = row.version or "version unknown"
+            suffix = "" if row.compatible else " · incompatible"
+            return f"{row.host_name} · {version}{suffix}"
+
+        choices = self._paged(self._lobbies, lambda row: f"lobby-{row.lobby}", label)
+        return self._show("join-steam-public", "Public Steam Lobbies",
+                          (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
+                          focus=choices[0].key if choices else "refresh")
+
+    async def _search(self):
+        self._lobbies = ()
+        self._lobbies_expires = 0.0
+        self._index = 0
+        try:
+            self._lobbies = await self._steam.public_lobbies()
+        except (OSError, RuntimeError, ValueError):
+            return self._lobby_page("Could not load public lobbies.")
+        self._lobbies_expires = time.monotonic() + _LOBBY_LIFETIME
+        return self._lobby_page("" if self._lobbies else "No public lobbies found.")
+
+    async def _open_lobby(self, key):
+        row = next(row for row in self._lobbies if key == f"lobby-{row.lobby}")
+        if time.monotonic() >= self._lobbies_expires:
+            return await self._search()
+        if not row.compatible:
+            return self._lobby_page("The lobby is running an incompatible build.")
+        try:
+            self._route = await self._steam.open_lobby(row.lobby)
+        except SteamBuildMismatch:
+            return self._lobby_page("The lobby is running an incompatible build.")
+        except (OSError, RuntimeError, ValueError):
+            return self._lobby_page("Could not join this Steam lobby.")
+        return await self._connect()
+
+    async def _connect(self, password=""):
+        route = self._route
+        address, port, fingerprint = ((route.host, str(route.port), route.fingerprint) if route else
+                                      (self._address, self._port, self._fingerprint))
+        self._catalogue = None
+        try:
+            self._catalogue = await self._settings.connect_native(self._offer, address, port, password, fingerprint)
+        except direct_ip.HostTrustRequired as trust:
+            if route:
+                return self._retry("Could not verify this Steam lobby's identity.")
+            self._fingerprint = trust.fingerprint
+            heading = "Host identity changed" if trust.changed else "Trust this host?"
+            note = f"Only continue if you expect this host. Fingerprint {trust.fingerprint}"
+            return self._show("join-trust", heading, (Choice("trust", "Trust and connect"), _BACK),
+                              note=note, focus="back")
+        except _DraftError as error:
+            reason = str(error)
+            if reason in _PASSWORD_FAILURES:
+                return self._password(_PASSWORD_FAILURES[reason])
+            return self._retry(_FAILURES.get(reason, "Could not retrieve the character catalogue."))
+        self._index = 0
+        return self._catalogue_page()
+
+    async def _back(self, screen):
+        if screen == "join-confirm":
+            self._character = None
+            return self._catalogue_page()
+        if screen not in {"join-address", "join-steam-public", "join-steam-unavailable"}:
+            self._catalogue = self._character = self._fingerprint = None
+            if self._action == "join":
+                return self._endpoint()
+            if self._action == "steam-public":
+                await self._cancel_steam_route()
+                self._index = 0
+                return self._lobby_page()
+        await self.close()
+        return None
+
+    async def handle(self, key: str, values: Mapping[str, str]) -> Page | Selection | None:
+        if self._page is None or self._offer != self._generation():
+            await self.close()
+            return None
+        if not any(choice.key == key for choice in self._page.choices):
+            return self._page
+        screen = self._page.name
+        if key == "back":
+            return await self._back(screen)
+        if key in {"previous", "next"}:
+            self._index += -1 if key == "previous" else 1
+            return self._lobby_page() if screen == "join-steam-public" else self._catalogue_page()
+        if key == "refresh":
+            return await self._search()
+        if key == "trust":
+            return await self._connect()
+        if key == "connect":
+            if screen == "join-address":
+                self._address = values.get("address", "").strip()
+                self._port = values.get("port", "").strip()
+                self._fingerprint = None
+            return await self._connect(values.get("password", "") if screen == "join-password" else "")
+        if screen == "join-steam-public":
+            return await self._open_lobby(key)
+        if screen == "join-catalogue":
+            self._character = next(row for row in self._catalogue.characters if key == "character-" + row[0])
+            return self._show("join-confirm", _bounded_text("Join with " + self._character[1], 160),
+                              (Choice("confirm", "Join"), _BACK), focus="confirm")
+        if screen == "join-confirm" and key == "confirm":
+            self._transferred = True
+            self._page = None
+            return Selection("join", join_settings=(self._catalogue.import_id, "", self._character[0]))
+        return self._page

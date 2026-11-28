@@ -125,7 +125,8 @@ class TitleSession:
                  startup_timeout: float = 120, stall_timeout: float = 60, control: Control | None = None,
                  join_settings=None, resident: bool = False,
                  host_campaign_scan: Callable[[], tuple[CampaignEntry, ...]] | None = None,
-                 host_defaults: HostDefaults | None = None, host_campaign_manage=None, profile_avatars=None):
+                 host_defaults: HostDefaults | None = None, host_campaign_manage=None, profile_avatars=None,
+                 native_forms=None):
         self._plans = dict(plans)
         if any(action not in ACTIONS or not isinstance(plan, SessionPlan) for action, plan in self._plans.items()):
             raise ValueError("Expected supervisor plans for the Host and Join actions")
@@ -143,7 +144,8 @@ class TitleSession:
         if host_campaign_manage is not None and host_campaign_scan is None:
             raise ValueError("Campaign management requires the resident campaign list")
         self._host_campaigns = (TitleHostCampaigns(bridge.directory, host_campaign_scan, host_campaign_manage, profile_avatars)
-                                if host_campaign_scan else None)
+                                if host_campaign_scan and native_forms is None else None)
+        self._native_forms = native_forms
         self._status_path = bridge.directory / STATUS_FILE
         self._retire_title = retire_title or partial(runtime.stop_game, bridge.process)
         self._on_title_ready = on_title_ready
@@ -260,17 +262,20 @@ class TitleSession:
     async def run(self) -> None:
         if self._handoff is not None:
             raise RuntimeError("This title supervisor is already running")
-        self._handoff = TitleHandoff(self._bridge.directory)
+        self._handoff = TitleHandoff(self._bridge.directory, in_memory=self._native_forms is not None)
         initial_frame = None
         title_deadline = time.monotonic() + min(self._startup_timeout, 45)
         actions = [action for action in ACTIONS if action in self._plans]
         creator_trip = False
         try:
             while self._bridge.process.poll() is None:
-                snapshot = self._bridge.snapshot()
+                snapshot = self._native_forms.snapshot() if self._native_forms is not None else self._bridge.snapshot()
                 plans = {} if self._resident and snapshot is not None and not self._solo_title(snapshot) else self._plans
                 offered = self._handoff.refresh(snapshot, plans, host_defaults=self._host_defaults,
                                                 notice=self._notice)
+                if self._native_forms is not None:
+                    offered = await self._native_forms.offer(self._handoff.generation if offered else None,
+                                                             actions, snapshot)
                 if self._host_campaigns is not None:
                     generation = self._handoff.generation if offered else None
                     self._host_campaigns.poll(generation)
@@ -279,7 +284,8 @@ class TitleSession:
                     panel = snapshot.get(native_title_entry.PANEL_KEY, {}) if snapshot else {}
                     frame = _isolated_stock_title(snapshot, self._title_saved_directory) if offered else None
                     panel_states = ("ready", "pending") if self._resident else ("ready",)
-                    if (not isinstance(panel, dict) or panel.get("state") not in panel_states
+                    if self._native_forms is None and (
+                            not isinstance(panel, dict) or panel.get("state") not in panel_states
                             or (panel.get("mounted"), panel.get("actions")) != (True, actions)):
                         frame = None
                     if frame and initial_frame and frame[1] == initial_frame[1] and frame[0] > initial_frame[0]:
@@ -295,7 +301,9 @@ class TitleSession:
                             self._poll_control()
                         await asyncio.sleep(self._poll_interval)
                         continue
-                if self._join_settings is not None:
+                if self._native_forms is not None and offered and snapshot:
+                    await self._native_forms.service(self._handoff)
+                elif self._native_forms is None and self._join_settings is not None:
                     creator_trip = creator_trip or bool(snapshot and snapshot.get("native_guest_stock_creator"))
                     if offered and creator_trip:
                         self._join_settings.resume_creator(self._handoff.generation)
@@ -311,7 +319,9 @@ class TitleSession:
                     continue
                 if await self._launch(claim, _stock_title(snapshot)):
                     return
-                self._handoff = TitleHandoff(self._bridge.directory)
+                if self._native_forms is not None:
+                    await self._native_forms.close()
+                self._handoff = TitleHandoff(self._bridge.directory, in_memory=self._native_forms is not None)
             self._publish("title_exited")
             if self._on_title_ready is not None:
                 raise RuntimeError("The game exited before the isolated co-op title was ready")
@@ -325,7 +335,9 @@ class TitleSession:
             self._handoff.close()
             if self._host_campaigns is not None:
                 await self._host_campaigns.close()
-            if self._join_settings is not None:
+            if self._native_forms is not None:
+                await self._native_forms.close()
+            elif self._join_settings is not None:
                 self._join_settings.poll(None)
 
     async def _launch(self, claim: Claim, original_title: tuple) -> bool:
@@ -336,8 +348,12 @@ class TitleSession:
         attempt = {key: getattr(claim, key) for key in ("action", "request_id", "generation")}
         try:
             if claim.stock_resume:
-                if (self._host_campaigns is None or claim.host_settings is None or plan.resolve_claim is None
-                        or not self._host_campaigns.contains(claim.generation, claim.host_settings[0])):
+                if claim.host_settings is None or plan.resolve_claim is None:
+                    raise ValueError("The campaign was not offered for resume")
+                name = claim.host_settings[0]
+                contains = (self._native_forms.contains_campaign(name) if self._native_forms is not None else
+                            self._host_campaigns is not None and self._host_campaigns.contains(claim.generation, name))
+                if not contains:
                     raise ValueError("The campaign was not offered for resume")
                 plan = await asyncio.to_thread(plan.resolve_claim, claim)
             elif plan.resolve_claim is not None:
@@ -353,7 +369,7 @@ class TitleSession:
         finally:
             if self._host_campaigns is not None:
                 self._host_campaigns.poll(None)
-            if self._join_settings is not None:
+            if self._join_settings is not None and self._native_forms is None:
                 self._join_settings.poll(None)
         baseline = _read_plan_status(plan).get("generation")
         started_wall, started = time.time(), time.monotonic()

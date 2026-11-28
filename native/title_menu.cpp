@@ -3,6 +3,7 @@
 #include "save_scope.hpp"
 #include "title_startup.hpp"
 #include "title_surface.hpp"
+#include "title_form_exchange.hpp"
 
 #include <array>
 #include <chrono>
@@ -27,11 +28,12 @@ namespace
     namespace H = U::Hook;
     namespace title = silverfish::native_title_entry;
     namespace surface = silverfish::native_title_surface;
+    namespace forms = silverfish::native_title_forms;
     using Clock = std::chrono::steady_clock;
     using Lua = RC::LuaMadeSimple::Lua;
 
-    enum class Page { modes, singleplayer, multiplayer, handoff, scripted, unavailable };
-    constexpr std::array page_names{"modes", "singleplayer", "multiplayer", "handoff", "scripted", "unavailable"};
+    enum class Page { modes, singleplayer, multiplayer, form, handoff, scripted, unavailable };
+    constexpr std::array page_names{"modes", "singleplayer", "multiplayer", "form", "handoff", "scripted", "unavailable"};
     constexpr std::array mode_buttons{
         surface::Choice{"singleplayer", "Singleplayer"}, surface::Choice{"multiplayer", "Multiplayer"},
         surface::Choice{"quit", "Quit"}
@@ -50,9 +52,10 @@ namespace
     Page page = Page::modes;
     unsigned int offer{};
     std::string route;
+    std::optional<forms::Page> form_page;
     Clock::time_point next_probe{};
     H::GlobalCallbackId script_hook = H::ERROR_ID, event_hook = H::ERROR_ID;
-    bool rendering{}, awaiting_title = true;
+    bool rendering{}, native_forms{}, form_lease_open{}, awaiting_title = true;
 
     bool belongs_to(const title::Input& input)
     {
@@ -62,9 +65,12 @@ namespace
     void reset()
     {
         view.clear();
+        if (form_lease_open) forms::retire();
+        form_lease_open = false;
         world = controller = stock_menu = U::FWeakObjectPtr{};
         offer = 0;
         route.clear();
+        form_page.reset();
         page = Page::modes;
         next_probe = {};
     }
@@ -94,11 +100,16 @@ namespace
             break;
         }
         case Page::handoff:
+        case Page::form:
         case Page::scripted:
         case Page::unavailable:
             break;
         }
-        if (ok) page = next;
+        if (ok)
+        {
+            page = next;
+            form_page.reset();
+        }
         rendering = false;
         return ok;
     }
@@ -114,6 +125,11 @@ namespace
         stock_menu = stock->menu;
         awaiting_title = false;
         if (!render(input, Page::modes)) page = Page::unavailable;
+        else if (native_forms)
+        {
+            forms::mount();
+            form_lease_open = true;
+        }
     }
 
     void on_event(U::UObject* object, U::UFunction* function)
@@ -154,6 +170,12 @@ namespace
 
     bool dispatch(const title::Input& input, std::string_view key)
     {
+        if (page == Page::form && form_page)
+        {
+            // The mounted widget owns the values, including any typed password.
+            const auto values = view.field_values(input);
+            return values && forms::enqueue(form_page->key, key, *values);
+        }
         if (key == "modes")
             return render(input, Page::modes, page == Page::singleplayer ? "singleplayer" : "multiplayer");
         if (page == Page::modes)
@@ -169,6 +191,7 @@ namespace
         {
             if ((offer & (1u << i)) && key == multiplayer_buttons[i].key)
             {
+                if (native_forms) return forms::enqueue("multiplayer", key);
                 route.assign(key);
                 page = Page::handoff;
                 return true;
@@ -177,10 +200,44 @@ namespace
         return false;
     }
 
+    void apply_form(const title::Input& input, forms::Update update)
+    {
+        using Kind = forms::Update::Kind;
+        if (update.kind == Kind::launch)
+        {
+            if (page == Page::form) page = Page::handoff;
+            return;
+        }
+        if (update.kind == Kind::back)
+        {
+            if (page == Page::form || page == Page::handoff) (void)render(input, Page::multiplayer);
+            return;
+        }
+        auto& model = *update.page;
+        std::vector<surface::Choice> choices;
+        std::vector<surface::Field> fields;
+        choices.reserve(model.choices.size());
+        fields.reserve(model.fields.size());
+        for (const auto& choice : model.choices) choices.push_back({choice.key, choice.label});
+        for (const auto& field : model.fields) fields.push_back({field.key, field.label, field.value, field.password});
+        rendering = true;
+        const bool mounted = view.render(input, {model.heading, model.note, choices, model.focus, fields});
+        rendering = false;
+        if (mounted)
+        {
+            page = Page::form;
+            form_page = std::move(model);
+        }
+        else
+        {
+            (void)render(input, Page::multiplayer);
+        }
+    }
+
     std::optional<title::Input> script_input(const Lua& lua, int arguments)
     {
         auto* state = lua.get_lua_state();
-        if ((script_hook == H::ERROR_ID && event_hook == H::ERROR_ID) || !U::IsInGameThreadRaw() ||
+        if (native_forms || (script_hook == H::ERROR_ID && event_hook == H::ERROR_ID) || !U::IsInGameThreadRaw() ||
             lua_gettop(state) != arguments || !luaL_testudata(state, 1, "UWorld") || !luaL_testudata(state, 2, "AActor"))
             return {};
         const title::Input input{lua.get_userdata<RC::LuaType::UWorld>(1, true).get_remote_cpp_object(),
@@ -227,12 +284,14 @@ namespace
 bool menu::enabled()
 {
     wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"SILVERFISH_COOP_NATIVE_TITLE_MENU", value, 2) == 1 && value[0] == L'1';
+    return forms::enabled() ||
+        (GetEnvironmentVariableW(L"SILVERFISH_COOP_NATIVE_TITLE_MENU", value, 2) == 1 && value[0] == L'1');
 }
 
 void menu::install_hooks()
 {
     if (!enabled() || script_hook != H::ERROR_ID || event_hook != H::ERROR_ID) return;
+    native_forms = forms::enabled();
     script_hook = H::RegisterProcessLocalScriptFunctionPostCallback(
         [](auto&, U::UObject* object, U::FFrame& frame, void*) { on_event(object, frame.Node()); },
         {false, true, STR("SilverfishCoopNative"), STR("Mount native title after stock AddMenu")});
@@ -243,6 +302,7 @@ void menu::install_hooks()
 
 void menu::uninstall_hooks()
 {
+    if (native_forms) forms::retire();
     if (script_hook != H::ERROR_ID) H::UnregisterCallback(script_hook);
     if (event_hook != H::ERROR_ID) H::UnregisterCallback(event_hook);
     script_hook = event_hook = H::ERROR_ID;
@@ -275,6 +335,24 @@ void menu::tick(U::UEngine* engine)
         travel(true);
         return;
     }
+    if (native_forms)
+    {
+        if (silverfish::native_save_scope::active())
+        {
+            if (form_lease_open) forms::retire();
+            form_lease_open = false;
+            return;
+        }
+        if (!form_lease_open)
+        {
+            const auto stock = title::observe(input);
+            if (!stock || !stock->ready() || stock->menu != stock_menu.Get()) return;
+            forms::mount();
+            form_lease_open = true;
+        }
+        (void)change_offer(input, forms::offered());
+        if (auto update = forms::take_update()) apply_form(input, std::move(*update));
+    }
     if (page != Page::handoff)
     {
         if (const auto pressed = view.take_press(input)) (void)dispatch(input, *pressed);
@@ -298,6 +376,16 @@ std::string menu::status_rows(bool stock_observation)
     row.append(page_names[static_cast<std::size_t>(page)]).append("\t").append(focus.value_or("-")).append("\t");
     if (page == Page::modes) row.append("singleplayer,multiplayer,quit");
     else if (page == Page::singleplayer) row.append("modes");
+    else if (page == Page::form && form_page)
+    {
+        for (std::size_t i = 0; i < form_page->choices.size(); ++i)
+        {
+            if (i) row.push_back(',');
+            row.append(form_page->choices[i].key);
+        }
+        row.push_back('\t');
+        row.append(form_page->key);
+    }
     else if (page == Page::multiplayer || page == Page::handoff)
     {
         for (std::size_t i = 0; i < multiplayer_buttons.size(); ++i)
@@ -327,13 +415,15 @@ bool menu::fixture_command(std::span<const std::string_view> args, const title::
     if (args.size() == 1)
     {
         if (args[0] == "observe") return view.stock_navigation(input).has_value();
-        if (args[0] == "offer") return page == Page::multiplayer && change_offer(input, can_host | can_join);
+        if (args[0] == "offer") return !native_forms && page == Page::multiplayer && change_offer(input, can_host | can_join);
         if (args[0] == "activate")
         {
             const auto focus = view.focused(input);
             return focus && press(*focus);
         }
     }
+    if (args.size() == 3 && args[0] == "set" && page == Page::form)
+        return view.set_field_fixture(input, args[1], args[2]);
     if (args.size() != 2 || args[1] == "quit") return false;
     if (args[0] == "focus") return view.focus(input, args[1]);
     return args[0] == "click" && press(args[1]);

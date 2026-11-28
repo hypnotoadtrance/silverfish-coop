@@ -18,7 +18,7 @@ add_library(SilverfishCoopNative SHARED
     inventory_view.cpp item_roundtrip.cpp kill_volume.cpp electronic_locker.cpp loot_crate_input.cpp loot_escrow.cpp mindcore_input.cpp mosby_station_input.cpp
     mindcore.cpp mindcore_carry.cpp datasilo_lift.cpp datasilo_door.cpp nothing_return.cpp pickup.cpp save_copy.cpp save_scope.cpp shared_loot.cpp shop_view.cpp
     host_landmine.cpp host_dig.cpp host_invitation_clipboard.cpp host_weather.cpp host_travel.cpp host_resume.cpp session_exit_input.cpp listener_bind.cpp
-    stock_creator.cpp stock_creator_fixture.cpp stock_rest.cpp title_entry.cpp title_menu.cpp title_startup.cpp title_surface.cpp
+    stock_creator.cpp stock_creator_fixture.cpp stock_rest.cpp title_entry.cpp title_form_exchange.cpp title_menu.cpp title_startup.cpp title_surface.cpp
     transport_items.cpp world_scene.cpp zone_exit.cpp)
 target_compile_features(SilverfishCoopNative PRIVATE cxx_std_23)
 target_link_libraries(SilverfishCoopNative PRIVATE UE4SS)

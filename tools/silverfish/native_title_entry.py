@@ -69,6 +69,15 @@ def parse_startup(fields: list[str], snapshot: dict) -> dict:
 def parse_menu(fields: list[str]) -> dict:
     if len(fields) == 5 and fields[:4] == [MENU_TAG, "unavailable", "-", "-"] and _REASON.fullmatch(fields[4]):
         return dict(page="unavailable", focus=None, actions=[], reason=fields[4])
+    if len(fields) == 5 and fields[:2] == [MENU_TAG, "form"]:
+        _, page, focus, raw_actions, name = fields
+        actions = raw_actions.split(",")
+        key = re.compile(r"[A-Za-z0-9_-]{1,48}")
+        if (not key.fullmatch(name) or not 1 <= len(actions) <= 12 or len(set(actions)) != len(actions)
+                or any(not key.fullmatch(action) for action in actions)
+                or (focus != "-" and not key.fullmatch(focus))):
+            raise ValueError("Unexpected native title form state")
+        return dict(page=page, focus=None if focus == "-" else focus, actions=actions, name=name)
     if len(fields) != 4 or fields[0] != MENU_TAG:
         raise ValueError("Unexpected native title menu report")
     _, page, focus, choices = fields

@@ -1207,6 +1207,7 @@ dispatch = function(action)
 end
 
 function panel.sync(state, phase)
+    if os.getenv("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1" then return end
     current = nil
     if not session_path then return end
     for path, retry in pairs(steam_cancel_retries) do
@@ -1325,6 +1326,7 @@ function panel.rows(state, phase, status_row)
 end
 
 function panel.start(bridge)
+    if os.getenv("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1" then return end
     if loop or type(bridge) ~= "string" or bridge == "" then return end
     bridge_path = bridge
     session_path = bridge .. "/title-handoff-session.tsv"

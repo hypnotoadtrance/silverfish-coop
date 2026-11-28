@@ -5,6 +5,7 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace RC::Unreal { class UFunction; }
 
@@ -15,11 +16,18 @@ namespace silverfish::native_title_surface
         std::string_view key, label;
     };
 
+    struct Field
+    {
+        std::string_view key, label, value;
+        bool password{};
+    };
+
     struct Page
     {
         std::string_view heading, note;
         std::span<const Choice> choices;
         std::string_view focus;
+        std::span<const Field> fields{};
     };
 
     // Operations and destruction of the mounted view belong to the game thread.
@@ -40,10 +48,12 @@ namespace silverfish::native_title_surface
         bool reflow(const native_title_entry::Input& input);
         bool focus(const native_title_entry::Input& input, std::string_view key);
         std::optional<std::string> focused(const native_title_entry::Input& input) const;
+        std::optional<std::vector<std::pair<std::string, std::string>>> field_values(const native_title_entry::Input& input) const;
         std::optional<std::pair<bool, bool>> stock_navigation(const native_title_entry::Input& input) const;
         bool capture_press(RC::Unreal::UObject* widget, RC::Unreal::UFunction* function);
         std::optional<std::string> take_press(const native_title_entry::Input& input);
         bool press_fixture(const native_title_entry::Input& input, std::string_view key);
+        bool set_field_fixture(const native_title_entry::Input& input, std::string_view key, std::string_view value);
         bool activate_stock_quit(const native_title_entry::Input& input);
 
     private:

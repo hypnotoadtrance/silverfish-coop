@@ -22,6 +22,10 @@
 #include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 
 namespace
 {
@@ -40,6 +44,7 @@ namespace
     constexpr auto vertical_class = STR("/Script/UMG.VerticalBox");
     constexpr auto vertical_slot = STR("/Script/UMG.VerticalBoxSlot");
     constexpr auto text_class = STR("/Script/UMG.TextBlock");
+    constexpr auto editable_class = STR("/Script/UMG.EditableTextBox");
     constexpr auto inner_button_class = STR("/Script/UMG.Button");
     constexpr auto widget_class = STR("/Script/UMG.Widget");
     constexpr auto user_widget_class = STR("/Script/UMG.UserWidget");
@@ -48,13 +53,17 @@ namespace
     constexpr auto vector_struct = STR("/Script/CoreUObject.Vector2D");
     constexpr auto font_struct = STR("/Script/SlateCore.SlateFontInfo");
     constexpr auto slate_color = STR("/Script/SlateCore.SlateColor");
+    constexpr auto editable_style = STR("/Script/SlateCore.EditableTextBoxStyle");
+    constexpr auto text_style = STR("/Script/SlateCore.TextBlockStyle");
     constexpr auto linear_color = STR("/Script/CoreUObject.LinearColor");
     constexpr auto border_class = STR("/Script/UMG.Border");
     constexpr auto visibility_enum = STR("/Script/UMG.ESlateVisibility");
 
     enum class Visibility : std::uint8_t { visible, collapsed, hidden, hit_test_invisible, self_hit_test_invisible };
     constexpr double content_width = 318, padding = 20, row_height = 40, row_gap = 8;
+    constexpr double field_caption_height = 24, field_row_height = field_caption_height + row_height + row_gap;
     constexpr std::size_t max_rows = 16;
+    constexpr std::size_t max_field_bytes = 32768;
 
     bool live(U::UObject* object)
     {
@@ -320,7 +329,7 @@ namespace
         if (!live(widget) || size <= 0 || size > U::FText::MaxStorageSize ||
             !function_shape(function, 1, size, size, native) || function->GetReturnProperty() ||
             !input<U::FTextProperty>(function, argument, 0, size)) return false;
-        const auto wide = RC::to_wstring(value);
+        const auto wide = value.empty() ? std::wstring{} : RC::to_wstring(value);
         const U::FText text{wide.c_str()};
         alignas(8) std::array<std::byte, U::FText::MaxStorageSize> data{};
         text.CopyBorrowedTo(data.data());
@@ -451,6 +460,83 @@ namespace
         return {};
     }
 
+    bool tint_style(U::UStruct* owner, void* data, const U::TCHAR* name, Color color)
+    {
+        auto* property = field<U::FStructProperty>(owner, name);
+        if (!struct_type(property, slate_color)) return false;
+        auto* type = property->GetStruct().Get();
+        auto* value = field<U::FStructProperty>(type, STR("SpecifiedColor"));
+        auto* rule = field<U::FEnumProperty>(type, STR("ColorUseRule"));
+        if (!struct_type(value, linear_color) || value->GetSize() != sizeof(Color) || !rule || rule->GetSize() != 1 ||
+            !rule->GetEnum().Get() || rule->GetEnum().Get()->GetPathName() != STR("/Script/SlateCore.ESlateColorStylingMode"))
+            return false;
+        auto* storage = property->ContainerPtrToValuePtr<void>(data);
+        value->CopyCompleteValue(value->ContainerPtrToValuePtr<void>(storage), &color);
+        *rule->ContainerPtrToValuePtr<std::uint8_t>(storage) = 0; // UseColor_Specified.
+        return true;
+    }
+
+    bool style_field(U::UObject* widget, U::UObject* stock_label)
+    {
+        auto* style = field<U::FStructProperty>(widget, STR("WidgetStyle"));
+        if (!struct_type(style, editable_style)) return false;
+        auto* style_type = style->GetStruct().Get();
+        auto* content = field<U::FStructProperty>(style_type, STR("TextStyle"));
+        if (!struct_type(content, text_style)) return false;
+        auto* from_font = field<U::FStructProperty>(stock_label, STR("Font"));
+        auto* to_font = field<U::FStructProperty>(content->GetStruct().Get(), STR("Font"));
+        if (!struct_type(from_font, font_struct) || !struct_type(to_font, font_struct) ||
+            from_font->GetStruct().Get() != to_font->GetStruct().Get() || from_font->GetSize() != to_font->GetSize()) return false;
+        auto* size = field<U::FFloatProperty>(to_font->GetStruct().Get(), STR("Size"));
+        if (!size) return false;
+
+        auto* style_data = style->ContainerPtrToValuePtr<void>(widget);
+        auto* content_data = content->ContainerPtrToValuePtr<void>(style_data);
+        auto* font = to_font->ContainerPtrToValuePtr<void>(content_data);
+        to_font->CopyCompleteValue(font, from_font->ContainerPtrToValuePtr<void>(stock_label));
+        *size->ContainerPtrToValuePtr<float>(font) = 19.0f;
+        constexpr Color amber{.66f, .43f, .20f, 1.0f};
+        return tint_style(style_type, style_data, STR("BackgroundColor"), {.19f, .10f, .024f, 1.0f}) &&
+            tint_style(style_type, style_data, STR("ForegroundColor"), amber) &&
+            tint_style(style_type, style_data, STR("FocusedForegroundColor"), amber) &&
+            plain_struct_set(widget, STR("/Script/UMG.EditableTextBox:SetForegroundColor"), STR("Color"), linear_color, amber);
+    }
+
+    struct Edit
+    {
+        std::string key;
+        U::FWeakObjectPtr widget;
+        bool password;
+    };
+
+    bool write_field(U::UObject* widget, std::string_view value)
+    {
+        auto* function = native_function(widget, STR("/Script/UMG.EditableTextBox:SetText"));
+        return text(widget, function, STR("InText"), value, true);
+    }
+
+    std::optional<Edit> mount_field(U::UObject* tree, U::UObject* canvas, U::UObject* stock_label,
+                                   const surface::Field& spec, double y, std::string_view& failure)
+    {
+        const auto reject = [&failure](std::string_view code) -> std::optional<Edit> { failure = code; return {}; };
+        if (const auto reason = label(tree, canvas, stock_label, spec.label, 17, y, field_caption_height); !reason.empty())
+            return reject(reason);
+        auto* widget = construct_child(tree, editable_class);
+        if (!widget) return reject("editable_widget");
+        auto* clear_focus = field<U::FBoolProperty>(widget, STR("ClearKeyboardFocusOnCommit"));
+        auto* masking = field<U::FBoolProperty>(widget, STR("IsPassword"));
+        if (!clear_focus || !masking || !style_field(widget, stock_label)) return reject("editable_style");
+        clear_focus->SetPropertyValueInContainer(widget, false);
+        if (!scalar_set<U::FBoolProperty>(widget, STR("/Script/UMG.EditableTextBox:SetIsReadOnly"), STR("bReadOnly"), false) ||
+            !scalar_set<U::FBoolProperty>(widget, STR("/Script/UMG.EditableTextBox:SetIsPassword"), STR("bIsPassword"), spec.password) ||
+            masking->GetPropertyValueInContainer(widget) != spec.password) return reject("editable_mode");
+        if (!write_field(widget, spec.value)) return reject("editable_text");
+        if (!show(widget, Visibility::visible) ||
+            !place(attach(canvas, widget), {padding, y + field_caption_height}, {content_width, row_height}, 1))
+            return reject("editable_slot");
+        return Edit{std::string{spec.key}, widget, spec.password};
+    }
+
     struct ViewportMetrics { bool qualified{}; std::optional<Vec> size; };
 
     ViewportMetrics viewport_size(U::UObject* controller)
@@ -497,6 +583,41 @@ namespace
         });
     }
 
+    bool field_text(std::string_view value)
+    {
+        return valid_text(value, max_field_bytes) && (value.empty() ||
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0) > 0);
+    }
+
+    std::optional<std::string> read_field(U::UObject* widget)
+    {
+        auto* function = native_function(widget, STR("/Script/UMG.EditableTextBox:GetText"));
+        const auto size = U::FText::StaticSize();
+        auto* result = size > 0 && size <= U::FText::MaxStorageSize ? output<U::FTextProperty>(function, 0, size) : nullptr;
+        if (!result || !function_shape(function, 1, size, size)) return {};
+        alignas(8) std::array<std::byte, U::FText::MaxStorageSize> data{};
+        result->InitializeValue_InContainer(data.data());
+        widget->ProcessEvent(function, data.data());
+        const auto value = U::FText::StealFromBuffer(data.data());
+        if (!value.GetTextData()) return std::string{};
+        const auto output = value.ToFString();
+        const auto length = output.Len();
+        if (length == 0) return std::string{};
+        if (length < 0 || static_cast<std::size_t>(length) > max_field_bytes) return {};
+        const auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, *output, length, nullptr, 0, nullptr, nullptr);
+        if (count <= 0 || static_cast<std::size_t>(count) > max_field_bytes) return {};
+        std::string encoded(static_cast<std::size_t>(count), '\0');
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, *output, length, encoded.data(), count, nullptr, nullptr) != count ||
+            !valid_text(encoded, max_field_bytes)) return {};
+        return encoded;
+    }
+
+    bool fixture_flag(const wchar_t* flag)
+    {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(flag, value, 2) == 1 && value[0] == L'1';
+    }
+
     bool ready_thread() { return U::IsInGameThreadRaw(); }
 
     bool set_focus(U::UObject* widget, U::UObject* controller)
@@ -509,9 +630,10 @@ namespace
         return true;
     }
 
-    bool has_focus(U::UObject* widget, U::UObject* controller)
+    bool has_focus(U::UObject* widget, U::UObject* controller,
+                   const U::TCHAR* path = STR("/Script/UMG.Widget:HasUserFocus"))
     {
-        auto* function = native_function(widget, STR("/Script/UMG.Widget:HasUserFocus"));
+        auto* function = native_function(widget, path);
         struct Args { U::UObject* controller; std::uint8_t found{}; };
         auto* parameter = input<U::FObjectProperty>(function, STR("PlayerController"), 0, sizeof(void*));
         auto* result = output<U::FBoolProperty>(function, offsetof(Args, found), 1);
@@ -556,6 +678,7 @@ struct surface::Surface::State
     Seat seat;
     U::FWeakObjectPtr overlay, rail, press;
     std::vector<Button> buttons;
+    std::vector<Edit> fields;
     std::optional<Visibility> restore_stock;
     std::optional<Vec> extent;
     std::optional<std::size_t> pending;
@@ -568,6 +691,19 @@ struct surface::Surface::State
         if (!ready_thread()) return false;
         const auto seen = title::observe(input);
         return seen && seen->ready() && seat.matches(input, *seen);
+    }
+
+    U::UObject* qualified_field(const Edit& edit) const
+    {
+        auto* view = overlay.Get();
+        auto* widget = edit.widget.Get();
+        auto* tree = object(view, STR("WidgetTree"));
+        auto* canvas = root(view);
+        if (!exact(view, wrapper_class) || !exact(widget, editable_class) || !tree || !exact(canvas, canvas_class) ||
+            widget->GetOuterPrivate() != tree || parent(widget) != canvas || visibility(widget) != Visibility::visible ||
+            widget_bit(widget, STR("/Script/UMG.Widget:GetIsEnabled")) != true) return nullptr;
+        auto* mode = field<U::FBoolProperty>(widget, STR("IsPassword"));
+        return mode && mode->GetPropertyValueInContainer(widget) == edit.password ? widget : nullptr;
     }
 
     std::string_view update_layout(U::UObject* controller)
@@ -623,13 +759,21 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
 {
     const auto reject = [this](std::string_view code) { failure = code; return false; };
     if (!ready_thread()) return reject("render_thread");
-    if (page.choices.empty() || page.choices.size() > max_rows || page.heading.empty() ||
+    if (page.choices.empty() || page.choices.size() > max_rows || page.fields.size() > max_rows - page.choices.size() ||
+        page.heading.empty() ||
         !valid_text(page.heading, 160, true) || !valid_text(page.note, 300, true)) return reject("render_page");
     for (std::size_t i = 0; i < page.choices.size(); ++i)
     {
         const auto& choice = page.choices[i];
         if (choice.key.empty() || choice.label.empty() || !valid_text(choice.key, 96) || !valid_text(choice.label, 120) ||
             std::ranges::find(page.choices.first(i), choice.key, &Choice::key) != page.choices.begin() + i) return reject("render_choice");
+    }
+    for (std::size_t i = 0; i < page.fields.size(); ++i)
+    {
+        const auto& field = page.fields[i];
+        if (field.key.empty() || field.label.empty() || !valid_text(field.key, 96) || !valid_text(field.label, 120) ||
+            !field_text(field.value) || std::ranges::find(page.choices, field.key, &Choice::key) != page.choices.end() ||
+            std::ranges::find(page.fields.first(i), field.key, &Field::key) != page.fields.begin() + i) return reject("render_field");
     }
 
     const auto seen = title::observe(input);
@@ -649,7 +793,7 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     next->seat = {input.world, input.controller, seen->viewport, seen->menu, stock_root};
     next->press = callback;
     const double first = page.note.empty() ? 96 : 152;
-    next->height = first + page.choices.size() * (row_height + row_gap) + padding;
+    next->height = first + page.fields.size() * field_row_height + page.choices.size() * (row_height + row_gap) + padding;
     auto* view = create_widget(input.controller, view_class, failure);
     if (!view) return false;
     auto* tree = object(view, STR("WidgetTree"));
@@ -679,8 +823,16 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     if (!page.note.empty())
         if (const auto reason = label(tree, canvas, reference->label, page.note, 17, 91, 60); !reason.empty()) return fail(reason);
 
-    next->buttons.reserve(page.choices.size());
     double y = first;
+    next->fields.reserve(page.fields.size());
+    for (const auto& spec : page.fields)
+    {
+        auto edit = mount_field(tree, canvas, reference->label, spec, y, failure);
+        if (!edit) return fail(failure);
+        next->fields.push_back(std::move(*edit));
+        y += field_row_height;
+    }
+    next->buttons.reserve(page.choices.size());
     for (const auto& choice : page.choices)
     {
         auto button = mount_button(input.controller, canvas, *reference, choice, y, failure);
@@ -697,9 +849,12 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     if (active) active->dismiss(!same_seat);
     active = std::move(next);
     failure = {};
-    const auto preferred = std::ranges::find(active->buttons, page.focus, &Button::key);
-    const auto& initial = preferred == active->buttons.end() ? active->buttons.front() : *preferred;
-    set_focus(initial.inner.Get(), input.controller);
+    if (const auto edit = std::ranges::find(active->fields, page.focus, &Edit::key); edit != active->fields.end())
+        set_focus(edit->widget.Get(), input.controller);
+    else if (const auto button = std::ranges::find(active->buttons, page.focus, &Button::key); button != active->buttons.end())
+        set_focus(button->inner.Get(), input.controller);
+    else if (!active->fields.empty()) set_focus(active->fields.front().widget.Get(), input.controller);
+    else set_focus(active->buttons.front().inner.Get(), input.controller);
     return true;
 }
 
@@ -765,6 +920,8 @@ bool surface::Surface::reflow(const title::Input& input)
 bool surface::Surface::focus(const title::Input& input, std::string_view key)
 {
     if (!mounted(input)) return false;
+    if (const auto edit = std::ranges::find(active->fields, key, &Edit::key); edit != active->fields.end())
+        return set_focus(active->qualified_field(*edit), input.controller);
     const auto button = std::ranges::find(active->buttons, key, &Button::key);
     return button != active->buttons.end() && button->enabled(input.controller) && set_focus(button->inner.Get(), input.controller);
 }
@@ -772,9 +929,28 @@ bool surface::Surface::focus(const title::Input& input, std::string_view key)
 std::optional<std::string> surface::Surface::focused(const title::Input& input) const
 {
     if (!mounted(input)) return {};
+    for (const auto& edit : active->fields)
+        if (auto* widget = active->qualified_field(edit); widget &&
+            (has_focus(widget, input.controller) || has_focus(widget, input.controller, STR("/Script/UMG.Widget:HasUserFocusedDescendants"))))
+            return edit.key;
     for (const auto& button : active->buttons)
         if (button.enabled(input.controller) && has_focus(button.inner.Get(), input.controller)) return button.key;
     return {};
+}
+
+std::optional<std::vector<std::pair<std::string, std::string>>> surface::Surface::field_values(const title::Input& input) const
+{
+    if (!mounted(input)) return {};
+    std::vector<std::pair<std::string, std::string>> values;
+    values.reserve(active->fields.size());
+    for (const auto& edit : active->fields)
+    {
+        auto* widget = active->qualified_field(edit);
+        auto value = widget ? read_field(widget) : std::nullopt;
+        if (!value) return {};
+        values.emplace_back(edit.key, std::move(*value));
+    }
+    return values;
 }
 
 std::optional<std::pair<bool, bool>> surface::Surface::stock_navigation(const title::Input& input) const
@@ -820,6 +996,16 @@ bool surface::Surface::press_fixture(const title::Input& input, std::string_view
     const auto button = std::ranges::find(active->buttons, key, &Button::key);
     return button != active->buttons.end() && button->enabled(input.controller) &&
         broadcast_pressed(button->widget.Get(), button->inner.Get()) && active->pending.has_value();
+}
+
+bool surface::Surface::set_field_fixture(const title::Input& input, std::string_view key, std::string_view value)
+{
+    if (!fixture_flag(L"SILVERFISH_COOP_HEADLESS") || !fixture_flag(L"SILVERFISH_COOP_TITLE_FIXTURES") ||
+        !mounted(input) || !field_text(value)) return false;
+    const auto edit = std::ranges::find(active->fields, key, &Edit::key);
+    if (edit == active->fields.end()) return false;
+    auto* widget = active->qualified_field(*edit);
+    return widget && write_field(widget, value) && read_field(widget) == value;
 }
 
 bool surface::Surface::activate_stock_quit(const title::Input& input)

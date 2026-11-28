@@ -582,7 +582,8 @@ async def _resident_direct_join(work: Path, directory: Path, mailbox: Path, save
         await settings.close()
 
 
-def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, available=None, steam=None):
+def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, available=None, steam=None,
+                               native_title=False):
     from . import direct_ip, service
     from .title_join_settings import TitleJoinSettings
     from .title_session import SessionPlan
@@ -603,7 +604,7 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
         return control_status(directory / "run")
 
     settings = TitleJoinSettings(work, mailbox, direct_profile=directory, qualify_connection=qualify,
-                                 timeout=18, saved=saved,
+                                 timeout=18, saved=saved, native_title=native_title,
                                  endpoint_fingerprint=steam.fingerprint_for if steam is not None else None,
                                  profile_avatars=steam.profile_avatars if steam is not None else None)
 
@@ -666,21 +667,27 @@ async def _resident_unified(work: Path, seat: Path, mailbox: Path, saved: Path, 
 
     defaults = HostDefaults(name, settings["bind"], settings["port"])
     installed = os.environ.get(INSTALLED_ENV) == "1"
+    native_forms = installed and os.environ.get("SILVERFISH_COOP_NATIVE_TITLE_FORMS") == "1"
     cloud = CloudBackups(campaign.parent, saved.parent) if installed else None
-    async with installed_steam(work, mailbox, startup.argv, enabled=installed and not headless) as steam:
+    async with installed_steam(work, mailbox, startup.argv, enabled=installed and not headless,
+                               native_title=native_forms) as steam:
         host = _resident_host_plan(work, campaign, mailbox, saved, headless, defaults.bind, defaults.port,
                                    automatic_campaigns=True, host_options=host_options, cloud_backups=cloud, steam=steam)
-        join, join_settings = _resident_direct_join_plan(work, guest, mailbox, saved, headless, available=options, steam=steam)
+        join, join_settings = _resident_direct_join_plan(work, guest, mailbox, saved, headless, available=options,
+                                                      steam=steam, native_title=native_forms)
         try:
             await _resident_title(mailbox, saved, seat, {"host": host, "join": join}, join_settings=join_settings,
                                   host_campaign=campaign, host_defaults=defaults, cloud_backups=cloud,
-                                  profile_avatars=steam.profile_avatars if steam is not None else None)
+                                  profile_avatars=steam.profile_avatars if steam is not None else None,
+                                  native_forms=native_forms,
+                                  steam_title=steam.title_join if native_forms and steam is not None else None)
         finally:
             await join_settings.close()
 
 
 async def _resident_title(mailbox, saved, directory, plans, *, join_settings=None, host_campaign=None,
-                          host_defaults=None, cloud_backups=None, profile_avatars=None):
+                          host_defaults=None, cloud_backups=None, profile_avatars=None, native_forms=False,
+                          steam_title=None):
     from .title_host_campaigns import campaign_entries, manage_campaign
     from .title_session import TitleSession
 
@@ -696,11 +703,23 @@ async def _resident_title(mailbox, saved, directory, plans, *, join_settings=Non
         return manage_campaign(host_campaign, saved, entry, action, character, cloud_backups=cloud_backups)
 
     host_campaign_scan = scan_campaigns if host_campaign is not None else None
+    forms = None
+    if native_forms:
+        from .native_title_forms import NativeTitleForms, NativeTitleFormWire
+        from .title_host_forms import HostForms
+
+        wire = NativeTitleFormWire.connect(_current_startup(()).image)
+        if wire is None:
+            raise RuntimeError("The native title forms are unavailable")
+        host = (HostForms(host_defaults, scan_campaigns, manage, steam_available=steam_title is not None,
+                          profile_avatars=profile_avatars) if host_campaign_scan else None)
+        forms = NativeTitleForms(wire, title.read_native_title, saved, host=host, settings=join_settings,
+                                 steam=steam_title)
     await TitleSession(title.bridge, plans, resident=True, title_saved_directory=saved,
                        on_title_ready=lambda: None, join_settings=join_settings,
                        host_campaign_scan=host_campaign_scan, host_defaults=host_defaults,
                        host_campaign_manage=manage if host_campaign is not None else None,
-                       profile_avatars=profile_avatars).run()
+                       profile_avatars=profile_avatars, native_forms=forms).run()
 
 
 def run() -> None:

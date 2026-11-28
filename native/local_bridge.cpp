@@ -1226,7 +1226,7 @@ namespace
         const auto fields = parse_native_command(payload);
         if (!fields || fields->count < 3) return NativeCommand::none;
         const auto action = fields->values[1];
-        if (action == "native-title-menu-fixture" && fields->count <= 4 &&
+        if (action == "native-title-menu-fixture" && fields->count <= 5 &&
             silverfish::native_title_menu::enabled()) return NativeCommand::title_menu_fixture;
         if (!native_scope_id(fields->values[2])) return NativeCommand::none;
         if (action == "native-host-resume" && fields->count == 6)

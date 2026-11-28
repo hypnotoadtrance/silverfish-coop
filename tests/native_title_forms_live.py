@@ -1,0 +1,205 @@
+"""Exercise the normal title supervisor through stock widgets in one private boot."""
+
+import asyncio
+import os
+import uuid
+
+from tools.silverfish import native_title_entry, runtime
+from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
+from tools.silverfish.local_bridge import LocalBridge
+from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
+from tools.silverfish.title_handoff import HostDefaults
+from tools.silverfish.title_host_campaigns import CampaignEntry
+from tools.silverfish.title_host_forms import HostForms
+from tools.silverfish.title_join_settings import NativeJoinCatalog
+from tools.silverfish.title_session import SessionPlan, TitleSession
+
+
+CHARACTER = "0be6c472-da34-4420-9370-d09f159cf93e"
+CAMPAIGN = "29b8bc6c-8130-4746-bb33-5169c586abb0"
+DRAFT = "74e90140f83e451b8c877688740c8a23"
+
+
+class Catalog:
+    def __init__(self):
+        self.generation = None
+        self.requests = []
+
+    def begin_native(self, generation):
+        self.generation = generation
+
+    def disarm_native(self):
+        self.generation = None
+
+    async def connect_native(self, generation, address, port, password, fingerprint):
+        assert generation == self.generation
+        assert (address, port, password, fingerprint) == ("127.0.0.1", "31959", "", None)
+        self.requests.append((address, port))
+        return NativeJoinCatalog(DRAFT, ((CHARACTER, "Guest Example"),), "Fixture Steam User", None)
+
+
+async def verify(engine, progress):
+    boot = _current_startup(())
+    assert boot.pid == engine.pid
+    assert all(os.environ.get(name) == "1" for name in (
+        "SILVERFISH_COOP_HEADLESS", "SILVERFISH_COOP_TITLE_FIXTURES", "SILVERFISH_COOP_NATIVE_TITLE_FORMS"))
+    bridge, profile = engine.bridge, engine.profile
+    saved = profile / "Saved"
+    assert bridge.directory.parents[4].name == "native-title-forms-cold"
+    assert profile.is_relative_to(bridge.directory.parents[4])
+    assert_private_saved_tree(profile)
+
+    def hashes():
+        return {path.relative_to(saved).as_posix(): runtime._file_sha256(path)
+                for path in (saved / "SaveGames").rglob("*.sav") if path.is_file()}
+
+    before = hashes()
+    assert "SaveGames/Config.sav" in before and len(before) >= 2
+    campaigns = [CampaignEntry("FixtureCampaign", "Observatory", "2026-11-28",
+                               192827, CAMPAIGN, 4)]
+    deleted = []
+
+    def manage(entry, action, character):
+        assert entry == campaigns[0]
+        if action == "characters":
+            assert character is None
+            return [] if deleted else [(CHARACTER, "Guest Example", "Fixture Steam User", "")]
+        assert action == "delete-character" and character == CHARACTER
+        deleted.append((action, character))
+
+    requests = []
+    ready = asyncio.Event()
+
+    def resolve(claim):
+        if claim.action == "host":
+            assert claim.host_settings == ("NativeFormsTest", "127.0.0.1", "31959")
+            assert claim.stock_creator and not claim.stock_resume and claim.friendly_fire
+            assert claim.direct_password == "fixture-only-password"
+            requests.append({"role": "host", "campaign": claim.host_settings[0], "creator": True, "password_transferred": True})
+        else:
+            assert claim.join_settings == (DRAFT, "", CHARACTER)
+            requests.append({"role": "join", "character_selected": True})
+        # The proof stops at the real resident plan boundary. No test starts a network session.
+        raise ValueError("The fixture validated the title choice")
+
+    async def never_start():
+        raise AssertionError("The fixture must stop at the resident plan boundary")
+
+    dummy = SessionPlan(never_start, lambda: {}, lambda _: False, resolve_claim=resolve)
+    defaults = HostDefaults("FixtureCampaign", "127.0.0.1", 7777)
+    host = HostForms(defaults, lambda: tuple(campaigns), manage)
+    catalogue = Catalog()
+    wire = NativeTitleFormWire.connect(boot.image)
+    assert wire is not None and wire.lease
+    forms = NativeTitleForms(wire, engine.read_native_title, saved, host=host, settings=catalogue)
+    owner = TitleSession(bridge, {"host": dummy, "join": dummy}, title_saved_directory=saved,
+                         on_title_ready=ready.set, resident=True, host_defaults=defaults, native_forms=forms)
+    task = asyncio.create_task(owner.run())
+    lane = None
+    visited = []
+
+    async def wait_menu(page, *, keys=(), focus=None):
+        current = None
+        try:
+            async with asyncio.timeout(12):
+                while True:
+                    if task.done():
+                        await task
+                        raise AssertionError("The native title supervisor exited")
+                    raw = engine.read_native_title()
+                    if raw:
+                        frame = native_title_entry.parse_native_startup(*raw)
+                        current = frame.get(native_title_entry.MENU_KEY)
+                        if (current and current.get("name", current["page"]) == page
+                                and set(keys) <= set(current["actions"])
+                                and (focus is None or current["focus"] == focus)):
+                            visited.append(page)
+                            return current
+                    await asyncio.sleep(.04)
+        except TimeoutError as error:
+            raise AssertionError(f"Expected title page {page}, observed {current}") from error
+
+    async def command(operation, key, *values):
+        name = uuid.uuid4().hex
+        raw = await lane.command(("\t".join((name, "native-title-menu-fixture", operation, key, *values)) + "\n").encode(), 8)
+        frame = bridge._parse_status(raw, cache=False)
+        assert frame is not None, raw
+        assert frame["ack"]["id"] == name and frame["ack"]["result"] == "accepted", (
+            operation, key, frame["ack"]["message"])
+
+    async def click(key, page, **options):
+        await command("click", key)
+        return await wait_menu(page, **options)
+
+    try:
+        await asyncio.wait_for(ready.wait(), 15)
+        lane = LocalBridge.connect_native_title(boot.image)
+        assert lane is not None
+        await wait_menu("modes", focus="singleplayer")
+        await click("multiplayer", "multiplayer", keys=("host", "join", "modes"))
+
+        progress["step"] = "manage"
+        await click("host", "host-menu", keys=("manage",))
+        await click("manage", "host-manage", keys=("save-" + CAMPAIGN + "-0",))
+        await click("save-" + CAMPAIGN + "-0", "host-save")
+        await click("characters", "host-characters", keys=("character-" + CHARACTER,))
+        await click("character-" + CHARACTER, "host-character")
+        confirmation = await click("delete-character", "host-confirm", focus="back")
+        first = next(key for key in confirmation["actions"] if key != "back")
+        await click("back", "host-character")
+        assert not deleted
+        confirmation = await click("delete-character", "host-confirm", focus="back")
+        confirmed = next(key for key in confirmation["actions"] if key != "back")
+        assert first != confirmed
+        remaining = await click(confirmed, "host-characters")
+        assert "character-" + CHARACTER not in remaining["actions"]
+        assert deleted == [("delete-character", CHARACTER)]
+        await click("back", "host-save")
+        await click("back", "host-manage")
+        await click("back", "host-menu")
+
+        progress["step"] = "host"
+        await click("new", "host-settings")
+        await command("set", "campaign", "NativeFormsTest")
+        await command("set", "port", "31959")
+        await click("password-mode", "host-settings", focus="password-mode")
+        await command("set", "password", "fixture-only-password")
+        await click("friendly-fire", "host-settings", focus="friendly-fire")
+        await click("submit", "multiplayer", keys=("host", "join"))
+        assert requests and requests[-1]["role"] == "host", requests
+
+        progress["step"] = "join"
+        await click("join", "join-address", focus="address")
+        await command("set", "address", "127.0.0.1")
+        await command("set", "port", "31959")
+        await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
+        await click("character-" + CHARACTER, "join-confirm")
+        await click("confirm", "multiplayer", keys=("host", "join"))
+        assert requests and requests[-1]["role"] == "join" and len(requests) == 2, requests
+        assert catalogue.requests == [("127.0.0.1", "31959")]
+
+        progress["step"] = "singleplayer"
+        await click("modes", "modes")
+        await click("singleplayer", "singleplayer")
+        assert hashes() == before, "The form exercise changed a copied stock save"
+        forbidden = ("title-handoff-session.tsv", "title-handoff-request.tsv", "title-join-creator-scope.txt")
+        assert not any((bridge.directory / name).exists() for name in forbidden)
+    finally:
+        if lane is not None:
+            lane.close()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
+            "deletes_confirmed": len(deleted), "passwordless_catalogue": True, "copied_saves_unchanged": True}
+
+
+async def run_fixture(engine):
+    progress = {"step": "boot"}
+    receipt = engine.bridge.directory / "native-title-forms-fixture.json"
+    try:
+        result = await verify(engine, progress)
+    except Exception as error:
+        runtime.write_json(receipt, {"verified": False, "pid": engine.pid, **progress,
+                                     "type": type(error).__name__, "error": str(error)[:1400]})
+        raise
+    runtime.write_json(receipt, result)

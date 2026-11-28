@@ -129,13 +129,15 @@ class TitleHandoff:
     A claimed handoff stays spent even after closing it.
     """
 
-    def __init__(self, directory: Path, *, clock=time.time):
+    def __init__(self, directory: Path, *, clock=time.time, in_memory=False):
         directory = directory.resolve(strict=True)
         if not directory.is_dir():
             raise NotADirectoryError(directory)
         self.descriptor_path = directory / DESCRIPTOR_FILE
         self.request_path = directory / REQUEST_FILE
         self._clock = clock
+        self._in_memory = in_memory
+        self._request_bytes = None
         self._claim = None
         self.last_refusal = None
         self.close()
@@ -153,7 +155,9 @@ class TitleHandoff:
         self._title = None
         self._publish_sequence = 0
         self._pending = None
-        _unlink(self.descriptor_path)
+        self._request_bytes = None
+        if not self._in_memory:
+            _unlink(self.descriptor_path)
 
     def refresh(self, snapshot: dict | None, bindings: Mapping[str, object], *,
                 host_defaults: HostDefaults | None = None, notice: str | None = None) -> bool:
@@ -195,16 +199,17 @@ class TitleHandoff:
                    f"\t{defaults.campaign}\t{defaults.bind}\t{defaults.port}\n").encode("ascii")
         if notice and _NOTICES[notice] in choices:
             row = row[:-1] + f"\t{notice}\n".encode("ascii")
-        with NamedTemporaryFile(dir=self.descriptor_path.parent, prefix=".title-handoff-", delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
-                stream.write(row)
-                stream.close()
-                temporary.replace(self.descriptor_path)
-            except PermissionError:
-                return bool(self._generation)
-            finally:
-                _unlink(temporary)
+        if not self._in_memory:
+            with NamedTemporaryFile(dir=self.descriptor_path.parent, prefix=".title-handoff-", delete=False) as stream:
+                temporary = Path(stream.name)
+                try:
+                    stream.write(row)
+                    stream.close()
+                    temporary.replace(self.descriptor_path)
+                except PermissionError:
+                    return bool(self._generation)
+                finally:
+                    _unlink(temporary)
         self._generation = generation
         self._bindings = choices
         self._host_defaults = defaults
@@ -236,6 +241,8 @@ class TitleHandoff:
         frame = _stock_title(snapshot)
         if frame is None or frame[1] != self._title:
             return "stock_title_unready"
+        if self._in_memory:
+            return self._queue_memory((1, generation, request_id, action))
         with NamedTemporaryFile(dir=self.request_path.parent, prefix=".title-choice-", delete=False) as stream:
             temporary = Path(stream.name)
             try:
@@ -251,17 +258,65 @@ class TitleHandoff:
                 _unlink(temporary)
         return None
 
+    def _queue_memory(self, fields) -> str | None:
+        if self._request_bytes is not None:
+            return "selection_pending"
+        values = tuple(str(item) for item in fields)
+        if any(any(ord(char) < 32 or ord(char) == 127 for char in value) for value in values):
+            return "malformed_request"
+        data = ("\t".join(values) + "\n").encode("utf-8")
+        if len(data) > _MAX_REQUEST_BYTES:
+            return "malformed_request"
+        self._request_bytes = data
+        return None
+
+    def queue_form(self, snapshot, selection) -> str | None:
+        """Submit the resident form to the same claim validator as the installed title."""
+        if not self._in_memory:
+            raise RuntimeError("Native title forms require an in-memory handoff")
+        action = selection.action
+        generation = self._generation
+        request = secrets.token_hex(16)
+        if error := self._request_error(generation, request, action):
+            return error
+        frame = _stock_title(snapshot)
+        if frame is None or frame[1] != self._title:
+            return "stock_title_unready"
+        if action == "join" and selection.join_settings:
+            return self._queue_memory((2, generation, request, action, *selection.join_settings))
+        if action != "host" or not selection.host_settings or selection.stock_resume == selection.stock_creator:
+            return "malformed_request"
+        name, bind, port = selection.host_settings
+        mode = "resume" if selection.stock_resume else "creator"
+        password = selection.direct_password or ""
+        friendly_fire = (1,) if selection.friendly_fire else ()
+        if selection.steam_access:
+            return self._queue_memory((6, generation, request, action, name, selection.steam_access,
+                                       password, mode, *friendly_fire))
+        version = 5 if selection.stock_resume else 4
+        return self._queue_memory((version, generation, request, action, name, bind, port,
+                                   password, mode, *friendly_fire))
+
+    def discard_form(self) -> None:
+        if self._in_memory:
+            self._request_bytes = self._pending = None
+
     def poll(self, snapshot: dict | None) -> Claim | None:
         """Claim a complete request once, after a later frame confirms the same title."""
         self.last_refusal = None
-        try:
-            if not stat.S_ISREG(self.request_path.lstat().st_mode):
-                self.last_refusal = "request_file_unqualified"
+        if self._in_memory:
+            data = self._request_bytes
+            if data is None:
                 return None
-            with self.request_path.open("rb") as stream:
-                data = stream.read(_MAX_REQUEST_BYTES + 1)
-        except (FileNotFoundError, PermissionError):
-            return None
+        else:
+            try:
+                if not stat.S_ISREG(self.request_path.lstat().st_mode):
+                    self.last_refusal = "request_file_unqualified"
+                    return None
+                with self.request_path.open("rb") as stream:
+                    data = stream.read(_MAX_REQUEST_BYTES + 1)
+            except (FileNotFoundError, PermissionError):
+                return None
 
         host_settings = join_settings = direct_password = steam_access = None
         stock_creator = stock_resume = friendly_fire = False
@@ -319,7 +374,7 @@ class TitleHandoff:
         if sequence <= max(self._pending[1], self._publish_sequence):
             return None
 
-        if not _unlink(self.request_path):
+        if not self._in_memory and not _unlink(self.request_path):
             return None
         claim = Claim(action, request_id, generation, self._bindings[action], host_settings, join_settings,
                       direct_password, stock_creator, stock_resume, steam_access, friendly_fire)
@@ -331,4 +386,7 @@ class TitleHandoff:
     def _refuse(self, code: str) -> None:
         self.last_refusal = code
         self._pending = None
-        _unlink(self.request_path)
+        if self._in_memory:
+            self._request_bytes = None
+        else:
+            _unlink(self.request_path)
