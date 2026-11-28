@@ -1,5 +1,6 @@
 #include "guest_reload_input.hpp"
 #include "guest_item.hpp"
+#include "guest_join.hpp"
 #include "local_bridge.hpp"
 
 #include <algorithm>
@@ -31,6 +32,7 @@ namespace
 {
     namespace Unreal = RC::Unreal;
     namespace Hook = Unreal::Hook;
+    namespace reload = silverfish::native_guest_reload_input;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hook::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
@@ -127,6 +129,7 @@ namespace
     Clock::time_point next_lookup{};
     std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID};
     std::atomic<bool> installed{};
+    std::atomic<bool> lua_owner{};
 
     struct ReloadWeapon
     {
@@ -163,6 +166,27 @@ namespace
     Input press;
     Input pending;
     std::uint64_t sequence{};
+
+    struct OrdinaryScope
+    {
+        Unreal::FWeakObjectPtr pawn, controller, world, driver, connection, save;
+        std::string session, visit, map, scope, name;
+    };
+    OrdinaryScope ordinary;
+
+    bool ordinary_matches(Unreal::UObject* pawn)
+    {
+        if (!pawn || ordinary.pawn.Get() != pawn || !ordinary.save.Get() || ordinary.scope.empty()) return false;
+        auto* world = static_cast<Unreal::UWorld*>(ordinary.world.Get());
+        auto* driver = ordinary.driver.Get();
+        return static_cast<Unreal::AActor*>(pawn)->GetWorld() == world &&
+            object_field(pawn, STR("Controller")) == ordinary.controller.Get() &&
+            object_field(world, STR("NetDriver")) == driver &&
+            object_field(driver, STR("ServerConnection")) == ordinary.connection.Get() &&
+            object_field(pawn, STR("Save")) == ordinary.save.Get() &&
+            object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) == ordinary.save.Get() &&
+            silverfish::native_guest_join::ordinary_visit_matches(world, ordinary.session, ordinary.visit, ordinary.map, ordinary.scope);
+    }
 
     void publish_intent(Unreal::UObject* pawn)
     {
@@ -239,6 +263,11 @@ namespace
         return role && role->GetPropertyValueInContainer(pawn) == 2 && dead && !dead->GetPropertyValueInContainer(pawn);
     }
 
+    bool owns_reload(Unreal::UObject* pawn)
+    {
+        return local_client(pawn) && (lua_owner.load(std::memory_order_acquire) || ordinary_matches(pawn));
+    }
+
     bool close_selector(Unreal::UObject* widget, Unreal::UFunction* function)
     {
         static const Unreal::FName close_name{STR("Close")};
@@ -247,7 +276,7 @@ namespace
         auto* medical = field<Unreal::FBoolProperty>(widget, STR("Medical"));
         auto* highlighted = field<Unreal::FObjectProperty>(widget, STR("HighlightedButton"));
         auto* pawn = object_field(widget, STR("As Player FP"));
-        if (!selector || widget->GetClassPrivate() != selector || !local_client(pawn) ||
+        if (!selector || widget->GetClassPrivate() != selector || !owns_reload(pawn) ||
             function->GetOuterPrivate() != selector || function->GetNumParms() != 0 || function->GetParmsSize() != 0 ||
             function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
             !medical || medical->GetPropertyValueInContainer(widget) || !highlighted) return false;
@@ -304,7 +333,7 @@ namespace
         if (close_selector(pawn, function)) return;
         if (pawn->GetClassPrivate() != schema.pawn.Get()) return;
         const auto match = std::ranges::find_if(schema.events, [&](const auto& event) { return event.function.Get() == function; });
-        if (match == schema.events.end() || !local_client(pawn)) return;
+        if (match == schema.events.end() || !owns_reload(pawn)) return;
         const bool valid_event = parameters && match->elapsed && match->triggered && match->source &&
             schema.input.Get() && standing_autonomous(pawn) &&
             match->source->GetObjectPropertyValue(match->source->ContainerPtrToValuePtr<void>(parameters)) == schema.input.Get();
@@ -422,41 +451,18 @@ namespace
         pawn->ProcessEvent(static_cast<Unreal::UFunction*>(event.function.Get()), parameters.data());
     }
 
-    int fixture_result(const Lua& lua, bool ok, std::string_view status)
+    reload::FixtureResult probe_stock_input(Unreal::UObject* pawn, std::string_view edge)
     {
-        lua.set_bool(ok);
-        lua.set_string(status);
-        if (!ok) return 2;
-        lua.set_integer(static_cast<std::int64_t>(sequence));
-        lua.set_integer(2);
-        return 4;
-    }
-
-    int probe_input(const Lua& lua)
-    {
-        if (!fixture_enabled() || !Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
-            (lua.get_stack_size() != 1 && lua.get_stack_size() != 2) || !lua.is_integer(1) ||
-            (lua.get_stack_size() == 2 && !lua.is_string(2)))
-            return fixture_result(lua, false, "native_guest_reload_fixture_scope_unavailable");
-        const auto edge = lua.get_stack_size() == 2 ? lua.get_string(2) : std::string{};
         if (!edge.empty() && edge != "start" && edge != "cancel" && edge != "hold")
-            return fixture_result(lua, false, "native_guest_reload_fixture_scope_unavailable");
-        const auto address = lua.get_integer(1);
-        if (address <= 0) return fixture_result(lua, false, "native_guest_reload_fixture_exact_pawn_required");
+            return {false, "native_guest_reload_fixture_scope_unavailable"};
         schema = {};
         bind_schema();
-        Unreal::UObject* pawn = nullptr;
-        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
-            if (reinterpret_cast<std::intptr_t>(candidate) != address) return RC::LoopAction::Continue;
-            pawn = candidate;
-            return RC::LoopAction::Break;
-        });
-        if (!local_client(pawn) || !standing_autonomous(pawn))
-            return fixture_result(lua, false, "native_guest_reload_fixture_exact_local_client_required");
+        if (!owns_reload(pawn) || !standing_autonomous(pawn))
+            return {false, "native_guest_reload_fixture_exact_local_client_required"};
         const auto now = Clock::now();
         const bool pressed = press.pawn.Get() == pawn && now < press.expires;
         if ((edge == "cancel" ? !pressed : pressed) || sequence == max_sequence)
-            return fixture_result(lua, false, "native_guest_reload_fixture_input_busy");
+            return {false, "native_guest_reload_fixture_input_busy"};
         const auto& started = schema.events[0];
         const auto& completed = schema.events[2];
         const auto valid_event = [](const InputEvent& event) {
@@ -466,14 +472,14 @@ namespace
         if (!valid_event(started) || !valid_event(completed) || !live(schema.input.Get()) ||
             started.value->GetStruct().Get() != completed.value->GetStruct().Get() ||
             !factory.bind(schema.input.Get(), started.value->GetStruct().Get()))
-            return fixture_result(lua, false, "native_guest_reload_fixture_wrapper_schema_unavailable");
+            return {false, "native_guest_reload_fixture_wrapper_schema_unavailable"};
 
         const auto before = sequence;
         if (edge == "cancel")
         {
             dispatch_fixture(pawn, completed, factory, false);
             const bool cancelled = !press.pawn.Get() && !pending.pawn.Get() && sequence == before;
-            return fixture_result(lua, cancelled, cancelled ? "stock_cancelled" : "stock_reload_was_not_cancelled");
+            return {cancelled, cancelled ? "stock_cancelled" : "stock_reload_was_not_cancelled", sequence, 2};
         }
         press = {};
         pending = {};
@@ -482,28 +488,56 @@ namespace
         {
             press = {};
             pending = {};
-            return fixture_result(lua, false, "native_guest_reload_fixture_started_not_guarded");
+            return {false, "native_guest_reload_fixture_started_not_guarded"};
         }
-        if (edge == "start") return fixture_result(lua, true, "stock_started");
+        if (edge == "start") return {true, "stock_started", sequence, 2};
         if (edge == "hold")
         {
             const auto& triggered = schema.events[1];
             if (!valid_event(triggered) || triggered.value->GetStruct().Get() != started.value->GetStruct().Get())
-                return fixture_result(lua, false, "native_guest_reload_fixture_wrapper_schema_unavailable");
+                return {false, "native_guest_reload_fixture_wrapper_schema_unavailable"};
             dispatch_fixture(pawn, triggered, factory, true, 0.35f);
             auto* changing = field<Unreal::FBoolProperty>(pawn, STR("IsChangingAmmo"));
             if (!changing || !changing->GetPropertyValueInContainer(pawn))
-                return fixture_result(lua, false, "native_guest_reload_fixture_selector_did_not_open");
-            return fixture_result(lua, true, "stock_selector_opened");
+                return {false, "native_guest_reload_fixture_selector_did_not_open"};
+            return {true, "stock_selector_opened", sequence, 2};
         }
         dispatch_fixture(pawn, completed, factory, false);
-        if (press.pawn.Get() || pending.pawn.Get() != pawn || sequence != before + 1 || !local_client(pawn))
+        if (press.pawn.Get() || pending.pawn.Get() != pawn || sequence != before + 1 || !owns_reload(pawn))
         {
             press = {};
             pending = {};
-            return fixture_result(lua, false, "native_guest_reload_fixture_completed_not_guarded");
+            return {false, "native_guest_reload_fixture_completed_not_guarded"};
         }
-        return fixture_result(lua, true, "stock_pressed");
+        return {true, "stock_pressed", sequence, 2};
+    }
+
+    int fixture_result(const Lua& lua, const reload::FixtureResult& result)
+    {
+        lua.set_bool(result.accepted);
+        lua.set_string(result.message);
+        if (!result.accepted) return 2;
+        lua.set_integer(static_cast<std::int64_t>(result.sequence));
+        lua.set_integer(result.wrappers);
+        return 4;
+    }
+
+    int probe_input(const Lua& lua)
+    {
+        if (!fixture_enabled() || !Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
+            (lua.get_stack_size() != 1 && lua.get_stack_size() != 2) || !lua.is_integer(1) ||
+            (lua.get_stack_size() == 2 && !lua.is_string(2)))
+            return fixture_result(lua, {false, "native_guest_reload_fixture_scope_unavailable"});
+        const auto edge = lua.get_stack_size() == 2 ? lua.get_string(2) : std::string{};
+        const auto address = lua.get_integer(1);
+        if (address <= 0) return fixture_result(lua, {false, "native_guest_reload_fixture_exact_pawn_required"});
+        Unreal::UObject* pawn = nullptr;
+        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
+            if (reinterpret_cast<std::intptr_t>(candidate) != address) return RC::LoopAction::Continue;
+            pawn = candidate;
+            return RC::LoopAction::Break;
+        });
+        return fixture_result(lua, probe_stock_input(pawn, edge));
     }
 
     int read_intent(const Lua& lua)
@@ -536,6 +570,58 @@ namespace
 
 namespace silverfish::native_guest_reload_input
 {
+    std::optional<Intent> observe_ordinary(const session_observation::Snapshot& snapshot)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
+            lua_owner.load(std::memory_order_acquire) || !env_flag("SILVERFISH_COOP_NATIVE_GUEST_STATUS")) return {};
+        const auto visit = native_guest_join::ordinary_visit(snapshot);
+        if (!visit)
+        {
+            retire_ordinary();
+            return {};
+        }
+        const auto& pawn = snapshot.pawns.front();
+        if (ordinary.pawn.Get() != pawn.actor || ordinary.controller.Get() != snapshot.controller ||
+            ordinary.world.Get() != snapshot.world || ordinary.driver.Get() != snapshot.driver ||
+            ordinary.connection.Get() != snapshot.server_connection || ordinary.save.Get() != visit->save ||
+            ordinary.session != visit->session || ordinary.visit != visit->visit ||
+            ordinary.map != visit->map || ordinary.scope != visit->scope || ordinary.name != pawn.name)
+        {
+            retire_ordinary();
+            ordinary.pawn = pawn.actor;
+            ordinary.controller = snapshot.controller;
+            ordinary.world = snapshot.world;
+            ordinary.driver = snapshot.driver;
+            ordinary.connection = snapshot.server_connection;
+            ordinary.save = visit->save;
+            ordinary.session = visit->session;
+            ordinary.visit = visit->visit;
+            ordinary.map = visit->map;
+            ordinary.scope = visit->scope;
+            ordinary.name = pawn.name;
+        }
+        if (pending.pawn.Get() != pawn.actor || Clock::now() >= pending.expires || !ordinary_matches(pawn.actor) ||
+            !standing_autonomous(pawn.actor) || !pending.weapon.matches(reload_weapon(pawn.actor))) return {};
+        return Intent{sequence, pending.weapon.guid, pending.ammo, pending.weapon.underbarrel};
+    }
+
+    void retire_ordinary()
+    {
+        if (!Unreal::IsInGameThreadRaw() || ordinary.scope.empty()) return;
+        ordinary = {};
+        press = {};
+        pending = {};
+    }
+
+    FixtureResult probe_ordinary(Unreal::UWorld* world, std::string_view pawn_name, std::string_view edge)
+    {
+        if (!fixture_enabled() || !Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
+            lua_owner.load(std::memory_order_acquire) || !world || ordinary.world.Get() != world ||
+            ordinary.name != pawn_name || !ordinary_matches(ordinary.pawn.Get()))
+            return {false, "native_guest_reload_fixture_scope_unavailable"};
+        return probe_stock_input(ordinary.pawn.Get(), edge);
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
@@ -556,6 +642,8 @@ namespace silverfish::native_guest_reload_input
     void uninstall_hooks()
     {
         installed.store(false, std::memory_order_release);
+        lua_owner.store(false, std::memory_order_release);
+        retire_ordinary();
         for (auto& id : callbacks)
         {
             if (id != Hook::ERROR_ID) Hook::UnregisterCallback(id);
@@ -566,6 +654,7 @@ namespace silverfish::native_guest_reload_input
     void register_lua(RC::LuaMadeSimple::Lua& lua)
     {
         if (!enabled()) return;
+        lua_owner.store(true, std::memory_order_release);
         lua.register_function("SilverfishReadNativeGuestReloadIntent", read_intent);
         lua.register_function("SilverfishClearNativeGuestReloadIntent", clear_intent);
         if (fixture_enabled()) lua.register_function("SilverfishProbeNativeGuestReloadInput", probe_input);

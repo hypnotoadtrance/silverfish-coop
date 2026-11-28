@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <DynamicOutput/DynamicOutput.hpp>
+#include <Unreal/AActor.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
@@ -87,6 +88,11 @@ namespace
         std::int32_t seed{}, backpack_count{}, equipment_count{};
         std::optional<double> eather_remainder;
     };
+    struct OrdinaryCheckpoint
+    {
+        save::HostCapture receipt;
+        U::FWeakObjectPtr world, pawn;
+    };
     struct OrdinaryHost
     {
         std::string id, generation, map;
@@ -100,6 +106,7 @@ namespace
         std::string_view diagnostic;
         std::string creator_working_slot;
         U::FWeakObjectPtr creator_arrival_driver;
+        std::optional<OrdinaryCheckpoint> checkpoint;
     };
     thread_local std::optional<OrdinaryHost> ordinary;
 
@@ -537,6 +544,27 @@ save::TitleResult resume::begin_ordinary(const title::Input& input, std::string_
     return {false, true, rollback.message};
 }
 
+save::TitleResult resume::capture_ordinary(U::UWorld* world, std::string_view id, std::string_view generation,
+    std::string_view expected_map)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary || ordinary->id != id || save::selected_id() != id)
+        return refused("host_save_capture_scope");
+    if (ordinary->stage != OrdinaryStage::hosting) return refused("host_save_capture_pawn");
+    const auto observed = observe_ordinary_host(world, expected_map);
+    if (!observed) return refused("host_save_capture_pawn");
+    if (observed->clients != 0) return refused("host_save_capture_guests");
+    const auto& local = observed->pawns.front();
+    const auto expected_save = ordinary->save;
+    auto captured = save::capture_ordinary_host_generation(world, observed->controller, local.actor, expected_save.Get(),
+        id, generation, expected_map);
+    if (!captured.capture) return {false, captured.wrote, captured.reason};
+    if (!ordinary || ordinary->stage != OrdinaryStage::hosting || ordinary->id != id ||
+        !expected_save.Get() || ordinary->save.Get() != expected_save.Get())
+        return {false, captured.wrote, "host_save_capture_scope_changed"};
+    ordinary->checkpoint.emplace(OrdinaryCheckpoint{std::move(*captured.capture), world, local.actor});
+    return {true, captured.wrote, "canonical stock host save captured"};
+}
+
 save::TitleResult resume::adopt_creator_host(U::UWorld* world, const native_stock_creator::Observation& observed)
 {
     if (!U::IsInGameThreadRaw() || ordinary || host || !world || !observed.port ||
@@ -639,6 +667,10 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             if (world == ordinary->arrival_world.Get() &&
                 result.connection->driver == ordinary->creator_arrival_driver.Get())
                 result.creator_working_slot = ordinary->creator_working_slot;
+            const auto& checkpoint = ordinary->checkpoint;
+            if (checkpoint && checkpoint->world.Get() == world &&
+                checkpoint->pawn.Get() == result.connection->pawns.front().actor && checkpoint->receipt.map == result.map)
+                result.captured = &checkpoint->receipt;
         }
         else if (result.map == title_map && current_stock_title(world, current)) hold_ordinary_title();
     }

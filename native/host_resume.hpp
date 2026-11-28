@@ -38,11 +38,14 @@ namespace silverfish::native_host_resume
         std::optional<native_save_scope::HostPreparation> restored;
         std::string_view diagnostic;
         std::string_view creator_working_slot;
+        const native_save_scope::HostCapture* captured{};
     };
 
     bool ordinary_active();
     native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
         std::string_view generation, std::string_view map, std::uint16_t port, std::optional<double> carry);
+    native_save_scope::TitleResult capture_ordinary(RC::Unreal::UWorld* world, std::string_view id,
+        std::string_view generation, std::string_view expected_map);
     native_save_scope::TitleResult adopt_creator_host(RC::Unreal::UWorld* world,
         const native_stock_creator::Observation& observed);
     bool accept_ordinary_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);

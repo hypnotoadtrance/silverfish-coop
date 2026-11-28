@@ -46,12 +46,19 @@ namespace silverfish::native_guest_join
     bool clock_visit_matches(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map);
     std::optional<ClockSeat> clock_seat(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map);
 
-    struct HealthVisit
+    struct OrdinaryVisit
     {
         std::string_view session, visit, map, scope;
         RC::Unreal::UObject* save;
     };
-    std::optional<HealthVisit> ordinary_health_visit(const session_observation::Snapshot& snapshot);
+    std::optional<OrdinaryVisit> ordinary_visit(const session_observation::Snapshot& snapshot);
+    bool ordinary_visit_matches(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit,
+        std::string_view map, std::string_view scope);
+
+    inline std::optional<OrdinaryVisit> ordinary_health_visit(const session_observation::Snapshot& snapshot)
+    {
+        return ordinary_visit(snapshot);
+    }
 
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);

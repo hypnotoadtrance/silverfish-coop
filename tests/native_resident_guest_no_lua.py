@@ -20,6 +20,7 @@ PREFIX = "native-resident-guest-"
 STEPS = ("initial", "held", "rejoin", "released", "second", "second_released")
 CLOCK_MINUTE = {"initial": 6 * 60 + 17, "rejoin": 13 * 60 + 42, "second": 21 * 60 + 5}
 HEALTH_REFUSED = "The connected guest health view refused the sample"
+RELOAD_FIXTURE = "native-guest-reload-input-fixture"
 
 
 def workspace_for(mailbox):
@@ -175,6 +176,53 @@ async def verify(title, progress):
         return {"identity": identity, "applied": applied["health"], "restored": restored["health"], "maximum": maximum,
                 "independent_readback": changed["pawns"]["local"]["health"], "wrong_visit_and_pawn_refused": True}
 
+    async def reload_test_item(bridge, action):
+        prefix = bridge.directory / "native-guest-reload-seed"
+        request = uuid.uuid4().hex
+        runtime.write_text(prefix.with_name(prefix.name + "-command.tsv"), f"{request}\t{action}", newline="")
+        answer = prefix.with_name(prefix.name + "-reply.tsv")
+        async with asyncio.timeout(6):
+            while True:
+                try:
+                    row = answer.read_text(encoding="utf-8").strip().split("\t", 2)
+                except (FileNotFoundError, PermissionError):
+                    row = ()
+                if len(row) == 3 and row[0] == request:
+                    assert row[1] == "ok", row[2]
+                    return row[2]
+                await asyncio.sleep(.025)
+
+    async def project_reload(bridge, frame, label, pawn):
+        progress["step"] = "reload_" + label
+        area = frame["map"]
+        seed = await reload_test_item(bridge, "seed")
+        assert re.fullmatch(r"[a-fA-F0-9]{32}", seed), seed
+        try:
+            try:
+                await bridge.command(RELOAD_FIXTURE, pawn + "_other", timeout=2)
+            except RuntimeError as error:
+                assert "native_guest_reload_fixture_scope_unavailable" in str(error), error
+            else:
+                raise AssertionError("The stock reload fixture accepted a different local pawn")
+
+            receipt = await bridge.command(RELOAD_FIXTURE, pawn, timeout=2)
+            status, intent = receipt["native_guest_reload_fixture"], receipt["native_guest_reload_intent"]
+            assert receipt["ack"]["message"] == "stock guest reload input verified"
+            assert (status["map"], status["pawn"], status["stock_wrappers"]) == (area, pawn, 2), status
+            assert status["sequence"] == intent["sequence"] and intent["guid"].casefold() == seed.casefold(), receipt
+            assert (intent["map"], intent["pawn"], intent["barrel"]) == (area, pawn, "primary"), intent
+
+            queued = bridge.take_guest_reload_input(area, pawn)
+            assert queued is not None and type(queued["captured_ms"]) is int and queued["captured_ms"] > 0, queued
+            assert {key: queued[key] for key in intent} == intent, queued
+            assert bridge.take_guest_reload_input(area, pawn) is None
+        finally:
+            await reload_test_item(bridge, "clear")
+        after = await bridge.wait_for(lambda game: game.get("sequence", 0) > receipt["sequence"]
+                                      and "native_guest_reload_intent" not in game, timeout=2)
+        assert after["pawns"]["local"]["name"] == pawn
+        return {"wrappers": status["stock_wrappers"], "intent": queued, "cleared_on_holster": True}
+
     async def visit(client, scope, label, *, renew=False):
         progress["step"] = "joining_" + label
         try:
@@ -204,6 +252,7 @@ async def verify(title, progress):
         for check, verify, args in (
             ("clock", project_clock, (client.bridge, frame, scope, client.zone_epoch, local, label)),
             ("health", project_health, (client, scope, label, OBSERVATORY, local)),
+            ("reload", project_reload, (client.bridge, frame, label, local)),
         ):
             try:
                 proof[check] = await verify(*args)
@@ -216,6 +265,7 @@ async def verify(title, progress):
         assert frame["native_resident_guest_status"] is True, frame
         assert native_guest_clock.KEY not in frame, frame
         assert "native_client_damage" not in frame, frame
+        assert "native_guest_reload_intent" not in frame, frame
         return frame["sequence"]
 
     evidence, commands = {}, []

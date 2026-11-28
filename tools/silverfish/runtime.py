@@ -4261,7 +4261,7 @@ class Bridge:
     @staticmethod
     def _local_resident_lifecycle_reply(raw: str, fields: tuple[str, ...]) -> dict:
         action = fields[1]
-        owner = "host" if action.startswith("native-resident-host-") else "guest"
+        owner = "host" if action.startswith(("native-resident-host-", "native-host-save-capture")) else "guest"
         base = f"native-resident-{owner}"
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
@@ -4354,7 +4354,10 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
-            if action in _NATIVE_RESIDENT_ACTIONS:
+            if (action in _NATIVE_RESIDENT_ACTIONS or action in {"native-host-save-capture", "native-host-save-capture-typed"}
+                    and raw.startswith("native-resident-host-reply\t")):
+                return self._local_resident_lifecycle_reply(raw, fields)
+            if action == "native-guest-reload-input-fixture" and raw.startswith("native-resident-guest-reply\t"):
                 return self._local_resident_lifecycle_reply(raw, fields)
             if action in (native_crate_outcome.LOCAL_ROLL, native_crate_outcome.ADOPT):
                 return _parse_crate_outcome(raw, fields)

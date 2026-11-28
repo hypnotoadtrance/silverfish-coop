@@ -1036,7 +1036,7 @@ namespace
             bone_pile->GetPropertyValueInContainer(settings), lose_slot->GetPropertyValueInContainer(settings)};
     }
 
-    enum class CaptureOwner { native_resume, ordinary_host };
+    enum class CaptureOwner { native_resume, ordinary_host, resident_host };
 
     std::shared_ptr<const Route> capture_route(std::string_view id, U::UObject* instance, U::UObject* save,
         CaptureOwner owner)
@@ -1044,10 +1044,10 @@ namespace
         std::scoped_lock lock{lifecycle};
         if (!selected || selected->id != id || !installed || guest || creating_guest || guest_restored) return nullptr;
         if (creator_save)
-            return owner == CaptureOwner::ordinary_host && creator_save->host_adopted &&
+            return owner != CaptureOwner::native_resume && creator_save->host_adopted &&
                 creator_save->owns(selected, instance, save) ? selected : nullptr;
         if (!host_resume) return owner == CaptureOwner::ordinary_host ? selected : nullptr;
-        const auto resume_owner = owner == CaptureOwner::ordinary_host ? HostResumeOwner::ordinary_host : HostResumeOwner::private_proof;
+        const auto resume_owner = owner == CaptureOwner::native_resume ? HostResumeOwner::private_proof : HostResumeOwner::ordinary_host;
         return host_resume->owner == resume_owner && host_resume->owns(selected, instance, save) ? selected : nullptr;
     }
 
@@ -1913,7 +1913,8 @@ std::optional<scope::HostPreparation> scope::observe_ordinary_host_resume(U::UWo
 }
 
 static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject* controller, U::AActor* expected_pawn,
-    std::string_view id, std::string_view generation, std::string_view expected_map, CaptureOwner owner, bool typed_inventory)
+    std::string_view id, std::string_view generation, std::string_view expected_map, CaptureOwner owner, bool typed_inventory,
+    const U::UObject* expected_save = nullptr)
 {
     if (!U::IsInGameThreadRaw() || !scope_id(id) || !generation_slot(generation) ||
         !silverfish::world_path::package(expected_map) || !controller || !expected_pawn)
@@ -1924,7 +1925,8 @@ static scope::HostCaptureResult capture_generation(U::UWorld* world, U::UObject*
         return {{}, "host_save_capture_pawn"};
     auto* instance = binding->fields.instance;
     auto* stock = binding->fields.current_save();
-    if (!live(stock) || stock->GetClassPrivate() != binding->fields.save_class || binding->current_save() != stock)
+    if (!live(stock) || stock->GetClassPrivate() != binding->fields.save_class || binding->current_save() != stock ||
+        (expected_save && stock != expected_save))
         return {{}, "host_save_capture_owner"};
     const auto lease = capture_route(id, instance, stock, owner);
     if (!lease) return {{}, "host_save_capture_scope"};
@@ -2066,6 +2068,15 @@ scope::HostCaptureResult scope::capture_host_generation(U::UWorld* world, U::UOb
     std::string_view id, std::string_view generation, std::string_view expected_map)
 {
     return capture_generation(world, controller, expected_pawn, id, generation, expected_map, CaptureOwner::native_resume, true);
+}
+
+scope::HostCaptureResult scope::capture_ordinary_host_generation(U::UWorld* world, U::UObject* controller,
+    U::AActor* expected_pawn, const U::UObject* expected_save, std::string_view id, std::string_view generation,
+    std::string_view expected_map)
+{
+    if (!expected_save) return {{}, "host_save_capture_owner"};
+    return capture_generation(world, controller, expected_pawn, id, generation, expected_map, CaptureOwner::resident_host, true,
+        expected_save);
 }
 
 scope::TitleResult scope::rollback_host_resume_at_title(U::UWorld* world, std::string_view id)

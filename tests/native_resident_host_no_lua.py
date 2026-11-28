@@ -1,13 +1,16 @@
-"""Exercise ordinary stock host resume and return with the co-op Lua module disabled."""
+"""Exercise ordinary stock host resume, checkpoint, and return with co-op Lua disabled."""
 
 import asyncio
 from hashlib import sha256
 import os
 import re
 import socket
+import time
 import uuid
 
-from tools.silverfish import native_guest_clock, native_host_save, native_title_entry, runtime, udp_ownership
+from tools.silverfish import link, native_guest_clock, native_host_save, native_title_entry, runtime, service, udp_ownership
+from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.control import Control
 from tools.silverfish.embedded_engine import EmbeddedEngine, _current_startup, assert_private_saved_tree
 from tools.silverfish.title_handoff import _isolated_stock_title
 from tools.silverfish.travel import OBSERVATORY
@@ -50,6 +53,13 @@ def workspace_for(title):
 
 async def verify(title, progress):
     work = workspace_for(title)
+    session_directory = work / "campaigns" / "native-host-proof"
+    with (CampaignStore(session_directory / "save", verify_world=service.verify_travel_checkpoint) as store,
+          Control(session_directory / "run", resident=True) as control):
+        return await exercise(title, progress, work, session_directory, store, control)
+
+
+async def exercise(title, progress, work, session_directory, store, control):
     mailbox = title.bridge.directory
     saved = title.profile / "Saved"
     save_root = saved / "SaveGames"
@@ -67,7 +77,7 @@ async def verify(title, progress):
 
     before = save_hashes()
     assert "Config.sav" in before and len(before) >= 2, "The fixture requires private copied stock saves"
-    scope = native_host_save.SaveScope(title.profile, uuid.uuid4().hex)
+    scope = native_host_save.SaveScope(title.profile, uuid.UUID(store.status()["campaign_id"]).hex)
     directory = native_host_save.directory(scope)
     directory.mkdir(parents=True, exist_ok=False)
     slot = native_host_save.slot_path(scope, GENERATION)
@@ -76,6 +86,9 @@ async def verify(title, progress):
     record = {"slot": GENERATION, "map": OBSERVATORY, "sha256": CHECKPOINT_SHA256, "size": CHECKPOINT_SIZE,
               "eather_remainder": TEST_EATHER_CARRY}
     native_host_save.verify_record(scope, record)
+    seed_world = {**store.status()["world"], "map": OBSERVATORY, native_host_save.SCOPE_FIELD: scope.id,
+                  "native_host_save": record}
+    store.checkpoint(seed_world, {})
     expected_saves = {**before, slot.relative_to(save_root).as_posix(): CHECKPOINT_SHA256}
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
@@ -84,8 +97,6 @@ async def verify(title, progress):
     assert port != STOCK_PORT and not udp_ownership.owns_udp_port(title.pid, STOCK_PORT)
     assert not udp_ownership.owns_udp_port(title.pid, port)
 
-    session_directory = work / "campaigns" / "native-host-proof"
-    session_directory.mkdir(parents=True)
     engine = EmbeddedEngine(title.pid, mailbox, saved, port, session_directory=session_directory)
     commands = []
 
@@ -107,8 +118,9 @@ async def verify(title, progress):
 
         async def record_command(action, *args, **kwargs):
             reply = await submit(action, *args, **kwargs)
-            assert action.startswith(PREFIX), action
-            commands.append({"action": action.removeprefix(PREFIX), "scope": reply["save_scope"],
+            kind = "capture" if action == "native-host-save-capture" else action.removeprefix(PREFIX)
+            assert kind != action, action
+            commands.append({"action": kind, "scope": reply["save_scope"],
                              "sequence": reply["sequence"], "message": reply["ack"]["message"]})
             return reply
 
@@ -163,6 +175,37 @@ async def verify(title, progress):
             scene_frame["native_reputation"])
         assert save_hashes() == expected_saves
 
+        progress["step"] = "checkpointing"
+        try:
+            await engine.bridge.command("native-host-save-capture", GENERATION, timeout=5)
+        except RuntimeError as error:
+            assert str(error) == "host_save_capture_exists", error
+        else:
+            raise AssertionError("The native host overwrote the restored generation")
+        assert save_hashes() == expected_saves
+
+        host = service.Host(store, control, service.staged_build(work), link.make_server_identity(),
+                            "127.0.0.1", port, False, None, native_backend=None, native_events=False,
+                            native_guest=False, native_zones=True, native_profile=scope)
+        host.last_game, host.last_seen = scene_frame, time.monotonic()
+        original_revision = store.revision
+        revision = await host.checkpoint_native(engine.bridge)
+        durable = CampaignStore.read_existing(session_directory / "save",
+                                              verify_world=service.verify_travel_checkpoint)
+        captured = durable["world"]["native_host_save"]
+        capture_reply = host.last_game["native_host_save"]
+        assert revision == original_revision + 1 == durable["revision"], durable
+        assert captured["slot"] != GENERATION and captured["map"] == OBSERVATORY
+        assert captured["eather_remainder"] == TEST_EATHER_CARRY
+        assert (capture_reply["state"], capture_reply["slot"], capture_reply["seed"], capture_reply["pawn"]) == (
+            "captured", captured["slot"], CHECKPOINT_SEED, pawn["name"]), capture_reply
+        assert capture_reply["backpack_count"] == restored["backpack_count"], capture_reply
+        assert capture_reply["equipment_count"] == restored["equipment_count"], capture_reply
+        native_host_save.verify_record(scope, captured)
+        capture_file = native_host_save.slot_path(scope, captured["slot"])
+        expected_saves[capture_file.relative_to(save_root).as_posix()] = captured["sha256"]
+        assert save_hashes() == expected_saves
+
         progress["step"] = "returning"
         ready = await engine.release()
         returned = isolated(ready, None)
@@ -172,8 +215,24 @@ async def verify(title, progress):
             while udp_ownership.owns_udp_port(title.pid, port):
                 await asyncio.sleep(.025)
 
-        assert [command["action"] for command in commands] == ["select", "resume", "return", "release"], commands
-        assert [command["scope"] for command in commands] == [scope.id, scope.id, scope.id, None], commands
+        assert [command["action"] for command in commands] == ["select", "resume", "capture", "return", "release"], commands
+        assert [command["scope"] for command in commands] == [scope.id, scope.id, scope.id, scope.id, None], commands
+
+        progress["step"] = "resuming_checkpoint"
+        engine = EmbeddedEngine(title.pid, mailbox, saved, port, session_directory=session_directory)
+        await engine.observe_title()
+        engine.attach_local_bridge()
+        await engine.select_save_scope(scope)
+        resumed = await engine.resume_stock_host(scope, captured)
+        assert resumed["sequence"] > returned and resumed["native_host_save"]["slot"] == captured["slot"], resumed
+        assert resumed["native_host_save"]["seed"] == CHECKPOINT_SEED, resumed
+        udp_ownership.verify_loopback_socket(title.pid, port)
+        final = isolated(await engine.release(), None)
+        assert final > resumed["sequence"]
+        async with asyncio.timeout(6):
+            while udp_ownership.owns_udp_port(title.pid, port):
+                await asyncio.sleep(.025)
+
         assert_private_saved_tree(title.profile)
         assert save_hashes() == expected_saves and runtime._file_sha256(source) == CHECKPOINT_SHA256
         absent = ("status.tsv", "status.tsv.tmp", "command.tsv", "command-reply.tsv", "title-handoff-session.tsv")
@@ -184,7 +243,8 @@ async def verify(title, progress):
 
     return {"verified": True, "pid": title.pid, "ordinary_attachment": True, "commands": commands,
             "scope": scope.id, "initial_sequence": initial, "host_sequence": hosted["sequence"],
-            "solo_title_sequence": returned, "host_save": restored, "source_sha256": CHECKPOINT_SHA256,
+            "solo_title_sequence": final, "host_save": restored, "source_sha256": CHECKPOINT_SHA256,
+            "checkpoint_revision": revision, "captured_checkpoint": captured, "same_process_resume": resumed["sequence"],
             "host_scene_sequence": scene_frame["sequence"], "host_scene": {key: scene_frame[key] for key in sorted(SCENE_KEYS)},
             "solo_title_scene_absent": True,
             "loopback_port": port, "private_listener_closed": True, "copied_saves_unchanged": True}
