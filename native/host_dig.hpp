@@ -2,10 +2,13 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; }
+namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_host_dig
 {
@@ -19,6 +22,25 @@ namespace silverfish::native_host_dig
         std::array<double, 3> point{}, normal{};
         std::string material;
     };
+
+    struct ResidentDig
+    {
+        std::uint64_t sequence{};
+        std::string guid;
+        GuestContact contact;
+    };
+
+    struct DigResult
+    {
+        bool accepted{};
+        std::string_view status;
+    };
+
+    std::optional<ResidentDig> observe_resident_dig(const session_observation::Snapshot&, RC::Unreal::UObject* save);
+    void consume_resident_dig(std::uint64_t sequence);
+    void retire_resident_dig();
+    DigResult apply_resident_dig(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view guid,
+        const GuestContact& contact);
 
     GuestContactState read_guest_contact(RC::Unreal::UObject* pawn, std::uint64_t sequence, GuestContact& result);
     bool present_guest_input(RC::Unreal::UObject* pawn, RC::Unreal::UObject* spade, std::uint64_t sequence);

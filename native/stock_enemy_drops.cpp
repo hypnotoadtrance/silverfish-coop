@@ -1,19 +1,26 @@
 #include "stock_enemy_drops.hpp"
+#include "content_paths.hpp"
 #include "enemy_loot.hpp"
+#include "guest_drop_projection.hpp"
 #include "guest_consumable.hpp"
 #include "host_dig.hpp"
 #include "interaction_input.hpp"
+#include "loot_escrow.hpp"
 #include "shared_loot.hpp"
+#include "stock_cash.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,12 +80,15 @@ namespace
         bool overflow{};
     };
 
+    enum class OrdinaryState { untracked, candidate };
+
     struct Drop
     {
         U::FWeakObjectPtr actor;
         std::uint64_t sequence{}, roll{};
         std::string npc, killer, actor_name, class_path;
         bool physics_prop{};
+        OrdinaryState ordinary{OrdinaryState::untracked};
     };
 
     Observation observing;
@@ -97,6 +107,14 @@ namespace
     } bolt_observing, mail_contents;
     U::FWeakObjectPtr reported_world;
     std::deque<Drop> recent;
+    struct OrdinaryScope
+    {
+        struct Actor { U::FWeakObjectPtr object; std::string name; };
+        struct Pending { std::uint64_t sequence; std::string body; };
+        U::FWeakObjectPtr world, pawn, save;
+        std::unordered_map<U::UObject*, Actor> actors;
+        std::optional<Pending> pending;
+    } ordinary;
     std::uint64_t sequence{}, roll{};
     std::atomic<bool> installed{};
     std::array<H::GlobalCallbackId, 3> hooks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
@@ -251,11 +269,12 @@ namespace
         return true;
     }
 
-    void record_drop(U::UObject* actor, const std::string& source, const std::string& killer, bool physics_prop = false)
+    void record_drop(U::UObject* actor, const std::string& source, const std::string& killer,
+                     bool physics_prop = false, OrdinaryState native = OrdinaryState::untracked)
     {
         if (recent.size() == max_recent_drops) recent.pop_front();
         recent.push_back({actor, ++sequence, roll, source, killer, RC::to_utf8_string(actor->GetFullName()),
-            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()), physics_prop});
+            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()), physics_prop, native});
     }
 
     U::UObject* finished_stock_spawn(U::FFrame& frame)
@@ -556,7 +575,8 @@ namespace
         for (const auto& item : finished.items)
         {
             auto* actor = item.Get();
-            if (item_in_world(actor, world)) record_drop(actor, source, finished.killer);
+            if (item_in_world(actor, world))
+                record_drop(actor, source, finished.killer, false, OrdinaryState::candidate);
         }
     }
 
@@ -600,6 +620,103 @@ namespace
 
 namespace silverfish::stock_enemy_drops
 {
+    std::optional<OrdinaryDrop> observe_ordinary_drop(U::UWorld* world, U::UObject* pawn, U::UObject* canonical)
+    {
+        if (!available() || !live(pawn) || !live(canonical)) return {};
+        auto* instance = listen_instance(world);
+        if (object(instance, STR("As Player FP")) != pawn || object(instance, STR("SaveSlot_Ref")) != canonical ||
+            object(pawn, STR("Save")) != canonical) return {};
+        if (ordinary.world.Get() != world || ordinary.pawn.Get() != pawn || ordinary.save.Get() != canonical)
+        {
+            ordinary = {};
+            ordinary.world = world;
+            ordinary.pawn = pawn;
+            ordinary.save = canonical;
+        }
+        if (ordinary.pending) return OrdinaryDrop{ordinary.pending->sequence, ordinary.pending->body};
+        if (reported_world.Get() != world) return {};
+        auto found = std::ranges::find_if(recent, [](const auto& row) { return row.ordinary == OrdinaryState::candidate; });
+        if (found == recent.end()) return {};
+        auto& drop = *found;
+        drop.ordinary = OrdinaryState::untracked;
+        auto* actor = drop.actor.Get();
+        auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
+        auto* stacks = field<U::FBoolProperty>(actor, STR("Stacks"));
+        if (!item_in_world(actor, world) ||
+            !native_guest_drop_projection::qualifies_resident_original(static_cast<U::AActor*>(actor), world) ||
+            !mode || mode->GetPropertyValueInContainer(actor) != 0 ||
+            !stacks ||
+            stock_cash::is_family(actor->GetClassPrivate())) return {};
+        const std::string_view class_path{drop.class_path};
+        if (!content_paths::item_class(class_path)) return {};
+        const auto object_class = class_path.substr(class_path.find('.') + 1);
+        const auto prefix = std::format("{} {}:PersistentLevel.{}_", object_class,
+            RC::to_utf8_string(world->GetPathName()), object_class);
+        const std::string_view name{drop.actor_name};
+        if (!name.starts_with(prefix)) return {};
+        const auto instance_number = name.substr(prefix.size());
+        if (instance_number.empty() || instance_number.size() > 10 ||
+            !std::ranges::all_of(instance_number, [](char digit) { return digit >= '0' && digit <= '9'; })) return {};
+        const bool stackable = stacks->GetPropertyValueInContainer(actor);
+        std::erase_if(ordinary.actors, [](const auto& entry) { return !live(entry.second.object.Get()); });
+        if (ordinary.actors.size() >= max_recent_drops || ordinary.actors.contains(actor)) return {};
+        const auto captured_sequence = drop.sequence;
+        const auto actor_ref = drop.actor;
+        const auto actor_name = drop.actor_name;
+        const auto item_class = drop.class_path;
+        const auto row = loot_escrow::export_stock_actor_drop(pawn, canonical, actor);
+        if (!row || actor_ref.Get() != actor || row->actor_name != actor_name || row->row.class_path != item_class ||
+            ordinary.world.Get() != world || ordinary.pawn.Get() != pawn || ordinary.save.Get() != canonical)
+            return {};
+        const int count = stackable ? row->ammo : 1;
+        if (count < 1 || count > 200) return {};
+        constexpr std::array limits{1e7, 1e7, 1e7, 360., 360., 360., 100., 100., 100.};
+        for (std::size_t axis = 0; axis < row->transform.size(); ++axis)
+            if (!std::isfinite(row->transform[axis]) || std::abs(row->transform[axis]) > limits[axis] ||
+                (axis >= 6 && row->transform[axis] == 0)) return {};
+        auto body = std::format("{}\t{}\t{}\t{}\t{}", row->actor_name, row->row.guid, row->row.class_path, count, row->ammo);
+        for (const auto value : row->transform) body.append(std::format("\t{:.17g}", value));
+        body.append("\t").append(row->row.text);
+        ordinary.actors.emplace(actor, OrdinaryScope::Actor{actor, row->actor_name});
+        ordinary.pending = OrdinaryScope::Pending{captured_sequence, std::move(body)};
+        return OrdinaryDrop{ordinary.pending->sequence, ordinary.pending->body};
+    }
+
+    void consume_ordinary_drop(std::uint64_t sequence)
+    {
+        if (available() && ordinary.pending && ordinary.pending->sequence == sequence)
+            ordinary.pending.reset();
+    }
+
+    U::UObject* ordinary_drop_actor(U::UWorld* world, U::UObject* pawn, std::string_view name)
+    {
+        if (!available() || !world || !pawn || ordinary.world.Get() != world || ordinary.pawn.Get() != pawn) return nullptr;
+        const auto found = std::ranges::find_if(ordinary.actors, [&](const auto& entry) { return entry.second.name == name; });
+        return found != ordinary.actors.end() && found->second.object.Get() == found->first && live(found->first)
+            ? found->first : nullptr;
+    }
+
+    bool release_ordinary_drop(U::UWorld* world, U::UObject* pawn, std::string_view name)
+    {
+        if (!available() || !world || !pawn || ordinary.world.Get() != world || ordinary.pawn.Get() != pawn) return false;
+        std::erase_if(ordinary.actors, [&](const auto& entry) { return entry.second.name == name; });
+        return true;
+    }
+
+    bool has_ordinary_drops() { return available() && ordinary.world.Get() && (!ordinary.actors.empty() || !recent.empty()); }
+
+    bool waiting_for_ordinary_adoption(U::UObject* actor)
+    {
+        if (!has_ordinary_drops() || !actor) return false;
+        if (const auto found = ordinary.actors.find(actor); found != ordinary.actors.end())
+            return found->second.object.Get() == actor;
+        return ordinary.world.Get() == reported_world.Get() && std::ranges::any_of(recent, [actor](const auto& row) {
+            return row.ordinary == OrdinaryState::candidate && row.actor.Get() == actor;
+        });
+    }
+
+    void clear_ordinary_drops() { ordinary = {}; }
+
     bool track_observer_reward(U::UObject* observer, U::UObject* reward)
     {
         const auto* type = live(observer) ? observer->GetClassPrivate() : nullptr;
@@ -649,6 +766,7 @@ namespace silverfish::stock_enemy_drops
         observing = {};
         dig_fixture = {};
         recent.clear();
+        clear_ordinary_drops();
         reported_world = U::FWeakObjectPtr{};
         buried = {};
         mail_contents = {};

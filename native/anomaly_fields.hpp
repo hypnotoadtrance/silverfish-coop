@@ -14,6 +14,11 @@ namespace silverfish::native_anomaly_fields
     void maintain_ordinary_breakables(RC::Unreal::UWorld* world);
     void clear_ordinary_breakables();
 
+    std::optional<std::string_view> ordinary_acid_roster(RC::Unreal::UWorld* world);
+    bool apply_ordinary_acid(RC::Unreal::UWorld* world, std::string_view roster);
+    void maintain_ordinary_acid(RC::Unreal::UWorld* world);
+    void clear_ordinary_acid();
+
     void install_hooks();
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);

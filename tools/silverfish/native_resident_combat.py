@@ -4,7 +4,7 @@ from collections import OrderedDict
 import re
 import time
 
-from . import native_guest_inventory, native_guest_melee, native_inventory, native_inventory_layout, party
+from . import native_guest_inventory, native_guest_melee, native_host_dig_live, native_inventory, native_inventory_layout, party
 from .content_paths import actor_source_map, named_actor
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .native_gold import valid_guid
@@ -13,14 +13,15 @@ from .native_gold import valid_guid
 SHOT = "native-resident-weapon-shot"
 CONTACT = "native-resident-weapon-contact"
 MELEE = "native-resident-melee-contact"
-ACTIONS = (SHOT, CONTACT, MELEE)
+DIG = "native-resident-dig-contact"
+ACTIONS = (SHOT, CONTACT, MELEE, DIG)
 INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
 MAX_BODY = 640
 MAX_MELEE_BODY = 768
 _MAX_RECEIPTS = 64
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
-_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|native_melee_|reported_contact_|mutation_unverified_)[a-z0-9_]{1,88}")
+_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
 class ShotInput(native_inventory_layout.PersonalInput):
@@ -47,7 +48,13 @@ class MeleeContactInput(native_inventory_layout.PersonalInput):
         return super().verifies(proof, character, operation) and proof.get("effect") in ("hit", "defeated")
 
 
-_REPORT = {SHOT: ShotInput, CONTACT: ContactInput, MELEE: MeleeContactInput}
+class DigInput(native_inventory_layout.PersonalInput):
+    action = DIG
+    result_key = "native_resident_dig_contact"
+    body_key = "contact"
+
+
+_REPORT = {SHOT: ShotInput, CONTACT: ContactInput, MELEE: MeleeContactInput, DIG: DigInput}
 
 
 def parse_body(action: str, body: str, sequence: int) -> tuple:
@@ -59,6 +66,12 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         if not valid_guid(guid) or not native_guest_melee.contact_payload(contact):
             raise ValueError("Invalid native stock melee contact")
         return guid, contact
+    if action == DIG:
+        guid, _, contact = body.partition("|")
+        ground = native_host_dig_live.ground_contact(contact)
+        if not valid_guid(guid) or ground is None:
+            raise ValueError("Invalid native stock shovel contact")
+        return guid, *ground
     parts = body.split("|")
     if action == SHOT:
         guid, before, after = parts
@@ -79,7 +92,7 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
     return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion))
 
 
-def parse_input(record: bytes) -> ShotInput | ContactInput | None:
+def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:
     for action, prefix in zip(ACTIONS, INPUTS, strict=True):
         if fields := native_inventory_layout.scoped_input(record, prefix):
             try:
@@ -116,6 +129,7 @@ class HostCombat:
     def __init__(self):
         self.completed = {}
         self.melee_completed = {}
+        self.dig_completed = {}
         self.quarantined = {}
 
     async def apply(self, host, bridge, guest_id, character, operation, target, action):
@@ -138,10 +152,11 @@ class HostCombat:
         if action == CONTACT and actor_source_map(report[2]) != visit.area:
             raise party.RuleError("native_weapon_contact_target_scope")
         player = host.party["players"].get(character)
-        if player is None or character in host.party["pending_spawns"]:
+        if (player is None or character in host.party["pending_spawns"]
+                or action == DIG and player.get("downed") is not False):
             raise party.RuleError("native_weapon_shot_player_unavailable")
 
-        history = self.melee_completed if action == MELEE else self.completed
+        history = {MELEE: self.melee_completed, DIG: self.dig_completed}.get(action, self.completed)
         recorded_visit, receipts = history.get(character, (None, None))
         if recorded_visit != visit:
             receipts = OrderedDict()
@@ -192,10 +207,11 @@ class HostCombat:
         receipts[sequence] = ((action, operation, body), result)
         if len(receipts) > _MAX_RECEIPTS:
             receipts.popitem(last=False)
-        for departed in (self.completed.keys() | self.melee_completed.keys() | self.quarantined.keys()) - host.guest_lease_ids().keys():
-            self.completed.pop(departed, None)
-            self.melee_completed.pop(departed, None)
-            self.quarantined.pop(departed, None)
+        histories = (self.completed, self.melee_completed, self.dig_completed, self.quarantined)
+        active = host.guest_lease_ids()
+        for candidates in histories:
+            for departed in candidates.keys() - active.keys():
+                candidates.pop(departed, None)
         return result
 
     def quarantine(self, host, visit, operation, reason):

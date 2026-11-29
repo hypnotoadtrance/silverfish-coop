@@ -13,13 +13,20 @@ namespace RC::LuaMadeSimple
     class Lua;
 }
 
-namespace RC::Unreal { class AActor; class UObject; class UWorld; }
+namespace RC::Unreal { class AActor; class UClass; class UObject; class UWorld; struct FTransform; }
 namespace silverfish::native_interaction_input { struct ResidentPress; }
 
 namespace silverfish::native_actor_pose
 {
     bool set_location_rotation(RC::Unreal::AActor* actor, const std::array<double, 3>& position,
                                const std::array<double, 3>& rotation);
+}
+
+namespace silverfish::native_actor_spawn
+{
+    using Initialize = bool(*)(RC::Unreal::AActor*, const void*);
+    RC::Unreal::AActor* stock_deferred(RC::Unreal::UWorld*, RC::Unreal::UClass*, const RC::Unreal::FTransform&,
+        Initialize, const void* context);
 }
 
 namespace silverfish::native_guest_drop_projection
@@ -77,6 +84,7 @@ namespace silverfish::native_guest_drop_projection
     bool consume_resident_nearby_pickup(const ResidentSeat& seat, std::uint64_t sequence);
     bool retire_resident_item(const ResidentSeat& seat, std::string_view epoch, std::string_view id);
     void clear_resident_scope();
+    bool qualifies_resident_original(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
 
     void install_hooks();
     void uninstall_hooks();

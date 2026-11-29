@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UObject; }
+namespace RC::Unreal { class UObject; class UWorld; }
 namespace silverfish::shared_loot { struct EscrowOwner; }
 
 namespace silverfish::stock_enemy_drops
@@ -14,4 +16,14 @@ namespace silverfish::stock_enemy_drops
     bool track_observer_reward(RC::Unreal::UObject* observer, RC::Unreal::UObject* reward);
     bool verify_live_drop(std::uintptr_t host, std::uintptr_t actor, std::uint64_t sequence,
                           shared_loot::EscrowOwner& context, RC::Unreal::UObject*& drop);
+    struct OrdinaryDrop { std::uint64_t sequence; std::string_view body; };
+    std::optional<OrdinaryDrop> observe_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* canonical);
+    void consume_ordinary_drop(std::uint64_t sequence);
+    RC::Unreal::UObject* ordinary_drop_actor(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        std::string_view name);
+    bool release_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, std::string_view name);
+    bool has_ordinary_drops();
+    bool waiting_for_ordinary_adoption(RC::Unreal::UObject*);
+    void clear_ordinary_drops();
 }

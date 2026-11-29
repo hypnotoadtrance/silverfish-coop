@@ -29,6 +29,14 @@ COLUMNS = [ACTOR, GUID, AMMO, "9", "9", "100", "20", "50", "0", "30", "0", "1", 
 
 
 class DropProtocolTests(unittest.TestCase):
+    def test_enemy_births_only_marshal_from_the_current_host_seat(self):
+        line = drops.ENEMY_INPUT + "\t".join([SCOPE, OBSERVATORY, HOST, "12", *COLUMNS]).encode()
+        self.assertEqual(drops.parse_host_input(line, OBSERVATORY, EPOCH),
+                         (drops.ENEMY_REPORT, SCOPE, HOST, 12, drops.encode_report(EPOCH, COLUMNS, OBSERVATORY)))
+        self.assertIsNone(drops.parse_input(line, OBSERVATORY))
+        self.assertIsNone(drops.parse_host_input(line.replace(HOST.encode(), b"None"), OBSERVATORY, EPOCH))
+        self.assertNotIn(drops.ENEMY_REPORT, drops.ACTIONS)
+
     def test_exact_stock_body_and_bounded_motion(self):
         line = b"\t".join(value.encode() for value in [
             drops.INPUT[:-1].decode(), SESSION, EPOCH, SCOPE, OBSERVATORY, GUEST, "12", *COLUMNS,
@@ -145,3 +153,46 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.scope.move(self.host, CHARACTER, EPOCH, identity, 3, False, POSE))
         self.assertFalse(self.scope.move(self.host, CHARACTER, EPOCH, identity, 2, True, POSE))
         self.assertFalse(self.scope.view(self.host, "host")[OPERATION]["moving"])
+
+    async def test_enemy_drop_uses_exact_escrow_and_guest_claim_survives_a_repeated_request(self):
+        with self.assertRaisesRegex(party.RuleError, "native_drop_scope_unavailable"):
+            await self.scope.perform(self.host, self.bridge, CHARACTER, drops.ENEMY_REPORT, self.report, OPERATION)
+        await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, self.report, OPERATION)
+        self.bridge.command.assert_awaited_once_with(
+            drops.COMMAND, "adopt", "host", HOST, OPERATION, f"SFCoop_{OPERATION}", GUID, "9", "9", AMMO, TYPED,
+            timeout=2, update_status=False,
+        )
+        row = self.host.party[records.STATE][OPERATION]
+        self.assertTrue(row["enemy"])
+        self.assertTrue(row["escrow"]["pending"])
+        self.assertEqual(self.scope.view(self.host, "host")[OPERATION]["local_actor"], ACTOR)
+        self.assertNotIn("local_actor", self.scope.view(self.host, CHARACTER)[OPERATION])
+        self.assertIn(OPERATION, drops.HostDrops().view(self.host, CHARACTER))
+        self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [row["escrow"]])
+
+        self.bridge.command.return_value = {"map": OBSERVATORY, "status": "claimed",
+                                           native_inventory_grant.PICKUP: {"guid": GUID, "text": TYPED}}
+        target = f"{EPOCH}@{OPERATION}"
+        reply = await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM), reply)
+        with self.assertRaisesRegex(party.RuleError, "native_drop_unavailable"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, SECOND_CLAIM)
+        self.host.queue_guest_save.assert_called_once_with(CHARACTER, GUEST)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.scope.view(self.host, "host"), {})
+        self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])
+
+    async def test_enemy_and_player_drops_have_separate_active_capacity(self):
+        def report(index):
+            columns = COLUMNS.copy()
+            columns[0] = f"Ammo_Pistol_BP_C {LEVEL}.Ammo_Pistol_BP_C_{index}"
+            columns[1] = f"{index:032X}"
+            return drops.encode_report(EPOCH, columns, OBSERVATORY)
+
+        for index in range(1, records.MAX_ACTIVE + 1):
+            await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, report(index), f"{index:032x}")
+        index = records.MAX_ACTIVE + 1
+        with self.assertRaisesRegex(drops.DropRefused, "native_drop_capacity_or_identity"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, report(index), f"{index:032x}")
+        await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, report(index), f"{index:032x}")
+        self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), index)

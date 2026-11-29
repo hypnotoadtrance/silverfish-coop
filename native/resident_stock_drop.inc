@@ -258,7 +258,8 @@
 
     void resident_drop_guard(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, const void* args)
     {
-        if (resident_drop.actors.empty() || !function || iteration.OriginalFunctionCallPrevented()) return;
+        if ((resident_drop.actors.empty() && !silverfish::stock_enemy_drops::has_ordinary_drops()) ||
+            !function || iteration.OriginalFunctionCallPrevented()) return;
         const auto name = function->GetFName();
         static const Unreal::FName interact{STR("SendInteractionToActor")};
         static const Unreal::FName store{STR("PutInInventory")};

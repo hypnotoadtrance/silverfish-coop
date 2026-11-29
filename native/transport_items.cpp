@@ -1,4 +1,5 @@
 #include "transport_items.hpp"
+#include "stock_enemy_drops.hpp"
 #include "authored_pickup.hpp"
 #include "interaction_input.hpp"
 #include "drop_item_class.hpp"
@@ -5532,6 +5533,9 @@ Unreal::UObject* silverfish::native_transport::find_resident_dropped_actor(Unrea
 bool silverfish::native_transport::release_resident_dropped_actor(Unreal::UWorld* world,
     Unreal::UObject* pawn, std::string_view full_name)
 {
+    if (auto* actor = stock_enemy_drops::ordinary_drop_actor(world, pawn, full_name))
+        return !native_guest_drop_projection::owns_actor(actor) &&
+            stock_enemy_drops::release_ordinary_drop(world, pawn, full_name);
     if (!Unreal::IsInGameThreadRaw() || resident_drop.world.Get() != world || resident_drop.pawn.Get() != pawn ||
         !resident_drop_current()) return false;
     const auto found = std::ranges::find_if(resident_drop.actors, [&](const auto& entry) {
@@ -5545,10 +5549,11 @@ bool silverfish::native_transport::release_resident_dropped_actor(Unreal::UWorld
 
 bool silverfish::native_transport::resident_drop_waiting_for_adoption(Unreal::UObject* actor)
 {
-    if (!actor || !Unreal::IsInGameThreadRaw() || resident_drop.actors.empty()) return false;
+    if (!actor || !Unreal::IsInGameThreadRaw()) return false;
     const auto found = resident_drop.actors.find(actor);
-    return found != resident_drop.actors.end() && found->second.actor.Get() == actor &&
-        !native_guest_drop_projection::owns_actor(actor) && resident_drop_current();
+    const bool own_drop = found != resident_drop.actors.end() && found->second.actor.Get() == actor && resident_drop_current();
+    return (own_drop || stock_enemy_drops::waiting_for_ordinary_adoption(actor)) &&
+        !native_guest_drop_projection::owns_actor(actor);
 }
 
 bool silverfish::native_transport::configure_resident_transport(const session_observation::Snapshot& snapshot,

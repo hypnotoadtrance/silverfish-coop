@@ -20,6 +20,8 @@ CANISTERS = "native_explosive_canisters"
 FIXED_EXPLOSIVES = "native_fixed_explosives"
 ACID_POOLS = "native_acid_pools"
 ACID_POOL_VIEW = "native_acid_pool_view"
+RESIDENT_ACID = "native-resident-acid-pools-project"
+MAX_ACID_ROSTER_BYTES = 16 * 1024
 FIXED_CUES = ("powerbox", "fixedtank", "fixedfire")
 OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue", "observerpurple", "observergold")
 OTHER_PROP_BREAKS = ("ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips", "woodsplinters")
@@ -72,10 +74,44 @@ def valid_acid_pools(states):
     return True
 
 
+def acid_resident_reply(raw, fields):
+    row = raw.removesuffix("\n").split("\t") if raw.endswith("\n") and "\n" not in raw[:-1] else []
+    if len(row) != 6 or row[:5] != ["native-resident-acid-pools-reply", "1", fields[0], fields[2], fields[4]]:
+        raise RuntimeError("The acid pool roster reply belongs to another visit")
+    if row[5] != "accepted":
+        raise RuntimeError("The resident acid pool roster could not be applied")
+    return {ACID_POOL_VIEW: {"map": row[3], "epoch": row[4]}}
+
+
 class AcidPoolPlayback:
     def __init__(self):
         self.applied = None
         self.retry = None
+
+    async def project_resident(self, client, frame, visit):
+        if (visit is None or visit != client.stock_interaction_scope() or not isinstance(frame, dict)
+                or time.monotonic() - client.gameplay_seen >= 3):
+            return
+        session, epoch, area, pawn = visit
+        states = frame.get("actors")
+        save_scope = client.last_game.get("save_scope")
+        if (frame.get("map"), frame.get("epoch")) != (area, epoch) or not valid_acid_pools(states) or not valid_id(save_scope):
+            return
+        fingerprint = visit, save_scope, tuple(states)
+        if self.applied == fingerprint or (self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]):
+            return
+        try:
+            updated = await client.bridge.command(RESIDENT_ACID, area, session, epoch, save_scope,
+                pawn, "|".join(states) or "-", timeout=.35, update_status=False, skip_if_busy=True)
+        except (OSError, ValueError, RuntimeError):
+            updated = {}
+        if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
+            return
+        if updated.get(ACID_POOL_VIEW) == {"map": area, "epoch": epoch}:
+            self.applied = fingerprint
+            self.retry = None
+        else:
+            self.retry = (fingerprint, time.monotonic() + .25)
 
     async def project(self, bridge, game, frame, epoch):
         area = game.get("map")

@@ -1398,9 +1398,12 @@ class Host:
                             or not self.resident_wipe.draft or destination != wipe_travel.route.destination
                             or wipe_travel.vitals.keys() != set(roles.values()) or not recheck_party):
             return {"ok": False, "error": "native_wipe_travel_unavailable"}
-        if resident_travel and not (wipe_travel or scripted or resident_dream or resident_matrix) and (authored_plan is None or authored_plan.kind != "overlap"
+        if resident_travel and not (wipe_travel or scripted or resident_dream or resident_matrix) and (authored_plan is None
                                                    or exit_crossing is None or not recheck_party):
             return {"ok": False, "error": "exit_crossing_unavailable"}
+        if resident_travel and authored_plan and authored_plan.kind == "door" and (
+                authored_plan.discovered or authored_plan not in AUTHORED_ROUTES):
+            return {"ok": False, "error": "authored_door_destination_unverified"}
         if self.resident_bags.pending:
             return {"ok": False, "error": native_resident_bags.PENDING}
         # Stardust departure settles the trigger before opening its debit and travel transaction.
@@ -1462,7 +1465,8 @@ class Host:
             if (exit_crossing is not None or wipe_travel or scripted or resident_dream or resident_matrix) and live_roles != roles:
                 return {"ok": False, "error": "travel_source_changed"}
             roles = live_roles
-            if refusal := self.travel_refusal(destination, roles, respawning=bool(wipe_travel), exit_crossing=exit_crossing):
+            regroup_crossing = None if authored_plan and authored_plan.kind == "door" else exit_crossing
+            if refusal := self.travel_refusal(destination, roles, respawning=bool(wipe_travel), exit_crossing=regroup_crossing):
                 return refusal
             guests = self.travelling_guests()
             if (resident_dream or resident_matrix or source_frame.get("native_zone_party_guard")
@@ -1567,7 +1571,8 @@ class Host:
                     except (OSError, RuntimeError, ValueError) as error:
                         if wipe_travel and str(error) == "wipe_recovery_checkpoint_changed":
                             wipe_travel.invalidate_checkpoint()
-                        if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable"}
+                        if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable",
+                                                               "authored_door_destination_unverified"}
                                                 or wipe_travel and str(error).startswith(("native_wipe_", "party_recovery_",
                                                                                         "wipe_recovery_"))
                                                 or (scripted or resident_dream) and str(error).startswith("scripted_travel_")
@@ -1818,16 +1823,19 @@ class Host:
             return {"ok": False, "error": "authored_route_unavailable"}
         if ((route.discovered and exit_crossing is None)
                 or exit_crossing is not None and not (
-                    (route.discovered or route.kind == "overlap") and self.last_game.get("native_zone_party_guard"))):
+                    (resident_travel or route.discovered or route.kind == "overlap")
+                    and self.last_game.get("native_zone_party_guard"))):
             return {"ok": False, "error": "exit_crossing_unavailable"}
         roles = self.roles()
         if resident_travel:
-            if (getattr(self, "native_checkpoint_unsafe", False) or route.kind != "overlap"
-                    or exit_crossing is None or route.destination not in self.allowed_maps
-                    or (route.discovered and (not self.expanded_zones or route.destination not in AUTHORED_MAPS | EXPANDED_MAPS))
+            if route.kind == "door" and (route.discovered or route not in AUTHORED_ROUTES):
+                return {"ok": False, "error": "authored_door_destination_unverified"}
+            if (getattr(self, "native_checkpoint_unsafe", False) or exit_crossing is None
+                    or (route.discovered and not self.expanded_zones)
+                    or (not route.discovered and route.destination not in self.allowed_maps)
                     or (not route.discovered and route not in AUTHORED_ROUTES)):
                 return {"ok": False, "error": "authored_route_unavailable"}
-        elif route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS:
+        if route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS:
             if not await native_map_preflight.register(bridge, route.destination):
                 return {"ok": False, "error": "destination_package_unavailable"}
             preflight = native_map_preflight.Preflight(route.destination, self.zone_epoch, set(roles.values()) - {"host"})
@@ -1841,7 +1849,8 @@ class Host:
             if self.stopping or self.roles() != roles or self.zone_epoch != preflight.epoch:
                 return {"ok": False, "error": "travel_source_changed"}
             self.allowed_maps |= {route.destination}
-        if refusal := self.travel_refusal(route.destination, roles, exit_crossing=exit_crossing):
+        regroup_crossing = exit_crossing if route.kind == "overlap" else None
+        if refusal := self.travel_refusal(route.destination, roles, exit_crossing=regroup_crossing):
             return refusal
         self.transitioning = True
         if resident_travel:
@@ -5179,26 +5188,29 @@ class Host:
         if not native_world_loot.resident_scope(metadata, area):
             return
 
-        for _, scope, donor, sequence, target in bridge.resident_drop_inputs(area, host_epoch=epoch):
+        for kind, scope, donor, sequence, target in bridge.resident_host_drop_births(area, epoch):
             if (scope, donor) == (save_scope, pawn):
-                operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:stock-drop:{sequence}").hex
-                self.resident_drop_inputs.append((seat, epoch, operation, target))
+                source_kind = "stock-enemy-drop" if kind == resident_drops.ENEMY_REPORT else "stock-drop"
+                operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:{source_kind}:{sequence}").hex
+                self.resident_drop_inputs.append((seat, epoch, kind, operation, target))
         for _ in range(_NATIVE_REQUESTS_PER_PASS):
             if not self.resident_drop_inputs:
                 break
-            source, visit, operation, target = self.resident_drop_inputs[0]
+            source, visit, kind, operation, target = self.resident_drop_inputs[0]
             if (source, visit) != (seat, epoch):
                 self.resident_drop_inputs.popleft()
                 continue
             try:
-                await self.resident_drops.perform(self, bridge, "host", resident_drops.REPORT, target, operation)
+                await self.resident_drops.perform(self, bridge, "host", kind, target, operation)
             except party.RuleError as error:
                 if str(error) == resident_drops.PENDING:
                     break
                 outcome = json.loads(target)
-                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                try:
                     await bridge.command(resident_drops.RELEASE, epoch, outcome["actor"], area, metadata,
                                          timeout=1, update_status=False)
+                except (OSError, RuntimeError, TimeoutError):
+                    break
                 self.control.event("native_resident_inventory_drop_refused", operation_id=operation, reason=str(error))
             self.resident_drop_inputs.popleft()
 
@@ -5951,8 +5963,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         raise ValueError("The staged host accepts one to four guests")
     if max_guests > 1 and not (native_guest and native_zones):
         raise ValueError("Multiple guests require the staged --native-guest and --native-zones scopes")
-    if expanded_zones and not (native_zones and staged_script(work, "authored_zone_maps.lua")
-                               and (not native_zone_walls or staged_script(work, "authored_wall_routes.lua"))):
+    if expanded_zones and not (native_zones and (resident_native or staged_script(work, "authored_zone_maps.lua")
+                               and (not native_zone_walls or staged_script(work, "authored_wall_routes.lua")))):
         raise ValueError("Expanded stock routes require --native-zones and the current stage")
     profile = resident_engine.profile if resident_engine is not None else directory / "game-user"
     save_directory = directory / "save"
@@ -7880,6 +7892,8 @@ class Client:
             visit = self.stock_interaction_scope()
             if placed := self.gameplay.get(native_resident_placed_pickup.FRAME):
                 await self.resident_placed_pickup_view.project(self, placed)
+            if acid := self.gameplay.get(native_anomaly_effects.ACID_POOLS):
+                await self.acid_pool_playback.project_resident(self, acid, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:
@@ -9428,8 +9442,8 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
     guest_held_fire = invite.get("native_guest_held_fire", False)
     if guest_held_fire and not staged_script(work, "native_guest_primary_input.lua", "native-guest-held-fire-intent"):
         raise ValueError("Restage the current native client for stock held fire")
-    if expanded_zones and not (native_zones and staged_script(work, "authored_zone_maps.lua")
-                               and (not native_zone_walls or staged_script(work, "authored_wall_routes.lua"))):
+    if expanded_zones and not (native_zones and (private_native or staged_script(work, "authored_zone_maps.lua")
+                               and (not native_zone_walls or staged_script(work, "authored_wall_routes.lua")))):
         raise ValueError("Restage the current mod to join the host's expanded stock routes")
     return dict(native_zones=native_zones, native_zone_walls=native_zone_walls, expanded_zones=expanded_zones,
                 guest_reload_input=guest_reload_input, guest_inventory_view=guest_inventory_view,
@@ -9443,7 +9457,7 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
 def unified_host_options(work: Path) -> dict:
     """Select qualified features for a campaign opened from the in-game title."""
     if private_native_stage(work):
-        return MENU_HOST_OPTIONS | dict(expanded_zones=False, native_shop_view=True, guest_regen=False,
+        return MENU_HOST_OPTIONS | dict(native_shop_view=True, guest_regen=False,
                                         guest_sickness=False, guest_mre=False, guest_held_fire=False)
     return MENU_HOST_OPTIONS | {
         "native_shop_view": staged_script(work, "native_shop_view.lua"),
@@ -9462,7 +9476,7 @@ def unified_title_options(work: Path, *, host_options: dict | None = None) -> di
     if host_options is None:
         host_options = unified_host_options(work)
     guest = guest_engine_options(work, {
-        "native_zones": True, "native_zone_walls": True, "expanded_zones": not private_native_stage(work),
+        "native_zones": True, "native_zone_walls": True, "expanded_zones": host_options["expanded_zones"],
         "native_guest_controls": staged_guest_controls(work),
         "native_shop_view": host_options["native_shop_view"],
         "native_guest_held_fire": host_options["guest_held_fire"],

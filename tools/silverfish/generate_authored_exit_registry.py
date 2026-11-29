@@ -50,6 +50,7 @@ ROUTE = """
         RC::StringViewType destination_package;
         RC::StringViewType entrance;
         RC::StringViewType arrival_actor;
+        RC::StringViewType arrival_entrance;
         // Door child names identify cooked exports. Match live ownership and
         // component pointers when qualifying the two ChildActor instances.
         RC::StringViewType source_child;
@@ -59,10 +60,12 @@ ROUTE = """
         constexpr Route(detail::World source, detail::World destination, Mode mode,
                         RC::StringViewType actor, RC::StringViewType entrance, RC::StringViewType arrival,
                         std::optional<std::int32_t> time_step = std::nullopt,
-                        RC::StringViewType travel_child = {}, RC::StringViewType arrival_child = {}) noexcept
+                        RC::StringViewType travel_child = {}, RC::StringViewType arrival_child = {},
+                        RC::StringViewType arrival_tag = {}) noexcept
             : source_world{source.path}, source_actor{actor}, mode{mode},
               destination_world{destination.path}, destination_package{destination.package},
-              entrance{entrance}, arrival_actor{arrival}, source_child{travel_child},
+              entrance{entrance}, arrival_actor{arrival}, arrival_entrance{arrival_tag.empty() ? entrance : arrival_tag},
+              source_child{travel_child},
               arrival_child{arrival_child}, travel_time_step{time_step}
         {
         }
@@ -130,7 +133,7 @@ def render() -> str:
     entries = sorted(AUTHORED_ROUTES, key=lambda route: (route.source, route.actor))
     for route in entries:
         fields = [literal(route.actor), literal(route.entrance), literal(route.arrival_actor)]
-        if route.travel_time_step is not None or route.child is not None:
+        if route.travel_time_step is not None or route.child is not None or route.arrival_entrance is not None:
             fields.append(str(route.travel_time_step) if route.travel_time_step is not None else "std::nullopt")
         content.append(f"        Route{{detail::{basename(route.source)}, detail::{basename(route.destination)}, "
                        f"Mode::{route.kind},\n            " + ", ".join(fields))
@@ -138,6 +141,10 @@ def render() -> str:
             if route.arrival_child is None:
                 raise ValueError("An authored door requires both cooked child export names")
             content.append(f",\n            {literal(route.child)}, {literal(route.arrival_child)}")
+        elif route.arrival_entrance is not None:
+            content.append(", {}, {}")
+        if route.arrival_entrance is not None:
+            content.append(f", {literal(route.arrival_entrance)}")
         content.append("},\n")
     content.append(LOOKUP)
     return "".join(content)

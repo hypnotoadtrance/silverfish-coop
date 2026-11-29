@@ -26,6 +26,7 @@ namespace silverfish::native_zone
         std::int64_t ticket{};
         std::string source, destination, entrance, actor, kind;
         std::optional<std::int32_t> travel_time_step;
+        std::string arrival_actor, arrival_entrance;
     };
 
     // Borrow the exact admitted host roster for the current game-thread call.

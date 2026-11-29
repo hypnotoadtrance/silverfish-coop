@@ -578,6 +578,8 @@ class OrdinaryDeadBridgeLootTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_thread_travel_hold_banks_before_retiring_the_party(self):
         host = self.host
+        host.resident_native_host = False
+        host.resident_bags = SimpleNamespace(pending={})
         host.transitioning = True
         host.last_game = dict(self.initial, native_enemy_loot_cqc=dict(self.scope, reserved=False))
         host.smg_holds = None
@@ -586,6 +588,7 @@ class OrdinaryDeadBridgeLootTests(unittest.IsolatedAsyncioTestCase):
         host.enrollment = None
         host.begin_zone_guests = Mock()
         host.reopen_zone_guests = AsyncMock()
+        host.reopen_travel_roster = Host.reopen_travel_roster.__get__(host)
         host.internal_port = 12345
         destination = {"state": "hosting", "map": MAP}
         request = dict(self.initial, ack={"message": native_enemy_loot.PENDING})

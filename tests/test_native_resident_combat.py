@@ -16,6 +16,7 @@ GUID = "ABCDEF0123456789" * 2
 SHOT = f"{GUID}|8|7"
 CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12"])
+DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
@@ -36,6 +37,9 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace("4000.25", "nan"))))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, "NPC_Stock_C " + TARGET))))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(".Tut_Dock_P:", ".CrossRoads_P:"))))
+        dig = combat.parse_input(wire(combat.DIG, 2, DIG_CONTACT))
+        self.assertEqual(dig.target, f"{SESSION}@{EPOCH}@2@{DIG_CONTACT}")
+        self.assertIsNone(combat.parse_input(wire(combat.DIG, 2, DIG_CONTACT.replace("1.000000", "0.600000"))))
 
     def test_local_contact_receipt_requires_effect_and_exact_visit(self):
         fields = OP, combat.CONTACT, PAWN, OWNER, EPOCH, "2", CONTACT, f"op:{OP}"
@@ -49,7 +53,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
         host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,
-                               stopping=False, party={"players": {OWNER: {}}, "pending_spawns": {}, "wipe": None},
+                               stopping=False, party={"players": {OWNER: {"downed": False}},
+                                                      "pending_spawns": {}, "wipe": None},
                                control=SimpleNamespace(event=Mock()), guest_lease_ids=lambda: {OWNER: "peer"})
         bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock())
         visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
@@ -61,7 +66,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
             patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
                 combat.ShotReceiptError("verify again"), {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
-                {**receipt, "effect": "hit"},
+                {**receipt, "effect": "hit"}, {**receipt, "effect": "-"},
             )) as dispatch,
         ):
             shot = f"{SESSION}@{EPOCH}@1@{SHOT}"
@@ -78,6 +83,15 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(strike[combat.MeleeContactInput.result_key]["effect"], "hit")
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE), strike)
             self.assertEqual(dispatch.await_count, 4)
+            dig = f"{SESSION}@{EPOCH}@1@{DIG_CONTACT}"
+            dig_op = "6" * 32
+            hole = await state.apply(host, bridge, "peer", OWNER, dig_op, dig, combat.DIG)
+            self.assertEqual(hole[combat.DigInput.result_key]["contact"], DIG_CONTACT)
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, dig_op, dig, combat.DIG), hole)
+            self.assertEqual(dispatch.await_count, 5)
+            host.party["players"][OWNER]["downed"] = True
+            with self.assertRaisesRegex(combat.party.RuleError, "player_unavailable"):
+                await state.apply(host, bridge, "peer", OWNER, "7" * 32, dig.replace("@1@", "@2@"), combat.DIG)
             with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
                 await state.apply(host, bridge, "peer", OWNER, OP, contact, combat.CONTACT)
             with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):

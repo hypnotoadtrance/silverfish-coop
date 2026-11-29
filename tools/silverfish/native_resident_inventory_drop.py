@@ -14,6 +14,7 @@ from .local_bridge import LocalCommandNotSubmitted
 
 
 REPORT = "native-resident-inventory-drop"
+ENEMY_REPORT = "native-resident-enemy-drop"
 CLAIM = "native-resident-inventory-reclaim"
 RELEASE = "native-resident-inventory-drop-release"
 MOTION = "native-resident-inventory-drop-motion"
@@ -23,6 +24,7 @@ REPLY = COMMAND + "-reply"
 PENDING = "native_resident_inventory_drop_pending"
 INPUT = b"native-resident-inventory-drop-guest\t"
 HOST_INPUT = b"native-resident-inventory-drop-host\t"
+ENEMY_INPUT = b"native-resident-enemy-drop-host\t"
 MOTION_INPUT = b"native-resident-drop-motion-guest\t"
 HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
 POSE_TAG = b"SFD1"
@@ -66,6 +68,8 @@ def _validate_report(report, area, epoch):
 
 
 def parse_input(raw, area, *, host_epoch=None):
+    if not raw.startswith((HOST_INPUT, ENEMY_INPUT) if host_epoch else INPUT):
+        return None
     try:
         tokens = raw.decode("utf-8").removesuffix("\n").split("\t")
         sequence = tokens[4 if host_epoch else 6]
@@ -85,6 +89,15 @@ def parse_input(raw, area, *, host_epoch=None):
         return visit, scope, pawn, int(sequence), report
     except (UnicodeError, ValueError, IndexError, TypeError):
         return None
+
+
+def parse_host_input(raw, area, epoch):
+    outcome = parse_input(raw, area, host_epoch=epoch)
+    if outcome is not None:
+        _, scope, pawn, sequence, report = outcome
+        kind = ENEMY_REPORT if raw.startswith(ENEMY_INPUT) else REPORT
+        return kind, scope, pawn, sequence, report
+    return None
 
 
 def parse_reply(raw, request):
@@ -263,7 +276,8 @@ class HostDrops:
     async def perform(self, host, bridge, character, kind, target, operation):
         area, epoch = host.last_game.get("map"), host.zone_epoch
         pawn = native_loot._scope(host, character)
-        if (kind not in ACTIONS or not record.valid_id(operation) or not isinstance(target, str)
+        if ((kind not in ACTIONS and (kind != ENEMY_REPORT or character != "host"))
+                or not record.valid_id(operation) or not isinstance(target, str)
                 or not pawn or not host.resident_native_host or host.stopping or host.transitioning
                 or host.last_game.get("state") != "hosting" or host.party["wipe"]):
             raise party.RuleError("native_drop_scope_unavailable")
@@ -288,7 +302,9 @@ class HostDrops:
                 return self.replays.get((epoch, character, operation), receipt["result"])
 
         drops = host.party.get(record.STATE, {})
-        if kind == REPORT:
+        reporting = kind in (REPORT, ENEMY_REPORT)
+        enemy = kind == ENEMY_REPORT
+        if reporting:
             try:
                 report = _validate_report(json.loads(target), area, epoch) if len(target.encode("utf-8")) <= MAX_REPORT_BYTES else None
             except (ValueError, RecursionError, TypeError, OverflowError) as error:
@@ -298,8 +314,13 @@ class HostDrops:
             drop_id, slot = operation, f"SFCoop_{operation}"
             guid, item = report["guid"], report["class_path"]
             active = [row for row in drops.values() if row["claim_id"] is None]
+            if enemy:
+                capacity = sum(row.get("enemy") is True and row["map"] == area for row in active)
+                capacity_reached = capacity >= record.MAX_ACTIVE_ENEMY_PER_MAP
+            else:
+                capacity_reached = sum(not row.get("enemy") for row in active) >= record.MAX_ACTIVE
             if (drop_id in drops or any(row["claim_id"] == operation for row in drops.values())
-                    or len(drops) >= record.MAX_DROPS or len(active) >= record.MAX_ACTIVE
+                    or len(drops) >= record.MAX_DROPS or capacity_reached
                     or any(row["guid"] == guid for row in active)):
                 raise DropRefused("native_drop_capacity_or_identity")
             arguments = ("adopt", character, pawn, drop_id, slot, guid,
@@ -337,11 +358,13 @@ class HostDrops:
             raise party.RuleError(PENDING)
 
         candidate = native_loot.copy_pending_loot(host.party, record.STATE, character=character)
-        if kind == REPORT:
+        if reporting:
             transform = report["transform"]
             row = {"owner": character, "guid": guid, "class_path": item, "quantity": report["quantity"],
                    "map": area, "location": list(transform["position"]), "transform": transform,
                    "claim_id": None, "escrow": {"slot": slot, "map": area, "pending": True}}
+            if enemy:
+                row["enemy"] = True
             candidate.setdefault(record.STATE, {})[drop_id] = row
             self.actors[drop_id] = (epoch, character, report["actor"])
             result = native_guest_drop._result(row, drop_id, native_guest_drop.DROP)
@@ -361,7 +384,11 @@ class HostDrops:
                     raise ValueError("The exact native claim item was not returned")
             except (KeyError, ValueError, RuntimeError) as error:
                 raise party.RuleError(PENDING) from error
-            candidate[record.STATE][drop_id] = row
+            if original.get("enemy"):
+                # The claim receipt handles retries. Consumed NPC drops do not occupy the active loot ledger.
+                del candidate[record.STATE][drop_id]
+            else:
+                candidate[record.STATE][drop_id] = row
             result = native_guest_drop._result(row, drop_id, native_guest_drop.RECLAIM)
             claimed = result[native_guest_drop.RESULT]
             claimed.update(inventory_guid=inventory_guid, merged="stack_merge" in row)
@@ -385,7 +412,7 @@ class HostDrops:
         else:
             host.queue_guest_save(character, pawn)
         body = result[native_guest_drop.RESULT]
-        event = "native_resident_inventory_drop_" + ("published" if kind == REPORT else "claimed")
+        event = "native_resident_inventory_drop_" + ("published" if reporting else "claimed")
         host.control.event(event, operation_id=operation, **body)
         return reply
 

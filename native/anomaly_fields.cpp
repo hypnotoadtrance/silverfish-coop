@@ -1,7 +1,9 @@
 #include "anomaly_fields.hpp"
 
+#include "guest_drop_projection.hpp"
 #include "guest_join.hpp"
 #include "guest_regen.hpp"
+#include "host_resume.hpp"
 #include "stock_enemy_drops.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
@@ -9,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +27,7 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/FURL.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
@@ -1283,6 +1287,11 @@ namespace
         return world;
     }
 
+    bool acid_guest_world(U::UWorld* world)
+    {
+        return (guest_session || silverfish::native_guest_join::ordinary_active()) && guest_network_world(world);
+    }
+
     void suppress_acid_pool(Iteration& call, U::UObject* context, U::UFunction* function, const U::FName& name)
     {
         auto* type = context->GetClassPrivate();
@@ -1290,7 +1299,7 @@ namespace
         if (type->GetFName() == acid_pool_name &&
             (name == acid_fizzle || name == acid_extinguish || name == acid_actor_damage) &&
             function->GetNumParms() == (name == acid_fizzle ? 0 : 1) &&
-            projecting_acid_pool.Get() != context && guest_world(stock_acid_pool(context)))
+            projecting_acid_pool.Get() != context && acid_guest_world(stock_acid_pool(context)))
         {
             call.PreventOriginalFunctionCall();
         }
@@ -1299,7 +1308,7 @@ namespace
                   (name == dot_damage && function->GetNumParms() == 2)))
         {
             auto* owner = context->GetOuterPrivate();
-            if (!guest_world(stock_acid_pool(owner)) || object(owner, STR("DotVolume")) != context) return;
+            if (!acid_guest_world(stock_acid_pool(owner)) || object(owner, STR("DotVolume")) != context) return;
             call.PreventOriginalFunctionCall();
             if (name == receive_begin && call.OriginalFunctionCallPrevented())
                 if (auto* active = property<U::FBoolProperty>(context, STR("DotActive")))
@@ -1452,6 +1461,28 @@ namespace
         return 2;
     }
 
+    bool apply_acid_phase(U::UObject* actor, char phase)
+    {
+        auto* type = actor->GetClassPrivate();
+        auto* function = type->GetFunctionByNameInChain(phase == 'f' ? acid_fizzle : acid_extinguish);
+        auto* chance = phase == 'e' ? property<U::FDoubleProperty>(function, STR("ExtinguishChance")) : nullptr;
+        if (!function || function->GetOuterPrivate() != type || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            (phase == 'f' ? function->GetNumParms() != 0 || function->GetParmsSize() != 0 :
+             !chance || function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(double) ||
+             chance->GetOffset_Internal() != 0 || !chance->HasAnyPropertyFlags(U::CPF_Parm) ||
+             chance->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm))) return false;
+        double parameters = 1.0;
+        struct Projection
+        {
+            U::FWeakObjectPtr prior;
+            ~Projection() { projecting_acid_pool = prior; }
+        } active{projecting_acid_pool};
+        projecting_acid_pool = actor;
+        actor->ProcessEvent(function, phase == 'f' ? nullptr : &parameters);
+        return true;
+    }
+
     int acid_pool_view(const Lua& lua)
     {
         const auto count = lua.get_stack_size();
@@ -1478,26 +1509,11 @@ namespace
             lua.set_bool(false);
             return 1;
         }
-        auto* type = actor->GetClassPrivate();
-        auto* function = actor->GetFunctionByNameInChain(phase == "f" ? acid_fizzle : acid_extinguish);
-        auto* chance = phase == "e" ? property<U::FDoubleProperty>(function, STR("ExtinguishChance")) : nullptr;
-        if (!function || function->GetOuterPrivate() != type || function->GetReturnProperty() ||
-            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
-            (phase == "f" ? function->GetNumParms() != 0 || function->GetParmsSize() != 0 :
-             !chance || function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(double) ||
-             chance->GetOffset_Internal() != 0 || !chance->HasAnyPropertyFlags(U::CPF_Parm) ||
-             chance->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm)))
-        {
-            lua.set_bool(false);
-            return 1;
-        }
-        double parameters = 1.0;
-        projecting_acid_pool = actor;
-        actor->ProcessEvent(function, phase == "f" ? nullptr : &parameters);
-        projecting_acid_pool.Reset();
-        lua.set_bool(true);
+        lua.set_bool(apply_acid_phase(actor, phase.front()));
         return 1;
     }
+
+#include "anomaly_acid.inc"
 
     struct TravelSpawn
     {
@@ -1827,6 +1843,13 @@ namespace
             suppress_guest_weather(call, actor, function, name);
             return;
         }
+        if ((name == acid_fizzle || name == acid_extinguish || name == acid_actor_damage ||
+             name == receive_begin || name == dot_damage) && U::IsInGameThreadRaw() &&
+            !call.OriginalFunctionCallPrevented() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+        {
+            suppress_acid_pool(call, actor, function, name);
+            if (call.OriginalFunctionCallPrevented()) return;
+        }
         if (!guest_session) return;
         if (name == user_construction_script)
         {
@@ -1844,13 +1867,6 @@ namespace
                     random->SetPropertyValueInContainer(actor, false);
             }
             return;
-        }
-        if ((name == acid_fizzle || name == acid_extinguish || name == acid_actor_damage ||
-             name == receive_begin || name == dot_damage) && U::IsInGameThreadRaw() &&
-            !call.OriginalFunctionCallPrevented() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
-        {
-            suppress_acid_pool(call, actor, function, name);
-            if (call.OriginalFunctionCallPrevented()) return;
         }
         if (name == glass_generate || name == glass_overlap || name == glass_break)
         {
@@ -2130,6 +2146,132 @@ namespace silverfish::native_anomaly_fields
         host_breakables = {};
     }
 
+    std::optional<std::string_view> ordinary_acid_roster(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_acid_host_world(world)) return {};
+        auto& view = resident_host_acid;
+        acid_census(view, world, false);
+        if (view.overflow) return {};
+        const auto now = Clock::now();
+        if (now < view.next_sample) return view.roster.empty() ? std::nullopt : std::optional<std::string_view>{view.roster};
+        view.next_sample = now + std::chrono::milliseconds(100);
+
+        std::vector<AcidState> states;
+        for (const auto* actors : {&view.placed, &view.spawned})
+            for (const auto& entry : *actors)
+            {
+                auto* actor = acid_actor(entry.actor, world);
+                if (!actor) continue;
+                if (acid_reader.world.Get() != world || !acid_reader.destroying) remember_acid_pool(actor, world);
+                if (acid_reader.world.Get() != world || !acid_reader.destroying) return {};
+                const auto phase = acid_sample_phase(acid_reader, actor);
+                if (phase == '-') continue;
+                if (phase == '?') return {};
+                auto pose = actors == &view.spawned ? read_acid_pose(actor) : std::nullopt;
+                if (actors == &view.spawned && !pose) continue;
+                if (states.size() == placed_acid_limit) return {};
+                states.push_back({entry.id, phase, std::move(pose)});
+            }
+        std::ranges::sort(states, {}, &AcidState::id);
+        std::string fresh;
+        for (const auto& row : states)
+        {
+            if (!fresh.empty()) fresh.push_back('|');
+            fresh.append(row.id).push_back(':');
+            fresh.push_back(row.phase);
+            if (!row.pose) continue;
+            const auto& [position, rotation, scale, size] = *row.pose;
+            if (!size) return {};
+            std::array<char, 180> fields{};
+            const int length = std::snprintf(fields.data(), fields.size(),
+                ":%.3f,%.3f,%.3f:%.3f,%.3f,%.3f:%.3f,%.3f,%.3f:%.3f",
+                position[0], position[1], position[2], rotation[0], rotation[1], rotation[2],
+                scale[0], scale[1], scale[2], *size);
+            if (length <= 0 || static_cast<std::size_t>(length) >= fields.size()) return {};
+            fresh.append(fields.data(), static_cast<std::size_t>(length));
+        }
+        if (fresh.empty())
+        {
+            if (view.roster.empty()) return {};
+            fresh = "-";
+        }
+        view.roster = std::move(fresh);
+        return view.roster;
+    }
+
+    void maintain_ordinary_acid(U::UWorld* world)
+    {
+        if (U::IsInGameThreadRaw() && silverfish::native_guest_join::ordinary_active() && guest_network_world(world))
+            acid_census(resident_guest_acid, world, true);
+    }
+
+    bool apply_ordinary_acid(U::UWorld* world, std::string_view roster)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world))
+            return false;
+        std::vector<AcidState> states;
+        if (!read_acid_roster(roster, states)) return false;
+        auto& view = resident_guest_acid;
+        acid_census(view, world, true);
+        if (view.overflow) return false;
+        for (auto& entry : view.placed)
+        {
+            auto* actor = acid_actor(entry.actor, world);
+            if (!actor) continue;
+            const auto desired = std::ranges::find(states, entry.id, &AcidState::id);
+            if (desired == states.end())
+            {
+                if (!retire_acid(entry, actor)) return false;
+            }
+            else
+            {
+                restore_acid(entry, world);
+                if (!advance_acid(actor, world, desired->phase)) return false;
+            }
+        }
+        std::erase_if(view.spawned, [&](const AcidActor& entry) {
+            auto* actor = acid_actor(entry.actor, world);
+            const auto desired = std::ranges::find(states, entry.id, &AcidState::id);
+            if (actor && desired != states.end() && entry.pose->size == desired->pose->size) return false;
+            if (actor) actor->K2_DestroyActor();
+            return true;
+        });
+        for (const auto& desired : states)
+        {
+            if (!desired.pose) continue;
+            auto entry = std::ranges::find(view.spawned, desired.id, &AcidActor::id);
+            U::AActor* actor{};
+            if (entry == view.spawned.end())
+            {
+                if (desired.phase == 'e') continue;
+                actor = spawn_resident_acid(world, *desired.pose);
+                if (!actor) return false;
+                view.spawned.push_back({desired.id, actor, desired.pose});
+            }
+            else
+            {
+                actor = acid_actor(entry->actor, world);
+                if (!actor) return false;
+                if (entry->pose != desired.pose)
+                {
+                    const auto& [position, rotation, scale, size] = *desired.pose;
+                    if (!silverfish::native_actor_pose::set_location_rotation(actor, position, rotation)) return false;
+                    if (!acid_actor(entry->actor, world)) return false;
+                    actor->SetActorScale3D(U::FVector(scale[0], scale[1], scale[2]));
+                    entry->pose = desired.pose;
+                }
+            }
+            if (!advance_acid(actor, world, desired.phase)) return false;
+        }
+        return true;
+    }
+
+    void clear_ordinary_acid()
+    {
+        if (U::IsInGameThreadRaw()) release_resident_acid();
+        resident_host_acid = {};
+    }
+
     bool exact_observer_gaze(U::UObject* actor, U::UObject* pawn)
     {
         return observer_enabled && checking_observer.frame && checking_observer.actor.Get() == actor &&
@@ -2362,6 +2504,7 @@ namespace silverfish::native_anomaly_fields
                 capture_lingering(call, actor);
                 capture_drum_fire(call, actor);
                 capture_acid_instigator(call, actor);
+                capture_resident_acid(call, actor);
                 if (observer_enabled) capture_observer_reward(call, actor);
             }, {false, false, owner, STR("Track actual stock anomaly and prop child actors")});
         if (!installed()) uninstall_hooks();
@@ -2369,6 +2512,7 @@ namespace silverfish::native_anomaly_fields
 
     void uninstall_hooks()
     {
+        clear_ordinary_acid();
         anomaly_samples.clear();
         electrode_sample = {};
         travel_spawn = {};

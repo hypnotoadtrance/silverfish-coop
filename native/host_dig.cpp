@@ -1,5 +1,8 @@
 #include "host_dig.hpp"
 #include "guest_primary_input.hpp"
+#include "guest_item.hpp"
+#include "guest_join.hpp"
+#include "session_observation.hpp"
 #include "guest_melee.hpp"
 #include "guest_regen.hpp"
 #include "interaction_input.hpp"
@@ -97,17 +100,18 @@ namespace
         return true;
     }
 
+    bool live_flag(const char* name)
+    {
+        std::array<char, 2> value{};
+        std::size_t size{};
+        return getenv_s(&size, value.data(), value.size(), name) == 0 && size == value.size() && value[0] == '1';
+    }
+
     bool live_enabled()
     {
-        for (const auto* name : {"SILVERFISH_COOP_NATIVE_HOST_DIG", "SILVERFISH_COOP_NATIVE_ZONE",
-                                 "SILVERFISH_COOP_NATIVE_GUEST_SAVE"})
-        {
-            std::array<char, 2> value{};
-            std::size_t size{};
-            if (getenv_s(&size, value.data(), value.size(), name) != 0 || size != value.size() || value[0] != '1')
-                return false;
-        }
-        return true;
+        return live_flag("SILVERFISH_COOP_NATIVE_ZONE") && live_flag("SILVERFISH_COOP_NATIVE_GUEST_SAVE") &&
+            (live_flag("SILVERFISH_COOP_NATIVE_HOST_DIG") ||
+             live_flag("SILVERFISH_COOP_NATIVE_HOST_STATUS") || live_flag("SILVERFISH_COOP_NATIVE_GUEST_STATUS"));
     }
 
     bool live_fixture_enabled()
@@ -452,6 +456,16 @@ namespace
         std::optional<DigContact> contact;
     } local_guest_dig;
 
+    struct ResidentGuestDig
+    {
+        U::FWeakObjectPtr world, pawn, controller, save, server;
+        std::string session, visit, map, scope, guid;
+        std::uint64_t pending{};
+    };
+
+    thread_local ResidentGuestDig resident_dig;
+    thread_local std::uint64_t resident_dig_sequence{};
+
     struct HolePreview
     {
         U::FWeakObjectPtr actor;
@@ -465,6 +479,34 @@ namespace
         if (!live(driver) || object(driver, STR("World")) != world) return nullptr;
         auto* connection = object(driver, STR("ServerConnection"));
         return live(connection) && object(connection, STR("Driver")) == driver ? connection : nullptr;
+    }
+
+    void begin_resident_guest_dig(U::UObject* pawn, U::UFunction* function, const void* args)
+    {
+        auto& owner = resident_dig;
+        if (owner.visit.empty() || owner.pawn.Get() != pawn || resident_dig_sequence == (1ULL << 53) - 1 ||
+            !native_guest_primary_input::matches_stock_spade_started(pawn, function, args)) return;
+        auto* world = static_cast<U::UWorld*>(owner.world.Get());
+        auto* save = owner.save.Get();
+        auto* controller = owner.controller.Get();
+        auto* role = field<U::FByteProperty>(pawn, STR("Role"));
+        auto* spade = object(pawn, STR("EquipedItem"));
+        if (!world || !live(save) || guest_connection(world) != owner.server.Get() ||
+            !silverfish::native_guest_join::ordinary_visit_matches(world, owner.session, owner.visit, owner.map, owner.scope) ||
+            !role || role->GetPropertyValueInContainer(pawn) != 2 || !live(controller) ||
+            object(pawn, STR("Controller")) != controller || object(controller, STR("Pawn")) != pawn ||
+            object(pawn, STR("Save")) != save ||
+            !exact(spade, spade_class) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
+            object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
+            object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
+            !boolean(spade, STR("HeldByPlayer"), true) || !boolean(pawn, STR("Dead"), false)) return;
+        const auto now = Clock::now();
+        if (local_guest_dig.frame || (owner.pending && now < local_guest_dig.expires)) return;
+        std::string guid;
+        if (!loot_escrow::stock_spade_guid(save, guid)) return;
+        owner.guid = std::move(guid);
+        owner.pending = ++resident_dig_sequence;
+        local_guest_dig = {world, pawn, spade, owner.pending, now + std::chrono::milliseconds(1200)};
     }
 
     std::optional<Point> dig_frame_vector(U::FFrame& frame, const U::TCHAR* name)
@@ -652,6 +694,79 @@ namespace
         }
     }
 
+    using DigResult = silverfish::native_host_dig::DigResult;
+
+    std::optional<DigContact> verified_dig_contact(const Point& point, const Point& normal, std::string_view path)
+    {
+        const auto length = squared_distance(normal, {});
+        if (!std::ranges::all_of(point, [](double axis) { return std::isfinite(axis) && std::abs(axis) <= 100'000'000; }) ||
+            !(length > 0.98 && length < 1.02) || !path.starts_with('/') || path.size() > 240 ||
+            !std::ranges::all_of(path, [](char ch) {
+                return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                    ch == '/' || ch == '_' || ch == '-' || ch == '.';
+            })) return {};
+        auto* material = find<U::UObject>(RC::to_wstring(path).c_str());
+        return exact(material, STR("/Script/PhysicsCore.PhysicalMaterial")) ? std::optional{DigContact{point, normal, material}}
+            : std::nullopt;
+    }
+
+    DigResult start_guest_dig_stock(U::AActor* pawn, U::UObject* expected_save, std::string_view expected,
+        const std::optional<DigContact>& contact, const std::optional<StockCameraPose>& aim)
+    {
+        if (!exact(pawn, pawn_class) || !authority(pawn) || !boolean(pawn, STR("Dead"), false) ||
+            (!contact && (!boolean(pawn, STR("IsWeaponBlocked"), false) || !boolean(pawn, STR("UsingItem"), false) ||
+            object(pawn, STR("HeldObject"))))) return {false, "stock_guest_dig_pawn_unavailable"};
+        auto* world = pawn->GetWorld();
+        auto* instance = object(world, STR("OwningGameInstance"));
+        auto* driver = object(world, STR("NetDriver"));
+        auto* save = object(pawn, STR("Save"));
+        auto* canonical = object(instance, STR("SaveSlot_Ref"));
+        if (!live(world) || !live(driver) || object(driver, STR("World")) != world ||
+            !field<U::FObjectProperty>(driver, STR("ServerConnection")) || object(driver, STR("ServerConnection")) ||
+            save != expected_save ||
+            !silverfish::native_guest_regen::qualifies_detached_guest(pawn, save, canonical))
+            return {false, "stock_guest_dig_owner_unqualified"};
+
+        auto* spade = object(pawn, STR("EquipedItem"));
+        std::string guid;
+        if (!exact(spade, spade_class) || !authority(spade) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
+            object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
+            object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
+            !boolean(spade, STR("HeldByPlayer"), true) || !loot_escrow::stock_spade_guid(save, guid) || guid != expected)
+            return {false, "stock_guest_dig_equipment_changed"};
+
+        auto* primary = find<U::UFunction>(spade_primary);
+        if (!primary || primary->GetOuterPrivate() != spade->GetClassPrivate() || primary->GetNumParms() != 0 ||
+            primary->GetParmsSize() != 0 || primary->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+            return {false, "stock_guest_dig_primary_unavailable"};
+        const auto now = Clock::now();
+        auto found = std::ranges::find_if(guest_digs, [spade](const auto& attempt) { return attempt.spade.Get() == spade; });
+        if (found == guest_digs.end())
+            found = std::ranges::find_if(guest_digs, [now](const auto& attempt) { return !attempt.frame && now >= attempt.expires; });
+        if (found == guest_digs.end() || found->frame) return {false, "stock_guest_dig_busy"};
+        if (contact)
+        {
+            auto* graph = find<U::UFunction>(spade_graph);
+            if (!StockDigContact{}.bind(graph)) return {false, "stock_guest_dig_contact_graph_unavailable"};
+            *found = {pawn, save, spade, {}, now + std::chrono::seconds(2), nullptr, {}, {}, std::move(guid), contact};
+            std::int32_t entry{stock_contact_entry};
+            spade->ProcessEvent(graph, &entry);
+            const bool applied = found->contact_applied;
+            *found = {};
+            return {applied, applied ? "stock_guest_dig_contact_applied" : "mutation_unverified_stock_guest_dig_contact"};
+        }
+        auto* camera = object(pawn, STR("Camera"));
+        StockCameraPose relative;
+        if (!exact(camera, STR("/Script/Engine.CameraComponent")) || camera->GetOuterPrivate() != pawn ||
+            !apply_dig_aim(camera, pawn, aim, relative))
+            return {false, "stock_guest_dig_camera_unavailable"};
+        *found = {pawn, save, spade, camera, now + std::chrono::seconds(2), nullptr, {}, aim, std::move(guid)};
+        std::uint8_t args{};
+        spade->ProcessEvent(primary, &args);
+        silverfish::native_guest_melee::restore_stock_camera_pose(camera, relative);
+        return {true, "stock_guest_dig_dispatched"};
+    }
+
     int start_guest_dig(const Lua& lua)
     {
         const auto arguments = lua.get_stack_size();
@@ -673,14 +788,8 @@ namespace
             const Point point{lua.get_number(), lua.get_number(), lua.get_number()};
             const Point normal{lua.get_number(), lua.get_number(), lua.get_number()};
             const std::string path{lua.get_string()};
-            const auto length = squared_distance(normal, {});
-            if (!std::ranges::all_of(point, [](double axis) { return std::isfinite(axis) && std::abs(axis) <= 100'000'000; }) ||
-                !(length > 0.98 && length < 1.02) || !path.starts_with('/') || path.size() > 240)
-                return result(lua, false, "stock_guest_dig_contact_unqualified");
-            auto* material = find<U::UObject>(RC::to_wstring(path).c_str());
-            if (!exact(material, STR("/Script/PhysicsCore.PhysicalMaterial")))
-                return result(lua, false, "stock_guest_dig_contact_unqualified");
-            contact = DigContact{point, normal, material};
+            contact = verified_dig_contact(point, normal, path);
+            if (!contact) return result(lua, false, "stock_guest_dig_contact_unqualified");
         }
         std::optional<StockCameraPose> aim;
         if (arguments == 6 || arguments == 9)
@@ -702,58 +811,10 @@ namespace
         }
 
         auto* pawn = find<U::AActor>(RC::to_wstring(path).c_str());
-        if (!exact(pawn, pawn_class) || !authority(pawn) || !boolean(pawn, STR("Dead"), false) ||
-            (!contact && (!boolean(pawn, STR("IsWeaponBlocked"), false) || !boolean(pawn, STR("UsingItem"), false) ||
-            object(pawn, STR("HeldObject"))))) return result(lua, false, "stock_guest_dig_pawn_unavailable");
-        auto* world = pawn->GetWorld();
-        auto* instance = object(world, STR("OwningGameInstance"));
-        auto* driver = object(world, STR("NetDriver"));
-        auto* save = object(pawn, STR("Save"));
-        auto* canonical = object(instance, STR("SaveSlot_Ref"));
-        if (!live(world) || !live(driver) || object(driver, STR("World")) != world ||
-            !field<U::FObjectProperty>(driver, STR("ServerConnection")) || object(driver, STR("ServerConnection")) ||
-            address(save) != static_cast<Address>(save_address) ||
-            !silverfish::native_guest_regen::qualifies_detached_guest(pawn, save, canonical))
-            return result(lua, false, "stock_guest_dig_owner_unqualified");
-
-        auto* spade = object(pawn, STR("EquipedItem"));
-        std::string guid;
-        if (!exact(spade, spade_class) || !authority(spade) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
-            object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
-            object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
-            !boolean(spade, STR("HeldByPlayer"), true) || !loot_escrow::stock_spade_guid(save, guid) || guid != expected)
-            return result(lua, false, "stock_guest_dig_equipment_changed");
-
-        auto* primary = find<U::UFunction>(spade_primary);
-        if (!primary || primary->GetOuterPrivate() != spade->GetClassPrivate() || primary->GetNumParms() != 0 ||
-            primary->GetParmsSize() != 0 || primary->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
-            return result(lua, false, "stock_guest_dig_primary_unavailable");
-        const auto now = Clock::now();
-        auto found = std::ranges::find_if(guest_digs, [spade](const auto& attempt) { return attempt.spade.Get() == spade; });
-        if (found == guest_digs.end())
-            found = std::ranges::find_if(guest_digs, [now](const auto& attempt) { return !attempt.frame && now >= attempt.expires; });
-        if (found == guest_digs.end() || found->frame) return result(lua, false, "stock_guest_dig_busy");
-        if (contact)
-        {
-            auto* graph = find<U::UFunction>(spade_graph);
-            if (!StockDigContact{}.bind(graph)) return result(lua, false, "stock_guest_dig_contact_graph_unavailable");
-            *found = {pawn, save, spade, {}, now + std::chrono::seconds(2), nullptr, {}, {}, std::move(guid), contact};
-            std::int32_t entry{stock_contact_entry};
-            spade->ProcessEvent(graph, &entry);
-            const bool applied = found->contact_applied;
-            *found = {};
-            return result(lua, applied, applied ? "stock_guest_dig_contact_applied" : "stock_guest_dig_contact_unverified");
-        }
-        auto* camera = object(pawn, STR("Camera"));
-        StockCameraPose relative;
-        if (!exact(camera, STR("/Script/Engine.CameraComponent")) || camera->GetOuterPrivate() != pawn ||
-            !apply_dig_aim(camera, pawn, aim, relative))
-            return result(lua, false, "stock_guest_dig_camera_unavailable");
-        *found = {pawn, save, spade, camera, now + std::chrono::seconds(2), nullptr, {}, aim, std::move(guid)};
-        std::uint8_t args{};
-        spade->ProcessEvent(primary, &args);
-        silverfish::native_guest_melee::restore_stock_camera_pose(camera, relative);
-        return result(lua, true, "stock_guest_dig_dispatched");
+        const auto stock = start_guest_dig_stock(pawn, reinterpret_cast<U::UObject*>(save_address), expected, contact, aim);
+        const auto status = stock.status == "mutation_unverified_stock_guest_dig_contact"
+            ? "stock_guest_dig_contact_unverified" : stock.status;
+        return result(lua, stock.accepted, status);
     }
 
     bool live_context(const Context& ctx)
@@ -1018,6 +1079,7 @@ namespace
             call.OriginalFunctionCallPrevented()) return;
         sync_hole_begin_play(call, receiver, function);
         if (!args || watch.pressed || call.OriginalFunctionCallPrevented()) return;
+        begin_resident_guest_dig(receiver, function, args);
         static const U::FName interact_name{STR("SendInteractionToActor")};
         static const U::FName put_name{STR("PutInInventory")};
         static const U::FName pickup_name{STR("PickUp_Object")};
@@ -1774,6 +1836,61 @@ namespace
 
 namespace silverfish::native_host_dig
 {
+    std::optional<ResidentDig> observe_resident_dig(const session_observation::Snapshot& snapshot, U::UObject* save)
+    {
+        if (!ready() || !ordinary) return {};
+        const auto visit = native_guest_join::ordinary_visit(snapshot);
+        if (!visit || visit->save != save || !native_guest_item::inventory_bootstrap_ready(save))
+        {
+            retire_resident_dig();
+            return {};
+        }
+        auto& owner = resident_dig;
+        auto* pawn = snapshot.pawns.front().actor;
+        if (owner.world.Get() != snapshot.world || owner.pawn.Get() != pawn || owner.controller.Get() != snapshot.controller ||
+            owner.save.Get() != save || owner.server.Get() != snapshot.server_connection ||
+            owner.session != visit->session || owner.visit != visit->visit || owner.scope != visit->scope)
+        {
+            retire_resident_dig();
+            owner = {snapshot.world, pawn, snapshot.controller, save, snapshot.server_connection,
+                std::string{visit->session}, std::string{visit->visit}, std::string{visit->map}, std::string{visit->scope}};
+        }
+        GuestContact contact;
+        if (!owner.pending || Clock::now() >= local_guest_dig.expires ||
+            read_guest_contact(pawn, owner.pending, contact) != GuestContactState::found) return {};
+        return ResidentDig{owner.pending, owner.guid, std::move(contact)};
+    }
+
+    void consume_resident_dig(std::uint64_t sequence)
+    {
+        if (U::IsInGameThreadRaw() && resident_dig.pending == sequence) resident_dig.pending = 0;
+    }
+
+    void retire_resident_dig()
+    {
+        if (!U::IsInGameThreadRaw() || resident_dig.visit.empty()) return;
+        resident_dig = {};
+        local_guest_dig = {};
+        for (auto& preview : hole_previews) retire_preview(preview);
+    }
+
+    DigResult apply_resident_dig(U::UObject* pawn, U::UObject* save, std::string_view guid, const GuestContact& contact)
+    {
+        if (!ready() || !ordinary || guid.size() != 32) return {false, "stock_guest_dig_arguments"};
+        const auto verified = verified_dig_contact(contact.point, contact.normal, contact.material);
+        if (!verified) return {false, "stock_guest_dig_contact_unqualified"};
+        if (exact(pawn, pawn_class) && squared_distance(contact.point, source_position) <= 45.1 * 45.1)
+        {
+            auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
+            auto* instance = object(world, STR("OwningGameInstance"));
+            const auto host = qualify(address(world), address(object(instance, STR("As Player FP"))), false, false);
+            if (host.world && qualified_source(host, find<U::AActor>(source_path)) &&
+                (!live_context(host) || live_dig.state != LiveState::Arming || Clock::now() >= live_dig.lease))
+                return {false, "stock_guest_dig_package_custody_unavailable"};
+        }
+        return start_guest_dig_stock(static_cast<U::AActor*>(pawn), save, guid, verified, {});
+    }
+
     bool manages_buried_source(U::UObject* source)
     {
         return (ordinary && live_dig.state == LiveState::Contact && live_dig.source.Get() == source) ||
@@ -1878,6 +1995,7 @@ namespace silverfish::native_host_dig
     {
         if (!U::IsInGameThreadRaw()) return;
         watch = {};
+        resident_dig = {};
         live_dig = {};
         guest_digs = {};
         local_guest_dig = {};

@@ -1411,7 +1411,8 @@ namespace
             return silverfish::native_zone::ExitRequest{crossing.ticket,
                 RC::to_utf8_string(source.substr(0, source.rfind(STR('.')))), RC::to_utf8_string(route->destination_package),
                 RC::to_utf8_string(route->entrance), RC::to_utf8_string(route->source_actor),
-                door ? "door" : "overlap", route->travel_time_step};
+                door ? "door" : "overlap", route->travel_time_step,
+                RC::to_utf8_string(route->arrival_actor), RC::to_utf8_string(route->arrival_entrance)};
 
         auto* actor = door ? crossing.door.Get() : crossing.actor.Get();
         return silverfish::native_zone::ExitRequest{crossing.ticket,

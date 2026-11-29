@@ -1,16 +1,74 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, Mock
 
 from tools.silverfish.__main__ import execute, parser
-from tools.silverfish.authored_routes import AUTHORED_ROUTES, MAPS, ROUTE_MAPS
+from tools.silverfish import native_map_preflight
+from tools.silverfish.authored_routes import AUTHORED_ROUTES, MAPS, ROUTE_MAPS, AuthoredRoute
 from tools.silverfish.control import write_json
 from tools.silverfish.generate_authored_exit_registry import render, render_wall_routes
+from tools.silverfish.service import Host
 from tools.silverfish.travel import (
     BEACH, CISTERN, CROSSROADS, DEAD_BRIDGE, EAST_WING, GOLD_NEXUS, NORTHEAST_RAIL, OBSERVATORY, RAIL_YARD,
     RUIN_FIELDS, SCI_TUNNEL, SCIENTIST_SHOP, SLUMS,
 )
+
+
+class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
+    def host(self, *, allowed=frozenset({CROSSROADS, CISTERN})):
+        return SimpleNamespace(
+            resident_native_host=True, expanded_zones=True, stopping=False, transitioning=False,
+            item_travel_pending=Mock(return_value=False), native_checkpoint_unsafe=False,
+            last_game={"state": "hosting", "map": CROSSROADS, "native_zone_party_guard": True},
+            roles=Mock(return_value={"host": "host"}), allowed_maps=allowed,
+            zone_epoch="a" * 32, travel_refusal=Mock(return_value=None),
+            switch_zone=AsyncMock(return_value={"ok": True}), map_preflight=None,
+        )
+
+    async def test_exact_stock_door_uses_crossing_ticket_and_current_regroup(self):
+        host, bridge = self.host(), SimpleNamespace(command=AsyncMock())
+        route, = (route for route in AUTHORED_ROUTES if route.source == CROSSROADS and route.destination == CISTERN)
+        result = await Host.travel_authored(host, bridge, None, route, exit_crossing=14)
+        self.assertEqual(result, {"ok": True})
+        host.travel_refusal.assert_called_once_with(CISTERN, {"host": "host"}, exit_crossing=None)
+        host.switch_zone.assert_awaited_once_with(bridge, None, CISTERN, route.entrance, {"host": "host"},
+                                               authored_plan=route, recheck_party=True, exit_crossing=14)
+        bridge.command.assert_not_awaited()
+        self.assertFalse(host.transitioning)
+        self.assertIsNone(host._resident_travel_source)
+
+    async def test_unregistered_door_refuses_before_checkpoint_or_map_preflight(self):
+        host, bridge = self.host(), SimpleNamespace(command=AsyncMock())
+        route = AuthoredRoute(CROSSROADS, CISTERN, "new_door", "door", "CustomDoor_1", "-", 0, discovered=True)
+        result = await Host.travel_authored(host, bridge, None, route, exit_crossing=14)
+        self.assertEqual(result, {"ok": False, "error": "authored_door_destination_unverified"})
+        bridge.command.assert_not_awaited()
+        host.switch_zone.assert_not_awaited()
+
+    async def test_discovered_overlap_requires_cooked_map_before_switch(self):
+        host = self.host()
+        target = "/Game/Maps/StockCompatibleAddition"
+        route = AuthoredRoute(CROSSROADS, target, "new_exit", "overlap", "CustomExit_1", "-", 10, discovered=True)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}))
+        self.assertEqual(await Host.travel_authored(host, bridge, None, route, exit_crossing=15),
+                         {"ok": False, "error": "destination_package_unavailable"})
+        host.switch_zone.assert_not_awaited()
+        self.assertNotIn(target, host.allowed_maps)
+        bridge.command.return_value = {"ack": {"message": "map-package:world"}}
+        self.assertEqual(await Host.travel_authored(host, bridge, None, route, exit_crossing=15), {"ok": True})
+        self.assertIn(target, host.allowed_maps)
+        host.travel_refusal.assert_called_once_with(target, {"host": "host"}, exit_crossing=15)
+
+    def test_native_package_reply_names_the_requested_package_and_ticket(self):
+        request = ("a" * 32, "native-map-package", CISTERN, "register")
+        raw = f"{native_map_preflight.STOCK_REPLY}\t1\t{request[0]}\t{CISTERN}\tworld\n"
+        self.assertEqual(native_map_preflight.parse_stock_reply(raw, request)["ack"]["message"], "map-package:world")
+        with self.assertRaisesRegex(RuntimeError, "requested stock map package"):
+            native_map_preflight.parse_stock_reply(raw.replace(CISTERN, OBSERVATORY), request)
+
 
 
 class AuthoredRouteCliTests(unittest.IsolatedAsyncioTestCase):
@@ -118,7 +176,8 @@ class AuthoredRouteTests(unittest.TestCase):
         native = render()
         walls = render_wall_routes()
         self.assertIn('Route{detail::Tut_Dock_P, detail::Observitory_P, Mode::overlap,\n'
-                      '            STR("Level_Exit_BP_C_1"), STR("Obs_Dock"), STR("LevelExit_Spawn_BP_C_213"), 10}', native)
+                      '            STR("Level_Exit_BP_C_1"), STR("Obs_Dock"), STR("LevelExit_Spawn_BP_C_213"), '
+                      '10, {}, {}, STR("Obs_Docke")}', native)
         self.assertIn(f'["{dock}"] = {{\n'
                       '        { actor = "Level_Exit_BP_C_1", kind = "overlap", entrance = "Obs_Dock" },', walls)
-        self.assertNotIn("Obs_Docke", native + walls)
+        self.assertNotIn("Obs_Docke", walls)

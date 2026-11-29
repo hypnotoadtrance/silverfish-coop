@@ -149,6 +149,7 @@ namespace silverfish::authored_exits
         RC::StringViewType destination_package;
         RC::StringViewType entrance;
         RC::StringViewType arrival_actor;
+        RC::StringViewType arrival_entrance;
         // Door child names identify cooked exports. Match live ownership and
         // component pointers when qualifying the two ChildActor instances.
         RC::StringViewType source_child;
@@ -158,10 +159,12 @@ namespace silverfish::authored_exits
         constexpr Route(detail::World source, detail::World destination, Mode mode,
                         RC::StringViewType actor, RC::StringViewType entrance, RC::StringViewType arrival,
                         std::optional<std::int32_t> time_step = std::nullopt,
-                        RC::StringViewType travel_child = {}, RC::StringViewType arrival_child = {}) noexcept
+                        RC::StringViewType travel_child = {}, RC::StringViewType arrival_child = {},
+                        RC::StringViewType arrival_tag = {}) noexcept
             : source_world{source.path}, source_actor{actor}, mode{mode},
               destination_world{destination.path}, destination_package{destination.package},
-              entrance{entrance}, arrival_actor{arrival}, source_child{travel_child},
+              entrance{entrance}, arrival_actor{arrival}, arrival_entrance{arrival_tag.empty() ? entrance : arrival_tag},
+              source_child{travel_child},
               arrival_child{arrival_child}, travel_time_step{time_step}
         {
         }
@@ -272,7 +275,7 @@ namespace silverfish::authored_exits
             STR("Dungeon_TransitionDoor_BP_C_2"), STR("Tut_Obsrv"), STR("Dungeon_TransitionDoor_BP_C_1"), std::nullopt,
             STR("Level_Exit_BP_GEN_VARIABLE_Level_Exit_BP_C_CAT_402"), STR("LevelExit_Spawn_BP_GEN_VARIABLE_LevelExit_Spawn_BP_C_CAT_208")},
         Route{detail::Tut_Dock_P, detail::Observitory_P, Mode::overlap,
-            STR("Level_Exit_BP_C_1"), STR("Obs_Dock"), STR("LevelExit_Spawn_BP_C_213"), 10},
+            STR("Level_Exit_BP_C_1"), STR("Obs_Dock"), STR("LevelExit_Spawn_BP_C_213"), 10, {}, {}, STR("Obs_Docke")},
         Route{detail::UtilityTunnels_01_P, detail::RailYard_P, Mode::door,
             STR("Dungeon_TransitionDoor_BP_C_0"), STR("Rail_Utility"), STR("Dungeon_TransitionDoor_BP_C_1"), std::nullopt,
             STR("Level_Exit_BP_GEN_VARIABLE_Level_Exit_BP_C_CAT_0"), STR("LevelExit_Spawn_BP_GEN_VARIABLE_LevelExit_Spawn_BP_C_CAT_212")},

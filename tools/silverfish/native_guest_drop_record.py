@@ -29,6 +29,7 @@ STACKABLE = {
 _LEGACY_ITEMS = {path.rsplit(".", 1)[1]: path for path in STACKABLE}
 MAX_DROPS = 128
 MAX_ACTIVE = 4
+MAX_ACTIVE_ENEMY_PER_MAP = 48
 MAX_QUANTITY = 200
 WORN_DROP_ENTRIES = ("worn_drop_context_menu", "worn_drop_ctrl_click", "worn_drop_drag_to_floor")
 QUICK_DROP_ENTRIES = ("quick_drop_context_menu", "quick_drop_ctrl_click", "quick_drop_drag_to_floor")
@@ -146,12 +147,19 @@ def active_frames(data: dict, members) -> list[dict]:
         raise ValueError("Invalid stock stack drop ledger")
     slots, operations, active_guids = set(), set(), set()
     frames = []
+    player_active = 0
+    enemy_active = {}
     for drop_id, row in drops.items():
         if (not valid_id(drop_id) or type(row) is not dict or not isinstance(row.get("owner"), str)
                 or (row["owner"] != "host" and row["owner"] not in members)):
             raise ValueError("Invalid stock stack drop identity or owner")
         owner, claim_id = row["owner"], row.get("claim_id")
         fields = _RECORD_FIELDS | ({"escrow"} if claim_id is None else set())
+        enemy = "enemy" in row
+        if enemy:
+            if row["enemy"] is not True or owner != "host" or claim_id is not None:
+                raise ValueError("Invalid stock enemy drop owner or state")
+            fields.add("enemy")
         if "transform" in row:
             if not valid_item_transform(row["transform"]):
                 raise ValueError("Invalid stock stack drop settled transform")
@@ -188,7 +196,13 @@ def active_frames(data: dict, members) -> list[dict]:
             operations.add((claimant, claim_id))
             continue
         frame = row["escrow"]
-        if (len(frames) >= MAX_ACTIVE or type(frame) is not dict or frame.get("map") != row["map"]
+        if enemy:
+            enemy_count = enemy_active[row["map"]] = enemy_active.get(row["map"], 0) + 1
+            within_capacity = enemy_count <= MAX_ACTIVE_ENEMY_PER_MAP
+        else:
+            player_active += 1
+            within_capacity = player_active <= MAX_ACTIVE
+        if (not within_capacity or type(frame) is not dict or frame.get("map") != row["map"]
                 or not isinstance(frame.get("slot"), str) or frame["slot"] in slots
                 or row["guid"] in active_guids):
             raise ValueError("Invalid or duplicate stock stack drop escrow")

@@ -113,7 +113,7 @@ namespace
         silverfish::native_transport::MatrixPose pose;
         bool placement_uncertain{};
     };
-    enum class TravelArrival { overlap, exact_entrance, player_start };
+    enum class TravelArrival { overlap, exact_entrance, player_start, door };
     struct OrdinaryTravel
     {
         Zone destination;
@@ -126,6 +126,7 @@ namespace
         std::optional<OrdinaryRecovery> recovery;
         std::optional<rest::SavedRestRoute> saved_rest;
         std::string drawn_cube;
+        std::string arrival_door;
         TravelArrival arrival{TravelArrival::overlap};
         std::optional<OrdinaryMatrix> matrix;
     };
@@ -418,7 +419,7 @@ namespace
     save::TitleResult start_ordinary_travel(const session::HostRoster& roster, std::string_view destination,
         std::string entrance, double step, std::optional<OrdinaryRecovery> recovery = {},
         TravelArrival arrival = TravelArrival::overlap, std::optional<rest::SavedRestRoute> saved_rest = {},
-        std::string_view drawn_cube = {}, std::optional<OrdinaryMatrix> matrix = {})
+        std::string_view drawn_cube = {}, std::optional<OrdinaryMatrix> matrix = {}, std::string_view arrival_door = {})
     {
         const bool recovering = recovery.has_value();
         const std::string_view refusal = recovering ? "wipe_recovery_travel_unavailable" : "travel_source_changed";
@@ -439,6 +440,7 @@ namespace
         change.recovery = std::move(recovery);
         change.saved_rest = std::move(saved_rest);
         change.drawn_cube = drawn_cube;
+        change.arrival_door = arrival_door;
         change.matrix = std::move(matrix);
         change.arrival = arrival;
         ordinary->source = roster.world;
@@ -727,12 +729,18 @@ save::TitleResult resume::change_ordinary_zone(U::UWorld* world, std::string_vie
     std::span<const guests::TravelSave> members)
 {
     if (!ordinary_travel_scope(world, id, route.source)) return refused("travel_source_changed");
-    if (route.kind != "overlap" || route.entrance.empty() || route.source == route.destination ||
+    const bool door = route.kind == "door";
+    if (route.kind == "discovered-door" || (door && route.arrival_actor.empty()))
+        return refused("authored_door_destination_unverified");
+    if ((!door && route.kind != "overlap" && route.kind != "discovered-overlap") ||
+        route.entrance.empty() || route.source == route.destination ||
         !silverfish::native_zone::cooked_campaign_world(route.destination)) return refused("exit_crossing_unavailable");
     const auto seat = observe_ordinary_host(world, route.source);
     if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members))
         return refused("travel_source_changed");
-    return start_ordinary_travel(seat->roster, route.destination, route.entrance, route.travel_time_step.value_or(0));
+    const auto& arrival_tag = route.arrival_entrance.empty() ? route.entrance : route.arrival_entrance;
+    return start_ordinary_travel(seat->roster, route.destination, arrival_tag, route.travel_time_step.value_or(0), {},
+        door ? TravelArrival::door : TravelArrival::overlap, {}, {}, {}, route.arrival_actor);
 }
 
 save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string_view id,
@@ -1057,6 +1065,9 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                         false, ordinary->diagnostic);
                 else if (change.arrival == TravelArrival::player_start)
                     change.placement = travel::place_player_start_arrival(observed->roster, change.entrance,
+                        ordinary->diagnostic);
+                else if (change.arrival == TravelArrival::door)
+                    change.placement = travel::place_door_arrival(observed->roster, change.entrance, change.arrival_door,
                         ordinary->diagnostic);
                 else
                     change.placement = travel::place_overlap_arrival(observed->roster, change.entrance,

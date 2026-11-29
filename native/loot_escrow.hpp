@@ -78,6 +78,8 @@ namespace silverfish::loot_escrow
         RC::Unreal::FStructProperty* schema, const void* value);
     std::optional<RollRow> export_stock_drop(RC::Unreal::UObject* save, RC::Unreal::FStructProperty* schema,
         const void* value, RC::Unreal::UObject* actor);
+    std::optional<RollRow> export_stock_actor_drop(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        RC::Unreal::UObject* actor);
     bool convert_stock_item(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor, void* initialized_row);
     bool stock_stack_matches(RC::Unreal::UObject* pawn, RC::Unreal::FStructProperty* row,
                              const void* previous, const void* expected, int difference);

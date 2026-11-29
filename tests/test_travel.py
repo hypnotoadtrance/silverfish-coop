@@ -170,6 +170,7 @@ class AuthoredCrossingEventTests(unittest.TestCase):
 class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
     def host(self, source, destination):
         host = Host.__new__(Host)
+        host.resident_bags = SimpleNamespace(pending={})
         host.last_game = self.frame(source, 1, 1500)
         host.last_seen = time.monotonic()
         host.party = {"wipe": None, "pending_spawns": {}}

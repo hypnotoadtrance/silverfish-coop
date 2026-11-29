@@ -61,7 +61,7 @@ from .native_computer_board import PREFIXES as COLLECTION_PREFIXES
 from .native_guest_npc import parse_bandit
 from .enemy_loot_profiles import BY_ACTOR as ENEMY_LOOT_ACTORS
 from .native_host_save import SLOT
-from .native_map_preflight import valid_campaign_package
+from .native_map_preflight import STOCK_REPLY as NATIVE_MAP_STOCK_REPLY, parse_stock_reply as parse_map_stock_reply, valid_campaign_package
 from . import native_smg_hold
 from .guest_weapon_profiles import AMMO_BY_PATH
 from .native_guest_weapon import (
@@ -1288,7 +1288,8 @@ class Bridge:
                     self._local_resident_loot_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-host\t"):
                     self._local_resident_host_drop_presses.append(record)
-                elif record.startswith((native_resident_inventory_drop.INPUT, native_resident_inventory_drop.HOST_INPUT)):
+                elif record.startswith((native_resident_inventory_drop.INPUT, native_resident_inventory_drop.HOST_INPUT,
+                                        native_resident_inventory_drop.ENEMY_INPUT)):
                     self._local_resident_drop_inputs.append(record)
                 elif record.startswith((native_resident_inventory_drop.MOTION_INPUT,
                                         native_resident_inventory_drop.HOST_MOTION_INPUT)):
@@ -1442,6 +1443,10 @@ class Bridge:
         return [outcome for raw in self._take_local_inputs(self._local_resident_drop_inputs)
                 if raw.startswith(prefix)
                 and (outcome := native_resident_inventory_drop.parse_input(raw, area, host_epoch=host_epoch)) is not None]
+
+    def resident_host_drop_births(self, area, epoch):
+        return [outcome for raw in self._take_local_inputs(self._local_resident_drop_inputs)
+                if (outcome := native_resident_inventory_drop.parse_host_input(raw, area, epoch)) is not None]
 
     def resident_drop_motion(self, area, *, host_epoch=None):
         prefix = native_resident_inventory_drop.HOST_MOTION_INPUT if host_epoch else native_resident_inventory_drop.MOTION_INPUT
@@ -4723,6 +4728,8 @@ class Bridge:
         def field_limit(index):
             if index == 7 and action == native_destructibles.RESIDENT_COMMAND:
                 return native_destructibles.MAX_ROSTER_BYTES
+            if index == 7 and action == native_anomaly_effects.RESIDENT_ACID:
+                return native_anomaly_effects.MAX_ACID_ROSTER_BYTES
             return 8192 if index in long_fields else 1024
 
         if any(len(value) > field_limit(index) or "\t" in value or "\r" in value or "\n" in value
@@ -4776,6 +4783,8 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
+            if action == native_anomaly_effects.RESIDENT_ACID:
+                raise RuntimeError("Resident acid pools require the in-memory bridge")
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action in native_resident_bags.COMMANDS:
@@ -4827,6 +4836,8 @@ class Bridge:
                 return native_resident_bags.parse_reply(raw, fields)
             if action == MATRIX_STOCK:
                 return parse_matrix_stock_reply(raw, fields)
+            if action == "native-map-package" and raw.startswith(NATIVE_MAP_STOCK_REPLY + "\t"):
+                return parse_map_stock_reply(raw, fields)
             if action == native_resident_inventory_drop.COMMAND:
                 return native_resident_inventory_drop.parse_reply(raw, fields)
             if action in (native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW):
@@ -4923,6 +4934,8 @@ class Bridge:
                 return native_guest_weapon.parse_reload_projection(raw, fields)
             if action == native_destructibles.RESIDENT_COMMAND:
                 return native_destructibles.resident_reply(raw, fields)
+            if action == native_anomaly_effects.RESIDENT_ACID:
+                return native_anomaly_effects.acid_resident_reply(raw, fields)
             if action == native_player_avatar.PROJECT and raw.startswith(native_player_avatar.REPLY + "\t"):
                 return self._local_avatar_outfit_reply(raw, fields)
             if (action in (native_player_avatar.HOST_AIM, native_player_avatar.GUEST_SPRINTS)

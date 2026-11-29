@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish.native_anomaly_effects import (
-    ACID_POOL_VIEW, AcidPoolPlayback,
+    ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
     ANGLER_COLORS, ANGLER_MAP, CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
     KEY, VORTEX_SENSORS,
     angler_frame, observer_frame, project_angler_colors, project_canisters, project_electrodes,
@@ -27,7 +27,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
                     roles=lambda: {"guest": "surveyor"}, party={}, native_recipients=dict,
                     transitioning=False, last_seen=49, zone_epoch=epoch,
                     last_game={"map": area, "state": "hosting", KEY: cues},
-                    loading_zone=None, zone_fade_from=None)
+                    loading_zone=None, zone_fade_from=None, _resident_travel_source=None)
         with patch("tools.silverfish.service.time.monotonic", return_value=50):
             view = Host.snapshot_for_guest(host, "peer", "guest")["gameplay"]
             self.assertEqual(view[KEY], {"map": area, "epoch": epoch, "cues": cues})
@@ -86,6 +86,46 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.side_effect = None
         await playback.project(bridge, acknowledged, frame, epoch)
         self.assertEqual(bridge.command.await_count, 5)
+
+    async def test_resident_acid_projection_retries_and_ignores_previous_visit(self):
+        playback = AcidPoolPlayback()
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, ANGLER_MAP, "Guest"
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
+                      stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock()))
+        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": []}
+        command = (RESIDENT_ACID, ANGLER_MAP, session, epoch, save, "Guest", "-")
+        reply = {ACID_POOL_VIEW: {"map": ANGLER_MAP, "epoch": epoch}}
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
+            await playback.project_resident(client, {**frame, "epoch": "different"}, visit)
+            client.bridge.command.assert_not_awaited()
+            client.bridge.command.side_effect = TimeoutError()
+            await playback.project_resident(client, frame, visit)
+            await playback.project_resident(client, frame, visit)
+            client.bridge.command.assert_awaited_once_with(*command, timeout=.35, update_status=False, skip_if_busy=True)
+
+        async def previous_visit(*_args, **_kwargs):
+            client.stock_interaction_scope.return_value = None
+            return reply
+
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=51):
+            client.bridge.command.side_effect = previous_visit
+            await playback.project_resident(client, frame, visit)
+            self.assertIsNone(playback.applied)
+            client.stock_interaction_scope.return_value = visit
+            client.bridge.command.side_effect = None
+            client.bridge.command.return_value = reply
+            await playback.project_resident(client, frame, visit)
+            await playback.project_resident(client, frame, visit)
+            self.assertEqual(client.bridge.command.await_count, 3)
+
+    def test_resident_acid_receipt_matches_ticket_map_and_epoch(self):
+        fields = ["ticket", RESIDENT_ACID, ANGLER_MAP, "session", "epoch"]
+        raw = "\t".join(["native-resident-acid-pools-reply", "1", "ticket", ANGLER_MAP, "epoch", "accepted"]) + "\n"
+        self.assertEqual(acid_resident_reply(raw, fields), {ACID_POOL_VIEW: {"map": ANGLER_MAP, "epoch": "epoch"}})
+        for bad in (raw.replace("epoch", "expired"), raw.replace("accepted", "error"), raw + "\n"):
+            with self.assertRaises(RuntimeError):
+                acid_resident_reply(bad, fields)
 
     async def test_observer_opacity_waits_for_a_unique_replica_and_updates_its_fade(self):
         epoch = "d" * 32

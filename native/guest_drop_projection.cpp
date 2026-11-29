@@ -6,6 +6,7 @@
 #include "host_resume.hpp"
 #include "interaction_input.hpp"
 #include "transport_items.hpp"
+#include "stock_enemy_drops.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
@@ -78,7 +79,7 @@ namespace
     {
         U::FWeakObjectPtr object, box, display_type, item_base;
         U::FWeakObjectPtr interaction, begin, converter, add_inventory;
-        bool begin_veto{}, stock_original{};
+        bool begin_veto{}, stock_original{}, enemy_original{};
     };
 
     struct ResidentVisit
@@ -468,7 +469,7 @@ namespace
     {
         if (!entry.actor.stock_original) return inert(actor);
         auto* owner = entry.lease.pawn.Get();
-        return mutable_actor(actor) && live(owner) && object(actor, STR("Owner")) == owner &&
+        return mutable_actor(actor) && live(owner) && (entry.actor.enemy_original || object(actor, STR("Owner")) == owner) &&
             object(actor, STR("Box")) == entry.actor.box.Get() && !actor->HasAnyFlags(U::RF_WasLoaded) &&
             boolean(actor, STR("bReplicates"), false);
     }
@@ -1348,18 +1349,20 @@ namespace
         return false;
     }
 
-    const char* upsert_original(Projection& entry, Lease next, U::AActor* actor, U::UClass* type)
+    const char* upsert_original(Projection& entry, Lease next, U::AActor* actor, U::UClass* type, bool enemy_original)
     {
         auto* box = object(actor, STR("Box"));
         auto* box_type = find<U::UClass>(STR("/Script/Engine.BoxComponent"));
         auto* claimed = projection_for(actor);
         if (!mutable_actor(actor) || !owned_component(actor, box, box_type) ||
             actor->GetClassPrivate() != type || actor->HasAnyFlags(U::RF_WasLoaded) ||
-            object(actor, STR("Owner")) != next.pawn.Get() || !boolean(actor, STR("bReplicates"), false) ||
+            (!enemy_original && object(actor, STR("Owner")) != next.pawn.Get()) ||
+            !boolean(actor, STR("bReplicates"), false) ||
             !silverfish::native_guest_drop_maps::persistent_actor(actor, static_cast<U::UWorld*>(next.world.Get())) ||
             (claimed && claimed != &entry)) return "stock_drop_projection_original_unqualified";
 
-        if (entry.actor.stock_original && (entry.actor.object.Get() != actor || entry.actor.box.Get() != box))
+        if (entry.actor.stock_original && (entry.actor.object.Get() != actor || entry.actor.box.Get() != box ||
+            entry.actor.enemy_original != enemy_original))
             return "stock_drop_projection_original_changed";
         if (entry.actor.stock_original)
         {
@@ -1381,6 +1384,7 @@ namespace
         attached.actor.object = actor;
         attached.actor.box = box;
         attached.actor.stock_original = true;
+        attached.actor.enemy_original = enemy_original;
         attached.lease.visible = true;
         entry = std::move(attached);
         active_projection_slots = std::max(active_projection_slots,
@@ -1394,8 +1398,53 @@ bool silverfish::native_actor_pose::set_location_rotation(U::AActor* actor, cons
     return update_pose(actor, position, rotation);
 }
 
+U::AActor* silverfish::native_actor_spawn::stock_deferred(U::UWorld* world, U::UClass* type,
+    const U::FTransform& pose, Initialize initialize, const void* context)
+{
+    Spawn spawn;
+    if (!U::IsInGameThreadRaw() || !live(world) || !live(type)) return nullptr;
+    auto* actor_class = find<U::UClass>(STR("/Script/Engine.Actor"));
+    if (!live(actor_class) || !type->IsChildOf(actor_class) || !spawn.bind()) return nullptr;
+    DeferredArgs deferred;
+    deferred.world = world;
+    deferred.type = type;
+    deferred.transform = pose;
+    spawn.statics->ProcessEvent(spawn.begin, &deferred);
+    auto* actor = deferred.result;
+    if (!mutable_actor(actor) || actor->GetClassPrivate() != type || actor->GetWorld() != world ||
+        actor->HasAnyFlags(U::RF_WasLoaded)) return nullptr;
+
+    const U::FWeakObjectPtr retained{actor};
+    if (!initialize || initialize(actor, context))
+    {
+        if (mutable_actor(retained.Get()) && actor->GetWorld() == world)
+        {
+            FinishArgs finish;
+            finish.actor = actor;
+            finish.transform = deferred.transform;
+            spawn.statics->ProcessEvent(spawn.finish, &finish);
+            if (finish.result == actor && mutable_actor(retained.Get()) && actor->GetWorld() == world)
+                return actor;
+        }
+    }
+    if (mutable_actor(retained.Get()) && actor->GetWorld() == world) actor->K2_DestroyActor();
+    return nullptr;
+}
+
 namespace silverfish::native_guest_drop_projection
 {
+    bool qualifies_resident_original(U::AActor* actor, U::UWorld* world)
+    {
+        if (!ready() || !mutable_actor(actor) || actor->HasAnyFlags(U::RF_WasLoaded) ||
+            !boolean(actor, STR("bReplicates"), false) ||
+            !native_guest_drop_maps::persistent_actor(actor, world) ||
+            !owned_component(actor, object(actor, STR("Box")), find<U::UClass>(STR("/Script/Engine.BoxComponent"))))
+            return false;
+        Projection stock;
+        stock.lease.stock_type = actor->GetClassPrivate();
+        return stock_schema(stock, actor->GetClassPrivate(), find<U::UClass>(item_path));
+    }
+
     std::vector<ResidentOwnedMotion> resident_owned_motion(const ResidentSeat& seat)
     {
         if (!resident_seat_current(seat)) return {};
@@ -1506,7 +1555,9 @@ namespace silverfish::native_guest_drop_projection
             else
             {
                 auto* actor = native_transport::find_resident_dropped_actor(seat.world, seat.pawn, item.local_actor);
-                failure = upsert_original(*slot, std::move(next), static_cast<U::AActor*>(actor), type);
+                const bool enemy_original = !actor && seat.host;
+                if (enemy_original) actor = stock_enemy_drops::ordinary_drop_actor(seat.world, seat.pawn, item.local_actor);
+                failure = upsert_original(*slot, std::move(next), static_cast<U::AActor*>(actor), type, enemy_original);
             }
             if (failure) result.error = failure;
             else

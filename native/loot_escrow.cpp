@@ -1645,6 +1645,17 @@ namespace silverfish::loot_escrow
         inventory.row->CopyCompleteValue(initialized_row, row.get());
         return inventory.identical(initialized_row, row.get());
     }
+
+    std::optional<RollRow> export_stock_actor_drop(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* actor)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(pawn) || !live(save) || !live(actor)) return {};
+        Inventory inventory;
+        if (!inventory.bind() || save->GetClassPrivate() != inventory.save_class) return {};
+        const Unreal::FWeakObjectPtr pawn_ref{pawn}, save_ref{save}, original{actor};
+        const auto row = convert(inventory, pawn, actor);
+        if (!row || pawn_ref.Get() != pawn || save_ref.Get() != save || original.Get() != actor) return {};
+        return export_stock_drop(save, inventory.row, row.get(), actor);
+    }
     bool backpack_has_class(Unreal::UObject* save, Unreal::UClass* item_class)
     {
         Inventory inventory;
