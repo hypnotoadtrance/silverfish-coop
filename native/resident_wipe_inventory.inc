@@ -2,6 +2,7 @@
 #include "resident_wipe_inventory.hpp"
 
 #include "content_paths.hpp"
+#include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
 
@@ -40,32 +41,64 @@ namespace silverfish::native_resident_wipe_inventory
             }
         };
 
-        struct Unroot
+        bool exact_save(Unreal::UObject* save, Unreal::UClass* type)
         {
-            void operator()(Unreal::UObject* object) const
+            return save && type && save->GetClassPrivate() == type && live(save);
+        }
+
+        Unreal::UClass* stock_save_class(const party::Target& target)
+        {
+            auto* type = find<Unreal::UClass>(save_path);
+            return exact_save(target.save, type) && exact_save(target.canonical_save, type) ? type : nullptr;
+        }
+
+        bool detached_save(Unreal::UObject* save, Unreal::UClass* type)
+        {
+            if (!exact_save(save, type)) return false;
+            auto* outer = save->GetOuterPrivate();
+            return live(outer) && outer->GetPathName() == STR("/Engine/Transient");
+        }
+
+        struct FrameReference
+        {
+            Unreal::FWeakObjectPtr frame, instance, type;
+            mutable bool retained{};
+
+            void operator()(Unreal::UObject*) const
             {
-                if (live(object) && object->IsRootSet()) object->ClearRootSet();
+                if (!retained || !Unreal::IsInGameThreadRaw()) return;
+                auto* object = frame.Get();
+                auto* expected = type.Get();
+                if (object && expected && object->GetClassPrivate() == expected)
+                    native_save_scope::reference_detached_guest_save(instance.Get(), object, false);
             }
         };
-        using StockFrame = std::unique_ptr<Unreal::UObject, Unroot>;
+        using StockFrame = std::unique_ptr<Unreal::UObject, FrameReference>;
 
-        StockFrame make_frame()
+        Unreal::UObject* qualified_frame(const StockFrame& owner, Unreal::UObject* instance, Unreal::UClass* type)
         {
+            const auto& reference = owner.get_deleter();
+            auto* frame = reference.frame.Get();
+            return instance && reference.instance.Get() == instance && reference.type.Get() == type &&
+                frame == owner.get() && detached_save(frame, type) ? frame : nullptr;
+        }
+
+        StockFrame make_frame(Unreal::UObject* instance, Unreal::UClass* type)
+        {
+            if (!live(instance) || !type) return {};
+            const Unreal::FWeakObjectPtr instance_identity{instance}, type_identity{type};
             auto* statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
-            auto* type = find<Unreal::UClass>(save_path);
             auto* base = find<Unreal::UClass>(STR("/Script/Engine.SaveGame"));
             engine::Call create{statics, STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"), 2, 16, true};
             auto* input = create.param<Unreal::FClassProperty>(STR("SaveGameClass"), 0, sizeof(void*));
-            if (!type || !base || !type->IsChildOf(base) || !input || input->GetMetaClass().Get() != base ||
+            if (!base || !type->IsChildOf(base) || !input || input->GetMetaClass().Get() != base ||
                 !create.object(STR("ReturnValue"), sizeof(void*), STR("/Script/Engine.SaveGame"), true)) return {};
             create.copy_at(0, type);
             create.invoke(statics);
             auto* frame = create.output(sizeof(void*));
-            if (!live(frame) || frame->GetClassPrivate() != type || frame->IsRootSet()) return {};
-            auto* outer = frame->GetOuterPrivate();
-            if (!live(outer) || outer->GetPathName() != STR("/Engine/Transient")) return {};
-            frame->SetRootSet();
-            return StockFrame{frame};
+            if (instance_identity.Get() != instance || type_identity.Get() != type || !detached_save(frame, type) ||
+                !native_save_scope::reference_detached_guest_save(instance, frame, true)) return {};
+            return StockFrame{frame, FrameReference{frame, instance_identity, type_identity, true}};
         }
 
         std::array<Unreal::FProperty*, 4> properties(const Inventory& inventory)
@@ -165,13 +198,17 @@ namespace silverfish::native_resident_wipe_inventory
     Capture capture(const party::Target& target)
     {
         if (!party::downed(target)) return {.reason = "native_resident_wipe_owner_unavailable"};
-        auto frame = make_frame();
+        auto* type = stock_save_class(target);
+        auto* instance = object_field(target.world, STR("OwningGameInstance"));
+        auto frame = make_frame(instance, type);
+        auto* captured = qualified_frame(frame, instance, type);
         Inventory inventory;
-        if (!frame || !party::downed(target) || !inventory.bind(target.save) || !bounded(inventory, target.save))
+        if (!captured || !party::downed(target) || !exact_save(target.save, type) ||
+            !inventory.bind(target.save) || !bounded(inventory, target.save))
             return {.reason = "native_resident_wipe_capture_schema"};
-        copy_inventory(inventory, target.save, frame.get());
+        copy_inventory(inventory, target.save, captured);
         std::vector<Item> items;
-        if (!matches_inventory(inventory, target.save, frame.get()) || !read_items(inventory, frame.get(), items) ||
+        if (!matches_inventory(inventory, target.save, captured) || !read_items(inventory, captured, items) ||
             !party::downed(target)) return {.reason = "native_resident_wipe_capture_unverified"};
         auto frozen = std::make_shared<Frozen>(Frozen{Owner{target}, std::move(frame), items});
         return {std::move(frozen), std::move(items), {}};
@@ -204,9 +241,12 @@ namespace silverfish::native_resident_wipe_inventory
             if (guid == Guid{} || !choices.insert(guid).second) return {.reason = "native_resident_wipe_invalid_selection"};
         }
 
-        auto* before = frozen->frame.get();
+        auto* type = stock_save_class(target);
+        auto* instance = object_field(target.world, STR("OwningGameInstance"));
+        auto* before = qualified_frame(frozen->frame, instance, type);
+        if (!before) return {.reason = "native_resident_wipe_frozen_frame_unavailable"};
         Inventory inventory;
-        if (!live(before) || !inventory.bind(before)) return {.reason = "native_resident_wipe_plan_schema"};
+        if (!inventory.bind(before) || !bounded(inventory, before)) return {.reason = "native_resident_wipe_plan_schema"};
         Partition partition{inventory};
         for (const auto& item : frozen->items)
         {
@@ -222,36 +262,43 @@ namespace silverfish::native_resident_wipe_inventory
         }
         if (!choices.empty()) return {.reason = "native_resident_wipe_item_unavailable"};
 
-        auto after = make_frame();
+        auto after = make_frame(instance, type);
+        auto* staged = qualified_frame(after, instance, type);
         const auto blank = new_value(inventory.row);
-        if (!after || !blank || !inventory.blank(blank.get()) || !party::downed(target))
+        if (!staged || !blank || !inventory.blank(blank.get()) || !party::downed(target) ||
+            qualified_frame(frozen->frame, instance, type) != before)
             return {.reason = "native_resident_wipe_plan_snapshot_unavailable"};
-        copy_inventory(inventory, before, after.get());
-        auto backpack = store(inventory.backpack, before, after.get());
-        auto equipment = store(inventory.equipment, before, after.get());
-        auto armor = store(inventory.armor, before, after.get());
-        auto helmet = store(inventory.helmet, before, after.get());
-        if (!project_array(backpack, inventory, partition, blank.get(), true) ||
-            !project_array(equipment, inventory, partition, blank.get(), false) ||
-            !project_scalar(armor, inventory, partition, blank.get()) || !project_scalar(helmet, inventory, partition, blank.get()) ||
-            !partition.complete()) return {.reason = "native_resident_wipe_plan_unverified"};
+        copy_inventory(inventory, before, staged);
+        auto backpack = store(inventory.backpack, before, staged);
+        auto equipment = store(inventory.equipment, before, staged);
+        auto armor = store(inventory.armor, before, staged);
+        auto helmet = store(inventory.helmet, before, staged);
+        if (!project_array(backpack, inventory, partition, blank.get(), true))
+            return {.reason = "native_resident_wipe_backpack_partition_unverified"};
+        if (!project_array(equipment, inventory, partition, blank.get(), false))
+            return {.reason = "native_resident_wipe_equipment_partition_unverified"};
+        if (!project_scalar(armor, inventory, partition, blank.get()) || !project_scalar(helmet, inventory, partition, blank.get()))
+            return {.reason = "native_resident_wipe_armor_partition_unverified"};
+        if (!partition.complete()) return {.reason = "native_resident_wipe_partition_incomplete"};
         for (auto* entry : {&backpack, &equipment, &armor, &helmet})
         {
             entry->property->CopyCompleteValue(entry->destination, entry->projected.get());
             if (!matches_store(inventory, entry->property, entry->projected.get(), entry->destination))
-                return {.reason = "native_resident_wipe_plan_unverified"};
+                return {.reason = "native_resident_wipe_plan_readback_unverified"};
         }
         StockFrame bag;
         if (!partition.bag_rows.empty())
         {
-            bag = make_frame();
-            if (!bag || !blank_bag(inventory, bag.get()) || partition.bag_rows.size() != result.dropped.size())
+            bag = make_frame(instance, type);
+            auto* staged_bag = qualified_frame(bag, instance, type);
+            if (!staged_bag || qualified_frame(frozen->frame, instance, type) != before ||
+                !blank_bag(inventory, staged_bag) || partition.bag_rows.size() != result.dropped.size())
                 return {.reason = "native_resident_wipe_bag_snapshot_unavailable"};
             Unreal::FScriptArrayHelper rows(inventory.backpack,
-                inventory.backpack->ContainerPtrToValuePtr<void>(bag.get()));
+                inventory.backpack->ContainerPtrToValuePtr<void>(staged_bag));
             for (const auto* row : partition.bag_rows)
                 inventory.row->CopyCompleteValue(rows.GetRawPtr(rows.AddValue()), row);
-            if (!verify_rows(inventory, rows, partition.bag_rows) || !bag_gear_empty(inventory, bag.get()))
+            if (!verify_rows(inventory, rows, partition.bag_rows) || !bag_gear_empty(inventory, staged_bag))
                 return {.reason = "native_resident_wipe_bag_snapshot_unverified"};
         }
         result.plan = std::make_shared<Plan>(Plan{frozen, std::move(after), std::move(bag)});
@@ -260,7 +307,17 @@ namespace silverfish::native_resident_wipe_inventory
 
     Unreal::UObject* prepared_bag(const std::shared_ptr<const Plan>& plan)
     {
-        return Unreal::IsInGameThreadRaw() && plan && live(plan->bag.get()) ? plan->bag.get() : nullptr;
+        if (!Unreal::IsInGameThreadRaw() || !plan || !plan->bag) return nullptr;
+        return qualified_frame(plan->bag, plan->bag.get_deleter().instance.Get(), find<Unreal::UClass>(save_path));
+    }
+
+    bool transfer_bag_reference(const std::shared_ptr<const Plan>& plan, Unreal::UObject* instance)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !plan || !instance) return false;
+        const auto& reference = plan->bag.get_deleter();
+        if (!reference.retained || !qualified_frame(plan->bag, instance, find<Unreal::UClass>(save_path))) return false;
+        reference.retained = false;
+        return true;
     }
 
     Commit commit(std::span<const OwnerCommit> owners)
@@ -271,8 +328,11 @@ namespace silverfish::native_resident_wipe_inventory
         const auto& anchor = first.target;
         if (!first.plan || !party::downed(anchor)) return {false, "native_resident_wipe_commit_schema"};
         const bool preserve = first.plan->preserves_inventory();
+        auto* type = preserve ? nullptr : stock_save_class(anchor);
+        auto* instance = object_field(anchor.world, STR("OwningGameInstance"));
         Inventory inventory;
-        if (!preserve && !inventory.bind(anchor.save)) return {false, "native_resident_wipe_commit_schema"};
+        if (!preserve && (!type || !live(instance) || !inventory.bind(anchor.save)))
+            return {false, "native_resident_wipe_commit_schema"};
         std::set<Unreal::UObject*> saves, pawns;
         std::set<const void*> live_arrays;
         std::vector<const OwnerCommit*> pending;
@@ -288,16 +348,16 @@ namespace silverfish::native_resident_wipe_inventory
                 return {false, "native_resident_wipe_commit_owner_unavailable"};
             if (owner.plan->preserves_inventory() != preserve)
                 return {false, "native_resident_wipe_commit_mode_changed"};
-            if (owner.admitted_bag_escrow != owner.plan->bag.get() ||
-                (owner.admitted_bag_escrow && (preserve || !live(owner.admitted_bag_escrow))))
+            const auto* bag = qualified_frame(owner.plan->bag, instance, type);
+            if ((owner.plan->bag && !bag) || owner.admitted_bag_escrow != bag)
                 return {false, "native_resident_wipe_bag_escrow_unavailable"};
 
             // Preserve carries the live inventory through recovery, including stock changes since capture.
             if (preserve) continue;
 
-            auto* before = owner.plan->before->frame.get();
-            auto* after = owner.plan->after.get();
-            if (!bounded(inventory, target.save) || !live(before) || !live(after) ||
+            auto* before = qualified_frame(owner.plan->before->frame, instance, type);
+            auto* after = qualified_frame(owner.plan->after, instance, type);
+            if (!exact_save(target.save, type) || !before || !after || !bounded(inventory, target.save) ||
                 !std::ranges::all_of(properties(inventory), [&](auto* property) {
                     const auto* current = property->ContainerPtrToValuePtr<void>(target.save);
                     return independent_store(property, current, property->ContainerPtrToValuePtr<void>(before)) &&
@@ -321,11 +381,15 @@ namespace silverfish::native_resident_wipe_inventory
         {
             for (const auto* owner : pending)
             {
+                auto* after = qualified_frame(owner->plan->after, instance, type);
+                if (!after || !party::downed(owner->target) || !exact_save(owner->target.save, type)) break;
                 ++attempted;
-                copy_inventory(inventory, owner->plan->after.get(), owner->target.save);
+                copy_inventory(inventory, after, owner->target.save);
             }
-            if (std::ranges::all_of(owners, [&](const auto& owner) {
-                    return party::downed(owner.target) && matches_inventory(inventory, owner.plan->after.get(), owner.target.save);
+            if (attempted == pending.size() && std::ranges::all_of(owners, [&](const auto& owner) {
+                    auto* after = qualified_frame(owner.plan->after, instance, type);
+                    return after && party::downed(owner.target) && exact_save(owner.target.save, type) &&
+                        matches_inventory(inventory, after, owner.target.save);
                 })) return {true, {}};
         }
         catch (const std::exception&) {}
@@ -334,10 +398,14 @@ namespace silverfish::native_resident_wipe_inventory
         while (attempted)
         {
             const auto& owner = *pending[--attempted];
-            const auto* before = owner.plan->before->frame.get();
             try
             {
-                if (!party::downed(owner.target)) { restored = false; continue; }
+                const auto* before = qualified_frame(owner.plan->before->frame, instance, type);
+                if (!before || !party::downed(owner.target) || !exact_save(owner.target.save, type))
+                {
+                    restored = false;
+                    continue;
+                }
                 copy_inventory(inventory, before, owner.target.save);
                 restored &= matches_inventory(inventory, before, owner.target.save);
             }

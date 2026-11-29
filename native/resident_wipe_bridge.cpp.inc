@@ -560,7 +560,6 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             std::string slot;
             if (authority && !prepared.dropped.empty())
             {
-                namespace save = silverfish::native_save_scope;
                 auto* bag = wipe_inventory::prepared_bag(prepared.plan);
                 auto* instance = resident_game_instance(target.world);
                 auto position = target.pawn->K2_GetActorLocation();
@@ -576,7 +575,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
                     slot, std::string(id), std::string(owner), RC::to_utf8_string(target.pawn->GetFullName()), {}};
                 entry.adopted = entry.bag = true;
                 resident_escrows.push_back(std::move(entry));
-                if (!save::reference_detached_guest_save(instance, bag, true))
+                if (!wipe_inventory::transfer_bag_reference(prepared.plan, instance))
                 {
                     resident_escrows.pop_back();
                     return wipe_error("native_wipe_bag_escrow_reference_unavailable");
