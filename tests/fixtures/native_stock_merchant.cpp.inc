@@ -686,7 +686,8 @@ namespace
             return after.size() == 0 ? "stock-dialogue-shop-closed" : "stock_dialogue_shop_waiting_close";
         }
         if (request.action != 124 || !menu.bind(seat, merchant)) return "stock_dialogue_shop_waiting_screen";
-        const auto view = stock_merchant_state(silverfish::native_shop_view::rows(world), "ready");
+        const auto projection = silverfish::native_shop_view::rows(world);
+        const auto view = stock_merchant_state(projection, "ready");
         const auto cards = stock_merchant_catalog_cards(menu);
         if (!view || (*view)[5] != RC::to_utf8_string(merchant->GetFullName()) || !cards || *cards < 1 ||
             std::to_string(*cards) != (*view)[8]) return "stock_dialogue_shop_waiting_stock";
