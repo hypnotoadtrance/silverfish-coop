@@ -1141,6 +1141,13 @@ async def prove_guest_board(shared, fixture, client, identity):
         await message(shared / f"b-stock-board-wallet-{operation}.json", lambda row: quick_slot_match(identity, row), timeout=10)
         await wait_for(lambda: client.gameplay.get("shared_wallet") == expected + delta,
                        f"the shared balance after the stock guest {operation}", timeout=8)
+        async with asyncio.timeout(8):
+            while True:
+                readback = (await fixture.action(74)).decode("utf-8").split("\t")
+                assert len(readback) == 3 and readback[0] == "stock-board-guest-wallet", readback
+                if int(readback[1]) == expected + delta:
+                    break
+                await asyncio.sleep(.1)
     async with asyncio.timeout(8):
         while True:
             raw_wallet = (await fixture.action(74)).decode("utf-8")

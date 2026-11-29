@@ -5555,7 +5555,8 @@ namespace
             }
             append_loot_columns(reply, {"native-resident-wallet-reply", "1", fields[0], fields[1], fields[2], fields[3],
                 fields[4], fields[5], fields[6], result.error.empty() ? "accepted" : "error", result.error,
-                std::to_string(result.accepted.sequence), std::to_string(result.accepted.total), std::to_string(result.cash)});
+                std::to_string(result.accepted.sequence), std::to_string(result.accepted.total), std::to_string(result.cash),
+                std::to_string(native_resident_sequence)});
         }
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }

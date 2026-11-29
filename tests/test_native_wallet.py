@@ -1,9 +1,11 @@
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_wallet, party
+from tools.silverfish import native_wallet, party, runtime
+from tools.silverfish.service import Host
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -40,21 +42,48 @@ class NativeWalletTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["economy"]["wallet"], 145)
 
     async def test_resident_wallet_report_preserves_its_authenticated_host_frame(self):
-        pawn, stream = "exact authority pawn", "e" * 32
-        game = {"state": "hosting", "map": OBSERVATORY, "sequence": 48, "native_wallet": 125}
-        host = SimpleNamespace(
-            control=Mock(generation=SESSION), native_guest=True, native_profile=True, resident_native_host=True,
-            stopping=False, transitioning=False, native_checkpoint_unsafe=False,
-            last_game=game, party=party.new_party(), guest_wallet_receipts={},
-            native_recipients=lambda: {CHARACTER: {"pawn": pawn, "connected": True}},
+        lead = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_12"
+        pawn, stream, other = "exact authority pawn", "e" * 32, "other character"
+        stock = (f"schema\t1\nseq\t48\nsession\thost\thosting\t{OBSERVATORY}\t2\t0\n"
+                 f"native-save-scope\t{VISIT}\nnative-resident-host-status\t1\nwallet\t223\n"
+                 f"pawn\tlocal\t{lead}\t100\t0\t0\t0\tplr\n")
+        bridge = runtime.Bridge(Path(), Mock())
+        bridge.local_bridge = SimpleNamespace(read_status=Mock(return_value=stock))
+        bridge.command = AsyncMock(return_value=(1, 7, 230, 48))
+        store = Mock()
+        store.status.return_value = {"world": {}}
+        host = Host(store, Mock(generation=SESSION), "staged-build", None, "127.0.0.1", 0, False, None,
+                    native_backend="cpp", native_events=True, native_guest=True, native_zones=True,
+                    native_profile=True)
+        host.last_game = bridge.snapshot()
+        host.roles = lambda: {"host": "host", "guest": CHARACTER, "guest2": other}
+        host.native_recipients = lambda: {CHARACTER: {"pawn": pawn, "connected": True}}
+        host.guest_wallet_receipts[other] = ["f" * 32, 2, -10]
+
+        def snapshot(role):
+            frame = host.snapshot_for_guest(role, role)["gameplay"]
+            return frame["shared_wallet"], frame[native_wallet.ACK]
+
+        self.assertEqual(snapshot("guest"), (223, []))
+        settled = await native_wallet.settle(host, bridge, CHARACTER, f"{SESSION}@{stream}@1@7", OPERATION)
+        self.assertEqual(settled, {native_wallet.ACK: [stream, 1, 7]})
+        self.assertEqual(host.party["economy"]["wallet"], 230)
+        self.assertEqual(snapshot("guest"), (230, [stream, 1, 7]))
+        self.assertEqual(snapshot("guest2"), (230, ["f" * 32, 2, -10]))
+        self.assertEqual(bridge.snapshot()["native_wallet"], 230)
+        bridge.command.assert_awaited_once_with(
+            native_wallet.RESIDENT_REPORT, OBSERVATORY, pawn, CHARACTER, SESSION, stream, "1", "7", timeout=3,
         )
-        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(return_value=(1, 20, 145)))
-        settled = await native_wallet.settle(host, bridge, CHARACTER, f"{SESSION}@{stream}@1@20", OPERATION)
-        self.assertIs(host.last_game, game)
-        self.assertEqual(settled, {native_wallet.ACK: [stream, 1, 20]})
-        self.assertEqual(host.party["economy"]["wallet"], 145)
-        bridge.command.assert_awaited_once_with(native_wallet.RESIDENT_REPORT, OBSERVATORY, pawn, CHARACTER,
-                                                SESSION, stream, "1", "20", timeout=3)
+
+        async def stock_changed_during_command(*args, **kwargs):
+            bridge.local_bridge.read_status.return_value = stock.replace("seq\t48", "seq\t50").replace("wallet\t223", "wallet\t228")
+            host.last_game = bridge.snapshot()
+            return 2, 0, 223, 49
+
+        bridge.command.side_effect = stock_changed_during_command
+        await native_wallet.settle(host, bridge, CHARACTER, f"{SESSION}@{stream}@2@0", OPERATION)
+        self.assertEqual(snapshot("guest"), (228, [stream, 2, 0]))
+        self.assertIsNone(bridge._local_wallet)
 
     async def test_resident_projection_is_bound_to_the_private_save_and_visit(self):
         wallet = native_wallet.GuestWallet()
@@ -77,11 +106,13 @@ class NativeWalletTests(unittest.IsolatedAsyncioTestCase):
     def test_resident_reply_refuses_another_pawn_or_scope(self):
         fields = (OPERATION, native_wallet.RESIDENT_REPORT, OBSERVATORY, "exact pawn", CHARACTER,
                   SESSION, "e" * 32, "1", "20")
-        row = (native_wallet.RESIDENT_REPLY, "1", *fields[:7], "accepted", "", "1", "20", "145")
+        row = (native_wallet.RESIDENT_REPLY, "1", *fields[:7], "accepted", "", "1", "20", "145", "48")
         raw = "\t".join(row) + "\n"
-        self.assertEqual(native_wallet.parse_resident_reply(raw, fields), (1, 20, 145))
+        self.assertEqual(native_wallet.parse_resident_reply(raw, fields), (1, 20, 145, 48))
         with self.assertRaisesRegex(RuntimeError, "did not identify its scope"):
             native_wallet.parse_resident_reply(raw.replace("exact pawn", "other pawn"), fields)
+        with self.assertRaisesRegex(RuntimeError, "did not identify the stock status sequence"):
+            native_wallet.parse_resident_reply(raw.removesuffix("48\n") + "048\n", fields)
 
     async def test_debt_changes_are_applied_even_when_cash_stays_the_same(self):
         wallet = native_wallet.GuestWallet()

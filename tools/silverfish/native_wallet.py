@@ -44,7 +44,7 @@ def parse_resident_reply(raw, fields):
     command = fields[1]
     scope = fields[2:8] if command == RESIDENT_SYNC else fields[2:7]
     identity = (RESIDENT_REPLY, "1", fields[0], command, *scope)
-    expected = len(identity) + (2 if command == RESIDENT_SYNC else 5)
+    expected = len(identity) + (2 if command == RESIDENT_SYNC else 6)
     if len(row) != expected or tuple(row[:len(identity)]) != identity:
         raise RuntimeError("The native wallet receipt did not identify its scope")
     status, reason, *values = row[len(identity):]
@@ -56,7 +56,16 @@ def parse_resident_reply(raw, fields):
     balance = int(values[2])
     if str(balance) != values[2] or not MIN_CASH <= balance <= MAX_CASH:
         raise RuntimeError("The native wallet receipt did not identify the shared balance")
-    return sequence, total, balance
+    status_sequence, _ = parse_sequence(values[3], "0")
+    if str(status_sequence) != values[3]:
+        raise RuntimeError("The native wallet receipt did not identify the stock status sequence")
+    return sequence, total, balance, status_sequence
+
+
+def _resident_host_visit(host):
+    game = host.last_game
+    pawn = game.get("pawns", {}).get("local", {}).get("name")
+    return game.get("map"), host.zone_epoch, game.get("save_scope"), pawn
 
 
 async def settle(host, bridge, character, target, operation):
@@ -72,14 +81,17 @@ async def settle(host, bridge, character, target, operation):
             or host.last_game.get("state") != "hosting"):
         raise party.RuleError("guest_wallet_unavailable")
 
-    if getattr(host, "resident_native_host", False):
-        area = host.last_game.get("map")
+    resident = getattr(host, "resident_native_host", False)
+    if resident:
+        visit = _resident_host_visit(host)
+        area, _, save_scope, host_pawn = visit
         member = host.native_recipients().get(character)
-        if not area or not member or not member.get("connected") or not member.get("pawn"):
+        if not (area and save_scope and host_pawn and member and member.get("connected") and member.get("pawn")):
             raise party.RuleError("guest_wallet_unavailable")
-        accepted, applied, balance = await bridge.command(RESIDENT_REPORT, area, member["pawn"], character,
-                                                           session, stream, str(sequence), str(total), timeout=3)
-        if area != host.last_game.get("map") or session != host.control.generation:
+        accepted, applied, balance, status_sequence = await bridge.command(
+            RESIDENT_REPORT, area, member["pawn"], character, session, stream, str(sequence), str(total), timeout=3)
+        if (_resident_host_visit(host) != visit or not host.resident_native_host or host.transitioning
+                or host.last_game.get("state") != "hosting" or session != host.control.generation):
             raise RuntimeError("The native wallet report no longer belongs to the current host")
     else:
         snapshot = await bridge.command(REPORT, session, owner, stream, str(sequence), str(total), timeout=3)
@@ -95,6 +107,11 @@ async def settle(host, bridge, character, target, operation):
     if (type(balance) is not int or not MIN_CASH <= balance <= MAX_CASH
             or accepted < sequence or accepted == sequence and applied != total):
         raise RuntimeError("The stock wallet did not verify its guest report")
+    if resident and host.last_game.get("sequence", 0) <= status_sequence:
+        # Publish the verified balance with the ACK until a later stock sample replaces it.
+        host.last_game = bridge.remember_local_wallet(host.last_game, {
+            "map": area, "native_wallet": balance, "sequence": status_sequence,
+        })
     host.party["economy"].update(wallet=balance, native_wallet_active=True)
     receipt = [stream, accepted, applied]
     if host.guest_wallet_receipts.get(character) != receipt:
