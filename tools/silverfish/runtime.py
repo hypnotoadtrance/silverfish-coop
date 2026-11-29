@@ -126,7 +126,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
-    "native-resident-host-travel", "native-resident-host-travel-release",
+    "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
 }
 _NATIVE_HOST_GUEST_SAVE_ACTIONS = {
     "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
@@ -344,7 +344,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
         "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
-        "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "PARTY_RECOVERY", "PARTY_WIPE",
+        "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "PARTY_RECOVERY", "PARTY_WIPE", "PARTY_WIPE_TRAVEL",
         "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL", "STOCK_MERCHANT", "STOCK_NPC_IDENTITY",
         "STOCK_NPC_BARTER", "STOCK_REST",
     )
@@ -2156,6 +2156,12 @@ class Bridge:
                         "destination": fields[1], "actor": fields[2], "placement": fields[3],
                         "location": [_finite(value) for value in fields[4:7]],
                     }
+                elif fields[0] == native_resident_wipe.STOCK_ARRIVAL:
+                    if (len(fields) != 16 or fields[0] in data or data.get("state") != "hosting"
+                            or fields[2] != data.get("map") or not native_resident_party.token(fields[1])
+                            or not native_resident_wipe.valid_anchor(anchor := ["rest", *fields[3:]])):
+                        raise ValueError("Invalid native wipe arrival")
+                    data[fields[0]] = {"id": fields[1], "map": fields[2], "anchor": anchor}
                 elif fields[0] == "native-blue-arrival" and len(fields) == 10:
                     data["native_blue_arrival"] = {
                         "destination": fields[1], "bed": fields[2], "actor": fields[3], "placement": fields[4],
@@ -4664,7 +4670,7 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
-            if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST):
+            if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,

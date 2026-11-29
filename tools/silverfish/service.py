@@ -1346,10 +1346,15 @@ class Host:
                           dream_plan: dict | None = None, random_plan: tuple[str, dict] | None = None,
                           matrix_plan: dict | None = None, authored_plan: AuthoredRoute | None = None,
                           respawn_plan: dict | None = None, source_flushed: bool = False,
-                          recheck_party: bool = False, exit_crossing: int | None = None) -> dict:
+                          recheck_party: bool = False, exit_crossing: int | None = None,
+                          wipe_travel: native_resident_wipe.WipeTravel | None = None) -> dict:
         resident_travel = self.resident_native_host
-        if resident_travel and (authored_plan is None or authored_plan.kind != "overlap" or exit_crossing is None
-                                or not recheck_party):
+        if wipe_travel and (not resident_travel or wipe_travel is not self.resident_wipe.travel
+                            or not self.resident_wipe.draft or destination != wipe_travel.route.destination
+                            or wipe_travel.vitals.keys() != set(roles.values()) or not recheck_party):
+            return {"ok": False, "error": "native_wipe_travel_unavailable"}
+        if resident_travel and not wipe_travel and (authored_plan is None or authored_plan.kind != "overlap"
+                                                   or exit_crossing is None or not recheck_party):
             return {"ok": False, "error": "exit_crossing_unavailable"}
         # Stardust departure settles the trigger before opening its debit and travel transaction.
         if (holds := getattr(self, "smg_holds", None)) and not (dream_plan and dream_plan["phase"] == "departing"):
@@ -1360,9 +1365,15 @@ class Host:
         departure_proof = None
         self.control.event("zone_travel_requested", source=current, destination=destination)
         if resident_travel:
-            source_revision = await self.checkpoint_native(
-                bridge, require_guest_frames=frozenset(roles.values()) - {"host"},
-            )
+            required = frozenset(roles.values()) - {"host"}
+            if not wipe_travel:
+                source_revision = await self.checkpoint_native(bridge, require_guest_frames=required)
+            elif wipe_travel.source_revision is not None:
+                source_revision = wipe_travel.source_revision
+            else:
+                source_party = self.resident_wipe.checkpoint_party(self, wipe_travel)
+                source_revision = await self.checkpoint_native(bridge, source_party, require_guest_frames=required)
+                wipe_travel.source_revision = source_revision
         elif self.world_flush_supported and not source_flushed:
             await self.flush_native_world(bridge)
             await self.checkpoint_native(bridge)
@@ -1395,10 +1406,10 @@ class Host:
                         != ("qualified", expected_roster.get("driver")))):
                 return {"ok": False, "error": "travel_source_changed"}
             live_roles = self.roles()
-            if exit_crossing is not None and live_roles != roles:
+            if (exit_crossing is not None or wipe_travel) and live_roles != roles:
                 return {"ok": False, "error": "travel_source_changed"}
             roles = live_roles
-            if refusal := self.travel_refusal(destination, roles, exit_crossing=exit_crossing):
+            if refusal := self.travel_refusal(destination, roles, respawning=bool(wipe_travel), exit_crossing=exit_crossing):
                 return refusal
             guests = self.travelling_guests()
             if source_frame.get("native_zone_party_guard") or snapshot.get("native_zone_party_guard"):
@@ -1410,7 +1421,7 @@ class Host:
                 if exit_crossing is not None:
                     step = f"{step}:{exit_crossing}"
                 departure_proof = (current, step, driver, observed_host["name"], observed_host["controller"], *exact_guests)
-            if exit_crossing is not None and not departure_proof:
+            if (exit_crossing is not None or wipe_travel) and not departure_proof:
                 return {"ok": False, "error": "exit_crossing_unavailable"}
         recovery_pending = bool(gold_guid or blue_plan or dream_plan or random_plan or matrix_plan or respawn_plan)
         stock_loading = (not resident_travel and departure_proof is not None and (authored_plan is not None or entrance is not None)
@@ -1420,6 +1431,8 @@ class Host:
                 return {"ok": False, "error": "native_roster_unavailable"}
             host_slot, committed_guests = self.committed_travel_departure(source_revision, current, characters)
             source_guest_pawns = dict(zip(characters, exact_guests[3::4], strict=True))
+            if wipe_travel:
+                wipe_travel.generations = committed_guests
 
         def defer_departure(reason: str) -> dict:
             # Item travel and party respawns can already have a committed source checkpoint.
@@ -1453,10 +1466,14 @@ class Host:
             pending_capacity = len(cqc_profile.actors) if cqc_profile and not resident_travel else 0
             stage = "departure"
             if resident_travel:
-                command = "native-resident-host-travel"
-                step = "-" if authored_plan.travel_time_step is None else str(authored_plan.travel_time_step)
-                departure_args = [self.native_profile.id, current, destination, entrance, str(exit_crossing),
-                                  step, host_slot]
+                if wipe_travel:
+                    command = native_resident_wipe.TRAVEL
+                    departure_args = [self.native_profile.id, current, destination, self.resident_wipe.draft.identifier, host_slot]
+                else:
+                    command = "native-resident-host-travel"
+                    step = "-" if authored_plan.travel_time_step is None else str(authored_plan.travel_time_step)
+                    departure_args = [self.native_profile.id, current, destination, entrance, str(exit_crossing),
+                                      step, host_slot]
                 for character, saved in committed_guests.items():
                     departure_args.extend((character, saved["slot"]))
             else:
@@ -1468,7 +1485,9 @@ class Host:
                     try:
                         departure = await bridge.command(command, *departure_args)
                     except (OSError, RuntimeError, ValueError) as error:
-                        if resident_travel and str(error) in {"travel_source_changed", "exit_crossing_unavailable"}:
+                        if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable"}
+                                                or wipe_travel and str(error).startswith(("native_wipe_", "party_recovery_",
+                                                                                        "wipe_recovery_"))):
                             return defer_departure(str(error))
                         self.begin_zone_guests(transport)
                         raise
@@ -1484,7 +1503,8 @@ class Host:
                                     "blockers": [{"id": moving[message], "reason": "too_far"}]}
                     if message != native_enemy_loot.PENDING:
                         self.begin_zone_guests(transport)
-                        if message != "zone travel requested":
+                        expected = "stock wipe recovery travel requested" if wipe_travel else "zone travel requested"
+                        if message != expected:
                             raise RuntimeError("The game did not verify the checked party departure")
                         break
                 if attempt == pending_capacity:
@@ -1510,7 +1530,9 @@ class Host:
             )
             await asyncio.to_thread(verify_loopback_socket, bridge.process.pid, self.internal_port)
             stage = "arrival"
-            if authored_plan:
+            if wipe_travel:
+                self.resident_wipe.confirm_arrival(observed, wipe_travel)
+            elif authored_plan:
                 observed = (self.verify_authored_arrival(observed, authored_plan) if resident_travel
                             else await self.authored_arrival(bridge, authored_plan))
             elif matrix_plan:
@@ -1557,6 +1579,8 @@ class Host:
                 self.zone_fade_from = current if stock_loading else None
                 self.marker_ready = False
             candidate = native_gold.arrive(self.party, gold_guid, observed["map"]) if gold_guid else None
+            if wipe_travel:
+                candidate = self.resident_wipe.checkpoint_party(self, wipe_travel)
             if blue_plan:
                 candidate = native_blue.arrive(self.party, blue_plan["guid"], observed["map"])
             if random_plan:
@@ -1577,7 +1601,7 @@ class Host:
                 await self.reopen_travel_roster(
                     bridge, transport, roles, guests, observed, source_driver, committed=committed_guests,
                 )
-                self.zone_epoch = uuid.uuid4().hex
+                self.zone_epoch = wipe_travel.epoch if wipe_travel else uuid.uuid4().hex
                 self.zone_fade_from = None
                 self.marker_ready = False
         except (OSError, RuntimeError, ValueError) as error:
@@ -2519,7 +2543,8 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
-        if action in (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED, native_resident_wipe.ARRIVED):
+        if action in (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED,
+                      native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED):
             if (not self.last_game.get(native_resident_wipe.CAPABILITY)
                     or set(request) != {"action", "operation_id", "target"}):
                 return {"ok": False, "error": "native_wipe_scope_unavailable"}
@@ -3376,6 +3401,8 @@ class Host:
             details = {"role": role} if role else {}
             self.control.event("native_guest_save_restored", character_id=character, **details, **proof)
         self.last_game, self.last_seen = snapshot, time.monotonic()
+        if self.resident_native_host and self.resident_wipe.travel:
+            await self.resident_wipe.place_returning_guest(self, bridge, character, pawn, frame)
 
     async def observe(self, bridge: Bridge, transport) -> None:
         self.observe_host_frame(bridge.snapshot())
@@ -4862,6 +4889,9 @@ class Host:
                 await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
+                if (not self.stopping and not self.native_checkpoint_unsafe
+                        and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
+                    await self.resident_wipe.advance(self, bridge, transport)
                 if board and not self.stopping and not self.native_checkpoint_unsafe:
                     await board.sync(self.last_game, self.zone_epoch,
                                      not self.transitioning and not self.party["wipe"], board_action)
@@ -5122,10 +5152,7 @@ class Host:
             if package_journal is not None:
                 await package_journal.poll(self, bridge)
             if not self.stopping:
-                if self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft:
-                    await self.resident_wipe.advance(self, bridge)
-                else:
-                    await self.settle_wipe(bridge, transport)
+                await self.settle_wipe(bridge, transport)
                 if self.wipe_view:
                     snapshot = await self.wipe_view.sync(self.last_game, self.public_gameplay()["wipe"], frozen_items, retain)
                     if snapshot is not self.last_game:

@@ -13,6 +13,7 @@
 
 namespace silverfish::native_stock_creator { struct Observation; }
 namespace silverfish::native_host_travel { struct Arrival; }
+namespace silverfish::native_stock_rest { struct RecoveryAnchor; struct RecoveryRoute; }
 namespace silverfish::native_zone { struct ExitRequest; }
 
 namespace silverfish::native_host_resume
@@ -45,6 +46,8 @@ namespace silverfish::native_host_resume
         std::string_view creator_working_slot;
         const native_save_scope::HostCapture* captured{};
         const native_host_travel::Arrival* arrival{};
+        std::string_view recovery_wipe;
+        const native_stock_rest::RecoveryAnchor* recovery_anchor{};
     };
 
     bool ordinary_active();
@@ -54,6 +57,10 @@ namespace silverfish::native_host_resume
         std::string_view generation, std::string_view expected_map);
     native_save_scope::TitleResult change_ordinary_zone(RC::Unreal::UWorld* world, std::string_view id,
         const native_zone::ExitRequest& route, std::string_view host_generation,
+        std::span<const native_host_guest_save::TravelSave> guests);
+    // The wipe owner has verified its downed roster and settled stock recovery inventory.
+    native_save_scope::TitleResult change_ordinary_recovery(RC::Unreal::UWorld* world, std::string_view id,
+        std::string_view wipe_id, const native_stock_rest::RecoveryRoute& route, std::string_view host_generation,
         std::span<const native_host_guest_save::TravelSave> guests);
     native_save_scope::TitleResult adopt_creator_host(RC::Unreal::UWorld* world,
         const native_stock_creator::Observation& observed);

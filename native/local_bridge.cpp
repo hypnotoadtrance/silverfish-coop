@@ -186,7 +186,7 @@ namespace
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
-        resident_host_travel, resident_host_travel_release,
+        resident_host_travel, resident_host_travel_release, resident_host_recovery_travel,
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact, resident_melee_contact,
         resident_power_report, resident_power_project, resident_power_release,
@@ -230,6 +230,7 @@ namespace
         std::pair{"native-resident-host-creator-open", NativeCommand::resident_host_creator_open},
         std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture},
         std::pair{"native-resident-host-travel", NativeCommand::resident_host_travel},
+        std::pair{"native-resident-host-recovery-travel", NativeCommand::resident_host_recovery_travel},
         std::pair{"native-resident-host-travel-release", NativeCommand::resident_host_travel_release}
     };
     constexpr std::array host_guest_actions{
@@ -1190,6 +1191,13 @@ namespace
     {
         static const bool enabled = resident_party_enabled() &&
             environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
+        return enabled;
+    }
+
+    bool resident_wipe_travel_enabled()
+    {
+        static const bool enabled = resident_wipe_enabled() &&
+            environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF");
         return enabled;
     }
 
@@ -2504,6 +2512,7 @@ namespace
     void append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host);
     void clear_resident_party();
     void clear_resident_wipe();
+    void append_wipe_arrival(std::string&, const silverfish::native_host_resume::OrdinaryObservation&);
 
     bool tick_native_resident_guest(RC::Unreal::UEngine* engine,
                                     std::shared_ptr<const std::string>* reply_frame = nullptr)
@@ -3295,6 +3304,7 @@ namespace
                 }
                 frame.push_back('\n');
             }
+            if (resident_wipe_travel_enabled()) append_wipe_arrival(frame, *observation);
             const auto append_host_save = [&frame](std::string_view state, std::string_view generation,
                                                    std::string_view map, std::string_view pawn, const auto& saved) {
                 frame.append("native-host-save\t").append(state).push_back('\t');
@@ -3613,6 +3623,8 @@ namespace
         return refuse("The native host guest command arguments did not match");
     }
 
+    silverfish::native_save_scope::TitleResult run_wipe_travel(RC::Unreal::UWorld*, const NativeFields&);
+
     silverfish::native_save_scope::TitleResult run_resident_host(NativeCommand action,
         const NativeFields& fields, RC::Unreal::UEngine* engine)
     {
@@ -3641,6 +3653,8 @@ namespace
                 return {true, true, "zone travel request released"};
             return reject("exit_crossing_unavailable");
         }
+        if (action == NativeCommand::resident_host_recovery_travel)
+            return run_wipe_travel(startup::command_world(engine), fields);
         if (action == NativeCommand::resident_host_travel &&
             fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
         {

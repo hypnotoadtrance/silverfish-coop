@@ -1,10 +1,11 @@
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 from types import SimpleNamespace
 
 from tools.silverfish import native_resident_party as recovery
 from tools.silverfish import native_resident_wipe as wipe
 from tools.silverfish import party
+from tools.silverfish.service import Host
 
 from tests.test_native_resident_party import (
     AREA, BRIDGE, EPOCH, HOST_PAWN, HOST_VISIT, LOCAL_GUEST_PAWN, NEAR, NEAR_PAWN, OPERATION, SAVE, SESSION,
@@ -13,6 +14,8 @@ from tests.test_native_resident_party import (
 
 
 IDENTIFIER = "9" * 32
+DESTINATION = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+DESTINATION_VISIT = "8" * 32
 HOST_ITEM, GUEST_ITEM, LOCKED = "A" * 32, "B" * 32, "C" * 32
 ANCHOR = ["rest", f"SavePoint_BP_C {AREA}.Observitory_P:PersistentLevel.SavePoint_BP_C_3",
           "arrow", "SavePoint_BP_C_3-Bed", "1", "2", "3", "0", "90", "0", "1", "0", "0", "1"]
@@ -60,6 +63,54 @@ class WipeDraftTests(unittest.TestCase):
 
 
 class HostWipeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_host_advances_wipe_after_requests_before_publication(self):
+        for capable, has_draft, unsafe, advances in (
+            (True, False, False, True),
+            (False, True, False, True),
+            (False, False, False, False),
+            (True, True, True, False),
+        ):
+            with self.subTest(capable=capable, has_draft=has_draft, unsafe=unsafe):
+                game = {"map": AREA, "state": "hosting"}
+                if capable:
+                    game[wipe.CAPABILITY] = True
+                worker = SimpleNamespace(draft=object() if has_draft else None, advance=AsyncMock())
+                host = SimpleNamespace(
+                    stopping=False, last_game=game, native_checkpoint_unsafe=unsafe,
+                    wire_board_enabled=False, observe=AsyncMock(), stock_doors=SimpleNamespace(settle=Mock()),
+                    sync_native_health_limits=Mock(), remember_resident_guest_states=Mock(),
+                    guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
+                    resident_quest_rewards=SimpleNamespace(settle=AsyncMock()), resident_wipe=worker,
+                    service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
+                    service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
+                    publish_host_status=Mock(), native_request_ready=object(),
+                )
+
+                async def finish_tick(*_args, **_kwargs):
+                    host.stopping = True
+
+                bridge = SimpleNamespace(
+                    process=SimpleNamespace(poll=Mock(return_value=None)), stock_door_confirmations=Mock(return_value=[]),
+                    wait_for_interaction=AsyncMock(side_effect=finish_tick),
+                )
+                transport = object()
+                order = Mock()
+                order.attach_mock(host.service_requests, "requests")
+                order.attach_mock(worker.advance, "advance")
+                order.attach_mock(host.publish_host_status, "publish")
+
+                await Host.run_resident_host(host, bridge, transport)
+
+                expected = [call.requests(bridge, transport)]
+                if advances:
+                    expected.append(call.advance(host, bridge, transport))
+                    worker.advance.assert_awaited_once_with(host, bridge, transport)
+                else:
+                    worker.advance.assert_not_awaited()
+                expected.append(call.publish(transport, bridge))
+                self.assertEqual(order.mock_calls, expected)
+                bridge.wait_for_interaction.assert_awaited_once_with(.25, wake_event=host.native_request_ready)
+
     async def test_guest_continue_keeps_party_downed_until_both_prepare(self):
         host = PartyHost()
         host.recipients = {NEAR: host.recipients[NEAR]}
@@ -122,6 +173,57 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verbs().count("close"), 1)
 
 
+
+    async def test_cross_map_waits_for_guest_source_settlement_before_travel(self):
+        host = PartyHost()
+        host.recipients = {NEAR: host.recipients[NEAR]}
+        host.resident_party = recovery.HostRecovery()
+        visit = (AREA, SAVE, HOST_VISIT)
+        host.resident_party.visit = visit
+        host.resident_party.casualties = {"host": recovery.Casualty(HOST_PAWN, "1", "downed"),
+                                          NEAR: recovery.Casualty(NEAR_PAWN, "2", "downed")}
+        for owner in host.roles().values():
+            host.party["players"][owner].update(downed=True, health=0)
+        host.party["wipe"] = {"id": IDENTIFIER, "roster": list(host.roles().values())}
+        host.allowed_maps = {AREA, DESTINATION}
+        host.travel_refusal = Mock(return_value=None)
+        host.switch_zone = AsyncMock(return_value={"ok": True})
+        worker = wipe.HostWipe()
+        rules = wipe.Rules(1, False, False)
+        route = wipe.TravelRoute(DESTINATION, "SavePoint_BP_C_1-CrossRoads_P-", False, True, 1, rules)
+        worker.travel = wipe.WipeTravel(route, DESTINATION_VISIT)
+        members = {"host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2")}
+        worker.draft = draft = wipe.Draft(IDENTIFIER, visit, EPOCH, members, rules)
+        for owner, item in (("host", HOST_ITEM), (NEAR, GUEST_ITEM)):
+            draft.capture(owner, {item: "selectable"})
+        draft.confirm("host", SESSION, [HOST_ITEM])
+        draft.confirm(NEAR, OPERATION, [GUEST_ITEM])
+        draft.prepare("host", (HOST_ITEM,))
+        draft.prepare(NEAR, (GUEST_ITEM,))
+        worker.shown = True
+        worker.host_plans.update(members)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"host": 100, NEAR: 100}))
+        transport = object()
+        await worker.advance(host, bridge, transport)
+        bridge.command.assert_not_awaited()
+        host.switch_zone.assert_not_awaited()
+        self.assertEqual(worker.view(host, NEAR)["departure"], [DESTINATION_VISIT, route.wire()])
+
+        with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):
+            worker.action(host, NEAR, wipe.DEPARTED, OPERATION, f"{DESTINATION_VISIT}@{IDENTIFIER}@-")
+        worker.action(host, NEAR, wipe.DEPARTED, OPERATION, f"{EPOCH}@{IDENTIFIER}@-")
+        worker.retry_at = 0
+        await worker.advance(host, bridge, transport)
+        bridge.command.assert_awaited_once_with(wipe.HOST, *visit, "host", HOST_PAWN, IDENTIFIER, "depart", "-",
+                                               timeout=1.5, update_status=False)
+        host.switch_zone.assert_awaited_once_with(bridge, transport, DESTINATION, None, host.roles(),
+                                                  recheck_party=True, wipe_travel=worker.travel)
+        self.assertTrue(host.party["players"][NEAR]["downed"])
+        candidate = worker.checkpoint_party(host, worker.travel)
+        self.assertFalse(candidate["players"][NEAR]["downed"])
+        self.assertIsNone(candidate["wipe"])
+
+
 class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
     async def test_applies_recovery_after_local_plan_and_retries_failed_report(self):
         frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
@@ -158,6 +260,56 @@ class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(commands, ["capture", "show", "prepare", "recover", "close", "failed"])
         self.assertFalse(worker.blocks_projection(client))
         self.assertTrue(worker.arrived)
+
+
+
+    async def test_cross_map_keeps_source_authorization_until_exact_destination(self):
+        route = wipe.TravelRoute(DESTINATION, "SavePoint_BP_C_1-CrossRoads_P-", False, True, 1, wipe.Rules(1, False, False))
+        source = (SESSION, EPOCH, AREA, LOCAL_GUEST_PAWN)
+        scope = [source]
+        frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
+                 "limit": 1, "confirmed": [GUEST_ITEM], "awaiting": 0, "drop": False, "lose": False,
+                 "departure": [DESTINATION_VISIT, route.wire()]}
+        verbs = []
+
+        async def command(action, session, epoch, area, save, pawn, identifier, verb, argument, **kwargs):
+            self.assertEqual((session, epoch, area, pawn), scope[0])
+            self.assertEqual((action, save, identifier), (wipe.GUEST, SAVE, IDENTIFIER))
+            verbs.append(verb)
+            if verb == "depart":
+                return {NEAR: 100}
+            return True
+
+        async def relay(action, operation, target):
+            return {"wipe_id": IDENTIFIER, "action": action}
+
+        client = SimpleNamespace(stock_interaction_scope=lambda: scope[0], last_game={"save_scope": SAVE},
+                                 gameplay={wipe.FRAME: frame}, gameplay_seen=wipe.time.monotonic(),
+                                 invite={"character_id": NEAR},
+                                 bridge=SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock(side_effect=command)),
+                                 gameplay_action=AsyncMock(side_effect=relay), control=Mock())
+        worker = wipe.GuestWipe()
+        await worker.sync(client)
+        self.assertEqual(verbs, ["capture", "show", "prepare", "depart"])
+
+        anchor = ANCHOR.copy()
+        anchor[3] = route.bed
+        new_pawn = LOCAL_GUEST_PAWN.replace(AREA, DESTINATION)
+        scope[0] = SESSION, DESTINATION_VISIT, DESTINATION, new_pawn
+        frame = {"session": SESSION, "epoch": DESTINATION_VISIT, "map": DESTINATION, "id": IDENTIFIER,
+                 "arrival": [SAVE, AREA, anchor, POSITIONS[NEAR][1]]}
+        client.gameplay[wipe.FRAME] = frame
+        worker.retry_at = 0
+        await worker.sync(client)
+        self.assertEqual(verbs[-1], "depart")
+
+        frame["arrival"][0] = EPOCH
+        worker.retry_at = 0
+        await worker.sync(client)
+        self.assertEqual(verbs[-1], "arrive")
+        self.assertTrue(worker.arrived)
+        self.assertEqual([entry.args[0] for entry in client.gameplay_action.await_args_list],
+                         [wipe.PREPARED, wipe.DEPARTED, wipe.ARRIVED])
 
 
 class WipeReceiptTests(unittest.TestCase):

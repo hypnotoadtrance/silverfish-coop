@@ -1338,6 +1338,34 @@ namespace
     std::string stock_guest_prop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_party_fixture_enabled();
     std::string stock_party_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+
+    struct WipeFixtureLease
+    {
+        Lease scene;
+        U::FWeakObjectPtr save;
+        Clock::time_point expires;
+    };
+
+    // The stock wipe chooser supersedes the real Pause exit offer. Keep
+    // only the proof's own seeded seat alive for bounded chooser actions.
+    std::optional<WipeFixtureLease> wipe_fixture_lease;
+
+    std::optional<Lease> seeded_wipe_lease(const ZoneFixtureRequest& request)
+    {
+        if (!wipe_fixture_lease) return {};
+        const auto& held = *wipe_fixture_lease;
+        if (!native_scene || native_scene->identity.native_scene != held.scene.native_scene ||
+            Clock::now() >= held.expires || !held.save.Get() ||
+            object_field(native_scene->seat.pawn.Get(), STR("Save")) != held.save.Get() ||
+            object_field(native_scene->seat.instance.Get(), STR("SaveSlot_Ref")) != held.save.Get())
+        {
+            wipe_fixture_lease.reset();
+            return {};
+        }
+        if (request.action < 106 || request.action > 108 || request.token != held.scene.token ||
+            !enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") || !native_scene->seat.current(held.scene)) return {};
+        return held.scene;
+    }
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
 #endif
@@ -1358,9 +1386,13 @@ namespace
         std::string result = "zone_fixture_pause_lease_unavailable";
         try
         {
-            const auto lease = read_lease();
-            if (native_scene && lease && lease->native_scene && lease->token == request->token &&
-                native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
+            auto lease = read_lease();
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+            if (const auto seeded = seeded_wipe_lease(*request)) lease = seeded;
+#endif
+            if (native_scene && lease && native_scene->identity.native_scene == lease->native_scene &&
+                lease->token == request->token && native_scene->identity.role == lease->role &&
+                native_scene->seat.current(*lease))
             {
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
                 if (request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled())
@@ -1396,7 +1428,17 @@ namespace
                 else if (request->action >= 96 && request->action <= 100 && stock_guest_prop_fixture_enabled(request->action))
                     result = stock_guest_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 101 && request->action <= 109 && stock_party_fixture_enabled())
+                {
                     result = stock_party_fixture_run(native_scene->seat, *request, lease->role);
+                    if (request->action == 104 && native_scene && native_scene->identity.native_scene == lease->native_scene)
+                    {
+                        if (result.starts_with("stock-party-wipe-staged\t") || result == "stock-party-wipe-guest-seeded")
+                            wipe_fixture_lease = WipeFixtureLease{*lease,
+                                object_field(native_scene->seat.pawn.Get(), STR("Save")), Clock::now() + std::chrono::seconds{60}};
+                        else if (result == "stock-party-wipe-rules-restored")
+                            wipe_fixture_lease.reset();
+                    }
+                }
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
                 else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||

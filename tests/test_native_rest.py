@@ -47,6 +47,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.guest_inventory_snapshots = SimpleNamespace(transfers={})
         host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock())
         host.resident_party = SimpleNamespace(visit=None)
+        host.resident_wipe = SimpleNamespace(draft=None)
         host.service_native_rest_requests = partial(Host.service_native_rest_requests, host)
         host.service_guest_native_batch = AsyncMock()
         host.service_requests = AsyncMock()

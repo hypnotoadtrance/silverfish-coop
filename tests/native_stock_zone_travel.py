@@ -73,6 +73,7 @@ class StockZoneFixture:
         self.copy = library.SilverfishZoneTravelFixtureCopyV1
         self.copy.argtypes, self.copy.restype = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32
         self.worker, self.pause_exit, self.role = worker, pause_exit, role
+        self._wipe_token = None
 
     async def action(self, action, pawn=""):
         def offered():
@@ -82,17 +83,25 @@ class StockZoneFixture:
             return None
 
         def submit():
-            token = offered()
-            return self.submit(token.encode("ascii"), action, pawn.encode("ascii")) if token else None
+            token = self._wipe_token if 106 <= action <= 108 and self._wipe_token else offered()
+            if token and (serial := self.submit(token.encode("ascii"), action, pawn.encode("ascii"))):
+                return serial, token
+            return None
 
-        serial = await wait_for(submit, f"the {self.role} fixture to accept action {action}", timeout=12)
+        serial, token = await wait_for(submit, f"the {self.role} fixture to accept action {action}", timeout=12)
         buffer = ctypes.create_string_buffer(16_384)
 
         def read():
             size = self.copy(serial, buffer, len(buffer))
             return buffer[:size] if size else None
 
-        return await wait_for(read, f"the exact stock zone fixture action {action}", timeout=7)
+        result = await wait_for(read, f"the exact stock zone fixture action {action}", timeout=7)
+        if action == 104:
+            if result.startswith(b"stock-party-wipe-staged\t") or result == b"stock-party-wipe-guest-seeded":
+                self._wipe_token = token
+            elif result == b"stock-party-wipe-rules-restored":
+                self._wipe_token = None
+        return result
 
 
 def stock_inventory(profile, guid, name):

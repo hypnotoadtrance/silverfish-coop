@@ -18,6 +18,9 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         std::optional<wipe_rest::RecoveryAnchor> rest;
         std::vector<wipe_rest::RecoveryPlacement> placements;
         std::string guest_receipt;
+        std::optional<wipe_rest::RecoveryRoute> route;
+        std::vector<std::pair<std::string, double>> departure_vitals;
+        std::string departure_argument;
 
         bool matches(const party_view::Target& target, std::string_view wipe) const
         {
@@ -93,28 +96,53 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto observed = host::observe_ordinary(target.world, std::nullopt);
         if (target.seat != party_view::Seat::host || !observed) return wipe_error("native_wipe_rest_scope_unavailable");
         std::string_view refusal;
-        const auto anchor = wipe_rest::inspect_recovery(*observed, &refusal);
-        if (!anchor) return wipe_error(refusal);
-        resident_wipe->rest = *anchor;
-        const auto& rules = anchor->rules;
+
+        const auto route = wipe_rest::inspect_recovery_route(*observed, &refusal);
+        if (!route) return wipe_error(refusal);
+        const bool crossing = route->destination != route->source;
+        if (crossing && !resident_wipe_travel_enabled()) return wipe_error("party_recovery_requires_level_travel");
+        if (!crossing)
+        {
+            const auto anchor = wipe_rest::inspect_recovery(*observed, &refusal);
+            if (!anchor) return wipe_error(refusal);
+            resident_wipe->rest = *anchor;
+        }
+        resident_wipe->route = *route;
+        const auto& rules = route->rules;
         std::string proof;
         append_loot_columns(proof, {rules.extraction ? std::to_string(rules.keep_slots) : "-",
             rules.drop_bone_pile ? "1" : "0", rules.lose_slot_per_death ? "1" : "0"});
+        if (crossing)
+            append_loot_columns(proof, {route->destination, route->bed.empty() ? "-" : route->bed,
+                route->default_start ? "1" : "0", std::to_string(rules.keep_slots)});
         return {"inspected", "-", std::move(proof)};
     }
 
 
-    std::string wipe_recovery_receipt(const ResidentWipe& wipe)
+    void append_wipe_anchor(std::string& rows, const wipe_rest::RecoveryAnchor& rest)
     {
-        const auto& rest = *wipe.rest;
         const auto& pos = rest.position;
         const auto& rot = rest.rotation;
-        std::string rows;
         append_loot_columns(rows, {"rest", rest.actor, rest.placement, rest.bed.empty() ? "-" : rest.bed,
             std::to_string(pos[0]), std::to_string(pos[1]), std::to_string(pos[2]),
             std::to_string(rot[0]), std::to_string(rot[1]), std::to_string(rot[2]),
             rest.rules.extraction ? "1" : "0", rest.rules.drop_bone_pile ? "1" : "0",
             rest.rules.lose_slot_per_death ? "1" : "0", std::to_string(rest.rules.keep_slots)});
+    }
+
+    void append_wipe_arrival(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& observed)
+    {
+        if (!observed.recovery_anchor || !native_scope_id(observed.recovery_wipe)) return;
+        std::string row;
+        append_wipe_anchor(row, *observed.recovery_anchor);
+        frame.append("native-resident-wipe-arrival\t").append(observed.recovery_wipe).append("\t")
+            .append(observed.map).append("\t").append(row.substr(5));
+    }
+
+    std::string wipe_recovery_receipt(const ResidentWipe& wipe)
+    {
+        std::string rows;
+        append_wipe_anchor(rows, *wipe.rest);
         for (const auto& placement : wipe.placements)
             append_loot_columns(rows, {"member", placement.character, placement.pawn,
                 std::to_string(placement.position[0]), std::to_string(placement.position[1]),
@@ -167,6 +195,39 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         return {"recovered", "-", wipe_recovery_receipt(wipe)};
     }
 
+    std::optional<std::pair<wipe_rest::RecoveryAnchor, wipe_rest::RecoveryPlacement>> read_wipe_placement(
+        const party_view::Target& target, std::string_view owner, std::span<const std::string_view, 18> f)
+    {
+        const auto slots = unsigned_field(f[12]);
+        const auto bit = [](std::string_view text) { return text == "1" || text == "0"; };
+        if (!bit(f[9]) || !bit(f[10]) || !bit(f[11]) || !slots || *slots > 10 || f[13] != owner)
+            return {};
+        std::array<double, 6> anchor{};
+        std::array<double, 4> vitals{};
+        for (std::size_t index = 0; index < anchor.size(); ++index)
+        {
+            const auto value = title_number<double>(f[3 + index]);
+            if (!value || !std::isfinite(*value) || std::abs(*value) > 1.e8)
+                return {};
+            anchor[index] = *value;
+        }
+        for (std::size_t index = 0; index < vitals.size(); ++index)
+        {
+            const auto value = title_number<double>(f[14 + index]);
+            if (!value || !std::isfinite(*value) || std::abs(*value) > 1.e8)
+                return {};
+            vitals[index] = *value;
+        }
+        if (vitals[3] <= 0. || vitals[3] > 1.e6) return {};
+
+        const wipe_rest::RecoveryAnchor rest{std::string(target.map), f[2] == "-" ? "" : std::string(f[2]),
+            std::string(f[0]), std::string(f[1]), {anchor[0], anchor[1], anchor[2]}, {anchor[3], anchor[4], anchor[5]},
+            {f[9] == "1", f[10] == "1", f[11] == "1", static_cast<int>(*slots)}};
+        const wipe_rest::RecoveryPlacement placement{std::string(f[13]),
+            RC::to_utf8_string(target.pawn->GetFullName()), {vitals[0], vitals[1], vitals[2]}, vitals[3]};
+        return std::pair{rest, placement};
+    }
+
     WipeReply recover_resident_guest_wipe(const party_view::Target& target, std::string_view owner,
         std::string_view argument)
     {
@@ -174,36 +235,10 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (!wipe.guest_receipt.empty())
             return wipe.guest_receipt == argument ? WipeReply{"applied", "-", {}} : wipe_error("native_wipe_recovery_changed");
         const auto fields = wipe_parts<18>(argument, '|');
-        if (!fields) return wipe_error("native_wipe_recovery_arguments");
-        const auto& f = *fields;
-        const auto slots = unsigned_field(f[12]);
-        const auto bit = [](std::string_view text) { return text == "1" || text == "0"; };
-        if (!bit(f[9]) || !bit(f[10]) || !bit(f[11]) || !slots || *slots > 10 || f[13] != owner)
-            return wipe_error("native_wipe_recovery_arguments");
-        std::array<double, 6> anchor{};
-        std::array<double, 4> vitals{};
-        for (std::size_t index = 0; index < anchor.size(); ++index)
-        {
-            const auto value = title_number<double>(f[3 + index]);
-            if (!value || !std::isfinite(*value) || std::abs(*value) > 1.e8)
-                return wipe_error("native_wipe_recovery_anchor");
-            anchor[index] = *value;
-        }
-        for (std::size_t index = 0; index < vitals.size(); ++index)
-        {
-            const auto value = title_number<double>(f[14 + index]);
-            if (!value || !std::isfinite(*value) || std::abs(*value) > 1.e8)
-                return wipe_error("native_wipe_recovery_position");
-            vitals[index] = *value;
-        }
-        if (vitals[3] <= 0. || vitals[3] > 1.e6 || wipe.seats.size() != 1 || !wipe.seats.front().plan)
+        const auto arrival = fields ? read_wipe_placement(target, owner, *fields) : std::nullopt;
+        if (!arrival || wipe.seats.size() != 1 || !wipe.seats.front().plan)
             return wipe_error("native_wipe_recovery_plan_unavailable");
-
-        const wipe_rest::RecoveryAnchor rest{std::string(target.map), f[2] == "-" ? "" : std::string(f[2]),
-            std::string(f[0]), std::string(f[1]), {anchor[0], anchor[1], anchor[2]}, {anchor[3], anchor[4], anchor[5]},
-            {f[9] == "1", f[10] == "1", f[11] == "1", static_cast<int>(*slots)}};
-        const wipe_rest::RecoveryPlacement placement{std::string(f[13]),
-            RC::to_utf8_string(target.pawn->GetFullName()), {vitals[0], vitals[1], vitals[2]}, vitals[3]};
+        const auto& [rest, placement] = *arrival;
         const auto preflight = wipe_rest::recover_local(target, rest, placement, true);
         if (preflight.outcome != wipe_rest::Outcome::inspected) return wipe_error(preflight.reason);
         const std::array plans{wipe_inventory::OwnerCommit{target, wipe.seats.front().plan}};
@@ -217,9 +252,171 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         return {"applied", "-", {}};
     }
 
-    WipeReply project_resident_wipe(const party_view::Target& target, std::string_view wipe,
-        std::string_view owner, std::string_view verb, std::string_view argument)
+
+    std::optional<wipe_rest::RecoveryRoute> wipe_route(std::span<const std::string_view, 7> values,
+        std::string_view source)
     {
+        const auto bit = [](std::string_view text) { return text == "1" || text == "0"; };
+        const auto slots = unsigned_field(values[6]);
+        if (!values[0].starts_with("/Game/") || values[0] == source || values[0].size() > 300 ||
+            values[1].size() > 160 || !bit(values[2]) || !bit(values[3]) || !bit(values[4]) ||
+            !bit(values[5]) || !slots || *slots > 10 || (values[1] == "-") != (values[2] == "1"))
+            return {};
+        return wipe_rest::RecoveryRoute{std::string(source), std::string(values[0]),
+            values[1] == "-" ? "" : std::string(values[1]), values[2] == "1",
+            {values[3] == "1", values[4] == "1", values[5] == "1", static_cast<int>(*slots)}};
+    }
+
+    WipeReply depart_resident_wipe(const party_view::Target& target, std::string_view owner,
+        std::string_view session, std::string_view argument)
+    {
+        namespace guest = silverfish::native_guest_join;
+        auto& wipe = *resident_wipe;
+        if (!resident_wipe_travel_enabled() || target.seat == party_view::Seat::host_guest)
+            return wipe_error("native_wipe_departure_unavailable");
+        const bool host = target.seat == party_view::Seat::host;
+        const auto append_vitals = [&] {
+            std::string body;
+            for (const auto& [character, health] : wipe.departure_vitals)
+                append_loot_columns(body, {character, std::to_string(health)});
+            return WipeReply{"prepared", "-", std::move(body)};
+        };
+        if (!wipe.departure_vitals.empty())
+            return argument == wipe.departure_argument ? append_vitals() : wipe_error("native_wipe_departure_changed");
+
+        std::optional<guest::RecoveryVisit> guest_visit;
+        std::optional<wipe_rest::RecoveryRoute> supplied_route;
+        if (host)
+        {
+            if (argument != "-" || !wipe.route || wipe.route->source == wipe.route->destination)
+                return wipe_error("native_wipe_departure_route_unavailable");
+        }
+        else
+        {
+            const auto fields = wipe_parts<8>(argument, '|');
+            if (!fields || !native_scope_id(fields->front()) || fields->front() == target.visit)
+                return wipe_error("native_wipe_departure_invalid_visit");
+            supplied_route = wipe_route(std::span{*fields}.subspan<1>(), target.map);
+            if (!supplied_route) return wipe_error("native_wipe_departure_route_unavailable");
+            // The fields in argument are borrowed for this synchronous game-thread command.
+            guest_visit = guest::RecoveryVisit{target.scope, session, target.visit,
+                argument.substr(0, 32), wipe.identifier, owner};
+        }
+
+        std::vector<wipe_inventory::OwnerCommit> plans;
+        for (const auto& seat : wipe.seats)
+        {
+            auto* pawn = seat.pawn.Get();
+            if (!pawn || !seat.plan) return wipe_error("native_wipe_departure_plan_unavailable");
+            const auto bound = host ? resident_party_host_target(target.world, target.map, target.scope, target.visit,
+                seat.owner, RC::to_utf8_string(pawn->GetFullName())) : std::optional{target};
+            if (!bound || bound->save != seat.save.Get() || bound->pawn != pawn || !party_view::downed(*bound))
+                return wipe_error("native_wipe_departure_owner_changed");
+            plans.push_back({*bound, seat.plan});
+        }
+        if (plans.empty() || (!host && plans.size() != 1)) return wipe_error("native_wipe_departure_plan_unavailable");
+
+        std::vector<std::pair<std::string, double>> vitals;
+        for (std::size_t index = 0; index < plans.size(); ++index)
+        {
+            const auto result = wipe_rest::prepare_recovery_departure(plans[index].target, true);
+            if (result.outcome != wipe_rest::Outcome::inspected) return wipe_error(result.reason);
+            vitals.emplace_back(wipe.seats[index].owner, result.health);
+        }
+        if (guest_visit)
+        {
+            const auto authorized = guest::authorize_recovery_arrival(target.world, *guest_visit, *supplied_route);
+            if (!authorized.accepted) return wipe_error(authorized.message);
+        }
+        const auto committed = wipe_inventory::commit(plans);
+        if (!committed.applied) return wipe_error(committed.reason);
+        for (std::size_t index = 0; index < plans.size(); ++index)
+        {
+            const auto result = wipe_rest::prepare_recovery_departure(plans[index].target);
+            if (result.outcome != wipe_rest::Outcome::applied || result.health != vitals[index].second)
+                return wipe_error(result.reason);
+        }
+        wipe.departure_vitals = std::move(vitals);
+        wipe.departure_argument = argument;
+        return append_vitals();
+    }
+
+    silverfish::native_save_scope::TitleResult run_wipe_travel(RC::Unreal::UWorld* world, const NativeFields& fields)
+    {
+        namespace host = silverfish::native_host_resume;
+        namespace save = silverfish::native_save_scope;
+        namespace guests = silverfish::native_host_guest_save;
+        const auto refusal = [](std::string_view error) { return save::TitleResult{false, false, error}; };
+        if (!resident_wipe_travel_enabled() || !resident_wipe || !world || fields.count < 7 ||
+            fields.count > 13 || !(fields.count % 2)) return refusal("native_wipe_travel_unavailable");
+        const auto& value = fields.values;
+        const auto& wipe = *resident_wipe;
+        if (!wipe.route || wipe.world.Get() != world || wipe.scope != value[2] || wipe.map != value[3] ||
+            wipe.route->destination != value[4] || wipe.identifier != value[5] ||
+            wipe.departure_vitals.size() != (fields.count - 7) / 2 + 1 || !stock_generation(value[6]))
+            return refusal("native_wipe_travel_source_changed");
+        std::array<guests::TravelSave, 3> saves;
+        const auto count = (fields.count - 7) / 2;
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            const auto field = 7 + 2 * index;
+            if (value[field] == "host" || !stock_generation(value[field + 1]) ||
+                std::ranges::find(wipe.departure_vitals, value[field],
+                    &std::pair<std::string, double>::first) == wipe.departure_vitals.end())
+                return refusal("native_wipe_travel_source_changed");
+            saves[index] = {value[field], value[field + 1]};
+        }
+        if (!wipe_chooser::clear_chooser(world)) return refusal("native_wipe_chooser_close_unverified");
+        return host::change_ordinary_recovery(world, wipe.scope, wipe.identifier, *wipe.route,
+            value[6], std::span{saves}.first(count));
+    }
+
+    WipeReply arrive_resident_wipe(const party_view::Target& target, std::string_view identifier, std::string_view owner,
+        std::string_view verb, std::string_view argument, std::string_view session)
+    {
+        namespace guest = silverfish::native_guest_join;
+        namespace host = silverfish::native_host_resume;
+        const auto fields = wipe_parts<20>(argument, '|');
+        if (!resident_wipe_travel_enabled() || !fields || !native_scope_id((*fields)[0]) ||
+            !(*fields)[1].starts_with("/Game/") || (*fields)[1] == target.map)
+            return wipe_error("native_wipe_arrival_arguments");
+        const auto arrival = read_wipe_placement(target, owner, std::span{*fields}.subspan<2>());
+        if (!arrival) return wipe_error("native_wipe_arrival_arguments");
+        const auto& [anchor, placement] = *arrival;
+        wipe_rest::RecoveryResult result;
+        if (verb == "arrive" && target.seat == party_view::Seat::guest)
+        {
+            const guest::RecoveryVisit visit{target.scope, session, (*fields)[0], target.visit, identifier, owner};
+            result = guest::apply_recovery_arrival(target.world, visit, placement.pawn, anchor, placement);
+        }
+        else if (verb == "place" && target.seat == party_view::Seat::host_guest)
+        {
+            const auto observed = host::observe_ordinary(target.world, std::nullopt);
+            if (!observed || observed->recovery_wipe != identifier || !observed->recovery_anchor)
+                return wipe_error("native_wipe_arrival_scope_unavailable");
+            const auto& exact_anchor = *observed->recovery_anchor;
+            if (anchor.map != exact_anchor.map || anchor.bed != exact_anchor.bed || anchor.actor != exact_anchor.actor ||
+                anchor.rules != exact_anchor.rules || anchor.placement != exact_anchor.placement)
+                return wipe_error("native_wipe_arrival_marker_changed");
+            const wipe_rest::RecoveryRoute route{std::string((*fields)[1]), exact_anchor.map, exact_anchor.bed,
+                exact_anchor.placement == "player_start", exact_anchor.rules};
+            result = wipe_rest::recover_arrived_host_guest(target, route, exact_anchor, placement);
+        }
+        else return wipe_error("native_wipe_arrival_owner_unavailable");
+        if (result.outcome != wipe_rest::Outcome::applied || result.placements.size() != 1)
+            return wipe_error(result.reason);
+        const auto& placed = result.placements.front();
+        std::string row;
+        append_loot_columns(row, {std::to_string(placed.position[0]), std::to_string(placed.position[1]),
+            std::to_string(placed.position[2]), std::to_string(placed.health)});
+        return {"placed", "-", std::move(row)};
+    }
+
+    WipeReply project_resident_wipe(const party_view::Target& target, std::string_view wipe,
+        std::string_view owner, std::string_view verb, std::string_view argument, std::string_view session)
+    {
+        if (verb == "arrive" || verb == "place")
+            return arrive_resident_wipe(target, wipe, owner, verb, argument, session);
         const bool binding_start = verb == "capture" || verb == "inspect";
         if (resident_wipe && !resident_wipe->matches(target, wipe))
         {
@@ -233,7 +430,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             if (verb == "close") return {"applied", "-", {}};
             if (!binding_start || argument != "-") return wipe_error("native_wipe_binding_unavailable");
             resident_wipe = ResidentWipe{target.world, std::string(target.scope), std::string(target.visit),
-                std::string(target.map), std::string(wipe), {}, {}, {}, {}};
+                std::string(target.map), std::string(wipe), {}, {}, {}, {}, {}, {}, {}};
         }
         if (verb == "close" && argument == "-" && target.seat != party_view::Seat::host_guest)
         {
@@ -248,6 +445,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             return wipe_error("native_wipe_recovery_owner_unavailable");
         }
         if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
+        if (verb == "depart") return depart_resident_wipe(target, owner, session, argument);
         if (verb == "inspect" && argument == "-") return inspect_resident_wipe(target);
 
         auto& seats = resident_wipe->seats;
@@ -349,7 +547,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
                     std::string{target->scope.substr(0, 8)} + '-' + std::string{target->scope.substr(8, 4)} + '-' +
                     std::string{target->scope.substr(12, 4)} + '-' + std::string{target->scope.substr(16, 4)} + '-' +
                     std::string{target->scope.substr(20)};
-                try { result = project_resident_wipe(*target, id, host ? fields[5] : guest_owner, verb, argument); }
+                try { result = project_resident_wipe(*target, id, host ? fields[5] : guest_owner, verb, argument, host ? "" : fields[2]); }
                 catch (const std::exception&) { result = wipe_error("native_wipe_native_failure"); }
             }
         }

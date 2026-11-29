@@ -1,7 +1,9 @@
 #include "stock_rest.hpp"
 
 #include "guest_join.hpp"
+#include "guest_regen.hpp"
 #include "host_resume.hpp"
+#include "host_travel.hpp"
 #include "resident_party_view.hpp"
 #include "weather_reflection.hpp"
 
@@ -1273,27 +1275,19 @@ namespace
     constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
     constexpr double recovery_radius = 260.;
 
+    bool recovery_listen_seat(const session::HostRoster&, Unreal::UObject* save);
+
     bool recovery_host(const host_resume::OrdinaryObservation& host)
     {
-        if (!Unreal::IsInGameThreadRaw() || !Unreal::UnrealInitializer::ShouldUseHashTables() ||
-            !host_resume::ordinary_active() || host.phase != session::Phase::hosting || !host.roster ||
+        if (!Unreal::IsInGameThreadRaw() || host.phase != session::Phase::hosting || !host.roster ||
             !host.connection || host.connection->pawns.empty() || host.scope.empty() ||
             silverfish::native_save_scope::selected_id() != host.scope) return false;
         const auto& snapshot = *host.connection;
         const auto& roster = *host.roster;
         const auto& local = snapshot.pawns.front();
-        auto* world = snapshot.world;
-        auto* instance = object_field(world, STR("OwningGameInstance"));
-        auto* player = object_field(snapshot.controller, STR("Player"));
-        return is_live(world) && roster.world == world && !snapshot.server_connection && is_live(snapshot.driver) &&
-            roster.driver == snapshot.driver && object_field(world, STR("NetDriver")) == snapshot.driver &&
-            object_field(snapshot.driver, STR("World")) == world && !object_field(snapshot.driver, STR("ServerConnection")) &&
+        return roster.world == snapshot.world && !snapshot.server_connection && roster.driver == snapshot.driver &&
             roster.map == host.map && snapshot.map == host.map && roster.pawn == local.actor &&
-            roster.controller == snapshot.controller && authority(local.actor, world) && authority(roster.controller, world) &&
-            object_field(local.actor, STR("Controller")) == roster.controller && object_field(roster.controller, STR("Pawn")) == local.actor &&
-            is_live(instance) && is_live(player) && sole_local_player(instance, player) &&
-            is_live(local.save) && local.save->GetClassPrivate() == find<Unreal::UClass>(save_class) &&
-            object_field(instance, STR("SaveSlot_Ref")) == local.save && object_field(local.actor, STR("Save")) == local.save;
+            roster.controller == snapshot.controller && recovery_listen_seat(roster, local.save);
     }
 
     std::optional<rest::RecoveryRules> recovery_rules(Unreal::UObject* save)
@@ -1311,6 +1305,80 @@ namespace
         if (limit < 0 || limit > 10) return {};
         return rest::RecoveryRules{extraction->GetPropertyValueInContainer(data),
             drop->GetPropertyValueInContainer(data), shrink->GetPropertyValueInContainer(data), limit};
+    }
+
+    RC::StringViewType profile_package(const Profile& profile)
+    {
+        return profile.world.substr(0, profile.world.find(STR(".")));
+    }
+
+    RC::StringViewType profile_level(const Profile& profile)
+    {
+        return profile.world.substr(profile.world.find(STR(".")) + 1);
+    }
+
+    RC::StringType recovery_bed_id(const Profile& profile)
+    {
+        RC::StringType result{profile.bed};
+        result += STR("-");
+        result += profile_level(profile);
+        result += STR("-");
+        return result;
+    }
+
+    // Saved stock routes name a map by package or by the authored world name.
+    std::optional<rest::RecoveryRoute> read_recovery_route(Unreal::UObject* save, std::string_view source,
+        std::string_view* diagnostic)
+    {
+        if (diagnostic) *diagnostic = "party_recovery_stock_save_schema";
+        auto* respawn = field<Unreal::FStrProperty>(save, STR("RespawnLevel"));
+        auto* saved_bed = field<Unreal::FStrProperty>(save, STR("Bed"));
+        const auto rules = recovery_rules(save);
+        if (!respawn || !saved_bed || !rules) return {};
+        const auto stored_level = respawn->GetPropertyValueInContainer(save);
+        const auto stored_bed = saved_bed->GetPropertyValueInContainer(save);
+        const auto level = bounded_text(stored_level);
+        const auto bed_id = bounded_text(stored_bed);
+        if (!level || !bed_id) return {};
+        if (level->empty() || (bed_id->empty() && (*level == observatory_level || *level == observatory_package)))
+        {
+            if (diagnostic) *diagnostic = {};
+            return rest::RecoveryRoute{std::string{source}, RC::to_utf8_string(observatory_package), {}, true, *rules};
+        }
+
+        const auto profile = std::ranges::find_if(profiles, [&](const Profile& candidate) {
+            return *level == profile_level(candidate) || *level == profile_package(candidate);
+        });
+        if (profile == profiles.end() || *bed_id != recovery_bed_id(*profile))
+        {
+            if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
+            return {};
+        }
+        if (diagnostic) *diagnostic = {};
+        return rest::RecoveryRoute{std::string{source}, RC::to_utf8_string(profile_package(*profile)),
+            RC::to_utf8_string(*bed_id), false, *rules};
+    }
+
+    bool recovery_listen_seat(const session::HostRoster& roster, Unreal::UObject* save)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !Unreal::UnrealInitializer::ShouldUseHashTables() ||
+            !host_resume::ordinary_active() || silverfish::native_save_scope::selected_id().empty() ||
+            !is_live(roster.world) || !is_live(roster.driver) ||
+            !is_live(save) || save->GetClassPrivate() != find<Unreal::UClass>(save_class) ||
+            session::world_package(roster.world) != roster.map) return false;
+        auto* instance = object_field(roster.world, STR("OwningGameInstance"));
+        auto* player = object_field(roster.controller, STR("Player"));
+        return is_live(instance) && instance->GetClassPrivate() == find<Unreal::UClass>(instance_class) &&
+            object_field(roster.world, STR("NetDriver")) == roster.driver &&
+            object_field(roster.driver, STR("World")) == roster.world &&
+            !object_field(roster.driver, STR("ServerConnection")) &&
+            is_live(roster.pawn) && roster.pawn->GetClassPrivate() == find<Unreal::UClass>(pawn_class) &&
+            is_live(roster.controller) && roster.controller->GetClassPrivate() == find<Unreal::UClass>(controller_class) &&
+            authority(roster.pawn, roster.world) && authority(roster.controller, roster.world) &&
+            object_field(roster.pawn, STR("Controller")) == roster.controller &&
+            object_field(roster.controller, STR("Pawn")) == roster.pawn && is_live(player) &&
+            sole_local_player(instance, player) && object_field(instance, STR("SaveSlot_Ref")) == save &&
+            object_field(roster.pawn, STR("Save")) == save;
     }
 
     const Profile* recovery_profile(Unreal::UWorld* world)
@@ -1363,7 +1431,7 @@ namespace
         }
         else
         {
-            const auto expected = RC::StringType{profile->bed} + STR("-") + world->GetName() + STR("-");
+            const auto expected = recovery_bed_id(*profile);
             auto* bed = recovery_actor(world, *profile, profile->bed, bed_class);
             if (!bed || RC::to_wstring(id) != expected) return {};
             if (placement == "arrow")
@@ -1395,43 +1463,55 @@ namespace
     }
 }
 
-std::optional<rest::RecoveryAnchor> rest::inspect_recovery(const host_resume::OrdinaryObservation& host,
+std::optional<rest::RecoveryRoute> rest::inspect_recovery_route(const host_resume::OrdinaryObservation& host,
     std::string_view* diagnostic)
 {
     if (diagnostic) *diagnostic = "party_recovery_host_unavailable";
     if (!recovery_host(host)) return {};
-    auto* world = host.connection->world;
-    auto* save = host.connection->pawns.front().save;
-    const auto rules = recovery_rules(save);
-    auto* respawn = field<Unreal::FStrProperty>(save, STR("RespawnLevel"));
-    auto* saved_bed = field<Unreal::FStrProperty>(save, STR("Bed"));
-    if (diagnostic) *diagnostic = "party_recovery_stock_save_schema";
-    if (!rules || !respawn || !saved_bed) return {};
-    const auto stored_level = respawn->GetPropertyValueInContainer(save);
-    const auto stored_bed = saved_bed->GetPropertyValueInContainer(save);
-    const auto level = bounded_text(stored_level);
-    const auto bed_id = bounded_text(stored_bed);
-    if (!level || !bed_id) return {};
-    const bool default_start = level->empty() || (bed_id->empty() && (*level == observatory_level || *level == observatory_package));
-    const bool same_map = default_start ? RC::to_wstring(host.map) == observatory_package :
-        (*level == world->GetName() || *level == RC::to_wstring(host.map));
-    if (diagnostic) *diagnostic = "party_recovery_requires_level_travel";
-    if (!same_map) return {};
+    return read_recovery_route(host.connection->pawns.front().save, host.map, diagnostic);
+}
+
+std::optional<rest::RecoveryAnchor> rest::resolve_recovery_arrival(const session::HostRoster& roster,
+    Unreal::UObject* canonical, const RecoveryRoute& expected, std::string_view* diagnostic)
+{
+    if (diagnostic) *diagnostic = "party_recovery_destination_host_unavailable";
+    if (expected.source.empty() || roster.map != expected.destination || !recovery_listen_seat(roster, canonical))
+        return {};
+    const auto current = read_recovery_route(canonical, expected.source, diagnostic);
+    if (!current || *current != expected)
+    {
+        if (current && diagnostic) *diagnostic = "party_recovery_plan_changed";
+        return {};
+    }
     if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
-    const auto resolve = [&](std::string_view placement, std::string_view id) {
-        auto anchor = recovery_anchor(world, host.map, placement, id, *rules);
+    auto* world = roster.world;
+    const auto resolve = [&](std::string_view placement) {
+        auto anchor = recovery_anchor(world, expected.destination, placement, expected.bed, expected.rules);
         if (anchor && diagnostic) *diagnostic = {};
         return anchor;
     };
-    if (default_start) return resolve("player_start", {});
-
+    if (expected.default_start) return resolve("player_start");
     const auto* profile = recovery_profile(world);
     auto* bed = profile ? recovery_actor(world, *profile, profile->bed, bed_class) : nullptr;
-    if (!bed || !authority(bed, world) || !exact_bed_profile(bed, *profile, world) || !verify_stock_bed_id(bed, *bed_id)) return {};
+    if (!bed || !authority(bed, world) || !exact_bed_profile(bed, *profile, world) ||
+        !verify_stock_bed_id(bed, recovery_bed_id(*profile))) return {};
     auto* instance = object_field(world, STR("OwningGameInstance"));
     const auto points = reputation(instance, bed, *profile);
-    if (!points || !recovery_host(host)) return {};
-    return resolve(*points < profile->minimum && profile->faction ? "alternate" : "arrow", RC::to_utf8_string(*bed_id));
+    if (!points || !recovery_listen_seat(roster, canonical)) return {};
+    return resolve(*points < profile->minimum && profile->faction ? "alternate" : "arrow");
+}
+
+std::optional<rest::RecoveryAnchor> rest::inspect_recovery(const host_resume::OrdinaryObservation& host,
+    std::string_view* diagnostic)
+{
+    const auto route = inspect_recovery_route(host, diagnostic);
+    if (!route) return {};
+    if (route->destination != host.map)
+    {
+        if (diagnostic) *diagnostic = "party_recovery_requires_level_travel";
+        return {};
+    }
+    return resolve_recovery_arrival(*host.roster, host.connection->pawns.front().save, *route, diagnostic);
 }
 
 namespace
@@ -1497,7 +1577,7 @@ namespace
     }
 
     std::optional<RecoveredSeat> prepare_recovery_seat(Unreal::UWorld* world, Unreal::AActor* pawn,
-        Unreal::UObject* controller, Unreal::UObject* save, std::string_view character)
+        Unreal::UObject* controller, Unreal::UObject* save, std::string_view character, bool require_placement = true)
     {
         RecoveredSeat seat;
         seat.pawn = pawn;
@@ -1523,23 +1603,24 @@ namespace
             !is_input(field<Unreal::FBoolProperty>(seat.release_prop, STR("Throw")), 0) ||
             !is_input(field<Unreal::FBoolProperty>(seat.release_prop, STR("Drop")), 1) ||
             !is_input(field<Unreal::FBoolProperty>(seat.release_prop, STR("PickUp_Items")), 2)) return {};
+        reflection::Call net_update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        if (!field<Unreal::FObjectProperty>(pawn, STR("HeldObject")) ||
+            (has_role(pawn, 3) && !net_update.target) || !is_live(handle) || handle->GetOuterPrivate() != pawn ||
+            !field<Unreal::FObjectProperty>(handle, STR("GrabbedComponent"))) return {};
+        if (!require_placement) return seat;
+
         reflection::Call stop{movement, STR("/Script/Engine.MovementComponent:StopMovementImmediately"), 0, 0};
         reflection::Call control{controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(Vector)};
         constexpr auto teleport_path = STR("/Script/Engine.Actor:K2_TeleportTo");
         const auto* teleport_function = find<Unreal::UFunction>(teleport_path);
         const auto teleport_size = teleport_function ? static_cast<std::size_t>(teleport_function->GetParmsSize()) : 0;
         reflection::Call teleport{pawn, teleport_path, 3, teleport_size};
-        reflection::Call net_update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
-        auto* handle = object_field(pawn, STR("PhysicsHandle"));
-        if (!stop.target || !field<Unreal::FObjectProperty>(pawn, STR("HeldObject")) ||
-            !control.structure(STR("NewRotation"), 0, sizeof(Vector), rotator_type) ||
+        if (!stop.target || !control.structure(STR("NewRotation"), 0, sizeof(Vector), rotator_type) ||
             teleport_size < 0x31 || teleport_size > 0x38 ||
             !teleport.structure(STR("DestLocation"), 0, sizeof(Vector), vector_type) ||
             !teleport.structure(STR("DestRotation"), sizeof(Vector), sizeof(Vector), rotator_type) ||
-            !teleport.param<Unreal::FBoolProperty>(STR("ReturnValue"), 2 * sizeof(Vector), 1, true) ||
-            (has_role(pawn, 3) && !net_update.target) ||
-            !is_live(handle) || handle->GetOuterPrivate() != pawn ||
-            !field<Unreal::FObjectProperty>(handle, STR("GrabbedComponent"))) return {};
+            !teleport.param<Unreal::FBoolProperty>(STR("ReturnValue"), 2 * sizeof(Vector), 1, true)) return {};
         return seat;
     }
 
@@ -1597,6 +1678,36 @@ namespace
             seat.regen->GetPropertyValueInContainer(save) == seat.result.health &&
             (!server || reflection::invoke_empty(seat.pawn.Get(), STR("/Script/Engine.Actor:ForceNetUpdate")));
     }
+}
+
+std::optional<silverfish::native_host_travel::Arrival> rest::place_recovery_arrival(const session::HostRoster& roster,
+    Unreal::UObject* canonical, const RecoveryRoute& route, std::string_view* diagnostic, RecoveryAnchor* resolved)
+{
+    if (diagnostic) *diagnostic = "party_recovery_destination_host_unavailable";
+    if (route.source == route.destination || !roster.guests.empty()) return {};
+    auto anchor = resolve_recovery_arrival(roster, canonical, route, diagnostic);
+    if (!anchor) return {};
+    if (diagnostic) *diagnostic = "party_recovery_destination_placement_unavailable";
+    auto seat = prepare_recovery_seat(roster.world, roster.pawn, roster.controller, canonical, "host");
+    if (!seat || !place_recovery_seat(*seat, roster.world, anchor->position, anchor->rotation) ||
+        !recovery_listen_seat(roster, canonical) ||
+        !reflection::invoke_empty(roster.pawn, STR("/Script/Engine.Actor:ForceNetUpdate"))) return {};
+    silverfish::native_host_travel::Arrival result{anchor->actor, anchor->placement, seat->result.position};
+    if (resolved) *resolved = std::move(*anchor);
+    if (diagnostic) *diagnostic = {};
+    return result;
+}
+
+rest::RecoveryDeparture rest::prepare_recovery_departure(const party::Target& target, bool inspect_only)
+{
+    if (!party::downed(target)) return {Outcome::refused, "party_recovery_member_not_ready"};
+    const auto seat = prepare_recovery_seat(target.world, target.pawn, target.controller, target.save, target.scope, false);
+    if (!seat) return {Outcome::refused, "party_recovery_member_not_ready"};
+    if (inspect_only) return {Outcome::inspected, {}, seat->result.health};
+    if (!remove_recovery_holds(*seat, target.world) ||
+        !heal_recovery_seat(*seat, target.world, target.seat != party::Seat::guest) || !party::downed(target))
+        return {Outcome::unverified, "mutation_unverified_party_recovery_departure"};
+    return {Outcome::applied, {}, seat->result.health};
 }
 
 rest::RecoveryResult rest::recover_same_map(const host_resume::OrdinaryObservation& host, const RecoveryAnchor& expected,
@@ -1661,25 +1772,88 @@ rest::RecoveryResult rest::recover_same_map(const host_resume::OrdinaryObservati
     return outcome;
 }
 
+namespace
+{
+    bool recovery_arrived_guest(const party::Target& target, const rest::RecoveryRoute& route)
+    {
+        const auto& [world, driver, server, pawn, controller, save, canonical, scope, visit, map, seat] = target;
+        if (!Unreal::IsInGameThreadRaw() || !Unreal::UnrealInitializer::ShouldUseHashTables() ||
+            !is_live(world) || !is_live(driver) || scope.empty() || visit.empty() ||
+            silverfish::native_save_scope::selected_id() != scope ||
+            route.source.empty() || route.source == route.destination || route.destination != map ||
+            session::world_package(world) != map || object_field(world, STR("NetDriver")) != driver ||
+            object_field(driver, STR("World")) != world || object_field(driver, STR("ServerConnection")) != server ||
+            !is_live(pawn) || pawn->GetClassPrivate() != find<Unreal::UClass>(pawn_class) ||
+            !is_live(controller) || controller->GetClassPrivate() != find<Unreal::UClass>(controller_class) ||
+            !actor_in_world(pawn, world) || !actor_in_world(controller, world) ||
+            object_field(pawn, STR("Controller")) != controller || object_field(controller, STR("Pawn")) != pawn ||
+            object_field(pawn, STR("Save")) != save || !is_false(pawn, STR("Dead")) || party::downed(world, pawn))
+            return false;
+
+        if (seat == party::Seat::host_guest)
+            return !server && host_resume::ordinary_active() &&
+                silverfish::native_guest_regen::qualifies_detached_guest(pawn, save, canonical) &&
+                read_recovery_route(canonical, route.source, nullptr) == route;
+
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* player = object_field(controller, STR("Player"));
+        return seat == party::Seat::guest && is_live(server) && object_field(server, STR("Driver")) == driver &&
+            has_role(pawn, 2) && has_role(controller, 2) && is_live(player) &&
+            object_field(player, STR("PlayerController")) == controller && is_live(instance) &&
+            instance->GetClassPrivate() == find<Unreal::UClass>(instance_class) && sole_local_player(instance, player) &&
+            is_live(save) && save->GetClassPrivate() == find<Unreal::UClass>(save_class) &&
+            object_field(instance, STR("SaveSlot_Ref")) == save && (!canonical || canonical == save);
+    }
+
+    rest::RecoveryResult recover_positioned_guest(const party::Target& target, const rest::RecoveryAnchor& expected,
+        const rest::RecoveryPlacement& placement, const rest::RecoveryRoute* travel, bool inspect_only)
+    {
+        using rest::Outcome;
+        if (target.map != expected.map || placement.character.empty() || placement.character == "host" ||
+            !recovery_coordinates(placement.position) || !recovery_coordinates(expected.position) ||
+            !recovery_coordinates(expected.rotation))
+            return {Outcome::refused, "party_recovery_local_scope_unavailable", {}};
+        if (travel && (travel->destination != expected.map || travel->bed != expected.bed ||
+            travel->rules != expected.rules || travel->default_start != (expected.placement == "player_start")))
+            return {Outcome::refused, "party_recovery_plan_changed", {}};
+        const auto local = recovery_anchor(target.world, expected.map, expected.placement, expected.bed, expected.rules);
+        if (!local || local->actor != expected.actor || recovery_distance(local->position, expected.position) > 2. ||
+            recovery_distance(local->rotation, expected.rotation) > 2. ||
+            recovery_distance(local->position, placement.position) > recovery_radius)
+            return {Outcome::refused, "party_recovery_local_marker_changed", {}};
+        auto seat = prepare_recovery_seat(target.world, target.pawn, target.controller, target.save, placement.character);
+        if (!seat || seat->result.health != placement.health || (travel && seat->result.pawn != placement.pawn))
+            return {Outcome::refused, "party_recovery_local_vitals_changed", {}};
+        if (inspect_only) return {Outcome::inspected, {}, {}};
+        if (!remove_recovery_holds(*seat, target.world) ||
+            !place_recovery_seat(*seat, target.world, placement.position, local->rotation) ||
+            !heal_recovery_seat(*seat, target.world, target.seat != party::Seat::guest) ||
+            (travel && !recovery_arrived_guest(target, *travel)))
+            return {Outcome::unverified, "mutation_unverified_party_recovery_local", {}};
+        return {Outcome::applied, {}, {std::move(seat->result)}};
+    }
+}
+
 rest::RecoveryResult rest::recover_local(const party::Target& target, const RecoveryAnchor& expected,
     const RecoveryPlacement& placement, bool inspect_only)
 {
-    if (target.seat != party::Seat::guest || target.map != expected.map || !party::downed(target) ||
-        placement.character.empty() || placement.character == "host" || !recovery_coordinates(placement.position) ||
-        !recovery_coordinates(expected.position) || !recovery_coordinates(expected.rotation))
+    if (target.seat != party::Seat::guest || !party::downed(target))
         return {Outcome::refused, "party_recovery_local_scope_unavailable", {}};
-    const auto local = recovery_anchor(target.world, expected.map, expected.placement, expected.bed, expected.rules);
-    if (!local || local->actor != expected.actor || recovery_distance(local->position, expected.position) > 2. ||
-        recovery_distance(local->rotation, expected.rotation) > 2. ||
-        recovery_distance(local->position, placement.position) > recovery_radius)
-        return {Outcome::refused, "party_recovery_local_marker_changed", {}};
-    auto seat = prepare_recovery_seat(target.world, target.pawn, target.controller, target.save, placement.character);
-    if (!seat || seat->result.health != placement.health)
-        return {Outcome::refused, "party_recovery_local_vitals_changed", {}};
-    if (inspect_only) return {Outcome::inspected, {}, {}};
-    if (!remove_recovery_holds(*seat, target.world) ||
-        !place_recovery_seat(*seat, target.world, placement.position, local->rotation) ||
-        !heal_recovery_seat(*seat, target.world, false))
-        return {Outcome::unverified, "mutation_unverified_party_recovery_local", {}};
-    return {Outcome::applied, {}, {std::move(seat->result)}};
+    return recover_positioned_guest(target, expected, placement, nullptr, inspect_only);
+}
+
+rest::RecoveryResult rest::recover_arrived_local(const party::Target& target, const RecoveryRoute& route,
+    const RecoveryAnchor& expected, const RecoveryPlacement& placement, bool inspect_only)
+{
+    if (target.seat != party::Seat::guest || !recovery_arrived_guest(target, route))
+        return {Outcome::refused, "party_recovery_local_scope_unavailable", {}};
+    return recover_positioned_guest(target, expected, placement, &route, inspect_only);
+}
+
+rest::RecoveryResult rest::recover_arrived_host_guest(const party::Target& target, const RecoveryRoute& route,
+    const RecoveryAnchor& expected, const RecoveryPlacement& placement, bool inspect_only)
+{
+    if (target.seat != party::Seat::host_guest || !recovery_arrived_guest(target, route))
+        return {Outcome::refused, "party_recovery_destination_guest_unavailable", {}};
+    return recover_positioned_guest(target, expected, placement, &route, inspect_only);
 }

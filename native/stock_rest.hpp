@@ -19,9 +19,11 @@ namespace silverfish::session_observation
 {
     enum class Seat;
     struct Snapshot;
+    struct HostRoster;
 }
 
 namespace silverfish::native_host_resume { struct OrdinaryObservation; }
+namespace silverfish::native_host_travel { struct Arrival; }
 namespace silverfish::native_resident_party_view { struct Target; }
 
 namespace silverfish::native_stock_rest
@@ -91,6 +93,14 @@ namespace silverfish::native_stock_rest
         bool operator==(const RecoveryRules&) const = default;
     };
 
+    struct RecoveryRoute
+    {
+        std::string source, destination, bed;
+        bool default_start{};
+        RecoveryRules rules;
+        bool operator==(const RecoveryRoute&) const = default;
+    };
+
     struct RecoveryAnchor
     {
         std::string map, bed, actor, placement;
@@ -115,7 +125,24 @@ namespace silverfish::native_stock_rest
         std::vector<RecoveryPlacement> placements;
     };
 
-    // Only same-map stock rest points are supported. Inspect before settling wipe choices.
+    struct RecoveryDeparture
+    {
+        Outcome outcome{Outcome::refused};
+        std::string_view reason;
+        double health{};
+    };
+
+    // Read the canonical saved route before travel. No destination actors need to be loaded.
+    std::optional<RecoveryRoute> inspect_recovery_route(const native_host_resume::OrdinaryObservation&,
+        std::string_view* diagnostic = nullptr);
+    // Resolve the saved arrival in the real destination world and recheck the canonical route.
+    std::optional<RecoveryAnchor> resolve_recovery_arrival(const session_observation::HostRoster&,
+        RC::Unreal::UObject* canonical, const RecoveryRoute&, std::string_view* diagnostic = nullptr);
+    std::optional<native_host_travel::Arrival> place_recovery_arrival(const session_observation::HostRoster&,
+        RC::Unreal::UObject* canonical, const RecoveryRoute&, std::string_view* diagnostic = nullptr,
+        RecoveryAnchor* resolved = nullptr);
+
+    // Inspect the same-map stock rest point before settling wipe choices.
     std::optional<RecoveryAnchor> inspect_recovery(const native_host_resume::OrdinaryObservation&,
         std::string_view* diagnostic = nullptr);
     // The host has settled stock inventory for the exact admitted wipe participants.
@@ -124,4 +151,11 @@ namespace silverfish::native_stock_rest
     // The caller verifies the authenticated wipe receipt and the guest's local visit.
     RecoveryResult recover_local(const native_resident_party_view::Target&, const RecoveryAnchor&,
         const RecoveryPlacement&, bool inspect_only = false);
+    // Clear source holds and restore vitals before normal travel captures the downed seat's save.
+    RecoveryDeparture prepare_recovery_departure(const native_resident_party_view::Target&, bool inspect_only = false);
+    // Apply the authenticated placement to the fresh pawn after a cross-map return.
+    RecoveryResult recover_arrived_local(const native_resident_party_view::Target&, const RecoveryRoute&,
+        const RecoveryAnchor&, const RecoveryPlacement&, bool inspect_only = false);
+    RecoveryResult recover_arrived_host_guest(const native_resident_party_view::Target&, const RecoveryRoute&,
+        const RecoveryAnchor&, const RecoveryPlacement&, bool inspect_only = false);
 }

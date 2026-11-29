@@ -5,7 +5,9 @@
 #include "host_travel.hpp"
 #include "listener_bind.hpp"
 #include "local_bridge.hpp"
+#include "resident_party_view.hpp"
 #include "session_observation.hpp"
+#include "stock_rest.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -23,6 +25,8 @@ namespace
 {
     namespace U = RC::Unreal;
     namespace join = silverfish::native_guest_join;
+    namespace rest = silverfish::native_stock_rest;
+    namespace party = silverfish::native_resident_party_view;
     namespace save = silverfish::native_save_scope;
     namespace census = silverfish::session_observation;
     namespace travel = silverfish::native_host_travel;
@@ -56,6 +60,28 @@ namespace
         silverfish::native_fresh_clock::StaticSeed static_seed;
     };
 
+    struct RecoveryReceipt
+    {
+        U::FWeakObjectPtr pawn;
+        rest::RecoveryAnchor anchor;
+        rest::RecoveryPlacement requested;
+        std::optional<rest::RecoveryPlacement> applied;
+    };
+
+    struct RecoveryArrival
+    {
+        std::string source_visit, destination_visit, wipe, character;
+        rest::RecoveryRoute route;
+        U::FWeakObjectPtr source, save;
+        std::optional<RecoveryReceipt> receipt;
+
+        bool matches(const join::RecoveryVisit& visit) const
+        {
+            return source_visit == visit.source_visit && destination_visit == visit.destination_visit &&
+                wipe == visit.wipe && character == visit.character;
+        }
+    };
+
     struct Guest
     {
         std::string id, session, visit, map;
@@ -75,6 +101,7 @@ namespace
         std::unique_ptr<Guest> held_visit;
         bool ordinary{}, ordinary_return_requested{};
         U::FWeakObjectPtr ordinary_instance;
+        std::optional<RecoveryArrival> recovery;
 
         save::GuestStart start() const
         {
@@ -100,6 +127,37 @@ namespace
         return visit_id(next_visit) && silverfish::world_path::package(destination) && destination != title_map &&
             (!guest->held_visit || next_visit == guest->visit || next_visit != lineage.visit) &&
             std::ranges::none_of(lineage.earlier_visits, [next_visit](const std::string& visit) { return visit == next_visit; });
+    }
+
+    bool recovery_character(std::string_view scope, std::string_view character)
+    {
+        if (character.size() != 36 || !visit_id(scope)) return false;
+        for (std::size_t index = 0; index < character.size(); ++index)
+        {
+            if (index == 8 || index == 13 || index == 18 || index == 23)
+            {
+                if (character[index] != '-') return false;
+            }
+            else
+            {
+                if (character[index] != scope.front()) return false;
+                scope.remove_prefix(1);
+            }
+        }
+        return scope.empty();
+    }
+
+    bool recovery_scope(const join::RecoveryVisit& visit)
+    {
+        return guest && guest->ordinary && guest->id == visit.scope && guest->session == visit.session &&
+            visit_id(visit.wipe) && visit_id(visit.source_visit) && visit_id(visit.destination_visit) &&
+            visit.source_visit != visit.destination_visit && recovery_character(visit.scope, visit.character);
+    }
+
+    bool same_placement(const rest::RecoveryPlacement& first, const rest::RecoveryPlacement& second)
+    {
+        return first.character == second.character && first.pawn == second.pawn &&
+            first.position == second.position && first.health == second.health;
     }
 
     bool returning_to_title()
@@ -305,6 +363,81 @@ bool join::ordinary_visit_matches(U::UWorld* world, std::string_view session, st
     return clock_visit_matches(world, visit, map) && guest->session == session && guest->id == scope;
 }
 
+save::TitleResult join::authorize_recovery_arrival(U::UWorld* world, const RecoveryVisit& visit,
+    const rest::RecoveryRoute& route)
+{
+    if (!U::IsInGameThreadRaw() || !recovery_scope(visit) ||
+        !ordinary_visit_matches(world, visit.session, visit.source_visit, route.source, visit.scope) ||
+        route.source == route.destination || !valid_rejoin_target(visit.destination_visit, route.destination))
+        return refused("guest_wipe_source_scope_unavailable");
+    const auto seat = clock_seat(world, visit.source_visit, route.source);
+    if (!seat || !seat->save) return refused("guest_wipe_source_save_unavailable");
+    if (guest->recovery && guest->recovery->source_visit == visit.source_visit)
+    {
+        const auto& existing = *guest->recovery;
+        return existing.matches(visit) && existing.route == route && existing.source.Get() == world &&
+                existing.save.Get() == seat->save
+            ? save::TitleResult{true, false, "guest_wipe_arrival_authorized"}
+            : refused("guest_wipe_arrival_already_authorized");
+    }
+    guest->recovery = RecoveryArrival{std::string{visit.source_visit}, std::string{visit.destination_visit},
+        std::string{visit.wipe}, std::string{visit.character}, route, world, seat->save, {}};
+    return {true, true, "guest_wipe_arrival_authorized"};
+}
+
+rest::RecoveryResult join::apply_recovery_arrival(U::UWorld* world, const RecoveryVisit& visit,
+    std::string_view local_pawn, const rest::RecoveryAnchor& anchor, const rest::RecoveryPlacement& placement)
+{
+    if (!U::IsInGameThreadRaw() || !recovery_scope(visit) ||
+        !ordinary_visit_matches(world, visit.session, visit.destination_visit, anchor.map, visit.scope) ||
+        !guest->recovery || !guest->recovery->matches(visit) || guest->recovery->route.destination != anchor.map ||
+        guest->recovery->source.Get() == world || placement.character != visit.character || placement.pawn.size() > 512)
+        return {rest::Outcome::refused, "guest_wipe_arrival_scope_unavailable", {}};
+
+    const auto seat = clock_seat(world, visit.destination_visit, anchor.map);
+    if (!seat || !seat->pawn || !seat->save || seat->save != guest->recovery->save.Get() ||
+        local_pawn != RC::to_utf8_string(seat->pawn->GetFullName()))
+        return {rest::Outcome::refused, "guest_wipe_arrival_save_or_pawn_changed", {}};
+    const auto still_bound = [&] {
+        if (!ordinary_visit_matches(world, visit.session, visit.destination_visit, anchor.map, visit.scope) ||
+            !guest->recovery || !guest->recovery->matches(visit) || guest->recovery->save.Get() != seat->save) return false;
+        const auto current = clock_seat(world, visit.destination_visit, anchor.map);
+        return current && current->pawn == seat->pawn && current->save == seat->save &&
+            current->controller == seat->controller && current->connection == seat->connection;
+    };
+    const auto& arrival = *guest->recovery;
+    if (arrival.receipt)
+    {
+        const auto& receipt = *arrival.receipt;
+        if (receipt.pawn.Get() != seat->pawn || receipt.anchor != anchor || !same_placement(receipt.requested, placement))
+            return {rest::Outcome::refused, "guest_wipe_arrival_receipt_changed", {}};
+        if (receipt.applied) return {rest::Outcome::applied, {}, {*receipt.applied}};
+    }
+
+    const party::Target target{world, seat->driver, seat->connection, seat->pawn, seat->controller,
+        seat->save, nullptr, visit.scope, visit.destination_visit, anchor.map, party::Seat::guest};
+    const rest::RecoveryRoute route = arrival.route;
+    rest::RecoveryPlacement local = placement;
+    local.pawn = local_pawn;
+    if (!arrival.receipt)
+    {
+        const auto preflight = rest::recover_arrived_local(target, route, anchor, local, true);
+        if (preflight.outcome != rest::Outcome::inspected) return preflight;
+        if (!still_bound() || guest->recovery->receipt)
+            return {rest::Outcome::refused, "guest_wipe_arrival_scope_changed", {}};
+        guest->recovery->receipt = RecoveryReceipt{seat->pawn, anchor, placement, {}};
+    }
+    auto result = rest::recover_arrived_local(target, route, anchor, local);
+    if (result.outcome != rest::Outcome::applied) return result;
+    // Stock teleport may re-enter engine hooks. Verify the route and private
+    // owner again before publishing an applied receipt.
+    if (!still_bound() || !guest->recovery->receipt || guest->recovery->receipt->pawn.Get() != seat->pawn ||
+        result.placements.size() != 1)
+        return {rest::Outcome::unverified, "guest_wipe_arrival_readback_unavailable", {}};
+    guest->recovery->receipt->applied = result.placements.front();
+    return result;
+}
+
 std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
     const std::optional<title::Input>& current_title)
 {
@@ -430,9 +563,18 @@ static save::TitleResult begin_ordinary_guest(const title::Input& current, std::
 
     std::optional<WorldStart> clock;
     if (start) clock = WorldStart{start->seed, start->milliseconds, start->static_seed};
+    std::optional<RecoveryArrival> recovery;
+    // Retain the confirmed wipe only along its authorized rejoin, including
+    // a retry before any placement was attempted. The new world owns its pawn.
+    if (rejoining && guest->recovery && !guest->recovery->receipt &&
+        guest->recovery->destination_visit == visit && guest->recovery->route.destination == map &&
+        guest->recovery->save.Get() == staged.save &&
+        (guest->recovery->source_visit == guest->visit || guest->recovery->destination_visit == guest->visit))
+        recovery = guest->recovery;
     auto previous = rejoining ? std::make_unique<Guest>(std::move(*guest)) : nullptr;
     guest.emplace(Guest{std::string{id}, std::string{session}, std::string{visit}, std::string{map},
         {map.begin(), map.end()}, std::move(clock), port, U::FWeakObjectPtr{current.world}, U::FWeakObjectPtr{staged.save}});
+    guest->recovery = std::move(recovery);
     guest->held_visit = std::move(previous);
     guest->ordinary = true;
     guest->ordinary_instance = ownership->instance;

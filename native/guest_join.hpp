@@ -11,6 +11,14 @@
 
 namespace RC::Unreal { class UPendingNetGame; }
 
+namespace silverfish::native_stock_rest
+{
+    struct RecoveryRoute;
+    struct RecoveryAnchor;
+    struct RecoveryPlacement;
+    struct RecoveryResult;
+}
+
 namespace silverfish::native_guest_join
 {
     // All lifecycle operations run on Unreal's game thread.
@@ -59,6 +67,19 @@ namespace silverfish::native_guest_join
     {
         return ordinary_visit(snapshot);
     }
+
+    struct RecoveryVisit
+    {
+        std::string_view scope, session, source_visit, destination_visit, wipe, character;
+    };
+
+    // The worker authenticates the confirmed wipe before authorizing travel
+    // and uses the host's verified destination receipt after the private save rebinds.
+    native_save_scope::TitleResult authorize_recovery_arrival(RC::Unreal::UWorld* source,
+        const RecoveryVisit&, const native_stock_rest::RecoveryRoute&);
+    native_stock_rest::RecoveryResult apply_recovery_arrival(RC::Unreal::UWorld* destination,
+        const RecoveryVisit&, std::string_view local_pawn, const native_stock_rest::RecoveryAnchor&,
+        const native_stock_rest::RecoveryPlacement&);
 
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);
