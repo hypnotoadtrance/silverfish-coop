@@ -98,6 +98,7 @@ namespace
     struct Resident
     {
         std::string save_scope;
+        Unreal::FWeakObjectPtr save;
         std::optional<Authorization> active;
         std::optional<Authorization> previous;
     };
@@ -1071,18 +1072,22 @@ namespace silverfish::native_stock_rest
         }
         const auto& local = snapshot.pawns.front();
         const auto guest = host ? std::nullopt : guest_join::ordinary_visit(snapshot);
+        // Guest status intentionally omits pawn save pointers. Use the independently admitted private save.
+        auto* save = host ? local.save : guest ? guest->save : nullptr;
+        auto* instance = object_field(snapshot.world, STR("OwningGameInstance"));
         if ((host && (!host_resume::ordinary_active() || snapshot.server_connection ||
                       native_save_scope::selected_id() != save_scope)) ||
-            (!host && (!guest || guest->scope != save_scope || guest->save != local.save)) ||
-            !is_live(local.actor) || local.actor->GetWorld() != snapshot.world ||
-            local.controller != snapshot.controller || object_field(local.actor, STR("Save")) != local.save)
+            (!host && (!guest || guest->scope != save_scope)) ||
+            !is_live(local.actor) || local.actor->GetWorld() != snapshot.world || !is_live(save) ||
+            !is_live(instance) || local.controller != snapshot.controller ||
+            object_field(local.actor, STR("Save")) != save || object_field(instance, STR("SaveSlot_Ref")) != save)
         {
             idle();
             return;
         }
         if (!resident.save_scope.empty() && (resident.save_scope != save_scope || guard.host != host ||
                                              guard.world.Get() != snapshot.world || guard.pawn.Get() != local.actor ||
-                                             (host && scope.save.Get() != local.save)))
+                                             resident.save.Get() != save))
             clear_scope();
         if (!configure_guard(local.actor, host) ||
             (host && !configure(local.actor, guard.bed.Get())))
@@ -1091,6 +1096,19 @@ namespace silverfish::native_stock_rest
             return;
         }
         if (resident.save_scope.empty()) resident.save_scope = save_scope;
+        resident.save = save;
+    }
+
+    std::optional<GuestVeto> ordinary_guest_veto(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* bed)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
+            !guest_join::ordinary_active() || resident.save_scope.empty() || guard.host ||
+            guard.generation != generation.load(std::memory_order_acquire) || !live_guard(guard) ||
+            guard.world.Get() != world || guard.pawn.Get() != pawn || guard.bed.Get() != bed) return {};
+        auto* save = resident.save.Get();
+        if (!is_live(save) || object_field(pawn, STR("Save")) != save ||
+            object_field(guard.instance.Get(), STR("SaveSlot_Ref")) != save) return {};
+        return GuestVeto{guard.guest_denials, guard.status};
     }
 
     std::optional<Selection> take_ordinary_selection(const host_resume::OrdinaryObservation& host)

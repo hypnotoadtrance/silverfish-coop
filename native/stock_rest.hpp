@@ -11,6 +11,8 @@ namespace RC::LuaMadeSimple
     class Lua;
 }
 
+namespace RC::Unreal { class UObject; class UWorld; }
+
 namespace silverfish::session_observation
 {
     enum class Seat;
@@ -57,6 +59,13 @@ namespace silverfish::native_stock_rest
 
     // Calls use the exact current game-thread owner. The observer only arms the stock hook.
     void observe_ordinary(const session_observation::Snapshot&, session_observation::Seat, std::string_view save_scope);
+    struct GuestVeto
+    {
+        std::uint64_t count{};
+        std::string_view status;
+    };
+    std::optional<GuestVeto> ordinary_guest_veto(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+                                                 RC::Unreal::UObject* bed);
     std::optional<Selection> take_ordinary_selection(const native_host_resume::OrdinaryObservation&);
     Result inspect_ordinary(const native_host_resume::OrdinaryObservation&, std::string_view actor);
     Result apply_ordinary(const native_host_resume::OrdinaryObservation&, std::string_view actor,

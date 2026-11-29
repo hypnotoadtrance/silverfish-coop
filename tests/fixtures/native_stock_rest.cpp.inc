@@ -1,5 +1,6 @@
 // Included only in the isolated stock zone verification translation unit, after the stock board fixture.
 #include "guest_world_view.hpp"
+#include "stock_rest.hpp"
 
 namespace
 {
@@ -120,6 +121,9 @@ namespace
         if (!guest && (request.action != 86 || role != Role::host)) return "stock_rest_fixture_action_unavailable";
         if (!stock_rest_fixture_at_bed(pawn, *center)) return "stock_rest_waiting_bed_approach";
 
+        namespace rest = silverfish::native_stock_rest;
+        const auto veto = guest ? rest::ordinary_guest_veto(world, pawn, bed) : std::nullopt;
+        if (guest && !veto) return "stock_rest_fixture_guest_guard_not_armed";
         const U::FWeakObjectPtr previous_player{object_field(bed, STR("Player"))};
         if (!stock_rest_fixture_interaction(pawn, bed, box) || !live(controller) ||
             !live(pawn) || !live(save) || object_field(pawn, STR("Save")) != save)
@@ -127,8 +131,13 @@ namespace
         if (guest)
         {
             const auto after = stock_rest_fixture_clock(save);
-            if (menus.size() != 0 || object_field(bed, STR("Player")) != previous_player.Get() || after != ticks)
-                return "stock_rest_fixture_guest_bed_not_denied";
+            const auto denied = rest::ordinary_guest_veto(world, pawn, bed);
+            const auto depth = menus.size();
+            const bool same_player = object_field(bed, STR("Player")) == previous_player.Get();
+            if (!denied || denied->status != "guest_interaction_denied" || denied->count != veto->count + 1 ||
+                depth != 0 || !same_player || after != ticks)
+                return std::format("stock_rest_fixture_guest_bed_not_denied depth={} owner_unchanged={} clock_unchanged={} veto={}",
+                                   depth, same_player, after == ticks, denied ? denied->status : "unbound");
             return std::format("stock-rest-guest-denied\t{}\t{}", *ticks, *after);
         }
 
