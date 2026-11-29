@@ -1,9 +1,10 @@
-"""Rest the listen host at the verified Observatory stock checkpoint."""
+"""Rest the listen host at a verified stock checkpoint."""
 
 import math
 import time
 
 from . import native_host_dig_live, party
+from .local_bridge import LocalCommandNotSubmitted
 from .native_blue import BED_IDS
 from .travel import OBSERVATORY
 
@@ -11,6 +12,55 @@ from .travel import OBSERVATORY
 LEVEL = OBSERVATORY.rsplit("/", 1)[1]
 BED = BED_IDS[OBSERVATORY]
 ACTOR = f"SavePoint_BP_C {OBSERVATORY}.{LEVEL}:PersistentLevel.SavePoint_BP_C_3"
+RESIDENT_INSPECT = "native-resident-rest-inspect"
+RESIDENT_APPLY = "native-resident-rest-apply"
+RESIDENT_ACTIONS = (RESIDENT_INSPECT, RESIDENT_APPLY)
+SELECTION = "native-resident-rest-selection"
+
+
+class RestRefused(party.RuleError):
+    """The exact native selection was declined before changing the world."""
+
+
+def parse_row(fields):
+    def number(value):
+        if value == "-":
+            return None
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError("Invalid stock rest number")
+        return value
+
+    if len(fields) != 19 or fields[0] != "native-rest" or fields[6] not in ("0", "1") or fields[11] not in ("0", "1"):
+        raise ValueError("Invalid stock rest receipt")
+    return {
+        "map": fields[1], "pawn": fields[2], "actor": fields[3], "bed": fields[4], "level": fields[5],
+        "eligible": fields[6] == "1", "reason": fields[7], "points": int(fields[8]),
+        "distance": number(fields[9]), "range": number(fields[10]), "insomnia": fields[11] == "1",
+        "location": [number(value) for value in fields[12:15]], "hours": None if fields[15] == "-" else int(fields[15]),
+        "before": number(fields[16]), "after": number(fields[17]), "ping": fields[18],
+    }
+
+
+def parse_resident_reply(raw, fields):
+    inspect = fields[1] == RESIDENT_INSPECT
+    rows = raw[:-1].split("\n") if raw.endswith("\n") and len(raw) <= 4096 else []
+    row = rows[0].split("\t") if rows else []
+    if (len(row) != 10 or tuple(row[:8]) != ("native-resident-rest-reply", "1", fields[0],
+            "inspect" if inspect else "apply", *fields[2:5], "-" if inspect else fields[5])):
+        raise RuntimeError("The stock rest receipt did not match the requested bed")
+    outcome, reason = row[8:10]
+    if len(rows) == 1 and outcome == "refused":
+        raise RestRefused(reason or "native_rest_denied")
+    if len(rows) == 1 and outcome == "unverified":
+        raise RuntimeError(reason or "mutation_unverified_native_rest")
+    if len(rows) != 2 or outcome != ("inspected" if inspect else "applied") or reason != "-":
+        raise RuntimeError("The stock rest did not confirm its result")
+    proof = parse_row(rows[1].split("\t"))
+    if (proof["map"], proof["pawn"], proof["actor"]) != fields[2:5]:
+        raise RuntimeError("The stock rest receipt named another bed")
+    return proof
+
 
 def site(map_name: str) -> tuple[str, str, str] | None:
     bed = BED_IDS.get(map_name)
@@ -21,7 +71,7 @@ def site(map_name: str) -> tuple[str, str, str] | None:
     return level, bed, actor
 
 
-async def checked(host, bridge, action: str, *arguments: str) -> dict:
+async def checked(host, bridge, action: str, *arguments: str, selection: int | None = None) -> dict:
     area = host.last_game.get("map")
     checkpoint = site(area)
     pawn = host.last_game.get("pawns", {}).get("local", {}).get("name")
@@ -29,18 +79,41 @@ async def checked(host, bridge, action: str, *arguments: str) -> dict:
             or host.last_game.get("state") != "hosting" or area not in host.allowed_maps or not checkpoint):
         raise party.RuleError("native_rest_unavailable")
     level, bed, actor = checkpoint
-    snapshot = await bridge.command(action, pawn, actor, *arguments, timeout=5)
-    proof = snapshot.get("native_rest", {})
-    if (snapshot.get("state") != "hosting" or snapshot.get("map") != area
-            or (proof.get("map"), proof.get("pawn"), proof.get("actor"), proof.get("bed"), proof.get("level"))
+    if getattr(host, "resident_native_host", False):
+        if action == "native-rest-inspect":
+            proof = await bridge.command(RESIDENT_INSPECT, area, pawn, actor, timeout=3, update_status=False)
+        elif action == "native-rest" and selection:
+            selected = (str(selection), arguments[0], "1" if len(arguments) == 2 else "0")
+            async def apply(timeout):
+                return await bridge.command(RESIDENT_APPLY, area, pawn, actor, *selected, timeout=timeout, update_status=False)
+
+            try:
+                proof = await apply(1.5)
+            except TimeoutError:
+                proof = await apply(4)
+            except LocalCommandNotSubmitted:
+                try:
+                    proof = await apply(4)
+                except LocalCommandNotSubmitted as error:
+                    raise RestRefused("native_rest_bridge_busy") from error
+        else:
+            raise RestRefused("native_rest_selection_unavailable")
+    else:
+        snapshot = await bridge.command(action, pawn, actor, *arguments, timeout=5)
+        if (snapshot.get("state"), snapshot.get("map")) != ("hosting", area):
+            raise RuntimeError("The exact stock rest was not verified")
+        proof = snapshot.get("native_rest", {})
+    if ((proof.get("map"), proof.get("pawn"), proof.get("actor"), proof.get("bed"), proof.get("level"))
             != (area, pawn, actor, bed, level)
             or len(proof.get("location", ())) != 3 or any(axis is None for axis in proof["location"])):
         raise RuntimeError("The exact stock rest was not verified")
-    host.last_game, host.last_seen = snapshot, time.monotonic()
+    if not getattr(host, "resident_native_host", False):
+        host.last_game, host.last_seen = snapshot, time.monotonic()
     return proof
 
 
-async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool = False) -> dict:
+async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool = False,
+                  sequence: int | None = None) -> dict:
     if not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id):
         raise party.RuleError("invalid_operation_id")
     if type(hours) is not int or not 0 <= hours <= 10:
@@ -71,7 +144,7 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
     host.native_checkpoint_unsafe = True
     try:
         selection = (str(hours), "insomnia") if insomnia else (str(hours),)
-        proof = await checked(host, bridge, "native-rest", *selection)
+        proof = await checked(host, bridge, "native-rest", *selection, selection=sequence)
         before, after = proof.get("before"), proof.get("after")
         if (proof.get("hours") != hours or before is None or after is None or insomnia and proof.get("insomnia") is not True
                 or not math.isclose(after - before, hours * 3600, rel_tol=0, abs_tol=.25)):
@@ -85,6 +158,9 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
         receipts.append({"id": operation_id, "request": fingerprint, "result": result})
         del receipts[:-party.RECENT_ACTIONS]
         revision = await host.checkpoint_native(bridge, candidate)
+    except RestRefused:
+        host.native_checkpoint_unsafe = False
+        raise
     except (OSError, RuntimeError, ValueError):
         host.stopping = True
         raise

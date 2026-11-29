@@ -23,7 +23,7 @@ import uuid
 from .content_paths import asset_name, item_class_name
 from .guest_request_scope import mark_effect
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
-from . import native_finite_shop, native_resident_barter, native_resident_barter_guest, native_rewards, native_shop_view
+from . import native_finite_shop, native_resident_barter, native_resident_barter_guest, native_rest, native_rewards, native_shop_view
 from .native_finite_shop import parse_item as parse_finite_shop_item, parse_summary as parse_finite_shop_summary
 from . import native_board_contract, native_stock_quest_journal
 from . import native_authored_pickup, native_borough_barter, native_dead_drop, native_ladder, native_dialogue, native_downed_markers, native_enemy_shells, native_flood_jammer, native_mosby_station_view, native_mosby_tape
@@ -1148,7 +1148,8 @@ class Bridge:
         self._local_interaction_records = deque(maxlen=64)
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
                                    (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view",
-                                    native_resident_barter_guest.EVENT_ROW.encode(), native_resident_barter_guest.CONFIRM_ROW.encode())}
+                                    native_resident_barter_guest.EVENT_ROW.encode(), native_resident_barter_guest.CONFIRM_ROW.encode(),
+                                    native_rest.SELECTION.encode())}
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
         self._local_resident_crate_presses: deque[bytes] = deque()
@@ -1701,6 +1702,22 @@ class Bridge:
                              fields[4].decode("utf-8", errors="replace") if len(fields) == 5 else None))
         return requests
 
+    def resident_rest_requests(self):
+        requests = []
+        for raw in self._take_local_inputs(self._local_menu_inputs[native_rest.SELECTION.encode()]):
+            fields = raw.decode("utf-8", errors="replace").split("\t")
+            if len(fields) != 7 or fields[-1] not in ("0", "1"):
+                continue
+            _, serial, area, pawn, actor, hours, insomnia = fields
+            sequence = _held_input_sequence(serial)
+            if (not sequence or not valid_campaign_package(area) or not pawn.startswith("Player_FP_C ")
+                    or not actor.startswith("SavePoint_BP_C ") or not re.fullmatch(r"(?:[0-9]|10)", hours)
+                    or int(hours) == 0 and insomnia == "1"):
+                continue
+            operation = uuid.uuid5(self.input_namespace, "rest" + serial).hex
+            requests.append((operation, area, pawn, actor, int(hours), insomnia == "1", sequence))
+        return requests
+
     def native_rest_requests(self) -> list[tuple[str, str, str, str, int, bool]]:
         try:
             with (self.directory / "native-rest-events").open("rb") as stream:
@@ -2176,14 +2193,7 @@ class Bridge:
                     if len(fields) == 16 and fields[2] == "reload":
                         data["native_guest_weapon"]["transfer"] = fields[15]
                 elif fields[0] == "native-rest" and len(fields) == 19:
-                    data["native_rest"] = {
-                        "map": fields[1], "pawn": fields[2], "actor": fields[3], "bed": fields[4], "level": fields[5],
-                        "eligible": fields[6] == "1", "reason": fields[7], "points": int(fields[8]),
-                        "distance": _finite(fields[9]), "range": _finite(fields[10]), "insomnia": fields[11] == "1",
-                        "location": [_finite(value) for value in fields[12:15]],
-                        "hours": None if fields[15] == "-" else int(fields[15]),
-                        "before": _finite(fields[16]), "after": _finite(fields[17]), "ping": fields[18],
-                    }
+                    data["native_rest"] = native_rest.parse_row(fields)
                 elif fields[0] == "native-bandit":
                     data["native_bandit"] = parse_bandit(fields)
                 elif fields[0] == "native-bandit-aim" and len(fields) in (8, 10):
@@ -4624,8 +4634,9 @@ class Bridge:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
-                          native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, *native_resident_combat.ACTIONS,
-                          *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS):
+                          native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
+                          *native_resident_combat.ACTIONS,
+                          *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
@@ -4761,6 +4772,10 @@ class Bridge:
                 return native_resident_barter_guest.parse_reply(raw, fields)
             if action == native_rewards.RESIDENT:
                 return native_rewards.parse_resident_reply(raw, fields)
+            if action == native_rewards.PROJECT:
+                return native_rewards.parse_projection_reply(raw, fields)
+            if action in native_rest.RESIDENT_ACTIONS:
+                return native_rest.parse_resident_reply(raw, fields)
             if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):
                 return native_wallet.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:

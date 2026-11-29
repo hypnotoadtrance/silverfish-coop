@@ -42,7 +42,7 @@ class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
                                party={"players": {"guest": player}},
                                native_recipients=lambda: {"guest": {"connected": True, "pawn": PAWN}},
                                control=SimpleNamespace(event=Mock()))
-        command = AsyncMock(side_effect=[TimeoutError(), (4, 5), (5, 7)])
+        command = AsyncMock(side_effect=[TimeoutError(), (4, 5, 1), (5, 7, 3)])
         bridge = SimpleNamespace(command=command)
         rewards = native_rewards.ResidentRewards()
         with patch("tools.silverfish.native_inventory.retain_guest_save", new_callable=AsyncMock, return_value=True):
@@ -57,15 +57,26 @@ class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first[-2], later[-2])
         self.assertEqual((first[-1], later[-1]), ("1", "2"))
         self.assertNotIn(award, player)
+        self.assertEqual(rewards.earned, {"guest": 3})
         self.assertFalse(host.stopping)
 
     def test_native_xp_receipt_confirms_exact_recipient_and_amount(self):
         fields = ("a" * 32, native_rewards.RESIDENT, OBSERVATORY, PAWN, "guest", "b" * 32, "2")
-        row = [native_rewards.RESIDENT_REPLY, "1", fields[0], *fields[2:6], "accepted", "", "4", "6"]
-        self.assertEqual(native_rewards.parse_resident_reply("\t".join(row) + "\n", fields), (4, 6))
+        row = [native_rewards.RESIDENT_REPLY, "1", fields[0], *fields[2:6], "accepted", "", "4", "6", "1", "3"]
+        self.assertEqual(native_rewards.parse_resident_reply("\t".join(row) + "\n", fields), (4, 6, 3))
         row[-1] = "7"
         with self.assertRaisesRegex(RuntimeError, "exact increase"):
             native_rewards.parse_resident_reply("\t".join(row) + "\n", fields)
+
+    def test_guest_xp_projection_preserves_local_balance_and_rejects_extra_credit(self):
+        fields = ("a" * 32, native_rewards.PROJECT, "b" * 32, VISIT, OBSERVATORY, "c" * 32, PAWN, "8")
+        row = [native_rewards.PROJECT_REPLY, "1", fields[0], *fields[2:], "accepted", "", "3", "5", "6", "8"]
+        self.assertEqual(native_rewards.parse_projection_reply("\t".join(row) + "\n", fields), 8)
+        row[-4:] = ["2", "2", "9", "9"]
+        self.assertEqual(native_rewards.parse_projection_reply("\t".join(row) + "\n", fields), 9)
+        row[-3] = "3"
+        with self.assertRaisesRegex(RuntimeError, "exact increase"):
+            native_rewards.parse_projection_reply("\t".join(row) + "\n", fields)
 
 
 class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):

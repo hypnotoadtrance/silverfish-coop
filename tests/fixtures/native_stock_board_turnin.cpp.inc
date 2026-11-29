@@ -153,6 +153,12 @@ namespace
         if (request.action == 72 && role == Role::host) return stock_board_turnin_xp_read(seat, canonical, request.pawn);
         if (request.action == 74 && role == Role::client)
         {
+            if (request.pawn == "xp")
+            {
+                const auto xp = silverfish::stock_board_contract::read_quest_xp(canonical);
+                return xp ? std::format("stock-board-guest-xp\t{}\t{}", xp->balance, xp->earned)
+                          : "stock_board_turnin_guest_xp_unavailable";
+            }
             const auto cash = stock_board_turnin_flag(canonical, STR("Player_Cash"));
             const auto debt = stock_board_turnin_flag(canonical, STR("Player_Debt"));
             if (!cash || !debt) return "stock_board_turnin_guest_wallet_unavailable";

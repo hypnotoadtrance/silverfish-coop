@@ -1,5 +1,7 @@
-"""Project personal quest XP into each guest's verified detached native save."""
+"""Relay quest XP through the retained and live stock guest saves."""
 
+import asyncio
+import contextlib
 import time
 import uuid
 
@@ -9,6 +11,10 @@ from . import party
 PENDING = "native_quest_xp_pending"
 RESIDENT = "native-resident-quest-xp"
 RESIDENT_REPLY = RESIDENT + "-reply"
+PROJECT = "native-resident-quest-xp-project"
+PROJECT_REPLY = PROJECT + "-reply"
+FRAME = "native_earned_quest_xp"
+MAX_XP = 2**31 - 1
 
 
 def queue(player: dict, amount: int) -> None:
@@ -40,20 +46,42 @@ async def project(host, bridge, candidate: dict, recipients: list[tuple[str, str
 
 def parse_resident_reply(raw, fields):
     row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
-    if len(row) != 11 or tuple(row[:7]) != (RESIDENT_REPLY, "1", fields[0], *fields[2:6]):
+    if len(row) != 13 or tuple(row[:7]) != (RESIDENT_REPLY, "1", fields[0], *fields[2:6]):
         raise RuntimeError("The native quest XP receipt did not match the guest and operation")
     if row[7] != "accepted":
         raise RuntimeError(row[8])
-    before, after = map(int, row[9:11])
-    if not 0 <= before < after <= 2**31 - 1 or after - before != int(fields[6]):
+    before, after, earned_before, earned_after = map(int, row[9:13])
+    if (not 0 <= before < after <= MAX_XP or not 0 <= earned_before < earned_after <= MAX_XP
+            or after - before != int(fields[6]) or earned_after - earned_before != after - before):
         raise RuntimeError("The native quest XP receipt did not verify the exact increase")
-    return before, after
+    return before, after, earned_after
+
+
+def parse_projection_reply(raw, fields):
+    row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
+    if len(row) != 15 or tuple(row[:9]) != (PROJECT_REPLY, "1", fields[0], *fields[2:]):
+        raise RuntimeError("The local quest XP projection belonged to another visit")
+    if row[9] != "accepted":
+        raise RuntimeError(row[10])
+    before, after, earned_before, earned_after = map(int, row[11:15])
+    expected = int(fields[7])
+    if (not 0 <= before <= after <= MAX_XP or not 0 <= earned_before <= earned_after <= MAX_XP
+            or earned_after != max(earned_before, expected) or after - before != earned_after - earned_before):
+        raise RuntimeError("The local quest XP projection did not verify the exact increase")
+    return earned_after
 
 
 class ResidentRewards:
     def __init__(self):
         self.active = {}
         self.retry_after = {}
+        self.earned = {}
+
+    def frame(self, host, character):
+        if (earned := self.earned.get(character)) is None:
+            return None
+        return {"character": character, "session": host.control.generation, "visit": host.zone_epoch,
+                "map": host.last_game.get("map"), "earned": earned}
 
     async def settle(self, host, bridge):
         if host.transitioning or host.native_checkpoint_unsafe or host.stopping:
@@ -76,7 +104,7 @@ class ResidentRewards:
             try:
                 if not await retain_guest_save(host, bridge, character, pawn):
                     raise RuntimeError("native_quest_xp_save_retention_unavailable")
-                before, after = await bridge.command(RESIDENT, area, pawn, character, operation, str(granted), timeout=3)
+                before, after, earned = await bridge.command(RESIDENT, area, pawn, character, operation, str(granted), timeout=3)
             except (OSError, RuntimeError, ValueError) as error:
                 self.retry_after[character] = time.monotonic() + 2
                 host.control.event("native_resident_quest_xp_deferred", character_id=character, reason=str(error))
@@ -89,7 +117,58 @@ class ResidentRewards:
                 player.pop(PENDING)
             self.active.pop(character)
             self.retry_after.pop(character, None)
+            self.earned[character] = earned
             host.control.event("native_resident_quest_xp_applied", character_id=character, before=before, after=after)
+
+
+class GuestRewards:
+    def __init__(self):
+        self.scope = None
+        self.task = None
+        self.earned = None
+        self.retry_after = 0
+
+    async def close(self):
+        if self.task is not None:
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.task
+        self.__init__()
+
+    async def sync(self, client, active):
+        scope = client.stock_interaction_scope() if active else None
+        if self.scope != scope:
+            await self.close()
+            self.scope = scope
+        if self.task is not None:
+            if not self.task.done():
+                return
+            self.earned = await self.task
+            self.task = None
+            if self.earned is None:
+                self.retry_after = time.monotonic() + .75
+        if not scope or time.monotonic() < self.retry_after:
+            return
+        session, visit, area, pawn = scope
+        character = client.invite["character_id"]
+        frame = client.gameplay.get(FRAME)
+        if (not isinstance(frame, dict) or tuple(frame.get(key) for key in ("session", "visit", "map", "character")) !=
+                (session, visit, area, character) or time.monotonic() - client.gameplay_seen >= 3):
+            return
+        earned = frame.get("earned")
+        if type(earned) is not int or not 0 <= earned <= MAX_XP or (self.earned is not None and earned <= self.earned):
+            return
+        self.task = asyncio.create_task(self._apply(client, session, visit, area, uuid.UUID(character).hex, pawn, earned))
+
+    @staticmethod
+    async def _apply(client, session, visit, area, save, pawn, earned):
+        try:
+            return await client.bridge.command(PROJECT, session, visit, area, save, pawn, str(earned),
+                                               update_status=False, timeout=2)
+        except (OSError, RuntimeError, ValueError) as error:
+            with contextlib.suppress(OSError):
+                client.control.event("native_guest_quest_xp_deferred", reason=str(error))
+            return None
 
 
 async def settle(host, bridge) -> None:

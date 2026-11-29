@@ -2324,6 +2324,8 @@ class Host:
         member = self.native_recipients().get(character) if self.native_guest else None
         if member and member["connected"] and current_world:
             pawn = member["pawn"]
+            if self.resident_native_host and (quest_xp := self.resident_quest_rewards.frame(self, character)):
+                gameplay[native_rewards.FRAME] = quest_xp
             if revision := self.guest_pickup_revisions.get(character):
                 gameplay[native_inventory_grant.PICKUP_REVISION] = revision
             gameplay[native_flashlight.GUEST_SUPPORT] = True
@@ -4626,13 +4628,15 @@ class Host:
 
     async def service_native_zones(self, bridge: Bridge, transport, now: float) -> None:
         self.refresh_native_zone_heartbeat(bridge, now)
-        for operation_id, source, pawn, bed, hours, insomnia in bridge.native_rest_requests():
+        rests = (bridge.resident_rest_requests() if self.resident_native_host else
+                 ((*entry, None) for entry in bridge.native_rest_requests()))
+        for operation_id, source, pawn, bed, hours, insomnia, sequence in rests:
             local = self.last_game.get("pawns", {}).get("local", {}).get("name")
             site = native_rest.site(source)
             if source != self.last_game.get("map") or not site or pawn != local or bed != site[2]:
                 continue
             try:
-                await native_rest.perform(self, bridge, operation_id, hours, insomnia=insomnia)
+                await native_rest.perform(self, bridge, operation_id, hours, insomnia=insomnia, sequence=sequence)
             except (OSError, RuntimeError, ValueError) as error:
                 self.control.event("native_rest_input_denied", operation_id=operation_id, reason=str(error))
                 if self.stopping:
@@ -5119,9 +5123,11 @@ class Host:
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops)
+        earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
-            character: (tuple(self.guest_wallet_receipts.get(character, ())), self.guest_pickup_revisions.get(character))
-            for character in self.guest_wallet_receipts.keys() | self.guest_pickup_revisions.keys()
+            character: (tuple(self.guest_wallet_receipts.get(character, ())),
+                        self.guest_pickup_revisions.get(character), earned.get(character))
+            for character in self.guest_wallet_receipts.keys() | self.guest_pickup_revisions.keys() | earned.keys()
         }
         shared_changed = state != self.gameplay_change_state
         if scope == self.gameplay_change_scope and (shared_changed or receipts != self.gameplay_change_receipts):
@@ -5927,6 +5933,7 @@ class Client:
         self.guest_inventory_bootstrap = native_guest_inventory.GuestBootstrap()
         self.guest_personal_actions = native_inventory_layout.GuestPersonalActions()
         self.guest_wallet = native_wallet.GuestWallet()
+        self.guest_quest_rewards = native_rewards.GuestRewards()
         self.guest_grants = native_inventory_grant.GuestGrants()
         self.crate_intents = native_loot.OpenIntents()
         self.crate_lids = native_loot.GuestCrateProjection()
@@ -8427,6 +8434,7 @@ class Client:
                 await self.resident_barter_view.close()
             await self.guest_ui.close()
             await self.guest_wallet.close()
+            await self.guest_quest_rewards.close()
             await self.guest_grants.close()
             if pause_exit is not None:
                 pause_exit.close()
@@ -8543,6 +8551,8 @@ class Client:
                 epoch = f"{self.host_session}:{self.zone_epoch}"
                 self.last_game = await self.dialogue_view.sync(self.last_game, epoch, current, self.gameplay_action)
             await self.guest_wallet.sync(self)
+            if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+                await self.guest_quest_rewards.sync(self, active)
             await self.guest_grants.sync(self)
             if self.resident_barter_view and self.last_game.get("native_resident_guest_status"):
                 barter_events = self.bridge.resident_barter_events()

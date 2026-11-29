@@ -625,6 +625,87 @@ namespace
     U::FName cash_key() { return U::FName{STR("Player_Cash"), U::FNAME_Find}; }
     U::FName xp_key() { return U::FName{STR("Player_Xp"), U::FNAME_Find}; }
 
+    const U::FName& earned_xp_key()
+    {
+        static const U::FName key{STR("SFCoop_QuestXPEarned"), U::FNAME_Add};
+        return key;
+    }
+
+    struct QuestXpFlags
+    {
+        using Values = std::array<std::optional<int>, 2>;
+        Map map;
+        std::array<U::FName, 2> keys;
+
+        bool bind(U::UObject* save)
+        {
+            if (!U::IsInGameThreadRaw() || !exact(save, save_path) ||
+                !map.bind<U::FNameProperty, U::FIntProperty>(save, save, STR("Flags"), max_journal) ||
+                map.key->GetSize() != sizeof(U::FName) || map.value->GetSize() != sizeof(std::int32_t)) return false;
+            keys = {xp_key(), earned_xp_key()};
+            return !keys[0].IsNone() && !keys[1].IsNone() && keys[0] != keys[1];
+        }
+
+        Values read() const { return {flag_value(map, keys[0]), flag_value(map, keys[1])}; }
+
+        bool set(std::size_t index, std::optional<int> target) const
+        {
+            const auto name = keys[index];
+            auto* entry = map.get(name);
+            if (entry && target)
+                static_cast<U::FIntProperty*>(map.value)->SetPropertyValue(entry, *target);
+            else if (target)
+                return map.add(name, &*target);
+            else if (entry)
+            {
+                const auto found = map.rows->FindPairIndex(&name, map.layout, map.hash(), map.equality());
+                if (found == U::INDEX_NONE) return false;
+                map.rows->RemoveAt(found, map.layout);
+            }
+            return flag_value(map, name) == target;
+        }
+    };
+
+    board_contract::QuestXpState quest_xp_state(const QuestXpFlags::Values& flags)
+    {
+        return {flags[0].value_or(0), flags[1].value_or(0)};
+    }
+
+    bool valid_quest_xp(const board_contract::QuestXpState& state)
+    {
+        return state.balance >= 0 && state.earned >= 0;
+    }
+
+    std::string_view replace_quest_xp(const QuestXpFlags& flags, const QuestXpFlags::Values& before,
+        const board_contract::QuestXpState& next, const auto& same_owner)
+    {
+        const QuestXpFlags::Values after{next.balance, next.earned};
+        const auto missing = static_cast<int>(std::ranges::count_if(before, [](const auto& value) { return !value; }));
+        if (!same_owner() || flags.map.rows->Num() > max_journal - missing || flags.read() != before)
+            return "guest_quest_xp_flags_unavailable";
+        try
+        {
+            if (flags.set(0, after[0]) && flags.set(1, after[1]) && same_owner() && flags.read() == after)
+                return {};
+        }
+        catch (const std::exception&) {}
+
+        // Restore only the two values this transaction owns, including missing keys.
+        try
+        {
+            if (same_owner())
+            {
+                const auto observed = flags.read();
+                for (std::size_t index = 0; index < before.size(); ++index)
+                    if (observed[index] != before[index] && observed[index] == after[index])
+                        flags.set(index, before[index]);
+                if (same_owner() && flags.read() == before) return "guest_quest_xp_write_rolled_back";
+            }
+        }
+        catch (const std::exception&) {}
+        return "mutation_unverified_guest_quest_xp";
+    }
+
     std::optional<int> reputation_instances(const Context& context)
     {
         Call call(context.instance->GetClassPrivate(), STR("FindPassiveEffect"), 4);
@@ -671,7 +752,7 @@ namespace
         if (!instances) return {};
         std::vector<Effect> result;
         const auto add = [&](U::FName key, std::int64_t amount) {
-            if (!quest_id(std::wstring_view{key.ToString()}) || key == cash_key() || key == xp_key() ||
+            if (!quest_id(std::wstring_view{key.ToString()}) || key == cash_key() || key == xp_key() || key == earned_xp_key() ||
                 std::ranges::find(result, key, &Effect::key) != result.end() || !std::in_range<int>(amount)) return false;
             result.push_back({key, static_cast<int>(amount)});
             return true;
@@ -1092,53 +1173,60 @@ board_contract::DetachedQuestXpResult board_contract::grant_detached_quest_xp(U:
     if (!U::IsInGameThreadRaw() || detached_save == canonical_save || !exact(detached_save, save_path) ||
         !exact(canonical_save, save_path)) return {false, "guest_quest_xp_save_not_detached"};
     if (amount <= 0) return {false, "guest_quest_xp_delta_out_of_range"};
-    const auto name = xp_key();
-    if (name.IsNone() || name.ToString() != STR("Player_Xp")) return {false, "guest_quest_xp_flag_unavailable"};
 
-    Map guest, host;
-    if (!guest.bind<U::FNameProperty, U::FIntProperty>(detached_save, detached_save, STR("Flags"), max_journal) ||
-        !host.bind<U::FNameProperty, U::FIntProperty>(canonical_save, canonical_save, STR("Flags"), max_journal) ||
-        guest.rows == host.rows || guest.key != host.key || guest.value != host.value ||
-        guest.key->GetSize() != sizeof(U::FName) || guest.value->GetSize() != sizeof(std::int32_t))
+    QuestXpFlags guest, host;
+    if (!guest.bind(detached_save) || !host.bind(canonical_save) || guest.map.rows == host.map.rows ||
+        guest.map.key != host.map.key || guest.map.value != host.map.value)
         return {false, "guest_quest_xp_flags_unavailable"};
-    const auto canonical_xp = flag_value(host, name);
-    auto* entry = guest.get(name);
-    auto* value = static_cast<U::FIntProperty*>(guest.value);
-    const auto original = entry ? std::optional{value->GetPropertyValue(entry)} : std::nullopt;
-    const int before = original.value_or(0);
-    if (before < 0 || before > std::numeric_limits<int>::max() - amount)
+    const auto original = guest.read();
+    const auto before = quest_xp_state(original);
+    const int limit = std::numeric_limits<int>::max() - amount;
+    if (!valid_quest_xp(before) || before.balance > limit || before.earned > limit)
         return {false, "guest_quest_xp_balance_out_of_range"};
-    if (!entry && guest.rows->Num() >= max_journal) return {false, "guest_quest_xp_flags_unavailable"};
-    const int after = before + amount;
+    const QuestXpState after{before.balance + amount, before.earned + amount};
+    const auto canonical_xp = host.read();
     const auto current = [&] {
-        return live(detached_save) && live(canonical_save) && flag_value(host, name) == canonical_xp;
+        return live(detached_save) && live(canonical_save) && host.read() == canonical_xp;
     };
+    const auto error = replace_quest_xp(guest, original, after, current);
+    return error.empty() ? DetachedQuestXpResult{true, {}, before.balance, after.balance, before.earned, after.earned}
+                         : DetachedQuestXpResult{false, error};
+}
 
-    try
-    {
-        if (entry) value->SetPropertyValue(entry, after);
-        else guest.add(name, &after);
-        if (current() && flag_value(guest, name) == after) return {true, {}, before, after};
-    }
-    catch (const std::exception&) {}
+std::optional<board_contract::QuestXpState> board_contract::read_quest_xp(U::UObject* save)
+{
+    QuestXpFlags flags;
+    if (!flags.bind(save)) return {};
+    const auto state = quest_xp_state(flags.read());
+    return valid_quest_xp(state) ? std::optional{state} : std::nullopt;
+}
 
-    // A readback failure may only undo this exact attempted award.
-    if (live(detached_save))
-    {
-        try
-        {
-            if (flag_value(guest, name) == after)
-            {
-                if (original) value->SetPropertyValue(guest.get(name), *original);
-                else
-                {
-                    const auto index = guest.rows->FindPairIndex(&name, guest.layout, guest.hash(), guest.equality());
-                    if (index != U::INDEX_NONE) guest.rows->RemoveAt(index, guest.layout);
-                }
-            }
-            if (current() && flag_value(guest, name) == original) return {false, "guest_quest_xp_write_rolled_back"};
-        }
-        catch (const std::exception&) {}
-    }
-    return {false, "mutation_unverified_guest_quest_xp"};
+std::string_view board_contract::initialize_guest_quest_xp(U::UObject* private_save, QuestXpState initial)
+{
+    QuestXpFlags flags;
+    if (!flags.bind(private_save)) return "guest_quest_xp_flags_unavailable";
+    const auto original = flags.read();
+    const auto before = quest_xp_state(original);
+    if (!valid_quest_xp(initial) || !valid_quest_xp(before)) return "guest_quest_xp_balance_out_of_range";
+    if (original[1]) return before == initial ? "" : "guest_quest_xp_already_initialized";
+    if (before.balance != 0 && before.balance != initial.balance) return "guest_quest_xp_bootstrap_balance_changed";
+    return replace_quest_xp(flags, original, initial, [&] { return live(private_save); });
+}
+
+board_contract::DetachedQuestXpResult board_contract::project_guest_quest_xp(U::UObject* private_save, int host_earned)
+{
+    QuestXpFlags flags;
+    if (!flags.bind(private_save)) return {false, "guest_quest_xp_flags_unavailable"};
+    const auto original = flags.read();
+    const auto before = quest_xp_state(original);
+    if (host_earned < 0 || !valid_quest_xp(before)) return {false, "guest_quest_xp_balance_out_of_range"};
+    if (!original[1]) return {false, "guest_quest_xp_bootstrap_required"};
+    if (host_earned <= before.earned) return {true, {}, before.balance, before.balance, before.earned, before.earned};
+    const int amount = host_earned - before.earned;
+    if (before.balance > std::numeric_limits<int>::max() - amount)
+        return {false, "guest_quest_xp_balance_out_of_range"};
+    const QuestXpState after{before.balance + amount, host_earned};
+    const auto error = replace_quest_xp(flags, original, after, [&] { return live(private_save); });
+    return error.empty() ? DetachedQuestXpResult{true, {}, before.balance, after.balance, before.earned, after.earned}
+                         : DetachedQuestXpResult{false, error};
 }

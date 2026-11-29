@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,11 +21,24 @@ namespace silverfish::stock_board_contract
         bool applied{};
         std::string_view message;
         int before{}, after{};
+        int earned_before{}, earned_after{};
+    };
+
+    struct QuestXpState
+    {
+        int balance{}, earned{};
+        bool operator==(const QuestXpState&) const = default;
     };
 
     // The caller verifies the current roster and owns the operation's retry receipt.
     DetachedQuestXpResult grant_detached_quest_xp(RC::Unreal::UObject* detached_save,
         RC::Unreal::UObject* canonical_save, int amount);
+
+    std::optional<QuestXpState> read_quest_xp(RC::Unreal::UObject* save);
+    // Called only during first hydration of the verified private guest save.
+    std::string_view initialize_guest_quest_xp(RC::Unreal::UObject* private_save, QuestXpState initial);
+    // The caller verifies the exact guest visit and owns the host frame receipt.
+    DetachedQuestXpResult project_guest_quest_xp(RC::Unreal::UObject* private_save, int host_earned);
 
     // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
     RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);

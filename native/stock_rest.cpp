@@ -1,19 +1,28 @@
 #include "stock_rest.hpp"
 
+#include "guest_join.hpp"
+#include "host_resume.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <string_view>
+#include <cstring>
+#include <exception>
+#include <numeric>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -27,6 +36,11 @@ namespace
     using Iteration = Hook::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
     using Address = std::uintptr_t;
+    namespace rest = silverfish::native_stock_rest;
+    namespace session = silverfish::session_observation;
+    namespace host_resume = silverfish::native_host_resume;
+    namespace guest_join = silverfish::native_guest_join;
+    using Vector = std::array<double, 3>;
 
     constexpr auto owner = STR("SilverfishCoopNative");
     constexpr auto bed_class = STR("/Game/Classes/Actors/SavePoint_BP.SavePoint_BP_C");
@@ -41,6 +55,11 @@ namespace
     constexpr auto menu_mode = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:EnterMenuMode");
     constexpr auto instance_class = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
     constexpr auto save_class = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto day_class = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
+    constexpr auto antfarm_class = STR("/Game/Classes/AntFarm/AntfarmController.AntfarmController_C");
+    constexpr auto bed_id_library = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.Default__FL_CodeLib01_C");
+    constexpr auto bed_id_function = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:Calc_UniqueID");
+    constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
     constexpr auto scope_lease = std::chrono::milliseconds(1250);
     constexpr auto request_lease = std::chrono::seconds(2);
     constexpr std::int32_t max_hours = 10;
@@ -68,6 +87,20 @@ namespace
         {STR("/Game/Classes/Maps/Maps_SafeZones/Borough.Borough"), STR("SavePoint_BP_C_1"), 2, 0, STR("LevelExit_Spawn_BP_C_1")},
         {STR("/Game/Classes/Maps/Maps_SafeZones/Shop_ScavBar_P.Shop_ScavBar_P"), STR("SavePoint_BP_C_1"), 0, 300},
     }};
+
+    struct Authorization
+    {
+        rest::Selection selection;
+        Clock::time_point expires;
+        std::optional<rest::Result> result;
+    };
+
+    struct Resident
+    {
+        std::string save_scope;
+        std::optional<Authorization> active;
+        std::optional<Authorization> previous;
+    };
 
     struct Guard
     {
@@ -121,6 +154,9 @@ namespace
     std::array<Hook::GlobalCallbackId, 2> callbacks{Hook::ERROR_ID, Hook::ERROR_ID};
     thread_local Guard guard;
     thread_local Scope scope;
+    thread_local Resident resident;
+    thread_local std::uint64_t sequence{};
+    constexpr auto max_sequence = (std::uint64_t{1} << 53) - 1;
 
     bool env(const char* key)
     {
@@ -239,10 +275,10 @@ namespace
                object_field(connection, STR("Driver")) == net;
     }
 
-    bool configure_guard(Address pawn_address, bool host)
+    bool configure_guard(Unreal::UObject* pawn, bool host)
     {
         const auto epoch = generation.load(std::memory_order_acquire);
-        if (guard.generation == epoch && guard.host == host && address(guard.pawn.Get()) == pawn_address)
+        if (guard.generation == epoch && guard.host == host && guard.pawn.Get() == pawn)
             return live_guard(guard);
 
         Guard next;
@@ -257,13 +293,8 @@ namespace
         if (!next.pawn_type || !next.controller_type || !next.connection_type || !local_type ||
             !rest_type || !instance_type || !scene_type) return false;
 
-        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
-            if (address(candidate) != pawn_address) return RC::LoopAction::Continue;
-            if (candidate->GetClassPrivate() == next.pawn_type && is_live(candidate)) next.pawn = candidate;
-            return RC::LoopAction::Break;
-        });
-        auto* pawn = next.pawn.Get();
-        if (!pawn) return false;
+        if (!is_live(pawn) || pawn->GetClassPrivate() != next.pawn_type) return false;
+        next.pawn = pawn;
         auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
         if (!is_live(world)) return false;
         const auto path = world->GetPathName();
@@ -376,18 +407,17 @@ namespace
                object_field(controller, STR("Player")) == local && sole_local_player(instance, local);
     }
 
-    bool configure(Address pawn_address, Address bed_address)
+    bool configure(Unreal::UObject* pawn, Unreal::UObject* bed)
     {
-        if (!configure_guard(pawn_address, true) || address(guard.bed.Get()) != bed_address) return false;
+        if (!configure_guard(pawn, true) || !bed || guard.bed.Get() != bed) return false;
         const auto epoch = generation.load(std::memory_order_acquire);
-        if (scope.generation == epoch && address(scope.pawn.Get()) == pawn_address && address(scope.bed.Get()) == bed_address)
+        if (scope.generation == epoch && scope.pawn.Get() == pawn && scope.bed.Get() == bed)
         {
             if (!live_scope(scope)) return false;
             scope.expires = Clock::now() + scope_lease;
             return true;
         }
 
-        auto* bed = guard.bed.Get();
         auto* world = guard.world.Get();
         auto* instance = guard.instance.Get();
         auto* save = object_field(instance, STR("SaveSlot_Ref"));
@@ -523,6 +553,402 @@ namespace
                scope.sleep && live_scope(scope);
     }
 
+    Unreal::UObject* legacy_pawn(Address requested)
+    {
+        if (guard.generation == generation.load(std::memory_order_acquire) && address(guard.pawn.Get()) == requested)
+            return guard.pawn.Get();
+        Unreal::UObject* pawn{};
+        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
+            if (address(candidate) != requested) return RC::LoopAction::Continue;
+            pawn = candidate;
+            return RC::LoopAction::Break;
+        });
+        return pawn;
+    }
+
+
+    bool current_ordinary_host(const host_resume::OrdinaryObservation& host)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !host_resume::ordinary_active() || host.phase != session::Phase::hosting ||
+            !host.connection || host.connection->pawns.empty() || host.scope.empty() || host.scope != resident.save_scope ||
+            !bound() || !guard.host || !live_guard(guard)) return false;
+        const auto& connection = *host.connection;
+        const auto& pawn = connection.pawns.front();
+        return !connection.server_connection && connection.world == scope.world.Get() &&
+            connection.controller == scope.controller.Get() && connection.driver == scope.driver.Get() &&
+            connection.map == host.map && pawn.actor == scope.pawn.Get() && pawn.save == scope.save.Get();
+    }
+
+    template <typename T>
+    T* output(Unreal::UFunction* function, const Unreal::TCHAR* name, int offset)
+    {
+        auto* property = field<T>(function, name);
+        return property && property->GetOffset_Internal() == offset &&
+            property->HasAllPropertyFlags(Unreal::CPF_Parm | Unreal::CPF_OutParm) &&
+            !property->HasAnyPropertyFlags(Unreal::CPF_ReturnParm) ? property : nullptr;
+    }
+
+    bool script(Unreal::UFunction* function, Unreal::UClass* owner_type, int count, int size)
+    {
+        return function && owner_type && function->GetOuterPrivate() == owner_type && !function->GetReturnProperty() &&
+            function->GetNumParms() == count && function->GetParmsSize() == size &&
+            !function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net);
+    }
+
+    struct ScopedString
+    {
+        ScopedString(Unreal::FStrProperty* property, void* memory) : property{property}, memory{memory}
+        {
+            property->InitializeValue_InContainer(memory);
+        }
+        ~ScopedString() { property->DestroyValue_InContainer(memory); }
+        ScopedString(const ScopedString&) = delete;
+        ScopedString& operator=(const ScopedString&) = delete;
+        Unreal::FStrProperty* property;
+        void* memory;
+    };
+
+    std::optional<RC::StringViewType> bounded_text(const Unreal::FString& value)
+    {
+        if (value.Len() < 0 || value.Len() > 256) return {};
+        if (!value.Len()) return RC::StringViewType{};
+        const RC::StringViewType text{*value, static_cast<std::size_t>(value.Len())};
+        if (std::ranges::any_of(text, [](auto character) { return character < 32 || character == 127; })) return {};
+        return text;
+    }
+
+    bool verify_stock_bed_id(Unreal::UObject* bed, RC::StringViewType expected)
+    {
+        auto* library = find<Unreal::UObject>(bed_id_library);
+        auto* function = find<Unreal::UFunction>(bed_id_function);
+        auto* actor = field<Unreal::FObjectProperty>(function, STR("Actor"));
+        auto* world = field<Unreal::FObjectProperty>(function, STR("__WorldContext"));
+        auto* id = output<Unreal::FStrProperty>(function, STR("ID"), 2 * sizeof(void*));
+        alignas(std::max_align_t) std::array<std::byte, 32> args{};
+        if (!library || !library->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+            !script(function, library->GetClassPrivate(), 3, args.size()) || !is_input(actor, 0) ||
+            actor->GetPropertyClass().Get() != find<Unreal::UClass>(STR("/Script/Engine.Actor")) ||
+            !is_input(world, sizeof(void*)) || !id) return false;
+        ScopedString buffer{id, args.data()};
+        actor->SetObjectPropertyValue(actor->ContainerPtrToValuePtr<void>(args.data()), bed);
+        world->SetObjectPropertyValue(world->ContainerPtrToValuePtr<void>(args.data()), bed);
+        library->ProcessEvent(function, args.data());
+        return bounded_text(id->GetPropertyValueInContainer(args.data())) == expected;
+    }
+
+    bool coordinate(double value) { return std::isfinite(value) && std::abs(value) <= 100000000.0; }
+
+    std::optional<Vector> scene_vector(Unreal::UObject* component, const Unreal::TCHAR* path)
+    {
+        auto* function = find<Unreal::UFunction>(path);
+        auto* value = function ? Unreal::CastField<Unreal::FStructProperty>(function->GetReturnProperty()) : nullptr;
+        if (!is_live(component) || !value || value->GetStruct().Get() != find<Unreal::UScriptStruct>(vector_type) ||
+            value->GetOffset_Internal() != 0 || function->GetParmsSize() != sizeof(Vector) ||
+            function->GetNumParms() != 1 || !function->HasAnyFunctionFlags(Unreal::FUNC_Native) ||
+            component->GetFunctionByNameInChain(function->GetFName()) != function) return {};
+        Vector result{};
+        component->ProcessEvent(function, result.data());
+        return std::ranges::all_of(result, coordinate) ? std::optional{result} : std::nullopt;
+    }
+
+    bool owned_component(Unreal::UObject* object, Unreal::UObject* actor, const Unreal::TCHAR* path)
+    {
+        return is_live(object) && object->GetClassPrivate() == find<Unreal::UClass>(path) &&
+            object->GetOuterPrivate() == actor;
+    }
+
+    bool measure_reach(Unreal::UObject* pawn, Unreal::UObject* bed, rest::Rest& report)
+    {
+        auto* box = object_field(bed, STR("Box"));
+        auto* camera = object_field(pawn, STR("Camera"));
+        auto* property = field<Unreal::FDoubleProperty>(pawn, STR("InteractionRange"));
+        if (!property || !owned_component(box, bed, STR("/Script/Engine.BoxComponent")) ||
+            !owned_component(camera, pawn, STR("/Script/Engine.CameraComponent"))) return false;
+        report.range = property->GetPropertyValueInContainer(pawn);
+        if (!coordinate(report.range) || report.range <= 0) return false;
+
+        constexpr auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        const auto eye = scene_vector(camera, location);
+        const auto center = scene_vector(box, location);
+        const auto extent = scene_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+        if (!eye || !center || !extent || std::ranges::any_of(*extent, [](double value) { return value <= 0; }))
+            return false;
+        constexpr std::array axes{
+            STR("/Script/Engine.SceneComponent:GetForwardVector"),
+            STR("/Script/Engine.SceneComponent:GetRightVector"),
+            STR("/Script/Engine.SceneComponent:GetUpVector"),
+        };
+        Vector offset{};
+        for (std::size_t axis = 0; axis < offset.size(); ++axis) offset[axis] = (*eye)[axis] - (*center)[axis];
+        double squared{};
+        // The stock look trace measures the collision surface, so don't use distance to the bed center.
+        for (std::size_t axis = 0; axis < axes.size(); ++axis)
+        {
+            const auto direction = scene_vector(box, axes[axis]);
+            if (!direction || std::abs(std::inner_product(direction->begin(), direction->end(), direction->begin(), 0.0) - 1.0) > .001)
+                return false;
+            const auto projected = std::inner_product(offset.begin(), offset.end(), direction->begin(), 0.0);
+            const auto separation = std::max(0.0, std::abs(projected) - (*extent)[axis]);
+            squared += separation * separation;
+        }
+        report.location = *center;
+        report.distance = std::sqrt(squared);
+        return coordinate(report.distance);
+    }
+
+    std::optional<int> reputation(Unreal::UObject* instance, Unreal::UObject* bed, const Profile& profile)
+    {
+        if (!profile.faction) return 0;
+        auto* function = instance->GetFunctionByNameInChain(Unreal::FName{STR("Find_PlayerReputation"), Unreal::FNAME_Find});
+        auto* faction = field<Unreal::FByteProperty>(function, STR("Faction"));
+        auto* authored = field<Unreal::FByteProperty>(bed, STR("Faction"));
+        auto* points = output<Unreal::FIntProperty>(function, STR("Points"), 4);
+        alignas(std::max_align_t) std::array<std::byte, 8> args{};
+        if (!script(function, instance->GetClassPrivate(), 4, args.size()) || !is_input(faction, 0) || !points ||
+            !authored || !authored->GetEnum() || faction->GetEnum().Get() != authored->GetEnum().Get()) return {};
+        faction->SetPropertyValueInContainer(args.data(), profile.faction);
+        instance->ProcessEvent(function, args.data());
+        return points->GetPropertyValueInContainer(args.data());
+    }
+
+    std::optional<bool> insomnia_effect(Unreal::UObject* instance)
+    {
+        const Unreal::FName name{STR("Insomnia"), Unreal::FNAME_Find};
+        auto* function = instance->GetFunctionByNameInChain(Unreal::FName{STR("FindPassiveEffect"), Unreal::FNAME_Find});
+        auto* effect = field<Unreal::FNameProperty>(function, STR("EffectName"));
+        auto* count = field<Unreal::FBoolProperty>(function, STR("CountInstances"));
+        auto* active = output<Unreal::FBoolProperty>(function, STR("EffectActive"), 9);
+        alignas(std::max_align_t) std::array<std::byte, 16> args{};
+        if (name.IsNone() || !script(function, instance->GetClassPrivate(), 4, args.size()) ||
+            !is_input(effect, 0) || !is_input(count, 8) || !active ||
+            !output<Unreal::FIntProperty>(function, STR("Instances"), 12)) return {};
+        effect->SetPropertyValueInContainer(args.data(), name);
+        count->SetPropertyValueInContainer(args.data(), false);
+        instance->ProcessEvent(function, args.data());
+        return active->GetPropertyValueInContainer(args.data());
+    }
+
+    rest::Result refused(std::string_view reason) { return {rest::Outcome::refused, reason, {}}; }
+    rest::Result unverified(std::string_view reason) { return {rest::Outcome::unverified, reason, {}}; }
+
+    rest::Result inspect(const host_resume::OrdinaryObservation& host, std::string_view requested)
+    {
+        if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
+        auto* bed = scope.bed.Get();
+        auto* world = scope.world.Get();
+        auto* instance = scope.instance.Get();
+        auto* pawn = scope.pawn.Get();
+        const auto& profile = *guard.profile;
+        rest::Rest report;
+        report.actor = RC::to_utf8_string(bed->GetFullName());
+        if (requested != report.actor) return refused("native_rest_actor_unqualified");
+        if (!exact_bed_profile(bed, profile, world) ||
+            !owned_component(object_field(bed, STR("Arrow")), bed, STR("/Script/Engine.ArrowComponent")))
+            return refused("native_rest_stock_bed_changed");
+
+        const auto level = world->GetName();
+        const auto identifier = bed->GetName() + STR("-") + level + STR("-");
+        if (!verify_stock_bed_id(bed, identifier) || !current_ordinary_host(host))
+            return refused("native_rest_stock_bed_id_changed");
+        if (!measure_reach(pawn, bed, report)) return refused("native_rest_stock_interaction_range_unavailable");
+        if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
+        const auto points = reputation(instance, bed, profile);
+        if (!points) return refused("native_rest_reputation_unavailable");
+        if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
+        const auto effect = insomnia_effect(instance);
+        if (!effect) return refused("native_rest_insomnia_unavailable");
+        if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
+
+        report.map = host.map;
+        report.pawn = host.connection->pawns.front().name;
+        report.bed = RC::to_utf8_string(identifier);
+        report.level = RC::to_utf8_string(level);
+        report.points = *points;
+        report.insomnia = *effect;
+        if (report.distance > report.range) report.reason = "out_of_range";
+        else if (profile.faction && *points < profile.minimum) report.reason = "reputation_too_low";
+        else if (!profile.faction && *effect) report.reason = "insomnia_requires_stock_sleep_selection";
+        report.eligible = report.reason.empty();
+        return {rest::Outcome::inspected, {}, std::move(report)};
+    }
+
+    std::optional<double> saved_seconds(Unreal::UObject* save, Unreal::FStructProperty* time)
+    {
+        if (!is_live(save) || !time) return {};
+        std::int64_t ticks{};
+        std::memcpy(&ticks, time->ContainerPtrToValuePtr<void>(save), sizeof(ticks));
+        return ticks >= 0 ? std::optional{static_cast<double>(ticks) / 10000000.0} : std::nullopt;
+    }
+
+    struct SleepPing
+    {
+        Unreal::FWeakObjectPtr recipient;
+        Unreal::UFunction* function{};
+        Unreal::FStrProperty* id{};
+        Unreal::FObjectProperty* sender{};
+        std::string_view status{"missing"};
+
+        bool bind(Unreal::UWorld* world, Unreal::UObject* instance)
+        {
+            auto* type = find<Unreal::UClass>(antfarm_class);
+            if (!type) return true;
+            std::vector<Unreal::AActor*> actors;
+            Unreal::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+            for (auto* actor : actors)
+            {
+                if (!is_live(actor) || actor->GetClassPrivate() != type || !actor_in_world(actor, world)) continue;
+                if (recipient.Get())
+                {
+                    recipient.Reset();
+                    status = "ambiguous";
+                    return true;
+                }
+                recipient = actor;
+            }
+            auto* actor = recipient.Get();
+            if (!actor) return true;
+            if (!authority(actor, world) || object_field(actor, STR("GameInstance")) != instance)
+            {
+                status = authority(actor, world) ? "uninitialized" : "authority_unavailable";
+                recipient.Reset();
+                return true;
+            }
+            function = actor->GetFunctionByNameInChain(
+                Unreal::FName{STR("Send_GlobalPing_ToActor"), Unreal::FNAME_Find});
+            id = field<Unreal::FStrProperty>(function, STR("Ping_ID"));
+            sender = field<Unreal::FObjectProperty>(function, STR("SendingActor"));
+            status = "antfarm";
+            return script(function, type, 2, 24) && is_input(id, 0) && is_input(sender, 16) &&
+                sender->GetPropertyClass().Get() == find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        }
+
+        bool notify(Unreal::UWorld* world, Unreal::UObject* instance, Unreal::UObject* bed)
+        {
+            if (!function) return true;
+            auto* actor = recipient.Get();
+            if (!authority(actor, world) || object_field(actor, STR("GameInstance")) != instance) return false;
+            alignas(std::max_align_t) std::array<std::byte, 24> args{};
+            ScopedString buffer{id, args.data()};
+            id->SetPropertyValueInContainer(args.data(), Unreal::FString{STR("Player_Sleep")});
+            sender->SetObjectPropertyValue(sender->ContainerPtrToValuePtr<void>(args.data()), bed);
+            actor->ProcessEvent(function, args.data());
+            return true;
+        }
+    };
+
+    rest::Result change_time(const host_resume::OrdinaryObservation& host, rest::Rest report, int hours,
+                             bool& write_started)
+    {
+        auto* world = static_cast<Unreal::UWorld*>(scope.world.Get());
+        auto* instance = scope.instance.Get();
+        auto* bed = scope.bed.Get();
+        auto* save = scope.save.Get();
+        auto* day = find<Unreal::UObject>(placed_path(*guard.profile, STR("DayCycle_SunControler_BP_C_0")).c_str());
+        auto* day_type = find<Unreal::UClass>(day_class);
+        auto* ready = field<Unreal::FBoolProperty>(day, STR("Ready"));
+        auto* step = field<Unreal::FDoubleProperty>(day, STR("StaticTimeStep"));
+        auto* signal = day ? day->GetFunctionByNameInChain(Unreal::FName{STR("Send_PowerSignal"), Unreal::FNAME_Find}) : nullptr;
+        auto* powered = field<Unreal::FBoolProperty>(signal, STR("Powered"));
+        auto* instigator = field<Unreal::FObjectProperty>(signal, STR("Instigator"));
+        if (!day_type || !is_live(day) || day->GetClassPrivate() != day_type || !authority(day, world) ||
+            static_cast<Unreal::AActor*>(day)->GetLevel() != object_field(world, STR("PersistentLevel")) ||
+            !ready || !ready->GetPropertyValueInContainer(day) || !step ||
+            !std::isfinite(step->GetPropertyValueInContainer(day)) || object_field(day, STR("Game Instance")) != instance ||
+            !script(signal, day_type, 2, 16) || !is_input(powered, 0) || !is_input(instigator, 8) ||
+            instigator->GetPropertyClass().Get() != find<Unreal::UClass>(STR("/Script/Engine.Actor")))
+            return refused("native_rest_stock_day_cycle_unavailable");
+
+        auto* time = field<Unreal::FStructProperty>(save, STR("GameTime"));
+        auto* timespan = find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Timespan"));
+        if (!timespan || !time || time->GetStruct().Get() != timespan || time->GetSize() != sizeof(std::int64_t))
+            return refused("native_rest_stock_time_unavailable");
+        const auto before = saved_seconds(save, time);
+        if (!before) return refused("native_rest_stock_time_unavailable");
+
+        const std::array names{STR("RespawnLevel"), STR("Bed"), STR("Entrance")};
+        std::array<Unreal::FStrProperty*, names.size()> routes{};
+        std::array<Unreal::FString, names.size()> previous{};
+        const auto level = RC::to_wstring(report.level);
+        const auto id = RC::to_wstring(report.bed);
+        const std::array desired{Unreal::FString{level}, Unreal::FString{id}, Unreal::FString{id}};
+        for (std::size_t index = 0; index < routes.size(); ++index)
+        {
+            routes[index] = field<Unreal::FStrProperty>(save, names[index]);
+            if (!routes[index]) return refused("native_rest_checkpoint_schema_unavailable");
+            previous[index] = routes[index]->GetPropertyValueInContainer(save);
+            if (!bounded_text(previous[index])) return refused("native_rest_checkpoint_schema_unavailable");
+        }
+        const auto matches = [&](const auto& values) {
+            for (std::size_t index = 0; index < routes.size(); ++index)
+                if (bounded_text(routes[index]->GetPropertyValueInContainer(save)) != bounded_text(values[index])) return false;
+            return true;
+        };
+        SleepPing ping;
+        if (!ping.bind(world, instance)) return refused("native_rest_stock_sleep_receiver_unavailable");
+        if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
+
+        const Unreal::FWeakObjectPtr stock_day{day};
+        const auto previous_step = step->GetPropertyValueInContainer(day);
+        const auto step_value = static_cast<double>(hours * 60);
+        const auto same_day = [&] {
+            return stock_day.Get() == day && authority(day, world) && object_field(day, STR("Game Instance")) == instance;
+        };
+        const auto restore_step = [&] {
+            if (!same_day()) return false;
+            step->SetPropertyValueInContainer(day, previous_step);
+            return step->GetPropertyValueInContainer(day) == previous_step;
+        };
+
+        bool world_effect_started{};
+        const auto fail = [&](std::string_view reason) {
+            const bool step_restored = restore_step();
+            if (!current_ordinary_host(host))
+                return unverified("mutation_unverified_native_rest_scope_changed");
+            for (std::size_t index = 0; index < routes.size(); ++index)
+                routes[index]->SetPropertyValueInContainer(save, previous[index]);
+            if (world_effect_started || !step_restored || !matches(previous))
+                return unverified("mutation_unverified_native_rest_effect");
+            return refused(reason);
+        };
+
+        try
+        {
+            write_started = true;
+            for (std::size_t index = 0; index < routes.size(); ++index)
+                routes[index]->SetPropertyValueInContainer(save, desired[index]);
+            if (!matches(desired)) return fail("native_rest_checkpoint_readback_failed");
+
+            step->SetPropertyValueInContainer(day, step_value);
+            if (step->GetPropertyValueInContainer(day) != step_value)
+                return fail("native_rest_stock_time_step_readback_failed");
+            alignas(std::max_align_t) std::array<std::byte, 16> args{};
+            powered->SetPropertyValueInContainer(args.data(), true);
+            instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args.data()), bed);
+            world_effect_started = true;
+            day->ProcessEvent(signal, args.data());
+            if (!current_ordinary_host(host)) return fail("native_rest_host_unavailable");
+            const auto after = saved_seconds(save, time);
+            if (!after || std::abs(*after - *before - hours * 3600.0) > .25)
+                return fail("native_rest_stock_time_readback_failed");
+
+            // Only the exact stock Antfarm receives Player_Sleep.
+            if (!ping.notify(world, instance, bed) || !current_ordinary_host(host))
+                return fail("native_rest_stock_sleep_receiver_unavailable");
+            const auto final = saved_seconds(save, time);
+            if (!final || std::abs(*final - *after) > .25 || !matches(desired) || !restore_step())
+                return fail("native_rest_final_readback_failed");
+            report.hours = hours;
+            report.before = *before;
+            report.after = *after;
+            report.ping = ping.status;
+            return {rest::Outcome::applied, {}, std::move(report)};
+        }
+        catch (const std::exception&)
+        {
+            return fail("native_rest_stock_advance_failed");
+        }
+    }
+
     int lua_set_scope(const Lua& lua)
     {
         bool accepted = false;
@@ -531,7 +957,9 @@ namespace
         {
             const auto pawn = lua.get_integer();
             const auto bed = lua.get_integer();
-            accepted = pawn > 0 && bed > 0 && configure(static_cast<Address>(pawn), static_cast<Address>(bed));
+            auto* local = pawn > 0 ? legacy_pawn(static_cast<Address>(pawn)) : nullptr;
+            accepted = local && bed > 0 && configure_guard(local, true) &&
+                address(guard.bed.Get()) == static_cast<Address>(bed) && configure(local, guard.bed.Get());
         }
         lua.set_bool(accepted);
         return 1;
@@ -545,7 +973,7 @@ namespace
         {
             const auto pawn = lua.get_integer();
             const auto host = lua.get_bool();
-            accepted = pawn > 0 && configure_guard(static_cast<Address>(pawn), host);
+            accepted = pawn > 0 && configure_guard(legacy_pawn(static_cast<Address>(pawn)), host);
         }
         lua.set_bool(accepted);
         return 1;
@@ -629,6 +1057,114 @@ namespace
 
 namespace silverfish::native_stock_rest
 {
+    void observe_ordinary(const session::Snapshot& snapshot, session::Seat seat, std::string_view save_scope)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire)) return;
+        const auto idle = [] {
+            if (!resident.save_scope.empty()) clear_scope();
+        };
+        const bool host = seat == session::Seat::host;
+        if (save_scope.empty() || !is_live(snapshot.world) || snapshot.pawns.empty())
+        {
+            idle();
+            return;
+        }
+        const auto& local = snapshot.pawns.front();
+        const auto guest = host ? std::nullopt : guest_join::ordinary_visit(snapshot);
+        if ((host && (!host_resume::ordinary_active() || snapshot.server_connection ||
+                      native_save_scope::selected_id() != save_scope)) ||
+            (!host && (!guest || guest->scope != save_scope || guest->save != local.save)) ||
+            !is_live(local.actor) || local.actor->GetWorld() != snapshot.world ||
+            local.controller != snapshot.controller || object_field(local.actor, STR("Save")) != local.save)
+        {
+            idle();
+            return;
+        }
+        if (!resident.save_scope.empty() && (resident.save_scope != save_scope || guard.host != host ||
+                                             guard.world.Get() != snapshot.world || guard.pawn.Get() != local.actor ||
+                                             (host && scope.save.Get() != local.save)))
+            clear_scope();
+        if (!configure_guard(local.actor, host) ||
+            (host && !configure(local.actor, guard.bed.Get())))
+        {
+            idle();
+            return;
+        }
+        if (resident.save_scope.empty()) resident.save_scope = save_scope;
+    }
+
+    std::optional<Selection> take_ordinary_selection(const host_resume::OrdinaryObservation& host)
+    {
+        if (!current_ordinary_host(host) || !scope.pending || sequence >= max_sequence) return {};
+        const auto now = Clock::now();
+        if (now >= scope.expires || now >= scope.request_expires)
+        {
+            scope.pending = false;
+            scope.status = "selection_expired";
+            return {};
+        }
+        if (resident.active && !resident.active->result && now < resident.active->expires) return {};
+        Selection selection{++sequence, host.map, host.connection->pawns.front().name,
+                            RC::to_utf8_string(scope.bed.Get()->GetFullName()), scope.selection, scope.insomnia};
+        if (resident.active && resident.active->result) resident.previous = std::move(resident.active);
+        resident.active.emplace(Authorization{selection, now + std::chrono::seconds(20), {}});
+        scope.pending = false;
+        scope.status = "selection_taken";
+        return selection;
+    }
+
+    Result inspect_ordinary(const host_resume::OrdinaryObservation& host, std::string_view actor)
+    {
+        try { return inspect(host, actor); }
+        catch (const std::exception&) { return refused("native_rest_stock_inspection_failed"); }
+    }
+
+    Result apply_ordinary(const host_resume::OrdinaryObservation& host, std::string_view actor,
+                          std::uint64_t serial, int hours, bool insomnia)
+    {
+        if (!current_ordinary_host(host) || !resident.active || hours < 0 || hours > max_hours)
+            return refused("native_rest_selection_unavailable");
+        const auto matches = [&](const Selection& selection) {
+            return selection.sequence == serial && selection.map == host.map &&
+                selection.pawn == host.connection->pawns.front().name && selection.actor == actor &&
+                selection.hours == hours && selection.insomnia == insomnia;
+        };
+        if (resident.previous && resident.previous->result && matches(resident.previous->selection))
+            return *resident.previous->result;
+        auto& authorization = *resident.active;
+        if (!matches(authorization.selection)) return refused("native_rest_selection_unavailable");
+        if (authorization.result) return *authorization.result;
+        if (Clock::now() >= authorization.expires) return refused("native_rest_selection_expired");
+
+        auto result = inspect_ordinary(host, actor);
+        if (!result.rest) return result;
+        auto& report = *result.rest;
+        if (insomnia)
+        {
+            if (hours == 0 || report.reason != "insomnia_requires_stock_sleep_selection")
+                return refused("native_rest_insomnia_selection_unavailable");
+            report.eligible = true;
+            report.reason = {};
+        }
+        else if (!report.eligible)
+            return refused(report.reason);
+
+        // Mark the selection before invoking stock callbacks so a lost receipt cannot rerun a rest.
+        auto applied = unverified("mutation_unverified_native_rest_effect");
+        authorization.result = applied;
+        bool write_started{};
+        try { applied = change_time(host, std::move(report), hours, write_started); }
+        catch (const std::exception&)
+        {
+            if (!write_started) applied = refused("native_rest_stock_advance_preflight_failed");
+        }
+        if (!resident.active || resident.active->selection.sequence != serial)
+            return write_started ? unverified("mutation_unverified_native_rest_scope_changed")
+                                 : refused("native_rest_selection_unavailable");
+        resident.active->result = std::move(applied);
+        return *resident.active->result;
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
@@ -675,6 +1211,7 @@ namespace silverfish::native_stock_rest
         {
             scope = {};
             guard = {};
+            resident = {};
         }
     }
 }

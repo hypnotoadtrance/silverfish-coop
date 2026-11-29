@@ -1087,6 +1087,14 @@ async def prove_guest_board(shared, fixture, client, identity):
                           lambda row: quick_slot_match(identity, row) and row.get("quest") == quest, timeout=12)
     await verify_guest_quest_row(client, quest, ready["journal_row"])
     menu, _ = await open_stock_board(fixture, client, identity, after=menu["open"])
+
+    async def live_xp():
+        reply = (await fixture.action(74, "xp")).decode("utf-8")
+        tag, balance, earned = reply.split("\t")
+        assert tag == "stock-board-guest-xp", reply
+        return int(balance), int(earned)
+
+    initial_xp = await live_xp()
     start = len(worker_events(client.control))
     turned_in = (await fixture.action(71, quest)).decode("utf-8")
     assert turned_in.startswith(f"stock-board-turnin-pressed\t{quest}\t"), turned_in
@@ -1108,11 +1116,17 @@ async def prove_guest_board(shared, fixture, client, identity):
                      and event.get("quest") == quest and event.get("board") == menu["board"]), None)
 
     ack = await wait_for(completed, "the guest stock Turn In receipt", timeout=8)
+    expected_xp = tuple(value + done["xp"] for value in initial_xp)
+    async with asyncio.timeout(8):
+        while await live_xp() != expected_xp:
+            await asyncio.sleep(.1)
     target = native_board_contract.menu_target(identity["visit"], menu["board"], quest)
     replay = await client.gameplay_action("native-quest-turnin", ack["operation_id"], target)
     assert (replay.get("quest_id"), replay.get("step")) == (quest, native_board_contract.COMPLETE), replay
+    assert await live_xp() == expected_xp
     evidence["completion"] = {"selection": turned_in, "journal_row": journal,
-                              "guest_xp": done["guest_xp"], "guest_wallet": int(cash), "guest_debt": int(debt), "replay": True}
+                              "guest_xp": done["guest_xp"], "live_guest_xp": [initial_xp, expected_xp],
+                              "guest_wallet": int(cash), "guest_debt": int(debt), "replay": True}
     runtime.write_json(shared / "a-stock-board-replayed.json", evidence)
     await message(shared / "b-stock-board-replay-verified.json", lambda row: quick_slot_match(identity, row), timeout=10)
     for operation, delta in (("credit", 7), ("debit", -7)):

@@ -8,6 +8,7 @@
 #include "guest_weapon_registry.hpp"
 #include "interaction_input.hpp"
 #include "loot_escrow.hpp"
+#include "stock_board_contract.hpp"
 
 #include <algorithm>
 #include <array>
@@ -5722,6 +5723,9 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
     std::set<Guid> identities;
     auto rows = bootstrap_character_record(context.save);
     if (rows.empty()) return {{}, "guest_inventory_bootstrap_character_capture"};
+    const auto xp = silverfish::stock_board_contract::read_quest_xp(context.save);
+    if (!xp) return {{}, "guest_inventory_bootstrap_quest_xp_capture"};
+    rows.append(std::format("quest-xp\t1\t{}\t{}\n", xp->balance, xp->earned));
     auto* base = inventory.item_class->GetMetaClass().Get();
     const auto append = [&](std::size_t store, int index, const void* row) {
         const auto guid = inventory.identity(row);
@@ -5974,6 +5978,16 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
             !(character = bootstrap_character_property(context.save)))
             return "guest_inventory_bootstrap_character_schema";
     }
+    std::optional<silverfish::stock_board_contract::QuestXpState> xp;
+    if (body.starts_with("quest-xp\t"))
+    {
+        std::array<std::string_view, 4> fields;
+        silverfish::stock_board_contract::QuestXpState initial;
+        if (!inventory_fields(line(), fields) || fields[1] != "1" || !inventory_integer(fields[2], initial.balance) ||
+            !inventory_integer(fields[3], initial.earned) || initial.balance < 0 || initial.earned < 0)
+            return "guest_inventory_bootstrap_quest_xp_schema";
+        xp = initial;
+    }
     constexpr std::size_t character_store = bootstrap_stores.size();
     const std::array<Unreal::FProperty*, character_store + 1> properties{
         inventory.backpack, inventory.equipment, inventory.armor, inventory.helmet, character};
@@ -6037,12 +6051,14 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
     bool verified = inventory.selected->GetPropertyValueInContainer(context.save) == selected;
     for (std::size_t store = 0; store < stores.size(); ++store)
         verified = verified && stores[store]->Identical(stores[store]->ContainerPtrToValuePtr<void>(context.save), staged[store].get());
-    if (!verified)
+    const auto result = !verified ? std::string_view{"guest_inventory_bootstrap_readback"} :
+        xp ? silverfish::stock_board_contract::initialize_guest_quest_xp(context.save, *xp) : std::string_view{};
+    if (!result.empty())
     {
         for (std::size_t store = 0; store < stores.size(); ++store)
             stores[store]->CopyCompleteValue(stores[store]->ContainerPtrToValuePtr<void>(context.save), previous[store].get());
         inventory.selected->SetPropertyValueInContainer(context.save, old_selection);
-        return "guest_inventory_bootstrap_readback";
+        return result;
     }
     bootstrapped_inventory = {saved, character != nullptr};
     return {};
