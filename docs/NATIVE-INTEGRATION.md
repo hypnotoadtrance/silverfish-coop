@@ -30,6 +30,8 @@ In the private package based on `cfb42211`, the guest accepted Fine Vintage thro
 
 The follow-up from `425584f1` includes a native NPC barter catalog, stock UI projection, and exact exchange receipts. Catalog streaming and retry tests passed. The two-launch game run repeated the successful quest, wallet, projectile, and merchant checks. The new barter check could not open the stock screen because its roaming NPC fixture failed to find a floor for the test actor before spawning. Live roaming NPC ownership and barter remain unverified. Both processes closed and both sets of singleplayer saves kept their hashes. [Grouped NPC and barter checks](../tests/native_stock_zone_travel.py)
 
+In the `46396f2` private package, a roaming NPC spawned at a verified campfire location, appeared under the same owner identity on the guest, and retired on both seats. The barter fixture staged the host's stock but stopped before confirming the guest's stock screen. The TV power-off check also timed out. Both processes closed and the original and copied singleplayer saves kept their hashes. The revised barter witness checks screen creation before verifying its controls. Native rest and guest quest XP projection have passed focused tests and still need live checks. [Grouped gameplay checks](../tests/native_stock_zone_travel.py)
+
 Private ZIP coverage is limited to the tested routes. The public candidate continues to use Lua for features including combat actions, trade and quest routes, and many world interactions. The paired runs used loopback and did not measure foreground frame pacing or Steam latency.
 
 ## Replication and travel pacing
