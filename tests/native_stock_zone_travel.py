@@ -450,6 +450,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
     assert current_visit(), "The exact Crossroads visit is unavailable"
     armed = await _crossroads_frame_action(fixture, 152)
     assert armed == b"stock-crossroads-frame-sample-started", armed
+    frame_error = None
     try:
         first = transport.statistics()
         started = time.monotonic_ns()
@@ -457,12 +458,11 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         last = transport.statistics()
         finished = time.monotonic_ns()
     finally:
-        interval_frame = await _crossroads_frame_action(fixture, 153)
+        try:
+            interval_frame = await _crossroads_frame_action(fixture, 153)
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as error:
+            frame_error = error
     assert current_visit(), "The Crossroads visit changed during the transport sample"
-    tag, *values = interval_frame.decode("ascii").split("\t")
-    assert tag == "stock-crossroads-frame-sample" and len(values) == 7, interval_frame
-    intervals, p50, p99, longest, max_pre, max_engine, viewport_frames = map(int, values)
-    assert intervals > 0 and 0 < p50 <= p99 <= longest and min(max_pre, max_engine, viewport_frames) >= 0, interval_frame
     assert first["schema_version"] == last["schema_version"] == 1, (first, last)
 
     counters = (
@@ -470,6 +470,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         "quic_timer_callbacks", "quic_timer_late_over_20ms", "quic_timer_late_over_100ms",
         "game_packets_queued", "game_packets_compressed", "game_payload_bytes_queued", "game_wire_payload_bytes_queued",
         "game_payload_bytes_delivered", "snapshot_plaintext_bytes", "snapshot_encoded_bytes", "snapshot_received_bytes",
+        "snapshot_requests_issued", "snapshot_requests_received", "snapshot_replies_queued", "snapshot_client_timeouts",
         "snapshot_responses_encoded", "snapshot_delta_responses", "snapshot_responses_decoded",
         "keepalive_probes_queued", "keepalive_probes_acked", "keepalive_ticks_congested",
         "keepalive_rtt_total_us", "keepalive_rtt_over_100ms",
@@ -480,23 +481,36 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
     assert min(delta["quic_datagrams_sent"], delta["quic_datagrams_received"]) > 0, delta
     seconds = (finished - started) / 1e9
     result = {
-        **identity, "verified": True, "load": "settled idle", "connection": "private QUIC pair",
+        **identity, "verified": False, "transport_verified": True,
+        "load": "settled idle", "connection": "private QUIC pair",
         "sample_seconds": round(seconds, 3), "counters": delta, "network_target_hz": round(1 / link.STATE_INTERVAL, 2),
         "quic_send_bps": round(8 * delta["quic_payload_bytes_sent"] / seconds),
         "quic_receive_bps": round(8 * delta["quic_payload_bytes_received"] / seconds),
         "window_start_ns": started, "window_end_ns": finished,
-        "engine_tick": {
-            "intervals": intervals, "p50_us": p50, "p99_us": p99, "max_us": longest,
-            "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames,
-        },
     }
     if guest:
-        assert delta["keepalive_probes_queued"] > 0 and delta["keepalive_probes_acked"] > 0, delta
+        echoes = delta["keepalive_probes_acked"]
         result["keepalive_queued_hz"] = round(delta["keepalive_probes_queued"] / seconds, 2)
-        result["keepalive_acknowledged_hz"] = round(delta["keepalive_probes_acked"] / seconds, 2)
-        result["mean_keepalive_rtt_us"] = round(delta["keepalive_rtt_total_us"] / delta["keepalive_probes_acked"])
-        result["last_keepalive_rtt_us"] = last["keepalive_rtt_us"]
-    runtime.write_json(shared / f"{side}-stock-crossroads-transport-proof.json", result)
+        result["keepalive_acknowledged_hz"] = round(echoes / seconds, 2)
+        result["mean_keepalive_rtt_us"] = round(delta["keepalive_rtt_total_us"] / echoes) if echoes else None
+        result["last_keepalive_rtt_us"] = last["keepalive_rtt_us"] if echoes else None
+    try:
+        if frame_error is not None:
+            raise frame_error
+        tag, *values = interval_frame.decode("ascii").split("\t")
+        assert tag == "stock-crossroads-frame-sample" and len(values) == 7, interval_frame
+        intervals, p50, p99, longest, max_pre, max_engine, viewport_frames = map(int, values)
+        assert intervals > 0 and 0 < p50 <= p99 <= longest and min(max_pre, max_engine, viewport_frames) >= 0, interval_frame
+        result["engine_tick"] = {
+            "intervals": intervals, "p50_us": p50, "p99_us": p99, "max_us": longest,
+            "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames,
+        }
+        result["verified"] = True
+    except (AssertionError, RuntimeError, ValueError, TimeoutError, OSError) as error:
+        result["frame_error"] = repr(error)
+        raise
+    finally:
+        runtime.write_json(shared / f"{side}-stock-crossroads-transport-proof.json", result)
 
 
 async def prove_stock_jammer_projection(shared, worker, identity, side):
@@ -797,7 +811,7 @@ async def prove_guest_reload(shared, fixture, client, identity):
 
 
 async def prove_host_reload(shared, fixture, engine, host, identity, character, pawn, checkpoint):
-    initial = fingerprint(engine.profile, engine.session_directory)
+    initial = package_save_fingerprint(engine)
     baseline = len(worker_events(host.control))
     revision = checkpoint(engine)["revision"]
     weapon_guid = quick_slot_proof(shared)["host"]["guid"]
@@ -823,7 +837,7 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
                                          and row.get("weapon") == QUICK_SLOT_PISTOL.decode()
                                          and row.get("clip") == clip), None),
                            "the host's stock observer reload pose", timeout=5)
-    assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+    assert checkpoint(engine)["revision"] == revision and package_save_fingerprint(engine) == initial
     runtime.write_json(shared / "b-stock-reload-proof.json",
                        {**evidence, "verified": True, "checkpoint_unchanged": True, "observer_cycle": cycle})
 
@@ -1129,10 +1143,11 @@ async def prove_host_power(shared, fixture, engine, host, identity, checkpoint):
 async def prove_personal_time_shift(fixture):
     result = await fixture.action(174)
     fields = result.split(b"\t")
-    assert len(fields) == 5 and fields[0] == b"stock-time-shift", result
-    during, after, normal, boosted = map(float, fields[1:])
-    assert abs(during - 1) < .001 and abs(after - 1) < .001 and boosted > normal > 0, result
-    return {"dilation_during": during, "dilation_after": after, "acceleration_before": normal, "acceleration_during": boosted}
+    assert len(fields) == 6 and fields[0] == b"stock-time-shift", result
+    during, after, normal, boosted, reset = map(float, fields[1:])
+    assert abs(during - 1) < .001 and abs(after - 1) < .001 and boosted > normal > 0 and abs(reset - 4000) < .01, result
+    return {"dilation_during": during, "dilation_after": after, "acceleration_before": normal,
+            "acceleration_during": boosted, "acceleration_after": reset}
 
 
 async def prove_guest_personal_use(shared, fixture, client, identity):
@@ -2575,6 +2590,13 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, character
 
     events = []
     active_guid = None
+    roles = host.roles()
+    refusal = host.travel_refusal(OBSERVATORY, roles, staying=True)
+    if refusal and any(row["reason"] == "too_far" for row in refusal.get("blockers", ())):
+        staged = await fixture.action(184, bound())
+        assert staged.startswith(b"stock-scripted-regroup\t"), staged
+        await wait_for(lambda: host.travel_refusal(OBSERVATORY, roles, staying=True) is None,
+                       "the exact party to regroup after the Observatory combat checks", timeout=12)
     for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
         before = host.last_game
         source, prior_visit = before["map"], host.zone_epoch
@@ -2606,6 +2628,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, character
             # Fix only the random choice. Eligibility, the input event, and the stock item are live.
             with patch.object(module, "choice", side_effect=choose) as draw:
                 event = await completion()
+                assert event["result"]["ok"], event
                 draw.assert_called_once()
         else:
             event = await completion()

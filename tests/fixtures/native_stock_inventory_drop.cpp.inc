@@ -378,6 +378,14 @@ namespace
         if (!live(pawn) || !live(save) || pawn->GetWorld() != world ||
             object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save)
             return "stock_scripted_fixture_host_unavailable";
+        if (request.action == 184)
+        {
+            if (session::world_package(world) != stock_board_map)
+                return "stock_scripted_fixture_regroup_wrong_world";
+            const auto point = pawn->K2_GetActorLocation();
+            return stock_board_approach(seat, request, pawn, {point.X(), point.Y(), point.Z()},
+                "stock-scripted-regroup");
+        }
         if (request.action == 136)
         {
             constexpr auto type = STR("/Game/Classes/Actors/Dream_CountDown_BP.Dream_CountDown_BP_C");

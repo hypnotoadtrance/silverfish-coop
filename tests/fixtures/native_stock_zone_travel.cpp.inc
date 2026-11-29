@@ -1578,12 +1578,14 @@ namespace
         activate(false);
         const auto after = value();
         const auto reset = acceleration->GetPropertyValueInContainer(motion);
-        if (!active || shifted->GetPropertyValueInContainer(instance) || std::abs(during - 1.f) > .001f ||
-            std::abs(after - 1.f) > .001f || boost <= previous_acceleration || reset != previous_acceleration)
-            return std::format("stock_time_shift_fixture_guard_unverified:{},{},{},{},{},{}",
-                active, before, during, after, previous_acceleration, boost);
-        return std::format("stock-time-shift\t{:.6f}\t{:.6f}\t{:.2f}\t{:.2f}",
-            during, after, previous_acceleration, boost);
+        const bool still_shifted = shifted->GetPropertyValueInContainer(instance);
+        // Stock TimeShift_Global applies dynamic stats and then sets inactive acceleration to 4000.
+        if (!active || still_shifted || std::abs(during - 1.f) > .001f ||
+            std::abs(after - 1.f) > .001f || boost <= previous_acceleration || std::abs(reset - 4000.) > .01)
+            return std::format("stock_time_shift_fixture_guard_unverified:{},{},{},{},{},{},{},{}",
+                active, still_shifted, before, during, after, previous_acceleration, boost, reset);
+        return std::format("stock-time-shift\t{:.6f}\t{:.6f}\t{:.2f}\t{:.2f}\t{:.2f}",
+            during, after, previous_acceleration, boost, reset);
     }
 #endif
 
@@ -1701,7 +1703,8 @@ namespace
                     result = stock_placed_pickup_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 114 && request->action <= 119 && stock_inventory_drop_fixture_enabled())
                     result = stock_inventory_drop_fixture_run(native_scene->seat, *request, lease->role);
-                else if (request->action >= 134 && request->action <= 136 && stock_scripted_travel_fixture_enabled() &&
+                else if (((request->action >= 134 && request->action <= 136) || request->action == 184) &&
+                         stock_scripted_travel_fixture_enabled() &&
                          lease->role == Role::host)
                     result = stock_scripted_travel_fixture_run(native_scene->seat, *request);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
@@ -1816,7 +1819,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 146 && action <= 151) && stock_lockpick_fixture_enabled();
     action_enabled |= (action >= 143 && action <= 145) && stock_mushroom_fixture_enabled();
     action_enabled |= (action >= 114 && action <= 119) && stock_inventory_drop_fixture_enabled();
-    action_enabled |= (action >= 134 && action <= 136) && stock_scripted_travel_fixture_enabled();
+    action_enabled |= ((action >= 134 && action <= 136) || action == 184) && stock_scripted_travel_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

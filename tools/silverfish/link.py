@@ -537,6 +537,10 @@ class _TransportStatistics:
     loot_motion_bytes_received: int = 0
     reassembly_expired_packets: int = 0
     reassembly_max_pending_packets: int = 0
+    snapshot_requests_issued: int = 0
+    snapshot_requests_received: int = 0
+    snapshot_replies_queued: int = 0
+    snapshot_client_timeouts: int = 0
     snapshot_responses_encoded: int = 0
     snapshot_responses_oversized: int = 0
     snapshot_responses_compressed: int = 0
@@ -1121,6 +1125,7 @@ class _HostProtocol(_LinkProtocol):
             response = await self.host._run_action(self, action, self._quic._remote_max_stream_data_bidi_local)
             if response is not None and self.authorized and not self.terminated and not action.abandoned:
                 self._send_action_stream(stream_id, response, priority=not action.snapshot)
+                self._stats.snapshot_replies_queued += action.snapshot
         finally:
             self._actions.pop(stream_id, None)
 
@@ -1417,6 +1422,7 @@ class HostLink:
         except LinkError:
             return _encode_action({"error": "invalid"})
         action.snapshot = payload.get("action") == "snapshot"
+        self._stats.snapshot_requests_received += action.snapshot
         try:
             async with asyncio.timeout(checkpoint_action_timeout(payload) or _ACTION_TIMEOUT):
                 result = self._request_callback(guest_id, payload)
@@ -1762,6 +1768,7 @@ class _ClientProtocol(_LinkProtocol):
         action = self._actions[stream_id] = _OutgoingAction(self._loop.create_future(), snapshot=snapshot)
         try:
             self._send_action_stream(stream_id, body, priority=not snapshot)
+            self._stats.snapshot_requests_issued += snapshot
             async with asyncio.timeout(timeout):
                 return await action.response
         except (TimeoutError, asyncio.CancelledError) as error:
@@ -1772,6 +1779,7 @@ class _ClientProtocol(_LinkProtocol):
                     self._quic.stop_stream(stream_id, _SNAPSHOT_CANCELLED)
                     self.transmit()
             if isinstance(error, TimeoutError):
+                self._stats.snapshot_client_timeouts += snapshot
                 raise LinkError("application request timed out") from None
             raise
         finally:

@@ -8074,7 +8074,10 @@ class Client:
                     # another idle iteration or blocking the input loop.
                     self._schedule_gameplay_snapshot(edges_only=True)
             except (OSError, RuntimeError) as error:
-                self.control.event("gameplay_snapshot_unavailable", error_type=type(error).__name__)
+                fields = {"error_type": type(error).__name__}
+                if isinstance(error, link.LinkError):
+                    fields["reason"] = str(error)
+                self.control.event("gameplay_snapshot_unavailable", **fields)
             finally:
                 if self.snapshot_request is pending:
                     self.snapshot_request = None

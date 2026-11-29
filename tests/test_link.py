@@ -963,6 +963,9 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response, world)
         host_stats = self.host.statistics()
         client_stats = self.client.statistics()
+        self.assertEqual(client_stats["snapshot_requests_issued"], 1)
+        self.assertEqual(host_stats["snapshot_requests_received"], 1)
+        self.assertEqual(host_stats["snapshot_replies_queued"], 1)
         self.assertEqual(host_stats["snapshot_responses_encoded"], 1)
         self.assertEqual(host_stats["snapshot_responses_compressed"], 1)
         self.assertGreater(host_stats["snapshot_plaintext_bytes"], link._MAX_ACTION_BODY)
@@ -1083,6 +1086,10 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
         # aioquic can emit STOP_SENDING before the initial STREAM frame when
         # cancellation happens while both are waiting for their first send.
+        self.assertEqual(self.client.statistics()["snapshot_requests_issued"], 2)
+        self.assertEqual(self.client.statistics()["snapshot_client_timeouts"], 1)
+        self.assertEqual(self.host.statistics()["snapshot_requests_received"], 2)
+        self.assertEqual(self.host.statistics()["snapshot_replies_queued"], 0)
         with patch.object(client, "transmit"):
             request = asyncio.create_task(self.client.request({"action": "snapshot"}, timeout=1))
             await asyncio.sleep(0)
