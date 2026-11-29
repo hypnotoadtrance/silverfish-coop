@@ -282,6 +282,16 @@ namespace
         if (guard.generation == epoch && guard.host == host && guard.pawn.Get() == pawn)
             return live_guard(guard);
 
+        auto* actor = is_live(pawn) ? Unreal::Cast<Unreal::AActor>(pawn) : nullptr;
+        auto* world = actor ? actor->GetWorld() : nullptr;
+        if (!is_live(world)) return false;
+        const auto path = world->GetPathName();
+        const auto profile = std::find_if(profiles.begin(), profiles.end(),
+            [&](const Profile& candidate) { return path == candidate.world; });
+        // Only maps with a supported bed can arm rest. Resolve the map before
+        // consulting global classes, which can be unavailable during travel.
+        if (profile == profiles.end() || !Unreal::UnrealInitializer::ShouldUseHashTables()) return false;
+
         Guard next;
         next.host = host;
         next.pawn_type = find<Unreal::UClass>(pawn_class);
@@ -294,15 +304,8 @@ namespace
         if (!next.pawn_type || !next.controller_type || !next.connection_type || !local_type ||
             !rest_type || !instance_type || !scene_type) return false;
 
-        if (!is_live(pawn) || pawn->GetClassPrivate() != next.pawn_type) return false;
+        if (pawn->GetClassPrivate() != next.pawn_type) return false;
         next.pawn = pawn;
-        auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
-        if (!is_live(world)) return false;
-        const auto path = world->GetPathName();
-        const auto profile = std::find_if(profiles.begin(), profiles.end(),
-            [&](const Profile& candidate) { return path == candidate.world; });
-        if (profile == profiles.end()) return false;
-
         auto* bed = find<Unreal::UObject>(placed_path(*profile, profile->bed).c_str());
         auto* controller = object_field(pawn, STR("Controller"));
         auto* player = object_field(controller, STR("Player"));
