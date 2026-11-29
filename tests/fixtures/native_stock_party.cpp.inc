@@ -18,12 +18,20 @@ namespace
     namespace party_calls = silverfish::weather_reflection;
     namespace party_fixture = silverfish::native_resident_party_view;
     constexpr std::string_view stock_party_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+    constexpr std::string_view stock_party_crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr std::string_view stock_party_observatory_bed = "SavePoint_BP_C_3-Observitory_P-";
     constexpr auto stock_party_pawn = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto stock_party_save = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
 
     bool stock_party_fixture_enabled()
     {
         return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF");
+    }
+
+    bool stock_party_wipe_travel_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") &&
+            enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF");
     }
 
     template <typename Property>
@@ -303,6 +311,14 @@ namespace
     };
     StockPartyWipeWitness stock_party_wipe_witness;
 
+    struct CrossMapWipeWitness
+    {
+        U::FWeakObjectPtr source, source_save;
+        std::string scope;
+        wipe_test::RecoveryRoute original, staged;
+    };
+    std::optional<CrossMapWipeWitness> stock_party_cross_map_witness;
+
     bool stock_party_wipe_seed(U::AActor* pawn, U::UObject* save, std::span<const std::string_view, 2> expected)
     {
         MerchantItems items;
@@ -339,6 +355,82 @@ namespace
         return true;
     }
 
+    std::string stock_party_wipe_travel_setup(const silverfish::native_host_resume::OrdinaryObservation& observation,
+        U::UWorld* world, U::AActor* pawn, U::UObject* save, std::span<const std::string_view, 6> fields)
+    {
+        if (!stock_party_wipe_travel_fixture_enabled() || stock_party_cross_map_witness ||
+            !observation.roster || observation.roster->guests.size() != 1)
+            return "stock_party_wipe_travel_scope_unavailable";
+        const auto route = wipe_test::inspect_recovery_route(observation);
+        StockPartyWipeRules schema;
+        if (!route || route->source != stock_party_crossroads || route->destination != stock_party_map ||
+            route->bed != stock_party_observatory_bed || route->default_start || !schema.bind(save))
+            return "stock_party_wipe_crossroads_saved_bed_unavailable";
+
+        using namespace silverfish::native_host_guest_save;
+        const auto owners = live_guests(*observation.roster, save, observation.scope);
+        const auto peer = std::ranges::find(owners, fields[1], &LiveGuest::pawn_name);
+        if (owners.size() != 1 || peer == owners.end() || !exact(peer->pawn, stock_party_pawn) ||
+            !stock_actor(peer->pawn, world, 3) || !exact(peer->save, stock_party_save) ||
+            peer->save == save || object_field(peer->pawn, STR("Save")) != peer->save)
+            return "stock_party_wipe_travel_detached_owner_unavailable";
+        if (party_fixture::downed(world, pawn)) return "stock_party_wipe_host_still_downed";
+        if (party_fixture::downed(world, peer->pawn)) return "stock_party_wipe_guest_still_downed";
+        const auto guids = fields.subspan<2>();
+        if (std::set<std::string_view>(guids.begin(), guids.end()).size() != guids.size() ||
+            !std::ranges::all_of(guids, [](auto id) { return stock_merchant_identity(id).has_value(); }))
+            return "stock_party_wipe_travel_seed_arguments";
+        if (!stock_party_wipe_seed(pawn, save, fields.subspan<2, 2>()) ||
+            !stock_party_wipe_seed(peer->pawn, peer->save, fields.subspan<4, 2>()))
+            return "stock_party_wipe_travel_seed_unverified";
+
+        auto staged = *route;
+        staged.rules = {false, false, false, route->rules.keep_slots};
+        if (staged.rules != route->rules) schema.write(save, staged.rules);
+        if (wipe_test::inspect_recovery_route(observation) != staged)
+        {
+            if (staged.rules != route->rules) schema.write(save, route->rules);
+            return "stock_party_wipe_travel_rule_stage_unverified";
+        }
+        stock_party_cross_map_witness = CrossMapWipeWitness{
+            world, save, std::string{observation.scope}, *route, staged};
+        return std::format("stock-party-wipe-travel-staged\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            staged.source, staged.destination, staged.bed, fields[2], fields[3], fields[4], fields[5]);
+    }
+
+    std::string restore_stock_party_wipe_travel(const silverfish::native_host_resume::OrdinaryObservation& observation,
+        U::UWorld* world, U::AActor* pawn, U::UObject* save, std::string_view wipe)
+    {
+        if (!stock_party_wipe_travel_fixture_enabled() || !stock_party_cross_map_witness ||
+            !exact_token(wipe) || observation.recovery_wipe != wipe || !observation.recovery_anchor)
+            return "stock_party_wipe_travel_restore_unavailable";
+        const auto& witness = *stock_party_cross_map_witness;
+        const auto route = wipe_test::inspect_recovery_route(observation);
+        const auto& arrival = *observation.recovery_anchor;
+        StockPartyWipeRules schema;
+        if (!route || !schema.bind(save) || world == witness.source.Get() || observation.scope != witness.scope ||
+            observation.map != witness.staged.destination || arrival.map != observation.map ||
+            arrival.bed != witness.staged.bed || arrival.rules != witness.staged.rules ||
+            route->source != observation.map || route->destination != observation.map ||
+            route->bed != witness.staged.bed || route->rules != witness.staged.rules ||
+            party_fixture::downed(world, pawn))
+            return "stock_party_wipe_travel_restore_owner_changed";
+
+        if (witness.staged.rules != witness.original.rules)
+        {
+            schema.write(save, witness.original.rules);
+            auto expected = *route;
+            expected.rules = witness.original.rules;
+            if (wipe_test::inspect_recovery_route(observation) != expected)
+            {
+                schema.write(save, witness.staged.rules);
+                return "stock_party_wipe_travel_rule_restore_unverified";
+            }
+        }
+        stock_party_cross_map_witness.reset();
+        return "stock-party-wipe-rules-restored";
+    }
+
     std::string stock_party_wipe_setup(const Seat& seat, U::UWorld* world, U::AActor* pawn, U::UObject* save,
                                        std::string_view argument, bool host)
     {
@@ -353,12 +445,34 @@ namespace
 
         namespace host_resume = silverfish::native_host_resume;
         const auto observation = host_resume::observe_ordinary(world, std::nullopt);
-        const auto anchor = observation ? wipe_test::inspect_recovery(*observation) : std::nullopt;
+        if (!observation || !observation->connection || observation->connection->pawns.empty() ||
+            observation->connection->pawns.front().actor != pawn || observation->connection->pawns.front().save != save)
+            return "stock_party_wipe_host_owner_unavailable";
+        constexpr std::string_view restore_travel = "restore-travel|";
+        if (argument.starts_with(restore_travel))
+            return restore_stock_party_wipe_travel(*observation, world, pawn, save, argument.substr(restore_travel.size()));
+        const bool restore = argument == "restore";
+        std::array<std::string_view, 6> fields{};
+        if (!restore)
+        {
+            for (auto& field : fields)
+            {
+                const auto split = argument.find('|');
+                if ((split == argument.npos) != (&field == &fields.back()))
+                    return "stock_party_wipe_host_seed_arguments";
+                field = argument.substr(0, split);
+                if (split != argument.npos) argument.remove_prefix(split + 1);
+            }
+            if (fields[0] == "travel")
+                return stock_party_wipe_travel_setup(*observation, world, pawn, save, fields);
+        }
+
+        const auto anchor = wipe_test::inspect_recovery(*observation);
         StockPartyWipeRules schema;
         if (!anchor || !schema.bind(save) || anchor->placement != "arrow" || anchor->bed.empty())
             return "stock_party_wipe_last_observatory_rest_unavailable";
         auto& witness = stock_party_wipe_witness;
-        if (argument == "restore")
+        if (restore)
         {
             if (witness.world.Get() != world || witness.save.Get() != save || !witness.original)
                 return "stock_party_wipe_restore_owner_unavailable";
@@ -369,14 +483,6 @@ namespace
             return "stock-party-wipe-rules-restored";
         }
 
-        std::array<std::string_view, 6> fields;
-        for (auto& field : fields)
-        {
-            const auto split = argument.find('|');
-            if ((split == argument.npos) != (&field == &fields.back())) return "stock_party_wipe_host_seed_arguments";
-            field = argument.substr(0, split);
-            if (split != argument.npos) argument.remove_prefix(split + 1);
-        }
         const bool extraction = fields[0] == "extract";
         if (!extraction && fields[0] != "preserve") return "stock_party_wipe_host_mode_unavailable";
         auto* remote = stock_merchant_remote(seat, fields[1]);
@@ -541,10 +647,19 @@ namespace
         auto* controller = seat.controller.Get();
         auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
         const bool host = role == Role::host;
-        if (!stock_party_fixture_enabled() || session::world_package(world) != stock_party_map ||
+        const auto area = session::world_package(world);
+        const bool travel = area == stock_party_crossroads && stock_party_wipe_travel_fixture_enabled() &&
+            (request.action == 101 || request.action == 102 || (request.action >= 104 && request.action <= 108));
+        if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel) ||
             !exact(local, stock_party_pawn) || !stock_actor(local, world, host ? 3 : 2) ||
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";
+
+        if (travel && (request.action == 101 || request.action == 105) && (!host || !stock_party_cross_map_witness ||
+                stock_party_cross_map_witness->source.Get() != world ||
+                stock_party_cross_map_witness->source_save.Get() != canonical ||
+                stock_party_cross_map_witness->scope != silverfish::native_save_scope::selected_id()))
+            return "stock_party_wipe_travel_source_changed";
 
         if (request.action == 109)
         {
@@ -563,7 +678,7 @@ namespace
         auto* save = canonical;
         if (host && request.pawn != "local")
         {
-            const auto roster = session::observe_host_roster(world, stock_party_map, controller, local);
+            const auto roster = session::observe_host_roster(world, area, controller, local);
             if (!roster.roster) return "stock_party_fixture_roster_unavailable";
             const auto owners = silverfish::native_host_guest_save::live_guests(
                 *roster.roster, canonical, silverfish::native_save_scope::selected_id());

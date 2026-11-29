@@ -1432,7 +1432,9 @@ namespace
                     result = stock_party_fixture_run(native_scene->seat, *request, lease->role);
                     if (request->action == 104 && native_scene && native_scene->identity.native_scene == lease->native_scene)
                     {
-                        if (result.starts_with("stock-party-wipe-staged\t") || result == "stock-party-wipe-guest-seeded")
+                        if (result.starts_with("stock-party-wipe-staged\t") ||
+                            result.starts_with("stock-party-wipe-travel-staged\t") ||
+                            result == "stock-party-wipe-guest-seeded")
                             wipe_fixture_lease = WipeFixtureLease{*lease,
                                 object_field(native_scene->seat.pawn.Get(), STR("Save")), Clock::now() + std::chrono::seconds{60}};
                         else if (result == "stock-party-wipe-rules-restored")

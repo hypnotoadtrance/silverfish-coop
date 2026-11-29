@@ -4,9 +4,10 @@ import asyncio
 import math
 import uuid
 
-from tools.silverfish import native_resident_wipe, native_rest, runtime
+from tools.silverfish import native_host_save, native_resident_wipe, native_rest, runtime
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
-from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
 
 
 WIPE_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF"
@@ -362,3 +363,177 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
     assert fingerprint(engine.profile, engine.session_directory) == before_files
     _write(shared, "b-stock-wipe-proof", identity, verified=True, cases=cases, stock_continue=True,
            rules_restored=True, driver_unchanged=True, campaign_unchanged=True)
+
+
+def _travel_wipe_recovered(state, before, rest_position):
+    assert state["name"] != before["name"] and not state["dead"] and not state["downed_gate"], state
+    assert state["jump"] == before["jump"] > 0 and not state["aiming"] and not state["held_prop"] and not state["grip"], state
+    assert state["maximum"] == before["maximum"] and state["health"] == state["regen"] == state["maximum"], state
+    assert state["inventory"] == before["inventory"], (state["inventory"], before["inventory"])
+    assert math.dist(state["position"], rest_position) <= 260, (state, rest_position)
+
+
+async def prove_guest_wipe_travel(shared, fixture, client, identity):
+    assert identity["map"] == CROSSROADS
+    before_files = fingerprint(client.bridge.process.profile)
+    stage = await _read(shared, "b-stock-wipe-travel-staged", identity)
+    assert (stage["destination"], stage["bed"]) == (OBSERVATORY, native_rest.BED), stage
+    own = stage["guest_items"]
+    assert len(own) == 2 and own[0] != own[1], stage
+    await _wipe_action(fixture, 104, "|".join(own), "stock-party-wipe-guest-seeded", 1)
+    before = await _wipe_state(fixture, "local")
+    assert before["name"] == identity["pawn"] and set(own) <= _wipe_guid_set(before), before
+    assert not set(stage["host_items"]) & _wipe_guid_set(before), before
+    _write(shared, "a-stock-wipe-travel-seeded", identity, before=before)
+
+    initial = await _wipe_screen(fixture)
+    assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
+
+    def acknowledged():
+        frame = client.gameplay.get(native_resident_wipe.FRAME, {})
+        if ((frame.get("session"), frame.get("epoch"), frame.get("map")) ==
+                (identity["session"], identity["visit"], CROSSROADS)
+                and frame.get("confirmed") == [] and frame.get("limit") is None and frame.get("awaiting") == 1):
+            return frame
+        return None
+
+    accepted = await wait_for(acknowledged, "the guest's first cross-map Continue", timeout=14)
+    waiting = await _wipe_screen(fixture, enabled=False)
+    assert waiting["widget"] == initial["widget"], (waiting, initial)
+    frozen = await _wipe_state(fixture, "local")
+    assert _down(frozen, before) and frozen["inventory"] == before["inventory"] and frozen["selected"] == before["selected"], frozen
+    assert fingerprint(client.bridge.process.profile) == before_files
+    _write(shared, "a-stock-wipe-travel-waiting", identity, wipe=accepted["id"], waiting=waiting, frozen=frozen)
+
+    arrived = await message(shared / "b-stock-wipe-travel-arrived.json", lambda row: (
+        row.get("session"), row.get("source_visit"), row.get("map"), row.get("wipe")
+    ) == (identity["session"], identity["visit"], OBSERVATORY, accepted["id"]), timeout=55)
+    visit = arrived["visit"]
+
+    def returned():
+        frame = client.last_game
+        local = frame.get("pawns", {}).get("local", {}).get("name")
+        if (visit != identity["visit"] and local and local != identity["pawn"]
+                and client.stock_interaction_scope() == (identity["session"], visit, OBSERVATORY, local)
+                and frame.get("state") == "connected" and frame.get("server_connection") is True
+                and frame.get("save_scope") == identity["scope"] and frame["sequence"] > identity["sequence"]):
+            return frame
+        return None
+
+    frame = await wait_for(returned, "a fresh native guest visit and private save after the wipe", timeout=16)
+    arrived_identity = {**identity, "map": OBSERVATORY, "visit": visit, "sequence": frame["sequence"],
+                        "pawn": frame["pawns"]["local"]["name"]}
+    fixture.reset_wipe_token()
+    after = await _wipe_state(fixture, "local")
+    assert after["name"] == arrived_identity["pawn"], after
+    _travel_wipe_recovered(after, before, arrived["rest_position"])
+    assert math.dist(after["position"], arrived["guest_authority"]["position"]) <= 55, (after, arrived)
+    assert fingerprint(client.bridge.process.profile) == before_files
+    _write(shared, "a-stock-wipe-travel-proof", arrived_identity, verified=True, source_visit=identity["visit"],
+           wipe=accepted["id"], before=before, after=after, guest_first=True, stock_continue=True, no_guest_save=True)
+    return arrived_identity
+
+
+async def prove_host_wipe_travel(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    source = host.last_game
+    assert identity["map"] == source["map"] == CROSSROADS and host.zone_epoch == identity["visit"], source
+    assert source.get(native_resident_wipe.CAPABILITY) is True
+    revision = checkpoint(engine)["revision"]
+    before_files = fingerprint(engine.profile, engine.session_directory)
+    source_driver = source["native_roster"]["driver"]
+    source_scope = source["save_scope"]
+    host_items = [uuid.uuid4().hex.upper() for _ in range(2)]
+    guest_items = [uuid.uuid4().hex.upper() for _ in range(2)]
+    staged = await _wipe_action(fixture, 104, "|".join(("travel", pawn, *host_items, *guest_items)),
+                                "stock-party-wipe-travel-staged", 8)
+    assert staged == [CROSSROADS, OBSERVATORY, native_rest.BED, *host_items, *guest_items], staged
+    own_before = await _wipe_state(fixture, "local")
+    guest_before = await _wipe_state(fixture, pawn)
+    assert set(host_items) <= _wipe_guid_set(own_before) and set(guest_items) <= _wipe_guid_set(guest_before)
+    assert not (set(host_items) & _wipe_guid_set(guest_before) or set(guest_items) & _wipe_guid_set(own_before))
+    _write(shared, "b-stock-wipe-travel-staged", identity, destination=OBSERVATORY, bed=native_rest.BED,
+           host_items=host_items, guest_items=guest_items)
+    seeded = await _read(shared, "a-stock-wipe-travel-seeded", identity)
+    assert seeded["before"]["inventory"] == guest_before["inventory"], (seeded, guest_before)
+
+    hit = await _wipe_action(fixture, 101, pawn, "stock-party-fatal-fired", 5)
+    assert hit[0] == pawn and hit[-1] == "0", hit
+    await _await_posture(fixture, pawn, lambda row: _down(row, guest_before, mirror=True))
+    assert host.party["wipe"] is None and host.party["players"]["host"]["downed"] is False
+    assert await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2) == [own_before["name"]]
+    initial = await _wipe_screen(fixture)
+    waited = await _read(shared, "a-stock-wipe-travel-waiting", identity, timeout=18)
+    draft = host.resident_wipe.draft
+    travel = host.resident_wipe.travel
+    identifier = waited["wipe"]
+    assert draft and draft.identifier == identifier and draft.members.keys() == {"host", character}
+    assert draft.rules.keep_slots is None and not draft.rules.drop_bone_pile and not draft.rules.lose_slot_per_death
+    assert draft.choices.keys() == {character} and draft.choices[character][1] == () and not draft.can_commit
+    assert travel and travel.route.bed == native_rest.BED and travel.route.destination == OBSERVATORY and travel.vitals == {}
+    assert travel.source_revision is None and host.party["pending_spawns"] == {} and not host.transitioning
+    assert await _wipe_screen(fixture) == initial
+    frozen = await _wipe_state(fixture, "local")
+    guest_frozen = await _wipe_state(fixture, pawn)
+    assert _down(frozen, own_before) and _down(guest_frozen, guest_before, mirror=True)
+    assert (frozen["inventory"], guest_frozen["inventory"], frozen["selected"], guest_frozen["selected"]) == (
+        own_before["inventory"], guest_before["inventory"], own_before["selected"], guest_before["selected"])
+    assert (host.zone_epoch, host.last_game["map"], host.last_game["native_roster"]["driver"]) == (
+        identity["visit"], CROSSROADS, source_driver)
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before_files
+
+    assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
+
+    def recovered():
+        if (host.zone_epoch != travel.epoch or host.last_game.get("map") != OBSERVATORY or host.transitioning
+                or host.party["wipe"] is not None or host.resident_wipe.draft is not None):
+            return None
+        return next((row for row in worker_events(host.control)
+                     if row.get("event") == "native_resident_wipe_recovered" and row.get("wipe_id") == identifier
+                     and row.get("map") == OBSERVATORY and row.get("travelled") is True), None)
+
+    receipt = await wait_for(recovered, "confirmed stock wipe and guest reattachment on the new Observatory visit", timeout=48)
+    frame = host.last_game
+    destination_driver = frame["native_roster"]["driver"]
+    owner = host.native_recipients().get(character, {})
+    guest_pawn = owner.get("pawn")
+    assert receipt["confirmed"] == 2 and travel.epoch != identity["visit"] and destination_driver != source_driver
+    assert frame["state"] == "hosting" and frame["save_scope"] == source_scope and frame["remote_clients"] == 1
+    assert frame["sequence"] > source["sequence"] and owner.get("connected") and guest_pawn and guest_pawn != pawn, owner
+    arrival = frame[native_resident_wipe.STOCK_ARRIVAL]
+    anchor = arrival["anchor"]
+    assert (arrival["id"], arrival["map"], anchor[:4]) == (
+        identifier, OBSERVATORY, ["rest", native_rest.ACTOR, "arrow", native_rest.BED]), arrival
+    position = list(map(float, anchor[4:7]))
+    assert all(map(math.isfinite, position)) and anchor[10:13] == ["0", "0", "0"], anchor
+    committed = checkpoint(engine)
+    guest_save = character_state(committed, character)["native_guest_save"]
+    native_host_save.guest_record(host.native_profile, guest_save, character)
+    assert committed["world"]["map"] == OBSERVATORY and guest_save["map"] == CROSSROADS
+    assert travel.generations == {character: guest_save}, (travel.generations, guest_save)
+    rebound = frame["native_guest_save_member_frames"][guest_pawn]
+    assert (rebound["state"], rebound["slot"], rebound["pawn"]) == ("restored", guest_save["slot"], guest_pawn), rebound
+    departure = next(row for row in worker_events(host.control) if row.get("event") == "zone_travel_ready"
+                     and row.get("epoch") == travel.epoch)
+    assert (departure["source"], departure["destination"], departure["revision"]) == (
+        CROSSROADS, OBSERVATORY, committed["revision"]), departure
+    assert committed["revision"] > travel.source_revision > revision, committed["revision"]
+
+    fixture.reset_wipe_token()
+    local = await _wipe_state(fixture, "local")
+    remote = await _wipe_state(fixture, guest_pawn)
+    assert (local["name"], remote["name"]) == (frame["pawns"]["local"]["name"], guest_pawn)
+    _travel_wipe_recovered(local, own_before, position)
+    _travel_wipe_recovered(remote, guest_before, position)
+    assert math.dist(local["position"], remote["position"]) >= 90, (local, remote)
+    destination = {**identity, "map": OBSERVATORY, "visit": travel.epoch}
+    _write(shared, "b-stock-wipe-travel-arrived", destination, source_visit=identity["visit"], wipe=identifier,
+           rest_position=position, guest_authority=remote)
+    guest = await _read(shared, "a-stock-wipe-travel-proof", destination, timeout=22)
+    assert guest["verified"] and guest["wipe"] == identifier and guest["after"]["inventory"] == remote["inventory"], guest
+    await _wipe_action(fixture, 104, f"restore-travel|{identifier}", "stock-party-wipe-rules-restored", 1)
+    assert checkpoint(engine)["revision"] == committed["revision"]
+    _write(shared, "b-stock-wipe-travel-proof", destination, verified=True, source_visit=identity["visit"],
+           wipe=identifier, guest_pawn=guest_pawn, guest_save=guest_save, source_driver=source_driver,
+           destination_driver=destination_driver, arrival=arrival, departure=departure, receipt=receipt,
+           host=local, guest_authority=remote, stock_continue=True, guest_first=True, rules_restored=True)
+    return {**destination, "pawn": guest_pawn, "sequence": frame["sequence"]}

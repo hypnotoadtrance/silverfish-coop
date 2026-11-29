@@ -1,4 +1,4 @@
-"""Drive two real stock overlaps and compare both seats' private stock saves."""
+"""Drive stock travel and verify the two seats in their current private saves."""
 
 import asyncio
 import ctypes
@@ -44,6 +44,7 @@ STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
+WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
@@ -75,6 +76,9 @@ class StockZoneFixture:
         self.worker, self.pause_exit, self.role = worker, pause_exit, role
         self._wipe_token = None
 
+    def reset_wipe_token(self):
+        self._wipe_token = None
+
     async def action(self, action, pawn=""):
         def offered():
             armed = self.worker.last_game.get("stock_pause_exit", {})
@@ -97,7 +101,8 @@ class StockZoneFixture:
 
         result = await wait_for(read, f"the exact stock zone fixture action {action}", timeout=7)
         if action == 104:
-            if result.startswith(b"stock-party-wipe-staged\t") or result == b"stock-party-wipe-guest-seeded":
+            if (result.startswith((b"stock-party-wipe-staged\t", b"stock-party-wipe-travel-staged\t"))
+                    or result == b"stock-party-wipe-guest-seeded"):
                 self._wipe_token = token
             elif result == b"stock-party-wipe-rules-restored":
                 self._wipe_token = None
@@ -1651,6 +1656,25 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
     })
 
 
+async def wipe_travel_return(shared, identity, side, run, host=None):
+    from ._native_stock_door_live_fixture import run_optional
+
+    await run_optional(shared, identity, side, run, name="wipe-travel", area=CROSSROADS, timeout=95)
+    match = lambda row: quick_slot_match(identity, row)
+    route = shared / "b-stock-wipe-travel-route.json"
+    if host is not None:
+        outcomes = [runtime.read_json(shared / f"{seat}-stock-wipe-travel-outcome.json") for seat in ("a", "b")]
+        healthy_source = (host.last_game.get("map") == CROSSROADS and host.zone_epoch == identity["visit"]
+                          and host.party["wipe"] is None and all(
+                              not host.party["players"][owner]["downed"] for owner in host.roles().values()))
+        mode = "recovered" if all(row["verified"] for row in outcomes) else "overlap" if healthy_source else "blocked"
+        runtime.write_json(route, {**identity, "mode": mode})
+    choice = await message(route, match, timeout=14)
+    if choice["mode"] == "blocked":
+        raise AssertionError("Observatory checks require a live recovered party after the Crossroads wipe")
+    return choice["mode"] == "recovered"
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -1712,6 +1736,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="npc-identity", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
+        if index == 2 and os.environ.get(WIPE_TRAVEL_FLAG) == "1":
+            from ._native_stock_party_proof_fixture import prove_guest_wipe_travel
+
+            await wipe_travel_return(shared, old, "a", prove_guest_wipe_travel(shared, fixture, client, old))
+            fixture.reset_wipe_token()
 
         def arrived():
             frame = client.last_game
@@ -2010,18 +2039,36 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         assert start["map"] == route.source and start["save_scope"] == identity["scope"]
         assert host.zone_epoch == guest["visit"] and (old_driver is None or old_driver == driver)
         revision = checkpoint(engine)["revision"]
-        assert prior_event(route) is None
-        for step, result in ((2, b"stock_approach_positioned"), (3, b"stock_approach_positioned"),
-                             (4, b"stock_overlap_entered")):
-            actual = await fixture.action(step, pawn)
-            assert actual == result, (route, step, actual)
-        event = await wait_for(lambda: prior_event(route), f"the exact stock overlap result on leg {index}", timeout=42)
-        assert event.get("kind") == "overlap" and type(event.get("exit_crossing")) is int and event["exit_crossing"] > 0
-        result = event["result"]
-        assert result["ok"] and result["map"] == route.destination and result["entrance"] == route.entrance, event
-        visit = result["travel_epoch"]
+        recovered = False
+        if index == 2 and os.environ.get(WIPE_TRAVEL_FLAG) == "1":
+            from ._native_stock_party_proof_fixture import prove_host_wipe_travel
+
+            recovered = await wipe_travel_return(
+                shared, guest, "b", prove_host_wipe_travel(shared, fixture, engine, host, guest,
+                                                             character, pawn, checkpoint), host=host,
+            )
+            fixture.reset_wipe_token()
+        if recovered:
+            wipe_proof = runtime.read_json(shared / "b-stock-wipe-travel-proof.json")
+            assert wipe_proof["verified"] and wipe_proof["map"] == route.destination
+            assert (wipe_proof["session"], wipe_proof["source_driver"]) == (session, driver)
+            visit = wipe_proof["visit"]
+            event = {"kind": "party_wipe", "source": route.source, "destination": route.destination,
+                     "receipt": wipe_proof["departure"]}
+            assert checkpoint(engine)["revision"] > revision
+        else:
+            assert prior_event(route) is None
+            for step, result in ((2, b"stock_approach_positioned"), (3, b"stock_approach_positioned"),
+                                 (4, b"stock_overlap_entered")):
+                actual = await fixture.action(step, pawn)
+                assert actual == result, (route, step, actual)
+            event = await wait_for(lambda: prior_event(route), f"the exact stock overlap result on leg {index}", timeout=42)
+            assert event.get("kind") == "overlap" and type(event.get("exit_crossing")) is int and event["exit_crossing"] > 0
+            result = event["result"]
+            assert result["ok"] and result["map"] == route.destination and result["entrance"] == route.entrance, event
+            visit = result["travel_epoch"]
+            assert checkpoint(engine)["revision"] == result["revision"] > revision, result
         assert visit != guest["visit"] and visit == host.zone_epoch
-        assert checkpoint(engine)["revision"] == result["revision"] > revision, result
         committed = checkpoint(engine)
         guest_save = character_state(committed, character)["native_guest_save"]
         native_host_save.guest_record(host.native_profile, guest_save, character)
@@ -2037,9 +2084,15 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         assert rebound.get("pawn") == target and frame["save_scope"] == identity["scope"]
         old_driver = frame["native_roster"]["driver"]
         assert old_driver != driver
-        arrival = frame.get("native_authored_arrival", {})
-        assert arrival.get("destination") == route.destination and arrival.get("placement") == "arrow", arrival
-        assert arrival.get("actor", "").endswith("." + route.arrival_actor), arrival
+        if recovered:
+            arrival = wipe_proof["arrival"]
+            assert (wipe_proof["destination_driver"], wipe_proof["guest_pawn"], wipe_proof["guest_save"]) == (
+                old_driver, target, guest_save,
+            )
+        else:
+            arrival = frame.get("native_authored_arrival", {})
+            assert arrival.get("destination") == route.destination and arrival.get("placement") == "arrow", arrival
+            assert arrival.get("actor", "").endswith("." + route.arrival_actor), arrival
         inventory = await detached_inventory(engine.bridge, host, name, character, target)
         assert inventory == guest["inventory"] == expected
         legs.append({"departure": event, "arrival": arrival, "arrival_visit": visit, "source_driver": driver,
