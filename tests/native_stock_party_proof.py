@@ -228,7 +228,7 @@ async def prove_host_downed_travel_source(shared, fixture, engine, host, identit
     # Record the baseline before the hit so the destination can still attempt a
     # stock revive if the hit settled but one source posture receipt was lost.
     _write(shared, "b-stock-downed-travel-attempt", identity, host_mirror=pawn, baseline=baseline, prior=prior)
-    fired = await _action(fixture, 101, pawn)
+    fired = await _action(fixture, 101, f"travel-source|{pawn}")
     assert len(fired) == 5 and fired[:2] == ["stock-party-fatal-fired", pawn] and fired[4] == "0", fired
     character = identity["character"]
     fatal = await wait_for(lambda: _travel_party_receipts(host, character, prior, "downed"),

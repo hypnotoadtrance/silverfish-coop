@@ -839,6 +839,12 @@ namespace
         auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
         const bool host = role == Role::host;
         const auto area = session::world_package(world);
+        constexpr std::string_view travel_source_prefix = "travel-source|";
+        const std::string_view requested_pawn{request.pawn};
+        const bool travel_source = request.action == 101 && requested_pawn.starts_with(travel_source_prefix);
+        if (travel_source && (!host || area != stock_party_map)) return "stock_party_travel_fatal_wrong_source";
+        const auto owner = travel_source ? requested_pawn.substr(travel_source_prefix.size()) : requested_pawn;
+        if (travel_source && owner == "local") return "stock_party_travel_fatal_requires_guest";
         const bool fall = request.action >= 175 && request.action <= 177;
         if (fall && area != stock_party_crossroads) return "stock_party_fall_wrong_map";
         const bool posture = request.action == 102 || (fall && request.action == 176);
@@ -872,13 +878,13 @@ namespace
 
         auto* pawn = local;
         auto* save = canonical;
-        if (host && request.pawn != "local")
+        if (host && owner != "local")
         {
             const auto roster = session::observe_host_roster(world, area, controller, local);
             if (!roster.roster) return "stock_party_fixture_roster_unavailable";
             const auto owners = silverfish::native_host_guest_save::live_guests(
                 *roster.roster, canonical, silverfish::native_save_scope::selected_id());
-            const auto peer = std::ranges::find(owners, request.pawn, &silverfish::native_host_guest_save::LiveGuest::pawn_name);
+            const auto peer = std::ranges::find(owners, owner, &silverfish::native_host_guest_save::LiveGuest::pawn_name);
             if (peer == owners.end() || !exact(peer->pawn, stock_party_pawn) || !stock_actor(peer->pawn, world, 3) ||
                 peer->save == canonical || !exact(peer->save, stock_party_save) ||
                 object_field(peer->pawn, STR("Save")) != peer->save) return "stock_party_fixture_guest_save_unavailable";
@@ -888,7 +894,7 @@ namespace
             pawn = peer->pawn;
             save = peer->save;
         }
-        else if (request.pawn != "local") return "stock_party_fixture_local_only";
+        else if (owner != "local") return "stock_party_fixture_local_only";
 
         auto* health = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
         auto* dead = field<U::FBoolProperty>(pawn, STR("Dead"));
@@ -925,8 +931,26 @@ namespace
         if (request.action == 101)
         {
             const auto host_hp = health->GetPropertyValueInContainer(canonical);
-            if (!std::isfinite(host_hp) || before <= 0. || before > 5000. ||
-                party_fixture::downed(world, pawn) || !stock_party_approach(local, pawn))
+            const bool victim_downed = party_fixture::downed(world, pawn);
+            const bool ready = std::isfinite(host_hp) && before > 0. && before <= 5000. && !victim_downed;
+            if (travel_source)
+            {
+                // Use the staged exit positions for the stock direct hit.
+                // The fixture verifies revive range after travel.
+                constexpr double regroup_range = 1500.;
+                const auto distance = stock_party_distance(local, pawn);
+                const bool host_downed = party_fixture::downed(world, local);
+                if (!ready || host_hp <= 0. || host_downed || !(distance <= regroup_range))
+                {
+                    const auto from = local->K2_GetActorLocation();
+                    const auto to = pawn->K2_GetActorLocation();
+                    return std::format("stock_party_travel_fatal_setup_unavailable\tmap={}\thost={:.2f},{:.2f},{:.2f}"
+                        "\tguest={:.2f},{:.2f},{:.2f}\tdistance={:.2f}\tlimit={:.0f}\thost_hp={:.2f}\tguest_hp={:.2f}"
+                        "\thost_downed={}\tguest_downed={}", area, from.X(), from.Y(), from.Z(), to.X(), to.Y(), to.Z(),
+                        distance, regroup_range, host_hp, before, host_downed, victim_downed);
+                }
+            }
+            else if (!ready || !stock_party_approach(local, pawn))
                 return "stock_party_fixture_lethal_setup_unavailable";
             const U::FWeakObjectPtr pawn_identity{pawn}, save_identity{save}, host_identity{canonical};
             if (!stock_party_damage(pawn, local, before + 1.)) return "stock_party_fixture_lethal_schema";
