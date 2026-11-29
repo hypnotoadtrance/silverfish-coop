@@ -2106,7 +2106,8 @@ namespace
             type->GetPathName() == mushroom_patch && function->GetNumParms() == 0 && actor->HasAnyFlags(U::RF_WasLoaded))
         {
             auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-            if (!guest_world(world) || object(world, STR("PersistentLevel")) != actor->GetOuterPrivate()) return;
+            const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+            if ((!guest_world(world) && !resident_guest) || object(world, STR("PersistentLevel")) != actor->GetOuterPrivate()) return;
             if (patch_world.Get() != world)
             {
                 patch_world = world;
