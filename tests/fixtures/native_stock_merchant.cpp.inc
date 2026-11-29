@@ -421,18 +421,61 @@ namespace
         return bool_field(menu.manager, STR("HoldingItem"), false);
     }
 
-    std::optional<int> stock_merchant_catalog_cards(const MerchantMenu& menu)
+    std::optional<int> stock_merchant_card_price(U::UObject* card)
+    {
+        auto* label = object_field(card, STR("Value"));
+        const auto size = U::FText::StaticSize();
+        if (!exact(label, STR("/Script/UMG.TextBlock")) || size <= 0 || size > U::FText::MaxStorageSize) return {};
+        merchant_calls::Call get_text{label, STR("/Script/UMG.TextBlock:GetText"), 1, static_cast<std::size_t>(size)};
+        auto* result = get_text.param<U::FTextProperty>(STR("ReturnValue"), 0, size, true);
+        if (!result) return {};
+        result->InitializeValue_InContainer(get_text.data.data());
+        get_text.invoke(label);
+        const auto value = U::FText::StealFromBuffer(get_text.data.data());
+        if (!value.GetTextData()) return {};
+        const auto shown = value.ToFString();
+        const std::wstring_view text{*shown, static_cast<std::size_t>(shown.Len())};
+        if (text.size() < 2 || text.size() > 11 || text.front() != L'$') return {};
+        std::int64_t amount{};
+        for (auto digit : text.substr(1))
+        {
+            if (digit < L'0' || digit > L'9') return {};
+            amount = amount * 10 + (digit - L'0');
+        }
+        return amount <= std::numeric_limits<int>::max() ? std::optional{static_cast<int>(amount)} : std::nullopt;
+    }
+
+    std::optional<int> stock_merchant_catalog_cards(const MerchantMenu& menu, std::string* quotes = nullptr)
     {
         constexpr std::array names{STR("Cards_Infinite"), STR("Cards_Limited"), STR("Cards_BuyBack")};
+        std::optional<MerchantItems> items;
+        std::vector<MerchantGuid> seen;
+        if (quotes)
+        {
+            items.emplace();
+            if (!items->valid()) return {};
+        }
         int count{};
         for (const auto* name : names)
         {
             ObjectArray cards(menu.panel, name);
             if (cards.size() < 0 || cards.size() > 128) return {};
             for (int index = 0; index < cards.size(); ++index)
-                if (!exact(cards.at(index), stock_merchant_card) ||
-                    object_field(cards.at(index), STR("InventoryWidget")) != menu.panel) return {};
+            {
+                auto* card = cards.at(index);
+                if (!exact(card, stock_merchant_card) || object_field(card, STR("InventoryWidget")) != menu.panel)
+                    return {};
+                if (!quotes) continue;
+                auto* item = field<U::FStructProperty>(card, STR("Item"));
+                if (!item || item->GetStruct().Get() != items->row) return {};
+                const auto id = items->identity(item->ContainerPtrToValuePtr<void>(card));
+                const auto price = stock_merchant_card_price(card);
+                if (id == MerchantGuid{} || !price || std::ranges::find(seen, id) != seen.end()) return {};
+                seen.push_back(id);
+                quotes->append(std::format("{}\t{}\n", stock_merchant_identity(id), *price));
+            }
             count += cards.size();
+            if (count > 128) return {};
         }
         return count;
     }
@@ -688,9 +731,13 @@ namespace
         if (request.action != 124 || !menu.bind(seat, merchant)) return "stock_dialogue_shop_waiting_screen";
         const auto projection = silverfish::native_shop_view::rows(world);
         const auto view = stock_merchant_state(projection, "ready");
-        const auto cards = stock_merchant_catalog_cards(menu);
-        if (!view || (*view)[5] != RC::to_utf8_string(merchant->GetFullName()) || !cards || *cards < 1 ||
-            std::to_string(*cards) != (*view)[8]) return "stock_dialogue_shop_waiting_stock";
-        return std::format("stock-dialogue-shop-ready\t{}\t{}\t{}", (*view)[2], (*view)[6], *cards);
+        if (!view || (*view)[4] != RC::to_utf8_string(pawn->GetFullName()) ||
+            (*view)[5] != RC::to_utf8_string(merchant->GetFullName())) return "stock_dialogue_shop_waiting_stock";
+        std::string quotes;
+        const auto cards = stock_merchant_catalog_cards(menu, &quotes);
+        if (!cards || *cards < 1 || std::to_string(*cards) != (*view)[8])
+            return "stock_dialogue_shop_fixture_card_quotes_unavailable";
+        return std::format("stock-dialogue-shop-ready\t{}\t{}\t{}\t{}\t{}\t{}\n{}", (*view)[2], (*view)[3],
+            (*view)[4], (*view)[5], (*view)[6], *cards, quotes);
     }
 }

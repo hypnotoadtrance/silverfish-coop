@@ -37,6 +37,7 @@ namespace
         std::string old_held;
         double health{}, peak_speed{}, peak_displacement{};
         std::optional<double> original_health;
+        Clock::time_point next_cleanup_selection{};
         int selected{-1};
         std::size_t next_approach{};
         bool changed_aim{}, tapped{};
@@ -132,30 +133,21 @@ namespace
         return true;
     }
 
-    bool stock_melee_remove(U::UObject* pawn, const MeleeFixtureSlots& layout)
+    bool stock_melee_retire_fixture_actor(U::AActor* pawn, U::UWorld* world, U::UObject* held)
     {
-        auto* action = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:RemoveItem"));
-        auto* id = field<U::FStructProperty>(action, STR("ItemGuid"));
-        auto* inventory = field<U::FIntProperty>(action, STR("Inventory"));
-        auto* removed = field<U::FStructProperty>(action, STR("Item"));
-        auto* success = field<U::FBoolProperty>(action, STR("Success"));
-        if (!action || action->GetOuterPrivate() != pawn->GetClassPrivate() || action->GetNumParms() != 4 ||
-            action->GetReturnProperty() || action->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
-            action->GetParmsSize() < 0x69 || action->GetParmsSize() > 0x70 ||
-            !id || id->GetOffset_Internal() != 0 || id->GetStruct().Get() != layout.identity->GetStruct().Get() ||
-            !inventory || inventory->GetOffset_Internal() != 0x10 ||
-            !removed || removed->GetOffset_Internal() != 0x18 || removed->GetStruct().Get() != layout.row->GetStruct().Get() ||
-            !success || success->GetOffset_Internal() != 0x68 || !removed->HasAnyPropertyFlags(U::CPF_OutParm) ||
-            !success->HasAnyPropertyFlags(U::CPF_OutParm)) return false;
-        alignas(16) std::array<std::byte, 0x70> arguments{};
-        removed->InitializeValue_InContainer(arguments.data());
-        const auto destroy = [removed](std::byte* data) { removed->DestroyValue_InContainer(data); };
-        const std::unique_ptr<std::byte, decltype(destroy)> cleanup(arguments.data(), destroy);
-        std::memcpy(arguments.data(), melee_fixture_guid.data(), sizeof(MeleeGuid));
-        inventory->SetPropertyValueInContainer(arguments.data(), 0);
-        pawn->ProcessEvent(action, arguments.data());
-        return success->GetPropertyValueInContainer(arguments.data()) &&
-            layout.guid(removed->ContainerPtrToValuePtr<void>(arguments.data())) == melee_fixture_guid;
+        auto* selected = field<U::FObjectProperty>(pawn, STR("EquipedItem"));
+        if (!selected || object_field(pawn, STR("EquipedItem")) != held ||
+            !exact(held, melee_fixture_pipe) || !stock_actor(held, world, 3) ||
+            object_field(held, STR("Owner")) != pawn || object_field(held, STR("Instigator")) != pawn ||
+            object_field(held, STR("User")) != pawn || !bool_field(held, STR("HeldByPlayer"), true) ||
+            melee_items::local_equipped_identity(pawn, held) != melee_fixture_guid_text) return false;
+        const U::FWeakObjectPtr owner{pawn}, seed{held};
+        static_cast<U::AActor*>(held)->K2_DestroyActor();
+        if (owner.Get() != pawn || pawn->GetWorld() != world ||
+            (live(seed.Get()) && !bool_field(seed.Get(), STR("bActorIsBeingDestroyed"), true))) return false;
+        if (object_field(pawn, STR("EquipedItem")) == held)
+            selected->SetObjectPropertyValue(selected->ContainerPtrToValuePtr<void>(pawn), nullptr);
+        return !object_field(pawn, STR("EquipedItem"));
     }
 
     bool stock_melee_control(U::UObject* controller, const FixtureVector& rotation)
@@ -294,7 +286,8 @@ namespace
         };
         auto& witness = melee_witness;
         const auto label = RC::to_utf8_string(melee_fixture_target);
-        if ((!stage || witness.matches(world, pawn, save)) && (!witness.matches(world, pawn, save) || !exact_slot()))
+        if ((!stage || witness.matches(world, pawn, save)) &&
+            (!witness.matches(world, pawn, save) || (!cleanup && !exact_slot())))
             return "stock_melee_fixture_exact_seed_unavailable";
         if (stage && !witness.matches(world, pawn, save))
         {
@@ -323,18 +316,44 @@ namespace
                     return "stock_melee_fixture_aim_restore_unverified";
                 witness.changed_aim = false;
             }
-            if (held_matches())
+            const auto fixture_row_empty = [&] {
+                const auto* row = slots.GetRawPtr(melee_fixture_slot);
+                return layout.guid(row) == MeleeGuid{} && !layout.type(row);
+            };
+            if (!exact_slot() && !fixture_row_empty()) return "stock_melee_fixture_cleanup_row_changed";
+            const auto held = [&] { return object_field(pawn, STR("EquipedItem")); };
+            if (witness.old_held.empty())
             {
-                const bool restored = witness.selected == melee_fixture_slot
-                    ? stock_melee_remove(pawn, layout) : stock_melee_select(pawn, witness.selected);
-                if (!restored || held_matches()) return "stock_melee_fixture_stock_holster_unverified";
+                // The proof seeded the only held actor after Extract. Retire
+                // that exact synthetic actor and restore the empty selection.
+                if (held() && (!held_matches() || !stock_melee_retire_fixture_actor(pawn, world, held())))
+                    return "stock_melee_fixture_seed_actor_retirement_unverified";
+                if (object_field(pawn, STR("Save")) != save) return "stock_melee_fixture_cleanup_save_changed";
+                layout.selected->SetPropertyValueInContainer(save, witness.selected);
+                if (held() || layout.selected->GetPropertyValueInContainer(save) != witness.selected)
+                    return "stock_melee_fixture_empty_selection_unverified";
             }
-            if (!witness.old_held.empty() && (layout.selected->GetPropertyValueInContainer(save) != witness.selected ||
-                melee_items::local_equipped_identity(pawn, object_field(pawn, STR("EquipedItem"))) != witness.old_held))
-                return "stock_melee_fixture_previous_selection_unverified";
+            else
+            {
+                const auto* previous = slots.GetRawPtr(witness.selected);
+                const auto guid = layout.guid(previous);
+                if (!layout.type(previous) || std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]) !=
+                    witness.old_held) return "stock_melee_fixture_previous_row_changed";
+                const auto restored = [&] {
+                    return layout.selected->GetPropertyValueInContainer(save) == witness.selected &&
+                        melee_items::local_equipped_identity(pawn, held()) == witness.old_held;
+                };
+                if (!restored() && Clock::now() >= witness.next_cleanup_selection)
+                {
+                    if (!stock_melee_select(pawn, witness.selected)) return "stock_melee_fixture_stock_select_unavailable";
+                    witness.next_cleanup_selection = Clock::now() + std::chrono::milliseconds{250};
+                }
+                if (!restored()) return std::format("stock_melee_waiting_cleanup_selection\twanted={}\tcurrent={}",
+                    witness.selected, layout.selected->GetPropertyValueInContainer(save));
+            }
 
             auto* cell = slots.GetRawPtr(melee_fixture_slot);
-            if (layout.guid(cell) != MeleeGuid{} || layout.type(cell))
+            if (!fixture_row_empty())
             {
                 if (layout.guid(cell) != melee_fixture_guid || layout.type(cell) != pipe)
                     return "stock_melee_fixture_cleanup_row_changed";

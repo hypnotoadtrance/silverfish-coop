@@ -93,11 +93,12 @@ Use -SilverfishCoopIsolated -RenderOffScreen -NoSteam and the configured
 private -userdir to start the replica. Both local seats need this package.
 """
 _FOREGROUND_NATIVE = """Development trial with native gameplay and no co-op Lua module.
-Before launching, disable SilverfishCoop and SilverfishCoopBootstrap in
-UE4SS Mods/mods.txt and remove either module's enabled.txt if present.
-Use this package's portable startup. Move any earlier resident-install.json
+If updating a previous co-op build, open SilverFish/Binaries/Win64/ue4ss/Mods.
+Disable SilverfishCoop and SilverfishCoopBootstrap in mods.txt and remove
+either module's enabled.txt if present. Move any earlier resident-install.json
 or resident-native-only.json out of SilverfishCoopEmbeddedRuntime.
-Launch normally through Steam and use the in-game multiplayer title.
+The default co-op workspace stays in place. If you had a custom workspace,
+the new build uses the default path and leaves the custom folder on disk.
 """
 _UPDATE = ("This archive is for a game with the supported UE4SS v4.0.0 loader\n"
            "already in place. For a first install, use the matching archive\n"

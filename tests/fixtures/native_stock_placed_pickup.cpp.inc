@@ -499,10 +499,16 @@ namespace
 
     struct MushroomApproach
     {
-        U::FWeakObjectPtr world, guest, patch, fruit;
+        U::FWeakObjectPtr world, guest;
         U::FVector original;
         U::FRotator facing;
-        std::size_t next{};
+        struct Attempt
+        {
+            U::FWeakObjectPtr fruit;
+            std::size_t lane{};
+        };
+        std::array<Attempt, 4> attempts{};
+        std::size_t used{};
     };
     MushroomApproach stock_mushroom_approach;
 
@@ -554,11 +560,11 @@ namespace
 
         auto& state = stock_mushroom_approach;
         if (state.world.Get() != world || state.guest.Get() != guest)
-            state = {world, guest, {}, {}, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
+            state = {world, guest, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
+        if (state.used == state.attempts.size()) return "stock_mushroom_fixture_approach_limit";
         auto* level = object_field(world, STR("PersistentLevel"));
         std::vector<U::AActor*> patches;
-        if (auto* selected = U::Cast<U::AActor>(state.patch.Get())) patches.push_back(selected);
-        else U::UGameplayStatics::GetAllActorsOfClass(world, type, patches);
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, patches);
         if (patches.size() > 1024) return "stock_mushroom_fixture_patch_limit";
         const auto origin = host->K2_GetActorLocation();
         const auto distance = [&](U::AActor* patch) {
@@ -571,8 +577,14 @@ namespace
         });
         std::ranges::sort(patches, {}, distance);
 
-        constexpr std::array offsets{std::array{105., 0.}, std::array{-105., 0.},
-                                     std::array{0., 105.}, std::array{0., -105.}};
+        struct Fruit
+        {
+            U::AActor* patch;
+            U::AActor* actor;
+            FixtureVector center;
+            std::size_t attempts;
+        };
+        std::vector<Fruit> targets;
         for (auto* patch : patches)
         {
             auto* children = live_map->ContainerPtrToValuePtr<U::FScriptMap>(patch);
@@ -582,23 +594,35 @@ namespace
                 if (!children->IsValidIndex(index)) continue;
                 auto* fruit = U::Cast<U::AActor>(key->GetObjectPropertyValue(children->GetData(index, layout)));
                 if (!stock_actor(fruit, world, 3) || fruit->GetOuterPrivate() != level || !fruit->IsA(item) ||
-                    fruit->HasAnyFlags(U::RF_WasLoaded) || (state.fruit.Get() && state.fruit.Get() != fruit)) continue;
+                    fruit->HasAnyFlags(U::RF_WasLoaded)) continue;
                 auto* box = object_field(fruit, STR("Box"));
                 const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
                 if (!center || !exact(box, stock_box_type) || box->GetOuterPrivate() != fruit) continue;
-                for (std::size_t lane = 0; lane < offsets.size(); ++lane)
-                {
-                    const auto approach = (state.next + lane) % offsets.size();
-                    const auto x = (*center)[0] + offsets[approach][0], y = (*center)[1] + offsets[approach][1];
-                    const auto ground = floor.ground(guest, host, fruit, x, y, (*center)[2] + 170., (*center)[2] - 110.);
-                    if (!ground || !guest->K2_TeleportTo(U::FVector{x, y, *ground + half + 2.}, state.facing)) continue;
-                    state.patch = patch;
-                    state.fruit = fruit;
-                    state.next = (approach + 1) % offsets.size();
-                    stock_mushroom_refresh_position(guest);
-                    return std::format("stock-mushroom-staged\t{}\t{}", RC::to_utf8_string(patch->GetPathName()),
-                        RC::to_utf8_string(fruit->GetPathName()));
-                }
+                const auto tried = std::count_if(state.attempts.begin(), state.attempts.end(),
+                    [&](const auto& attempt) { return attempt.fruit.Get() == fruit; });
+                targets.push_back({patch, fruit, *center, static_cast<std::size_t>(tried)});
+            }
+        }
+        // An intact target can be obscured by terrain from every entrance lane.
+        // Try another natural fruit before revisiting it from a fresh angle.
+        std::ranges::stable_sort(targets, {}, &Fruit::attempts);
+        constexpr std::array offsets{std::array{105., 0.}, std::array{-105., 0.},
+                                     std::array{0., 105.}, std::array{0., -105.}};
+        for (const auto& target : targets)
+        {
+            const auto& center = target.center;
+            for (std::size_t lane = 0; lane < offsets.size(); ++lane)
+            {
+                if (std::ranges::any_of(state.attempts, [&](const auto& attempt) {
+                    return attempt.fruit.Get() == target.actor && attempt.lane == lane;
+                })) continue;
+                const auto x = center[0] + offsets[lane][0], y = center[1] + offsets[lane][1];
+                const auto ground = floor.ground(guest, host, target.actor, x, y, center[2] + 170., center[2] - 110.);
+                if (!ground || !guest->K2_TeleportTo(U::FVector{x, y, *ground + half + 2.}, state.facing)) continue;
+                state.attempts[state.used++] = {target.actor, lane};
+                stock_mushroom_refresh_position(guest);
+                return std::format("stock-mushroom-staged\t{}\t{}", RC::to_utf8_string(target.patch->GetPathName()),
+                    RC::to_utf8_string(target.actor->GetPathName()));
             }
         }
         return "stock_mushroom_waiting_live_fruit_and_safe_approach";

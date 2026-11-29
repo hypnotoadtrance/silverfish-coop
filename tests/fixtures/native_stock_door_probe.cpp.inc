@@ -109,6 +109,11 @@ namespace
             return "door_fixture_exact_components_unavailable";
         if (request.action == 6)
         {
+            if (request.pawn == "close-baseline")
+            {
+                if (role != Role::host) return "door_fixture_wrong_role";
+                if (!pose->open) return "stock_door_baseline_already_closed";
+            }
             const auto press = role == Role::host ? silverfish::stock_door_fixture::press_host
                                                   : silverfish::stock_door_fixture::press;
             return std::string(press(pawn, knob, pose->knob_location, "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
@@ -140,10 +145,13 @@ namespace
         if (request.action != 7) return "door_fixture_wrong_role";
         if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
         {
-            const auto normal = door_fixture_normal(*pose);
-            if (pose->open || !normal) return "door_fixture_closed_baseline_required";
+            if (pose->open) return "stock_door_initially_open";
             const auto& h = pose->panel_location;
             const auto& k = pose->knob_location;
+            const auto normal = door_fixture_normal(*pose);
+            if (!normal)
+                return std::format("door_fixture_closed_axis_unavailable\t{:.4f}\t{:.4f}",
+                    k[0] - h[0], k[1] - h[1]);
             const FixtureVector center{(h[0] + k[0]) / 2, (h[1] + k[1]) / 2, k[2] - 25.};
             DoorFixtureRay ray{{}, {}, U::FWeakObjectPtr{world}, U::FWeakObjectPtr{pawn}};
             for (std::size_t axis = 0; axis < center.size(); ++axis)

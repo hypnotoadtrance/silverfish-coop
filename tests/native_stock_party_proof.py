@@ -458,9 +458,9 @@ async def _bone_action(fixture, verb, bag, expected):
                 reply = await fixture.action(130, argument)
                 if reply == expected:
                     return
-                assert reply in (b"zone_fixture_pause_lease_unavailable", b"stock-party-bone-visible",
-                                 b"stock-party-bone-absent", b"stock_party_bone_class_waiting",
-                                 b"stock_party_bone_aim_waiting"), (verb, reply)
+                assert (reply in (b"zone_fixture_pause_lease_unavailable", b"stock-party-bone-visible",
+                                  b"stock-party-bone-absent", b"stock_party_bone_class_waiting")
+                        or reply.startswith(b"stock_party_bone_aim_waiting\t")), (verb, reply)
                 await asyncio.sleep(.1)
     except TimeoutError as error:
         raise AssertionError(f"Bone pile {verb} expected {expected!r}, last reply {reply!r}") from error
@@ -572,13 +572,15 @@ async def prove_guest_wipe(shared, fixture, client, identity):
             await wait_for(published, "guest's owner-scoped bone pile", timeout=10)
             await _bone_action(fixture, "visible", done["host_bag"], b"stock-party-bone-absent")
             await _bone_action(fixture, "interact", bag, b"stock-party-bone-interact")
-            await wait_for(lambda: any(
-                row.get("event") == "native_resident_bag_inventory_applied" and row.get("bag") == bag["id"]
-                and row.get("count") == bag["count"] for row in worker_events(client.control)
-            ), "exact guest bone pile inventory application", timeout=14)
-            await _bone_action(fixture, "visible", bag, b"stock-party-bone-absent")
-            _bone_recovered(current, await _wipe_state(fixture, "local"), bag)
-            await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
+            try:
+                await wait_for(lambda: any(
+                    row.get("event") == "native_resident_bag_inventory_applied" and row.get("bag") == bag["id"]
+                    and row.get("count") == bag["count"] for row in worker_events(client.control)
+                ), "exact guest bone pile inventory application", timeout=14)
+                await _bone_action(fixture, "visible", bag, b"stock-party-bone-absent")
+                _bone_recovered(current, await _wipe_state(fixture, "local"), bag)
+            finally:
+                await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
         assert (client.host_session, client.zone_epoch, client.last_game.get("map"), client.last_game.get("state"),
                 client.last_game.get("save_scope"), client.last_game.get("server_connection")) == (
                     identity["session"], identity["visit"], identity["map"], "connected", identity["scope"], True,
@@ -685,11 +687,13 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
             _bone_recovered(remote, await _wipe_state(fixture, pawn), bags["guest_bag"])
             bag = bags["host_bag"]
             await _bone_action(fixture, "interact", bag, b"stock-party-bone-interact")
-            await wait_for(lambda: host.party["native_backpacks"][bag["id"]]["claimed"],
-                           "host's exact stock bone pile claim", timeout=12)
-            await _bone_action(fixture, "visible", bag, b"stock-party-bone-absent")
-            _bone_recovered(local, await _wipe_state(fixture, "local"), bag)
-            await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
+            try:
+                await wait_for(lambda: host.party["native_backpacks"][bag["id"]]["claimed"],
+                               "host's exact stock bone pile claim", timeout=12)
+                await _bone_action(fixture, "visible", bag, b"stock-party-bone-absent")
+                _bone_recovered(local, await _wipe_state(fixture, "local"), bag)
+            finally:
+                await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
         _write(shared, f"b-{names}-proof", identity, verified=True, wipe=first["wipe"],
                guest_first=True, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
                rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,

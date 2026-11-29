@@ -20,6 +20,8 @@ HOST_COMPLETE = "b-stock-door-host-proof.json"
 WORLDS = (True, False)
 APPROACH = b"stock_door_approach_positioned"
 PRESSED = b"stock_interact_pressed"
+INITIALLY_OPEN = b"stock_door_initially_open"
+ALREADY_CLOSED = b"stock_door_baseline_already_closed"
 RETRY = {
     b"door_fixture_guest_input_not_ready",
     b"door_fixture_stock_input_not_ready",
@@ -76,7 +78,10 @@ def status_door(worker, opens, newer_than=None):
 
 
 async def sample(fixture, opens):
-    result = await fixture.action(7)
+    return hinge_sample(await fixture.action(7), opens)
+
+
+def hinge_sample(result, opens):
     tag, *values = result.decode("ascii").split("\t")
     assert tag == "door" and len(values) == 9, result
     assert values[:2] == (["1", "0"] if opens else ["0", "1"]), result
@@ -96,8 +101,12 @@ def same_hinge(left, right):
 
 
 async def guest(shared, fixture, client, identity):
-    before = await sample(fixture, False)
     matches = lambda row: same_visit(row, identity)
+    baseline = await message(shared / "b-stock-door-baseline.json", matches, timeout=26)
+    if baseline["normalized"]:
+        await wait_for(lambda: status_door(client, False), "the stock guest hinge after the baseline close", timeout=9)
+    before = await sample(fixture, False)
+    same_hinge(before, baseline["hinge"])
     runtime.write_json(shared / "a-stock-door-baseline.json", {**identity, "hinge": before})
     for index, opens in enumerate(WORLDS, 1):
         for side in (1, 2):
@@ -124,10 +133,21 @@ async def guest(shared, fixture, client, identity):
 
 async def host(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     matches = lambda row: same_visit(row, identity)
-    before = await sample(fixture, False)
+    baseline_revision = checkpoint(engine)["revision"]
+    initial = await fixture.action(7)
+    normalized = initial == INITIALLY_OPEN
+    if normalized:
+        prior_version = host.last_game.get(native_stock_door.KEY, {}).get(ACTOR, {}).get(native_stock_door.OBSERVED, 0)
+        host_pawn = host.last_game["pawns"]["local"]["name"]
+        pressed = await press_host_hinge(fixture, host_pawn, close_baseline=True)
+        await wait_for(lambda: status_door(host, False, prior_version if pressed else None),
+                       "the stock host hinge after the baseline close", timeout=8)
+        before = await sample(fixture, False)
+    else:
+        before = hinge_sample(initial, False)
+    runtime.write_json(shared / "b-stock-door-baseline.json", {**identity, "hinge": before, "normalized": normalized})
     guest = await message(shared / "a-stock-door-baseline.json", matches, timeout=12)
     same_hinge(before, guest["hinge"])
-    baseline_revision = checkpoint(engine)["revision"]
     version = host.last_game.get(native_stock_door.KEY, {}).get(ACTOR, {}).get(native_stock_door.OBSERVED, 0)
     operations = []
     prior = {row["id"] for row in host.party["receipts"].get(character, ())}
@@ -165,7 +185,7 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     same_hinge(before, operations[1]["host"])
     assert checkpoint(engine)["revision"] == baseline_revision
     runtime.write_json(shared / COMPLETE, {**identity, "pid": engine.pid, "actor": ACTOR, "baseline": before,
-                                         "operations": operations, "verified": True})
+                                         "baseline_normalized": normalized, "operations": operations, "verified": True})
 
 
 def guest_presses_verified(shared, identity):
@@ -198,6 +218,21 @@ async def observe_host_local(shared, fixture, client, identity):
                            {**identity, "version": version, "hinge": hinge})
 
 
+async def press_host_hinge(fixture, pawn, *, close_baseline=False):
+    for action in (8, 5):
+        approached = await fixture.action(action, pawn)
+        assert approached == APPROACH, approached
+        for _ in range(15):
+            result = await fixture.action(6, "close-baseline" if close_baseline else "")
+            if close_baseline and result == ALREADY_CLOSED:
+                return False
+            if result == PRESSED:
+                return True
+            assert result in RETRY, result
+            await asyncio.sleep(.1)
+    raise AssertionError(result)
+
+
 async def press_host_local(shared, fixture, engine, host, identity, character, checkpoint):
     matches = lambda row: same_visit(row, identity)
     before = await sample(fixture, False)
@@ -212,18 +247,7 @@ async def press_host_local(shared, fixture, engine, host, identity, character, c
     prior = guest_receipts()
     operations = []
     for index, opens in enumerate(WORLDS, 1):
-        for action in (8, 5):
-            approached = await fixture.action(action, pawn)
-            assert approached == APPROACH, approached
-            for _ in range(15):
-                result = await fixture.action(6)
-                if result not in RETRY:
-                    break
-                await asyncio.sleep(.1)
-            if result == PRESSED:
-                break
-            assert result in RETRY, result
-        assert result == PRESSED, result
+        await press_host_hinge(fixture, pawn)
         row = await wait_for(lambda: status_door(host, opens, version), "the host-local settled hinge", timeout=8)
         version = row[native_stock_door.OBSERVED]
         hinge = await sample(fixture, opens)

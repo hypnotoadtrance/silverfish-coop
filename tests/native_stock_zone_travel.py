@@ -2020,20 +2020,23 @@ async def prove_guest_dialogue_shop(shared, fixture, client, identity):
                     b"stock_dialogue_shop_waiting_screen", b"stock_dialogue_shop_waiting_stock",
                     b"zone_fixture_pause_lease_unavailable"}:
                 await asyncio.sleep(.1)
-        tag, *values = ready.decode("utf-8").split("\t")
-        assert tag == "stock-dialogue-shop-ready", ready
-        sequence, shown_wallet, count = map(int, values)
-        expected_scope = (identity["session"], identity["visit"], sequence, OBSERVATORY, identity["pawn"], actor)
-
-        def matching_catalog():
-            catalog = client.shop_view.stock_catalog
-            return catalog if catalog and catalog[0] == expected_scope else None
-
-        _, wallet, offers = await wait_for(matching_catalog, "the worker receipt for the rendered Castaway catalog", timeout=5)
-        assert wallet == shown_wallet and count == len(offers) and count > 0, ready
+        header, *quotes = ready.decode("utf-8").splitlines()
+        tag, *values = header.split("\t")
+        assert tag == "stock-dialogue-shop-ready" and len(values) == 6, ready
+        sequence, area, local_pawn, merchant, wallet, count = values
+        assert (client.host_session, client.zone_epoch, area, local_pawn, merchant) == (
+            identity["session"], identity["visit"], OBSERVATORY, identity["pawn"], actor), ready
+        assert int(sequence) > 0 and 0 <= int(wallet) <= native_finite_shop.MAX_PRICE, ready
+        offers = {}
+        for quote in quotes:
+            guid, price = quote.split("\t")
+            assert re.fullmatch(r"[0-9A-F]{32}", guid) and guid not in offers, quote
+            assert 0 <= int(price) <= native_finite_shop.MAX_PRICE, quote
+            offers[guid] = int(price)
+        assert 0 < int(count) == len(offers) <= 128, ready
         runtime.write_json(shared / "a-stock-dialogue-shop-proof.json", {
-            **identity, "verified": True, "actor": actor, "sequence": sequence, "wallet": wallet,
-            "offers": sorted([row["guid"], row["price"]] for row in offers),
+            **identity, "verified": True, "actor": actor, "sequence": int(sequence), "wallet": int(wallet),
+            "offers": sorted(offers.items()),
         })
     finally:
         if interaction == b"stock-dialogue-shop-interact":
@@ -3150,7 +3153,8 @@ async def _stock_melee_fixture(fixture, action, argument, tag, columns):
                 latest = await fixture.action(action, argument)
                 waiting = (latest == b"zone_fixture_pause_lease_unavailable"
                            or action == 89 and latest == b"stock_melee_waiting_guest_equipped"
-                           or action == 90 and latest.startswith(b"stock_melee_waiting_guest_approach"))
+                           or action == 90 and latest.startswith(b"stock_melee_waiting_guest_approach")
+                           or action == 92 and latest.startswith(b"stock_melee_waiting_cleanup_selection\t"))
                 if not waiting:
                     break
                 await asyncio.sleep(.12)

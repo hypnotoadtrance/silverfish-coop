@@ -34,6 +34,8 @@ Use `--native-foreground --steam-api <pinned steam_api64.dll>` with `python -m b
 
 Disable the older `SilverfishCoop` and `SilverfishCoopBootstrap` UE4SS modules before launching, including any `enabled.txt` markers in those directories. Move any previous `resident-install.json` or `resident-native-only.json` out of `SilverfishCoopEmbeddedRuntime`. Launch through Steam as usual. This variant is for foreground development. Host can choose **Invite Steam Friends** from the in-game Pause menu. Pause invitations and joining through Friends Only or Public still need verification with two Steam accounts.
 
+Foreground startup uses `%LOCALAPPDATA%\SilverfishCoop\Resident`. A default installation can continue using that workspace. If the earlier descriptor selected a custom workspace, keep that folder. The foreground version opens the default path until you move the campaign data there.
+
 ## Historical F7 coordinator fixtures
 
 Use the following tools when reproducing a staged coordinator or F7 handoff test. This opt-in UE4SS Lua mod presents **Open Co-op** on the stock Project Silverfish title. It needs the exact standalone title with its normal menu mounted and in front. On a packaged coordinator offer, a fresh F7 press submits a one-use request. The title shows **Coordinator unavailable** until a compatible coordinator supplies a valid offer.

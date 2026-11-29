@@ -684,7 +684,7 @@ namespace
     };
     std::optional<StockBoneWitness> stock_bone_witness;
 
-    std::string stock_party_bone(U::UWorld* world, U::AActor* pawn, std::string_view argument)
+    std::string stock_party_bone(U::UWorld* world, U::AActor* pawn, std::string_view argument, Role role)
     {
         if (party_fixture::downed(world, pawn)) return "stock_party_bone_owner_downed";
         if (argument == "restore")
@@ -735,7 +735,7 @@ namespace
         CrateFixtureFloor floor;
         party_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
         auto* half_height = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
-        if (!aim || !exact(box, stock_box_type) || !floor.qualified() || !half_height)
+        if (!aim || !exact(box, stock_box_type) || box->GetOuterPrivate() != bag || !floor.qualified() || !half_height)
             return "stock_party_bone_scope_unavailable";
         height.invoke(capsule);
         const auto half = half_height->GetPropertyValueInContainer(height.data.data());
@@ -745,18 +745,22 @@ namespace
         constexpr std::array offsets{std::array{120., 0.}, std::array{-120., 0.}, std::array{0., 120.},
             std::array{0., -120.}, std::array{85., 85.}, std::array{-85., 85.}, std::array{85., -85.},
             std::array{-85., -85.}};
+        const auto press = role == Role::host ? silverfish::stock_door_fixture::press_host
+                                             : silverfish::stock_door_fixture::press;
+        std::string_view pressed = "no_safe_approach";
         for (const auto& offset : offsets)
         {
             const auto x = source[0] + offset[0], y = source[1] + offset[1];
             const auto ground = floor.ground(pawn, pawn, bag, x, y, source[2] + 110., source[2] - 180.);
             if (!ground || !pawn->K2_TeleportTo(U::FVector{x, y, *ground + half + 3.}, facing)) continue;
-            const auto pressed = silverfish::stock_door_fixture::press(pawn, box, *aim,
-                "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
+            pressed = press(pawn, box, *aim, "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
             if (pressed != "stock_interact_pressed") continue;
             stock_bone_witness = StockBoneWitness{pawn, world, original, facing};
             return "stock-party-bone-interact";
         }
-        return pawn->K2_TeleportTo(original, facing) ? "stock_party_bone_aim_waiting" : "stock_party_bone_restore_unverified";
+        if (!pawn->K2_TeleportTo(original, facing)) return "stock_party_bone_restore_unverified";
+        return std::format("stock_party_bone_aim_waiting\trole={}\tlast_press={}",
+            role == Role::host ? "host" : "guest", pressed);
 #else
         return "stock_party_bone_floor_probe_not_compiled";
 #endif
@@ -870,7 +874,7 @@ namespace
         if (request.action >= 104 && !fall)
         {
             if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
-            if (request.action == 130) return stock_party_bone(world, local, request.pawn);
+            if (request.action == 130) return stock_party_bone(world, local, request.pawn, role);
             if (request.action == 104) return stock_party_wipe_setup(seat, world, local, canonical, request.pawn, host);
             if (request.action == 106 || request.action == 107)
                 return stock_party_wipe_menu(seat, request.action, request.pawn);
