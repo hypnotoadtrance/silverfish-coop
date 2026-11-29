@@ -356,6 +356,7 @@ class Host:
         self.wipe_view_enabled = wipe_view_enabled
         self.wire_board_enabled = wire_board_enabled
         self.stock_quest_journal = native_stock_quest_journal.HostView()
+        self.resident_quest_rewards = native_rewards.ResidentRewards()
         self.dialogue_sessions = native_dialogue.DialogueSessions(
             mosby=mosby_dialogue_enabled, shopkeep=shopkeep_dialogue_enabled, mama=mama_dialogue_enabled,
             sewer=sewer_dialogue_enabled,
@@ -4806,6 +4807,7 @@ class Host:
                 self.remember_resident_guest_states()
                 if self.guest_inventory_snapshots.transfers:
                     self.guest_inventory_snapshots.expire()
+                await self.resident_quest_rewards.settle(self, bridge)
                 await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)

@@ -33,6 +33,41 @@ def result(quest, verb, mode, before, expected, *, cash=0, xp=0, guid="-", board
     return {"state": "hosting", "map": SHOPKEEP, board.KEY: board.parse(fields)}
 
 
+class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unconfirmed_xp_reuses_identity_and_preserves_later_rewards(self):
+        award = native_rewards.PENDING
+        player = {award: 1}
+        host = SimpleNamespace(transitioning=False, native_checkpoint_unsafe=False, stopping=False,
+                               last_game={"state": "hosting", "map": OBSERVATORY},
+                               party={"players": {"guest": player}},
+                               native_recipients=lambda: {"guest": {"connected": True, "pawn": PAWN}},
+                               control=SimpleNamespace(event=Mock()))
+        command = AsyncMock(side_effect=[TimeoutError(), (4, 5), (5, 7)])
+        bridge = SimpleNamespace(command=command)
+        rewards = native_rewards.ResidentRewards()
+        with patch("tools.silverfish.native_inventory.retain_guest_save", new_callable=AsyncMock, return_value=True):
+            await rewards.settle(host, bridge)
+            rewards.retry_after.clear()
+            native_rewards.queue(player, 2)
+            await rewards.settle(host, bridge)
+            self.assertEqual(player[award], 2)
+            await rewards.settle(host, bridge)
+        first, retry, later = (call.args for call in command.await_args_list)
+        self.assertEqual(first, retry)
+        self.assertNotEqual(first[-2], later[-2])
+        self.assertEqual((first[-1], later[-1]), ("1", "2"))
+        self.assertNotIn(award, player)
+        self.assertFalse(host.stopping)
+
+    def test_native_xp_receipt_confirms_exact_recipient_and_amount(self):
+        fields = ("a" * 32, native_rewards.RESIDENT, OBSERVATORY, PAWN, "guest", "b" * 32, "2")
+        row = [native_rewards.RESIDENT_REPLY, "1", fields[0], *fields[2:6], "accepted", "", "4", "6"]
+        self.assertEqual(native_rewards.parse_resident_reply("\t".join(row) + "\n", fields), (4, 6))
+        row[-1] = "7"
+        with self.assertRaisesRegex(RuntimeError, "exact increase"):
+            native_rewards.parse_resident_reply("\t".join(row) + "\n", fields)
+
+
 class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
     async def test_simmi_collection_offer_can_start_through_the_stock_board(self):
         host = self.host()

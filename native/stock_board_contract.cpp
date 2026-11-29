@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <format>
 #include <limits>
 #include <optional>
@@ -323,7 +324,7 @@ namespace
 
         void* get(const U::FName& name) const { return rows->FindValue(&name, layout, hash(), equality()); }
 
-        bool add_quest(const U::FName& name, const void* row) const
+        bool add(const U::FName& name, const void* row) const
         {
             if (!row || rows->Num() >= max_journal || get(name)) return false;
             auto* added = rows->FindOrAdd(&name, layout, hash(), equality(), [&](void* key_buffer, void* value_buffer) {
@@ -691,7 +692,7 @@ namespace
     bool apply_start(const Context& context, const QuestFields& fields, const Map& active, U::FName name, const void* offer)
     {
         auto* templates = quest_table(fields.schema);
-        if (!templates || !templates->FindRowUnchecked(name)) return active.add_quest(name, offer);
+        if (!templates || !templates->FindRowUnchecked(name)) return active.add(name, offer);
         Call add(context.instance->GetClassPrivate(), STR("AddQuest_ByName"), 1);
         auto* id = add.param<U::FNameProperty>(STR("Quest_ID"));
         if (!id || add.function->GetReturnProperty() || add.function->GetOuterPrivate() != context.instance->GetClassPrivate())
@@ -1083,4 +1084,61 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     }
     proof.state = "applied";
     return result(proof, "Verified stock board contract action");
+}
+
+board_contract::DetachedQuestXpResult board_contract::grant_detached_quest_xp(U::UObject* detached_save,
+    U::UObject* canonical_save, int amount)
+{
+    if (!U::IsInGameThreadRaw() || detached_save == canonical_save || !exact(detached_save, save_path) ||
+        !exact(canonical_save, save_path)) return {false, "guest_quest_xp_save_not_detached"};
+    if (amount <= 0) return {false, "guest_quest_xp_delta_out_of_range"};
+    const auto name = xp_key();
+    if (name.IsNone() || name.ToString() != STR("Player_Xp")) return {false, "guest_quest_xp_flag_unavailable"};
+
+    Map guest, host;
+    if (!guest.bind<U::FNameProperty, U::FIntProperty>(detached_save, detached_save, STR("Flags"), max_journal) ||
+        !host.bind<U::FNameProperty, U::FIntProperty>(canonical_save, canonical_save, STR("Flags"), max_journal) ||
+        guest.rows == host.rows || guest.key != host.key || guest.value != host.value ||
+        guest.key->GetSize() != sizeof(U::FName) || guest.value->GetSize() != sizeof(std::int32_t))
+        return {false, "guest_quest_xp_flags_unavailable"};
+    const auto canonical_xp = flag_value(host, name);
+    auto* entry = guest.get(name);
+    auto* value = static_cast<U::FIntProperty*>(guest.value);
+    const auto original = entry ? std::optional{value->GetPropertyValue(entry)} : std::nullopt;
+    const int before = original.value_or(0);
+    if (before < 0 || before > std::numeric_limits<int>::max() - amount)
+        return {false, "guest_quest_xp_balance_out_of_range"};
+    if (!entry && guest.rows->Num() >= max_journal) return {false, "guest_quest_xp_flags_unavailable"};
+    const int after = before + amount;
+    const auto current = [&] {
+        return live(detached_save) && live(canonical_save) && flag_value(host, name) == canonical_xp;
+    };
+
+    try
+    {
+        if (entry) value->SetPropertyValue(entry, after);
+        else guest.add(name, &after);
+        if (current() && flag_value(guest, name) == after) return {true, {}, before, after};
+    }
+    catch (const std::exception&) {}
+
+    // A readback failure may only undo this exact attempted award.
+    if (live(detached_save))
+    {
+        try
+        {
+            if (flag_value(guest, name) == after)
+            {
+                if (original) value->SetPropertyValue(guest.get(name), *original);
+                else
+                {
+                    const auto index = guest.rows->FindPairIndex(&name, guest.layout, guest.hash(), guest.equality());
+                    if (index != U::INDEX_NONE) guest.rows->RemoveAt(index, guest.layout);
+                }
+            }
+            if (current() && flag_value(guest, name) == original) return {false, "guest_quest_xp_write_rolled_back"};
+        }
+        catch (const std::exception&) {}
+    }
+    return {false, "mutation_unverified_guest_quest_xp"};
 }

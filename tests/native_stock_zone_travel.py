@@ -1127,10 +1127,17 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
         assert (settled["quest_id"], settled["cash"], settled["xp"]) == (quest, 100, 1), settled
         complete, final = await wait_for(lambda: captured(native_board_contract.COMPLETE),
                                          "the host stock journal after redemption", timeout=8)
+        def guest_reward():
+            return next((row for row in worker_events(host.control)
+                         if row.get("event") == "native_resident_quest_xp_applied"
+                         and row.get("character_id") == character), None)
+
+        xp = await wait_for(guest_reward, "the native guest quest XP in its detached stock save", timeout=8)
+        assert xp["after"] - xp["before"] == settled["xp"], xp
         assert baseline == checkpoint(engine)["revision"], "The co-op quest checkpoint changed outside a save boundary"
         runtime.write_json(shared / "b-stock-board-completed.json", {
             **identity, "verified": True, "journal_row": f"{quest}|{complete}|{final}", "checkpoint_unchanged": True,
-            "cash": settled["cash"], "xp": settled["xp"],
+            "cash": settled["cash"], "xp": settled["xp"], "guest_xp": [xp["before"], xp["after"]],
         })
     await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
 

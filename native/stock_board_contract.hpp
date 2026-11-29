@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-namespace RC::Unreal { class AActor; class UWorld; }
+namespace RC::Unreal { class AActor; class UObject; class UWorld; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::stock_board_contract
@@ -14,6 +14,17 @@ namespace silverfish::stock_board_contract
         bool accepted{};
         std::string message, row;
     };
+
+    struct DetachedQuestXpResult
+    {
+        bool applied{};
+        std::string_view message;
+        int before{}, after{};
+    };
+
+    // The caller verifies the current roster and owns the operation's retry receipt.
+    DetachedQuestXpResult grant_detached_quest_xp(RC::Unreal::UObject* detached_save,
+        RC::Unreal::UObject* canonical_save, int amount);
 
     // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
     RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);

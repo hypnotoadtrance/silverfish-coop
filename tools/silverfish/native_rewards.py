@@ -1,11 +1,14 @@
 """Project personal quest XP into each guest's verified detached native save."""
 
 import time
+import uuid
 
 from . import party
 
 
 PENDING = "native_quest_xp_pending"
+RESIDENT = "native-resident-quest-xp"
+RESIDENT_REPLY = RESIDENT + "-reply"
 
 
 def queue(player: dict, amount: int) -> None:
@@ -33,6 +36,60 @@ async def project(host, bridge, candidate: dict, recipients: list[tuple[str, str
         host.last_game, host.last_seen = snapshot, time.monotonic()
         candidate["players"][character].pop(PENDING)
     return frozenset(character for character, _, _ in recipients)
+
+
+def parse_resident_reply(raw, fields):
+    row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
+    if len(row) != 11 or tuple(row[:7]) != (RESIDENT_REPLY, "1", fields[0], *fields[2:6]):
+        raise RuntimeError("The native quest XP receipt did not match the guest and operation")
+    if row[7] != "accepted":
+        raise RuntimeError(row[8])
+    before, after = map(int, row[9:11])
+    if not 0 <= before < after <= 2**31 - 1 or after - before != int(fields[6]):
+        raise RuntimeError("The native quest XP receipt did not verify the exact increase")
+    return before, after
+
+
+class ResidentRewards:
+    def __init__(self):
+        self.active = {}
+        self.retry_after = {}
+
+    async def settle(self, host, bridge):
+        if host.transitioning or host.native_checkpoint_unsafe or host.stopping:
+            return
+        area = host.last_game.get("map")
+        if host.last_game.get("state") != "hosting" or not area:
+            return
+        from .native_inventory import retain_guest_save
+
+        now = time.monotonic()
+        for character, recipient in host.native_recipients().items():
+            player = host.party["players"].get(character)
+            amount = player.get(PENDING, 0) if player else 0
+            if not recipient["connected"] or amount <= 0 or now < self.retry_after.get(character, 0):
+                continue
+            if character not in self.active:
+                self.active[character] = uuid.uuid4().hex, amount
+            operation, granted = self.active[character]
+            pawn = recipient["pawn"]
+            try:
+                if not await retain_guest_save(host, bridge, character, pawn):
+                    raise RuntimeError("native_quest_xp_save_retention_unavailable")
+                before, after = await bridge.command(RESIDENT, area, pawn, character, operation, str(granted), timeout=3)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.retry_after[character] = time.monotonic() + 2
+                host.control.event("native_resident_quest_xp_deferred", character_id=character, reason=str(error))
+                continue
+            player = host.party["players"][character]
+            remaining = player[PENDING] - granted
+            if remaining:
+                player[PENDING] = remaining
+            else:
+                player.pop(PENDING)
+            self.active.pop(character)
+            self.retry_after.pop(character, None)
+            host.control.event("native_resident_quest_xp_applied", character_id=character, before=before, after=after)
 
 
 async def settle(host, bridge) -> None:

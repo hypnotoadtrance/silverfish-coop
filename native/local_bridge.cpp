@@ -129,6 +129,7 @@ namespace
     constexpr std::string_view board_result_action = "native-wire-board-stock-result";
     constexpr std::string_view quest_capture_action = "native-stock-quest-journal-capture";
     constexpr std::string_view quest_project_action = "native-stock-quest-journal-project";
+    constexpr std::string_view quest_xp_action = "native-resident-quest-xp";
     constexpr std::string_view shop_render_action = "native-shop-view-render-stock";
     constexpr std::string_view shop_refresh_action = "native-shop-view-refresh-stock";
     constexpr std::string_view shop_unavailable_action = "native-shop-view-unavailable";
@@ -165,7 +166,7 @@ namespace
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact,
         resident_power_report, resident_power_project, resident_power_release,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
-        resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project,
+        resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project, resident_quest_xp,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
@@ -346,7 +347,7 @@ namespace
     {
         return action == NativeCommand::resident_board_catalog || action == NativeCommand::resident_board_contract ||
             action == NativeCommand::resident_board_view || action == NativeCommand::resident_quest_capture ||
-            action == NativeCommand::resident_quest_project;
+            action == NativeCommand::resident_quest_project || action == NativeCommand::resident_quest_xp;
     }
 
     bool resident_quest_field_count(NativeCommand action, std::size_t count)
@@ -358,6 +359,7 @@ namespace
             case NativeCommand::resident_board_view: return count == 7;
             case NativeCommand::resident_quest_capture: return count == 3;
             case NativeCommand::resident_quest_project: return count == 5;
+            case NativeCommand::resident_quest_xp: return count == 7;
             default: return false;
         }
     }
@@ -428,6 +430,7 @@ namespace
                 if (action == board_catalog_action) return NativeCommand::resident_board_catalog;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
+                if (action == quest_xp_action) return NativeCommand::resident_quest_xp;
                 if (action == take_ammo_host_action) return NativeCommand::resident_take_ammo_host;
                 if (action == merchant_list_action || action == merchant_quote_action || action == merchant_sell_action ||
                     action == merchant_buy_action || action == merchant_buy_quantity_action) return NativeCommand::resident_merchant;
@@ -2665,6 +2668,15 @@ namespace
     };
     thread_local std::deque<ResidentLayoutReceipt> resident_layout_receipts;
 
+    struct ResidentQuestXpReceipt
+    {
+        RC::Unreal::FWeakObjectPtr save;
+        std::string operation;
+        int amount{};
+        silverfish::stock_board_contract::DetachedQuestXpResult result;
+    };
+    thread_local std::deque<ResidentQuestXpReceipt> resident_quest_xp_receipts;
+
     struct ResidentConsumableReceipt
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save;
@@ -2692,6 +2704,7 @@ namespace
         std::erase_if(resident_equipment, retired);
         std::erase_if(resident_reload_receipts, retired);
         std::erase_if(resident_layout_receipts, retired);
+        std::erase_if(resident_quest_xp_receipts, [](const auto& receipt) { return !receipt.save.Get(); });
         std::erase_if(resident_consumable_receipts, retired);
         std::erase_if(resident_shot_receipts, retired);
         std::erase_if(resident_held, [&](const auto& held) {
@@ -2759,6 +2772,7 @@ namespace
             resident_layout_receipts.clear();
             resident_consumable_receipts.clear();
             resident_shot_receipts.clear();
+            resident_quest_xp_receipts.clear();
             return false;
         }
         if (retiring)
@@ -4731,6 +4745,49 @@ namespace
         if (action == NativeCommand::resident_board_view)
         {
             publish(board_view::apply_ordinary(world, fields));
+            return;
+        }
+        if (action == NativeCommand::resident_quest_xp)
+        {
+            namespace saves = silverfish::native_host_guest_save;
+            const auto pawn = fields[3], character = fields[4], operation = fields[5];
+            const auto amount = title_number<int>(fields[6]);
+            contract::DetachedQuestXpResult result{false, "stock_quest_xp_scope_unavailable", 0, 0};
+            if (world && area == fields[2] && native_scope_id(operation) && amount && *amount > 0)
+            {
+                const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
+                if (host && host->phase == observation::Phase::hosting && host->roster &&
+                    host->connection && !host->connection->pawns.empty())
+                {
+                    auto* canonical = host->connection->pawns.front().save;
+                    auto* save = saves::find_live(*host->roster, canonical, host->scope, character, pawn);
+                    if (save)
+                    {
+                        auto cached = std::ranges::find_if(resident_quest_xp_receipts, [&](const auto& receipt) {
+                            return receipt.save.Get() == save && receipt.operation == operation;
+                        });
+                        if (cached != resident_quest_xp_receipts.end())
+                        {
+                            if (*amount == cached->amount) result = cached->result;
+                            else result.message = "stock_quest_xp_operation_conflict";
+                        }
+                        else
+                        {
+                            if (resident_quest_xp_receipts.size() >= 64) resident_quest_xp_receipts.pop_front();
+                            auto& entry = resident_quest_xp_receipts.emplace_back(
+                                ResidentQuestXpReceipt{save, std::string{operation}, *amount, {}});
+                            result = contract::grant_detached_quest_xp(save, canonical, *amount);
+                            if (result.applied || result.message.starts_with("mutation_unverified_")) entry.result = result;
+                            else resident_quest_xp_receipts.pop_back();
+                        }
+                    }
+                }
+            }
+            std::string reply;
+            append_loot_columns(reply, {"native-resident-quest-xp-reply", "1", fields[0], area, pawn, character,
+                operation, result.applied ? "accepted" : "error", result.message,
+                std::to_string(result.before), std::to_string(result.after)});
+            publish(std::move(reply));
             return;
         }
         if (action == NativeCommand::resident_quest_project)

@@ -23,7 +23,7 @@ import uuid
 from .content_paths import asset_name, item_class_name
 from .guest_request_scope import mark_effect
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
-from . import native_finite_shop, native_shop_view
+from . import native_finite_shop, native_rewards, native_shop_view
 from .native_finite_shop import parse_item as parse_finite_shop_item, parse_summary as parse_finite_shop_summary
 from . import native_board_contract, native_stock_quest_journal
 from . import native_authored_pickup, native_borough_barter, native_dead_drop, native_ladder, native_dialogue, native_downed_markers, native_enemy_shells, native_flood_jammer, native_mosby_station_view, native_mosby_tape
@@ -4595,7 +4595,7 @@ class Bridge:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
-                          native_shop_view.PROJECT_ITEM, *native_resident_combat.ACTIONS):
+                          native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, *native_resident_combat.ACTIONS):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
@@ -4725,6 +4725,8 @@ class Bridge:
                 return native_shop_view.parse_resident_reply(raw, fields)
             if action in native_finite_shop.COMPACT_ACTIONS and raw.startswith(native_finite_shop.REPLY + "\t"):
                 return native_finite_shop.parse_resident_reply(raw, fields)
+            if action == native_rewards.RESIDENT:
+                return native_rewards.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:
                 return native_guest_consumable.parse_cooked_meal_reply(raw, fields)
             if action in (native_stock_quest_journal.CAPTURE, native_stock_quest_journal.PROJECT):
