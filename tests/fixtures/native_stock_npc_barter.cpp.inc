@@ -3,6 +3,8 @@
 #include "npc_barter_view.hpp"
 #include "resident_wallet.hpp"
 
+#include <DynamicOutput/DynamicOutput.hpp>
+
 namespace
 {
     namespace stock_barter = silverfish::npc_barter;
@@ -129,6 +131,160 @@ namespace
         const auto price = std::ceil(value->GetPropertyValueInContainer(args.data.data()) * target / ((1. - target) * factor));
         return target > 0 && target < .9 && factor > 0 && std::isfinite(price) && price >= 1 && price <= 1200
             ? std::optional{static_cast<int>(price)} : std::nullopt;
+    }
+
+    constexpr auto stock_barter_factions = STR("/Game/Classes/Libraries/Enums_Lib/Factions_Enum.Factions_Enum");
+    constexpr auto stock_barter_relations = STR("/Game/Classes/Libraries/Enums_Lib/FactionRelations_Enum.FactionRelations_Enum");
+    constexpr std::uint8_t stock_barter_neutral = 2;
+
+    bool stock_barter_enum(U::FByteProperty* field, const U::TCHAR* type)
+    {
+        auto* schema = find<U::UEnum>(type);
+        return field && schema && field->GetEnum().Get() == schema && field->GetSize() == 1;
+    }
+
+    bool stock_barter_parameter(U::FProperty* property, int offset, bool output = false)
+    {
+        return property && property->GetOffset_Internal() == offset && property->HasAnyPropertyFlags(U::CPF_Parm) &&
+            property->HasAnyPropertyFlags(U::CPF_OutParm) == output && !property->HasAnyPropertyFlags(U::CPF_ReturnParm);
+    }
+
+    std::optional<std::uint8_t> stock_barter_disposition(U::UObject* npc, U::AActor* pawn)
+    {
+        constexpr auto path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:IdentifyRelation");
+        auto* call = find<U::UFunction>(path);
+        auto* target = field<U::FObjectProperty>(call, STR("Enemy"));
+        auto* transgression = field<U::FBoolProperty>(call, STR("Transgression"));
+        auto* relationship = field<U::FByteProperty>(call, STR("Relationship"));
+        auto* visibility = field<U::FDoubleProperty>(call, STR("Visibility"));
+        if (!live(npc) || !live(pawn) || !call || call->GetOuterPrivate() != find<U::UClass>(stock_barter::npc_class) ||
+            call->GetNumParms() != 4 || call->GetParmsSize() != 0x18 || call->GetReturnProperty() ||
+            call->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !stock_barter_parameter(target, 0) ||
+            !target->GetPropertyClass().Get() || !pawn->IsA(target->GetPropertyClass().Get()) ||
+            !stock_barter_parameter(transgression, 8) || !stock_barter_parameter(relationship, 9, true) ||
+            !stock_barter_parameter(visibility, 0x10, true) || !stock_barter_enum(relationship, stock_barter_relations))
+            return {};
+        alignas(8) std::array<std::byte, 0x18> parameters{};
+        target->SetObjectPropertyValue(parameters.data(), pawn);
+        transgression->SetPropertyValueInContainer(parameters.data(), false);
+        npc->ProcessEvent(call, parameters.data());
+        const auto result = relationship->GetPropertyValueInContainer(parameters.data());
+        return result <= 6 ? std::optional{result} : std::nullopt;
+    }
+
+    std::optional<std::uint8_t> stock_barter_recognized_faction(U::UObject* npc, U::AActor* pawn)
+    {
+        auto* call = stock_merchant_method(pawn, STR("Identify_Faction"), 6, 0x20);
+        auto* asking = field<U::FByteProperty>(call, STR("MyFaction"));
+        auto* asker = field<U::FObjectProperty>(call, STR("WhoAsking"));
+        auto* transgression = field<U::FBoolProperty>(call, STR("Transgression"));
+        auto* recognized = field<U::FByteProperty>(call, STR("TargetFaction"));
+        auto* relation = field<U::FByteProperty>(call, STR("Relationship"));
+        auto* visibility = field<U::FDoubleProperty>(call, STR("Visibility"));
+        auto* faction = field<U::FByteProperty>(npc, STR("Faction"));
+        if (!stock_barter_enum(faction, stock_barter_factions) || !stock_barter_parameter(asking, 0) ||
+            !stock_barter_parameter(asker, 8) || !asker->GetPropertyClass().Get() || !npc->IsA(asker->GetPropertyClass().Get()) ||
+            !stock_barter_parameter(transgression, 0x10) || !stock_barter_parameter(recognized, 0x11, true) ||
+            !stock_barter_parameter(relation, 0x12, true) || !stock_barter_parameter(visibility, 0x18, true) ||
+            !stock_barter_enum(asking, stock_barter_factions) || !stock_barter_enum(recognized, stock_barter_factions) ||
+            !stock_barter_enum(relation, stock_barter_relations)) return {};
+        alignas(8) std::array<std::byte, 0x20> parameters{};
+        asking->SetPropertyValueInContainer(parameters.data(), faction->GetPropertyValueInContainer(npc));
+        asker->SetObjectPropertyValue(asker->ContainerPtrToValuePtr<void>(parameters.data()), npc);
+        transgression->SetPropertyValueInContainer(parameters.data(), false);
+        pawn->ProcessEvent(call, parameters.data());
+        const auto result = recognized->GetPropertyValueInContainer(parameters.data());
+        return recognized->GetEnum().Get()->GetNameByValue(result).IsNone() ? std::nullopt : std::optional{result};
+    }
+
+    struct ScopedBarterResponse
+    {
+        U::FWeakObjectPtr npc;
+        U::FMapProperty* property{};
+        U::FByteProperty *key{}, *value{};
+        U::FScriptMapLayout layout{};
+        std::optional<std::uint8_t> original;
+        std::uint8_t faction{};
+        bool changed{};
+
+        auto hash() const { return [this](const void* entry) { return key->GetValueTypeHash(entry); }; }
+        auto equal() const { return [this](const void* left, const void* right) { return key->Identical(left, right); }; }
+
+        bool stage(U::UObject* actor, std::uint8_t recognized)
+        {
+            property = field<U::FMapProperty>(actor, STR("FactionResponce_Override"));
+            key = property ? U::CastField<U::FByteProperty>(property->GetKeyProp()) : nullptr;
+            value = property ? U::CastField<U::FByteProperty>(property->GetValueProp()) : nullptr;
+            if (!stock_barter_enum(key, stock_barter_factions) || !stock_barter_enum(value, stock_barter_relations) ||
+                key->GetOffset_Internal() || !key->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash) ||
+                value->GetEnum().Get()->GetNameByValue(stock_barter_neutral).IsNone()) return false;
+            layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(), value->GetSize(), value->GetMinAlignment());
+            auto* map = property->ContainerPtrToValuePtr<U::FScriptMap>(actor);
+            if (value->GetOffset_Internal() != layout.ValueOffset || map->Num() < 0 || map->Num() > 16) return false;
+            npc = actor;
+            faction = recognized;
+            if (auto* current = map->FindValue(&faction, layout, hash(), equal()))
+            {
+                original = value->GetPropertyValue(current);
+                value->SetPropertyValue(current, stock_barter_neutral);
+            }
+            else
+            {
+                map->FindOrAdd(&faction, layout, hash(), equal(), [&](void* new_key, void* new_value) {
+                    key->InitializeValue(new_key);
+                    value->InitializeValue(new_value);
+                    key->SetPropertyValue(new_key, faction);
+                    value->SetPropertyValue(new_value, stock_barter_neutral);
+                });
+            }
+            changed = true;
+            const auto* stored = map->FindValue(&faction, layout, hash(), equal());
+            return stored && value->GetPropertyValue(stored) == stock_barter_neutral;
+        }
+
+        bool restore()
+        {
+            if (!changed) return true;
+            auto* actor = npc.Get();
+            if (!live(actor)) return false;
+            auto* map = property->ContainerPtrToValuePtr<U::FScriptMap>(actor);
+            auto* current = map->FindValue(&faction, layout, hash(), equal());
+            if (!current || value->GetPropertyValue(current) != stock_barter_neutral) return false;
+            if (original) value->SetPropertyValue(current, *original);
+            else
+            {
+                const auto index = map->FindPairIndex(&faction, layout, hash(), equal());
+                if (index == U::INDEX_NONE) return false;
+                map->RemoveAt(index, layout);
+            }
+            changed = false;
+            const auto* restored = map->FindValue(&faction, layout, hash(), equal());
+            return original ? restored && value->GetPropertyValue(restored) == *original : !restored;
+        }
+
+        ~ScopedBarterResponse() { restore(); }
+    };
+
+    void stock_barter_log_disposition(U::UObject* npc, U::AActor* pawn, U::UObject* instance,
+                                      bool hosting, std::optional<std::uint8_t> disposition)
+    {
+        auto* faction = field<U::FByteProperty>(npc, STR("Faction"));
+        auto* disguise = field<U::FByteProperty>(pawn, STR("Disguise"));
+        auto* query = stock_merchant_method(instance, STR("Find_PlayerReputation"), 4, 8);
+        auto* asking = field<U::FByteProperty>(query, STR("Faction"));
+        auto* points = field<U::FIntProperty>(query, STR("Points"));
+        if (!stock_barter_enum(faction, stock_barter_factions) || !stock_barter_enum(disguise, stock_barter_factions) ||
+            !stock_barter_enum(asking, stock_barter_factions) || !stock_barter_parameter(asking, 0) ||
+            !stock_barter_parameter(points, 4, true)) return;
+        const auto id = faction->GetPropertyValueInContainer(npc);
+        alignas(4) std::array<std::byte, 8> parameters{};
+        asking->SetPropertyValueInContainer(parameters.data(), id);
+        instance->ProcessEvent(query, parameters.data());
+        RC::Output::send<RC::LogLevel::Warning>(
+            STR("[SilverfishCoopNative] Stock barter fixture seat={} faction={} disguise={} reputation={} disposition={}\n"),
+            hosting ? STR("host") : STR("guest"), static_cast<unsigned>(id),
+            static_cast<unsigned>(disguise->GetPropertyValueInContainer(pawn)),
+            points->GetPropertyValueInContainer(parameters.data()), disposition ? static_cast<int>(*disposition) : -1);
     }
 
     U::UObject* stock_barter_screen(const Seat& seat, U::UObject* trader)
@@ -311,6 +467,7 @@ namespace
             std::size_t next{};
             if (!stock_merchant_approach(seat, remote, static_cast<U::AActor*>(trader), *point, false, next))
                 return "stock_npc_barter_approach_unavailable";
+            stock_barter_log_disposition(npc, remote, instance, true, stock_barter_disposition(npc, remote));
             const auto guid = stock_barter_seed(trader, item, items);
             if (!guid) return "stock_npc_barter_seed_item_unverified";
             const int before = wallet.amount(instance);
@@ -346,8 +503,21 @@ namespace
                 !player->GetPropertyClass().Get() || !pawn->IsA(player->GetPropertyClass().Get()) ||
                 !component || component->GetOffset_Internal() != 8 || !component->GetPropertyClass().Get() ||
                 !box->IsA(component->GetPropertyClass().Get())) return "stock_npc_barter_interact_schema_unqualified";
+            const auto disposition = stock_barter_disposition(npc, pawn);
+            stock_barter_log_disposition(npc, pawn, instance, false, disposition);
+            ScopedBarterResponse neutral;
+            if (disposition && *disposition > stock_barter_neutral)
+            {
+                // The actor is the exact guest replica of the private fixture NPC.
+                // An ordinary stock disposition override leaves both saves alone.
+                const auto recognized = stock_barter_recognized_faction(npc, pawn);
+                if (!recognized || !bool_field(npc, STR("HighSecurity"), false) || !neutral.stage(npc, *recognized) ||
+                    stock_barter_disposition(npc, pawn) != stock_barter_neutral)
+                    return "stock_npc_barter_neutral_fixture_disposition_unverified";
+            }
             struct { U::AActor* pawn; U::UObject* component; } args{pawn, box};
             trader->ProcessEvent(open, &args);
+            if (!neutral.restore()) return "stock_npc_barter_fixture_disposition_restore_failed";
             auto* created = stock_barter_screen(seat, trader);
             if (!created) return std::string{stock_barter_open_failure(seat, trader)};
             witness.screen = created;
