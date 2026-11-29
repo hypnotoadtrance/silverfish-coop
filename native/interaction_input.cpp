@@ -3441,7 +3441,7 @@ namespace silverfish::native_interaction_input
         return placed_wire_board(binding.world.Get(), board, press.component, binding) ? board : nullptr;
     }
 
-    std::optional<ResidentBoardMenu> resident_stock_board_menu(const session_observation::Snapshot& snapshot)
+    std::optional<ResidentActorMenu> resident_stock_board_menu(const session_observation::Snapshot& snapshot)
     {
         if (!available() || !snapshot.world || snapshot.pawns.empty() || !standing(snapshot.pawns.front().actor))
             return {};
@@ -3451,7 +3451,17 @@ namespace silverfish::native_interaction_input
         auto* field_is_board = field<Unreal::FBoolProperty>(menu, STR("BountyBoard"));
         auto* board = object_field(menu, STR("BountyBoard_Ref"));
         if (!field_is_board || !field_is_board->GetPropertyValueInContainer(menu) || !live(board)) return {};
-        return ResidentBoardMenu{menu, board};
+        return ResidentActorMenu{menu, board};
+    }
+
+    std::optional<ResidentActorMenu> resident_stock_shop_menu(const session_observation::Snapshot& snapshot)
+    {
+        if (!available() || !snapshot.world || snapshot.pawns.empty() || !standing(snapshot.pawns.front().actor)) return {};
+        auto* menu = top_menu_for(snapshot.controller);
+        if (!live(menu) || menu->GetWorld() != snapshot.world ||
+            menu->GetClassPrivate() != find<Unreal::UClass>(STR("/Game/Classes/GUI/New/ShopScreen.ShopScreen_C"))) return {};
+        auto* shop = object_field(menu, STR("Shop"));
+        return live(shop) ? std::optional{ResidentActorMenu{menu, shop}} : std::nullopt;
     }
 
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot)

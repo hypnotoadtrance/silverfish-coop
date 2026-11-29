@@ -16,6 +16,25 @@ BALL_AMMO = NINE_MM_BALL.item_path
 
 
 class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
+    def test_native_shop_screen_receipt_preserves_other_guest_observations(self):
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn = f"Player_FP_C {area}.Shop_Gunsmith_P:PersistentLevel.Player_FP_C_3"
+        nonce = "a" * 32
+        fields = (nonce, native_shop_view.RENDER_STOCK, "1", "2", area, actor, "500", "0")
+        reply = (
+            f"{native_shop_view.REPLY}\t1\t{nonce}\tconnected\t{area}\taccepted\tverified stock screen\n"
+            f"native-shop-view\tready\t1\t{area}\t{pawn}\t{actor}\t500\t0\t0\t0\t-\t-\tstock\n"
+            f"native-shop-view-request\t1\t{area}\t{pawn}\t{actor}\t0\t2\n"
+        )
+        current = {"state": "connected", "map": area, "native_resident_guest_status": True,
+                   "save_scope": "b" * 32, "pawns": {"local": {"name": pawn}}}
+        client = SimpleNamespace(last_game=current)
+        native_shop_view.adopt_menu_reply(client, native_shop_view.parse_resident_reply(reply, fields))
+        self.assertEqual(client.last_game["native_shop_view"]["wallet"], 500)
+        self.assertEqual({key: client.last_game[key] for key in current}, current)
+        with self.assertRaisesRegex(RuntimeError, "could not verify the screen"):
+            native_shop_view.parse_resident_reply(reply, (*fields[:3], "3", *fields[4:]))
+
     async def test_stock_catalog_uses_one_bounded_bridge_command(self):
         bridge = runtime.Bridge(Path("unused"), None)
         actor = MERCHANTS[GUNSMITH]

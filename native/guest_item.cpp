@@ -5258,16 +5258,26 @@ namespace
         void* left() { return remainder->ContainerPtrToValuePtr<void>(buffer.data()); }
     };
 
-    template <bool local>
-    int take_ammo(const Lua& lua)
+    bool ordinary_take_ammo_current(const Context& context, const silverfish::native_guest_item::InventoryBootstrapVisit& visit)
     {
-        const auto refuse = [&](std::string_view reason) { return result(lua, false, reason); };
-        Context context;
-        StackSplit selection;
-        const bool qualified = local ? read_local_stack_selection(lua, context, selection, true)
-            : resolve(lua, context, nullptr, nullptr, &selection, true).empty();
-        if (!qualified)
-            return refuse("native_inventory_take_ammo_refused_owner_or_selection");
+        if (!silverfish::native_guest_join::ordinary_visit_matches(context.world, visit.session, visit.visit, visit.map, visit.scope) ||
+            !live(context.pawn) || !live(context.save) || !live(context.controller) || !live(context.instance) || !live(context.connection))
+            return false;
+        auto* driver = object(context.world, STR("NetDriver"));
+        return live(driver) && object(driver, STR("World")) == context.world && object(driver, STR("ServerConnection")) == context.connection &&
+            object(context.connection, STR("Driver")) == driver &&
+            static_cast<Unreal::AActor*>(context.pawn)->GetWorld() == context.world &&
+            object(context.pawn, STR("Controller")) == context.controller && object(context.controller, STR("Pawn")) == context.pawn &&
+            object(context.pawn, STR("Save")) == context.save && object(context.world, STR("OwningGameInstance")) == context.instance &&
+            object(context.instance, STR("SaveSlot_Ref")) == context.save;
+    }
+
+    template <bool local>
+    silverfish::native_guest_item::TakeAmmoResult take_ammo_transaction(Context& context, StackSplit selection,
+        const silverfish::native_guest_item::InventoryBootstrapVisit* ordinary = nullptr,
+        std::string_view requested_weapon_class = {}, std::string_view requested_ammo_class = {})
+    {
+        const auto refuse = [](std::string_view reason) { return silverfish::native_guest_item::TakeAmmoResult{false, reason}; };
         if (!ready_pawn(context) || std::ranges::any_of(smg_holds, [&](const SmgHold& hold) {
                 return hold.fenced && hold.pawn.Get() == context.pawn;
             })) return refuse("native_inventory_take_ammo_refused_busy");
@@ -5285,6 +5295,9 @@ namespace
             inventory.ammo->GetPropertyValueInContainer(inventory.item) != selection.expected ||
             (bolt ? !stock_bolt_shape(defaults, *bolt) : !profile || !saved_magazine_round(*profile, weapon, inventory)))
             return refuse("native_inventory_take_ammo_refused_loaded_state");
+        auto weapon_class = RC::to_utf8_string(weapon->GetPathName());
+        if (!requested_weapon_class.empty() && weapon_class != requested_weapon_class)
+            return refuse("native_inventory_take_ammo_refused_weapon_class");
 
         context.weapon = weapon;
         const bool stored = inventory.equipment_index >= 0;
@@ -5336,9 +5349,9 @@ namespace
             return static_cast<void*>(loadout.GetRawPtr(inventory.equipment_index));
         };
         const auto scope_unchanged = [&] {
-            if (!inventory_current<local>(context)) return false;
-            if constexpr (local) return true;
-            return property->Identical(host_before.get(), host_array) && flags->Identical(flags_before.get(), host_flags);
+            if constexpr (local) return ordinary ? ordinary_take_ammo_current(context, *ordinary) : local_inventory_current(context);
+            return ownership_current(context) && property->Identical(host_before.get(), host_array) &&
+                flags->Identical(flags_before.get(), host_flags);
         };
 
         const auto did_split = split.run(context.pawn, inventory.item, 1);
@@ -5362,6 +5375,9 @@ namespace
             || inventory.ammo->GetPropertyValueInContainer(unloaded) != 0 || !std::isfinite(empty_weight) || empty_weight < 0
             || !stock_ammo.totals_match(extracted, selection.expected))
             return refuse("native_inventory_take_ammo_refused_stock_result");
+        auto ammo_path = RC::to_utf8_string(ammo_class->GetPathName());
+        if (!requested_ammo_class.empty() && ammo_path != requested_ammo_class)
+            return refuse("native_inventory_take_ammo_refused_ammo_class");
         inventory.type->CopyCompleteValue(expected_weapon.get(), inventory.item);
         inventory.ammo->SetPropertyValueInContainer(expected_weapon.get(), 0);
         weight->SetPropertyValueInContainer(expected_weapon.get(), empty_weight);
@@ -5373,6 +5389,10 @@ namespace
         Inventory collision;
         if (!locate(distinct, collision).empty() || collision.item)
             return refuse("native_inventory_take_ammo_refused_guid_collision");
+        const auto& guid = selection.created;
+        silverfish::native_guest_item::TakeAmmoResult receipt{true, "unloaded", selection.expected, 0, selection.expected,
+            inventory.equipment_index, std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]),
+            std::move(ammo_path), std::move(weapon_class)};
 
         Unreal::FScriptArrayHelper staged(property, proposed.get());
         const auto inserted = staged.AddValue();
@@ -5409,15 +5429,27 @@ namespace
             (held && (held_actor.Get() != held || object(context.pawn, STR("EquipedItem")) != held ||
                        rounds->GetPropertyValueInContainer(held) != 0 || held_weight->GetPropertyValueInContainer(held) != empty_weight)))
             return refuse("mutation_unverified_native_inventory_take_ammo_commit");
-        proof(lua, true, "unloaded", selection.expected, 0);
-        lua.set_integer(selection.expected);
-        lua.set_string(RC::to_utf8_string(ammo_class->GetPathName()));
-        lua.set_string(RC::to_utf8_string(weapon->GetPathName()));
+        return receipt;
+    }
+
+    template <bool local>
+    int take_ammo(const Lua& lua)
+    {
+        Context context;
+        StackSplit selection;
+        const bool qualified = local ? read_local_stack_selection(lua, context, selection, true)
+            : resolve(lua, context, nullptr, nullptr, &selection, true).empty();
+        if (!qualified) return result(lua, false, "native_inventory_take_ammo_refused_owner_or_selection");
+        const auto receipt = take_ammo_transaction<local>(context, selection);
+        if (!receipt.accepted) return result(lua, false, receipt.status);
+        proof(lua, true, receipt.status, receipt.before, receipt.remaining);
+        lua.set_integer(receipt.taken);
+        lua.set_string(receipt.ammo_class);
+        lua.set_string(receipt.weapon_class);
         if constexpr (local)
         {
-            const auto& guid = selection.created;
-            lua.set_string(std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]));
-            lua.set_integer(inventory.equipment_index);
+            lua.set_string(receipt.created_guid);
+            lua.set_integer(receipt.equipment_index);
             return 9;
         }
         return 7;
@@ -6710,6 +6742,35 @@ bool silverfish::native_guest_item::take_ammo_supported(Unreal::UObject* item_cl
     auto* weapon = Unreal::Cast<Unreal::UClass>(item_class);
     if (const auto* profile = stock_magazine(weapon)) return profile->ammo && rounds <= profile->capacity;
     return stock_bolt(weapon) && rounds <= bolt_magazine;
+}
+
+silverfish::native_guest_item::TakeAmmoResult silverfish::native_guest_item::take_ammo_ordinary(
+    Unreal::UWorld* world, const InventoryBootstrapVisit& visit, Unreal::UObject* pawn, Unreal::UObject* save,
+    std::string_view source, int expected)
+{
+    constexpr std::string_view invalid = "native_inventory_take_ammo_refused_owner_or_selection";
+    Context context;
+    if (!Unreal::IsInGameThreadRaw() || expected < 1 || !parse_guid(source, context.guid) ||
+        !native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope) ||
+        !bind_hydrated_inventory_owner(context, pawn, save) || context.world != world ||
+        RC::to_utf8_string(pawn->GetFullName()) != visit.pawn || !ordinary_take_ammo_current(context, visit))
+        return {false, invalid};
+    return take_ammo_transaction<true>(context, StackSplit{{}, expected, expected}, &visit);
+}
+
+silverfish::native_guest_item::TakeAmmoResult silverfish::native_guest_item::take_ammo_detached(
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view source, std::string_view created_guid,
+    int expected, std::string_view expected_weapon, std::string_view expected_ammo)
+{
+    constexpr std::string_view invalid = "native_inventory_take_ammo_refused_owner_or_selection";
+    Context context;
+    StackSplit selection{{}, expected, expected};
+    if (!Unreal::IsInGameThreadRaw() || expected < 1 || !parse_guid(source, context.guid) ||
+        !parse_guid(created_guid, selection.created) || selection.created == context.guid ||
+        (!expected_weapon.empty() && !content_paths::item_class(expected_weapon, 512)) ||
+        (!expected_ammo.empty() && !content_paths::item_class(expected_ammo, 512)) ||
+        !bind_detached_owner(context, pawn, save).empty()) return {false, invalid};
+    return take_ammo_transaction<false>(context, selection, nullptr, expected_weapon, expected_ammo);
 }
 
 std::optional<int> silverfish::native_guest_item::quick_drop_ammo(Unreal::UObject* pawn, Unreal::UObject* save,

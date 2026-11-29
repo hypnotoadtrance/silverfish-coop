@@ -8,7 +8,7 @@ import re
 import uuid
 
 from tools.silverfish import (
-    native_board_contract, native_host_save, native_resident_combat, native_resident_consumable,
+    native_board_contract, native_host_save, native_inventory, native_resident_combat, native_resident_consumable,
     native_stock_switch, native_storm_ambience,
     native_weather_view, runtime, steam_cloud,
 )
@@ -36,6 +36,7 @@ STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
 STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
 STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
 STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
+STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
@@ -919,6 +920,101 @@ async def prove_host_cooked_meal(shared, fixture, host, identity, pawn, checkpoi
     })
 
 
+def merchant_sample(raw, *, host=False):
+    tag, *fields = raw.decode("ascii").split("\t")
+    keys = ("rifles", "rounds", "reserve", "buyback", "buyback_rounds", "cash", "host_rifles") if host else (
+        "menu", "cash", "offers", "rifles", "rounds", "reserve")
+    assert tag == ("stock-shop-host" if host else "stock-shop-ready"), raw
+    return dict(zip(keys, map(int, fields), strict=True))
+
+
+async def merchant_guest_screen(fixture, client, guid):
+    async with asyncio.timeout(10):
+        while (row := await fixture.action(59, guid)) == b"stock_shop_fixture_waiting_for_exact_screen":
+            problem = next((event for event in reversed(worker_events(client.control))
+                            if event.get("event") == "native_shop_view_rejected"), None)
+            assert problem is None, problem
+            await asyncio.sleep(.1)
+    return merchant_sample(row)
+
+
+async def prove_guest_merchant(shared, fixture, client, identity):
+    assert client.shop_view is not None, "The host did not advertise the native stock merchant view"
+    seed = await message(shared / "b-stock-merchant-staged.json", lambda row: quick_slot_match(identity, row), timeout=14)
+    guid = seed["guid"]
+    assert await client.guest_inventory_bootstrap.refresh(client), "The seeded stock inventory did not arrive"
+    retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_guest_input_not_ready",
+             b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
+    async with asyncio.timeout(8):
+        while (pressed := await fixture.action(58)) in retry:
+            await asyncio.sleep(.1)
+    assert pressed == b"stock-shop-interact-pressed", pressed
+    before = await merchant_guest_screen(fixture, client, guid)
+    assert (before["rifles"], before["rounds"]) == (1, 4) and before["offers"] > 0, before
+    first_event = len(worker_events(client.control))
+
+    def outcome(name):
+        rows = worker_events(client.control)[first_event:]
+        failure = next((row for row in rows if row.get("event") in ("native_shop_view_rejected",
+                       "native_shop_view_unload_refused", "native_shop_view_trade_refused")), None)
+        assert failure is None, failure
+        return next((row for row in rows if row.get("event") == name), None)
+
+    press = await fixture.action(60, guid)
+    assert press == f"stock-shop-take-ammo-pressed\t{guid}".encode("ascii"), press
+    take = await wait_for(lambda: outcome("native_shop_view_unloaded"), "the stock merchant Take Ammo receipt", timeout=12)
+    emptied = await merchant_guest_screen(fixture, client, guid)
+    assert (emptied["menu"], emptied["rifles"], emptied["rounds"], emptied["reserve"]) == (
+        before["menu"], 1, 0, before["reserve"] + 4), emptied
+    unload = take[native_inventory.TAKE_AMMO_KEY]
+    assert unload["source_guid"] == guid and unload["remaining"] == 0, unload
+    runtime.write_json(shared / "a-stock-merchant-unloaded.json", {**identity, "guid": guid, "ammo": unload["new_guid"]})
+    await message(shared / "b-stock-merchant-unloaded.json", lambda row: quick_slot_match(identity, row), timeout=10)
+
+    press = await fixture.action(61, guid)
+    assert press == f"stock-shop-sell-pressed\t{guid}".encode("ascii"), press
+    sale = await wait_for(lambda: outcome("native_shop_view_sold"), "the same empty rifle sale", timeout=12)
+    vendor = sale["native_finite_sale"]
+    price = vendor["wallet_after"] - vendor["wallet_before"]
+    assert price > 0 and vendor["offers"][0]["guid"] == guid and vendor["offers"][0]["ammo"] == 0, vendor
+    sold = await merchant_guest_screen(fixture, client, guid)
+    assert (sold["menu"], sold["rifles"], sold["reserve"], sold["cash"]) == (
+        before["menu"], 0, before["reserve"] + 4, before["cash"] + price), sold
+    assert await fixture.action(63) == b"stock-shop-closed"
+    runtime.write_json(shared / "a-stock-merchant-proof.json", {
+        **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied, "sold": sold, "price": price,
+    })
+
+
+async def prove_host_merchant(shared, fixture, host, identity, character, pawn, checkpoint, engine):
+    revision = checkpoint(engine)["revision"]
+    staged = await fixture.action(57, pawn)
+    assert staged.startswith(b"stock-shop-positioned\t"), staged
+    _, guid, *_ = staged.decode("ascii").split("\t")
+    before = merchant_sample(await fixture.action(62, guid), host=True)
+    assert (before["rifles"], before["rounds"], before["buyback"], before["host_rifles"]) == (1, 4, 0, 0), before
+    runtime.write_json(shared / "b-stock-merchant-staged.json", {**identity, "guid": guid})
+    unload = await message(shared / "a-stock-merchant-unloaded.json", lambda row: quick_slot_match(identity, row), timeout=25)
+    emptied = merchant_sample(await fixture.action(62, guid), host=True)
+    assert (emptied["rifles"], emptied["rounds"], emptied["reserve"], emptied["cash"], emptied["buyback"]) == (
+        1, 0, before["reserve"] + 4, before["cash"], 0), emptied
+    body = await engine.bridge.capture_guest_inventory(
+        host.control.generation, identity["visit"], OBSERVATORY, character, pawn)
+    assert any(row.split(b"\t", 4)[3].decode("ascii") == unload["ammo"]
+               for row in body.splitlines() if row.startswith(b"item\tbackpack\t")), unload
+    runtime.write_json(shared / "b-stock-merchant-unloaded.json", {**identity, "guid": guid})
+
+    guest = await message(shared / "a-stock-merchant-proof.json", lambda row: quick_slot_match(identity, row), timeout=22)
+    sold = merchant_sample(await fixture.action(62, guid), host=True)
+    assert (sold["rifles"], sold["reserve"], sold["buyback"], sold["buyback_rounds"], sold["cash"], sold["host_rifles"]) == (
+        0, before["reserve"] + 4, 1, 0, before["cash"] + guest["price"], 0), sold
+    assert checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-merchant-proof.json", {
+        **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied,
+        "sold": sold, "checkpoint_unchanged": True,
+    })
+
+
 async def open_stock_board(fixture, client, identity, *, after=0):
     retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_guest_input_not_ready",
              b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
@@ -1057,6 +1153,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_cooked_meal(shared, fixture, client, identity),
                            name="cooked-meal", area=OBSERVATORY)
+    if os.environ.get(STOCK_MERCHANT_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_merchant(shared, fixture, client, identity),
+                           name="merchant", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -1167,6 +1268,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_cooked_meal(shared, fixture, host, guest, pawn,
                                                                       checkpoint, engine),
                            name="cooked-meal", area=OBSERVATORY)
+    if os.environ.get(STOCK_MERCHANT_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_merchant(shared, fixture, host, guest, character, pawn,
+                                                                   checkpoint, engine),
+                           name="merchant", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 

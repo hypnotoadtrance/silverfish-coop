@@ -26,6 +26,8 @@ MERGE = "native-inventory-merge"
 MERGE_KEY = "native_inventory_merge"
 MERGE_CAPABILITY = "native_inventory_merge_capability"
 TAKE_AMMO = "native-inventory-take-ammo"
+TAKE_AMMO_LOCAL = "native-resident-take-ammo-local"
+TAKE_AMMO_LOCAL_REPLY = "native-resident-take-ammo-reply"
 TAKE_AMMO_KEY = "native_inventory_take_ammo"
 TAKE_AMMO_CAPABILITY = "native_inventory_take_ammo_capability"
 TAKE_AMMO_PREVIEW_CAPABILITY = "native_inventory_take_ammo_preview_capability"
@@ -156,8 +158,36 @@ async def retain_guest_save(host, bridge, character: str, pawn: str, *, timeout=
     return True
 
 
+def parse_local_take_ammo(raw, fields):
+    rows = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 4096 else []
+    if (len(fields) != 9 or not rows or len(rows[0]) != 9
+            or tuple(rows[0][:7]) != (TAKE_AMMO_LOCAL_REPLY, "1", fields[0], "connected", fields[4], fields[6], fields[7])):
+        raise RuntimeError("The local Take Ammo receipt did not match its exact visit and item")
+    if rows[0][7] != "accepted":
+        raise RuntimeError(rows[0][8] or "The local Take Ammo action was refused")
+    if len(rows) != 2 or len(rows[1]) != 10:
+        raise RuntimeError("The local Take Ammo receipt omitted its typed result")
+    command, area, pawn, source, created, ammo, before, remaining, taken, weapon = rows[1]
+    if ((command, area, pawn, source, before, remaining, taken) != (
+            TAKE_AMMO, fields[4], fields[6], fields[7], fields[8], "0", fields[8])
+            or not valid_guid(created) or created == source or not valid_take_ammo_result(weapon, ammo, int(before))):
+        raise RuntimeError("The local Take Ammo receipt did not verify both inventory rows")
+    return {"new_guid": created, "class_path": ammo, "weapon_class": weapon}
+
+
 async def split_stack(host, bridge, character: str, target, operation: str, *, unload=False, merge=False) -> dict:
     preview_guid = None
+    resident = unload and getattr(host, "resident_native_host", False) is True
+    native_classes = ()
+    if resident:
+        pieces = target.split("|") if isinstance(target, str) else []
+        visit, separator, guid = pieces[0].partition("@") if pieces else ("", "", "")
+        if (len(pieces) != 5 or not separator or visit != host.zone_epoch
+                or not (selected := take_ammo_target(f"{guid}|{pieces[1]}")) or not valid_guid(pieces[2])
+                or pieces[2] == guid or not valid_take_ammo_result(pieces[3], pieces[4], selected[1])):
+            raise party.RuleError("native_inventory_take_ammo_refused_visit_or_report")
+        preview_guid = pieces[2]
+        native_classes = tuple(pieces[3:])
     if merge:
         action, key, capability = MERGE, MERGE_KEY, MERGE_CAPABILITY
         selection = None
@@ -170,7 +200,7 @@ async def split_stack(host, bridge, character: str, target, operation: str, *, u
         action, key, capability = ((TAKE_AMMO, TAKE_AMMO_KEY, TAKE_AMMO_CAPABILITY) if unload
                                    else (SPLIT, SPLIT_KEY, SPLIT_CAPABILITY))
         parse_target = take_ammo_target if unload else split_target
-        selection = parse_target(target)
+        selection = selected if resident else parse_target(target)
         if not selection and isinstance(target, str):
             base, _, created = target.rpartition("|")
             if valid_guid(created) and (parsed := parse_target(base)) and created != parsed[0]:
@@ -201,8 +231,11 @@ async def split_stack(host, bridge, character: str, target, operation: str, *, u
     if created is None:
         campaign = host.store.status()["campaign_id"]
         created = uuid.uuid5(uuid.NAMESPACE_OID, f"{action}:{campaign}:{character}:{operation}").hex.upper()
-    amounts = (str(expected),) if unload else (str(take), str(expected))
+    amounts = (character, *native_classes, str(expected)) if resident else (
+        (str(expected),) if unload else (str(take), str(expected)))
     deferred = await retain_guest_save(host, bridge, character, pawn)
+    if resident and (not deferred or host.zone_epoch != visit):
+        raise party.RuleError("native_inventory_take_ammo_refused_guest_retention")
     host.native_checkpoint_unsafe = True
     try:
         try:

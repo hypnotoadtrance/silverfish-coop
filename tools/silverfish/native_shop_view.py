@@ -9,12 +9,17 @@ import uuid
 
 from . import native_inventory
 from .content_paths import item_class_name
-from .native_finite_shop import CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, merchant_in_map, valid_stock_revision
+from .native_finite_shop import CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, merchant_in_map, stock_merchant, valid_stock_revision
 from .native_gold import valid_guid
 
 
 MAX_OFFERS = 128
 RENDER_STOCK = "native-shop-view-render-stock"
+REFRESH_STOCK = "native-shop-view-refresh-stock"
+UNAVAILABLE = "native-shop-view-unavailable"
+FINISH_UNLOAD = "native-shop-view-finish-unload"
+COMPACT_ACTIONS = (RENDER_STOCK, REFRESH_STOCK, UNAVAILABLE, FINISH_UNLOAD)
+REPLY = "native-shop-view-reply"
 CATALOG_BODY_MAX_BYTES = 90_000
 CATALOG_HEADER_MAX_BYTES = 1_024
 STOCK_RECHECK_INTERVAL = 4
@@ -50,6 +55,68 @@ def valid_fixture(target):
 def decimal(value, maximum):
     return (int(value) if isinstance(value, str) and value.isascii() and value.isdigit()
             and len(value) <= 10 and int(value) <= maximum else None)
+
+
+def parse_stock_row(row):
+    state, sequence, area, pawn, actor, wallet, total, visible, selection, guid, price = row[1:12]
+    unloading = state == "unloading"
+    view = dict(state=state, sequence=int(sequence), map=area, pawn=pawn, actor=actor,
+                wallet=None if wallet == "-" else int(wallet), total=int(total), visible=int(visible),
+                selection=int(selection), guid=None if guid == "-" else guid,
+                price=None if unloading or price == "-" else int(price))
+    if unloading:
+        selected = native_inventory.take_ammo_target(f"{guid}|{price}")
+        if selected is None:
+            raise ValueError("Invalid merchant backpack Take Ammo status")
+        view["rounds"] = selected[1]
+    if len(row) == 13:
+        if row[12] not in {"stock", "list"}:
+            raise ValueError("Invalid merchant screen type")
+        view["stock"] = row[12] == "stock"
+    return view
+
+
+def parse_request_row(row):
+    _, sequence, area, pawn, actor, pending, rendered = row
+    return dict(sequence=int(sequence), map=area, pawn=pawn, actor=actor,
+                pending_event=int(pending), render_event=int(rendered))
+
+
+def parse_resident_reply(raw, fields):
+    rows = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 4096 else []
+    if not rows or len(rows[0]) != 7 or rows[0][:4] != [REPLY, "1", fields[0], "connected"]:
+        raise RuntimeError("The native shop UI receipt did not match the command")
+    _, _, _, _, area, accepted, message = rows[0]
+    if accepted != "accepted":
+        raise RuntimeError(message or "The native shop UI command failed")
+    expected_area = fields[3] if fields[1] == REFRESH_STOCK else fields[4]
+    response = {REPLY: True, "map": area, "ack": {"message": message}}
+    if expected_area != area:
+        raise RuntimeError("The native shop UI receipt belonged to another map")
+    if fields[1] == UNAVAILABLE and len(rows) == 1:
+        return response
+    if len(rows) != 3 or len(rows[1]) != 13 or rows[1][0] != "native-shop-view" or (
+            len(rows[2]) != 7 or rows[2][0] != "native-shop-view-request"):
+        raise RuntimeError("The native shop UI receipt omitted the current stock screen")
+    try:
+        view, pending = parse_stock_row(rows[1]), parse_request_row(rows[2])
+        identity = (int(fields[2]), area, view["pawn"], view["actor"])
+        if (any(tuple(row.get(key) for key in ("sequence", "map", "pawn", "actor")) != identity for row in (view, pending))
+                or not stock_merchant(area, view["actor"]) or not view.get("stock")
+                or fields[1] == RENDER_STOCK and (view["actor"], pending["render_event"]) != (fields[5], int(fields[3]))):
+            raise ValueError("Stock shop UI scope mismatch")
+    except ValueError as error:
+        raise RuntimeError("The native shop UI receipt could not verify the screen") from error
+    return {**response, "native_shop_view": view, "native_shop_view_request": pending}
+
+
+def adopt_menu_reply(client, snapshot):
+    if snapshot.get(REPLY):
+        if client.last_game.get("map") == snapshot["map"]:
+            client.last_game = {**client.last_game, **{name: snapshot[name]
+                                for name in ("native_shop_view", "native_shop_view_request") if name in snapshot}}
+    else:
+        client.last_game = snapshot
 
 
 class ShopView:
@@ -109,9 +176,9 @@ class ShopView:
             if now >= self.refresh_after:
                 self.refresh_after = now + .75
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    snapshot = await client.bridge.command("native-shop-view-refresh-stock",
+                    snapshot = await client.bridge.command(REFRESH_STOCK,
                                                            str(game["sequence"]), game["map"], timeout=2)
-                    client.last_game = snapshot
+                    adopt_menu_reply(client, snapshot)
                     if snapshot.get("ack", {}).get("message") == "stock shop refresh queued":
                         self.stock_refresh_needed = False
         elif not revision_available and self.stock_poll is None and now >= self.stock_poll_after:
@@ -143,7 +210,8 @@ class ShopView:
             return
         game = client.last_game
         view = game.get("native_shop_view", {})
-        if (area != game.get("map") or not merchant_in_map(area, actor)
+        resident = game.get("native_resident_guest_status") is True
+        if (area != game.get("map") or not (stock_merchant if resident else merchant_in_map)(area, actor)
                 or not view.get("stock") or pawn != game.get("pawns", {}).get("local", {}).get("name")
                 or tuple(view.get(key) for key in ("sequence", "map", "pawn", "actor", "state"))
                 != (sequence, area, pawn, actor, WAITING[kind])):
@@ -162,13 +230,15 @@ class ShopView:
                 return
             if kind in {"buy", "sell"}:
                 try:
-                    options = {"merchant": actor} if actor == CASTAWAY_ACTOR else {}
+                    options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
                     result = await client.gameplay_action(f"native-finite-shop-{kind}", operation, f"{guid}@{price}", **options)
                 except ValueError as error:
                     if str(error) not in _REFRESH_AFTER_REFUSAL:
                         raise
                     client.control.event("native_shop_view_trade_refused", operation_id=operation, reason=str(error))
                 else:
+                    if resident and not await client.guest_inventory_bootstrap.refresh(client):
+                        raise RuntimeError("The stock shop transfer could not refresh the private backpack")
                     client.control.event("native_shop_view_sold" if kind == "sell" else "native_shop_view_purchased",
                                          operation_id=operation, **result)
             await self._render(client, scope, operation, event)
@@ -176,7 +246,7 @@ class ShopView:
             self.rendered = None
             client.control.event("native_shop_view_rejected", operation_id=operation, reason=str(error))
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                await client.bridge.command("native-shop-view-unavailable", str(sequence), str(event), area, timeout=2)
+                await client.bridge.command(UNAVAILABLE, str(sequence), str(event), area, timeout=2)
 
     def _validate_selection(self, kind, scope, guid, raw, view):
         if kind == "open":
@@ -204,6 +274,20 @@ class ShopView:
         session, visit, sequence, area, pawn, actor = scope
         expected_scope = (session, visit, area, pawn)
         target = f"{guid}|{rounds}"
+        resident = client.last_game.get("native_resident_guest_status") is True
+        if resident:
+            private_save = client.last_game.get("save_scope")
+            if not private_save or client.stock_interaction_scope() != expected_scope:
+                raise ValueError("The merchant Take Ammo action belongs to another visit")
+            local = await client.bridge.command(native_inventory.TAKE_AMMO_LOCAL, session, visit, area, private_save,
+                                                pawn, guid, str(rounds), timeout=3)
+            if client.stock_interaction_scope() != expected_scope:
+                raise ValueError("The merchant Take Ammo action belongs to another visit")
+            target = f"{visit}@{target}|{local['new_guid']}|{local['weapon_class']}|{local['class_path']}"
+            try:
+                await self._finish_unload(client, scope, event, local["new_guid"])
+            except (OSError, RuntimeError, ValueError) as error:
+                client.control.event("native_shop_view_unload_display_unverified", operation_id=operation, reason=str(error))
         try:
             try:
                 result = await client.gameplay_action(native_inventory.TAKE_AMMO, operation, target)
@@ -220,25 +304,37 @@ class ShopView:
                     or tuple(proof.get(key) for key in ("state", "owner", "map", "source_guid", "quantity_before", "split", "remaining"))
                     != ("unloaded", client.invite["character_id"], area, guid, rounds, rounds, 0)
                     or not valid_guid(ammo := proof.get("new_guid")) or ammo == guid
-                    or not native_inventory.valid_take_ammo_result(proof.get("weapon_class"), proof.get("class_path"), rounds)):
+                    or not native_inventory.valid_take_ammo_result(proof.get("weapon_class"), proof.get("class_path"), rounds)
+                    or resident and any(proof.get(key) != value for key, value in local.items())):
                 raise RuntimeError("The host did not verify Take Ammo in the guest backpack")
         if client.stock_interaction_scope() != expected_scope:
             raise ValueError("The merchant Take Ammo action belongs to another visit")
+        if resident:
+            if result is None and not await client.guest_inventory_bootstrap.refresh(client):
+                raise RuntimeError("The stock Take Ammo result could not reconcile the private backpack")
+            if result is not None:
+                client.control.event("native_shop_view_unloaded", operation_id=operation, **result)
+            return
         await client.guest_ui.refresh(client)
         if client.stock_interaction_scope() != expected_scope:
             raise ValueError("The merchant Take Ammo action belongs to another visit")
-        snapshot = await client.bridge.command("native-shop-view-finish-unload", str(sequence), str(event), area, ammo, timeout=3)
+        await self._finish_unload(client, scope, event, ammo)
+        if result is not None:
+            client.control.event("native_shop_view_unloaded", operation_id=operation, **result)
+
+    async def _finish_unload(self, client, scope, event, ammo):
+        _, _, sequence, area, pawn, actor = scope
+        snapshot = await client.bridge.command(FINISH_UNLOAD, str(sequence), str(event), area, ammo, timeout=3)
         row = snapshot.get("native_shop_view", {})
         if tuple(row.get(key) for key in ("sequence", "map", "pawn", "actor", "state", "stock")) != (
                 sequence, area, pawn, actor, "ready", True):
             raise RuntimeError("The merchant backpack could not verify Take Ammo")
-        client.last_game = snapshot
-        if result is not None:
-            client.control.event("native_shop_view_unloaded", operation_id=operation, **result)
+        adopt_menu_reply(client, snapshot)
 
     async def _listing(self, client, scope, operation):
         _, _, _, area, _, actor = scope
-        options = {"merchant": actor} if actor == CASTAWAY_ACTOR else {}
+        resident = getattr(client, "last_game", {}).get("native_resident_guest_status") is True
+        options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
         response = await client.gameplay_action("native-finite-shop-list", operation, None, **options)
         listing = response["native_finite_shop"]
         total, wallet, offers = listing["count"], listing["wallet_after"], listing["offers"]
@@ -274,7 +370,8 @@ class ShopView:
             quotes[guid] = price
             fields = f"{guid}\t{path}\t{source}\t{price}\t{value}\t{ammo}\t{weight}\t{int(protected)}"
             lines.append((fields if markup is None else f"{fields}\t{markup!r}") + "\n")
-        await client.guest_ui.refresh(client)
+        if client.last_game.get("native_resident_guest_status") is not True:
+            await client.guest_ui.refresh(client)
         if (client.host_session, client.zone_epoch) != (expected_host, expected_visit):
             raise ValueError("The merchant catalog belongs to another visit")
         snapshot = await client.bridge.command(RENDER_STOCK, str(sequence), str(event), area, actor,
@@ -291,6 +388,6 @@ class ShopView:
         self.stock_poll_after = now + STOCK_RECHECK_INTERVAL
         self.stock_catalog = (scope, wallet, offers)
         self.stock_revision = revision
-        client.last_game = snapshot
+        adopt_menu_reply(client, snapshot)
         client.control.event("native_shop_view_rendered", operation_id=operation, sequence=sequence,
                              total=len(offers), offset=0, stock=True)

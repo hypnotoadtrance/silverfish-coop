@@ -2511,7 +2511,8 @@ class Host:
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_guest_consumable.COOKED_MEAL,
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
-            native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin",
+            native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
+            native_inventory.TAKE_AMMO,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if self.resident_native_host and action in ("native-quest-start", "native-quest-turnin"):
@@ -2546,7 +2547,8 @@ class Host:
             return handler(guest_id, request["target"])
         if action in GUEST_NATIVE_ACTIONS and (set(request) == {"action", "operation_id", "target"}
                 or action in native_finite_shop.ACTIONS and set(request) == {"action", "operation_id", "target", "merchant"}
-                and request["merchant"] == native_finite_shop.CASTAWAY_ACTOR):
+                and (request["merchant"] == native_finite_shop.CASTAWAY_ACTOR or self.resident_native_host
+                     and native_finite_shop.stock_merchant(self.last_game.get("map"), request["merchant"]))):
             return self.enqueue_native_request(guest_id, request)
         if action not in ("interact", "buy", "keep") or set(request) - {"action", "operation_id", "target", "retained"}:
             return {"ok": False, "error": "action_unavailable"}
@@ -3134,7 +3136,8 @@ class Host:
     def guest_features(self) -> dict:
         if self.resident_native_host:
             return {"native_zones": self.native_zones, "expanded_zones": self.expanded_zones,
-                    "native_loot_input": self.native_loot_input, "native_wire_board": self.wire_board_enabled}
+                    "native_loot_input": self.native_loot_input, "native_wire_board": self.wire_board_enabled,
+                    "native_shop_view": self.native_shop_view}
         return {
             "native_zones": self.native_zones, "native_zone_walls": self.native_zone_walls,
             "native_guest_controls": self.native_guest_controls,
@@ -7295,6 +7298,8 @@ class Client:
                     if self.stock_interaction_scope() == visit:
                         self.next_resident_weather_projection = time.monotonic() + 0.5
                         self.control.event("native_weather_projection_deferred", reason=str(error))
+            return
+
         if (now >= self.next_projection and not self.needs_travel and not self.server_transitioning
                 and self.last_game.get("state") == "connected"):
             try:
@@ -7337,11 +7342,10 @@ class Client:
                         self.zone_epoch, self.host_session)
                     self.last_game = await native_player_avatar.project(
                         self.bridge, self.last_game, self.gameplay.get(native_player_avatar.KEY), self.zone_epoch)
-                    if not resident:
-                        self.last_game = await native_stock_door.project(
-                            self.bridge, self.last_game, self.gameplay.get(native_stock_door.KEY), self.zone_epoch)
-                        self.last_game = await native_stock_switch.project(
-                            self.bridge, self.last_game, self.gameplay.get(native_stock_switch.KEY), self.zone_epoch)
+                    self.last_game = await native_stock_door.project(
+                        self.bridge, self.last_game, self.gameplay.get(native_stock_door.KEY), self.zone_epoch)
+                    self.last_game = await native_stock_switch.project(
+                        self.bridge, self.last_game, self.gameplay.get(native_stock_switch.KEY), self.zone_epoch)
                     self.last_game = await native_stock_enemy_drops.project_broker_cue(
                         self.bridge, self.last_game, self.gameplay.get(native_stock_enemy_drops.BROKER_CUE), self.zone_epoch)
                     await native_inventory_death.project_bags(self, self.bridge, self.invite["character_id"],
@@ -7367,8 +7371,7 @@ class Client:
                             self.bridge, self.last_game, self.gameplay.get(native_loot.STOCK_ALARMS))
                         self.last_game = await native_loot.project_power_boxes(
                             self.bridge, self.last_game, self.gameplay.get(native_loot.POWER_BOX_STATES))
-                if not resident:
-                    await self.project_weather(self.gameplay.get("host_world", {}))
+                await self.project_weather(self.gameplay.get("host_world", {}))
                 if self.guest_clock:
                     await self.guest_clock.sync(self)
             except (OSError, RuntimeError) as error:
@@ -8665,7 +8668,7 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
 def unified_host_options(work: Path) -> dict:
     """Select qualified features for a campaign opened from the in-game title."""
     if private_native_stage(work):
-        return MENU_HOST_OPTIONS | dict(expanded_zones=False, native_shop_view=False, guest_regen=False,
+        return MENU_HOST_OPTIONS | dict(expanded_zones=False, native_shop_view=True, guest_regen=False,
                                         guest_sickness=False, guest_mre=False, guest_held_fire=False)
     return MENU_HOST_OPTIONS | {
         "native_shop_view": staged_script(work, "native_shop_view.lua"),

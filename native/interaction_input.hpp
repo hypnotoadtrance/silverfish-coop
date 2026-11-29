@@ -30,13 +30,14 @@ namespace silverfish::native_interaction_input
     std::optional<ResidentPress> peek_resident_interaction();
     bool consume_resident_interaction(std::uint64_t sequence);
     void clear_resident_interaction();
-    struct ResidentBoardMenu
+    struct ResidentActorMenu
     {
         RC::Unreal::UObject* menu{};
-        RC::Unreal::UObject* board{};
+        RC::Unreal::UObject* actor{};
     };
     RC::Unreal::UObject* resident_stock_board_target(const ResidentPress& press);
-    std::optional<ResidentBoardMenu> resident_stock_board_menu(const session_observation::Snapshot& snapshot);
+    std::optional<ResidentActorMenu> resident_stock_board_menu(const session_observation::Snapshot& snapshot);
+    std::optional<ResidentActorMenu> resident_stock_shop_menu(const session_observation::Snapshot& snapshot);
 
     bool has_current_host_press(RC::Unreal::UObject* pawn);
     RC::Unreal::UWorld* current_listen_world();

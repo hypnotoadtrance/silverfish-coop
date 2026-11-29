@@ -7,6 +7,7 @@
 #include "guest_join.hpp"
 #include "guest_meal_profiles.hpp"
 #include "guest_weapon_registry.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,6 +39,7 @@
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -321,7 +323,7 @@ namespace
         Unreal::FWeakObjectPtr drag_source;
         Guid drag_item{};
         Guid taking_item{};
-        bool merchant{};
+        bool merchant{}, resident{};
         int value{};
         Guid popup_item{};
         int quantity{};
@@ -477,8 +479,10 @@ namespace
         if (transport_request && transport_request->kind == TransportKind::Matrix) transport_request.reset();
     }
 
-    [[nodiscard]] bool enroll(std::uintptr_t address, bool host)
+    [[nodiscard]] bool enroll_pawn(Unreal::UObject* pawn, bool host)
     {
+        if (!live(pawn) || !exact_class(pawn, pawn_path)) return false;
+        const auto address = reinterpret_cast<std::uintptr_t>(pawn);
         const auto now = Clock::now();
         const auto epoch = generation.load(std::memory_order_acquire);
         if (scope.address == address && scope.host == host && scope.generation == epoch)
@@ -492,8 +496,7 @@ namespace
             return true;
         }
 
-        auto* pawn = find_object(address, pawn_path);
-        auto* world = pawn ? static_cast<Unreal::AActor*>(pawn)->GetWorld() : nullptr;
+        auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
         if (!world)
         {
             return false;
@@ -542,6 +545,11 @@ namespace
         clear_matrix_input();
         scope = next;
         return true;
+    }
+
+    [[nodiscard]] bool enroll(std::uintptr_t address, bool host)
+    {
+        return enroll_pawn(scope.address == address ? scope.pawn.Get() : find_object(address, pawn_path), host);
     }
 
     [[nodiscard]] const Artifact* identify(Unreal::UObject* type)
@@ -1143,6 +1151,61 @@ namespace
         return 1;
     }
 
+    bool current_shop_screen(Unreal::UObject* screen)
+    {
+        return screen && stash_screen.merchant && stash_seat() && stash_screen.screen.Get() == screen &&
+            stash_screen.generation == scope.generation && top_stock_menu() == screen;
+    }
+
+    bool replace_shop_preview(Unreal::UObject* screen, const std::array<Unreal::UObject*, 3>& sources,
+                              const std::array<Unreal::UObject*, 3>& backups)
+    {
+        if (!current_shop_screen(screen)) return false;
+        auto* actor = stash_screen.actor.Get();
+        struct Projection
+        {
+            Unreal::UObject* backup{};
+            Unreal::FArrayProperty* target{};
+            Unreal::FArrayProperty* copy{};
+            const void* contents{};
+            bool fresh{};
+        };
+        std::array<Projection, shop_arrays.size()> projections;
+        for (std::size_t i = 0; i < projections.size(); ++i)
+        {
+            auto* source = sources[i];
+            const bool fresh = backups[i] != nullptr;
+            auto* backup = fresh ? backups[i] : stash_screen.shop_backups[i].Get();
+            if (!exact_class(source, save_path) || !exact_class(backup, save_path) ||
+                !local_preview(source) || !local_preview(backup) ||
+                std::ranges::find(sources, backup) != sources.end() ||
+                (fresh && (stash_screen.shop_backups[i].Get() || backup->IsRootSet())) ||
+                std::ranges::any_of(projections, [&](const Projection& existing) { return existing.backup == backup; }))
+                return false;
+            auto* source_rows = stash_rows(source, STR("PlayerBackpack"));
+            auto* target_rows = stash_rows(actor, shop_arrays[i]);
+            auto* backup_rows = stash_rows(backup, STR("PlayerBackpack"));
+            if (!source_rows || !target_rows || !backup_rows) return false;
+            const auto* contents = source_rows->ContainerPtrToValuePtr<void>(source);
+            Unreal::FScriptArrayHelper count(source_rows, contents);
+            if (count.Num() < 0 || count.Num() > inventory_limit) return false;
+            projections[i] = {backup, target_rows, backup_rows, contents, fresh};
+        }
+        for (std::size_t i = 0; i < projections.size(); ++i)
+        {
+            const auto& row = projections[i];
+            auto* destination = row.target->ContainerPtrToValuePtr<void>(actor);
+            if (row.fresh)
+            {
+                row.copy->CopyCompleteValue(row.copy->ContainerPtrToValuePtr<void>(row.backup), destination);
+                row.backup->SetRootSet();
+                stash_screen.shop_backups[i] = row.backup;
+            }
+            row.target->CopyCompleteValue(destination, row.contents);
+        }
+        return true;
+    }
+
     int lua_replace_shop_preview(const Lua& lua)
     {
         const auto refuse = [&] { lua.set_bool(false); return 1; };
@@ -1151,7 +1214,6 @@ namespace
         const auto screen = lua.get_integer();
         if (screen <= 0 || reinterpret_cast<std::uintptr_t>(stash_screen.screen.Get()) != static_cast<std::uintptr_t>(screen) ||
             stash_screen.generation != scope.generation || top_stock_menu() != stash_screen.screen.Get()) return refuse();
-        auto* actor = stash_screen.actor.Get();
         std::array<std::uintptr_t, shop_arrays.size() * 2> addresses{};
         std::array<Unreal::UObject*, addresses.size()> objects{};
         std::size_t remaining{};
@@ -1176,46 +1238,14 @@ namespace
             return RC::LoopAction::Continue;
         });
         if (remaining) return refuse();
-        struct Projection
+
+        std::array<Unreal::UObject*, shop_arrays.size()> sources{}, backups{};
+        for (std::size_t i = 0; i < sources.size(); ++i)
         {
-            Unreal::UObject* backup{};
-            Unreal::FArrayProperty* target{};
-            Unreal::FArrayProperty* copy{};
-            const void* contents{};
-            bool fresh{};
-        };
-        std::array<Projection, shop_arrays.size()> projections;
-        for (std::size_t i = 0; i < projections.size(); ++i)
-        {
-            auto* source = objects[i * 2];
-            const bool fresh = addresses[i * 2 + 1] != 0;
-            auto* backup = fresh ? objects[i * 2 + 1] : stash_screen.shop_backups[i].Get();
-            if (!local_preview(source) || !local_preview(backup) || source == backup ||
-                (fresh && (stash_screen.shop_backups[i].Get() || backup->IsRootSet())) ||
-                std::ranges::any_of(projections, [&](const Projection& existing) { return existing.backup == backup; }))
-                return refuse();
-            auto* source_rows = stash_rows(source, STR("PlayerBackpack"));
-            auto* target_rows = stash_rows(actor, shop_arrays[i]);
-            auto* backup_rows = stash_rows(backup, STR("PlayerBackpack"));
-            if (!source_rows || !target_rows || !backup_rows) return refuse();
-            const auto* contents = source_rows->ContainerPtrToValuePtr<void>(source);
-            Unreal::FScriptArrayHelper count(source_rows, contents);
-            if (count.Num() < 0 || count.Num() > inventory_limit) return refuse();
-            projections[i] = {backup, target_rows, backup_rows, contents, fresh};
+            sources[i] = objects[i * 2];
+            backups[i] = objects[i * 2 + 1];
         }
-        for (std::size_t i = 0; i < projections.size(); ++i)
-        {
-            const auto& row = projections[i];
-            auto* destination = row.target->ContainerPtrToValuePtr<void>(actor);
-            if (row.fresh)
-            {
-                row.copy->CopyCompleteValue(row.copy->ContainerPtrToValuePtr<void>(row.backup), destination);
-                row.backup->SetRootSet();
-                stash_screen.shop_backups[i] = row.backup;
-            }
-            row.target->CopyCompleteValue(destination, row.contents);
-        }
-        lua.set_bool(true);
+        lua.set_bool(replace_shop_preview(stash_screen.screen.Get(), sources, backups));
         return 1;
     }
 
@@ -1975,6 +2005,52 @@ namespace
         if (!present) return {};
         const auto guid = fields.read(item.value);
         return guid == Guid{} ? std::nullopt : std::optional{StashCard{item, guid}};
+    }
+
+    void show_resident_shop_take_ammo(Unreal::UObject* manager, Unreal::UFunction* function)
+    {
+        namespace engine = silverfish::weather_reflection;
+        if (!stash_screen.resident || !stash_screen.accepting || !manager ||
+            stash_screen.manager.Get() != manager || !function || !current_shop_screen(stash_screen.screen.Get()))
+            return;
+        static const Unreal::FName open_name{STR("OpenContextMenu")};
+        if (function->GetFName() != open_name ||
+            function->GetOuterPrivate() != manager->GetClassPrivate()) return;
+        auto* menu = object_field(manager, STR("ItemContextMenu"));
+        if (!exact_class(menu, context_menu_path) || object_field(menu, STR("ItemManager")) != manager ||
+            engine::read_bool(menu, STR("/Script/UMG.Widget:IsVisible")) != true) return;
+        const auto selected = stash_card(object_field(menu, STR("Item Card")), manager);
+        if (!selected || selected->item.panel != stash_screen.backpack.Get()) return;
+        const auto& item = selected->item;
+        auto* type = object_value(field<Unreal::FClassProperty>(item.structure, item_class_name), item.value);
+        auto* amount = field<Unreal::FIntProperty>(item.structure, item_ammo_name);
+        if (!amount || !silverfish::native_guest_item::take_ammo_supported(type, amount->GetPropertyValueInContainer(item.value)))
+            return;
+        auto* button = object_field(menu, STR("Button_SplitStack"));
+        if (!exact_class(button, STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C")))
+            return;
+        const auto size = Unreal::FText::StaticSize();
+        if (size <= 0 || size > Unreal::FText::MaxStorageSize) return;
+        auto* update = engine::find<Unreal::UFunction>(
+            STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C:UpdateText"));
+        auto* text = field<Unreal::FTextProperty>(update, STR("ButtonText"));
+        engine::Call visible{button, STR("/Script/UMG.Widget:SetVisibility"), 1, 1};
+        auto* tag = visible.param<Unreal::FEnumProperty>(STR("InVisibility"), 0, 1);
+        auto* visibility = tag ? tag->GetEnum().Get() : nullptr;
+        if (!visibility || visibility->GetPathName() != STR("/Script/UMG.ESlateVisibility") ||
+            !tag->GetUnderlyingProperty() || tag->GetUnderlyingProperty()->GetSize() != 1 ||
+            !text || !text->HasAnyPropertyFlags(Unreal::CPF_Parm) ||
+            text->HasAnyPropertyFlags(Unreal::CPF_OutParm | Unreal::CPF_ReturnParm) ||
+            text->GetOffset_Internal() != 0 || text->GetSize() != size ||
+            update->GetOuterPrivate() != button->GetClassPrivate() ||
+            update->GetNumParms() != 1 || update->GetParmsSize() != size ||
+            update->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+        alignas(16) std::array<std::byte, Unreal::FText::MaxStorageSize> arguments{};
+        const Unreal::FText label{STR("TAKE AMMO")};
+        label.CopyBorrowedTo(arguments.data());
+        button->ProcessEvent(update, arguments.data());
+        visible.copy_at(0, std::uint8_t{0});
+        visible.invoke(button);
     }
 
     bool shop_quantity_card(Unreal::UObject* card, const StashCard& selected)
@@ -5196,6 +5272,57 @@ void silverfish::native_transport::retire_resident_personal_use()
     if (Unreal::IsInGameThreadRaw() && !resident_use.session.empty()) resident_use = {};
 }
 
+bool silverfish::native_transport::enroll_resident_shop(const session_observation::Snapshot& snapshot,
+    Unreal::UObject* save, Unreal::UObject* screen, bool ready)
+{
+    if (!Unreal::IsInGameThreadRaw() || !hooks_ready.load(std::memory_order_acquire) || !screen || !save) return false;
+    const auto visit = native_guest_join::ordinary_visit(snapshot);
+    if (!visit || visit->save != save || snapshot.pawns.empty()) return false;
+    auto* pawn = snapshot.pawns.front().actor;
+    if (!enroll_pawn(pawn, false) || scope.world.Get() != snapshot.world ||
+        scope.controller.Get() != snapshot.controller || scope.driver.Get() != snapshot.driver ||
+        scope.server.Get() != snapshot.server_connection || canonical_host_save() != save ||
+        !enroll_stash_screen(reinterpret_cast<std::uintptr_t>(screen), ready, true)) return false;
+    stash_screen.resident = true;
+    return true;
+}
+
+bool silverfish::native_transport::replace_resident_shop_preview(Unreal::UObject* screen,
+    const std::array<Unreal::UObject*, 3>& sources, const std::array<Unreal::UObject*, 3>& backups)
+{
+    return Unreal::IsInGameThreadRaw() && stash_screen.resident && replace_shop_preview(screen, sources, backups);
+}
+
+std::optional<silverfish::native_transport::ResidentShopMove> silverfish::native_transport::take_resident_shop_move(
+    Unreal::UObject* screen)
+{
+    if (!Unreal::IsInGameThreadRaw() || !stash_screen.resident || !current_shop_screen(screen) ||
+        stash_screen.item == Guid{}) return {};
+    const auto guid = format_guid(std::exchange(stash_screen.item, {}));
+    const auto quantity = std::exchange(stash_screen.quantity, 0);
+    stash_screen.reorder_before.reset();
+    stash_screen.split_expected = 0;
+    return ResidentShopMove{std::string{guid.data(), guid.size()}, stash_screen.deposit, stash_screen.value, quantity};
+}
+
+std::optional<silverfish::native_transport::ResidentShopUnload> silverfish::native_transport::take_resident_shop_unload(
+    Unreal::UObject* screen)
+{
+    if (!Unreal::IsInGameThreadRaw() || !stash_screen.resident || !current_shop_screen(screen) || !stash_screen.unload)
+        return {};
+    const auto selected = *std::exchange(stash_screen.unload, std::nullopt);
+    const auto guid = format_guid(selected.guid);
+    return ResidentShopUnload{std::string{guid.data(), guid.size()}, selected.rounds};
+}
+
+void silverfish::native_transport::retire_resident_shop(Unreal::UObject* screen)
+{
+    if (!Unreal::IsInGameThreadRaw() || !stash_screen.resident ||
+        (screen && screen != stash_screen.screen.Get())) return;
+    clear_stash_screen();
+    if (!scope.host) scope = {};
+}
+
 void silverfish::native_transport::install_hooks()
 {
     if (!enabled())
@@ -5227,18 +5354,27 @@ void silverfish::native_transport::install_hooks()
         }, {false, false, mod_name, STR("Guard Blueprint transport use")});
     resident_use_posts[0] = Hook::RegisterProcessEventPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, void*) {
-            if ((resident_use.attempt || resident_use.packet_grant) && Unreal::IsInGameThreadRaw())
+            if ((!resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+                !Unreal::IsInGameThreadRaw()) return;
+            if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, function, StockCall::event);
+            if (stash_screen.resident) show_resident_shop_take_ammo(context, function);
         }, {false, false, mod_name, STR("Observe completed local stock item use")});
     resident_use_posts[1] = Hook::RegisterProcessInternalPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((resident_use.attempt || resident_use.packet_grant) && Unreal::IsInGameThreadRaw())
+            if ((!resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+                !Unreal::IsInGameThreadRaw()) return;
+            if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::internal, &frame);
+            if (stash_screen.resident) show_resident_shop_take_ammo(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed Blueprint item use")});
     resident_use_posts[2] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((resident_use.attempt || resident_use.packet_grant) && Unreal::IsInGameThreadRaw())
+            if ((!resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+                !Unreal::IsInGameThreadRaw()) return;
+            if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::script, &frame);
+            if (stash_screen.resident) show_resident_shop_take_ammo(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed scripted item use")});
     resident_use_hooks_ready = std::ranges::all_of(hooks, [](auto id) { return id != Hook::ERROR_ID; }) &&
         std::ranges::all_of(resident_use_posts, [](auto id) { return id != Hook::ERROR_ID; });

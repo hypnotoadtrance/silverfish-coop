@@ -344,7 +344,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
         "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
-        "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL",
+        "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL", "STOCK_MERCHANT",
     )
 )
 PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
@@ -3112,7 +3112,8 @@ class Bridge:
                     data["native_bag_projection_interaction"] = {"map": fields[1], "epoch": fields[2], "bag": fields[3],
                                                                  "sequence": int(fields[4]), "entry": fields[5]}
                 elif fields[0] == "native-finite-shop-stock-revision" and len(fields) == 4:
-                    revision = native_finite_shop.parse_stock_revision(fields, data.get("state"), data.get("map"))
+                    revision = native_finite_shop.parse_stock_revision(
+                        fields, data.get("state"), data.get("map"), resident=data.get(NATIVE_RESIDENT_HOST_STATUS) is True)
                     revisions = data.setdefault(native_finite_shop.STOCK_REVISION, {})
                     if revision["actor"] in revisions:
                         raise ValueError("Duplicate stock merchant revision")
@@ -3122,28 +3123,9 @@ class Bridge:
                 elif fields[0] == "native-finite-shop-item" and len(fields) in {11, 12} and "native_finite_shop" in data:
                     data["native_finite_shop"]["offers"].append(parse_finite_shop_item(fields))
                 elif fields[0] == "native-shop-view" and len(fields) in {12, 13}:
-                    unloading = fields[1] == "unloading"
-                    data["native_shop_view"] = {
-                        "state": fields[1], "sequence": int(fields[2]), "map": fields[3], "pawn": fields[4], "actor": fields[5],
-                        "wallet": None if fields[6] == "-" else int(fields[6]), "total": int(fields[7]),
-                        "visible": int(fields[8]), "selection": int(fields[9]),
-                        "guid": None if fields[10] == "-" else fields[10],
-                        "price": None if unloading or fields[11] == "-" else int(fields[11]),
-                    }
-                    if unloading:
-                        turns = native_inventory.take_ammo_target(f"{fields[10]}|{fields[11]}")
-                        if turns is None:
-                            raise ValueError("Invalid merchant backpack Take Ammo status")
-                        data["native_shop_view"]["rounds"] = turns[1]
-                    if len(fields) == 13:
-                        if fields[12] not in {"stock", "list"}:
-                            raise ValueError("Invalid merchant screen type")
-                        data["native_shop_view"]["stock"] = fields[12] == "stock"
+                    data["native_shop_view"] = native_shop_view.parse_stock_row(fields)
                 elif fields[0] == "native-shop-view-request" and len(fields) == 7:
-                    data["native_shop_view_request"] = {
-                        "sequence": int(fields[1]), "map": fields[2], "pawn": fields[3], "actor": fields[4],
-                        "pending_event": int(fields[5]), "render_event": int(fields[6]),
-                    }
+                    data["native_shop_view_request"] = native_shop_view.parse_request_row(fields)
                 elif fields[0] in native_dust_cabinet.STATUS_KEYS:
                     key = native_dust_cabinet.STATUS_KEYS[fields[0]]
                     if key in data:
@@ -4733,6 +4715,12 @@ class Bridge:
                            native_board_contract.MENU_RESULT)
                     and raw.startswith(native_board_contract.MENU_REPLY + "\t")):
                 return self._local_board_menu_reply(raw, fields)
+            if action == native_inventory.TAKE_AMMO_LOCAL:
+                return native_inventory.parse_local_take_ammo(raw, fields)
+            if action in native_shop_view.COMPACT_ACTIONS and raw.startswith(native_shop_view.REPLY + "\t"):
+                return native_shop_view.parse_resident_reply(raw, fields)
+            if action in native_finite_shop.COMPACT_ACTIONS and raw.startswith(native_finite_shop.REPLY + "\t"):
+                return native_finite_shop.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:
                 return native_guest_consumable.parse_cooked_meal_reply(raw, fields)
             if action in (native_stock_quest_journal.CAPTURE, native_stock_quest_journal.PROJECT):

@@ -1602,6 +1602,16 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    async def test_resident_guest_skips_the_legacy_player_projection_lane(self):
+        client = self.guest(AsyncMock())
+        client.transport.connected = True
+        client.last_game = {"state": "connected", "map": "CrossRoads", "native_resident_guest_status": True}
+        with (patch.object(service, "project_players", new_callable=AsyncMock) as legacy,
+              patch.object(client, "project_resident_stock_doors", new_callable=AsyncMock) as doors):
+            await client.project_gameplay()
+        legacy.assert_not_awaited()
+        doors.assert_awaited_once()
+
     async def test_legacy_lid_restoration_keeps_its_turn_during_other_projection_backoff(self):
         client = self.guest(AsyncMock())
         client.bridge.local_bridge = None

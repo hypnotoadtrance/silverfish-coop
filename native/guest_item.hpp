@@ -153,6 +153,21 @@ namespace silverfish::native_guest_item
     std::string local_equipped_identity(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     ShotView capture_shot_view(RC::Unreal::UObject* pawn, RC::Unreal::UObject* held, RC::Unreal::UObject* barrel = nullptr);
     bool take_ammo_supported(RC::Unreal::UObject* item_class, int rounds);
+    struct TakeAmmoResult
+    {
+        bool accepted{};
+        std::string_view status;
+        int before{-1}, remaining{-1}, taken{-1}, equipment_index{-1};
+        std::string created_guid, ammo_class, weapon_class;
+    };
+
+    // Unload the admitted local guest's weapon immediately and return the exact stock ammo identity it created.
+    TakeAmmoResult take_ammo_ordinary(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
+        RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view source, int expected);
+    // Replay the same stock transaction on the authenticated detached save using the local ammo identity.
+    TakeAmmoResult take_ammo_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::string_view source, std::string_view created_guid, int expected,
+        std::string_view expected_weapon = {}, std::string_view expected_ammo = {});
     std::optional<int> quick_drop_ammo(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
                                        RC::Unreal::UObject* item_class, int slot, int stored);
     std::string_view finish_local_removal(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,

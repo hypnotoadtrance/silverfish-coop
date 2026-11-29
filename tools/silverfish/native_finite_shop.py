@@ -2,10 +2,12 @@
 
 import asyncio
 import math
+import re
 import time
 
 from . import party
-from .content_paths import item_class_name
+from .content_paths import actor_package, item_class_name
+from .native_map_preflight import valid_campaign_package
 from .native_gold import valid_guid
 from .native_tape_profiles import BLANK_CLASS
 from .travel import OBSERVATORY, SCIENTIST_SHOP, SHOPKEEP
@@ -28,6 +30,8 @@ MERCHANTS = {
     SMUGGLER: f"Shop_BP_C {SMUGGLER}.Shop_Smuggler_P:PersistentLevel.Shop_BP_C_1",
 }
 ACTIONS = ("native-finite-shop-list", "native-finite-shop-buy", "native-finite-shop-sale-quote", "native-finite-shop-sell")
+COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity")
+REPLY = "native-finite-shop-reply"
 MAX_PRICE = (1 << 31) - 1
 STOCK_REVISION = "native_finite_shop_stock_revision"
 STOCK_SOURCES = frozenset({"shelf", "limited", "buyback"})
@@ -41,9 +45,17 @@ def merchant_in_map(area, actor) -> bool:
     return isinstance(actor, str) and (actor == MERCHANTS.get(area) or (area, actor) == (OBSERVATORY, CASTAWAY_ACTOR))
 
 
-def parse_stock_revision(fields, phase, area) -> dict:
+def stock_merchant(area, actor) -> bool:
+    # A streamed counter can belong to a sublevel. C++ verifies that the exact placed actor is visible here.
+    if not valid_campaign_package(area) or not isinstance(actor, str) or len(actor) > 512:
+        return False
+    kind, separator, name = actor.partition(" ")
+    return bool(separator and re.fullmatch(r"[A-Za-z0-9_-]+_C", kind) and actor_package(name))
+
+
+def parse_stock_revision(fields, phase, area, *, resident=False) -> dict:
     _, destination, actor, value = fields
-    if (phase != "hosting" or destination != area or not merchant_in_map(area, actor)
+    if (phase != "hosting" or destination != area or not (stock_merchant if resident else merchant_in_map)(area, actor)
             or not value.isascii() or not value.isdecimal() or len(value) > 16 or not valid_stock_revision(int(value))):
         raise ValueError("Invalid stock merchant revision")
     return {"map": area, "actor": actor, "revision": int(value)}
@@ -72,6 +84,35 @@ def parse_item(fields: list[str]) -> dict:
             raise ValueError("The merchant returned an invalid stock markup")
         item["markup"] = markup
     return item
+
+
+def parse_resident_reply(raw, fields):
+    rows = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 96_000 else []
+    if not rows or len(rows[0]) != 7 or rows[0][:4] != [REPLY, "1", fields[0], "hosting"]:
+        raise RuntimeError("The native merchant receipt did not match its command")
+    _, _, _, phase, area, accepted, message = rows[0]
+    if accepted != "accepted":
+        raise RuntimeError(message or "The native merchant request was refused")
+    if len(rows) < 2 or len(rows[1]) != 10 or rows[1][0] != "native-finite-shop":
+        raise RuntimeError("The native merchant receipt omitted the stock report")
+    try:
+        report = parse_summary(rows[1])
+        revisions = {}
+        if not 0 <= report["count"] <= 128 or not stock_merchant(area, report["actor"]):
+            raise ValueError("Invalid merchant catalog identity")
+        for row in rows[2:]:
+            if row[0] == "native-finite-shop-item" and len(row) in (11, 12):
+                report["offers"].append(parse_item(row))
+            elif row[0] == "native-finite-shop-stock-revision" and len(row) == 4:
+                rev = parse_stock_revision(row, phase, area, resident=True)
+                revisions[rev["actor"]] = rev["revision"]
+            else:
+                raise ValueError("Unexpected stock merchant row")
+        if len(report["offers"]) != report["count"] or (report["map"], report["pawn"]) != (area, fields[2]):
+            raise ValueError("Invalid merchant catalog scope")
+    except ValueError as error:
+        raise RuntimeError("The native merchant receipt did not verify its stock rows") from error
+    return {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
 
 
 def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *, guest: bool, merchant=None) -> dict:
@@ -107,14 +148,16 @@ def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *
 
 async def perform(host, bridge, character: str, action: str, target: str | None, operation_id: str, *, merchant=None) -> dict:
     area = host.last_game.get("map")
+    resident = getattr(host, "resident_native_host", False) is True
     if (not host.native_zones or not host.native_guest or host.native_profile is None or host.stopping
             or host.transitioning or host.native_checkpoint_unsafe or host.last_game.get("state") != "hosting"
-            or area not in MERCHANTS or time.monotonic() - host.last_seen > 3):
+            or not (stock_merchant(area, merchant) if resident and merchant else area in MERCHANTS)
+            or time.monotonic() - host.last_seen > 3):
         raise party.RuleError("native_finite_shop_unavailable")
     if not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id):
         raise party.RuleError("invalid_operation_id")
     guest = character != "host"
-    if merchant is not None and (not guest or (area, merchant) != (OBSERVATORY, CASTAWAY_ACTOR)):
+    if merchant is not None and (not guest or not resident and (area, merchant) != (OBSERVATORY, CASTAWAY_ACTOR)):
         raise party.RuleError("native_finite_shop_merchant_unavailable")
     merchant_args = (merchant,) if merchant is not None else ()
     if not guest:
@@ -180,7 +223,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             or sale and (len(listing["offers"]) != 1 or listing["offers"][0]["guid"] != guid
                          or listing["offers"][0]["price"] != listing["offers"][0]["value"])):
         raise RuntimeError("The stock offer listing changed funds")
-    host.last_game, host.last_seen = snapshot, time.monotonic()
+    if not snapshot.get(REPLY):
+        host.last_game, host.last_seen = snapshot, time.monotonic()
     if listing_only:
         revision = snapshot.get(STOCK_REVISION, {}).get(listing["actor"])
         if valid_stock_revision(revision):
@@ -215,6 +259,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         defer_save = await retain_guest_save(host, bridge, character, pawn)
     else:
         defer_save = host.last_game.get("native_guest_save_retention") is True
+    if resident and not defer_save:
+        raise party.RuleError("native_finite_shop_guest_retention_unavailable")
     if not defer_save:
         await host.checkpoint_native(bridge)
     host.native_checkpoint_unsafe = True
@@ -252,7 +298,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if (not exact_offer or proof["wallet_before"] != wallet or proof["wallet_after"] != wallet + wallet_change
                 or proof["merchant_cash_before"] != merchant_cash or proof["merchant_cash_after"] != merchant_cash - wallet_change):
             raise RuntimeError("The finite merchant did not verify the exact transfer and wallet changes")
-        host.last_game, host.last_seen = snapshot, time.monotonic()
+        if not snapshot.get(REPLY):
+            host.last_game, host.last_seen = snapshot, time.monotonic()
         candidate = party.load_party(host.party)
         candidate["economy"].update(wallet=proof["wallet_after"], native_wallet_active=True)
         if sale:
