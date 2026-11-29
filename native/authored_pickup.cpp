@@ -1239,7 +1239,7 @@ namespace
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if ((mode != 0 && mode != 2) || !type ||
+        if (mode < 0 || !type ||
             (quest && !quest->GetPropertyValueInContainer(item).IsNone())) return false;
         const auto category = type->GetPropertyValueInContainer(item);
         // Stock categories 2 to 5 can take the auto-equip branch. This path
@@ -2502,6 +2502,25 @@ namespace
     U::FWeakObjectPtr respawn_world;
     std::map<std::string, RC::StringType, std::less<>> pending_host_respawns;
     std::set<std::string> host_respawn_hidden;
+    constexpr std::size_t maximum_resident_respawns = 2048;
+    struct ResidentRespawn
+    {
+        U::FWeakObjectPtr actor;
+        std::string class_path;
+        std::optional<bool> available;
+    };
+    std::map<std::string, ResidentRespawn, std::less<>> resident_respawns;
+    std::uint64_t resident_respawn_revision{1};
+    bool resident_respawns_dirty{};
+
+    void reset_respawns()
+    {
+        pending_host_respawns.clear();
+        host_respawn_hidden.clear();
+        resident_respawns.clear();
+        resident_respawn_revision = 1;
+        resident_respawns_dirty = false;
+    }
 
     bool established_server(U::UObject* driver, U::UObject* connection)
     {
@@ -2513,8 +2532,7 @@ namespace
     {
         respawn_load = {};
         respawn_world.Reset();
-        pending_host_respawns.clear();
-        host_respawn_hidden.clear();
+        reset_respawns();
         if (url.Map.IsEmpty() || !silverfish::world_path::package(RC::StringViewType{*url.Map})) return;
         if (pending)
         {
@@ -2592,10 +2610,25 @@ namespace
         if (respawn_world.Get() != world)
         {
             respawn_world = world;
-            pending_host_respawns.clear();
-            host_respawn_hidden.clear();
+            reset_respawns();
         }
         pending_host_respawns.emplace(source, path);
+        if (mode->GetPropertyValueInContainer(actor) == 1 && !source.contains('|') &&
+            resident_placement(static_cast<U::UWorld*>(world), actor))
+        {
+            // HandleRespawn can destroy this actor before the current map becomes playable.
+            // Keep the qualified occurrence, never the raw object.
+            if (const auto old = resident_respawns.find(source); old != resident_respawns.end())
+            {
+                old->second.actor = actor;
+                resident_respawns_dirty = true;
+            }
+            else if (resident_respawns.size() < maximum_resident_respawns)
+            {
+                resident_respawns.emplace(source, ResidentRespawn{actor, RC::to_utf8_string(item), {}});
+                resident_respawns_dirty = true;
+            }
+        }
     }
 
     int read_host_respawn_hidden(const Lua& lua)
@@ -3710,6 +3743,40 @@ namespace
 
 namespace silverfish::native_authored_pickup
 {
+    std::optional<StockRespawnFrame> resident_stock_respawns(U::UWorld* world, U::UObject* canonical,
+        std::uint64_t known_revision)
+    {
+        if (!ready() || !live(world) || !exact(canonical, save_path) ||
+            object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != canonical ||
+            respawn_seat(world, world->GetPathName()) != RespawnSeat::Host) return {};
+        if (respawn_world.Get() != world)
+            return StockRespawnFrame{1, {}};
+        if (resident_respawns_dirty)
+        {
+            bool changed = false;
+            for (auto& [source, stock] : resident_respawns)
+            {
+                auto* actor = stock.actor.Get();
+                const bool available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false);
+                if (stock.available != available)
+                {
+                    stock.available = available;
+                    changed = true;
+                }
+            }
+            if (changed) ++resident_respawn_revision;
+            resident_respawns_dirty = false;
+        }
+        StockRespawnFrame frame{resident_respawn_revision, {}};
+        if (known_revision != frame.revision)
+        {
+            frame.rows.reserve(resident_respawns.size());
+            for (const auto& [source, stock] : resident_respawns)
+                frame.rows.push_back({source, stock.class_path, *stock.available});
+        }
+        return frame;
+    }
+
     std::optional<ResidentSource> resident_source(U::UWorld* world, U::UObject* focus)
     {
         if (!ready() || !exact(focus, STR("/Script/Engine.BoxComponent"))) return {};
@@ -3763,17 +3830,58 @@ namespace silverfish::native_authored_pickup
         resident_wallet::detail::Flags flags;
         U::UFunction* mark{};
         U::FName key;
-        if (mode == 2)
+        U::FArrayProperty* temporary{};
+        U::FStrProperty* activation{};
+        std::wstring activation_key;
+        int temporary_before{};
+        const auto temporary_state = [&]() -> std::pair<int, int> {
+            U::FScriptArrayHelper rows(temporary, temporary->ContainerPtrToValuePtr<void>(canonical));
+            const int count = rows.Num();
+            if (count < 0 || count > 8192) return {-1, -2};
+            int found = -1;
+            for (int index = 0; index < count; ++index)
+            {
+                const auto& value = activation->GetPropertyValue(rows.GetRawPtr(index));
+                if (value.Len() != static_cast<int>(activation_key.size()) || activation_key != *value) continue;
+                if (found >= 0) return {count, -2};
+                found = index;
+            }
+            return {count, found};
+        };
+        if (mode != 0)
         {
             mark = stock_resolve_save_mode();
             const auto name = stock_actor_save_flag(actor, world);
-            if (!mark || name.empty() || saved_actor.Get() != actor || !same_save() || !flags.bind(canonical))
+            if (!mark || name.empty() || saved_actor.Get() != actor || !same_save())
                 return {false, "native_placed_pickup_save_flag_schema"};
-            key = U::FName{RC::to_wstring(name).c_str()};
-            if (key.IsNone()) return {false, "native_placed_pickup_save_flag_schema"};
-            if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
+            if (mode == 1)
+            {
+                temporary = field<U::FArrayProperty>(canonical, STR("TempActivations"));
+                activation = temporary ? U::CastField<U::FStrProperty>(temporary->GetInner()) : nullptr;
+                if (!activation || activation->GetArrayDim() != 1 || activation->GetSize() != sizeof(U::FString))
+                    return {false, "native_placed_pickup_temp_activation_schema"};
+                activation_key = RC::to_wstring(name);
+                const auto [count, index] = temporary_state();
+                if (count < 0) return {false, "native_placed_pickup_temp_activation_schema"};
+                if (index != -1) return {false, "native_placed_pickup_already_claimed"};
+                temporary_before = count;
+            }
+            else
+            {
+                key = U::FName{RC::to_wstring(name).c_str()};
+                if (key.IsNone() || !flags.bind(canonical)) return {false, "native_placed_pickup_save_flag_schema"};
+                if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
+            }
         }
 
+        const auto marked = [&] {
+            if (mode == 1)
+            {
+                const auto [count, index] = temporary_state();
+                return count == temporary_before + 1 && index >= 0;
+            }
+            return mode == 0 || flags.read(key) == 1;
+        };
         bool attempted_flag = false;
         bool attempted_hide = false;
         ResidentPreview hidden;
@@ -3783,11 +3891,12 @@ namespace silverfish::native_authored_pickup
                     !(previewed ? resident_retired(actor) : resident_visible(actor))) return false;
                 if (mark)
                 {
-                    if (flags.read(key)) return false;
-                    // The stock mode-2 helper changes only SaveSlot_Ref.Flags in memory.
+                    if (mode == 1 ? temporary_state() != std::pair{temporary_before, -1} : flags.read(key).has_value())
+                        return false;
+                    // The stock helper marks TempActivations or Flags in memory.
                     attempted_flag = true;
                     actor->ProcessEvent(mark, nullptr);
-                    if (!same_save() || flags.read(key) != 1 || saved_actor.Get() != actor) return false;
+                    if (!same_save() || !marked() || saved_actor.Get() != actor) return false;
                 }
                 if (previewed) return true;
                 attempted_hide = true;
@@ -3795,14 +3904,27 @@ namespace silverfish::native_authored_pickup
             },
             .settled = [&] {
                 return same_save() && saved_actor.Get() == actor && resident_respawn_mode(actor) == mode &&
-                    resident_retired(actor) && (!mark || flags.read(key) == 1);
+                    resident_retired(actor) && marked();
             },
             .restore = [&] {
                 bool flag_restored = !attempted_flag;
                 if (attempted_flag && same_save())
                 {
-                    const auto observed = flags.read(key);
-                    flag_restored = !observed || (observed == 1 && flags.write(key, std::nullopt));
+                    if (mode == 1)
+                    {
+                        const auto [count, index] = temporary_state();
+                        if (count == temporary_before + 1 && index >= 0)
+                        {
+                            U::FScriptArrayHelper rows(temporary, temporary->ContainerPtrToValuePtr<void>(canonical));
+                            rows.RemoveValues(index, 1);
+                        }
+                        flag_restored = temporary_state() == std::pair{temporary_before, -1};
+                    }
+                    else
+                    {
+                        const auto observed = flags.read(key);
+                        flag_restored = !observed || (observed == 1 && flags.write(key, std::nullopt));
+                    }
                 }
                 const bool view_restored = !attempted_hide || (saved_actor.Get() == actor &&
                     ((resident_visible(actor) && !hidden.visibility.restore_simulation) || restore_resident_visibility(hidden)));
@@ -3947,8 +4069,7 @@ namespace silverfish::native_authored_pickup
         clear_scope();
         respawn_load = {};
         respawn_world.Reset();
-        pending_host_respawns.clear();
-        host_respawn_hidden.clear();
+        reset_respawns();
         installed.store(false, std::memory_order_release);
         for (auto& id : callbacks)
         {

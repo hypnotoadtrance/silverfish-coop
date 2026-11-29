@@ -29,13 +29,15 @@ COLUMNS = [ACTOR, GUID, AMMO, "9", "9", "100", "20", "50", "0", "30", "0", "1", 
 
 
 class DropProtocolTests(unittest.TestCase):
-    def test_enemy_births_only_marshal_from_the_current_host_seat(self):
-        line = drops.ENEMY_INPUT + "\t".join([SCOPE, OBSERVATORY, HOST, "12", *COLUMNS]).encode()
-        self.assertEqual(drops.parse_host_input(line, OBSERVATORY, EPOCH),
-                         (drops.ENEMY_REPORT, SCOPE, HOST, 12, drops.encode_report(EPOCH, COLUMNS, OBSERVATORY)))
-        self.assertIsNone(drops.parse_input(line, OBSERVATORY))
-        self.assertIsNone(drops.parse_host_input(line.replace(HOST.encode(), b"None"), OBSERVATORY, EPOCH))
-        self.assertNotIn(drops.ENEMY_REPORT, drops.ACTIONS)
+    def test_stock_births_only_marshal_from_the_current_host_seat(self):
+        for prefix, action in ((drops.ENEMY_INPUT, drops.ENEMY_REPORT), (drops.BURIED_INPUT, drops.BURIED_REPORT)):
+            line = prefix + "\t".join([SCOPE, OBSERVATORY, HOST, "12", *COLUMNS]).encode()
+            with self.subTest(action=action):
+                self.assertEqual(drops.parse_host_input(line, OBSERVATORY, EPOCH),
+                                 (action, SCOPE, HOST, 12, drops.encode_report(EPOCH, COLUMNS, OBSERVATORY)))
+                self.assertIsNone(drops.parse_input(line, OBSERVATORY))
+                self.assertIsNone(drops.parse_host_input(line.replace(HOST.encode(), b"None"), OBSERVATORY, EPOCH))
+                self.assertNotIn(action, drops.ACTIONS)
 
     def test_exact_stock_body_and_bounded_motion(self):
         line = b"\t".join(value.encode() for value in [
@@ -196,3 +198,29 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
             await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, report(index), f"{index:032x}")
         await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, report(index), f"{index:032x}")
         self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), index)
+
+    async def test_buried_reward_is_pending_in_memory_and_collects_once(self):
+        class_path = "/Game/Classes/Items/Item_GoldNugget.Item_GoldNugget_C"
+        columns = [f"Item_GoldNugget_C {LEVEL}.Item_GoldNugget_C_3", GUID, class_path, "1", "0", *COLUMNS[5:14],
+                   "(StockAmmo=0)"]
+        target = drops.encode_report(EPOCH, columns, OBSERVATORY)
+        with self.assertRaisesRegex(party.RuleError, "native_drop_scope_unavailable"):
+            await self.scope.perform(self.host, self.bridge, CHARACTER, drops.BURIED_REPORT, target, OPERATION)
+        publish = await self.scope.perform(self.host, self.bridge, "host", drops.BURIED_REPORT, target, OPERATION)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, "host", drops.BURIED_REPORT, target,
+                                                 OPERATION), publish)
+        active, = records.active_frames(self.host.party, {CHARACTER})
+        self.assertTrue(active["pending"])
+        self.assertEqual(self.scope.view(self.host, CHARACTER)[OPERATION]["class_path"], class_path)
+
+        self.bridge.command.return_value = {"map": OBSERVATORY, "status": "claimed",
+                                           native_inventory_grant.PICKUP: {"guid": GUID, "text": columns[-1]}}
+        claim = f"{EPOCH}@{OPERATION}"
+        reply = await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, claim, CLAIM)
+        self.assertEqual(reply[native_inventory_grant.PICKUP]["guid"], GUID)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, claim, CLAIM), reply)
+        with self.assertRaisesRegex(party.RuleError, "native_drop_unavailable"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, claim, SECOND_CLAIM)
+        self.assertEqual(self.scope.view(self.host, CHARACTER), {})
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.host.queue_guest_save.assert_called_once_with(CHARACTER, GUEST)

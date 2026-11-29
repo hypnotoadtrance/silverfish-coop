@@ -32,11 +32,13 @@ class ProtocolTests(unittest.TestCase):
         header = f"{pickup.REPLY}\t1\t1\t{pickup.ACTION}\t"
         row = f"item\t{GUID}\t0\t{TEXT}\n"
         self.assertEqual(pickup.parse_reply(header + "claimed\t-\n" + row, request), ITEM)
+        self.assertEqual(pickup.parse_reply(header + "claimed\t-\n" + row.replace("\t0\t", "\t1\t"), request),
+                         {**ITEM, "mode": 1})
         merge = ("merged\t-\n" + row + "merge\t4\t3\t7\n")
         self.assertEqual(pickup.parse_reply(header + merge, request)["merge"], {"amount": 4, "before": 3, "after": 7})
         for invalid in (header + merge[:-2] + "8\n", header.replace("\t1\t1\t", "\t1\t2\t") + merge,
                         header + "claimed\t-\n" + row + row, header + "merged\t-\n" + row,
-                        header + "claimed\t-\n" + row.replace("\t0\t", "\t1\t")):
+                        header + "claimed\t-\n" + row.replace("\t0\t", "\t3\t")):
             with self.subTest(invalid=invalid), self.assertRaises(pickup.PickupReplyError):
                 pickup.parse_reply(invalid, request)
         with self.assertRaisesRegex(pickup.PickupRefused, "source_unavailable"):
@@ -46,6 +48,18 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(pickup.parse_reply(acknowledgment, view), {"status": "retired"})
         with self.assertRaises(pickup.PickupReplyError):
             pickup.parse_reply(acknowledgment, (*view[:-1], "restore"))
+
+    def test_stock_respawn_census_checks_exact_occurrences_scope_and_revision(self):
+        request = ("1", pickup.RESPAWNS, SAVE, OBSERVATORY, pawn(0), "0")
+        header = "\t".join((pickup.RESPAWN_REPLY, "1", *request[:5], "accepted", "2")) + "\n"
+        row = f"stock\t{SOURCE}\t{CLASS}\thidden\n"
+        self.assertEqual(pickup.parse_respawns(header + row, request),
+                         {"revision": 2, "rows": {SOURCE: (CLASS, False)}})
+        self.assertEqual(pickup.parse_respawns(header, (*request[:-1], "2")), {"revision": 2, "rows": None})
+        for bad in (header + row + row, header + row.replace(OBSERVATORY, CROSSROADS),
+                    header.replace(SAVE, SESSION) + row):
+            with self.assertRaises(pickup.PickupReplyError):
+                pickup.parse_respawns(bad, request)
 
 
 class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
@@ -114,6 +128,49 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "already_claimed"):
             await self.worker.claim(self.host, self.bridge, FRIEND, pickup.target(NEXT_EPOCH, SOURCE, CLASS), OTHER_OP)
         self.bridge.command.assert_awaited_once()
+
+    async def test_timed_pickup_reappears_on_stock_revisit_without_eager_save_or_stale_hide(self):
+        self.bridge.command.return_value = {**ITEM, "mode": 1}
+        outcome = await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
+        self.assertEqual(outcome[native_loose_pickup.PROOF]["mode"], 1)
+        self.assertTrue(self.host.pending_host_save)
+        self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS})
+        self.host.checkpoint_native.assert_not_awaited()
+
+        self.host.zone_epoch = NEXT_EPOCH
+        new_target = pickup.target(NEXT_EPOCH, SOURCE, CLASS)
+        self.assertEqual(self.worker.frame(self.host)["items"], {})
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, new_target, OTHER_OP)
+        self.bridge.command.return_value = {"revision": 2, "rows": {SOURCE: (CLASS, False), OTHER: (CLASS, False)}}
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS, OTHER: CLASS})
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, new_target, OTHER_OP)
+
+        # The stock rest/clock expires the activation. A new visit sees the newly loaded source.
+        final_epoch = "7" * 32
+        self.host.zone_epoch = final_epoch
+        self.bridge.command.return_value = {"revision": 2, "rows": {SOURCE: (CLASS, True), OTHER: (CLASS, False)}}
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        self.assertEqual(self.worker.frame(self.host)["items"], {OTHER: CLASS})
+        self.bridge.command.return_value = {**ITEM, "mode": 1}
+        await self.worker.claim(self.host, self.bridge, FRIEND, pickup.target(final_epoch, SOURCE, CLASS), OTHER_OP)
+        self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS, OTHER: CLASS})
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_late_join_sees_stock_hidden_source_without_a_coop_claim(self):
+        self.bridge.command.return_value = {"revision": 2, "rows": {SOURCE: (CLASS, False)}}
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        self.assertNotIn(native_loose_pickup.STATE, self.host.party)
+        frame = self.worker.frame(self.host)
+        self.assertEqual(frame["items"], {SOURCE: CLASS})
+        view = pickup.GuestView()
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        self.bridge.command.return_value = {"status": "retired"}
+        client = SimpleNamespace(bridge=self.bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+        await view.project(client, frame)
+        self.assertEqual(view.hidden, {SOURCE: CLASS})
 
     async def test_lost_native_reply_reconciles_exact_operation_before_unblocking_competing_claim(self):
         async def dispatch(*_args, **_kwargs):

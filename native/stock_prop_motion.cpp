@@ -15,6 +15,7 @@
 #include <Unreal/World.hpp>
 
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,6 +54,10 @@ namespace
     };
 
     std::optional<Grip> held;
+    U::FWeakObjectPtr loot_world;
+    std::deque<U::FWeakObjectPtr> loot_births;
+    constexpr std::size_t max_queued_loot = 64;
+    constexpr std::size_t loot_per_observation = 4;
 
 #include "resident_corpse_motion.inc"
 
@@ -84,10 +89,9 @@ namespace
             object_field(local.actor, STR("Save")) == local.save && object_field(instance, STR("SaveSlot_Ref")) == local.save;
     }
 
-    U::UObject* rigid_root(U::UObject* actor, U::UWorld* world)
+    U::UObject* prop_root(U::UObject* actor, U::UWorld* world)
     {
-        if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bNetLoadOnClient")) != true ||
-            !authority(actor) || flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
+        if (!live(actor) || !authority(actor) || flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
         auto* prop = find<U::UClass>(prop_type);
         auto* core = find<U::UClass>(core_type);
         auto* mesh = find<U::UClass>(STR("/Script/Engine.StaticMeshComponent"));
@@ -96,6 +100,14 @@ namespace
         auto* root = object_field(actor, STR("RootComponent"));
         return live(root) && root->IsA(mesh) && root->GetOuterPrivate() == actor &&
             object_field(actor, STR("PropMesh")) == root ? root : nullptr;
+    }
+
+    U::UObject* rigid_root(U::UObject* actor, U::UWorld* world)
+    {
+        if (!live(actor)) return nullptr;
+        const bool eligible = actor->HasAnyFlags(U::RF_WasLoaded) ? flag(actor, STR("bNetLoadOnClient")) == true
+            : flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true;
+        return eligible ? prop_root(actor, world) : nullptr;
     }
 
     bool simulating(U::UObject* root)
@@ -109,7 +121,7 @@ namespace
         return result->GetPropertyValueInContainer(call.data.data());
     }
 
-    bool publish_grab(U::UObject* actor)
+    bool publish_rigid_motion(U::UObject* actor)
     {
         engine::Call replicates{actor, STR("/Script/Engine.Actor:SetReplicates"), 1, 1};
         engine::Call movement{actor, STR("/Script/Engine.Actor:SetReplicateMovement"), 1, 1};
@@ -142,6 +154,25 @@ namespace
             object_field(actor, STR("Holding Actor")) || flag(actor, STR("bReplicates")) != true ||
             flag(actor, STR("bReplicateMovement")) != true) return;
         engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
+    }
+
+    void publish_stock_loot(U::UWorld* world)
+    {
+        if (loot_world.Get() != world)
+        {
+            loot_births.clear();
+            loot_world.Reset();
+            return;
+        }
+        for (std::size_t index = 0; index < loot_per_observation && !loot_births.empty(); ++index)
+        {
+            const auto retained = loot_births.front();
+            loot_births.pop_front();
+            auto* actor = retained.Get();
+            if (!live(actor) || actor->HasAnyFlags(U::RF_WasLoaded) || !prop_root(actor, world)) continue;
+            if (flag(actor, STR("bReplicates")) != true || flag(actor, STR("bReplicateMovement")) != true)
+                publish_rigid_motion(actor);
+        }
     }
 }
 
@@ -219,26 +250,42 @@ namespace silverfish::native_stock_prop_motion
         return offset_corpse_mesh(mesh, offset);
     }
 
+    void observe_stock_loot_birth(U::UWorld* world, U::UObject* actor)
+    {
+        if (!U::IsInGameThreadRaw() || !native_host_resume::ordinary_active() || !live(world) || !live(actor) ||
+            actor->HasAnyFlags(U::RF_WasLoaded)) return;
+        if (loot_world.Get() != world)
+        {
+            loot_births.clear();
+            loot_world = world;
+        }
+        if (loot_births.size() < max_queued_loot && !std::ranges::any_of(loot_births, [actor](const auto& entry) {
+                return entry.Get() == actor;
+            })) loot_births.emplace_back(actor);
+    }
+
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope)
     {
         if (!U::IsInGameThreadRaw()) return;
         if (scope.empty() || !native_host_resume::ordinary_active() || !snapshot.world || !snapshot.driver ||
             snapshot.server_connection || snapshot.pawns.empty())
         {
-            held.reset();
+            clear_ordinary_host();
             return;
         }
 
         const auto& local = snapshot.pawns.front();
         auto* actor = object_field(local.actor, STR("HeldObject"));
-        if (!actor && !held) return;
+        if (!actor && !held && loot_births.empty()) return;
         const bool same_seat = held && held->matches(snapshot, local, scope);
-        if (same_seat && actor && held->actor.Get() == actor) return;
+        if (same_seat && actor && held->actor.Get() == actor && loot_births.empty()) return;
         if (!admitted_host(snapshot, local, scope))
         {
             held.reset();
             return;
         }
+        if (!loot_births.empty()) publish_stock_loot(snapshot.world);
+        if (same_seat && actor && held->actor.Get() == actor) return;
         if (same_seat) publish_release(*held, snapshot.world);
         held.reset();
         if (!actor || flag(local.actor, STR("Dead")) != false || flag(snapshot.controller, STR("Loading")) != false) return;
@@ -249,11 +296,14 @@ namespace silverfish::native_stock_prop_motion
             object_field(handle, STR("GrabbedComponent")) != root || flag(actor, STR("BeingHeld")) != true ||
             object_field(actor, STR("Holding Actor")) != local.actor || !simulating(root)) return;
         held.emplace(Grip{snapshot.world, snapshot.driver, snapshot.controller, local.actor, local.save,
-            actor, root, handle, std::string{scope}, publish_grab(actor)});
+            actor, root, handle, std::string{scope}, publish_rigid_motion(actor)});
     }
 
     void clear_ordinary_host()
     {
-        if (U::IsInGameThreadRaw()) held.reset();
+        if (!U::IsInGameThreadRaw()) return;
+        held.reset();
+        loot_births.clear();
+        loot_world.Reset();
     }
 }

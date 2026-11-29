@@ -48,5 +48,5 @@ namespace silverfish::stock_board_contract
         std::string_view specialized = "-", std::string_view excluded = "-");
     Result action(const session_observation::Snapshot& host, std::string_view pawn, std::string_view board,
         std::string_view quest, std::string_view verb, std::string_view mode,
-        std::span<const std::string_view> inspected = {});
+        std::span<const std::string_view> inspected = {}, bool broker_station = false);
 }

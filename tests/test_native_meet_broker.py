@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_broker, native_host_save, native_meet_broker as broker
+from tools.silverfish import native_board_contract, native_broker, native_host_save, native_meet_broker as broker
 from tools.silverfish import native_loot, native_quest, native_rewards, native_wire_quest, party
 from tools.silverfish.travel import BLACK_MARKET, CITY
 
@@ -264,3 +264,54 @@ class MeetBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay["effect"], "native_quest_already_settled")
         self.assertEqual(self.bridge.command.await_count, 2)
         self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_broker_station_settles_exact_guest_objective_in_memory(self):
+        host, board = self.host, native_board_contract
+        host.resident_native_host, host.zone_epoch = True, "a" * 32
+        host.last_game["native_guest_save_retention"] = True
+        pawn, objective = self.members["scout"]["pawn"], "91" * 16
+        host.pending_guest_saves["scout"] = (pawn, {})
+        target = f"{host.zone_epoch}|{native_broker.STATION}"
+
+        async def command(action, verb, mode, actor, station, quest, *inspection, timeout):
+            self.assertEqual((action, verb, actor, station), (board.BROKER_COMMAND, "turnin", pawn, native_broker.STATION))
+            if quest == native_broker.DRILL_ID:
+                raise RuntimeError("stock_board_contract_wrong_turnin")
+            self.assertEqual(quest, native_broker.QUEST_ID)
+            applying = mode == "apply"
+            if applying:
+                self.assertEqual(inspection, (objective, "1", "2|-10|10000|1|0"))
+            row = (board.COMMAND, verb, mode, BLACK_MARKET, pawn, station, quest,
+                   "applied" if applying else "qualified", "2", "-10" if applying else "2", "-10",
+                   "300", "10300" if applying else "300", "3", "4" if applying else "3",
+                   "10000", "1", objective, "1", "0", objective if applying else "-")
+            return {"state": "hosting", "map": BLACK_MARKET, board.MENU_REPLY: True, board.KEY: board.parse(row)}
+
+        self.bridge.command.side_effect = command
+        with self.assertRaisesRegex(party.RuleError, "stale_visit"):
+            await native_broker.interact_resident(host, self.bridge, "scout", f"{'b' * 32}|{native_broker.STATION}")
+        self.bridge.command.assert_not_awaited()
+
+        result = await native_broker.interact_resident(host, self.bridge, "scout", target)
+        self.assertEqual((result["step"], result["objective_owner"], result["consumed_guid"], result["wallet"]),
+                         (-10, "scout", objective, 10_300))
+        self.assertEqual(host.party["players"]["scout"][native_rewards.PENDING], 1)
+        self.assertEqual(self.bridge.command.await_count, 3)
+        self.assertFalse(host.native_checkpoint_unsafe)
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_broker_station_does_not_pick_between_two_stock_offers(self):
+        host, board = self.host, native_board_contract
+        host.resident_native_host, host.zone_epoch = True, "a" * 32
+        self.bridge.command.side_effect = None
+        async def command(action, verb, mode, pawn, station, quest, *, timeout):
+            self.assertEqual((action, verb, mode), (board.BROKER_COMMAND, "turnin", "inspect"))
+            return {"state": "hosting", "map": BLACK_MARKET, board.MENU_REPLY: True, board.KEY: {
+                "verb": verb, "mode": mode, "map": BLACK_MARKET, "pawn": pawn, "board": station, "quest": quest,
+                "state": "qualified"}}
+        self.bridge.command.side_effect = command
+        with self.assertRaisesRegex(party.RuleError, "choose_exact_quest"):
+            await native_broker.interact_resident(host, self.bridge, "scout", f"{host.zone_epoch}|{native_broker.STATION}")
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(host.party.get("native_quests", {}), {})
+        host.checkpoint_native.assert_not_awaited()

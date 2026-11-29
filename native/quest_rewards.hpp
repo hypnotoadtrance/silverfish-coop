@@ -37,6 +37,8 @@ namespace silverfish::native_quest_rewards
         int final_step{}, cash{}, xp{};
         std::span<const BoardObjective> objectives;
         std::span<RC::Unreal::UClass* const> rewards;
+        // Stock debt vouchers apply immediately and never enter the recipient's inventory.
+        bool immediate_voucher{};
     };
 
     struct BoardRedemptionResult

@@ -287,6 +287,20 @@ namespace
 
 namespace silverfish::native_broker_input
 {
+    U::UObject* resident_station(U::UWorld* world, U::UObject* component)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || world->GetPathName() != world_path) return nullptr;
+        auto* station = find<U::UObject>(station_path);
+        auto* box = object(station, STR("Box"));
+        auto* buyer = field<U::FByteProperty>(station, STR("Buyer"));
+        if (!exact(station, find<U::UClass>(station_class)) || !station->HasAnyFlags(U::RF_WasLoaded) ||
+            !in_world(station, world) || static_cast<U::AActor*>(station)->GetLevel() != object(world, STR("PersistentLevel")) ||
+            !exact(box, find<U::UClass>(STR("/Script/Engine.BoxComponent"))) || box->GetOuterPrivate() != station ||
+            (component && component != box) || !buyer || buyer->GetEnum().Get() != find<U::UEnum>(buyer_enum) ||
+            buyer->GetPropertyValueInContainer(station) != broker_buyer) return nullptr;
+        return station;
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;

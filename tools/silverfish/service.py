@@ -130,7 +130,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         *native_finite_shop.ACTIONS, native_npc_barter.OPEN, native_npc_barter.EXCHANGE,
                         *native_resident_barter.ACTIONS,
                         native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_enemy_loot.CLAIM, native_stock_enemy_drops.CLAIM,
-                        native_resident_placed_pickup.ACTION,
+                        native_resident_placed_pickup.ACTION, native_broker.RESIDENT_INTERACT,
                         native_mushrooms.CLAIM, native_critters.ACTION,
                         native_prop_carry.ACTION, native_flare.ACTION,
                         *native_guest_weapon.GUEST_ACTIONS, native_guest_weapon.SELECT_EQUIPMENT,
@@ -2858,7 +2858,7 @@ class Host:
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
-            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS,
+            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS, native_broker.RESIDENT_INTERACT,
             native_prop_carry.ACTION, native_prop_carry.AIM, native_resident_bags.RECOVER, native_resident_bags.PAGE,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
@@ -3110,6 +3110,8 @@ class Host:
                 result = {"native_quest_page": native_quest_catalog.page(await self.read_quest_catalog(bridge), target)}
             elif action == native_broker.INTERACT:
                 result = await native_broker.interact(self, bridge, character, target)
+            elif action == native_broker.RESIDENT_INTERACT and self.resident_native_host:
+                result = await native_broker.interact_resident(self, bridge, character, target)
             elif action in (native_dialogue.OPEN, native_dialogue.CHOOSE):
                 if not self.dialogue_sessions:
                     raise party.RuleError("native_dialogue_unavailable")
@@ -5174,6 +5176,18 @@ class Host:
             except (OSError, RuntimeError, ValueError) as error:
                 self.control.event("native_resident_placed_pickup_refused", operation_id=operation,
                                    reason=str(error), source=source)
+        await self.resident_placed_pickups.refresh_respawns(self, bridge)
+
+    async def service_resident_broker_station(self, bridge):
+        for identity, sequence, station in bridge.resident_broker_presses(host=True):
+            game = self.last_game
+            if self.stopping or identity != (game.get("save_scope"), game.get("map"),
+                                             game.get("pawns", {}).get("local", {}).get("name")):
+                continue
+            try:
+                await native_broker.interact_resident(self, bridge, "host", f"{self.zone_epoch}|{station}")
+            except (OSError, RuntimeError, ValueError) as error:
+                self.control.event("native_resident_broker_station_refused", sequence=sequence, reason=str(error))
 
     async def service_resident_inventory_drops(self, bridge):
         await self.resident_drops.reconcile(self, bridge)
@@ -5190,7 +5204,8 @@ class Host:
 
         for kind, scope, donor, sequence, target in bridge.resident_host_drop_births(area, epoch):
             if (scope, donor) == (save_scope, pawn):
-                source_kind = "stock-enemy-drop" if kind == resident_drops.ENEMY_REPORT else "stock-drop"
+                source_kind = {resident_drops.ENEMY_REPORT: "stock-enemy-drop",
+                               resident_drops.BURIED_REPORT: "stock-buried-drop"}.get(kind, "stock-drop")
                 operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:{source_kind}:{sequence}").hex
                 self.resident_drop_inputs.append((seat, epoch, kind, operation, target))
         for _ in range(_NATIVE_REQUESTS_PER_PASS):
@@ -5379,6 +5394,8 @@ class Host:
                     self.resident_party.host_presses(self, bridge, bridge.resident_party_presses())
                     await self.resident_party.project(self, bridge)
                 await self.resident_quest_rewards.settle(self, bridge)
+                if self.last_game.get("map") == native_broker.BLACK_MARKET:
+                    await self.service_resident_broker_station(bridge)
             if not self.stopping:
                 await self.service_resident_placed_pickups(bridge)
                 if not self.resident_placed_pickups.pending:
@@ -8591,6 +8608,10 @@ class Client:
                     inputs.extend(self.resident_power_inputs(scope))
                     inputs.extend(native_ladder.resident_inputs(self, scope))
                     inputs.extend(self.resident_world_loot_inputs(scope))
+                    for identity, sequence, station in self.bridge.resident_broker_presses():
+                        if scope is not None and identity == (*scope[:2], self.last_game.get("save_scope"), *scope[2:]):
+                            operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:broker:{sequence}").hex
+                            inputs.append((operation, f"{scope[1]}|{station}"))
                     if scope is not None:
                         selected = self.last_game.get("save_scope")
                         if len(drop_requests) < _LOCAL_STOCK_INPUT_BACKLOG:
@@ -8942,6 +8963,11 @@ class Client:
         return result
 
     async def apply_stock_interaction(self, scope, operation, target):
+        if target == f"{scope[1]}|{native_broker.STATION}":
+            result = await self.gameplay_action(native_broker.RESIDENT_INTERACT, operation, target)
+            if self.stock_interaction_scope() == scope:
+                self.guest_ui.queue_stock_inventory(self)
+            return result
         if loot := native_world_loot.target_parts(target):
             action, claim = self.world_loot.claim_target(self.last_game, loot)
             source = self.world_loot.items.get(loot[1])

@@ -994,6 +994,15 @@ namespace
         return instance;
     }
 
+    Unreal::UFunction* stock_carry_refresh(Unreal::UObject* instance)
+    {
+        auto* refresh = find<Unreal::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
+        return instance && refresh && refresh->GetOuterPrivate() == instance->GetClassPrivate() &&
+            instance->GetFunctionByNameInChain(Unreal::FName{STR("Calc_CarryWeight")}) == refresh &&
+            !refresh->GetNumParms() && !refresh->GetParmsSize() && !refresh->GetReturnProperty() &&
+            !refresh->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ? refresh : nullptr;
+    }
+
     template <bool enemy, bool merge_only, typename Qualify>
     silverfish::loot_escrow::ClaimResult claim_row(const Qualify& qualify, Address scratch, Address container,
                                                  const Guid& guid, bool include_row)
@@ -1384,7 +1393,21 @@ namespace silverfish::loot_escrow
         };
         try
         {
-            return claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch), 0, guid, true);
+            Owner owner;
+            if (!qualify(owner)) return {false, "native_drop_claim_unavailable"};
+            auto* instance = save == stock ? canonical_game_instance(owner) : nullptr;
+            auto* refresh = save == stock ? stock_carry_refresh(instance) : nullptr;
+            if (save == stock && !refresh) return {false, "native_drop_stock_carry_schema"};
+
+            auto result = claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch), 0, guid, true);
+            if (!refresh || !result.accepted || result.status == "already_claimed") return result;
+            if (!qualify(owner) || canonical_game_instance(owner) != instance)
+                return {false, "mutation_unverified_native_drop_carry_scope"};
+            // Stock pickup recalculates carry weight and the passive effects derived from this backpack.
+            instance->ProcessEvent(refresh, nullptr);
+            if (!qualify(owner) || canonical_game_instance(owner) != instance)
+                return {false, "mutation_unverified_native_drop_carry_scope"};
+            return result;
         }
         catch (const std::exception&)
         {
@@ -1413,12 +1436,8 @@ namespace silverfish::loot_escrow
         if (save == canonical)
         {
             instance = canonical_game_instance(owner);
-            refresh = find<Unreal::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
-            if (!instance || !refresh || refresh->GetOuterPrivate() != instance->GetClassPrivate() ||
-                instance->GetFunctionByNameInChain(Unreal::FName{STR("Calc_CarryWeight")}) != refresh ||
-                refresh->GetNumParms() || refresh->GetParmsSize() || refresh->GetReturnProperty() ||
-                refresh->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
-                return {false, "native_placed_pickup_carry_schema"};
+            refresh = stock_carry_refresh(instance);
+            if (!refresh) return {false, "native_placed_pickup_carry_schema"};
         }
         Inventory inventory;
         if (!inventory.bind()) return {false, "native_placed_pickup_inventory_schema"};

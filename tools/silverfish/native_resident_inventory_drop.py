@@ -15,6 +15,7 @@ from .local_bridge import LocalCommandNotSubmitted
 
 REPORT = "native-resident-inventory-drop"
 ENEMY_REPORT = "native-resident-enemy-drop"
+BURIED_REPORT = "native-resident-buried-drop"
 CLAIM = "native-resident-inventory-reclaim"
 RELEASE = "native-resident-inventory-drop-release"
 MOTION = "native-resident-inventory-drop-motion"
@@ -25,6 +26,10 @@ PENDING = "native_resident_inventory_drop_pending"
 INPUT = b"native-resident-inventory-drop-guest\t"
 HOST_INPUT = b"native-resident-inventory-drop-host\t"
 ENEMY_INPUT = b"native-resident-enemy-drop-host\t"
+BURIED_INPUT = b"native-resident-buried-drop-host\t"
+_HOST_ACTIONS = {HOST_INPUT: REPORT, ENEMY_INPUT: ENEMY_REPORT, BURIED_INPUT: BURIED_REPORT}
+HOST_INPUTS = tuple(_HOST_ACTIONS)
+_STOCK_BIRTHS = frozenset((ENEMY_REPORT, BURIED_REPORT))
 MOTION_INPUT = b"native-resident-drop-motion-guest\t"
 HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
 POSE_TAG = b"SFD1"
@@ -68,7 +73,7 @@ def _validate_report(report, area, epoch):
 
 
 def parse_input(raw, area, *, host_epoch=None):
-    if not raw.startswith((HOST_INPUT, ENEMY_INPUT) if host_epoch else INPUT):
+    if not raw.startswith(HOST_INPUTS if host_epoch else INPUT):
         return None
     try:
         tokens = raw.decode("utf-8").removesuffix("\n").split("\t")
@@ -95,7 +100,7 @@ def parse_host_input(raw, area, epoch):
     outcome = parse_input(raw, area, host_epoch=epoch)
     if outcome is not None:
         _, scope, pawn, sequence, report = outcome
-        kind = ENEMY_REPORT if raw.startswith(ENEMY_INPUT) else REPORT
+        kind = next(action for prefix, action in _HOST_ACTIONS.items() if raw.startswith(prefix))
         return kind, scope, pawn, sequence, report
     return None
 
@@ -276,7 +281,7 @@ class HostDrops:
     async def perform(self, host, bridge, character, kind, target, operation):
         area, epoch = host.last_game.get("map"), host.zone_epoch
         pawn = native_loot._scope(host, character)
-        if ((kind not in ACTIONS and (kind != ENEMY_REPORT or character != "host"))
+        if ((kind not in ACTIONS and (kind not in _STOCK_BIRTHS or character != "host"))
                 or not record.valid_id(operation) or not isinstance(target, str)
                 or not pawn or not host.resident_native_host or host.stopping or host.transitioning
                 or host.last_game.get("state") != "hosting" or host.party["wipe"]):
@@ -302,8 +307,8 @@ class HostDrops:
                 return self.replays.get((epoch, character, operation), receipt["result"])
 
         drops = host.party.get(record.STATE, {})
-        reporting = kind in (REPORT, ENEMY_REPORT)
-        enemy = kind == ENEMY_REPORT
+        stock_birth = kind in _STOCK_BIRTHS
+        reporting = kind == REPORT or stock_birth
         if reporting:
             try:
                 report = _validate_report(json.loads(target), area, epoch) if len(target.encode("utf-8")) <= MAX_REPORT_BYTES else None
@@ -314,7 +319,7 @@ class HostDrops:
             drop_id, slot = operation, f"SFCoop_{operation}"
             guid, item = report["guid"], report["class_path"]
             active = [row for row in drops.values() if row["claim_id"] is None]
-            if enemy:
+            if stock_birth:
                 capacity = sum(row.get("enemy") is True and row["map"] == area for row in active)
                 capacity_reached = capacity >= record.MAX_ACTIVE_ENEMY_PER_MAP
             else:
@@ -363,7 +368,7 @@ class HostDrops:
             row = {"owner": character, "guid": guid, "class_path": item, "quantity": report["quantity"],
                    "map": area, "location": list(transform["position"]), "transform": transform,
                    "claim_id": None, "escrow": {"slot": slot, "map": area, "pending": True}}
-            if enemy:
+            if stock_birth:
                 row["enemy"] = True
             candidate.setdefault(record.STATE, {})[drop_id] = row
             self.actors[drop_id] = (epoch, character, report["actor"])
@@ -385,7 +390,7 @@ class HostDrops:
             except (KeyError, ValueError, RuntimeError) as error:
                 raise party.RuleError(PENDING) from error
             if original.get("enemy"):
-                # The claim receipt handles retries. Consumed NPC drops do not occupy the active loot ledger.
+                # Preserve the receipt without keeping a consumed stock birth in the active loot ledger.
                 del candidate[record.STATE][drop_id]
             else:
                 candidate[record.STATE][drop_id] = row

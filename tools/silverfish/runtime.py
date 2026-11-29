@@ -25,7 +25,7 @@ from .guest_request_scope import mark_effect
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
 from . import native_finite_shop, native_resident_barter, native_resident_barter_guest, native_rest, native_rewards, native_shop_view
 from .native_finite_shop import parse_item as parse_finite_shop_item, parse_summary as parse_finite_shop_summary
-from . import native_board_contract, native_stock_quest_journal
+from . import native_board_contract, native_broker, native_stock_quest_journal
 from . import native_authored_pickup, native_borough_barter, native_dead_drop, native_ladder, native_dialogue, native_downed_markers, native_enemy_shells, native_flood_jammer, native_mosby_station_view, native_mosby_tape
 from . import native_npc_barter
 from . import native_cistern_lockpick, native_datasilo_door, native_datasilo_lift, native_mindcore, native_mindcore_carry, native_mindcore_fixture, native_mindcore_view
@@ -1155,6 +1155,7 @@ class Bridge:
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
                                    (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view",
                                     native_resident_barter_guest.EVENT_ROW.encode(), native_resident_barter_guest.CONFIRM_ROW.encode(),
+                                    native_broker.GUEST_INPUT, native_broker.HOST_INPUT,
                                     native_rest.SELECTION.encode())}
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
@@ -1288,8 +1289,7 @@ class Bridge:
                     self._local_resident_loot_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-host\t"):
                     self._local_resident_host_drop_presses.append(record)
-                elif record.startswith((native_resident_inventory_drop.INPUT, native_resident_inventory_drop.HOST_INPUT,
-                                        native_resident_inventory_drop.ENEMY_INPUT)):
+                elif record.startswith((native_resident_inventory_drop.INPUT, *native_resident_inventory_drop.HOST_INPUTS)):
                     self._local_resident_drop_inputs.append(record)
                 elif record.startswith((native_resident_inventory_drop.MOTION_INPUT,
                                         native_resident_inventory_drop.HOST_MOTION_INPUT)):
@@ -1481,6 +1481,20 @@ class Bridge:
             if (sequence := _held_input_sequence(serial)) and native_loose_pickup.actor_map(source) == identity[-2]:
                 presses.append((*identity, source, class_path, sequence))
         return presses
+
+    def resident_broker_presses(self, *, host=False):
+        tag = native_broker.HOST_INPUT if host else native_broker.GUEST_INPUT
+        for raw in self._take_local_inputs(self._local_menu_inputs[tag]):
+            try:
+                fields = tuple(raw.decode("ascii").split("\t"))
+            except UnicodeError:
+                continue
+            if len(fields) != (6 if host else 8):
+                continue
+            *identity, sequence, station = fields[1:]
+            if ((serial := _held_input_sequence(sequence)) and station == native_broker.STATION
+                    and identity[-2] == native_broker.BLACK_MARKET):
+                yield tuple(identity), serial, station
 
     def stock_interaction_ready(self, *, crates=False) -> bool:
         pending = ((self._local_crate_records, self._local_resident_crate_presses) if crates else
@@ -4519,10 +4533,12 @@ class Bridge:
             raise RuntimeError("The stock board receipt did not verify the requested menu")
         row = rows[1]
         reply = {"state": phase, "map": area, tag: True, "ack": {"id": nonce, "result": result, "message": message}}
-        if fields[1] == native_board_contract.COMMAND and len(fields) in (7, 10, 11):
+        if fields[1] in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND) and len(fields) in (7, 10, 11):
             verb, mode, pawn, board, quest = fields[2:7]
             if (phase != "hosting" or not native_board_contract.board_matches_map(board, area)
-                    or row[:7] != [fields[1], verb, mode, area, pawn, board, quest]):
+                    or fields[1] == native_board_contract.BROKER_COMMAND and
+                    (board != native_broker.STATION or verb != "turnin" or quest not in native_broker.QUESTS)
+                    or row[:7] != [native_board_contract.COMMAND, verb, mode, area, pawn, board, quest]):
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
                 proof = native_board_contract.parse(row)
@@ -4793,6 +4809,7 @@ class Bridge:
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
+                          native_resident_placed_pickup.RESPAWNS,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
                           "native-resident-transport-stock", "native-resident-host-scripted-travel",
                           "native-resident-host-dream-travel",
@@ -4842,6 +4859,8 @@ class Bridge:
                 return native_resident_inventory_drop.parse_reply(raw, fields)
             if action in (native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW):
                 return native_resident_placed_pickup.parse_reply(raw, fields)
+            if action == native_resident_placed_pickup.RESPAWNS:
+                return native_resident_placed_pickup.parse_respawns(raw, fields)
             if action == native_resident_consumable.ACTION:
                 return native_resident_consumable.parse_reply(raw, fields)
             if action in native_resident_combat.ACTIONS:
@@ -4950,7 +4969,8 @@ class Bridge:
                            *native_stock_switch.ACTIONS)
                     and raw.startswith("native-stock-interaction-reply\t")):
                 return self._local_stock_interaction_reply(raw, fields)
-            if (action in (native_board_contract.COMMAND, native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
+            if (action in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
+                           native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
                            native_board_contract.MENU_RESULT)
                     and raw.startswith(native_board_contract.MENU_REPLY + "\t")):
                 return self._local_board_menu_reply(raw, fields)

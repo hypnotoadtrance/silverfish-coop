@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace RC::LuaMadeSimple
 {
@@ -25,6 +26,21 @@ namespace silverfish::native_authored_pickup
         RC::Unreal::UObject *actor{}, *box{}; // Borrowed for the current game-thread call.
         std::string source, class_path;
     };
+
+    struct StockRespawn
+    {
+        std::string source, class_path;
+        bool available{};
+    };
+
+    struct StockRespawnFrame
+    {
+        std::uint64_t revision{};
+        std::vector<StockRespawn> rows;
+    };
+
+    std::optional<StockRespawnFrame> resident_stock_respawns(RC::Unreal::UWorld* world,
+        RC::Unreal::UObject* canonical, std::uint64_t known_revision);
 
     std::optional<ResidentSource> resident_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* focus);
     std::optional<ResidentSource> resident_nearby_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* screen,

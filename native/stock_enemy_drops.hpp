@@ -16,7 +16,8 @@ namespace silverfish::stock_enemy_drops
     bool track_observer_reward(RC::Unreal::UObject* observer, RC::Unreal::UObject* reward);
     bool verify_live_drop(std::uintptr_t host, std::uintptr_t actor, std::uint64_t sequence,
                           shared_loot::EscrowOwner& context, RC::Unreal::UObject*& drop);
-    struct OrdinaryDrop { std::uint64_t sequence; std::string_view body; };
+    enum class OrdinaryOrigin { enemy, buried };
+    struct OrdinaryDrop { std::uint64_t sequence; OrdinaryOrigin origin; std::string_view body; };
     std::optional<OrdinaryDrop> observe_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* canonical);
     void consume_ordinary_drop(std::uint64_t sequence);

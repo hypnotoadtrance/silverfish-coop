@@ -41,6 +41,7 @@
 #include "stock_creator.hpp"
 #include "stock_creator_fixture.hpp"
 #include "stock_board_contract.hpp"
+#include "broker_input.hpp"
 #include "stock_board_view.hpp"
 #include "stock_door.hpp"
 #include "stock_power.hpp"
@@ -155,6 +156,7 @@ namespace
     constexpr std::string_view guest_storm_action = "native-weather-ambience-apply";
     constexpr std::string_view board_catalog_action = "native-board-contract-catalog";
     constexpr std::string_view board_contract_action = "native-board-contract";
+    constexpr std::string_view broker_station_action = "native-resident-broker-station";
     constexpr std::string_view board_open_action = "native-wire-board-stock-open";
     constexpr std::string_view board_result_action = "native-wire-board-stock-result";
     constexpr std::string_view quest_capture_action = "native-stock-quest-journal-capture";
@@ -211,12 +213,14 @@ namespace
         resident_matrix_stock, resident_host_matrix_travel,
         campaign_map_package,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
-        resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project, resident_quest_xp, resident_quest_xp_project,
+        resident_board_catalog, resident_board_contract, resident_broker_station, resident_board_view, resident_quest_capture,
+        resident_quest_project, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_wallet_sync, resident_wallet_report, resident_reputation_project, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
         resident_rest_inspect, resident_rest_apply,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
-        resident_placed_claim, resident_placed_view, resident_drop_escrow, resident_transport_stock, resident_rest_travel,
+        resident_placed_claim, resident_placed_view, resident_placed_respawns, resident_drop_escrow,
+        resident_transport_stock, resident_rest_travel,
         resident_cube_options, resident_dream_stock,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim, resident_world_drop_release,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
@@ -415,6 +419,7 @@ namespace
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
         std::pair{"native-loot-release-escrows", NativeCommand::resident_crate_release},
         std::pair{"native-resident-placed-pickup", NativeCommand::resident_placed_claim},
+        std::pair{"native-resident-placed-respawns", NativeCommand::resident_placed_respawns},
         std::pair{"native-resident-drop-escrow", NativeCommand::resident_drop_escrow},
         std::pair{"native-resident-transport-stock", NativeCommand::resident_transport_stock},
         std::pair{"native-resident-host-rest-travel", NativeCommand::resident_rest_travel},
@@ -441,6 +446,7 @@ namespace
     bool resident_quest_command(NativeCommand action)
     {
         return action == NativeCommand::resident_board_catalog || action == NativeCommand::resident_board_contract ||
+            action == NativeCommand::resident_broker_station ||
             action == NativeCommand::resident_board_view || action == NativeCommand::resident_quest_capture ||
             action == NativeCommand::resident_quest_project || action == NativeCommand::resident_quest_xp ||
             action == NativeCommand::resident_quest_xp_project;
@@ -452,6 +458,7 @@ namespace
         {
             case NativeCommand::resident_board_catalog: return count >= 4 && count <= 6;
             case NativeCommand::resident_board_contract: return count == 7 || count == 10 || count == 11;
+            case NativeCommand::resident_broker_station: return count == 7 || count == 10;
             case NativeCommand::resident_board_view: return count == 7;
             case NativeCommand::resident_quest_capture: return count == 3;
             case NativeCommand::resident_quest_project: return count == 5;
@@ -559,6 +566,7 @@ namespace
                 if (action == prop_action) return NativeCommand::resident_prop_host;
                 if (action == "native-resident-ladder") return NativeCommand::resident_ladder_apply;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
+                if (action == broker_station_action) return NativeCommand::resident_broker_station;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == rest_inspect_action) return NativeCommand::resident_rest_inspect;
                 if (action == rest_apply_action) return NativeCommand::resident_rest_apply;
@@ -2640,7 +2648,18 @@ namespace
                         continue;
                     }
             }
-            if (auto* board = door_input::resident_stock_board_target(*press))
+            if (press->broker_station)
+            {
+                if (auto* station = silverfish::native_broker_input::resident_station(seat.world, press->component))
+                {
+                    auto row = resident_input_prefix("native-resident-broker-guest", visit, pawn);
+                    row.append(std::to_string(press->sequence)).push_back('\t');
+                    append_status_field(row, RC::to_utf8_string(station->GetFullName()));
+                    row.push_back('\n');
+                    if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+                }
+            }
+            else if (auto* board = door_input::resident_stock_board_target(*press))
             {
                 auto event = board_view::begin(seat.world, seat.pawn, board, visit.visit, press->sequence);
                 if (!event.empty()) board_event = std::move(event);
@@ -6217,7 +6236,8 @@ namespace
                 result = contract::catalog(*connection, fields[2], fields[3],
                     fields.size() >= 5 ? fields[4] : "-", fields.size() == 6 ? fields[5] : "-");
             else
-                result = contract::action(*connection, fields[4], fields[5], fields[6], fields[2], fields[3], fields.subspan(7));
+                result = contract::action(*connection, fields[4], fields[5], fields[6], fields[2], fields[3], fields.subspan(7),
+                    action == NativeCommand::resident_broker_station);
         }
         std::string reply;
         append_loot_columns(reply, {"native-board-menu-reply", "1", fields[0], "hosting", area,
@@ -6426,7 +6446,9 @@ namespace
         {
             const auto drop = silverfish::stock_enemy_drops::observe_ordinary_drop(connection.world, local.actor, local.save);
             if (!drop) break;
-            std::string row{"native-resident-enemy-drop-host\t"};
+            using Origin = silverfish::stock_enemy_drops::OrdinaryOrigin;
+            std::string row{drop->origin == Origin::buried ? "native-resident-buried-drop-host\t"
+                                                           : "native-resident-enemy-drop-host\t"};
             row.append(prefix).append(std::to_string(drop->sequence)).append("\t").append(drop->body).push_back('\n');
             if (!silverfish::local_bridge::queue_input(std::move(row))) break;
             silverfish::stock_enemy_drops::consume_ordinary_drop(drop->sequence);
@@ -6444,7 +6466,19 @@ namespace
         {
             const auto press = door_input::peek_resident_interaction();
             if (!press || press->pawn != local.actor) break;
-            if (press->placed_loose_pickup)
+            if (press->broker_station)
+            {
+                if (auto* station = silverfish::native_broker_input::resident_station(connection.world, press->component))
+                {
+                    std::string row{"native-resident-broker-host\t"};
+                    row.append(host.scope).append("\t").append(host.map).append("\t").append(local.name)
+                        .append("\t").append(std::to_string(press->sequence)).push_back('\t');
+                    append_status_field(row, RC::to_utf8_string(station->GetFullName()));
+                    row.push_back('\n');
+                    if (!silverfish::local_bridge::queue_input(std::move(row))) break;
+                }
+            }
+            else if (press->placed_loose_pickup)
             {
                 std::string row{"native-resident-placed-pickup-host\t"};
                 row.append(host.scope).append("\t").append(host.map).append("\t").append(local.name).push_back('\t');
@@ -6633,6 +6667,34 @@ namespace
                 append_loot_columns(output, {"merge", std::to_string(result.amount), std::to_string(result.before),
                     std::to_string(result.after)});
         }
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+    }
+
+    void dispatch_placed_respawns(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
+    {
+        if (!claim_native_command(ticket, action, fields.size() == 6)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto known = unsigned_field(fields[5]);
+        std::optional<placed_pickup::StockRespawnFrame> frame;
+        if (world && known && *known >= 0 && native_scope_id(fields[2]))
+        {
+            const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
+            if (host && host->phase == observation::Phase::hosting && host->map == fields[3] &&
+                host->scope == fields[2] && host->connection && !host->connection->pawns.empty())
+            {
+                const auto& pawn = host->connection->pawns.front();
+                if (pawn.name == fields[4])
+                    frame = placed_pickup::resident_stock_respawns(world, pawn.save, static_cast<std::uint64_t>(*known));
+            }
+        }
+        std::string output;
+        append_loot_columns(output, {"native-resident-placed-respawns-reply", "1", fields[0], fields[1],
+            fields[2], fields[3], fields[4], frame.has_value() ? "accepted" : "error",
+            frame ? std::to_string(frame->revision) : "native_placed_respawn_scope_unavailable"});
+        if (frame)
+            for (const auto& row : frame->rows)
+                append_loot_columns(output, {"stock", row.source, row.class_path, row.available ? "available" : "hidden"});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
@@ -7037,6 +7099,8 @@ namespace
                 dispatch_resident_bag(ticket, action, fields, engine, native_owner == ResidentOwner::host, typed_body);
             else if (action == NativeCommand::resident_placed_claim || action == NativeCommand::resident_placed_view)
                 dispatch_placed_pickup(ticket, action, fields, engine);
+            else if (action == NativeCommand::resident_placed_respawns)
+                dispatch_placed_respawns(ticket, action, fields, engine);
             else if (action == NativeCommand::resident_world_loot_frame || action == NativeCommand::resident_world_loot_claim ||
                 action == NativeCommand::resident_world_loot_retire || action == NativeCommand::resident_world_drop_release)
                 dispatch_resident_world_loot(ticket, action, fields, *snapshot, engine, native_owner == ResidentOwner::host);
@@ -8224,7 +8288,8 @@ namespace silverfish::local_bridge
         const bool resident_drop = !coop_lua_registered &&
             ((native_resident_owner == ResidentOwner::guest && record.starts_with("native-resident-inventory-drop-guest\t")) ||
              (native_resident_owner == ResidentOwner::host && (record.starts_with("native-resident-inventory-drop-host\t") ||
-                record.starts_with("native-resident-enemy-drop-host\t"))));
+                record.starts_with("native-resident-enemy-drop-host\t") ||
+                record.starts_with("native-resident-buried-drop-host\t"))));
         const auto limit = resident_drop ? resident_drop_input_limit : resident_container ? resident_item_use_limit :
             crate_outcome_input_enabled && record.starts_with("loot-crate-open\t")
             ? crate_outcome_input_limit : input_limit;

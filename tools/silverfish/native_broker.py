@@ -2,7 +2,7 @@
 
 import time
 
-from . import native_rewards, party
+from . import native_board_contract, native_rewards, party
 from .native_gold import valid_guid
 from .travel import BLACK_MARKET
 
@@ -18,6 +18,36 @@ BROKER = "NPC_Broker_C " + LEVEL + "NPC_Broker_C_1"
 STATION = "ItemRequest_TradeStation_BP_C " + LEVEL + "ItemRequest_TradeStation_BP_C_1"
 STEPS = {"missing": None, "active": 1, "ready": 2, "completed": -10}
 INTERACT = "native-quest-interact"
+RESIDENT_INTERACT = "native-resident-broker-interact"
+HOST_INPUT = b"native-resident-broker-host"
+GUEST_INPUT = b"native-resident-broker-guest"
+
+
+async def interact_resident(host, bridge, character, target):
+    if not isinstance(target, str):
+        raise party.RuleError("stock_broker_station_unavailable")
+    visit, separator, station = target.partition("|")
+    board = native_board_contract
+    if not separator or not board.VISIT_ID.fullmatch(visit) or station != STATION or not host.resident_native_host:
+        raise party.RuleError("stock_broker_station_unavailable")
+    board.require_visit(host, visit)
+    area, pawn, _ = board.scope(host, character, station)
+    eligible = []
+    for quest in QUESTS:
+        try:
+            proof = await board._command(host, bridge, "turnin", "inspect", area, pawn, station, quest,
+                                         command=board.BROKER_COMMAND)
+        except party.RuleError as error:
+            if str(error) not in ("stock_board_contract_wrong_turnin", "stock_board_contract_missing_objective"):
+                raise
+        else:
+            if proof["state"] == "qualified":
+                eligible.append((quest, proof))
+    if len(eligible) != 1:
+        raise party.RuleError("stock_broker_objective_required" if not eligible else "stock_broker_choose_exact_quest")
+    quest, proof = eligible[0]
+    return await board.perform(host, bridge, character, "turnin", quest, board=station, visit=visit,
+                               command=board.BROKER_COMMAND, inspected=proof)
 
 
 async def _command(host, bridge, verb: str, pawn: str, *arguments: str, quest_id: str = QUEST_ID) -> dict:

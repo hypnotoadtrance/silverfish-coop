@@ -10,6 +10,7 @@ from .native_map_preflight import valid_campaign_package
 from .travel import PLAYTEST_MAPS
 
 COMMAND = "native-board-contract"
+BROKER_COMMAND = "native-resident-broker-station"
 KEY = "native_board_contract"
 CATALOG = "native-board-contract-catalog"
 CATALOG_KEY = "native_board_contract_catalog"
@@ -185,9 +186,9 @@ def scope(host, actor, selected_board):
     return area, pawn, board
 
 
-async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments):
+async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND):
     try:
-        snapshot = await bridge.command(COMMAND, verb, mode, pawn, board, quest, *arguments, timeout=5)
+        snapshot = await bridge.command(command, verb, mode, pawn, board, quest, *arguments, timeout=5)
     except RuntimeError as error:
         if str(error).startswith(REFUSAL):
             host.native_checkpoint_unsafe = False
@@ -294,7 +295,7 @@ async def catalog(host, bridge, actor, selected_board=None, *, specialized=(), e
     return {CATALOG_KEY: proof}
 
 
-async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None):
+async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None):
     if verb not in {"start", "turnin"} or not quest_id(quest):
         raise party.RuleError("native_board_contract_arguments")
     require_visit(host, visit)
@@ -306,7 +307,8 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None):
 
     host.transitioning = True
     try:
-        before = await _command(host, bridge, verb, "inspect", area, pawn, board, quest)
+        before = inspected if inspected is not None else await _command(
+            host, bridge, verb, "inspect", area, pawn, board, quest, command=command)
         require_visit(host, visit)
         if before["state"] == "already":
             return _present(before)
@@ -326,7 +328,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None):
 
         require_visit(host, visit)
         host.native_checkpoint_unsafe = True
-        result = await _command(host, bridge, verb, "apply", area, pawn, board, quest, *apply_arguments(before))
+        result = await _command(host, bridge, verb, "apply", area, pawn, board, quest, *apply_arguments(before), command=command)
         if result["state"] == "already":
             present = _present(result)
             host.native_checkpoint_unsafe = False

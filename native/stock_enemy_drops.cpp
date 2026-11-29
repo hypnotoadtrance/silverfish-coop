@@ -8,6 +8,7 @@
 #include "loot_escrow.hpp"
 #include "shared_loot.hpp"
 #include "stock_cash.hpp"
+#include "stock_prop_motion.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -80,7 +81,7 @@ namespace
         bool overflow{};
     };
 
-    enum class OrdinaryState { untracked, candidate };
+    using OrdinaryOrigin = silverfish::stock_enemy_drops::OrdinaryOrigin;
 
     struct Drop
     {
@@ -88,7 +89,7 @@ namespace
         std::uint64_t sequence{}, roll{};
         std::string npc, killer, actor_name, class_path;
         bool physics_prop{};
-        OrdinaryState ordinary{OrdinaryState::untracked};
+        std::optional<OrdinaryOrigin> ordinary;
     };
 
     Observation observing;
@@ -110,7 +111,7 @@ namespace
     struct OrdinaryScope
     {
         struct Actor { U::FWeakObjectPtr object; std::string name; };
-        struct Pending { std::uint64_t sequence; std::string body; };
+        struct Pending { std::uint64_t sequence; OrdinaryOrigin origin; std::string body; };
         U::FWeakObjectPtr world, pawn, save;
         std::unordered_map<U::UObject*, Actor> actors;
         std::optional<Pending> pending;
@@ -270,11 +271,13 @@ namespace
     }
 
     void record_drop(U::UObject* actor, const std::string& source, const std::string& killer,
-                     bool physics_prop = false, OrdinaryState native = OrdinaryState::untracked)
+                     bool physics_prop = false, std::optional<OrdinaryOrigin> native = {})
     {
         if (recent.size() == max_recent_drops) recent.pop_front();
         recent.push_back({actor, ++sequence, roll, source, killer, RC::to_utf8_string(actor->GetFullName()),
             RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()), physics_prop, native});
+        if (physics_prop)
+            silverfish::native_stock_prop_motion::observe_stock_loot_birth(static_cast<U::UWorld*>(reported_world.Get()), actor);
     }
 
     U::UObject* finished_stock_spawn(U::FFrame& frame)
@@ -298,6 +301,16 @@ namespace
             std::ranges::any_of(recent, [actor](const auto& row) { return row.actor.Get() == actor; });
     }
 
+    void record_excavated_reward(U::UWorld* world, U::UObject* actor, const std::string& source)
+    {
+        auto* prop = find<U::UClass>(prop_path);
+        const bool physics_prop = prop && actor->IsA(prop);
+        if (physics_prop ? !authority_in_level(static_cast<U::AActor*>(actor), world) : !item_in_world(actor, world)) return;
+        if (already_observed(world, actor) || !begin_roll(world)) return;
+        const auto origin = physics_prop ? std::nullopt : std::optional{OrdinaryOrigin::buried};
+        record_drop(actor, source, {}, physics_prop, origin);
+    }
+
     void record_unearthed(U::UObject* receiver, U::FFrame& frame)
     {
         if (!stock_dig_frame(receiver, frame)) return;
@@ -306,11 +319,7 @@ namespace
 
         auto* actor = finished_stock_spawn(frame);
         if (!actor) return;
-        auto* prop = find<U::UClass>(prop_path);
-        const bool physics_prop = prop && actor->IsA(prop);
-        if (physics_prop ? !authority_in_level(static_cast<U::AActor*>(actor), world) : !item_in_world(actor, world)) return;
-        if (!already_observed(world, actor) && begin_roll(world))
-            record_drop(actor, RC::to_utf8_string(receiver->GetFullName()), {}, physics_prop);
+        record_excavated_reward(world, actor, RC::to_utf8_string(receiver->GetFullName()));
     }
 
     void record_mail_prop(U::UObject* receiver, U::FFrame& frame, const U::TCHAR* graph_path)
@@ -387,10 +396,7 @@ namespace
             silverfish::native_host_dig::record_buried_product(actor);
             return;
         }
-        auto* prop = find<U::UClass>(prop_path);
-        const bool physics_prop = prop && actor->IsA(prop);
-        if (physics_prop ? !authority_in_level(static_cast<U::AActor*>(actor), world) : !item_in_world(actor, world)) return;
-        if (!already_observed(world, actor) && begin_roll(world)) record_drop(actor, scope.source, {}, physics_prop);
+        record_excavated_reward(world, actor, scope.source);
     }
 
     void observe_landing_bolt(U::UObject* receiver, U::FFrame& frame)
@@ -576,7 +582,7 @@ namespace
         {
             auto* actor = item.Get();
             if (item_in_world(actor, world))
-                record_drop(actor, source, finished.killer, false, OrdinaryState::candidate);
+                record_drop(actor, source, finished.killer, false, OrdinaryOrigin::enemy);
         }
     }
 
@@ -633,12 +639,12 @@ namespace silverfish::stock_enemy_drops
             ordinary.pawn = pawn;
             ordinary.save = canonical;
         }
-        if (ordinary.pending) return OrdinaryDrop{ordinary.pending->sequence, ordinary.pending->body};
+        if (ordinary.pending) return OrdinaryDrop{ordinary.pending->sequence, ordinary.pending->origin, ordinary.pending->body};
         if (reported_world.Get() != world) return {};
-        auto found = std::ranges::find_if(recent, [](const auto& row) { return row.ordinary == OrdinaryState::candidate; });
+        auto found = std::ranges::find_if(recent, [](const auto& row) { return row.ordinary.has_value(); });
         if (found == recent.end()) return {};
         auto& drop = *found;
-        drop.ordinary = OrdinaryState::untracked;
+        const auto origin = *std::exchange(drop.ordinary, std::nullopt);
         auto* actor = drop.actor.Get();
         auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
         auto* stacks = field<U::FBoolProperty>(actor, STR("Stacks"));
@@ -678,8 +684,8 @@ namespace silverfish::stock_enemy_drops
         for (const auto value : row->transform) body.append(std::format("\t{:.17g}", value));
         body.append("\t").append(row->row.text);
         ordinary.actors.emplace(actor, OrdinaryScope::Actor{actor, row->actor_name});
-        ordinary.pending = OrdinaryScope::Pending{captured_sequence, std::move(body)};
-        return OrdinaryDrop{ordinary.pending->sequence, ordinary.pending->body};
+        ordinary.pending = OrdinaryScope::Pending{captured_sequence, origin, std::move(body)};
+        return OrdinaryDrop{captured_sequence, origin, ordinary.pending->body};
     }
 
     void consume_ordinary_drop(std::uint64_t sequence)
@@ -711,7 +717,7 @@ namespace silverfish::stock_enemy_drops
         if (const auto found = ordinary.actors.find(actor); found != ordinary.actors.end())
             return found->second.object.Get() == actor;
         return ordinary.world.Get() == reported_world.Get() && std::ranges::any_of(recent, [actor](const auto& row) {
-            return row.ordinary == OrdinaryState::candidate && row.actor.Get() == actor;
+            return row.ordinary.has_value() && row.actor.Get() == actor;
         });
     }
 

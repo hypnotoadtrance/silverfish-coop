@@ -1055,6 +1055,10 @@ namespace
         const auto item_rewards = request.rewards;
         if ((objectives.empty() && item_rewards.empty()) || objectives.size() > 16 || item_rewards.size() > 8)
             return fail("board_objective_arguments_unqualified");
+        if (request.immediate_voucher && (item_rewards.size() != 1 ||
+            item_rewards.front() != find<U::UClass>(STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_1Mil.Item_DebtVoucher_1Mil_C"))))
+            return fail("board_objective_arguments_unqualified");
+        const auto awards_inventory = !item_rewards.empty() && !request.immediate_voucher;
         std::vector<U::UClass*> classes;
         classes.reserve(objectives.size());
         for (std::size_t index = 0; index < objectives.size(); ++index)
@@ -1219,7 +1223,7 @@ namespace
                 redeemed = deposit.redeem(party);
                 if (!objectives.empty()) planned_to.RemoveValues(host_rows, static_cast<int>(objectives.size()));
                 redeemed = redeemed && inventories[0].unchanged();
-                if (redeemed && !item_rewards.empty())
+                if (redeemed && awards_inventory)
                 {
                     // The stock callback creates these complete inventory rows, including any item-specific metadata.
                     U::FScriptArrayHelper awarded(inventory.backpack, to);

@@ -26,6 +26,7 @@ namespace silverfish::native_stock_prop_motion
         const CorpseAnchor& anchor);
 
     // Use the admitted ordinary listen-host snapshot on the game thread.
+    void observe_stock_loot_birth(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope);
     void clear_ordinary_host();
 }

@@ -16,17 +16,20 @@ from .native_gold import valid_guid
 
 ACTION = "native-resident-placed-pickup"
 VIEW = "native-resident-placed-pickup-view"
+RESPAWNS = "native-resident-placed-respawns"
 FRAME = "native_resident_placed_pickups"
 HOST_INPUT = b"native-resident-placed-pickup-host\t"
 GUEST_INPUT = b"native-resident-placed-pickup-guest\t"
 PENDING = "native_placed_pickup_reply_pending"
 REPLY = ACTION + "-reply"
+RESPAWN_REPLY = RESPAWNS + "-reply"
 _VIEW_RESULTS = {"apply": {"added", "present", "merged"}, "retire": {"retired"}, "restore": {"restored"}}
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
 _QUANTITY = re.compile(r"[1-9][0-9]{0,9}")
 _MAX_REPLAYS = 4 * party.RECENT_ACTIONS
 _VIEW_BATCH = 8
 _VIEW_RETRY_SECONDS = .5
+_MAX_RESPAWNS = 2048
 _EMPTY_LEDGER = {}
 
 
@@ -116,13 +119,43 @@ def parse_reply(raw, request):
     if action != ACTION or len(rows) != (3 if status == "merged" else 2):
         raise PickupReplyError("Incomplete native placed pickup outcome")
     item = rows[1]
-    if len(item) != 4 or item[0] != "item" or not valid_guid(item[1]) or item[2] not in ("0", "2"):
+    if len(item) != 4 or item[0] != "item" or not valid_guid(item[1]) or item[2] not in ("0", "1", "2"):
         raise PickupReplyError("Invalid native placed pickup row")
     _item(item[1], request[8], item[3])
     result = {"status": status, "guid": item[1], "mode": int(item[2]), "text": item[3]}
     if status == "merged":
         result["merge"] = _merge(rows[2])
     return result
+
+
+def parse_respawns(raw, request):
+    if len(request) != 6 or len(raw) > 2 * 1024 * 1024 or not raw.endswith("\n"):
+        raise PickupReplyError("Invalid stock respawn reply")
+    rows = raw[:-1].split("\n")
+    header = rows[0].split("\t")
+    if (len(rows) > 1 + _MAX_RESPAWNS or len(header) != 9
+            or tuple(header[:7]) != (RESPAWN_REPLY, "1", *request[:5])):
+        raise PickupReplyError("Unmatched stock respawn reply")
+    status, value = header[7:]
+    if status == "error" and len(rows) == 1 and _REFUSAL.fullmatch(value):
+        raise PickupRefused(value)
+    if status != "accepted" or not _QUANTITY.fullmatch(value):
+        raise PickupReplyError("Invalid stock respawn revision")
+    if value == request[5]:
+        if len(rows) != 1:
+            raise PickupReplyError("Repeated stock respawn revision")
+        return {"revision": int(value), "rows": None}
+    stock = {}
+    for body in rows[1:]:
+        fields = body.split("\t")
+        if len(fields) != 4:
+            raise PickupReplyError("Invalid stock respawn occurrence")
+        kind, source, class_path, availability = fields
+        if (kind != "stock" or source in stock or _source(source, class_path) != request[3]
+                or availability not in ("available", "hidden")):
+            raise PickupReplyError("Unmatched stock respawn occurrence")
+        stock[source] = class_path, availability == "available"
+    return {"revision": int(value), "rows": stock}
 
 
 def _host_visit(host):
@@ -168,6 +201,41 @@ class HostClaims:
         self._retry_at = 0.0
         self._last_deferred = None
         self._publication = None
+        self._stock_visit = None
+        self._stock_revision = 0
+        self._stock_respawns = {}
+        self._next_stock_probe = 0.0
+
+    def _stock_available(self, visit, source, class_path):
+        return self._stock_visit == visit and self._stock_respawns.get(source) == (class_path, True)
+
+    async def refresh_respawns(self, host, bridge):
+        visit = _host_visit(host)
+        if not visit or host.transitioning or host.native_checkpoint_unsafe or not bridge.local_bridge:
+            return
+        if self._stock_visit != visit:
+            self._stock_visit, self._stock_revision, self._stock_respawns = visit, 0, {}
+            self._next_stock_probe = 0.0
+            self._publication = None
+        now = time.monotonic()
+        if now < self._next_stock_probe:
+            return
+        _, _, area, scope = visit
+        pawn = native_loot._scope(host, "host")
+        if not named_actor(area, pawn, "Player_FP_C"):
+            return
+        self._next_stock_probe = now + 1
+        try:
+            observed = await bridge.command(RESPAWNS, scope, area, pawn, str(self._stock_revision),
+                                            timeout=1, update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if _host_visit(host) != visit or self._stock_visit != visit or host.transitioning:
+            return
+        if observed["rows"] is not None:
+            self._stock_respawns = observed["rows"]
+            self._stock_revision = observed["revision"]
+            self._publication = None
 
     def frame(self, host):
         visit = _host_visit(host)
@@ -177,10 +245,13 @@ class HostClaims:
         ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
         if self._publication and self._publication[0] == visit and self._publication[1] is ledger:
             return self._publication[2]
-        items = {source: row["class_path"] for source, row in ledger.items()
-                 if row["map"] == area
-                 and (row["mode"] == 0 and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident"))
-                 and _source(source, row["class_path"]) == area}
+        items = ({source: class_path for source, (class_path, available) in self._stock_respawns.items() if not available}
+                 if self._stock_visit == visit else {})
+        for source, row in ledger.items():
+            if row["map"] != area or _source(source, row["class_path"]) != area:
+                continue
+            if (row["mode"] in (0, 1) and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident")):
+                items[source] = row["class_path"]
         frame = {"session": session, "epoch": epoch, "map": area, "items": items}
         self._publication = visit, ledger, frame
         return frame
@@ -216,7 +287,8 @@ class HostClaims:
                     raise party.RuleError("operation_id_conflict")
                 raise party.RuleError(PENDING)
             previous = host.party.get(native_loose_pickup.STATE, {}).get(source)
-            if previous and (previous["epoch"] == epoch or previous["mode"] != 0):
+            if previous and (previous["epoch"] == epoch or previous["mode"] == 2
+                             or previous["mode"] == 1 and not self._stock_available(visit, source, class_path)):
                 raise party.RuleError("native_placed_pickup_already_claimed")
             return await self._dispatch(host, bridge, claim)
 
@@ -283,7 +355,7 @@ class HostClaims:
         result = native_inventory_grant.with_pickup_row(
             host, {native_inventory_grant.PICKUP: {"guid": row["guid"], "text": row["text"]}},
             result, owner, area, row["guid"])
-        if owner == "host" or row["mode"] == 2:
+        if owner == "host" or row["mode"] != 0:
             host.pending_host_save = True
         if owner != "host":
             host.queue_guest_save(owner, claim.pawn, game=claim.game)
@@ -301,7 +373,7 @@ class HostClaims:
     @staticmethod
     def _read_receipt(row, class_path):
         if (not isinstance(row, dict) or row.get("status") not in ("claimed", "merged")
-                or not valid_guid(row.get("guid")) or type(row.get("mode")) is not int or row["mode"] not in (0, 2)):
+                or not valid_guid(row.get("guid")) or type(row.get("mode")) is not int or row["mode"] not in (0, 1, 2)):
             raise PickupReplyError("Invalid native placed pickup receipt")
         _item(row["guid"], class_path, row.get("text"))
         merged = row.get("merge")
