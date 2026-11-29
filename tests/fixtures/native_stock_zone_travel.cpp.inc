@@ -1621,18 +1621,83 @@ namespace
     {
         Seat seat;
         Lease lease;
-        Clock::time_point expires;
+        Clock::time_point start, expires;
+        bool walk{};
+        U::FStructProperty* movement_input{};
+        FixtureVector origin{};
+        double max_walk_cm{};
     };
     std::optional<CrossroadsFrameSample> crossroads_frame_sample;
 
-    std::string start_crossroads_frame_fixture(const Seat& seat, const Lease& lease)
+    void stop_crossroads_walk(CrossroadsFrameSample& sample)
+    {
+        if (auto* property = std::exchange(sample.movement_input, nullptr))
+        {
+            auto* pawn = sample.seat.pawn.Get();
+            if (live(pawn) && field<U::FStructProperty>(pawn, STR("MovementInput")) == property)
+            {
+                constexpr std::array<double, 2> neutral{};
+                std::memcpy(property->ContainerPtrToValuePtr<void>(pawn), neutral.data(), sizeof(neutral));
+            }
+        }
+    }
+
+    void drive_crossroads_walk(CrossroadsFrameSample& sample, Clock::time_point now)
+    {
+        if (!sample.movement_input || now < sample.start) return;
+        auto* pawn = U::Cast<U::AActor>(sample.seat.pawn.Get());
+        auto* controller = sample.seat.controller.Get();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - sample.start).count();
+        if (!stock_actor(pawn, sample.seat.world.Get(), 2) || !live(controller) ||
+            object_field(controller, STR("Pawn")) != pawn || !bool_field(pawn, STR("MoveInputs_Enabled"), true) ||
+            !bool_field(pawn, STR("Dead"), false) || elapsed >= 6000)
+        {
+            stop_crossroads_walk(sample);
+            return;
+        }
+        const auto position = pawn->K2_GetActorLocation();
+        const auto distance = std::hypot(position.X() - sample.origin[0], position.Y() - sample.origin[1]);
+        if (!std::isfinite(distance) || !std::isfinite(position.Z()) ||
+            distance > 450. || std::abs(position.Z() - sample.origin[2]) > 75.)
+        {
+            stop_crossroads_walk(sample);
+            return;
+        }
+        sample.max_walk_cm = std::max(sample.max_walk_cm, distance);
+        constexpr std::array<std::array<double, 2>, 4> steps{{{0., .6}, {0., -.6}, {.6, 0.}, {-.6, 0.}}};
+        const auto& direction = steps[(elapsed / 500) % steps.size()];
+        std::memcpy(sample.movement_input->ContainerPtrToValuePtr<void>(pawn), direction.data(), sizeof(direction));
+    }
+
+    std::string start_crossroads_frame_fixture(const Seat& seat, const Lease& lease, const ZoneFixtureRequest& request)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         if (!world || session::world_package(world) != stock_overlaps[1].map)
             return "stock_crossroads_frame_sample_wrong_world";
+        const bool walk = request.pawn == "walk";
+        if (!request.pawn.empty() && !walk) return "stock_crossroads_frame_sample_invalid_mode";
+        const auto now = Clock::now();
+        CrossroadsFrameSample sample{seat, lease, now + std::chrono::milliseconds{300}, now + std::chrono::seconds{12}, walk};
+        if (walk && lease.role == Role::client)
+        {
+            auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
+            auto* property = field<U::FStructProperty>(pawn, STR("MovementInput"));
+            std::array<double, 2> current{};
+            if (!property || property->GetSize() != sizeof(current) ||
+                property->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector2D")) ||
+                !bool_field(pawn, STR("MoveInputs_Enabled"), true) || !bool_field(pawn, STR("Dead"), false))
+                return "stock_crossroads_walk_input_unavailable";
+            std::memcpy(current.data(), property->ContainerPtrToValuePtr<void>(pawn), sizeof(current));
+            if (current != std::array<double, 2>{}) return "stock_crossroads_walk_input_busy";
+            const auto position = pawn->K2_GetActorLocation();
+            sample.origin = {position.X(), position.Y(), position.Z()};
+            if (!std::ranges::all_of(sample.origin, [](double v) { return std::isfinite(v); }))
+                return "stock_crossroads_walk_invalid_origin";
+            sample.movement_input = property;
+        }
         if (!silverfish::local_bridge::start_isolated_tick_sample())
             return "stock_crossroads_frame_sample_unavailable";
-        crossroads_frame_sample = CrossroadsFrameSample{seat, lease, Clock::now() + std::chrono::seconds{12}};
+        crossroads_frame_sample = std::move(sample);
         return "stock-crossroads-frame-sample-started";
     }
 
@@ -1640,13 +1705,17 @@ namespace
     {
         if (!crossroads_frame_sample || request.token != crossroads_frame_sample->lease.token)
             return "stock_crossroads_frame_sample_not_owned";
-        const auto sample = std::exchange(crossroads_frame_sample, std::nullopt);
+        auto sample = std::exchange(crossroads_frame_sample, std::nullopt);
+        stop_crossroads_walk(*sample);
         if (!sample->seat.current(sample->lease))
         {
             silverfish::local_bridge::finish_isolated_tick_sample();
             return "stock_crossroads_frame_sample_scene_changed";
         }
-        return finish_frame_sample("stock-crossroads-frame-sample");
+        auto row = finish_frame_sample("stock-crossroads-frame-sample");
+        if (sample->walk && row.starts_with("stock-crossroads-frame-sample\t"))
+            row += std::format("\t{:.3f}", sample->max_walk_cm);
+        return row;
     }
 
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
@@ -1739,10 +1808,16 @@ namespace
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
-        if (crossroads_frame_sample && Clock::now() >= crossroads_frame_sample->expires)
+        if (crossroads_frame_sample)
         {
-            crossroads_frame_sample.reset();
-            silverfish::local_bridge::finish_isolated_tick_sample();
+            const auto now = Clock::now();
+            if (now >= crossroads_frame_sample->expires)
+            {
+                stop_crossroads_walk(*crossroads_frame_sample);
+                crossroads_frame_sample.reset();
+                silverfish::local_bridge::finish_isolated_tick_sample();
+            }
+            else drive_crossroads_walk(*crossroads_frame_sample, now);
         }
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
         stock_melee_fixture_sample();
@@ -1860,7 +1935,7 @@ namespace
                 else
 #endif
                 if (request->action == 152 && crossroads_frame_fixture_enabled())
-                    result = start_crossroads_frame_fixture(native_scene->seat, *lease);
+                    result = start_crossroads_frame_fixture(native_scene->seat, *lease, *request);
                 else
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
                 if (request->action >= 178 && request->action <= 179 && lease->role == Role::client &&

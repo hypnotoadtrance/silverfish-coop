@@ -442,14 +442,19 @@ async def prove_host_stock_lockpick(shared, fixture, engine, host, identity, cha
             await _restore_lockpick_fixture(fixture, pawn)
 
 
-async def _crossroads_frame_action(fixture, action):
+async def _crossroads_frame_action(fixture, action, mode=""):
     async with asyncio.timeout(8):
-        while (result := await fixture.action(action)) == b"zone_fixture_pause_lease_unavailable":
+        while (result := await fixture.action(action, mode)) == b"zone_fixture_pause_lease_unavailable":
             await asyncio.sleep(.075)
         return result
 
 
 async def sample_crossroads_transport(shared, fixture, worker, identity, side):
+    await _sample_crossroads_transport_window(shared, fixture, worker, identity, side)
+    await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, walk=True)
+
+
+async def _sample_crossroads_transport_window(shared, fixture, worker, identity, side, *, walk=False):
     from collections import deque
     from contextlib import ExitStack
 
@@ -580,7 +585,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         seconds = (finished - started) / 1e9
         result = {
             **identity, "verified": memory_trial, "transport_verified": True,
-            "load": "settled idle", "connection": "private QUIC pair",
+            "load": "guest walking" if walk else "settled idle", "connection": "private QUIC pair",
             "sample_seconds": round(seconds, 3), "counters": delta, "network_target_hz": round(1 / interval, 2),
             "quic_send_bps": round(8 * delta["quic_payload_bytes_sent"] / seconds),
             "quic_receive_bps": round(8 * delta["quic_payload_bytes_received"] / seconds),
@@ -601,13 +606,15 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
     # Let the post-travel traffic settle and arm the existing rendered frame sample.
     await asyncio.sleep(1)
     assert current_visit(), "The exact Crossroads visit is unavailable"
-    armed = await _crossroads_frame_action(fixture, 152)
+    armed = await _crossroads_frame_action(fixture, 152, "walk" if walk else "")
     assert armed == b"stock-crossroads-frame-sample-started", armed
+    phase = "walk" if walk else "frame"
+    proof = "walk" if walk else "transport"
     frame_error = None
     try:
         peer = "b" if guest else "a"
-        runtime.write_json(shared / f"{side}-stock-crossroads-frame-armed.json", scope)
-        await message(shared / f"{peer}-stock-crossroads-frame-armed.json",
+        runtime.write_json(shared / f"{side}-stock-crossroads-{phase}-armed.json", scope)
+        await message(shared / f"{peer}-stock-crossroads-{phase}-armed.json",
                       lambda row: row == scope, timeout=4.5)
         result = await collect()
     finally:
@@ -619,9 +626,9 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        assert tag == "stock-crossroads-frame-sample" and len(values) == 13, interval_frame
+        assert tag == "stock-crossroads-frame-sample" and len(values) == (14 if walk else 13), interval_frame
         (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
-         crate_roll, crate_receipt) = map(int, values)
+         crate_roll, crate_receipt) = map(int, values[:13])
         assert intervals > 0 and 0 < p50 <= p99 <= longest, interval_frame
         assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
                    crate_roll, crate_receipt) >= 0, interval_frame
@@ -633,13 +640,17 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
             "max_resident_us": resident, "max_dispatch_us": dispatch,
             "max_crate_roll_us": crate_roll, "max_crate_receipt_us": crate_receipt,
         }
+        if walk:
+            result["max_walk_cm"] = distance = float(values[13])
+            moved = 50 <= distance <= 450 if guest else distance == 0
+            assert moved, interval_frame
         result["verified"] = True
     except (AssertionError, RuntimeError, ValueError, TimeoutError, OSError) as error:
         result["frame_error"] = repr(error)
         frame_error = error
     finally:
-        runtime.write_json(shared / f"{side}-stock-crossroads-transport-proof.json", result)
-    if CROSSROADS_STATUS_MEMORY_TRIAL:
+        runtime.write_json(shared / f"{side}-stock-crossroads-{proof}-proof.json", result)
+    if CROSSROADS_STATUS_MEMORY_TRIAL and not walk:
         comparison = await collect(memory_trial=True)
         runtime.write_json(shared / f"{side}-stock-crossroads-status-memory-proof.json", comparison)
     if frame_error is not None:
