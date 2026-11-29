@@ -1650,6 +1650,79 @@ namespace
     }
 #endif
 
+    std::string stock_placed_mine_fixture(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        constexpr std::string_view lake{"/Game/Classes/Maps/Maps_OverWorld/Lake_01_P"};
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* local = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* type = find<U::UClass>(STR("/Game/Classes/Equipment/Eqp_LandMine.Eqp_LandMine_C"));
+        if (!live(local) || !type || session::world_package(world) != lake || local->GetWorld() != world)
+            return "stock_mine_fixture_scope_unavailable";
+        const bool detonate = request.action == 186;
+        const bool choose = request.pawn.empty();
+        std::optional<session::HostRoster> roster;
+        if (detonate || choose)
+        {
+            if (role != Role::host || (detonate && choose)) return "stock_mine_fixture_host_required";
+            roster = session::observe_host_roster(world, lake, seat.controller.Get(), local, 1).roster;
+            if (!roster || roster->guests.size() != 1 || roster->guests.front().state != session::RosterMemberState::ready)
+                return "stock_mine_fixture_roster_unavailable";
+        }
+
+        std::vector<U::AActor*> mines;
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, mines);
+        auto* level = object_field(world, STR("PersistentLevel"));
+        const auto distance = [](U::AActor* from, const U::FVector& point) {
+            const auto origin = from->K2_GetActorLocation();
+            return std::hypot(origin.X() - point.X(), origin.Y() - point.Y(), origin.Z() - point.Z());
+        };
+        U::AActor* selected{};
+        std::string id;
+        bool visible{};
+        double nearest = 1e7;
+        for (auto* mine : mines)
+        {
+            if (!live(mine) || mine->GetClassPrivate() != type || !mine->HasAnyFlags(U::RF_WasLoaded) ||
+                mine->GetWorld() != world || mine->GetOuterPrivate() != level ||
+                !bool_field(mine, STR("bReplicates"), false) || !bool_field(mine, STR("bActorIsBeingDestroyed"), false))
+                continue;
+            auto name = RC::to_utf8_string(mine->GetName());
+            if (!choose && name != request.pawn) continue;
+            const bool armed = bool_field(mine, STR("bHidden"), false) && mine->GetActorEnableCollision();
+            if (roster)
+            {
+                auto* guest = roster->guests.front().pawn;
+                const auto position = mine->K2_GetActorLocation();
+                if (!armed || !live(guest) || distance(guest, position) < 2000.) continue;
+                const auto range = distance(local, position);
+                if (range < 2000. || range > nearest || (range == nearest && name >= id)) continue;
+                nearest = range;
+            }
+            selected = mine;
+            id = std::move(name);
+            visible = armed;
+            if (!choose) break;
+        }
+        if (!selected) return choose || detonate ? "stock_mine_fixture_safe_source_unavailable" : "stock-mine-absent";
+
+        if (detonate)
+        {
+            auto* method = find<U::UFunction>(STR("/Game/Classes/Equipment/Eqp_LandMine.Eqp_LandMine_C:Detonate"));
+            if (!method || method->GetOuterPrivate() != type ||
+                type->GetFunctionByNameInChain(method->GetFName()) != method || method->GetNumParms() ||
+                method->GetParmsSize() || method->GetReturnProperty() || method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+                return "stock_mine_fixture_detonate_unavailable";
+            selected->ProcessEvent(method, nullptr);
+            return "stock-mine-detonated";
+        }
+
+        const auto position = selected->K2_GetActorLocation();
+        const bool retired = bool_field(selected, STR("bHidden"), true) &&
+            !selected->GetActorEnableCollision() && !selected->IsActorTickEnabled();
+        return std::format("stock-mine\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", id,
+            visible ? "intact" : retired ? "retired" : "pending", position.X(), position.Y(), position.Z());
+    }
+
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
@@ -1738,6 +1811,8 @@ namespace
                          stock_scripted_travel_fixture_enabled() &&
                          lease->role == Role::host)
                     result = stock_scripted_travel_fixture_run(native_scene->seat, *request);
+                else if ((request->action == 185 || request->action == 186) && stock_scripted_travel_fixture_enabled())
+                    result = stock_placed_mine_fixture(native_scene->seat, *request, lease->role);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
                 else if (request->action >= 120 && request->action <= 124 && stock_merchant_fixture_enabled())
@@ -1850,7 +1925,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 146 && action <= 151) && stock_lockpick_fixture_enabled();
     action_enabled |= (action >= 143 && action <= 145) && stock_mushroom_fixture_enabled();
     action_enabled |= (action >= 114 && action <= 119) && stock_inventory_drop_fixture_enabled();
-    action_enabled |= ((action >= 134 && action <= 136) || action == 184) && stock_scripted_travel_fixture_enabled();
+    action_enabled |= ((action >= 134 && action <= 136) || (action >= 184 && action <= 186)) &&
+        stock_scripted_travel_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

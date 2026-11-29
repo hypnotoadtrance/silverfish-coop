@@ -11,7 +11,8 @@ import uuid
 from unittest.mock import patch
 
 from tools.silverfish import (
-    link, native_blue, native_board_contract, native_dream, native_finite_shop, native_flood_jammer, native_guest_weapon,
+    link, native_anomaly_effects, native_blue, native_board_contract, native_destructibles, native_dream,
+    native_finite_shop, native_flood_jammer, native_guest_weapon,
     native_guest_clock, native_host_save, native_inventory,
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
     native_resident_transport,
@@ -23,7 +24,7 @@ from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, _loaded_bridge_library
-from tools.silverfish.travel import CISTERN, CROSSROADS, EXCHANGE, LAB_E206, OBSERVATORY
+from tools.silverfish.travel import CISTERN, CROSSROADS, EXCHANGE, LAB_E206, LAKE, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
     STARTER_BAG, character_state, fingerprint, message, wait_for, worker_events,
@@ -77,7 +78,7 @@ ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
                for leg in ((OBSERVATORY, CROSSROADS), (CROSSROADS, OBSERVATORY)))
 SCRIPTED_LEGS = (
     ("green", OBSERVATORY), ("purple", CISTERN), ("red", LAB_E206), ("red", LAB_E206),
-    ("red", CISTERN), ("blue", OBSERVATORY), ("stardust", EXCHANGE), ("dream-return", OBSERVATORY),
+    ("red", CISTERN), ("purple", LAKE), ("blue", OBSERVATORY), ("stardust", EXCHANGE), ("dream-return", OBSERVATORY),
 )
 COMPLETE = "b-stock-travel-complete.json"
 SIMMI_QUEST = "Clt_Brandy"
@@ -2713,6 +2714,90 @@ def _scripted_location(frame):
     return None
 
 
+async def stock_mine_action(fixture, action, target=""):
+    async with asyncio.timeout(8):
+        while (reply := await fixture.action(action, target)) == b"zone_fixture_pause_lease_unavailable":
+            await asyncio.sleep(.05)
+    return reply
+
+
+def stock_mine_sample(reply):
+    rows = reply.decode("ascii").split("\t")
+    assert len(rows) == 6 and rows[0] == "stock-mine", reply
+    _, mine, state, *axes = rows
+    assert re.fullmatch(r"[A-Za-z0-9_]{1,96}", mine) and state in {"intact", "pending", "retired"}, reply
+    point = [float(axis) for axis in axes]
+    assert all(map(math.isfinite, point)), reply
+    return {"mine": mine, "state": state, "position": point}
+
+
+async def prove_host_stock_mine(shared, fixture, host, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    mine = stock_mine_sample(await stock_mine_action(fixture, 185))
+    target = mine["mine"]
+    assert mine["state"] == "intact"
+
+    def roster():
+        return host.last_game.get(native_destructibles.KEY) if host.last_game.get("map") == LAKE else None
+
+    await wait_for(lambda: target in (roster() or ()), "the intact named host Land Mine", timeout=7)
+    runtime.write_json(shared / "b-stock-placed-mine-ready.json", {**identity, **mine})
+    before = await message(shared / "a-stock-placed-mine-ready.json", match, timeout=12)
+    assert before["mine"] == target and before["state"] == "intact"
+    baseline = {row[0] for row in host.last_game.get(native_anomaly_effects.KEY, ())}
+    cues = {}
+
+    def sample_cues():
+        for row in host.last_game.get(native_anomaly_effects.KEY, ()):
+            if row[0] not in baseline and row[1] == "blast" and math.dist(mine["position"], row[2]) < 3:
+                cues[row[0]] = row
+        return bool(cues)
+
+    assert await stock_mine_action(fixture, 186, target) == b"stock-mine-detonated"
+    await wait_for(sample_cues, "the host's stock mine blast cue", timeout=7)
+    cue, = cues.values()
+    runtime.write_json(shared / "b-stock-placed-mine-cue.json", {**identity, "mine": target, "cue": cue})
+    until = time.monotonic() + 1.3
+    while time.monotonic() < until:
+        sample_cues()
+        await asyncio.sleep(.05)
+    assert list(cues.values()) == [cue], cues
+    await wait_for(lambda: roster() is not None and target not in roster(), "the host's retired Land Mine roster", timeout=6)
+    assert await stock_mine_action(fixture, 185, target) == b"stock-mine-absent"
+    observed = await message(shared / "a-stock-placed-mine-proof.json", match, timeout=12)
+    assert observed["verified"] and observed["mine"] == target and observed["cue"] == cue
+    runtime.write_json(shared / "b-stock-placed-mine-proof.json", {
+        **identity, "verified": True, "mine": target, "position": mine["position"], "cue": cue,
+        "host_actor_absent": True, "guest_actor_retired": True,
+    })
+
+
+async def prove_guest_stock_mine(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    ready = await message(shared / "b-stock-placed-mine-ready.json", match, timeout=12)
+    target = ready["mine"]
+    before = stock_mine_sample(await stock_mine_action(fixture, 185, target))
+    assert before["state"] == "intact" and math.dist(before["position"], ready["position"]) < 1, before
+    position = _scripted_location(client.last_game["pawns"]["local"])
+    assert position and math.dist(position, before["position"]) < native_anomaly_effects.KINDS["blast"]
+    runtime.write_json(shared / "a-stock-placed-mine-ready.json", {**identity, **before})
+    expected = await message(shared / "b-stock-placed-mine-cue.json", match, timeout=12)
+    assert expected["mine"] == target
+    playback = client.stock_explosion_playback
+    visit = client.stock_interaction_scope()
+    assert visit == (identity["session"], identity["visit"], LAKE, identity["pawn"])
+    serial = expected["cue"][0]
+    await wait_for(lambda: playback.lease == (visit, identity["scope"]) and playback.played.count(serial) == 1,
+                   "the guest's exact stock mine presentation acknowledgment", timeout=8)
+    async with asyncio.timeout(8):
+        while (retired := stock_mine_sample(await stock_mine_action(fixture, 185, target)))["state"] != "retired":
+            await asyncio.sleep(.05)
+    assert retired["mine"] == target and math.dist(retired["position"], before["position"]) < 1
+    runtime.write_json(shared / "a-stock-placed-mine-proof.json", {
+        **identity, "verified": True, **retired, "cue": expected["cue"], "playback_acknowledged": True,
+    })
+
+
 async def scripted_stock_guest(shared, fixture, client, identity, name, role_frame):
     def matches(row):
         return (row.get("session"), row.get("character")) == (identity["session"], identity["character"])
@@ -2771,6 +2856,11 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
             raise
         runtime.write_json(path, {**identity, "source": source, "kind": kind, "verified": True,
                                   "location": frame["pawns"]["local"]["location"]})
+        if destination == LAKE:
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_stock_mine(shared, fixture, client, identity),
+                               name="placed-mine", area=LAKE, timeout=40)
     return identity
 
 
@@ -2882,6 +2972,11 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                        (identity["session"], step["visit"], destination, "hosting", identity["scope"], pawn),
                        "the exact host guest binding after the scripted arrival", timeout=6)
         events.append(step)
+        if destination == LAKE:
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_stock_mine(shared, fixture, host, guest),
+                               name="placed-mine", area=LAKE, timeout=40)
     runtime.write_json(shared / "b-stock-scripted-travel-proof.json", {
         "pid": engine.pid, "guest_pid": guest_pid, "session": identity["session"], "verified": True, "legs": events,
         "guest_pawn": guest["pawn"], "host_guest_pawn": pawn,
