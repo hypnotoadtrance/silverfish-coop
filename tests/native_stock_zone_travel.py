@@ -38,6 +38,8 @@ STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
 STORM_PHASES = (("lightning", "active", STORM_LIGHTNING, 44), ("pestilence", "active", STORM_PESTILENCE, 45),
                 ("fading", "fading", STORM_PESTILENCE, 46), ("idle", "idle", None, None))
+# StormMaster reverses the stock ten-second timeline at half speed.
+STORM_IDLE_TIMEOUT = 33
 QUICK_SLOT_RECEIPT = "b-stock-quick-slot-proof.json"
 QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
@@ -777,7 +779,8 @@ async def prove_guest_storm(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     runtime.write_json(shared / "a-stock-storm-ready.json", identity)
     for name, phase, variant, _ in STORM_PHASES:
-        expected = (await message(shared / f"b-stock-storm-{name}.json", match, timeout=20))["storm"]
+        timeout = STORM_IDLE_TIMEOUT + 3 if phase == "idle" else 20
+        expected = (await message(shared / f"b-stock-storm-{name}.json", match, timeout=timeout))["storm"]
 
         def current():
             report = client.last_game.get(native_storm_ambience.GUEST, {})
@@ -826,7 +829,8 @@ async def prove_host_storm(shared, fixture, engine, host, identity, checkpoint):
                     return None
                 return report
 
-            authority = await wait_for(observed, f"the host stock storm phase for {name}", timeout=16)
+            timeout = STORM_IDLE_TIMEOUT if phase == "idle" else 16
+            authority = await wait_for(observed, f"the host stock storm phase for {name}", timeout=timeout)
             runtime.write_json(shared / f"b-stock-storm-{name}.json", {**identity, "storm": authority})
             guest = await message(shared / f"a-stock-storm-{name}-applied.json", match, timeout=18)
             steps.append({"host": authority, "guest": guest["storm"]})
