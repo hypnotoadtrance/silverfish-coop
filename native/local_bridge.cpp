@@ -38,6 +38,7 @@
 #include "stock_door.hpp"
 #include "stock_power.hpp"
 #include "stock_quest_journal.hpp"
+#include "stock_prop_motion.hpp"
 #include "stock_reputation.hpp"
 #include "stock_rest.hpp"
 #include "transport_items.hpp"
@@ -2980,6 +2981,7 @@ namespace
             resident_consumable_receipts.clear();
             resident_shot_receipts.clear();
             resident_melee_receipts.clear();
+            silverfish::native_stock_prop_motion::clear_ordinary_host();
             resident_quest_xp_receipts.clear();
             silverfish::native_resident_barter::clear_host();
             return false;
@@ -2999,6 +3001,7 @@ namespace
             resident_consumable_receipts.clear();
             resident_shot_receipts.clear();
             resident_melee_receipts.clear();
+            silverfish::native_stock_prop_motion::clear_ordinary_host();
         }
         if (now < native_resident_next_sample) return true;
         native_resident_next_sample = now + resident_status_period;
@@ -3094,6 +3097,9 @@ namespace
         }
         append_ordinary_host_scene(frame, hosting ? &*observation : nullptr, now);
         publish_resident_rest_selection(hosting ? &*observation : nullptr);
+        if (hosting && !scope.empty() && scope == observation->scope)
+            silverfish::native_stock_prop_motion::observe_ordinary_host(*observation->connection, scope);
+        else silverfish::native_stock_prop_motion::clear_ordinary_host();
         std::optional<pause::PauseOffer> pause_offer;
         if (hosting && !scope.empty() && scope == observation->scope && observation->connection->world == world &&
             !observation->connection->server_connection && !observation->connection->pawns.empty())

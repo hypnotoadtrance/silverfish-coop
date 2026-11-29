@@ -3,6 +3,7 @@
 import asyncio
 import ctypes
 from hashlib import sha256
+import math
 import os
 import re
 import uuid
@@ -32,6 +33,8 @@ STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
+STOCK_HOST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_HOST_PROP_PROOF"
+STOCK_HOST_PROP_ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
 STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
 STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
 STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
@@ -1509,6 +1512,93 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine)
     runtime.write_json(shared / "b-stock-npc-identity-proof.json", {**ready, "verified": True, "checkpoint_unchanged": True})
 
 
+async def stock_host_prop_fixture(fixture, action):
+    async with asyncio.timeout(10):
+        while (raw := await fixture.action(action, "local")) == b"zone_fixture_pause_lease_unavailable":
+            await asyncio.sleep(.1)
+    rows = raw.decode("ascii").split("\t")
+    tag = {93: "stock-host-prop-grabbed", 94: "stock-host-prop-sample", 95: "stock-host-prop-released"}[action]
+    assert rows[:2] == [tag, STOCK_HOST_PROP_ACTOR], (action, raw)
+    if action != 94:
+        assert len(rows) == 2, raw
+        return
+    assert len(rows) == 13 and all(value in {"0", "1"} for value in rows[8:12]), raw
+    values = tuple(map(float, rows[2:8]))
+    assert all(math.isfinite(value) for value in values) and rows[12] in {"0", "1", "2", "3"}, raw
+    return dict(actor=rows[1], location=values[:3], rotation=values[3:], held=rows[8] == "1",
+                replicated=rows[9] == "1", movement=rows[10] == "1", local_grip=rows[11] == "1",
+                role=int(rows[12]))
+
+
+async def host_prop_at(fixture, target, origin, *, distance=70):
+    async with asyncio.timeout(10):
+        while True:
+            pose = await stock_host_prop_fixture(fixture, 94)
+            if (math.dist(pose["location"], origin) > 15
+                    and math.dist(pose["location"], target["location"]) <= distance):
+                return pose
+            await asyncio.sleep(.1)
+
+
+async def prove_guest_host_prop(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    initial = fingerprint(client.bridge.process.profile)
+    origin = await stock_host_prop_fixture(fixture, 94)
+    assert not origin["held"] and not origin["local_grip"], origin
+    runtime.write_json(shared / "a-stock-host-prop-initial.json", {**identity, "pose": origin})
+
+    held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
+    observed = await host_prop_at(fixture, held["pose"], origin["location"])
+    assert not observed["local_grip"] and observed["role"] != 3, observed
+    runtime.write_json(shared / "a-stock-host-prop-held.json", {**identity, "pose": observed})
+
+    dropped = await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
+    settled = await host_prop_at(fixture, dropped["pose"], origin["location"])
+    assert not settled["local_grip"] and fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-host-prop-proof.json", {
+        **identity, "verified": True, "origin": origin, "held": observed, "dropped": settled,
+    })
+
+
+async def prove_host_local_prop(shared, fixture, engine, identity, checkpoint):
+    match = lambda row: quick_slot_match(identity, row)
+    revision = checkpoint(engine)["revision"]
+    initial = fingerprint(engine.profile, engine.session_directory)
+    origin = await stock_host_prop_fixture(fixture, 94)
+    guest = await message(shared / "a-stock-host-prop-initial.json", match, timeout=10)
+    assert origin["role"] == 3 and not origin["held"] and not origin["local_grip"], origin
+    assert math.dist(origin["location"], guest["pose"]["location"]) < 30, (origin, guest)
+    await stock_host_prop_fixture(fixture, 93)
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                held = await stock_host_prop_fixture(fixture, 94)
+                if (held["held"] and held["local_grip"] and held["replicated"] and held["movement"]
+                        and math.dist(held["location"], origin["location"]) > 15):
+                    break
+                await asyncio.sleep(.1)
+        runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
+        await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
+    finally:
+        await stock_host_prop_fixture(fixture, 95)
+    async with asyncio.timeout(6):
+        previous = held
+        while True:
+            await asyncio.sleep(.15)
+            current = await stock_host_prop_fixture(fixture, 94)
+            assert not current["held"] and not current["local_grip"], current
+            if math.dist(current["location"], previous["location"]) <= 4:
+                break
+            previous = current
+    runtime.write_json(shared / "b-stock-host-prop-dropped.json", {**identity, "pose": current})
+    remote = await message(shared / "a-stock-host-prop-proof.json", match, timeout=12)
+    assert remote["verified"] is True and checkpoint(engine)["revision"] == revision
+    assert fingerprint(engine.profile, engine.session_directory) == initial
+    runtime.write_json(shared / "b-stock-host-prop-proof.json", {
+        **identity, "verified": True, "origin": origin, "held": held, "dropped": current,
+    })
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -1616,6 +1706,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             if doors.guest_presses_verified(shared, identity):
                 await doors.run_optional(shared, identity, "a", doors.observe_host_local(shared, fixture, client, identity),
                                          name="door-host")
+        if index == 1 and os.environ.get(STOCK_HOST_PROP_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_host_prop(shared, fixture, client, identity),
+                               name="host-prop")
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):
@@ -1906,6 +2001,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 await doors.run_optional(shared, guest, "b",
                                          doors.press_host_local(shared, fixture, engine, host, guest, character, checkpoint),
                                          name="door-host")
+        if index == 1 and os.environ.get(STOCK_HOST_PROP_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_local_prop(shared, fixture, engine, guest, checkpoint),
+                               name="host-prop")
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):

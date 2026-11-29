@@ -1,0 +1,181 @@
+#include "stock_prop_motion.hpp"
+
+#include "host_resume.hpp"
+#include "save_scope.hpp"
+#include "session_observation.hpp"
+#include "weather_reflection.hpp"
+#include "zone_exit.hpp"
+
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/NameTypes.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+
+#include <cmath>
+#include <optional>
+#include <string>
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace engine = silverfish::weather_reflection;
+    namespace session = silverfish::session_observation;
+    using engine::exact;
+    using engine::find;
+    using engine::flag;
+    using engine::live;
+    using engine::member;
+    using engine::object_field;
+
+    constexpr auto pawn_type = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
+    constexpr auto controller_type = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C");
+    constexpr auto instance_type = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
+    constexpr auto save_type = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto prop_type = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
+    constexpr auto core_type = STR("/Game/Classes/Actors/MindCore_BP.MindCore_BP_C");
+    constexpr auto maximum_frequency = 15.0f;
+
+    struct Grip
+    {
+        U::FWeakObjectPtr world, driver, controller, pawn, save, actor, root, handle;
+        std::string scope;
+        bool published{};
+
+        bool matches(const session::Snapshot& snapshot, const session::Pawn& local, std::string_view current) const
+        {
+            return scope == current && world.Get() == snapshot.world && driver.Get() == snapshot.driver &&
+                controller.Get() == snapshot.controller && pawn.Get() == local.actor && save.Get() == local.save;
+        }
+    };
+
+    std::optional<Grip> held;
+
+    bool authority(U::UObject* actor)
+    {
+        auto* role = member<U::FByteProperty>(actor, STR("Role"));
+        return role && role->GetPropertyValueInContainer(actor) == 3; // ROLE_Authority
+    }
+
+    bool admitted_host(const session::Snapshot& snapshot, const session::Pawn& local, std::string_view scope)
+    {
+        auto* world = snapshot.world;
+        auto* driver = snapshot.driver;
+        auto* controller = snapshot.controller;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* player = object_field(controller, STR("Player"));
+        auto* server = member<U::FObjectProperty>(driver, STR("ServerConnection"));
+        auto* net_driver = find<U::UClass>(STR("/Script/Engine.NetDriver"));
+        return silverfish::native_save_scope::selected_id() == scope && live(world) &&
+            net_driver && live(driver) && driver->IsA(net_driver) &&
+            object_field(world, STR("NetDriver")) == driver && object_field(driver, STR("World")) == world &&
+            server && !server->GetObjectPropertyValue(server->ContainerPtrToValuePtr<void>(driver)) &&
+            local.guest_slot == 0 && local.controller == controller &&
+            exact(controller, controller_type) && controller->GetWorld() == world && authority(controller) &&
+            exact(player, STR("/Script/Engine.LocalPlayer")) && object_field(player, STR("PlayerController")) == controller &&
+            exact(local.actor, pawn_type) && local.actor->GetWorld() == world && authority(local.actor) &&
+            object_field(controller, STR("Pawn")) == local.actor && object_field(local.actor, STR("Controller")) == controller &&
+            exact(instance, instance_type) && exact(local.save, save_type) &&
+            object_field(local.actor, STR("Save")) == local.save && object_field(instance, STR("SaveSlot_Ref")) == local.save;
+    }
+
+    U::UObject* rigid_root(U::UObject* actor, U::UWorld* world)
+    {
+        if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bNetLoadOnClient")) != true ||
+            !authority(actor) || flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
+        auto* prop = find<U::UClass>(prop_type);
+        auto* core = find<U::UClass>(core_type);
+        auto* mesh = find<U::UClass>(STR("/Script/Engine.StaticMeshComponent"));
+        if (!prop || !actor->IsA(prop) || (core && actor->IsA(core)) || !mesh ||
+            !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world)) return nullptr;
+        auto* root = object_field(actor, STR("RootComponent"));
+        return live(root) && root->IsA(mesh) && root->GetOuterPrivate() == actor &&
+            object_field(actor, STR("PropMesh")) == root ? root : nullptr;
+    }
+
+    bool simulating(U::UObject* root)
+    {
+        constexpr auto bone_size = sizeof(U::FName);
+        engine::Call call{root, STR("/Script/Engine.SceneComponent:IsSimulatingPhysics"), 2, bone_size + 1};
+        auto* result = call.param<U::FBoolProperty>(STR("ReturnValue"), bone_size, 1, true);
+        if (!result || !call.param<U::FNameProperty>(STR("BoneName"), 0, bone_size)) return false;
+        call.copy_at(0, U::FName{STR("None"), U::FNAME_Find});
+        call.invoke(root);
+        return result->GetPropertyValueInContainer(call.data.data());
+    }
+
+    bool publish_grab(U::UObject* actor)
+    {
+        engine::Call replicates{actor, STR("/Script/Engine.Actor:SetReplicates"), 1, 1};
+        engine::Call movement{actor, STR("/Script/Engine.Actor:SetReplicateMovement"), 1, 1};
+        engine::Call update{actor, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        auto* flags = member<U::FBoolProperty>(actor, STR("bReplicates"));
+        auto* moves = member<U::FBoolProperty>(actor, STR("bReplicateMovement"));
+        auto* frequency = member<U::FFloatProperty>(actor, STR("NetUpdateFrequency"));
+        if (!flags || !moves || !frequency || !replicates.set_bool(STR("bInReplicates"), 0, true) ||
+            !movement.set_bool(STR("bInReplicateMovement"), 0, true) || !update.target || update.target->GetReturnProperty())
+            return false;
+        const auto stock = frequency->GetPropertyValueInContainer(actor);
+        if (!std::isfinite(stock) || stock <= 0) return false;
+        if (stock > maximum_frequency) frequency->SetPropertyValueInContainer(actor, maximum_frequency);
+        if (!flags->GetPropertyValueInContainer(actor)) replicates.invoke(actor);
+        if (!moves->GetPropertyValueInContainer(actor)) movement.invoke(actor);
+        if (!flags->GetPropertyValueInContainer(actor) || !moves->GetPropertyValueInContainer(actor)) return false;
+        update.invoke(actor);
+        return true;
+    }
+
+    void publish_release(const Grip& grip, U::UWorld* world)
+    {
+        if (!grip.published) return;
+        auto* actor = grip.actor.Get();
+        auto* root = grip.root.Get();
+        auto* pawn = grip.pawn.Get();
+        auto* handle = grip.handle.Get();
+        if (!root || rigid_root(actor, world) != root || !live(handle) || object_field(pawn, STR("PhysicsHandle")) != handle ||
+            object_field(handle, STR("GrabbedComponent")) == root || flag(actor, STR("BeingHeld")) != false ||
+            object_field(actor, STR("Holding Actor")) || flag(actor, STR("bReplicates")) != true ||
+            flag(actor, STR("bReplicateMovement")) != true) return;
+        engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
+    }
+}
+
+namespace silverfish::native_stock_prop_motion
+{
+    void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope)
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        if (scope.empty() || !native_host_resume::ordinary_active() || !snapshot.world || !snapshot.driver ||
+            snapshot.server_connection || snapshot.pawns.empty())
+        {
+            held.reset();
+            return;
+        }
+
+        const auto& local = snapshot.pawns.front();
+        auto* actor = object_field(local.actor, STR("HeldObject"));
+        if (!actor && !held) return;
+        const bool same_seat = held && held->matches(snapshot, local, scope);
+        if (same_seat && actor && held->actor.Get() == actor) return;
+        if (!admitted_host(snapshot, local, scope))
+        {
+            held.reset();
+            return;
+        }
+        if (same_seat) publish_release(*held, snapshot.world);
+        held.reset();
+        if (!actor || flag(local.actor, STR("Dead")) != false || flag(snapshot.controller, STR("Loading")) != false) return;
+
+        auto* root = rigid_root(actor, snapshot.world);
+        auto* handle = object_field(local.actor, STR("PhysicsHandle"));
+        if (!root || !exact(handle, STR("/Script/Engine.PhysicsHandleComponent")) || handle->GetOuterPrivate() != local.actor ||
+            object_field(handle, STR("GrabbedComponent")) != root || flag(actor, STR("BeingHeld")) != true ||
+            object_field(actor, STR("Holding Actor")) != local.actor || !simulating(root)) return;
+        held.emplace(Grip{snapshot.world, snapshot.driver, snapshot.controller, local.actor, local.save,
+            actor, root, handle, std::string{scope}, publish_grab(actor)});
+    }
+
+    void clear_ordinary_host()
+    {
+        if (U::IsInGameThreadRaw()) held.reset();
+    }
+}

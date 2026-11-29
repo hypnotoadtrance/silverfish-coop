@@ -1,0 +1,196 @@
+// Included after the private stock board and melee fixtures.
+#include "guest_melee.hpp"
+#include "weather_reflection.hpp"
+
+namespace
+{
+    constexpr std::string_view host_prop_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr auto host_prop_path = STR("/Game/Classes/Maps/Maps_OverWorld/"
+        "CrossRoads_P.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3");
+    constexpr auto host_prop_base = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
+    constexpr auto host_prop_handle = STR("/Script/Engine.PhysicsHandleComponent");
+    constexpr auto host_prop_mesh = STR("/Script/Engine.StaticMeshComponent");
+    constexpr auto host_prop_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+
+    bool stock_host_prop_fixture_enabled()
+    {
+        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_HOST_PROP_PROOF");
+    }
+
+    struct HostPropWitness
+    {
+        U::FWeakObjectPtr world, holder, actor, grip;
+        U::FVector location;
+        U::FRotator facing;
+        FixtureVector control{};
+        melee_fixture::StockCameraPose camera_pose;
+    };
+    HostPropWitness host_prop_witness;
+
+    std::optional<U::UObject*> stock_host_prop_gripped(U::UObject* handle)
+    {
+        melee_calls::Call get{handle, STR("/Script/Engine.PhysicsHandleComponent:GetGrabbedComponent"), 1, sizeof(void*)};
+        if (!get.param<U::FObjectProperty>(STR("ReturnValue"), 0, sizeof(void*), true)) return {};
+        get.invoke(handle);
+        return get.output(0);
+    }
+
+    bool stock_host_prop_grab(U::UObject* pawn, bool dropping)
+    {
+        auto* grab = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Grab_Release_Object"));
+        auto* drop = field<U::FBoolProperty>(grab, STR("Drop"));
+        auto* throwing = field<U::FBoolProperty>(grab, STR("Throw"));
+        auto* pickup = field<U::FBoolProperty>(grab, STR("PickUp_Items"));
+        const auto parameter = [](U::FBoolProperty* value, int offset) {
+            return value && value->GetOffset_Internal() == offset && value->HasAnyPropertyFlags(U::CPF_Parm) &&
+                !value->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm);
+        };
+        if (!grab || grab->GetOuterPrivate() != pawn->GetClassPrivate() || grab->GetNumParms() != 3 ||
+            grab->GetReturnProperty() || grab->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            grab->GetParmsSize() < 3 || grab->GetParmsSize() > 4 || !parameter(throwing, 0) ||
+            !parameter(drop, 1) || !parameter(pickup, 2)) return false;
+        std::array<std::byte, 4> arguments{};
+        throwing->SetPropertyValueInContainer(arguments.data(), false);
+        drop->SetPropertyValueInContainer(arguments.data(), dropping);
+        pickup->SetPropertyValueInContainer(arguments.data(), !dropping);
+        pawn->ProcessEvent(grab, arguments.data());
+        return true;
+    }
+
+    std::optional<FixtureVector> stock_host_prop_angles(U::UObject* component)
+    {
+        melee_calls::Call get{component, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"), 1, sizeof(FixtureVector)};
+        auto* output = get.param<U::FStructProperty>(STR("ReturnValue"), 0, sizeof(FixtureVector), true);
+        if (!output || output->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator"))) return {};
+        get.invoke(component);
+        FixtureVector angles{};
+        std::memcpy(angles.data(), get.data.data(), sizeof(angles));
+        for (const auto angle : angles)
+            if (!std::isfinite(angle) || std::abs(angle) > 3600.) return {};
+        return angles;
+    }
+
+    std::string stock_host_prop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
+        auto* controller = seat.controller.Get();
+        const bool host = role == Role::host;
+        if (!stock_host_prop_fixture_enabled() || request.pawn != "local" || session::world_package(world) != host_prop_map ||
+            !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
+            ObjectArray(controller, STR("MenuStack")).size() != 0 || (request.action != 94 && !host))
+            return "stock_host_prop_fixture_scope_unavailable";
+        auto* actor = find<U::AActor>(host_prop_path);
+        auto* base = find<U::UClass>(host_prop_base);
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        auto* mesh = object_field(actor, STR("PropMesh"));
+        if (!live(actor) || actor->GetWorld() != world || !bool_field(actor, STR("bActorIsBeingDestroyed"), false) ||
+            !base || !actor->IsA(base) || actor->GetPathName() != host_prop_path ||
+            !actor->HasAnyFlags(U::RF_WasLoaded) || actor->GetLevel() != object_field(world, STR("PersistentLevel")) ||
+            !exact(mesh, host_prop_mesh) || mesh->GetOuterPrivate() != actor || object_field(actor, STR("RootComponent")) != mesh ||
+            !exact(handle, host_prop_handle) || handle->GetOuterPrivate() != pawn ||
+            !field<U::FObjectProperty>(pawn, STR("HeldObject")) || !bool_field(mesh, STR("bHiddenInGame"), false))
+            return "stock_host_prop_fixture_exact_typewriter_unavailable";
+        auto* local_role = field<U::FByteProperty>(actor, STR("Role"));
+        const auto held_flag = melee_calls::flag(actor, STR("BeingHeld"));
+        const auto replicates = melee_calls::flag(actor, STR("bReplicates"));
+        const auto movement = melee_calls::flag(actor, STR("bReplicateMovement"));
+        const auto gripped = stock_host_prop_gripped(handle);
+        const auto center = zone_fixture_vector(mesh, host_prop_location);
+        if (!local_role || !held_flag || !replicates || !movement || !gripped || !center ||
+            (host && local_role->GetPropertyValueInContainer(actor) != 3))
+            return "stock_host_prop_fixture_stock_body_state_unavailable";
+        const bool held_here = object_field(pawn, STR("HeldObject")) == actor && *gripped == mesh;
+        const auto label = RC::to_utf8_string(host_prop_path);
+        if (request.action == 94)
+        {
+            const auto angles = stock_host_prop_angles(mesh);
+            if (!angles) return "stock_host_prop_fixture_stock_body_rotation_unavailable";
+            return std::format("stock-host-prop-sample\t{}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{}\t{}\t{}\t{}\t{}",
+                label, (*center)[0], (*center)[1], (*center)[2], (*angles)[0], (*angles)[1], (*angles)[2],
+                *held_flag ? 1 : 0, *replicates ? 1 : 0, *movement ? 1 : 0, held_here ? 1 : 0,
+                local_role->GetPropertyValueInContainer(actor));
+        }
+
+        const auto roster = session::observe_host_roster(world, host_prop_map, controller, pawn, 1);
+        if (!roster.roster || roster.roster->guests.size() != 1 ||
+            roster.roster->guests.front().state != session::RosterMemberState::ready)
+            return "stock_host_prop_fixture_exact_host_party_required";
+        auto* camera = object_field(pawn, STR("Camera"));
+        if (!exact(camera, STR("/Script/Engine.CameraComponent")) || camera->GetOuterPrivate() != pawn ||
+            object_field(pawn, STR("Controller")) != controller)
+            return "stock_host_prop_fixture_stock_host_camera_unavailable";
+        auto& witness = host_prop_witness;
+        const auto cleanup = [&](const HostPropWitness& state) {
+            const bool moved = pawn->K2_TeleportTo(state.location, state.facing);
+            if (moved) melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            const bool controlled = stock_melee_control(controller, state.control);
+            const bool viewed = melee_fixture::restore_stock_camera_pose(camera, state.camera_pose);
+            return moved && controlled && viewed;
+        };
+        if (request.action == 95)
+        {
+            if (witness.world.Get() != world || witness.holder.Get() != pawn || witness.actor.Get() != actor ||
+                witness.grip.Get() != handle || !held_here) return "stock_host_prop_fixture_exact_grip_unavailable";
+            if (!stock_host_prop_grab(pawn, true) || object_field(pawn, STR("HeldObject")) ||
+                stock_host_prop_gripped(handle) != static_cast<U::UObject*>(nullptr))
+                return "stock_host_prop_fixture_stock_release_unverified";
+            const auto original = std::exchange(witness, {});
+            if (!cleanup(original)) return "stock_host_prop_fixture_released_view_restore_unverified";
+            return std::format("stock-host-prop-released\t{}", label);
+        }
+
+        const auto original = stock_melee_control_rotation(controller);
+        if (request.action != 93 || witness.world.Get() == world || !original || *held_flag || *gripped ||
+            object_field(pawn, STR("HeldObject")))
+            return "stock_host_prop_fixture_stock_grab_unavailable";
+        HostPropWitness trial{world, pawn, actor, handle, pawn->K2_GetActorLocation(), pawn->K2_GetActorRotation(), *original, {}};
+        std::size_t next = 0;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            const auto approach = stock_board_approach(seat, request, actor, *center, "stock-host-prop-approach", &next);
+            if (!approach.starts_with("stock-host-prop-approach\t")) break;
+            const auto eye = zone_fixture_vector(camera, host_prop_location);
+            if (!eye) break;
+            const double x = (*center)[0] - (*eye)[0], y = (*center)[1] - (*eye)[1], z = (*center)[2] - (*eye)[2];
+            const double horizontal = std::hypot(x, y);
+            if (horizontal < 40. || std::hypot(horizontal, z) > 210.) continue;
+            constexpr double degrees = 180. / std::numbers::pi;
+            const FixtureVector aim{std::atan2(z, horizontal) * degrees, std::atan2(y, x) * degrees, 0.};
+            if (!melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{aim, {}},
+                trial.camera_pose)) break;
+            if (!stock_melee_focus(pawn, actor))
+            {
+                (void)melee_fixture::restore_stock_camera_pose(camera, trial.camera_pose);
+                continue;
+            }
+            if (!stock_host_prop_grab(pawn, false) || object_field(pawn, STR("HeldObject")) != actor ||
+                stock_host_prop_gripped(handle) != mesh)
+            {
+                if (object_field(pawn, STR("HeldObject")) == actor) (void)stock_host_prop_grab(pawn, true);
+                (void)cleanup(trial);
+                return "stock_host_prop_fixture_stock_grab_unverified";
+            }
+            witness = trial;
+            // Leave the carry simulation and observer up to the stock game and the
+            // resident network route. A small view change lifts and turns the prop.
+            const FixtureVector turn{std::max(aim[0] + 22., -12.), std::remainder(aim[1] + 25., 360.), 0.};
+            melee_fixture::StockCameraPose prior;
+            if (!stock_melee_control(controller, turn) ||
+                !melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{turn, {}}, prior))
+            {
+                if (stock_host_prop_grab(pawn, true) && !object_field(pawn, STR("HeldObject")) &&
+                    stock_host_prop_gripped(handle) == static_cast<U::UObject*>(nullptr))
+                {
+                    (void)cleanup(trial);
+                    witness = {};
+                }
+                return "stock_host_prop_fixture_grabbed_turn_unverified";
+            }
+            return std::format("stock-host-prop-grabbed\t{}", label);
+        }
+        if (pawn->K2_TeleportTo(trial.location, trial.facing))
+            melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+        return "stock_host_prop_fixture_exact_focus_unavailable";
+    }
+}

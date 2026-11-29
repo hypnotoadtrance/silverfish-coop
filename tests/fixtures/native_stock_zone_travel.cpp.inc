@@ -1331,6 +1331,8 @@ namespace
     std::string stock_rest_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_melee_fixture_enabled();
     std::string stock_melee_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_host_prop_fixture_enabled();
+    std::string stock_host_prop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
 #endif
@@ -1381,6 +1383,8 @@ namespace
                     result = stock_rest_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 88 && request->action <= 92 && stock_melee_fixture_enabled())
                     result = stock_melee_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 93 && request->action <= 95 && stock_host_prop_fixture_enabled())
+                    result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
                 else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
@@ -1453,6 +1457,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 79 && action <= 83) && stock_npc_barter_fixture_enabled();
     action_enabled |= (action >= 84 && action <= 87) && stock_rest_fixture_enabled();
     action_enabled |= (action >= 88 && action <= 92) && stock_melee_fixture_enabled();
+    action_enabled |= (action >= 93 && action <= 95) && stock_host_prop_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
