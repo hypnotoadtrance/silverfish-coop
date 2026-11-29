@@ -13,6 +13,7 @@
 #include <exception>
 #include <format>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -36,6 +37,55 @@ namespace
 
     thread_local std::deque<Receipt> receipts;
     constexpr std::size_t receipt_limit = 64;
+
+    struct TransientTrader
+    {
+        U::FWeakObjectPtr owner, trader;
+        std::string alias;
+        barter::NpcBarterGuid id;
+    };
+
+    struct TransientStock
+    {
+        U::FWeakObjectPtr world, driver;
+        std::string generation, scope;
+        std::deque<TransientTrader> entries;
+    };
+
+    thread_local TransientStock transient_stock;
+    thread_local std::uint64_t transient_sequence{};
+    constexpr std::size_t transient_limit = 512;
+
+    std::optional<barter::NpcBarterGuid> transient_id(const silverfish::native_host_resume::OrdinaryObservation& host,
+        U::UWorld* world, U::UObject* owner, U::UObject* trader, std::string_view alias, bool catalog)
+    {
+        // Only an exact already-resolved resident NPC marker can authorize transient stock.
+        if (!alias.starts_with("npc:") || !npc::live(owner) || !npc::live(trader) ||
+            !host.connection || host.generation.empty() || host.scope.empty()) return {};
+        auto* driver = host.connection->driver;
+        if (transient_stock.world.Get() != world || transient_stock.driver.Get() != driver ||
+            transient_stock.generation != host.generation || transient_stock.scope != host.scope)
+            transient_stock = {world, driver, std::string{host.generation}, std::string{host.scope}, {}};
+
+        auto& entries = transient_stock.entries;
+        std::erase_if(entries, [](const TransientTrader& entry) {
+            auto* actor = entry.owner.Get();
+            auto* stock = entry.trader.Get();
+            return !npc::live(actor) || !npc::live(stock) || npc::child(actor, STR("BarterRef")) != stock;
+        });
+        const auto found = std::ranges::find_if(entries, [&](const TransientTrader& entry) {
+            return entry.alias == alias && entry.owner.Get() == owner && entry.trader.Get() == trader;
+        });
+        if (found != entries.end()) return found->id;
+        if (!catalog || entries.size() >= transient_limit || transient_sequence == std::numeric_limits<std::uint64_t>::max())
+            return {};
+
+        // Keep the token stable across menu closes and guest reconnects. It is never written to the stock actor.
+        const auto serial = ++transient_sequence;
+        const barter::NpcBarterGuid id{0x5346434F, 0x42415254, static_cast<std::uint32_t>(serial >> 32),
+            static_cast<std::uint32_t>(serial)};
+        return entries.emplace_back(TransientTrader{owner, trader, std::string{alias}, id}).id;
+    }
 
     std::optional<barter::NpcBarterGuid> parse_guid(std::string_view text)
     {
@@ -82,7 +132,7 @@ namespace
     }
 
     barter::NpcBarterResult exchange(U::UObject* pawn, U::UObject* save, U::UObject* canonical, U::UObject* trader,
-        bool reserved, std::span<const std::string_view> fields)
+        bool reserved, std::span<const std::string_view> fields, std::optional<barter::NpcBarterGuid> transient)
     {
         const auto operation = fields[6], stock = fields[7], offered = fields[8], wanted = fields[9], payment = fields[10];
         const auto refuse = [](std::string_view reason) {
@@ -115,7 +165,7 @@ namespace
         for (std::size_t index = 0; index < proposal.size(); ++index) staged.proposal[index] = proposal[index];
         if (receipts.size() == receipt_limit) receipts.pop_front();
         auto& saved = receipts.emplace_back(std::move(staged));
-        try { saved.result = barter::exchange_npc({pawn, save, canonical, trader, *guid, *give, *receive, cash, true}); }
+        try { saved.result = barter::exchange_npc({pawn, save, canonical, trader, *guid, *give, *receive, cash, true, transient}); }
         catch (const std::exception&) {}
         if (saved.result.exchanged || saved.result.message.starts_with("mutation_unverified_")) return saved.result;
         const auto refused = saved.result.message;
@@ -294,17 +344,24 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
     auto* trader = npc::child(owner, STR("BarterRef"));
     if (!owner || npc::linked_npc(trader, world) != owner) trader = nullptr;
     const bool reserved = trader && stock_menu_reserved(host->connection->controller, trader);
+    std::optional<barter::NpcBarterGuid> transient;
+    if (auto* saving = npc::property<U::FBoolProperty>(trader, STR("Save"));
+        saving && !saving->GetPropertyValueInContainer(trader))
+    {
+        transient = transient_id(*host, world, owner, trader, fields[5], catalog && !reserved);
+        if (!transient && !reserved) return reply("barter_refused_merchant_unavailable");
+    }
 
     if (catalog)
     {
         if (!trader) return reply("barter_refused_merchant_unavailable");
         if (reserved) return reply("barter_refused_host_is_trading");
-        const auto result = barter::read_npc_catalog({member->pawn, save, canonical, trader});
+        const auto result = barter::read_npc_catalog({member->pawn, save, canonical, trader, transient});
         auto out = reply(result.error);
         if (result.error.empty()) catalog_body(out, result.catalog);
         return out;
     }
-    const auto result = exchange(member->pawn, save, canonical, trader, reserved, fields);
+    const auto result = exchange(member->pawn, save, canonical, trader, reserved, fields, transient);
     auto out = reply(result.exchanged ? std::string_view{} : result.message);
     if (result.exchanged) exchange_body(out, fields, result);
     return out;

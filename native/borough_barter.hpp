@@ -40,6 +40,7 @@ namespace silverfish::borough_barter
         std::span<const NpcBarterSelection> give, receive;
         int cash{};
         bool export_transfers{};
+        std::optional<NpcBarterGuid> transient_id;
     };
 
     struct NpcBarterResult
@@ -54,6 +55,7 @@ namespace silverfish::borough_barter
     struct NpcBarterCatalogRequest
     {
         RC::Unreal::UObject *pawn{}, *detached_save{}, *canonical_save{}, *trader{};
+        std::optional<NpcBarterGuid> transient_id;
     };
 
     struct NpcBarterOffer
@@ -90,7 +92,7 @@ namespace silverfish::borough_barter
 
     std::optional<std::vector<NpcBarterSelection>> parse_npc_barter_selection(std::string_view text);
 
-    // The caller authenticates this NPC identity. The result includes its actual stock TraderID.
+    // The caller authenticates this NPC identity and supplies a live session token for transient stock.
     NpcBarterCatalogResult read_npc_catalog(const NpcBarterCatalogRequest& request);
 
     // The caller authenticates the current guest visit and stock window before invoking this on the game thread.

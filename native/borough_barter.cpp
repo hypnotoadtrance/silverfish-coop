@@ -1112,9 +1112,11 @@ namespace
         silverfish::stock_wallet::Wallet wallet;
         int money() const { return wallet.amount(instance); }
 
-        Guid trader_id{};
+        Guid trader_id{}, stock_id{};
+        bool persistent{};
 
-        bool bind(Address pawn, Address save, Address stock, U::UObject* trader, std::optional<Guid> expected)
+        bool bind(Address pawn, Address save, Address stock, U::UObject* trader, std::optional<Guid> expected,
+                  std::optional<Guid> transient = {})
         {
             if (!pawn || !save || !stock || save == stock ||
                 !exact(trader, silverfish::npc_barter::trader_class)) return false;
@@ -1129,8 +1131,9 @@ namespace
             };
             instance = object(world, STR("OwningGameInstance"));
             data = object(actor, STR("MerchantData"));
+            persistent = !transient.has_value();
             if (!active_authority(npc) || !active_authority(actor) || !near(owner.pawn, actor) || !near(owner.pawn, npc) ||
-                !bool_value(owner.pawn, STR("Dead"), owner.pawn, false) || !bool_value(actor, STR("Save"), actor, true) ||
+                !bool_value(owner.pawn, STR("Dead"), owner.pawn, false) || !bool_value(actor, STR("Save"), actor, persistent) ||
                 object(actor, STR("As Game Instance FP")) != instance || object(instance, STR("SaveSlot_Ref")) != owner.stock ||
                 !wallet.bind(instance) || !layout.bind(owner.save)) return false;
             inventory = field<U::FArrayProperty>(actor, STR("Inventory"));
@@ -1158,7 +1161,8 @@ namespace
                 save_inventory->GetOuterPrivate() != actor->GetClassPrivate() || save_inventory->GetNumParms() != 0 ||
                 save_inventory->GetParmsSize() != 0) return false;
             trader_id = identity(trader_id_property, actor);
-            return trader_id != Guid{} && (!expected || *expected == trader_id) && money() >= 0;
+            stock_id = transient.value_or(trader_id);
+            return stock_id != Guid{} && (!expected || *expected == stock_id) && money() >= 0;
         }
 
         bool current() const
@@ -1167,6 +1171,7 @@ namespace
             return silverfish::npc_barter::linked_npc(actor, owner.world) == npc &&
                 bool_value(actor, STR("bActorIsBeingDestroyed"), actor, false) &&
                 bool_value(npc, STR("bActorIsBeingDestroyed"), npc, false) &&
+                bool_value(actor, STR("Save"), actor, persistent) &&
                 object(actor, STR("MerchantData")) == data && object(actor, STR("As Game Instance FP")) == instance &&
                 identity(trader_id_property, actor) == trader_id &&
                 silverfish::shared_loot::qualify_escrow_owner_in_world(owner.world,
@@ -1370,14 +1375,14 @@ namespace
         U::FScriptArrayHelper stock(inventory, live_stock);
         auto* row = U::CastField<U::FStructProperty>(inventory->GetInner());
         if (!row || stock.Num() < 0 || stock.Num() > 128) return refuse("barter_refused_catalog");
-        if (stock.Num() == 0 && !barter.saved_matches()) return refuse("barter_refused_missing_stock");
+        if (barter.persistent && stock.Num() == 0 && !barter.saved_matches()) return refuse("barter_refused_missing_stock");
         auto* accepts = field<U::FBoolProperty>(barter.actor, STR("AcceptCash"));
         auto* seed = field<U::FIntProperty>(barter.actor, STR("RngSeed"));
         BarterPreferences preferences;
         if (!accepts || !seed || !preferences.bind(barter)) return refuse("barter_refused_preferences");
 
         barter_api::NpcBarterCatalog result;
-        result.stock_id = barter.trader_id;
+        result.stock_id = barter.stock_id;
         result.cash = barter.money();
         result.seed = seed->GetPropertyValueInContainer(barter.actor);
         result.minimum_weapon_value = barter.min_weapon->GetPropertyValueInContainer(barter.actor);
@@ -1752,10 +1757,11 @@ namespace
             barter.inventory->CopyCompleteValue(stock_list, new_stock.get());
             reputation.commit(barter);
             if (cash) barter.wallet.change(barter.instance, static_cast<int>(cash), true);
-            barter.actor->ProcessEvent(barter.save_inventory, nullptr);
+            if (barter.persistent) barter.actor->ProcessEvent(barter.save_inventory, nullptr);
             if (barter.current() && bag->Identical(bag_list, new_bag.get()) &&
                 barter.inventory->Identical(stock_list, new_stock.get()) && barter.money() == remaining_funds &&
-                reputation.verified(barter) && barter.saved_matches())
+                reputation.verified(barter) && (barter.persistent ? barter.saved_matches() :
+                    barter.saved->Identical(records, old_records.get())))
             {
                 if (!psychic_amount) return {true, "exchanged", std::move(receipt), funds, remaining_funds, std::move(evidence.rows)};
                 effect_started = true;
@@ -1772,7 +1778,8 @@ namespace
         {
             bag->CopyCompleteValue(bag_list, old_bag.get());
             barter.inventory->CopyCompleteValue(stock_list, old_stock.get());
-            barter.saved->CopyCompleteValue(records, old_records.get());
+            if (!barter.saved->Identical(records, old_records.get()))
+                barter.saved->CopyCompleteValue(records, old_records.get());
             flags->CopyCompleteValue(flag_values, old_flags.get());
             if (!effect_started && barter.current() && unchanged()) return refuse("barter_refused_rolled_back");
         }
@@ -1839,7 +1846,7 @@ namespace silverfish::borough_barter
         if (!enabled()) return {"barter_refused_arguments", {}};
         NpcBarter barter;
         if (!barter.bind(reinterpret_cast<Address>(request.pawn), reinterpret_cast<Address>(request.detached_save),
-                reinterpret_cast<Address>(request.canonical_save), request.trader, std::nullopt))
+                reinterpret_cast<Address>(request.canonical_save), request.trader, std::nullopt, request.transient_id))
             return {"barter_refused_exact_owner_and_trader", {}};
         return catalog_bound(barter);
     }
@@ -1849,7 +1856,7 @@ namespace silverfish::borough_barter
         if (!enabled()) return {false, "barter_refused_arguments", {}, 0, 0, {}};
         NpcBarter barter;
         if (!barter.bind(reinterpret_cast<Address>(request.pawn), reinterpret_cast<Address>(request.detached_save),
-                reinterpret_cast<Address>(request.canonical_save), request.trader, request.stock_id))
+                reinterpret_cast<Address>(request.canonical_save), request.trader, request.stock_id, request.transient_id))
             return {false, "barter_refused_exact_owner_and_trader", {}, 0, 0, {}};
         return exchange_bound(barter, request.cash, request.export_transfers, [&]() -> std::optional<BarterChoices> {
             return BarterChoices{request.give, request.receive};
