@@ -15,6 +15,29 @@ namespace
     constexpr auto stock_rest_fixture_confirm = STR("/Game/Classes/GUI/New/SleepScreen.SleepScreen_C:ConfirmSleep");
     constexpr auto stock_rest_fixture_hours = 1;
 
+    namespace stock_rest = silverfish::native_stock_rest;
+
+    struct StockRestFixtureMenuGuard
+    {
+        U::UWorld* world;
+        U::UObject* pawn;
+        U::UObject* bed;
+        bool armed{};
+
+        ~StockRestFixtureMenuGuard()
+        {
+            if (armed) stock_rest::set_ordinary_host_fixture_menu_guard(world, pawn, bed, false);
+        }
+    };
+
+    std::string stock_rest_fixture_decisions(const std::optional<stock_rest::HostSelectionStatus>& status)
+    {
+        if (!status) return "unbound";
+        return std::format("decision={} guard={} armed={} lease_fresh={} pending={} request_fresh={} hours={} insomnia={}",
+            status->decision, status->guard_decision, status->armed, status->lease_fresh, status->pending,
+            status->request_fresh, status->hours, status->insomnia);
+    }
+
     bool stock_rest_fixture_enabled()
     {
         static const bool permitted = zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF");
@@ -121,9 +144,18 @@ namespace
         if (!guest && (request.action != 86 || role != Role::host)) return "stock_rest_fixture_action_unavailable";
         if (!stock_rest_fixture_at_bed(pawn, *center)) return "stock_rest_waiting_bed_approach";
 
-        namespace rest = silverfish::native_stock_rest;
-        const auto veto = guest ? rest::ordinary_guest_veto(world, pawn, bed) : std::nullopt;
+        const auto veto = guest ? stock_rest::ordinary_guest_veto(world, pawn, bed) : std::nullopt;
         if (guest && !veto) return "stock_rest_fixture_guest_guard_not_armed";
+        StockRestFixtureMenuGuard menu_guard{world, pawn, bed};
+        if (!guest)
+        {
+            const auto status = stock_rest::ordinary_host_selection_status(world, pawn, bed);
+            if (!status || !status->armed || !status->lease_fresh || status->pending)
+                return "stock_rest_fixture_host_guard_unavailable " + stock_rest_fixture_decisions(status);
+            menu_guard.armed = stock_rest::set_ordinary_host_fixture_menu_guard(world, pawn, bed, true);
+            if (!menu_guard.armed) return "stock_rest_fixture_host_menu_guard_unavailable";
+        }
+
         const U::FWeakObjectPtr previous_player{object_field(bed, STR("Player"))};
         if (!stock_rest_fixture_interaction(pawn, bed, box) || !live(controller) ||
             !live(pawn) || !live(save) || object_field(pawn, STR("Save")) != save)
@@ -131,7 +163,7 @@ namespace
         if (guest)
         {
             const auto after = stock_rest_fixture_clock(save);
-            const auto denied = rest::ordinary_guest_veto(world, pawn, bed);
+            const auto denied = stock_rest::ordinary_guest_veto(world, pawn, bed);
             const auto depth = menus.size();
             const bool same_player = object_field(bed, STR("Player")) == previous_player.Get();
             if (!denied || denied->status != "guest_interaction_denied" || denied->count != veto->count + 1 ||
@@ -165,9 +197,18 @@ namespace
         if (menus.size() != 1 || menus.at(0) != screen || !live(screen) ||
             count->GetPropertyValueInContainer(screen) != stock_rest_fixture_hours)
             return "stock_rest_fixture_sleep_value_unverified";
+        const auto selected_ticks = stock_rest_fixture_clock(save);
+        if (!selected_ticks || selected_ticks != ticks) return "stock_rest_fixture_clock_changed_before_confirmation";
         screen->ProcessEvent(confirm, nullptr);
-        if (!live(controller) || !live(pawn) || object_field(controller, STR("Pawn")) != pawn || menus.size() != 0)
-            return "stock_rest_fixture_sleep_confirmation_unverified";
-        return std::format("stock-rest-confirmed\t{}\t{}", stock_rest_fixture_hours, *ticks);
+        const auto selection = stock_rest::ordinary_host_selection_status(world, pawn, bed);
+        const auto confirmed_ticks = stock_rest_fixture_clock(save);
+        if (!live(controller) || !live(pawn) || object_field(controller, STR("Pawn")) != pawn || menus.size() != 0 ||
+            !selection || !selection->armed || !selection->lease_fresh || !selection->request_fresh ||
+            !selection->pending || selection->decision != "selected" || selection->hours != stock_rest_fixture_hours ||
+            selection->insomnia || confirmed_ticks != selected_ticks)
+            return std::format("stock_rest_fixture_sleep_handoff_unverified clock_unchanged={} {}",
+                confirmed_ticks == selected_ticks, stock_rest_fixture_decisions(selection));
+        return std::format("stock-rest-confirmed\t{}\t{}\t{}\t{}\t{}\t{}", selection->hours, *selected_ticks,
+            *confirmed_ticks, selection->decision, RC::to_utf8_string(bed->GetFullName()), RC::to_utf8_string(pawn->GetFullName()));
     }
 }

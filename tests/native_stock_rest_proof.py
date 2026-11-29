@@ -12,6 +12,7 @@ from ._native_resident_host_detached_save_fixture import fingerprint, message, w
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
 REST_STAGED = "b-stock-rest-staged.json"
 GUEST_DENIED = "a-stock-rest-denied.json"
+HOST_SELECTED = "b-stock-rest-selected.json"
 HOST_REST = "b-stock-rest-committed.json"
 GUEST_CLOCK = "a-stock-rest-clock.json"
 REST_PROOF = "b-stock-rest-proof.json"
@@ -99,19 +100,30 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     verified = await native_rest.checked(host, engine.bridge, "native-rest-inspect")
     assert verified["eligible"] and verified["bed"] == native_rest.BED and verified["actor"] == native_rest.ACTOR, verified
     assert checkpoint(engine)["revision"] == before_revision
-    prior_events = {row.get("revision") for row in worker_events(host.control)
-                    if row["event"] == "native_rest_checkpoint"}
+    prior_events = worker_events(host.control)
+    prior_revisions = {row.get("revision") for row in prior_events if row["event"] == "native_rest_checkpoint"}
+    prior_denials = {row.get("operation_id") for row in prior_events if row["event"] == "native_rest_input_denied"}
     runtime.write_json(shared / REST_STAGED, {**identity, "proof": proof_id, "actor": native_rest.ACTOR})
     matches = lambda row: _same_visit(identity, row) and row.get("proof") == proof_id
 
     denied = await message(shared / GUEST_DENIED, matches, timeout=12)
     assert denied["stock_screen_denied"] is True and checkpoint(engine)["revision"] == before_revision
-    selected = await _fixture(fixture, 86, "stock-rest-confirmed", 3)
-    assert int(selected[1]) == HOURS and int(selected[2]) >= int(staged[1]), selected
+    selected = await _fixture(fixture, 86, "stock-rest-confirmed", 7)
+    _, hours, before, after, decision, actor, host_pawn = selected
+    assert int(hours) == HOURS and int(before) == int(after) >= int(staged[1]), selected
+    assert (decision, actor, host_pawn) == ("selected", native_rest.ACTOR, verified["pawn"]), selected
+    runtime.write_json(shared / HOST_SELECTED, {
+        **identity, "proof": proof_id, "hours": int(hours), "native_decision": decision,
+        "stock_ticks_before": int(before), "stock_ticks_after": int(after), "actor": actor, "host_pawn": host_pawn,
+    })
 
     def completed():
-        return [row for row in worker_events(host.control) if row["event"] == "native_rest_checkpoint"
-                and row.get("revision") not in prior_events]
+        events = worker_events(host.control)
+        denials = [row for row in events if row["event"] == "native_rest_input_denied"
+                   and row.get("operation_id") not in prior_denials]
+        assert not denials, ("The host worker refused the selected stock rest", denials)
+        return [row for row in events if row["event"] == "native_rest_checkpoint"
+                and row.get("revision") not in prior_revisions]
 
     rows = await wait_for(completed, "one normal checkpoint from the stock SleepScreen", timeout=12)
     assert len(rows) == 1, rows

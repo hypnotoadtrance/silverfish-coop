@@ -1024,33 +1024,38 @@ namespace
         return 0;
     }
 
+    bool set_fixture_menu_guard(bool arm)
+    {
+        scope.fixture_menu_mode = scope.fixture_gameplay_mode = nullptr;
+        if (!arm) return true;
+        if (!bound() || Clock::now() >= scope.expires) return false;
+
+        auto* menu = find<Unreal::UFunction>(menu_mode);
+        auto* game = find<Unreal::UFunction>(gameplay_mode);
+        auto* type = scope.controller.Get()->GetClassPrivate();
+        if (!menu || !game || menu->GetOuterPrivate() != type || game->GetOuterPrivate() != type ||
+            menu->GetReturnProperty() || game->GetReturnProperty() ||
+            menu->GetNumParms() != 0 || game->GetNumParms() != 1) return false;
+        scope.fixture_menu_mode = menu;
+        scope.fixture_gameplay_mode = game;
+        return true;
+    }
+
+    bool ordinary_host_rest_scope(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* bed)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) || !world || !pawn || !bed ||
+            resident.save_scope.empty() || !guard.host) return false;
+        const auto epoch = generation.load(std::memory_order_acquire);
+        return guard.generation == epoch && scope.generation == epoch &&
+            guard.world.Get() == world && guard.pawn.Get() == pawn && guard.bed.Get() == bed &&
+            scope.world.Get() == world && scope.pawn.Get() == pawn && scope.bed.Get() == bed;
+    }
+
     int lua_test_menu_guard(const Lua& lua)
     {
-        bool accepted = false;
-        if (Unreal::IsInGameThreadRaw() && lua.get_stack_size() == 1 && lua.is_bool(1) &&
-            env("SILVERFISH_COOP_HEADLESS") && env("SILVERFISH_COOP_NATIVE_FIXTURES"))
-        {
-            scope.fixture_menu_mode = scope.fixture_gameplay_mode = nullptr;
-            const bool arm = lua.get_bool();
-            if (arm && bound() && Clock::now() < scope.expires)
-            {
-                auto* menu = find<Unreal::UFunction>(menu_mode);
-                auto* game = find<Unreal::UFunction>(gameplay_mode);
-                auto* type = scope.controller.Get()->GetClassPrivate();
-                if (menu && game && menu->GetOuterPrivate() == type && game->GetOuterPrivate() == type &&
-                    !menu->GetReturnProperty() && !game->GetReturnProperty() &&
-                    menu->GetNumParms() == 0 && game->GetNumParms() == 1)
-                {
-                    scope.fixture_menu_mode = menu;
-                    scope.fixture_gameplay_mode = game;
-                    accepted = true;
-                }
-            }
-            else if (!arm)
-            {
-                accepted = true;
-            }
-        }
+        const bool accepted = Unreal::IsInGameThreadRaw() && lua.get_stack_size() == 1 && lua.is_bool(1) &&
+            env("SILVERFISH_COOP_HEADLESS") && env("SILVERFISH_COOP_NATIVE_FIXTURES") &&
+            set_fixture_menu_guard(lua.get_bool());
         lua.set_bool(accepted);
         return 1;
     }
@@ -1109,6 +1114,25 @@ namespace silverfish::native_stock_rest
         if (!is_live(save) || object_field(pawn, STR("Save")) != save ||
             object_field(guard.instance.Get(), STR("SaveSlot_Ref")) != save) return {};
         return GuestVeto{guard.guest_denials, guard.status};
+    }
+
+    std::optional<HostSelectionStatus> ordinary_host_selection_status(
+        Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* bed)
+    {
+        if (!ordinary_host_rest_scope(world, pawn, bed) || !host_resume::ordinary_active() ||
+            native_save_scope::selected_id() != resident.save_scope) return {};
+        const auto now = Clock::now();
+        return HostSelectionStatus{bound() && live_guard(guard), now < scope.expires, scope.pending,
+            scope.pending && now < scope.request_expires, scope.insomnia, scope.selection, scope.status, guard.status};
+    }
+
+    bool set_ordinary_host_fixture_menu_guard(
+        Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* bed, bool arm)
+    {
+        if (!ordinary_host_rest_scope(world, pawn, bed)) return false;
+        if (arm && (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF") ||
+                    !host_resume::ordinary_active() || native_save_scope::selected_id() != resident.save_scope)) return false;
+        return set_fixture_menu_guard(arm);
     }
 
     std::optional<Selection> take_ordinary_selection(const host_resume::OrdinaryObservation& host)

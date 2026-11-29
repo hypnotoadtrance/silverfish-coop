@@ -66,6 +66,16 @@ namespace silverfish::native_stock_rest
     };
     std::optional<GuestVeto> ordinary_guest_veto(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
                                                  RC::Unreal::UObject* bed);
+    struct HostSelectionStatus
+    {
+        bool armed{}, lease_fresh{}, pending{}, request_fresh{}, insomnia{};
+        int hours{};
+        std::string_view decision, guard_decision;
+    };
+    std::optional<HostSelectionStatus> ordinary_host_selection_status(
+        RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* bed);
+    bool set_ordinary_host_fixture_menu_guard(
+        RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* bed, bool arm);
     std::optional<Selection> take_ordinary_selection(const native_host_resume::OrdinaryObservation&);
     Result inspect_ordinary(const native_host_resume::OrdinaryObservation&, std::string_view actor);
     Result apply_ordinary(const native_host_resume::OrdinaryObservation&, std::string_view actor,
