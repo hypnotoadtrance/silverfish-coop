@@ -1,0 +1,732 @@
+#include "resident_avatar_motion.hpp"
+
+#include "resident_avatar_view.hpp"
+#include "session_observation.hpp"
+#include "weather_reflection.hpp"
+
+#include <Unreal/FSoftObjectPath.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Rotator.hpp>
+#include <Unreal/Transform.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace
+{
+    namespace motion = silverfish::resident_avatar_motion;
+    namespace avatar = silverfish::resident_avatar_appearance;
+    namespace view = silverfish::resident_avatar_view;
+    namespace census = silverfish::session_observation;
+    namespace reflect = silverfish::weather_reflection;
+    namespace U = RC::Unreal;
+    using Clock = std::chrono::steady_clock;
+    using Axes = std::array<double, 3>;
+    using Quat = std::array<double, 4>;
+    using Transform = U::FTransform_As500Plus;
+    using reflect::field;
+    using reflect::find;
+    using reflect::live;
+
+    constexpr auto pawn_type = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
+    constexpr auto clip_root = STR("/Game/Classes/NPCs/NPC_Assets/Animations/");
+    constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
+    constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
+    constexpr auto quat_type = STR("/Script/CoreUObject.Quat");
+    constexpr auto transform_type = STR("/Script/CoreUObject.Transform");
+    constexpr auto anim_asset_type = STR("/Script/Engine.AnimationAsset");
+    constexpr auto single_node_type = STR("/Script/Engine.AnimSingleNodeInstance");
+    constexpr auto body_type = STR("/Script/Engine.SkeletalMeshComponent");
+
+    U::UObject* read(U::FObjectProperty* property, U::UObject* target)
+    {
+        return property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(target));
+    }
+
+    bool stock_function(U::UFunction* method, int parameters, std::size_t size)
+    {
+        return method && method->HasAnyFunctionFlags(U::FUNC_Native) &&
+            !method->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Static) &&
+            method->GetNumParms() == parameters && method->GetParmsSize() == size;
+    }
+
+    bool axis_layout(U::FStructProperty* property, const U::TCHAR* type, const std::array<const U::TCHAR*, 3>& names)
+    {
+        auto* structure = property ? property->GetStruct().Get() : nullptr;
+        if (!structure || structure != find<U::UScriptStruct>(type) ||
+            property->GetSize() != sizeof(Axes) || property->GetArrayDim() != 1) return false;
+        for (std::size_t index = 0; index < names.size(); ++index)
+        {
+            auto* axis = field<U::FDoubleProperty>(structure, names[index]);
+            if (!axis || axis->GetSize() != sizeof(double) || axis->GetOffset_Internal() != index * sizeof(double))
+                return false;
+        }
+        return true;
+    }
+
+    constexpr std::array vector_names{STR("X"), STR("Y"), STR("Z")};
+    constexpr std::array rotation_names{STR("Pitch"), STR("Yaw"), STR("Roll")};
+
+    U::UFunction* axis_reader(const U::TCHAR* path, const U::TCHAR* type, const std::array<const U::TCHAR*, 3>& names)
+    {
+        auto* method = find<U::UFunction>(path);
+        auto* output = method ? U::CastField<U::FStructProperty>(method->GetReturnProperty()) : nullptr;
+        return stock_function(method, 1, sizeof(Axes)) && axis_layout(output, type, names) &&
+            output->GetOffset_Internal() == 0 && output->HasAnyPropertyFlags(U::CPF_ReturnParm) ? method : nullptr;
+    }
+
+    struct SampleFields
+    {
+        U::FWeakObjectPtr pawn_class, movement_class, velocity, aim;
+        U::FWeakObjectPtr arrow_class, capsule_class;
+        U::FBoolProperty *destroying{}, *aiming{}, *sprinting{}, *crouched{}, *dead{}, *blocked{};
+        U::FObjectProperty* movement{};
+        U::FObjectProperty *lean_pivot{}, *capsule{}, *attach_parent{};
+        U::FStructProperty* lean_rotation{};
+        U::FProperty* mode{};
+
+        bool ready() const
+        {
+            return pawn_class.Get() && movement_class.Get() && velocity.Get() &&
+                destroying && aiming && sprinting && crouched && dead && blocked && movement && mode;
+        }
+
+        void bind()
+        {
+            auto* pawn = find<U::UClass>(pawn_type);
+            auto* component = find<U::UClass>(STR("/Script/Engine.CharacterMovementComponent"));
+            if (!pawn || !component) return;
+            pawn_class = pawn;
+            movement_class = component;
+            velocity = axis_reader(STR("/Script/Engine.Actor:GetVelocity"), vector_type, vector_names);
+            aim = axis_reader(STR("/Script/Engine.Pawn:GetBaseAimRotation"), rotator_type, rotation_names);
+            destroying = field<U::FBoolProperty>(pawn, STR("bActorIsBeingDestroyed"));
+            aiming = field<U::FBoolProperty>(pawn, STR("Aiming"));
+            sprinting = field<U::FBoolProperty>(pawn, STR("Sprinting"));
+            crouched = field<U::FBoolProperty>(pawn, STR("bIsCrouched"));
+            dead = field<U::FBoolProperty>(pawn, STR("Dead"));
+            blocked = field<U::FBoolProperty>(pawn, STR("IsWeaponBlocked"));
+            movement = field<U::FObjectProperty>(pawn, STR("CharacterMovement"));
+            auto* arrow = find<U::UClass>(STR("/Script/Engine.ArrowComponent"));
+            arrow_class = arrow;
+            capsule_class = find<U::UClass>(STR("/Script/Engine.CapsuleComponent"));
+            lean_pivot = field<U::FObjectProperty>(pawn, STR("LeanPivotArrow"));
+            capsule = field<U::FObjectProperty>(pawn, STR("CapsuleComponent"));
+            attach_parent = field<U::FObjectProperty>(arrow, STR("AttachParent"));
+            auto* relative = field<U::FStructProperty>(arrow, STR("RelativeRotation"));
+            lean_rotation = axis_layout(relative, rotator_type, rotation_names) ? relative : nullptr;
+            auto* candidate = field<U::FProperty>(component, STR("MovementMode"));
+            if (candidate && candidate->GetSize() == 1 &&
+                (U::CastField<U::FByteProperty>(candidate) || U::CastField<U::FEnumProperty>(candidate)))
+                mode = candidate;
+        }
+    } source;
+
+    std::int16_t quantize(double angle)
+    {
+        return static_cast<std::int16_t>(std::lround(std::remainder(angle, 360.) * 100.));
+    }
+
+    std::int16_t lean_input(U::AActor* pawn)
+    {
+        if (!source.lean_pivot || !source.capsule || !source.attach_parent || !source.lean_rotation ||
+            !source.arrow_class.Get() || !source.capsule_class.Get()) return 0;
+        auto* arrow = read(source.lean_pivot, pawn);
+        auto* capsule = read(source.capsule, pawn);
+        if (!live(arrow) || arrow->GetClassPrivate() != source.arrow_class.Get() || arrow->GetOuterPrivate() != pawn ||
+            !live(capsule) || capsule->GetClassPrivate() != source.capsule_class.Get() || capsule->GetOuterPrivate() != pawn ||
+            read(source.attach_parent, arrow) != capsule) return 0;
+        const auto& rotation = *source.lean_rotation->ContainerPtrToValuePtr<Axes>(arrow);
+        return std::isfinite(rotation[2]) && std::abs(rotation[2]) <= 40. ? quantize(rotation[2]) : 0;
+    }
+
+    std::optional<motion::Sample> observe(U::AActor* pawn, U::UWorld* world, bool local = false)
+    {
+        if (!live(pawn) || !live(world) || pawn->GetWorld() != world) return {};
+        if (!source.ready()) source.bind();
+        if (!source.ready() || pawn->GetClassPrivate() != source.pawn_class.Get() ||
+            source.destroying->GetPropertyValueInContainer(pawn)) return {};
+        if (source.dead->GetPropertyValueInContainer(pawn)) return motion::Sample{motion::downed};
+        auto* movement = read(source.movement, pawn);
+        if (!live(movement) || !movement->IsA(static_cast<U::UClass*>(source.movement_class.Get())) ||
+            movement->GetOuterPrivate() != pawn) return {};
+        const auto mode = *source.mode->ContainerPtrToValuePtr<std::uint8_t>(movement);
+
+        Axes velocity{};
+        pawn->ProcessEvent(static_cast<U::UFunction*>(source.velocity.Get()), velocity.data());
+        if (!std::isfinite(velocity[0]) || !std::isfinite(velocity[1])) return {};
+        motion::Sample result;
+        if (velocity[0]*velocity[0] + velocity[1]*velocity[1] > 400.) result.flags |= motion::moving;
+        if (source.sprinting->GetPropertyValueInContainer(pawn)) result.flags |= motion::sprinting;
+        if (source.aiming->GetPropertyValueInContainer(pawn) && !source.blocked->GetPropertyValueInContainer(pawn))
+            result.flags |= motion::aiming;
+        if (source.crouched->GetPropertyValueInContainer(pawn)) result.flags |= motion::crouched;
+        if (mode == 1 || mode == 2) result.flags |= motion::grounded;
+        if (mode == 3) result.flags |= motion::falling;
+        if (local) result.lean = lean_input(pawn);
+        if (auto* aim = static_cast<U::UFunction*>(source.aim.Get()))
+        {
+            Axes angles{};
+            pawn->ProcessEvent(aim, angles.data());
+            if (std::isfinite(angles[0]) && std::isfinite(angles[1]))
+                result.aim = motion::Aim{quantize(angles[0]), quantize(angles[1])};
+        }
+        return result;
+    }
+
+    enum class Clip : std::size_t
+    {
+        unarmed, handgun, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk, count,
+    };
+    constexpr std::array clip_names{
+        STR("Unarmed_Walk_Blendspace"), STR("HandGun_Lowered_BlendSpace"), STR("Rifle_Lowered_BlendSpace"),
+        STR("RifleWalk_BlendSpace"), STR("Rifle_Falling"), STR("Crouching_Idle"), STR("Crouched_Walking"),
+        STR("Idle_Crouching_Aiming"), STR("Walk_Crouching_Forward"),
+    };
+
+    std::optional<Clip> desired(const motion::Sample& state, avatar::Held held)
+    {
+        const bool armed = held == avatar::Held::handgun || held == avatar::Held::long_gun || held == avatar::Held::optic;
+        const bool ready = armed && (state.flags & motion::aiming) && !(state.flags & motion::sprinting);
+        if (state.flags & motion::falling) return Clip::jump;
+        if (!(state.flags & motion::grounded)) return {};
+        if (state.flags & motion::crouched)
+        {
+            const bool walk = state.flags & motion::moving;
+            if (ready) return walk ? Clip::crouch_aim_walk : Clip::crouch_aim_idle;
+            return walk ? Clip::crouch_walk : Clip::crouch_idle;
+        }
+        if (ready) return Clip::aimed;
+        if (held == avatar::Held::handgun) return Clip::handgun;
+        if (held == avatar::Held::long_gun) return Clip::rifle;
+        return Clip::unarmed;
+    }
+
+    struct LeanBase
+    {
+        Axes location{}, scale{}, stock_offset{}, anchor_scale{};
+        Quat rotation{}, stock_rotation{};
+    };
+
+    struct Lean
+    {
+        std::optional<LeanBase> base;
+        U::FWeakObjectPtr mesh;
+        double roll{};
+        bool crouched{};
+    };
+
+    struct Pose
+    {
+        std::int32_t player_id{};
+        U::FWeakObjectPtr pawn, body, head, mesh, instance;
+        std::optional<Clip> clip;
+        std::optional<Axes> angles;
+        double axis{};
+        Clock::time_point last{};
+        bool seen{}, absolute_head{};
+        U::FWeakObjectPtr eye_material;
+        Lean lean;
+    };
+
+    struct Playback
+    {
+        U::FWeakObjectPtr world;
+        std::string session, visit;
+        std::array<U::FWeakObjectPtr, clip_names.size()> assets;
+        std::array<bool, clip_names.size()> missing{};
+        std::vector<Pose> poses;
+        Clock::time_point next_load{};
+    } playing;
+
+    struct Player
+    {
+        U::FWeakObjectPtr node_type, component_type, asset_type, setter, play, blend, physics;
+        U::FObjectProperty *instance{}, *current{}, *skin{};
+        U::FBoolProperty *loop{}, *simulating{};
+
+        bool ready() const
+        {
+            return node_type.Get() && component_type.Get() && asset_type.Get() && setter.Get() && play.Get() &&
+                blend.Get() && physics.Get() && instance && current && skin && loop && simulating;
+        }
+
+        void bind()
+        {
+            auto* component = find<U::UClass>(body_type);
+            auto* node = find<U::UClass>(single_node_type);
+            auto* asset = find<U::UClass>(anim_asset_type);
+            if (!component || !node || !asset) return;
+            auto* use = find<U::UFunction>(STR("/Script/Engine.SkeletalMeshComponent:SetAnimation"));
+            auto* new_asset = field<U::FObjectProperty>(use, STR("NewAnimToPlay"));
+            if (!stock_function(use, 1, sizeof(void*)) || !new_asset || use->GetReturnProperty() ||
+                new_asset->GetOffset_Internal() != 0 || new_asset->GetSize() != sizeof(void*) ||
+                new_asset->GetPropertyClass().Get() != asset || !new_asset->HasAnyPropertyFlags(U::CPF_Parm)) return;
+            auto* run = find<U::UFunction>(STR("/Script/Engine.SkeletalMeshComponent:Play"));
+            auto* loop_input = field<U::FBoolProperty>(run, STR("bLooping"));
+            if (!stock_function(run, 1, 1) || !loop_input || run->GetReturnProperty() ||
+                loop_input->GetOffset_Internal() != 0 || loop_input->GetByteOffset() != 0 ||
+                !loop_input->HasAnyPropertyFlags(U::CPF_Parm)) return;
+            auto* axis = find<U::UFunction>(STR("/Script/Engine.AnimSingleNodeInstance:SetBlendSpacePosition"));
+            U::FStructProperty* arg{};
+            if (!stock_function(axis, 1, sizeof(Axes)) || axis->GetReturnProperty()) return;
+            for (auto* parameter : U::TFieldRange<U::FProperty>(axis, U::EFieldIterationFlags::None))
+                if (parameter->HasAnyPropertyFlags(U::CPF_Parm)) arg = U::CastField<U::FStructProperty>(parameter);
+            if (!axis_layout(arg, vector_type, vector_names) || arg->GetOffset_Internal() != 0 ||
+                (arg->HasAnyPropertyFlags(U::CPF_OutParm) && !arg->HasAnyPropertyFlags(U::CPF_ConstParm))) return;
+            auto* check = find<U::UFunction>(STR("/Script/Engine.SceneComponent:IsAnySimulatingPhysics"));
+            auto* output = check ? U::CastField<U::FBoolProperty>(check->GetReturnProperty()) : nullptr;
+            if (!stock_function(check, 1, 1) || !output || output->GetOffset_Internal() != 0 ||
+                output->GetByteOffset() != 0 || !output->HasAnyPropertyFlags(U::CPF_ReturnParm)) return;
+
+            node_type = node;
+            component_type = component;
+            asset_type = asset;
+            instance = field<U::FObjectProperty>(component, STR("AnimScriptInstance"));
+            current = field<U::FObjectProperty>(node, STR("CurrentAsset"));
+            skin = field<U::FObjectProperty>(component, STR("SkinnedAsset"));
+            setter = use;
+            play = run;
+            loop = loop_input;
+            blend = axis;
+            physics = check;
+            simulating = output;
+        }
+
+        bool physics_running(U::UObject* component) const
+        {
+            std::uint8_t result{};
+            component->ProcessEvent(static_cast<U::UFunction*>(physics.Get()), &result);
+            return simulating->GetPropertyValueInContainer(&result);
+        }
+
+        U::UObject* single_node(U::UObject* body) const
+        {
+            auto* node = read(instance, body);
+            return live(node) && node->GetClassPrivate() == node_type.Get() && node->GetOuterPrivate() == body ? node : nullptr;
+        }
+
+        bool apply(U::UObject* body, U::UObject* node, U::UObject* asset) const
+        {
+            body->ProcessEvent(static_cast<U::UFunction*>(setter.Get()), &asset);
+            if (single_node(body) != node || read(current, node) != asset) return false;
+            std::uint8_t arguments{};
+            loop->SetPropertyValueInContainer(&arguments, true);
+            body->ProcessEvent(static_cast<U::UFunction*>(play.Get()), &arguments);
+            return true;
+        }
+
+        void axis(U::UObject* node, Clip clip, double value) const
+        {
+            Axes param = clip == Clip::aimed ? Axes{0., value, 0.} : Axes{value, 0., 0.};
+            node->ProcessEvent(static_cast<U::UFunction*>(blend.Get()), param.data());
+        }
+    } player;
+
+    U::UObject* animation(Clip clip, U::UObject* mesh, Clock::time_point now)
+    {
+        const auto index = static_cast<std::size_t>(clip);
+        if (playing.missing[index]) return nullptr;
+        auto* asset = playing.assets[index].Get();
+        if (!asset)
+        {
+            const auto* leaf = clip_names[index];
+            RC::StringType path{clip_root};
+            path.append(leaf).append(STR(".")).append(leaf);
+            asset = find(path.c_str());
+            if (!asset && now >= playing.next_load)
+            {
+                playing.next_load = now + std::chrono::milliseconds{100};
+                asset = U::FSoftObjectPath{U::FString{path.c_str()}}.TryLoad();
+                playing.missing[index] = !live(asset);
+            }
+            auto* kind = clip <= Clip::rifle ? find<U::UClass>(STR("/Script/Engine.BlendSpace1D")) :
+                clip == Clip::aimed ? find<U::UClass>(STR("/Script/Engine.BlendSpace")) :
+                find<U::UClass>(STR("/Script/Engine.AnimSequence"));
+            if (!live(asset) || !kind || !asset->IsA(kind)) return nullptr;
+            playing.assets[index] = asset;
+        }
+        auto* skeleton = reflect::object_field(mesh, STR("Skeleton"));
+        return skeleton && reflect::object_field(asset, STR("Skeleton")) == skeleton ? asset : nullptr;
+    }
+
+    struct SpatialWriter
+    {
+        U::FWeakObjectPtr setter, hit_type;
+        U::FStructProperty *input{}, *hit{};
+        U::FBoolProperty *sweep{}, *teleport{};
+
+        bool ready() const { return setter.Get() && hit_type.Get() && input && hit && sweep && teleport; }
+        void bind(const U::TCHAR* function, bool transform = false)
+        {
+            auto* fn = find<U::UFunction>(function);
+            auto* result = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
+            if (!fn || !result || !stock_function(fn, 4, fn->GetParmsSize()) || fn->GetParmsSize() > 384 ||
+                fn->GetReturnProperty()) return;
+            input = field<U::FStructProperty>(fn, transform ? STR("NewTransform") : STR("NewRotation"));
+            sweep = field<U::FBoolProperty>(fn, STR("bSweep"));
+            teleport = field<U::FBoolProperty>(fn, STR("bTeleport"));
+            hit = field<U::FStructProperty>(fn, STR("SweepHitResult"));
+            const bool input_valid = !transform ? axis_layout(input, rotator_type, rotation_names) :
+                input && input->GetSize() == sizeof(Transform) && input->GetStruct().Get() &&
+                input->GetStruct().Get() == find<U::UScriptStruct>(transform_type);
+            if (!input_valid || !hit || hit->GetStruct().Get() != result ||
+                !sweep || !teleport || !sweep->IsNativeBool() || !teleport->IsNativeBool()) return;
+            const std::array<U::FProperty*, 4> parameters{input, sweep, hit, teleport};
+            for (std::size_t i = 0; i < parameters.size(); ++i)
+            {
+                auto* prop = parameters[i];
+                const int offset = prop->GetOffset_Internal();
+                const int size = prop->GetSize();
+                if (offset < 0 || size <= 0 || size > fn->GetParmsSize() - offset ||
+                    !prop->HasAnyPropertyFlags(U::CPF_Parm) ||
+                    prop->HasAnyPropertyFlags(U::CPF_OutParm) != (prop == hit)) return;
+                for (std::size_t previous = 0; previous < i; ++previous)
+                {
+                    auto* other = parameters[previous];
+                    const int other_offset = other->GetOffset_Internal();
+                    if (offset < other_offset + other->GetSize() && other_offset < offset + size) return;
+                }
+            }
+            setter = fn;
+            hit_type = result;
+        }
+
+        template <typename Value>
+        bool apply(U::UObject* component, const Value& value) const
+        {
+            if (!ready() || !live(component) || input->GetSize() != sizeof(Value)) return false;
+            alignas(16) std::array<std::byte, 384> frame{};
+            hit->InitializeValue_InContainer(frame.data());
+            std::memcpy(input->ContainerPtrToValuePtr<void>(frame.data()), &value, sizeof(Value));
+            sweep->SetPropertyValueInContainer(frame.data(), false);
+            teleport->SetPropertyValueInContainer(frame.data(), true);
+            component->ProcessEvent(static_cast<U::UFunction*>(setter.Get()), frame.data());
+            hit->DestroyValue_InContainer(frame.data());
+            return true;
+        }
+    } head_writer, relative_head_writer, body_writer;
+
+    Quat quaternion(const Axes& value)
+    {
+        const auto q = U::FRotator{value[0], value[1], value[2]}.Quaternion();
+        return {q.GetX(), q.GetY(), q.GetZ(), q.GetW()};
+    }
+
+    Quat conjugate(const Quat& q) { return {-q[0], -q[1], -q[2], q[3]}; }
+
+    Quat multiply(const Quat& a, const Quat& b)
+    {
+        return {
+            a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
+            a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+            a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
+            a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2],
+        };
+    }
+
+    Axes rotate(const Quat& q, const Axes& point)
+    {
+        const auto result = multiply(multiply(q, {point[0], point[1], point[2], 0.}), conjugate(q));
+        return {result[0], result[1], result[2]};
+    }
+
+    template <typename Value>
+    const Value* structure(U::UObject* object, const U::TCHAR* name, const U::TCHAR* kind)
+    {
+        auto* value = reflect::member<U::FStructProperty>(object, name);
+        return value && value->GetSize() == sizeof(Value) && value->GetStruct().Get() &&
+            value->GetStruct().Get() == find<U::UScriptStruct>(kind) ? value->ContainerPtrToValuePtr<Value>(object) : nullptr;
+    }
+
+    bool spatially_owned(U::UObject* pawn, U::UObject* body)
+    {
+        return live(pawn) && live(body) && body->GetOuterPrivate() == pawn &&
+            reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false && reflect::flag(body, STR("bReplicates")) == false;
+    }
+
+    std::optional<LeanBase> lean_base(const view::Components& rig)
+    {
+        auto* anchor = reflect::object_field(rig.pawn, STR("Mesh"));
+        if (!rig.owns_body || !spatially_owned(rig.pawn, rig.body) || !live(anchor) ||
+            anchor->GetOuterPrivate() != rig.pawn || reflect::object_field(rig.body, STR("AttachParent")) != anchor)
+            return {};
+        const auto* location = structure<Axes>(rig.body, STR("RelativeLocation"), vector_type);
+        const auto* rotation = structure<Axes>(rig.body, STR("RelativeRotation"), rotator_type);
+        const auto* scale = structure<Axes>(rig.body, STR("RelativeScale3D"), vector_type);
+        const auto* stock_offset = structure<Axes>(rig.pawn, STR("BaseTranslationOffset"), vector_type);
+        const auto* stock_rotation = structure<Quat>(rig.pawn, STR("BaseRotationOffset"), quat_type);
+        const auto* anchor_scale = structure<Axes>(anchor, STR("RelativeScale3D"), vector_type);
+        if (!location || !rotation || !scale || !stock_offset || !stock_rotation || !anchor_scale) return {};
+        const auto bounded = [](const Axes& value, double limit) {
+            return std::ranges::all_of(value, [limit](double axis) { return std::isfinite(axis) && std::abs(axis) <= limit; });
+        };
+        if (!bounded(*location, 250.) || !bounded(*stock_offset, 250.) || !bounded(*rotation, 360.) || !bounded(*scale, 4.) ||
+            !std::ranges::all_of(*anchor_scale, [](double axis) { return std::isfinite(axis) && axis >= .01 && axis <= 4.; }))
+            return {};
+        double magnitude{};
+        for (const auto value : *stock_rotation) magnitude += value * value;
+        if (!std::isfinite(magnitude) || magnitude < .99 || magnitude > 1.01) return {};
+        auto basis = *stock_rotation;
+        const double norm = std::sqrt(magnitude);
+        for (auto& value : basis) value /= norm;
+        return LeanBase{*location, *scale, *stock_offset, *anchor_scale, quaternion(*rotation), basis};
+    }
+
+    bool write_lean(U::UObject* body, const LeanBase& base, double roll, bool crouched)
+    {
+        if (!body_writer.ready()) body_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetRelativeTransform"), true);
+        if (!body_writer.ready()) return false;
+        auto location = base.location;
+        auto rotation = base.rotation;
+        if (roll != 0.)
+        {
+            // Express the standing/crouching capsule pivot and the roll in
+            // the movement mesh's authored basis. The owned visual mesh
+            // keeps its existing centering correction relative to the pivot.
+            const auto basis_inverse = conjugate(base.stock_rotation);
+            auto pivot = rotate(basis_inverse, {-base.stock_offset[0], -base.stock_offset[1],
+                (crouched ? -20. : 0.) - base.stock_offset[2]});
+            for (std::size_t i = 0; i < pivot.size(); ++i) pivot[i] /= base.anchor_scale[i];
+            const auto roll_local = multiply(multiply(basis_inverse, quaternion({0., 0., roll})), base.stock_rotation);
+            const auto radial = rotate(roll_local, {location[0] - pivot[0], location[1] - pivot[1], location[2] - pivot[2]});
+            location = {pivot[0] + radial[0], pivot[1] + radial[1], pivot[2] + radial[2]};
+            rotation = multiply(roll_local, rotation);
+        }
+        const Transform value{{rotation[0], rotation[1], rotation[2], rotation[3]},
+            {location[0], location[1], location[2]}, {base.scale[0], base.scale[1], base.scale[2]}};
+        return body_writer.apply(body, value);
+    }
+
+    void restore_lean(Pose& pose)
+    {
+        auto* body = pose.body.Get();
+        if (pose.lean.base && pose.lean.roll != 0. && spatially_owned(pose.pawn.Get(), body))
+            write_lean(body, *pose.lean.base, 0., false);
+        pose.lean = {};
+    }
+
+    void lean_body(Pose& pose, const view::Components& rig, const motion::Sample& state, double elapsed)
+    {
+        auto& lean = pose.lean;
+        const double target = state.lean / 100.;
+        if (target == 0. && lean.roll == 0.) return;
+        if (!lean.base) lean.base = lean_base(rig);
+        if (!lean.base) return;
+        const double interval = elapsed > 0. && elapsed < .25 ? elapsed : .025;
+        double roll = target + (lean.roll - target) * std::exp(-interval / .045);
+        if (std::abs(roll - target) < .05) roll = target;
+        const bool crouched = state.flags & motion::crouched;
+        auto* mesh = read(player.skin, rig.body);
+        if (roll == lean.roll && crouched == lean.crouched && lean.mesh.Get() == mesh) return;
+        if (!write_lean(rig.body, *lean.base, roll, crouched)) return;
+        lean.mesh = mesh;
+        lean.roll = roll;
+        lean.crouched = crouched;
+        if (roll == 0.) lean = {};
+    }
+
+    bool absolute(U::UObject* head, bool enabled)
+    {
+        reflect::Call command{head, STR("/Script/Engine.SceneComponent:SetAbsolute"), 3, 3};
+        return command.set_bool(STR("bNewAbsoluteLocation"), 0, false) &&
+            command.set_bool(STR("bNewAbsoluteRotation"), 1, enabled) &&
+            command.set_bool(STR("bNewAbsoluteScale"), 2, false) && (command.invoke(head), true);
+    }
+
+    void restore_head(Pose& pose)
+    {
+        auto* head = pose.head.Get();
+        auto* pawn = pose.pawn.Get();
+        if (pose.absolute_head && live(head) && live(pawn) && head->GetOuterPrivate() == pawn &&
+            reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
+            reflect::flag(head, STR("bReplicates")) == false)
+        {
+            if (!relative_head_writer.ready())
+                relative_head_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetRelativeRotation"));
+            if (absolute(head, false) && relative_head_writer.ready())
+            {
+                relative_head_writer.apply(head, Axes{});
+                const auto rig = view::components(static_cast<U::AActor*>(pawn)->GetWorld(), pose.player_id);
+                if (rig && rig->head == head) view::set_eye_look(*rig);
+            }
+        }
+        pose.absolute_head = false;
+        pose.angles.reset();
+        pose.eye_material = U::FWeakObjectPtr{};
+    }
+
+    void restore(Pose& pose)
+    {
+        restore_lean(pose);
+        restore_head(pose);
+    }
+
+    void aim_head(Pose& pose, const view::Components& rig, const std::optional<motion::Aim>& wanted, double elapsed)
+    {
+        if (!wanted)
+        {
+            restore_head(pose);
+            return;
+        }
+        if (!live(rig.head) || rig.head->GetOuterPrivate() != rig.pawn ||
+            reflect::object_field(rig.head, STR("AttachParent")) != rig.body ||
+            reflect::flag(rig.head, STR("bReplicates")) != false) return;
+        if (!head_writer.ready()) head_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"));
+        if (!head_writer.ready()) return;
+        if (!pose.absolute_head)
+        {
+            if (!absolute(rig.head, true)) return;
+            pose.absolute_head = true;
+        }
+        Axes target{std::clamp(wanted->pitch / 100., -45., 45.), wanted->yaw / 100., pose.lean.roll};
+        bool rotate = true;
+        if (pose.angles && elapsed > 0. && elapsed < .25)
+        {
+            const double fraction = 1. - std::exp(-elapsed / .055);
+            target[0] = (*pose.angles)[0] + (target[0] - (*pose.angles)[0]) * fraction;
+            target[1] = std::remainder((*pose.angles)[1] + std::remainder(target[1] - (*pose.angles)[1], 360.) * fraction, 360.);
+            rotate = std::abs(target[0] - (*pose.angles)[0]) >= .03 ||
+                std::abs(std::remainder(target[1] - (*pose.angles)[1], 360.)) >= .03 ||
+                std::abs(target[2] - (*pose.angles)[2]) >= .03;
+        }
+        if (rotate)
+        {
+            if (!head_writer.apply(rig.head, target)) return;
+            pose.angles = target;
+        }
+        // A fresh outfit can replace the Eyes MID at the same head angle.
+        if (!rig.eye_material) pose.eye_material = U::FWeakObjectPtr{};
+        else if ((rotate || pose.eye_material.Get() != rig.eye_material) && view::set_eye_look(rig))
+            pose.eye_material = rig.eye_material;
+    }
+
+    void animate(Pose& pose, const view::Components& rig, const motion::Peer& peer, Clock::time_point now)
+    {
+        if (!rig.owns_body || !spatially_owned(rig.pawn, rig.body)) return;
+        const auto state = peer.sample && motion::valid(*peer.sample) ? peer.sample : observe(rig.pawn, rig.pawn->GetWorld());
+        if (!state || (state->flags & motion::downed) || reflect::flag(rig.pawn, STR("Dead")) != false)
+        {
+            restore(pose);
+            return;
+        }
+        if (!player.ready()) player.bind();
+        if (!player.ready() || rig.body->GetClassPrivate() != player.component_type.Get() || player.physics_running(rig.body))
+        {
+            restore(pose);
+            return;
+        }
+        const double elapsed = pose.last == Clock::time_point{} ? 1. : std::chrono::duration<double>(now - pose.last).count();
+        pose.last = now;
+        lean_body(pose, rig, *state, elapsed);
+        aim_head(pose, rig, state->aim, elapsed);
+        const auto requested = desired(*state, peer.held);
+        if (!requested) return;
+        auto* mesh = read(player.skin, rig.body);
+        auto* node = player.single_node(rig.body);
+        if (!live(mesh) || !node) return;
+        const bool swapped_rig = pose.mesh.Get() != mesh || pose.instance.Get() != node;
+        if (swapped_rig)
+        {
+            pose.mesh = mesh;
+            pose.instance = node;
+            pose.clip.reset();
+        }
+
+        const bool blend = *requested <= Clip::aimed;
+        const double goal = (state->flags & motion::moving) ? (state->flags & motion::sprinting ? 2. : 1.) : 0.;
+        auto* chosen = !swapped_rig && pose.clip == requested ? playing.assets[static_cast<std::size_t>(*requested)].Get() :
+            animation(*requested, mesh, now);
+        if (!chosen) return;
+        const bool changed = pose.clip != requested || read(player.current, node) != chosen;
+        if (changed)
+        {
+            if (!player.apply(rig.body, node, chosen)) return;
+            if (!pose.clip || *pose.clip > Clip::aimed || elapsed >= .25) pose.axis = goal;
+            pose.clip = requested;
+        }
+        if (!blend) return;
+        const double travel = std::clamp(elapsed, 0., .2) * 10.;
+        const double next = pose.axis + std::clamp(goal - pose.axis, -travel, travel);
+        if (changed || next != pose.axis)
+        {
+            player.axis(node, *requested, next);
+            pose.axis = next;
+        }
+    }
+}
+
+bool motion::valid(const Sample& sample)
+{
+    return !(sample.flags & ~flag_mask) && (sample.flags & (falling | grounded)) != (falling | grounded) &&
+        std::abs(sample.lean) <= 4000 &&
+        (!sample.aim || (std::abs(sample.aim->pitch) <= 18000 && std::abs(sample.aim->yaw) <= 18000));
+}
+
+std::optional<motion::Sample> motion::observe_local(const census::Snapshot& seat)
+{
+    if (!U::IsInGameThreadRaw() || !live(seat.driver) || seat.pawns.empty()) return {};
+    const auto& local = seat.pawns.front();
+    if (local.guest_slot != 0 || !live(local.controller) || local.controller != seat.controller ||
+        reflect::object_field(local.controller, STR("Pawn")) != local.actor) return {};
+    return observe(local.actor, seat.world, true);
+}
+
+void motion::sync(U::UWorld* world, std::string_view session, std::string_view visit, std::span<const Peer> peers)
+{
+    if (!U::IsInGameThreadRaw()) return;
+    if (!live(world) || session.empty() || visit.empty() || peers.size() > census::host_roster_limit)
+    {
+        clear();
+        return;
+    }
+    if (playing.world.Get() != world || playing.session != session || playing.visit != visit)
+    {
+        clear();
+        playing.world = world;
+        playing.session = session;
+        playing.visit = visit;
+        playing.poses.reserve(census::host_roster_limit);
+    }
+    for (auto& pose : playing.poses) pose.seen = false;
+    const auto now = Clock::now();
+    for (const auto& peer : peers)
+    {
+        const auto rig = view::components(world, peer.player_id);
+        if (!rig || !rig->owns_body || peer.player_id < 0 ||
+            std::ranges::count(peers, peer.player_id, &Peer::player_id) != 1) continue;
+        auto pose = std::ranges::find(playing.poses, peer.player_id, &Pose::player_id);
+        if (pose == playing.poses.end())
+        {
+            playing.poses.push_back(Pose{peer.player_id, rig->pawn, rig->body, rig->head});
+            pose = std::prev(playing.poses.end());
+        }
+        else if (pose->pawn.Get() != rig->pawn || pose->body.Get() != rig->body || pose->head.Get() != rig->head)
+        {
+            restore(*pose);
+            *pose = Pose{peer.player_id, rig->pawn, rig->body, rig->head};
+        }
+        pose->seen = true;
+        animate(*pose, *rig, peer, now);
+    }
+    std::erase_if(playing.poses, [](Pose& pose) {
+        if (pose.seen) return false;
+        restore(pose);
+        return true;
+    });
+}
+
+void motion::clear()
+{
+    if (!U::IsInGameThreadRaw()) return;
+    for (auto& pose : playing.poses) restore(pose);
+    playing = {};
+}

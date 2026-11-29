@@ -8,6 +8,8 @@
     template <std::size_t Count>
     std::optional<std::array<std::string_view, Count>> split_fixed_fields(std::string_view text, char separator);
 
+#include "resident_avatar_motion_wire.cpp.inc"
+
     struct ResidentAvatarProjection
     {
         RC::Unreal::FWeakObjectPtr world, listener;
@@ -96,6 +98,7 @@
     {
         if (!avatar_projection.session.empty())
         {
+            clear_resident_avatar_motion();
             avatar_equipment::clear();
             avatar_view::clear();
             avatar_projection = {};
@@ -118,6 +121,8 @@
         for (const auto& peer : avatar_projection.peers)
             if (const auto rig = avatar_view::components(seat.world, peer.player_id))
                 avatar_equipment::sync(seat.world, peer, *rig);
+        render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
+            avatar_projection.peers);
     }
 
     struct ResidentAvatarRow

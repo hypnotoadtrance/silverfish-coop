@@ -12,6 +12,7 @@
 #include "player_callouts.hpp"
 #include "resident_avatar_appearance.hpp"
 #include "resident_avatar_equipment.hpp"
+#include "resident_avatar_motion.hpp"
 #include "resident_avatar_view.hpp"
 #include "guest_drop_projection.hpp"
 #include "authored_pickup.hpp"
@@ -142,6 +143,7 @@ namespace
     constexpr std::size_t input_capacity = 64;
     constexpr std::uint32_t prop_poses_limit = 4 * 257;
     constexpr std::uint32_t avatar_poses_limit = 512;
+    constexpr std::uint32_t resident_avatar_poses_limit = 1024;
     constexpr std::uint32_t local_prop_pose_limit = 768;
     constexpr std::uint32_t stock_loot_motion_limit = 64 * 1024;
     constexpr std::uint32_t remote_footsteps_limit = 2048;
@@ -380,6 +382,7 @@ namespace
     std::string stock_loot_motion;
     std::string local_avatar_pose;
     std::string remote_avatar_poses;
+    BridgeClock::time_point remote_avatar_pose_received;
     std::string remote_footsteps;
     std::chrono::steady_clock::time_point remote_footsteps_expires;
     struct WeaponCue
@@ -2762,7 +2765,7 @@ namespace
                     append_status_field(row, outcome->actor);
                     row.push_back('\n');
                     if (!silverfish::local_bridge::queue_input(std::move(row))) return;
-                    cache->state = outcome->state;
+                    if (outcome->locally_applied) cache->state = outcome->state;
                     cache->pending = press->sequence;
                     cache->expires = now + std::chrono::seconds{4};
                 }
@@ -2947,6 +2950,7 @@ namespace
                     silverfish::native_player_callouts::observe_guest(connection, visit->save, visit->visit);
                     silverfish::native_player_callouts::append_status(frame);
                     append_resident_avatar(frame, appearance::capture_guest(connection, *visit), observation::Seat::guest);
+                    publish_resident_avatar_motion(connection, visit->scope);
                     advance_resident_avatar(connection, visit->scope, visit->visit);
                     publish_resident_terminal_power(seat, *visit, pawn.name);
                     silverfish::native_guest_primary_input::observe_weapon_cues(pawn.actor, visit->map);
@@ -3629,6 +3633,7 @@ namespace
             if (!scope.empty() && scope == observation->scope)
             {
                 append_resident_avatar(frame, appearance::capture_host(*observation, scope), observation::Seat::host);
+                if (connection.clients) publish_resident_avatar_motion(connection, scope);
                 advance_resident_avatar(connection, scope);
             }
             else clear_resident_avatar_projection();
@@ -8281,10 +8286,14 @@ extern "C" __declspec(dllexport) std::uint32_t SilverfishBridgeTakeLocalWeaponCu
 
 extern "C" __declspec(dllexport) int SilverfishBridgePublishAvatarPosesV1(const char* data, std::uint32_t size)
 {
-    if (!data || !size || size > avatar_poses_limit) return 0;
+    if (!data || !size || size > resident_avatar_poses_limit) return 0;
+    const std::string_view frame{data, size};
+    const bool motion = frame.starts_with(avatar_motion_tag);
     std::lock_guard lock(mutex);
-    if (!attached) return 0;
-    remote_avatar_poses.assign(data, size);
+    if (!attached || (motion ? coop_lua_registered || native_resident_owner == ResidentOwner::none
+                             : size > avatar_poses_limit || native_resident_owner != ResidentOwner::none)) return 0;
+    remote_avatar_poses.assign(frame);
+    remote_avatar_pose_received = BridgeClock::now();
     return 1;
 }
 

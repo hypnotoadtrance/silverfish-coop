@@ -27,10 +27,12 @@ namespace
     constexpr auto scene_class = STR("/Script/Engine.SceneComponent");
     constexpr auto static_component = STR("/Script/Engine.StaticMeshComponent");
     constexpr auto skeletal_component = STR("/Script/Engine.SkeletalMeshComponent");
+    constexpr auto child_actor_component = STR("/Script/Engine.ChildActorComponent");
     constexpr auto vector_struct = STR("/Script/CoreUObject.Vector");
     constexpr auto rotator_struct = STR("/Script/CoreUObject.Rotator");
     constexpr auto transform_struct = STR("/Script/CoreUObject.Transform");
     constexpr auto equipment_class = STR("/Game/Classes/Equipment/Equipment_Master_BP.Equipment_Master_BP_C");
+    constexpr auto scope_class = STR("/Game/Classes/Weapons/Wep_Assets/Wep_Scopes/Scope_Master_BP.Scope_Master_BP_C");
     constexpr int max_nodes = 96;
 
     template<typename T> T* property(U::UObject* object, const U::TCHAR* name)
@@ -359,6 +361,8 @@ namespace
         U::UStruct* defining_class{};
         Guid id{};
         bool visible{}, skeletal{}, needed{};
+        U::UClass* optics_type{};
+        U::UObject* optics_exterior{};
     };
 
     using Nodes = std::vector<Node>;
@@ -432,17 +436,16 @@ namespace
         return true;
     }
 
-    Nodes authored_model(U::UClass* type)
+    Nodes authored_nodes(U::UClass* type, U::UClass* base)
     {
-        auto* stock = reflect::find<U::UClass>(equipment_class);
-        if (!stock || !type || type == stock || !type->IsChildOf(stock)) return {};
+        if (!base || !type || !type->IsChildOf(base)) return {};
         std::vector<U::UStruct*> hierarchy;
         for (U::UStruct* inherited = type; inherited && hierarchy.size() < 32; inherited = inherited->GetSuperStruct())
         {
             hierarchy.push_back(inherited);
-            if (inherited == stock) break;
+            if (inherited == base) break;
         }
-        if (hierarchy.empty() || hierarchy.back() != stock) return {};
+        if (hierarchy.empty() || hierarchy.back() != base) return {};
         Nodes nodes;
         for (auto* layer : hierarchy | std::views::reverse)
         {
@@ -450,15 +453,48 @@ namespace
             auto* scs = object(layer, STR("SimpleConstructionScript"));
             if (scs && !add_nodes(scs, layer, nodes)) return {};
         }
+        return nodes;
+    }
+
+    U::UClass* scope_type(U::UObject* mount)
+    {
+        if (!is_a(mount, child_actor_component)) return nullptr;
+        auto* scope = U::Cast<U::UClass>(read_object(property<U::FClassProperty>(mount, STR("ChildActorClass")), mount));
+        auto* base = reflect::find<U::UClass>(scope_class);
+        return scope && base && scope->IsChildOf(base) ? scope : nullptr;
+    }
+
+    U::UObject* scope_exterior(U::UObject* mount, U::UClass* type)
+    {
+        auto* instance = object(mount, STR("ChildActorTemplate"));
+        if (reflect::valid(instance) && instance->GetClassPrivate() == type && instance->GetOuterPrivate() == mount)
+        {
+            auto* body = object(instance, STR("Scope_Mesh"));
+            auto* root = object(instance, STR("RootComponent"));
+            if (is_a(body, static_component) && body->GetOuterPrivate() == instance && is_a(root, scene_class) &&
+                root->GetOuterPrivate() == instance && object(body, STR("AttachParent")) == root &&
+                reflect::valid(object(body, STR("StaticMesh")))) return body;
+        }
+        // Cooked attachment templates can leave their actor fields unbound.
+        // The exterior then comes from the exact inherited scope SCS node.
+        auto nodes = authored_nodes(type, reflect::find<U::UClass>(scope_class));
+        const auto exterior = std::ranges::find(nodes, literal(STR("Scope_Mesh")), &Node::variable);
+        if (exterior == nodes.end() || exterior->parent != literal(STR("DefaultSceneRoot")) || !exterior->socket.IsNone() ||
+            !is_a(exterior->component, static_component) || !reflect::valid(object(exterior->component, STR("StaticMesh"))))
+            return nullptr;
+        return exterior->component;
+    }
+
+    Nodes authored_model(U::UClass* type)
+    {
+        auto nodes = authored_nodes(type, reflect::find<U::UClass>(equipment_class));
         const auto rig_name = literal(STR("Wep_Skeli"));
         const auto melee_socket = literal(STR("Melee_Socket"));
         const auto rig = std::ranges::find(nodes, rig_name, &Node::variable);
         if (rig == nodes.end() || !is_a(rig->component, skeletal_component)) return {};
         for (auto& node : nodes) node.skeletal = is_a(node.component, skeletal_component);
-        for (auto& node : nodes)
+        const auto held_branch = [&](Node& node)
         {
-            if (node.variable == rig_name || (!node.skeletal && !is_a(node.component, static_component)) ||
-                !reflect::valid(object(node.component, node.skeletal ? STR("SkinnedAsset") : STR("StaticMesh")))) continue;
             std::vector<Node*> ancestry;
             auto* branch = &node;
             // Only keep the stock held mesh branch. Inventory displays, effects,
@@ -470,7 +506,15 @@ namespace
                 if (next == nodes.end()) break;
                 branch = &*next;
             }
-            if (branch->variable != rig_name) continue;
+            if (branch->variable != rig_name) ancestry.clear();
+            return ancestry;
+        };
+        for (auto& node : nodes)
+        {
+            if (node.variable == rig_name || (!node.skeletal && !is_a(node.component, static_component)) ||
+                !reflect::valid(object(node.component, node.skeletal ? STR("SkinnedAsset") : STR("StaticMesh")))) continue;
+            auto ancestry = held_branch(node);
+            if (ancestry.empty()) continue;
             auto* hidden = property<U::FBoolProperty>(node.component, STR("bHiddenInGame"));
             auto* visible = property<U::FBoolProperty>(node.component, STR("bVisible"));
             if (!hidden || !visible || !visible->GetPropertyValueInContainer(node.component) ||
@@ -479,15 +523,24 @@ namespace
             for (auto* ancestor : ancestry) ancestor->needed = true;
             rig->needed = true;
         }
-        // Some authored equipment uses a visible skeletal asset as its entire
-        // model. The inherited linear rig is a helper, even when visible.
-        if (!rig->needed)
+        // An authored skeletal body can also carry visible sights or other
+        // child meshes. Only the inherited linear rig is always a helper.
+        auto* skin = object(rig->component, STR("SkinnedAsset"));
+        auto* hidden = property<U::FBoolProperty>(rig->component, STR("bHiddenInGame"));
+        auto* visible = property<U::FBoolProperty>(rig->component, STR("bVisible"));
+        rig->visible = reflect::valid(skin) && skin->GetFName() != literal(STR("SK_Wep_Liniar_01")) &&
+            visible && visible->GetPropertyValueInContainer(rig->component) &&
+            hidden && !hidden->GetPropertyValueInContainer(rig->component);
+        if (!rig->needed && !rig->visible) return {};
+        for (auto& node : nodes)
         {
-            auto* mesh = object(rig->component, STR("SkinnedAsset"));
-            auto* hidden = property<U::FBoolProperty>(rig->component, STR("bHiddenInGame"));
-            if (!reflect::valid(mesh) || mesh->GetFName() == literal(STR("SK_Wep_Liniar_01")) || !hidden ||
-                hidden->GetPropertyValueInContainer(rig->component)) return {};
-            rig->visible = rig->needed = true;
+            auto* type = scope_type(node.component);
+            if (!type || held_branch(node).empty()) continue;
+            if (auto* exterior = scope_exterior(node.component, type))
+            {
+                node.optics_type = type;
+                node.optics_exterior = exterior;
+            }
         }
         return nodes;
     }
@@ -514,12 +567,25 @@ namespace
         return reflect::find<U::UClass>(path.c_str());
     }
 
+    struct StockMask
+    {
+        U::FWeakObjectPtr component, owner;
+    };
+
+    struct ScopeMount
+    {
+        U::FName field{};
+        U::FWeakObjectPtr type;
+    };
+
     struct View
     {
         U::FWeakObjectPtr world, pawn, body, stock_actor;
         std::string session, visit, held;
-        std::vector<U::FWeakObjectPtr> components, masks;
+        std::vector<U::FWeakObjectPtr> components;
+        std::vector<StockMask> masks;
         std::vector<U::FName> mesh_fields;
+        std::vector<ScopeMount> optics;
         appearance::Held stance{};
         Clock::time_point next_check{};
         bool tried_load{};
@@ -534,11 +600,11 @@ namespace
 
     void restore_masks(View& view)
     {
-        auto* stock = view.stock_actor.Get();
         auto* world = U::Cast<U::UWorld>(view.world.Get());
-        if (world && reflect::live_actor(stock, world))
-            for (auto& weak : view.masks)
-                if (auto* component = weak.Get(); component && reflect::owner(component) == stock)
+        if (world)
+            for (auto& mask : view.masks)
+                if (auto* component = mask.component.Get(); component &&
+                    reflect::live_actor(mask.owner.Get(), world) && reflect::owner(component) == mask.owner.Get())
                     only_owner(component, false);
         view.masks.clear();
         view.stock_actor = U::FWeakObjectPtr{};
@@ -553,6 +619,7 @@ namespace
                 if (auto* component = weak.Get()) destroy(component, pawn);
         view.components.clear();
         view.mesh_fields.clear();
+        view.optics.clear();
     }
 
     U::UObject* equipped(const View& view, U::UClass* type)
@@ -585,13 +652,31 @@ namespace
         if (stock != view.stock_actor.Get()) restore_masks(view);
         if (!stock) return;
         view.stock_actor = stock;
+        std::erase_if(view.masks, [](const auto& mask) { return !mask.component.Get() || !mask.owner.Get(); });
+        const auto mask = [&](U::UObject* component, U::UObject* owner)
+        {
+            if (reflect::owner(component) != owner || reflect::flag(component, STR("bOnlyOwnerSee")) != false) return;
+            if (only_owner(component, true) && std::ranges::none_of(view.masks,
+                [&](const auto& row) { return row.component.Get() == component; }))
+                view.masks.push_back({component, owner});
+        };
         for (const auto field : view.mesh_fields)
         {
             const auto key = field.ToString();
-            auto* component = object(stock, key.c_str());
-            if (reflect::owner(component) != stock || reflect::flag(component, STR("bOnlyOwnerSee")) != false) continue;
-            if (only_owner(component, true) && std::ranges::none_of(view.masks, [&](auto& weak) { return weak.Get() == component; }))
-                view.masks.emplace_back(component);
+            mask(object(stock, key.c_str()), stock);
+        }
+        auto* world = U::Cast<U::UWorld>(view.world.Get());
+        for (const auto& optics : view.optics)
+        {
+            auto* expected = optics.type.Get();
+            const auto key = optics.field.ToString();
+            auto* mount = object(stock, key.c_str());
+            if (!expected || reflect::owner(mount) != stock || scope_type(mount) != expected) continue;
+            auto* child = object(mount, STR("ChildActor"));
+            if (!reflect::live_actor(child, world) || child->GetClassPrivate() != expected) continue;
+            auto* root = object(child, STR("RootComponent"));
+            if (reflect::owner(root) != child || object(root, STR("AttachParent")) != mount) continue;
+            mask(object(child, STR("Scope_Mesh")), child);
         }
     }
 
@@ -645,6 +730,36 @@ namespace
         for (std::size_t i = 0; i < nodes.size(); ++i)
             if (nodes[i].visible && !attach_node(attach_node, i)) return false;
         if (visible.empty()) return false;
+
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+        {
+            const auto& node = nodes[i];
+            if (!node.optics_exterior || view.optics.size() >= 4) continue;
+            const auto pose = template_pose(node.optics_exterior);
+            if (!pose) continue;
+            const auto before = view.components.size();
+            const auto field_count = view.mesh_fields.size();
+            auto* pivot = attach_node(attach_node, i);
+            auto* exterior = pivot ? add_component(pawn, pivot, {}, static_component, true) : nullptr;
+            if (exterior) view.components.emplace_back(exterior);
+            if (exterior && mesh_asset(exterior, node.optics_exterior, false) && move(exterior, *pose))
+            {
+                view.optics.push_back({node.variable, node.optics_type});
+                visible.push_back(exterior);
+                continue;
+            }
+            // An unsupported mount must not remove the main held item or
+            // leave an orphaned pivot behind on the remote avatar.
+            while (view.components.size() > before)
+            {
+                auto* component = view.components.back().Get();
+                view.components.pop_back();
+                if (!component) continue;
+                if (auto found = std::ranges::find(mounted, component); found != mounted.end()) *found = nullptr;
+                destroy(component, pawn);
+            }
+            view.mesh_fields.resize(field_count);
+        }
         mask_stock(view, type);
         return std::ranges::all_of(visible, [](auto* component) { return reflect::set_visible(component, true); });
     }

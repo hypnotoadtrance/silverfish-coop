@@ -57,7 +57,7 @@ from . import native_pickup_audio
 from . import native_damage_feedback, native_storm_ambience, native_weather_view
 from . import native_voice
 from . import native_footsteps
-from . import resident_avatar
+from . import resident_avatar, resident_avatar_motion
 from . import native_anomaly_effects
 from . import native_destructibles
 from . import native_drum_fire
@@ -5145,6 +5145,8 @@ class Host:
             if footstep_io is not None:
                 transport.set_footstep_handler(footstep_io.receive)
             world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
+            avatar_motion = (asyncio.create_task(resident_avatar_motion.relay(self, bridge, transport))
+                             if pose_link and resident_avatar_motion.enabled(bridge) else None)
             weapon_cues = (asyncio.create_task(native_weapon_fire_view.relay_resident_host(
                 self, bridge, transport, footsteps=footstep_io))
                            if pose_link else None)
@@ -5158,10 +5160,10 @@ class Host:
                 if footstep_io is not None:
                     transport.set_footstep_handler(None)
                 self.stock_doors.close()
-                for task in (world_updates, weapon_cues):
+                for task in (world_updates, weapon_cues, avatar_motion):
                     if task is not None:
                         task.cancel()
-                for task in (world_updates, weapon_cues):
+                for task in (world_updates, weapon_cues, avatar_motion):
                     if task is not None:
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
@@ -9312,8 +9314,13 @@ class Client:
                       if engine is not None and self.invite.get("native_zones") and self.bridge.local_bridge is not None
                       and self.bridge.local_bridge.has_pause_exit else None)
         held = asyncio.create_task(self.guest_held_input.run()) if self.guest_held_input else None
-        lean = (asyncio.create_task(native_avatar_lean.follow(self))
-                if native_avatar_lean.enabled(self.bridge) else None)
+        if self.bridge.resident_guest_native_status:
+            poses = (asyncio.create_task(resident_avatar_motion.follow(self))
+                     if isinstance(self.transport, link.ClientLink) and resident_avatar_motion.enabled(self.bridge)
+                     else None)
+        else:
+            poses = (asyncio.create_task(native_avatar_lean.follow(self))
+                     if native_avatar_lean.enabled(self.bridge) else None)
         footstep_io = (asyncio.create_task(native_footsteps.follow(self))
                        if not self.bridge.resident_guest_native_status and native_footsteps.enabled(self.bridge) else None)
         resident = self.bridge.local_bridge is not None
@@ -9366,7 +9373,7 @@ class Client:
             if self.mindcore_carry:
                 self.mindcore_carry.close()
             self.prop_carry.close()
-            for task in (held, lean, prop_poses, footstep_io):
+            for task in (held, poses, prop_poses, footstep_io):
                 if task:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

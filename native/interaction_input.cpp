@@ -14,6 +14,7 @@
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
 #include "stock_power.hpp"
+#include "subway_valve.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
@@ -1139,11 +1140,27 @@ namespace
             component->GetPropertyClass().Get() == find<Unreal::UClass>(STR("/Script/Engine.SceneComponent"));
     }
 
+    silverfish::native_stock_power::Seat resident_power_seat(Unreal::UObject* pawn);
+
     void intercept_valve(Iteration& call, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters)
     {
         static const Unreal::FName interact{STR("SendInteractionToActor")};
         if (dispatching_valve || !function || function->GetFName() != interact || !parameters ||
-            call.OriginalFunctionCallPrevented() || !exact_valve(actor) || !valve_signature(actor, function)) return;
+            call.OriginalFunctionCallPrevented()) return;
+        namespace valve = silverfish::native_subway_valve;
+        auto* resident_pawn = resident.binding.pawn.Get();
+        if (resident.map == valve::map && resident_pawn)
+        {
+            const auto seat = resident_power_seat(resident_pawn);
+            if (valve::stock_callback(seat.world, actor, function, parameters, resident_pawn) &&
+                silverfish::native_stock_door::qualified_seat(seat))
+            {
+                if (seat.server || !silverfish::native_interaction_input::resident_loose_pickup_active(resident_pawn) ||
+                    !valve::host_ready(seat)) call.PreventOriginalFunctionCall();
+                return;
+            }
+        }
+        if (!exact_valve(actor) || !valve_signature(actor, function)) return;
         call.PreventOriginalFunctionCall();
         const auto now = Clock::now();
         if (!call.OriginalFunctionCallPrevented() || now >= scope.expires || !live_scope(scope)) return;

@@ -12,9 +12,11 @@ from .party import REQUEST_ID
 PLAYER_ROWS = "native_footstep_players"
 PLAYER_ROW = "native-footstep-player"
 _NATIVE_MAILBOX = "native-footsteps-v2"
+_SHUTTER = "CameraShutter"
+_ARMOR = "ArmorLayer"
 _CUES = frozenset({
     "Brush", "Carpet", "ChainLink", "Default", "Dirt", "Glass", "Goop", "Grass", "Metal",
-    "MetalLadder", "Sand", "Stone", "Water_Deep", "Water_Shallow", "Wood", "Trash", "CameraShutter",
+    "MetalLadder", "Sand", "Stone", "Water_Deep", "Water_Shallow", "Wood", "Trash", _SHUTTER, _ARMOR,
 })
 _UPLOAD = struct.Struct("!16sIHH")
 _DOWNLOAD = struct.Struct("!16sIIHH")
@@ -35,8 +37,18 @@ def _scope(owner, game):
         return bytes.fromhex(epoch), area, pawn
 
 
-def _valid(serial, cue, volume, pitch):
-    return 0 < serial < 2**32 and cue in _CUES and 0 < volume <= 4000 and 0 < pitch <= 1000
+def _valid(serial, cue, volume, pitch, *, resident=False):
+    if not (0 < serial < 2**32 and cue in _CUES and 0 < volume <= 4000 and 0 < pitch <= 1000):
+        return False
+    if cue == _ARMOR:
+        return resident and volume == 1000 and pitch in (900, 1000)
+    if resident and cue == _SHUTTER:
+        return volume == pitch == 1000
+    return True
+
+
+def _lane(cue):
+    return cue if cue in (_SHUTTER, _ARMOR) else None
 
 
 def _local(data, area, pawn, binding=None):
@@ -55,7 +67,7 @@ def _local(data, area, pawn, binding=None):
         if not all(field and field.isascii() and field.isdecimal() and len(field) <= 10 for field in ints):
             continue
         step = (int(serial), cue, int(volume), int(pitch))
-        if _valid(*step):
+        if _valid(*step, resident=binding is not None):
             yield step
 
 
@@ -85,9 +97,8 @@ def _project(mailbox, scope, steps, *, resident=False, binding=None):
         if not isinstance(binding, str) or not REQUEST_ID.fullmatch(binding):
             return
         body = "".join(f"{player}|{serial}|{cue}|{volume}|{pitch}\n"
-                       for player, serial, cue, volume, pitch in steps if cue != "CameraShutter")
-        if body:
-            mailbox.publish_footsteps(f"{_NATIVE_MAILBOX}\n{area}\n{binding}\n{pawn}\n{body}".encode("ascii", "replace"))
+                       for player, serial, cue, volume, pitch in steps)
+        mailbox.publish_footsteps(f"{_NATIVE_MAILBOX}\n{area}\n{binding}\n{pawn}\n{body}".encode("ascii", "replace"))
     else:
         body = "".join(f"{player}|{cue}|{volume}|{pitch}\n" for player, _, cue, volume, pitch in steps)
         mailbox.publish_footsteps(f"{area}\n{pawn}\n{body}".encode("ascii", "replace"))
@@ -146,18 +157,17 @@ class HostFootsteps:
             return
         (visit, serial, volume, pitch), cue = received
         step = serial, cue, volume, pitch
-        if visit != scope[0] or not _valid(*step) or self.resident and cue == "CameraShutter":
+        if visit != scope[0] or not _valid(*step, resident=self.resident):
             return
         pawn = self._peer(guest)
         player = _player_id(self.host.last_game, pawn, resident=self.resident) if pawn else None
         if player is None or player == _player_id(self.host.last_game, scope[2], resident=self.resident):
             return
         now = time.monotonic()
-        shutter = cue == "CameraShutter"
-        key = guest, shutter
-        if key not in self.recent and len(self.recent) >= 2 * _MAX_BATCH:
+        key = guest, _lane(cue)
+        if key not in self.recent and len(self.recent) >= 3 * _MAX_BATCH:
             self.recent = {key: record for key, record in self.recent.items() if now - record[2] < 1.5}
-            if len(self.recent) >= 2 * _MAX_BATCH:
+            if len(self.recent) >= 3 * _MAX_BATCH:
                 return
         previous = self.recent.get(key)
         if previous and previous[0] == pawn and now - previous[2] < 1.5:
@@ -200,7 +210,7 @@ class GuestFootsteps:
             binding = resident_scope[1] if resident_scope else None
             if frame:
                 for serial, cue, volume, pitch in _local(frame, area, pawn, binding):
-                    if client.server_transitioning and cue != "CameraShutter":
+                    if client.server_transitioning and (self.resident or cue != _SHUTTER):
                         continue
                     transport.send_footstep(_UPLOAD.pack(visit, serial, volume, pitch) + cue.encode("ascii"))
             steps, now = [], time.monotonic()
@@ -211,17 +221,16 @@ class GuestFootsteps:
                     continue
                 (epoch, player, serial, volume, pitch), cue = decoded
                 if (epoch != visit or player > 2147483647 or player == local_player
-                        or self.resident and cue == "CameraShutter"
-                        or (client.server_transitioning and cue != "CameraShutter")
-                        or not _valid(serial, cue, volume, pitch)):
+                        or (client.server_transitioning and (self.resident or cue != _SHUTTER))
+                        or not _valid(serial, cue, volume, pitch, resident=self.resident)):
                     continue
-                key = player, cue == "CameraShutter"
+                key = player, _lane(cue)
                 sequence, last = self.latest.get(key, (0, 0.))
                 if serial <= sequence and now - last < 1.5:
                     continue
-                if key not in self.latest and len(self.latest) >= 2 * _MAX_BATCH:
+                if key not in self.latest and len(self.latest) >= 3 * _MAX_BATCH:
                     self.latest = {key: record for key, record in self.latest.items() if now - record[1] < 1.5}
-                    if len(self.latest) >= 2 * _MAX_BATCH:
+                    if len(self.latest) >= 3 * _MAX_BATCH:
                         continue
                 self.latest[key] = serial, now
                 steps.append((player, serial, cue, volume, pitch))

@@ -24,8 +24,10 @@ namespace silverfish::resident_avatar_view
         RC::Unreal::UObject* body{};
         RC::Unreal::UObject* head{};
         bool owns_body{};
+        RC::Unreal::UObject* eye_material{};
     };
 
     // These components are borrowed for the synchronous game-thread caller.
     std::optional<Components> components(RC::Unreal::UWorld* world, std::int32_t player_id);
+    bool set_eye_look(const Components& rig);
 }

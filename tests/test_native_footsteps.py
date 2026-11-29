@@ -28,8 +28,8 @@ class HostFootstepsTests(unittest.TestCase):
         self.time = clock.start()
         self.addCleanup(clock.stop)
 
-    def upload(self, serial=1, cue=b"Stone", *, volume=800, epoch=VISIT_BYTES):
-        return feet._UPLOAD.pack(epoch, serial, volume, 940) + cue
+    def upload(self, serial=1, cue=b"Stone", *, volume=800, pitch=940, epoch=VISIT_BYTES):
+        return feet._UPLOAD.pack(epoch, serial, volume, pitch) + cue
 
     def test_exact_guest_identity_fanout_and_host_memory_presentation(self):
         self.steps.receive("sender", self.upload())
@@ -75,12 +75,18 @@ class HostFootstepsTests(unittest.TestCase):
                     f"step|5|Sand|499|890|host pawn|{VISIT}\nstep|7|Wood|400|900|host pawn|{binding}\n")
         steps.receive("sender", self.upload(serial=22))
         steps.receive("sender", self.upload(serial=23, cue=b"CameraShutter"))
+        steps.receive("sender", self.upload(serial=23, cue=b"CameraShutter", volume=1000, pitch=1000))
+        steps.receive("sender", self.upload(serial=24, cue=b"ArmorLayer", volume=1000, pitch=900))
+        steps.receive("sender", self.upload(serial=24, cue=b"ArmorLayer", volume=1000, pitch=900))
         sent = [feet._decode(call.args[0], feet._DOWNLOAD) for call in self.transport.send_footstep.call_args_list]
         self.assertEqual(sent, [((VISIT_BYTES, 9, 7, 400, 900), "Wood"),
-                                ((VISIT_BYTES, 14, 22, 800, 940), "Stone")])
+                                ((VISIT_BYTES, 14, 22, 800, 940), "Stone"),
+                                ((VISIT_BYTES, 14, 23, 1000, 1000), "CameraShutter"),
+                                ((VISIT_BYTES, 14, 24, 1000, 900), "ArmorLayer")])
         steps.flush()
         self.bridge.local_bridge.publish_footsteps.assert_called_once_with(
-            f"native-footsteps-v2\n{AREA}\n{binding}\nhost pawn\n14|22|Stone|800|940\n".encode("ascii"))
+            (f"native-footsteps-v2\n{AREA}\n{binding}\nhost pawn\n14|22|Stone|800|940\n"
+             "14|23|CameraShutter|1000|1000\n14|24|ArmorLayer|1000|900\n").encode("ascii"))
 
     def test_shutter_and_footstep_relay_in_same_tick_without_echo_or_replay(self):
         self.steps.receive("sender", self.upload())
@@ -99,6 +105,36 @@ class HostFootstepsTests(unittest.TestCase):
 
 
 class GuestFootstepsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_guest_uploads_and_plays_each_audio_lane_once(self):
+        binding = "2" * 32
+        local_pawn = "guest local"
+        game = {"state": "connected", "map": AREA, "pawns": {"local": {"name": local_pawn}},
+                feet.PLAYER_ROWS: {local_pawn: 8}}
+        mailbox = Mock()
+        transport = Mock(game_access=True)
+        client = SimpleNamespace(bridge=SimpleNamespace(local_bridge=mailbox), transport=transport, stopping=False,
+                                 last_game=game, zone_epoch=VISIT, expected_zone=AREA, needs_travel=False,
+                                 server_transitioning=False, stock_interaction_scope=lambda: (AREA, binding))
+        def packet(player, serial, cue, pitch):
+            return feet._DOWNLOAD.pack(VISIT_BYTES, player, serial, 1000, pitch) + cue
+
+        shutter = packet(3, 12, b"CameraShutter", 1000)
+        armor = packet(3, 11, b"ArmorLayer", 900)
+        invalid = packet(3, 13, b"ArmorLayer", 910)
+        echo = packet(8, 14, b"CameraShutter", 1000)
+        playback = feet.GuestFootsteps(client, resident=True)
+        transport.take_footsteps.side_effect = [[], [shutter, armor, invalid, echo, shutter, armor]]
+        playback.tick(None)
+        playback.tick(f"{AREA}\nstep|1|ArmorLayer|1000|1000|{local_pawn}|{binding}\n"
+                      f"step|2|CameraShutter|1000|1000|{local_pawn}|{binding}\n")
+        self.assertEqual([call.args[0] for call in transport.send_footstep.call_args_list], [
+            feet._UPLOAD.pack(VISIT_BYTES, 1, 1000, 1000) + b"ArmorLayer",
+            feet._UPLOAD.pack(VISIT_BYTES, 2, 1000, 1000) + b"CameraShutter",
+        ])
+        mailbox.publish_footsteps.assert_called_once_with(
+            (f"native-footsteps-v2\n{AREA}\n{binding}\n{local_pawn}\n"
+             "3|12|CameraShutter|1000|1000\n3|11|ArmorLayer|1000|900\n").encode("ascii"))
+
     async def test_guest_upload_and_authenticated_host_projection_use_separate_scopes(self):
         local_pawn = "guest local"
         game = {"state": "connected", "map": AREA, "pawns": {"local": {"name": local_pawn}},

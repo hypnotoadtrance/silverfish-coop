@@ -22,6 +22,7 @@ namespace silverfish::native_stock_power
     {
         std::string actor;
         State state;
+        bool locally_applied{true};
     };
 
     struct Result

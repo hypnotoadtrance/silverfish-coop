@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_stock_door as doors, native_stock_switch as switches, runtime, service
+from tools.silverfish.native_subway_valve import SUBWAY, VALVE
 
 
 class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
@@ -108,6 +109,32 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "different guest"):
             switches.parse_resident_reply(reply.replace("Player_FP_C_1", "Player_FP_C_2"), command)
 
+    async def test_flood_control_guest_can_recover_closure_from_a_host_snapshot(self):
+        session, visit, save, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        pawn = f"Player_FP_C {SUBWAY}.Subway_01_P:PersistentLevel.Player_FP_C_2"
+        game = {"map": SUBWAY, "state": "connected", "sequence": 8, "save_scope": save,
+                runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": pawn}}}
+        local_press = switches.local_outcome(f"stock-switch-state:12:1:{VALVE}")
+        self.assertEqual(local_press, (VALVE, "1", "12"))
+        fields = [switches.TAG, SUBWAY, VALVE, "1", "0", "0", "0", "-", "-"]
+        closed = switches.parse([*fields, "v=8"], "hosting", SUBWAY)
+        frame = {"map": SUBWAY, "epoch": visit, "switches": {VALVE: closed}}
+        context = "@".join((session, visit, save, pawn))
+        command = (nonce, switches.RESIDENT_PROJECT, SUBWAY, context, "-", f"{VALVE}|1|-|8")
+        reply = (f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{SUBWAY}\t8\t{pawn}\taccepted\t\n"
+                 + "\t".join(fields) + "\n")
+        client = SimpleNamespace(
+            last_game=game, stock_interaction_scope=lambda: (session, visit, SUBWAY, pawn),
+            bridge=SimpleNamespace(command=AsyncMock(return_value=switches.parse_resident_reply(reply, command))),
+        )
+        view = switches.GuestView()
+        self.assertIs(await view.project_resident(client, {**frame, "epoch": "5" * 32}), game)
+        client.bridge.command.assert_not_awaited()
+        client.last_game = await view.project_resident(client, frame)
+        self.assertEqual(client.last_game[switches.KEY], {VALVE: switches.state_payload(closed)})
+        self.assertIs(await view.project_resident(client, frame), client.last_game)
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+
     async def test_resident_power_projection_skips_the_legacy_projection(self):
         game = {"state": "connected", "native_resident_guest_status": True}
         frame = {"map": "/CommunityMaps/Shelter", "switches": {}}
@@ -119,7 +146,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             project_resident_stock_doors=AsyncMock(),
             gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
             bridge=SimpleNamespace(local_bridge=object()), control=SimpleNamespace(event=Mock()),
-            needs_travel=False, server_transitioning=False, viewer_role="guest",
+            needs_travel=False, server_transitioning=False, viewer_role="guest", gameplay_seen=float("-inf"),
         )
         with patch.object(service, "project_players", new_callable=AsyncMock) as legacy:
             await service.Client.project_gameplay(client)

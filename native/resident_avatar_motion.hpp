@@ -1,0 +1,52 @@
+#pragma once
+
+#include "resident_avatar_appearance.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace RC::Unreal { class UWorld; }
+namespace silverfish::session_observation { struct Snapshot; }
+
+namespace silverfish::resident_avatar_motion
+{
+    enum Flag : std::uint8_t
+    {
+        moving = 1, sprinting = 2, aiming = 4, crouched = 8,
+        falling = 16, grounded = 32, downed = 64,
+    };
+    inline constexpr std::uint8_t flag_mask = moving | sprinting | aiming | crouched | falling | grounded | downed;
+
+    struct Aim
+    {
+        std::int16_t pitch{}, yaw{}; // Signed centidegrees, normalized to [-18000, 18000].
+        bool operator==(const Aim&) const = default;
+    };
+
+    struct Sample
+    {
+        std::uint8_t flags{};
+        std::optional<Aim> aim;
+        std::int16_t lean{}; // Stock LeanPivotArrow roll in centidegrees.
+        bool operator==(const Sample&) const = default;
+    };
+
+    struct Peer
+    {
+        std::int32_t player_id{};
+        resident_avatar_appearance::Held held{};
+        std::optional<Sample> sample;
+    };
+
+    // The current qualified ordinary host or guest census supplies the local
+    // possessed pawn. There are no actor searches or disk operations here.
+    std::optional<Sample> observe_local(const session_observation::Snapshot& seat);
+    bool valid(const Sample& sample);
+
+    // Use the already admitted avatar projections. An absent or stale motion
+    // report can fall back to the owned display pawn's replicated stock state.
+    void sync(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit, std::span<const Peer> peers);
+    void clear();
+}

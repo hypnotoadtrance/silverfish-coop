@@ -49,6 +49,33 @@ namespace
         bool skeletal_tail{}, hide_plumage{}, long_tail{};
     };
 
+    struct EyeMaterial
+    {
+        U::FWeakObjectPtr material, original_override;
+        U::FArrayProperty* overrides{};
+        U::FObjectProperty* element{};
+        int slot{-1};
+
+        U::UObject* active_override(U::UObject* head) const
+        {
+            if (!reflect::live(head) || !overrides || !element || slot < 0) return nullptr;
+            U::FScriptArrayHelper entries(overrides, overrides->ContainerPtrToValuePtr<void>(head));
+            return slot < entries.Num() ? element->GetObjectPropertyValue(entries.GetRawPtr(slot)) : nullptr;
+        }
+
+        U::UObject* current(U::UObject* head) const
+        {
+            auto* owned = material.Get();
+            return owned && active_override(head) == owned ? owned : nullptr;
+        }
+
+        void restore(U::UObject* head)
+        {
+            if (current(head)) set_material(head, slot, original_override.Get());
+            *this = {};
+        }
+    };
+
     struct Peer
     {
         U::FWeakObjectPtr pawn, movement, body, head, plumage, tail, helmet;
@@ -57,6 +84,7 @@ namespace
         std::optional<appearance::Appearance> applied;
         Clock::time_point next_attempt{};
         bool seen{}, owns_body{};
+        EyeMaterial eyes;
     };
 
     struct Resource
@@ -227,10 +255,11 @@ namespace
         return call.object(STR("NewClass"), anim) && call.run();
     }
 
-    void reset_materials(U::UObject* component)
+    void reset_materials(U::UObject* component, int retained_slot = -1)
     {
         const int count = material_count(component);
-        for (int i = 0; i < count; ++i) set_material(component, i, nullptr);
+        for (int i = 0; i < count; ++i)
+            if (i != retained_slot) set_material(component, i, nullptr);
     }
 
     void tint_mesh(U::UObject* component, const appearance::Appearance& profile)
@@ -268,7 +297,24 @@ namespace
         return -1;
     }
 
-    void tint_head(U::UObject* component, const Assets& assets, const appearance::Appearance& profile)
+    bool look_forward(U::UObject* head, U::UObject* material)
+    {
+        if (!reflect::live(head) || !reflect::live(material)) return false;
+        const U::FName parameter{STR("LookVector"), U::FNAME_Find};
+        if (parameter.IsNone()) return false;
+        Call forward{head, STR("/Script/Engine.SceneComponent:GetForwardVector"), 1};
+        const auto axis = forward.structure_result<Vector>(vector_type);
+        if (!axis) return false;
+        const double length = (*axis)[0]*(*axis)[0] + (*axis)[1]*(*axis)[1] + (*axis)[2]*(*axis)[2];
+        if (!std::isfinite(length) || length < .99 || length > 1.01) return false;
+        const appearance::Color color{static_cast<float>((*axis)[0]), static_cast<float>((*axis)[1]),
+            static_cast<float>((*axis)[2]), 1};
+        Call set{material, STR("/Script/Engine.MaterialInstanceDynamic:SetVectorParameterValue"), 2};
+        return set.name(STR("ParameterName"), parameter) &&
+            set.structure(STR("Value"), STR("/Script/CoreUObject.LinearColor"), color) && set.run();
+    }
+
+    EyeMaterial tint_head(U::UObject* component, const Assets& assets, const appearance::Appearance& profile, int index)
     {
         const auto hide = color(profile, appearance::Tint::skin);
         const U::FName face{STR("M_NPC_Face_Master"), U::FNAME_Find};
@@ -279,18 +325,28 @@ namespace
             tint_material(material, STR("Color"), hide);
             texture_material(material, STR("ScalePattern"), assets.scale);
         }
-        const int index = eye_slot(component);
-        if (index < 0 || index >= material_count(component)) return;
+        if (index < 0 || index >= material_count(component)) return {};
         auto* before = material_at(component, index);
         const auto base = base_material(before);
-        if (base.IsNone() || base != U::FName{STR("M_NPC_Eyes_Master"), U::FNAME_Find}) return;
+        if (base.IsNone() || base != U::FName{STR("M_NPC_Eyes_Master"), U::FNAME_Find}) return {};
+        auto* overrides = reflect::member<U::FArrayProperty>(component, STR("OverrideMaterials"));
+        auto* element = overrides ? U::CastField<U::FObjectProperty>(overrides->GetInner()) : nullptr;
+        if (!element || element->GetArrayDim() != 1 ||
+            element->GetPropertyClass().Get() != reflect::find<U::UClass>(material_class)) return {};
+        EyeMaterial eyes{{}, {}, overrides, element, index};
+        eyes.original_override = eyes.active_override(component);
         auto* material = dynamic_material(component, index, before);
+        if (!material || material == before) return {};
+        eyes.material = material;
+        if (!reflect::exact(material, STR("/Script/Engine.MaterialInstanceDynamic")) || eyes.current(component) != material)
+        {
+            eyes.restore(component);
+            return {};
+        }
         tint_material(material, STR("IrisColor"), color(profile, appearance::Tint::eyes));
         texture_material(material, STR("Eye_Outline"), assets.eye_outline);
-        Call forward{component, STR("/Script/Engine.SceneComponent:GetForwardVector"), 1};
-        if (const auto axes = forward.structure_result<Vector>(vector_type))
-            tint_material(material, STR("LookVector"), appearance::Color{static_cast<float>((*axes)[0]),
-                static_cast<float>((*axes)[1]), static_cast<float>((*axes)[2]), 1});
+        look_forward(component, material);
+        return eyes;
     }
 
     void retire(Peer& entry)
@@ -299,6 +355,9 @@ namespace
         destroy(entry.tail, pawn);
         destroy(entry.helmet, pawn);
         destroy(entry.plumage, pawn);
+        if (reflect::live(pawn) && reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false)
+            entry.eyes.restore(entry.head.Get());
+        else entry.eyes = {};
         destroy(entry.head, pawn);
         if (entry.owns_body) destroy(entry.body, pawn);
         else entry.body = U::FWeakObjectPtr{};
@@ -344,6 +403,7 @@ namespace
             return false;
         const U::FName helmet_socket{STR("HelmetSocket"), U::FNAME_Find};
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
+        entry.eyes.restore(entry.head.Get());
         if (helmet_socket.IsNone() || !set_part(entry.head, pawn, body, helmet_socket, selected.head, false)) return false;
         auto* head = entry.head.Get();
         set_part(entry.plumage, pawn, head, U::FName{}, selected.plumage, false);
@@ -363,8 +423,9 @@ namespace
         reset_materials(body);
         if (selected.armor_material) set_material(body, 0, selected.armor_material);
         tint_mesh(body, profile);
-        reset_materials(head);
-        tint_head(head, selected, profile);
+        const int eyes = eye_slot(head);
+        reset_materials(head, eyes);
+        entry.eyes = tint_head(head, selected, profile, eyes);
         if (auto* plume = entry.plumage.Get())
         {
             reset_materials(plume);
@@ -559,6 +620,21 @@ std::optional<view::Components> view::components(U::UWorld* world, std::int32_t 
     if (entry == frame.peers.end() || !entry->seen) return {};
     auto* pawn = U::Cast<U::AActor>(entry->pawn.Get());
     auto* body = entry->body.Get();
+    auto* head = entry->head.Get();
     return reflect::live(pawn) && pawn->GetWorld() == world && reflect::live(body) ?
-        std::optional{Components{pawn, body, entry->head.Get(), entry->owns_body}} : std::nullopt;
+        std::optional{Components{pawn, body, head, entry->owns_body,
+            entry->owns_body ? entry->eyes.current(head) : nullptr}} : std::nullopt;
+}
+
+bool view::set_eye_look(const Components& rig)
+{
+    if (!U::IsInGameThreadRaw() || !rig.owns_body || !rig.eye_material || !reflect::live(rig.pawn) ||
+        !reflect::live(rig.head) || rig.pawn->GetWorld() != frame.world.Get() || rig.head->GetOuterPrivate() != rig.pawn)
+        return false;
+    const auto owner = std::ranges::find_if(frame.peers, [&](const Peer& entry) {
+        return entry.seen && entry.owns_body && entry.pawn.Get() == rig.pawn &&
+            entry.body.Get() == rig.body && entry.head.Get() == rig.head;
+    });
+    return owner != frame.peers.end() && owner->eyes.current(rig.head) == rig.eye_material &&
+        look_forward(rig.head, rig.eye_material);
 }

@@ -1,6 +1,7 @@
 #include "stock_power.hpp"
 #include "datasilo_lift.hpp"
 #include "interaction_input.hpp"
+#include "subway_valve.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
 
@@ -26,6 +27,7 @@ namespace
     namespace U = RC::Unreal;
     namespace Power = silverfish::native_stock_power;
     namespace terminal = silverfish::native_datasilo_lift;
+    namespace valve = silverfish::native_subway_valve;
     using Lamp = Power::LampCondition;
     using Clock = std::chrono::steady_clock;
 
@@ -320,6 +322,7 @@ namespace
         U::FWeakObjectPtr world, pawn, save;
         std::vector<Enrollment> entries;
         std::optional<bool> terminal_power;
+        std::optional<bool> flood_control_closed;
         std::size_t next_profile{}, next_entry{};
         Clock::time_point discover_at{}, observe_at{};
     };
@@ -479,6 +482,7 @@ namespace silverfish::native_stock_power
     std::optional<bool> capture_press(const Seat& seat, U::UObject* hit)
     {
         if (!seat.server || !live(hit)) return {};
+        if (valve::input_target(seat, hit)) return true;
         auto* actor = hit->GetOuterPrivate();
         const auto* kind = profile(actor);
         if (!kind || !native_stock_door::qualified_seat(seat)) return {};
@@ -526,6 +530,8 @@ namespace silverfish::native_stock_power
     {
         if (!seat.server || !press.desired_power || press.pawn != seat.pawn || !live(press.component) ||
             !native_stock_door::qualified_seat(seat)) return {};
+        if (*press.desired_power && valve::input_target(seat, press.component))
+            return LocalOutcome{std::string{valve::actor_name}, {true}, false};
         auto* actor = press.component->GetOuterPrivate();
         const auto device = qualify(seat, actor, profile(actor));
         if (!device || (press.component != device->mesh && press.component != device->hit)) return {};
@@ -563,6 +569,11 @@ namespace silverfish::native_stock_power
             host.terminal_power = current;
             if (current) updates.push_back({std::string{terminal::lab_terminal_actor}, {*current}});
         }
+        if (const auto current = valve::observe_host(seat); current != host.flood_control_closed)
+        {
+            host.flood_control_closed = current;
+            if (current) updates.push_back({std::string{valve::actor_name}, {*current}});
+        }
         if (host.entries.empty()) return updates;
         for (std::size_t count = 0; count < std::min(host.entries.size(), std::size_t{24}); ++count)
         {
@@ -594,6 +605,11 @@ namespace silverfish::native_stock_power
             const auto current = terminal::lab_terminal_power(seat.world);
             return current ? std::optional{State{*current}} : std::nullopt;
         }
+        if (actor == valve::actor_name)
+        {
+            const auto closed = valve::observe_host(seat);
+            return closed ? std::optional{State{*closed}} : std::nullopt;
+        }
         const auto device = locate(seat, actor, reason);
         if (!device) return {};
         const auto current = state(*device);
@@ -619,6 +635,9 @@ namespace silverfish::native_stock_power
         if (actor == terminal::lab_terminal_actor)
             return terminal::apply_lab_terminal_power(seat.world, desired, false)
                 ? Result{State{desired}, {}} : Result{{}, "stock_switch_lab_terminal_unavailable"};
+        if (actor == valve::actor_name)
+            return desired && valve::close(seat, guest_pawn)
+                ? Result{State{true}, {}} : Result{{}, "stock_switch_subway_valve_objective_unavailable"};
         const auto device = locate(seat, actor);
         if (!device) return {{}, "stock_switch_unavailable"};
         if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
@@ -642,6 +661,9 @@ namespace silverfish::native_stock_power
         if (actor == terminal::lab_terminal_actor)
             return expected.lamp == Lamp::none && terminal::apply_lab_terminal_power(seat.world, expected.powered, true)
                 ? std::string_view{} : "stock_switch_lab_terminal_unavailable";
+        if (actor == valve::actor_name)
+            return expected.lamp == Lamp::none && (!expected.powered || valve::project_closed(seat))
+                ? std::string_view{} : "stock_switch_subway_valve_projection_unavailable";
         const auto device = locate(seat, actor);
         return device ? project(seat, *device, expected, false) : "stock_switch_unavailable";
     }
@@ -650,6 +672,7 @@ namespace silverfish::native_stock_power
     {
         if (!U::IsInGameThreadRaw()) return;
         terminal::observe_lab_terminal(nullptr, nullptr, nullptr, false);
+        valve::clear();
         host = {};
         release_guest();
     }

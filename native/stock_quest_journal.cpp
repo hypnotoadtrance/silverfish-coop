@@ -476,6 +476,28 @@ bool journal::inactive_or_at_step(U::UObject* canonical, std::string_view quest,
     return !entry || rows.step->GetPropertyValueInContainer(entry) == step;
 }
 
+std::optional<int> journal::active_step(U::UObject* canonical, std::string_view quest)
+{
+    if (!U::IsInGameThreadRaw() || !valid_id(quest)) return {};
+    QuestMap rows;
+    if (!rows.bind(canonical)) return {};
+    const U::FName key{RC::to_wstring(quest).c_str(), U::FNAME_Find};
+    const auto* entry = key.IsNone() ? nullptr : rows.entries.find_value(rows.entries.data(canonical), key);
+    return entry ? std::optional{rows.step->GetPropertyValueInContainer(entry)} : std::nullopt;
+}
+
+std::optional<int> journal::save_flag(U::UObject* canonical, std::string_view name)
+{
+    if (!U::IsInGameThreadRaw() || !exact(canonical, save_path) || !valid_id(name)) return {};
+    auto* property = field<U::FMapProperty>(canonical, STR("Flags"));
+    auto* value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+    NameMap flags;
+    if (!value || value->GetSize() != sizeof(int) || !flags.bind(canonical, STR("Flags"), value, flag_limit)) return {};
+    const U::FName key{RC::to_wstring(name).c_str(), U::FNAME_Find};
+    const auto* entry = key.IsNone() ? nullptr : flags.find_value(flags.data(canonical), key);
+    return entry ? value->GetPropertyValue(entry) : 0;
+}
+
 std::string journal::canonical_rows(const census::Snapshot& host)
 {
     if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables()) return {};
