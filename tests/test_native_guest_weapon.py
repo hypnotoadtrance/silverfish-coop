@@ -23,6 +23,22 @@ class NativeGuestWeaponProfilesTests(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 native_guest_weapon.reload_transfer(dict(weapon, transfer=f"same@{ammo}@{rows}"))
 
+    def test_native_alternate_ammo_receipt_requires_exact_previous_load_and_unique_row(self):
+        ammo = guest_weapon_profiles.NINE_MM_AP.item_path
+        previous = guest_weapon_profiles.NINE_MM_BALL.item_path
+        debit, returned = "A" * 32, "B" * 32
+        row = '(Ammo=3,Data="A@B")'
+        transfer = f"switch@{ammo}@{debit},9,1@{previous}@3@{returned}@{row}"
+        weapon = {"before": 0, "after": 8, "reserve_before": 9, "reserve_after": 1, "transfer": transfer}
+        self.assertEqual(native_guest_weapon.reload_transfer(weapon), (ammo, f"{debit},9,1", previous, "3", returned, row))
+        empty = f"switch@{ammo}@{debit},9,1@{previous}@0@-@-"
+        self.assertEqual(native_guest_weapon.reload_transfer(dict(weapon, transfer=empty))[-3:], ("0", "-", "-"))
+        for invalid in (transfer.replace(returned, debit), transfer.replace(previous, ammo),
+                        transfer.replace("@3@", "@0@"), transfer.replace("A@B", "A\nB"),
+                        empty.replace("@0@", "@3@")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                native_guest_weapon.reload_transfer(dict(weapon, transfer=invalid))
+
     def test_native_reload_reply_is_bound_to_the_exact_ticket_and_ammo_result(self):
         nonce, operation, guid = ("a" * 32, "b" * 32, "C" * 32)
         area, pawn = "zone", "Player_FP_C guest"
@@ -453,6 +469,32 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.await_count, 2)
         self.assertEqual(host.last_game[native_guest_weapon.EQUIPPED][pawn]["rounds"], 8)
         self.assertFalse(host.native_checkpoint_unsafe)
+        host.checkpoint_native.assert_not_awaited()
+
+        alternate = guest_weapon_profiles.NINE_MM_AP.item_path
+        returned, row = "C" * 32, "(Ammo=8)"
+        switched_operation = "d" * 32
+        transfer = f"switch@{alternate}@{reserve},9,1@{ammo_path}@8@{returned}@{row}"
+
+        async def switch_reply(payload, timeout):
+            nonce, *arguments = payload.decode().strip().split("\t")
+            self.assertEqual(arguments, [native_guest_weapon.RELOAD, pawn, guid, "primary", alternate,
+                                         character, "op:" + switched_operation])
+            return (native_guest_weapon.REPLY_HEADER + status + f"ack\t{nonce}\taccepted\tstock reload verified\n"
+                    + f"native-guest-weapon\tzone\treload\t{pawn}\t{guid}\t1\tequipped\t0\t8\t8\t8\t-\t9\t1\t{alternate}\t{transfer}\n"
+                    + f"native-guest-equipped-weapon\t{pawn}\t{guid}\trusty-pistol\t8\t-\t{alternate}\n")
+
+        command.side_effect = switch_reply
+        request = dict(request, target=f"{guid}@current@primary@{alternate}", operation_id=switched_operation)
+        task = asyncio.create_task(service.Host.guest_request(host, "peer", request))
+        await asyncio.wait_for(host.native_request_ready.wait(), 1)
+        await service.Host.service_guest_native_requests(host, bridge)
+        result = await task
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(native_guest_weapon.reload_transfer(result["native_guest_weapon"]),
+                         (alternate, f"{reserve},9,1", ammo_path, "8", returned, row))
+        self.assertEqual(host.last_game[native_guest_weapon.EQUIPPED][pawn]["ammo_class"], alternate)
+        self.assertEqual(command.await_count, 3)
         host.checkpoint_native.assert_not_awaited()
 
     async def test_selector_choice_retains_the_enrolled_guest_save_without_a_checkpoint(self):

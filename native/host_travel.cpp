@@ -9,6 +9,10 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <numbers>
+#include <ranges>
+#include <span>
+#include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaAActor.hpp>
@@ -126,7 +130,8 @@ namespace
         return value;
     }
 
-    bool teleport_arrival(const session::HostRoster& roster, const TransformPart& position, const TransformPart& rotation,
+    bool teleport_arrival(U::UWorld* world, U::AActor* actor, U::UObject* player_controller,
+        const TransformPart& position, const TransformPart& rotation,
         U::UScriptStruct* vector, U::UScriptStruct* rotator, std::string_view& diagnostic)
     {
         static U::FWeakObjectPtr teleport_cache, control_cache;
@@ -136,25 +141,25 @@ namespace
         constexpr int result_offset = 2 * transform_size;
         struct Parameters { TransformPart position, orientation; std::uint8_t moved{}; };
         diagnostic = "The stock arrival teleport schema did not match";
-        if (!callable(teleport, roster.pawn, 3, result_offset + 1, sizeof(Parameters)) ||
+        if (!callable(teleport, actor, 3, result_offset + 1, sizeof(Parameters)) ||
             !transform_parameter(teleport, STR("DestLocation"), 0, vector) ||
             !transform_parameter(teleport, STR("DestRotation"), transform_size, rotator)) return false;
         auto* result = U::CastField<U::FBoolProperty>(teleport->GetReturnProperty());
         if (!result || result->GetArrayDim() != 1 || result->GetOffset_Internal() != result_offset ||
             result->GetSize() != 1) return false;
         diagnostic = "The stock arrival control rotation schema did not match";
-        if (!callable(aim, roster.controller, 1, transform_size) || aim->GetReturnProperty() ||
+        if (!callable(aim, player_controller, 1, transform_size) || aim->GetReturnProperty() ||
             !transform_parameter(aim, STR("NewRotation"), 0, rotator)) return false;
         Parameters parameters{position, rotation};
-        const U::FWeakObjectPtr pawn{roster.pawn}, controller{roster.controller};
+        const U::FWeakObjectPtr pawn{actor}, controller{player_controller};
         diagnostic = "The stock arrival teleport did not retain the destination pawn";
-        roster.pawn->ProcessEvent(teleport, &parameters);
+        actor->ProcessEvent(teleport, &parameters);
         if (!result->GetPropertyValueInContainer(&parameters) ||
-            pawn.Get() != roster.pawn || controller.Get() != roster.controller ||
-            roster.pawn->GetWorld() != roster.world || object_property(roster.controller, STR("Pawn")) != roster.pawn)
+            pawn.Get() != actor || controller.Get() != player_controller ||
+            actor->GetWorld() != world || object_property(player_controller, STR("Pawn")) != actor)
             return false;
         auto control_rotation = rotation;
-        roster.controller->ProcessEvent(aim, control_rotation.data());
+        player_controller->ProcessEvent(aim, control_rotation.data());
         return true;
     }
 
@@ -334,6 +339,73 @@ namespace
         return observation;
     }
 
+    struct EntranceAnchor
+    {
+        U::FWeakObjectPtr marker, arrow;
+        U::UScriptStruct *vector{}, *rotator{};
+        TransformPart position, rotation;
+        std::string name;
+        std::string_view placement;
+    };
+
+    std::optional<EntranceAnchor> visible_entrance(U::UWorld* world, std::string_view tag, std::string_view& diagnostic)
+    {
+        const auto unavailable = [&](std::string_view reason) -> std::optional<EntranceAnchor> {
+            diagnostic = reason;
+            return {};
+        };
+        static U::FWeakObjectPtr marker_cache, arrow_cache, parent_cache, owner_cache;
+        static U::FWeakObjectPtr location_cache, rotation_cache, vector_cache, rotator_cache;
+        auto* marker_type = loaded<U::UClass>(marker_cache,
+            STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C"));
+        auto* arrow_type = loaded<U::UClass>(arrow_cache, STR("/Script/Engine.ArrowComponent"));
+        if (!marker_type || !arrow_type) return unavailable("entrance-unavailable");
+        const auto entrance = RC::to_wstring(tag);
+
+        U::AActor* marker{};
+        bool duplicate{};
+        U::FUObjectHashTables::Get().ForEachObjectOfClass(marker_type, [&](U::UObjectBase* base) {
+            auto* object = static_cast<U::UObject*>(base);
+            if (!live(object) || object->GetClassPrivate() != marker_type) return;
+            auto* candidate = static_cast<U::AActor*>(object);
+            auto* property = U::CastField<U::FStrProperty>(candidate->GetPropertyByNameInChain(STR("EntranceTag")));
+            if (!property || property->GetArrayDim() != 1) return;
+            const auto name = property->GetPropertyValueInContainer(candidate);
+            if (name.Len() == static_cast<int>(entrance.size()) && std::wstring_view{*name, entrance.size()} == entrance &&
+                silverfish::native_zone::visible_actor_level(candidate, world))
+            {
+                duplicate |= marker != nullptr;
+                marker = candidate;
+            }
+        });
+        if (duplicate) return unavailable("duplicate-entrance-tag");
+        if (!marker) return unavailable("entrance-unavailable");
+        const U::FWeakObjectPtr marker_ref{marker};
+        const auto parent = object_result(marker,
+            loaded<U::UFunction>(parent_cache, STR("/Script/Engine.Actor:GetParentComponent")));
+        if (!parent || *parent || marker_ref.Get() != marker) return unavailable("entrance-not-standalone");
+        auto* arrow = object_property(marker, STR("Arrow"));
+        if (!live(arrow) || arrow->GetClassPrivate() != arrow_type ||
+            object_result(arrow, loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"))) != marker)
+            return unavailable("arrival-arrow-unavailable");
+
+        const U::FWeakObjectPtr arrow_ref{arrow};
+        auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
+        auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
+        const auto position = component_transform(arrow, loaded<U::UFunction>(location_cache,
+            STR("/Script/Engine.SceneComponent:K2_GetComponentLocation")), vector);
+        const auto rotation = component_transform(arrow, loaded<U::UFunction>(rotation_cache,
+            STR("/Script/Engine.SceneComponent:K2_GetComponentRotation")), rotator);
+        if (!position || !rotation || arrow_ref.Get() != arrow || marker_ref.Get() != marker)
+            return unavailable("arrival-arrow-unavailable");
+        const bool persistent = marker->GetOuterPrivate() == object_property(world, STR("PersistentLevel"));
+        const auto full_name = RC::to_utf8_string(marker->GetFullName());
+        if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos)
+            return unavailable("arrival-marker-name-unavailable");
+        return EntranceAnchor{marker_ref, arrow_ref, vector, rotator, *position, *rotation, full_name,
+            persistent ? "arrow" : "streamed-arrow"};
+    }
+
     bool connected_guest(U::UWorld* world, U::UObject* controller, const travel::GuestConnection& expected)
     {
         if (!live(expected.driver) || !live(expected.server)) return false;
@@ -466,62 +538,228 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
         return Arrival{local.name, "stock-spawn:" + std::string{reason}, {local.x, local.y, local.z}};
     };
 
-    static U::FWeakObjectPtr marker_cache, arrow_cache, parent_cache, owner_cache;
-    static U::FWeakObjectPtr location_cache, rotation_cache, vector_cache, rotator_cache;
-    auto* marker_type = loaded<U::UClass>(marker_cache,
-        STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C"));
-    auto* arrow_type = loaded<U::UClass>(arrow_cache, STR("/Script/Engine.ArrowComponent"));
-    if (!marker_type || !arrow_type) return fallback("entrance-unavailable");
-    const auto entrance = RC::to_wstring(tag);
-
-    U::AActor* marker{};
-    bool duplicate{};
-    U::FUObjectHashTables::Get().ForEachObjectOfClass(marker_type, [&](U::UObjectBase* base) {
-        auto* object = static_cast<U::UObject*>(base);
-        if (!live(object) || object->GetClassPrivate() != marker_type) return;
-        auto* candidate = static_cast<U::AActor*>(object);
-        auto* property = U::CastField<U::FStrProperty>(candidate->GetPropertyByNameInChain(STR("EntranceTag")));
-        if (!property || property->GetArrayDim() != 1) return;
-        const auto name = property->GetPropertyValueInContainer(candidate);
-        if (name.Len() == static_cast<int>(entrance.size()) && std::wstring_view{*name, entrance.size()} == entrance &&
-            silverfish::native_zone::visible_actor_level(candidate, roster.world))
-        {
-            duplicate |= marker != nullptr;
-            marker = candidate;
-        }
-    });
-    if (duplicate) return fallback("duplicate-entrance-tag");
-    if (!marker) return fallback("entrance-unavailable");
-    const U::FWeakObjectPtr marker_ref{marker};
-    const auto parent = object_result(marker,
-        loaded<U::UFunction>(parent_cache, STR("/Script/Engine.Actor:GetParentComponent")));
-    if (!parent || *parent || marker_ref.Get() != marker) return fallback("entrance-not-standalone");
-    auto* arrow = object_property(marker, STR("Arrow"));
-    if (!live(arrow) || arrow->GetClassPrivate() != arrow_type ||
-        object_result(arrow, loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"))) != marker)
-        return fallback("arrival-arrow-unavailable");
-
-    const U::FWeakObjectPtr arrow_ref{arrow};
-    auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
-    auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
-    const auto position = component_transform(arrow, loaded<U::UFunction>(location_cache,
-        STR("/Script/Engine.SceneComponent:K2_GetComponentLocation")), vector);
-    const auto rotation = component_transform(arrow, loaded<U::UFunction>(rotation_cache,
-        STR("/Script/Engine.SceneComponent:K2_GetComponentRotation")), rotator);
-    if (!position || !rotation || arrow_ref.Get() != arrow || marker_ref.Get() != marker ||
-        roster.pawn->GetWorld() != roster.world || object_property(roster.controller, STR("Pawn")) != roster.pawn)
-        return fallback("arrival-arrow-unavailable");
-    const bool persistent = marker->GetOuterPrivate() == object_property(roster.world, STR("PersistentLevel"));
-    const auto full_name = RC::to_utf8_string(marker->GetFullName());
-    diagnostic = "The stock arrival marker name was unavailable";
-    if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos ||
-        !teleport_arrival(roster, *position, *rotation, vector, rotator, diagnostic))
-        return {};
+    const auto anchor = visible_entrance(roster.world, tag, diagnostic);
+    if (!anchor)
+    {
+        if (diagnostic == "arrival-marker-name-unavailable") return {};
+        return fallback(diagnostic);
+    }
+    if (!teleport_arrival(roster.world, roster.pawn, roster.controller, anchor->position, anchor->rotation,
+            anchor->vector, anchor->rotator, diagnostic)) return {};
     diagnostic = "The stock arrival teleport did not reach the entrance marker";
     if (!session::read_pawn(roster.world, roster.pawn, false, local)) return {};
-    const double x = local.x - (*position)[0], y = local.y - (*position)[1], z = local.z - (*position)[2];
+    const double x = local.x - anchor->position[0], y = local.y - anchor->position[1], z = local.z - anchor->position[2];
     if (x * x + y * y + z * z > 200.0 * 200.0) return {};
-    return Arrival{full_name, persistent ? "arrow" : "streamed-arrow", {local.x, local.y, local.z}};
+    return Arrival{anchor->name, std::string{anchor->placement}, {local.x, local.y, local.z}};
+}
+
+std::optional<travel::Arrival> travel::warp_entrance_party(const session::HostRoster& roster, std::string_view tag,
+    bool inspect_only, std::string_view& diagnostic)
+{
+    diagnostic = "scripted_travel_warp_roster_unavailable";
+    if (!available() || !current_stock_host(roster.world, roster.controller, roster.driver) ||
+        roster.guests.size() > 3) return {};
+    const auto anchor = visible_entrance(roster.world, tag, diagnostic);
+    if (!anchor)
+    {
+        diagnostic = "scripted_travel_warp_marker_unavailable";
+        return {};
+    }
+    return warp_stock_party(roster, {anchor->marker, anchor->arrow, anchor->position, anchor->rotation,
+        anchor->name, anchor->placement}, inspect_only, diagnostic);
+}
+
+std::optional<travel::Arrival> travel::warp_stock_party(const session::HostRoster& roster, const StockMarker& anchor,
+    bool inspect_only, std::string_view& diagnostic)
+{
+    diagnostic = "scripted_travel_warp_roster_unavailable";
+    if (!available() || !current_stock_host(roster.world, roster.controller, roster.driver) ||
+        roster.guests.size() > 3) return {};
+    const auto marker_current = [&] {
+        auto* actor = U::Cast<U::AActor>(anchor.actor.Get());
+        return live(actor) && live(anchor.anchor.Get()) && actor->GetWorld() == roster.world;
+    };
+    if (!marker_current())
+    {
+        diagnostic = "scripted_travel_warp_marker_unavailable";
+        return {};
+    }
+    static U::FWeakObjectPtr vector_cache, rotator_cache;
+    auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
+    auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
+    static U::FWeakObjectPtr location_cache, rotation_cache, control_read_cache, control_write_cache;
+    static U::FWeakObjectPtr stop_cache, update_cache, client_cache;
+    auto* location = loaded<U::UFunction>(location_cache, STR("/Script/Engine.Actor:K2_GetActorLocation"));
+    auto* rotation = loaded<U::UFunction>(rotation_cache, STR("/Script/Engine.Actor:K2_GetActorRotation"));
+    auto* control_read = loaded<U::UFunction>(control_read_cache, STR("/Script/Engine.Controller:GetControlRotation"));
+    auto* control_write = loaded<U::UFunction>(control_write_cache, STR("/Script/Engine.Controller:SetControlRotation"));
+    auto* stop = loaded<U::UFunction>(stop_cache, STR("/Script/Engine.MovementComponent:StopMovementImmediately"));
+    auto* update = loaded<U::UFunction>(update_cache, STR("/Script/Engine.Actor:ForceNetUpdate"));
+    auto* client = loaded<U::UFunction>(client_cache, STR("/Script/Engine.Controller:ClientSetLocation"));
+    struct ClientPoint { TransformPart location, rotation; };
+    constexpr auto size = sizeof(TransformPart);
+    constexpr auto client_flags = U::FUNC_Native | U::FUNC_Net | U::FUNC_NetReliable | U::FUNC_NetClient;
+    auto* client_owner = client ? U::Cast<U::UClass>(client->GetOuterPrivate()) : nullptr;
+    if (!roster.guests.empty() &&
+        (!client_owner || !client->GetFunc() || !client->HasAllFunctionFlags(client_flags) ||
+         client->HasAnyFunctionFlags(U::FUNC_Static | U::FUNC_NetServer | U::FUNC_NetMulticast) ||
+         client->GetNumParms() != 2 || client->GetParmsSize() != sizeof(ClientPoint) || client->GetReturnProperty() ||
+         !transform_parameter(client, STR("NewLocation"), 0, vector) ||
+         !transform_parameter(client, STR("NewRotation"), size, rotator)))
+    {
+        diagnostic = "scripted_travel_warp_client_shape_unavailable";
+        return {};
+    }
+
+    struct Traveller
+    {
+        U::FWeakObjectPtr pawn, controller, save, movement, connection;
+        TransformPart start, facing, look, placed;
+        bool remote;
+    };
+    std::vector<Traveller> members;
+    members.reserve(1 + roster.guests.size());
+    const U::FWeakObjectPtr world{roster.world}, driver{roster.driver};
+    const auto member_current = [&](const Traveller& member) {
+        auto* avatar = U::Cast<U::AActor>(member.pawn.Get());
+        auto* controller = member.controller.Get();
+        auto* member_connection = member.connection.Get();
+        return world.Get() == roster.world && driver.Get() == roster.driver &&
+            object_property(roster.world, STR("NetDriver")) == roster.driver &&
+            live(avatar) && live(controller) && live(member.save.Get()) && live(member.movement.Get()) &&
+            avatar->GetWorld() == roster.world && object_property(controller, STR("Pawn")) == avatar &&
+            object_property(avatar, STR("Controller")) == controller && object_property(avatar, STR("Save")) == member.save.Get() &&
+            object_property(avatar, STR("CharacterMovement")) == member.movement.Get() &&
+            (!member.remote || (live(member_connection) && object_property(controller, STR("Player")) == member_connection &&
+                object_property(member_connection, STR("Driver")) == roster.driver &&
+                object_property(member_connection, STR("PlayerController")) == controller));
+    };
+    const auto collect = [&](U::AActor* pawn, U::UObject* controller, U::UObject* connection) {
+        const auto start = component_transform(pawn, location, vector);
+        const auto facing = component_transform(pawn, rotation, rotator);
+        const auto look = component_transform(controller, control_read, rotator);
+        auto* movement = object_property(pawn, STR("CharacterMovement"));
+        auto* save = object_property(pawn, STR("Save"));
+        if (!start || !facing || !look || !live(movement) || movement->GetOuterPrivate() != pawn ||
+            object_property(pawn, STR("HeldObject")) ||
+            !callable(control_write, controller, 1, size) || !transform_parameter(control_write, STR("NewRotation"), 0, rotator) ||
+            !callable(stop, movement, 0, 0) || !callable(update, pawn, 0, 0) ||
+            (connection && (!live(connection) || !controller->IsA(client_owner)))) return false;
+        Traveller member{pawn, controller, save, movement, connection, *start, *facing, *look, {}, connection != nullptr};
+        if (!member_current(member)) return false;
+        members.push_back(std::move(member));
+        return true;
+    };
+    diagnostic = "scripted_travel_warp_roster_unavailable";
+    if (!collect(roster.pawn, roster.controller, nullptr)) return {};
+    for (const auto& guest : roster.guests)
+        if (guest.state != session::RosterMemberState::ready || !guest.connection ||
+            !collect(guest.pawn, guest.controller, guest.connection)) return {};
+    const auto distance_squared = [](const TransformPart& left, const TransformPart& right) {
+        const auto x = left[0] - right[0], y = left[1] - right[1], z = left[2] - right[2];
+        return x * x + y * y + z * z;
+    };
+    if (std::ranges::any_of(members, [&](const auto& member) {
+            return distance_squared(member.start, members.front().start) > 1500. * 1500.;
+        }))
+    {
+        diagnostic = "scripted_travel_warp_regroup_required";
+        return {};
+    }
+    if (inspect_only) return Arrival{anchor.name, std::string{anchor.placement}, anchor.position};
+
+    constexpr std::array offsets{std::array{0., 0.}, std::array{140., 0.}, std::array{-140., 0.},
+        std::array{0., 140.}, std::array{0., -140.}, std::array{140., 140.}, std::array{-140., -140.}};
+    constexpr std::array heights{0., 50., 100.};
+    const auto rise = std::span{heights}.first(anchor.placement == "alternate" ? heights.size() : 1);
+    const double facing = anchor.rotation[1] * std::numbers::pi / 180.;
+    const auto mover = [&](Traveller& member, const TransformPart& point, const TransformPart& facing) {
+        auto* pawn = U::Cast<U::AActor>(member.pawn.Get());
+        auto* controller = member.controller.Get();
+        return member_current(member) && teleport_arrival(roster.world, pawn, controller, point, facing,
+            vector, rotator, diagnostic);
+    };
+    const auto rollback = [&](std::size_t attempted) -> std::optional<Arrival> {
+        bool restored = true;
+        for (auto& member : std::span{members}.first(attempted) | std::views::reverse)
+        {
+            if (!member_current(member))
+            {
+                restored = false;
+                continue;
+            }
+            const auto at = component_transform(member.pawn.Get(), location, vector);
+            const auto orientation = component_transform(member.pawn.Get(), rotation, rotator);
+            if (!at || !orientation ||
+                ((distance_squared(member.start, *at) > 4. || distance_squared(member.facing, *orientation) > 1.) &&
+                    !mover(member, member.start, member.facing)))
+            {
+                restored = false;
+                continue;
+            }
+            if (member_current(member)) member.controller.Get()->ProcessEvent(control_write, member.look.data());
+            const auto after = component_transform(member.pawn.Get(), location, vector);
+            restored &= member_current(member) && after && distance_squared(member.start, *after) <= 4.;
+        }
+        diagnostic = restored ? "scripted_travel_warp_blocked" : "mutation_unverified_scripted_travel_warp";
+        return {};
+    };
+    for (std::size_t index = 0; index < members.size(); ++index)
+    {
+        auto& member = members[index];
+        bool placed{};
+        const auto points = std::span{offsets}.first(index == 0 && anchor.exact_host_anchor ? 1 : offsets.size());
+        for (const auto& offset : points)
+        {
+            auto point = anchor.position;
+            point[0] += std::cos(facing) * offset[0] - std::sin(facing) * offset[1];
+            point[1] += std::sin(facing) * offset[0] + std::cos(facing) * offset[1];
+            const auto separated = [&](const TransformPart& candidate) {
+                return std::ranges::none_of(std::span{members}.first(index), [&](const auto& prior) {
+                    return distance_squared(prior.placed, candidate) < 90. * 90.;
+                });
+            };
+            for (double height : rise)
+            {
+                point[2] = anchor.position[2] + height;
+                if (!separated(point) || !mover(member, point, anchor.rotation)) continue;
+                const auto at = component_transform(member.pawn.Get(), location, vector);
+                if (!at || !member_current(member)) return rollback(index + 1);
+                if (distance_squared(*at, point) > 55. * 55. || !separated(*at)) continue;
+                member.placed = *at;
+                placed = true;
+                break;
+            }
+            if (placed) break;
+        }
+        if (!placed) return rollback(index + 1);
+    }
+    if (!marker_current() ||
+        !std::ranges::all_of(members, member_current)) return rollback(members.size());
+
+    for (const auto& member : members)
+    {
+        if (!member_current(member)) return rollback(members.size());
+        member.movement.Get()->ProcessEvent(stop, nullptr);
+        if (!member_current(member)) return rollback(members.size());
+        member.pawn.Get()->ProcessEvent(update, nullptr);
+    }
+    if (!std::ranges::all_of(members, member_current)) return rollback(members.size());
+
+    // Publish the owning client's stock controller move only after all server
+    // bodies have reached a verified destination in the unchanged world.
+    for (const auto& member : members | std::views::drop(1))
+    {
+        if (!member_current(member))
+        {
+            diagnostic = "mutation_unverified_scripted_travel_warp";
+            return {};
+        }
+        ClientPoint message{member.placed, anchor.rotation};
+        member.controller.Get()->ProcessEvent(client, &message);
+    }
+    diagnostic = {};
+    return Arrival{anchor.name, std::string{anchor.placement}, members.front().placed};
 }
 
 std::optional<travel::Arrival> travel::place_player_start_arrival(const session::HostRoster& roster,
@@ -550,7 +788,7 @@ std::optional<travel::Arrival> travel::place_player_start_arrival(const session:
         object_property(roster.controller, STR("Pawn")) != roster.pawn) return {};
     const auto full_name = RC::to_utf8_string(marker->GetFullName());
     if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos ||
-        !teleport_arrival(roster, *position, *rotation, vector, rotator, diagnostic)) return {};
+        !teleport_arrival(roster.world, roster.pawn, roster.controller, *position, *rotation, vector, rotator, diagnostic)) return {};
     diagnostic = "stock_player_start_placement_unverified";
     session::Pawn local;
     if (!session::read_pawn(roster.world, roster.pawn, false, local)) return {};

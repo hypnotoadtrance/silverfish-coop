@@ -1,6 +1,8 @@
 """In-memory selection barrier for exact stock party wipe inventories."""
 
 from dataclasses import dataclass, field
+from hashlib import sha256
+import re
 from types import MappingProxyType
 import time
 import uuid
@@ -23,6 +25,8 @@ CAPABILITY = "native-resident-wipe"
 RETRY_DELAY = .25
 REPLY = "native-resident-wipe-reply"
 POLICIES = frozenset(("selectable", "locked", "excluded"))
+DISPOSITIONS = ("kept", "dropped", "discarded")
+PARTITION_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 MAX_SEATS = 5
 MAX_KEEP = 10
 
@@ -73,6 +77,8 @@ def parse_reply(raw, request):
             if len(route) == 4:
                 return TravelRoute.parse([*route[:3], "1" if rules.keep_slots is not None else "0",
                                           fields[1], fields[2], route[3]], rules)
+    if verb == "prepare" and outcome == "planned":
+        return parse_partition(lines[1:], request)
     if verb == "depart" and outcome == "prepared":
         return parse_departure(lines[1:])
     if verb in ("arrive", "place") and outcome == "placed" and len(lines) == 2:
@@ -95,9 +101,45 @@ def parse_reply(raw, request):
             return row[0], selected_guids(row[1])
     if verb == "recover" and request[1] == HOST and outcome == "recovered":
         return parse_recovery(lines[1:])
-    if verb in ("show", "ack", "prepare", "close", "recover") and outcome == "applied" and len(lines) == 1:
+    if verb in ("show", "ack", "close", "recover") and outcome == "applied" and len(lines) == 1:
         return True
     raise RuntimeError("The stock wipe receipt was incomplete")
+
+
+@dataclass(frozen=True)
+class PreparedPartition:
+    kept: tuple[str, ...]
+    dropped: tuple[str, ...]
+    discarded: tuple[str, ...]
+    bag: tuple[str, tuple[float, float, float]] | None = None
+
+    @property
+    def digest(self):
+        # Only the item dispositions must match between seats. The host alone owns the bag location.
+        body = "\n".join(",".join(sorted(getattr(self, name))) for name in DISPOSITIONS)
+        return sha256(body.encode("ascii")).hexdigest()
+
+
+def parse_partition(lines, request):
+    slot = request[9].rpartition("|")[2]
+    if len(lines) > native_inventory_wipe.MAX_ITEMS + 1:
+        raise RuntimeError("The stock wipe partition exceeded its inventory bound")
+    rows, seen, bag = {name: [] for name in DISPOSITIONS}, set(), None
+    for line in lines:
+        fields = line.split("\t")
+        if len(fields) == 2 and fields[0] in rows and valid_guid(guid := fields[1]) and guid not in seen:
+            rows[fields[0]].append(guid)
+            seen.add(guid)
+        elif (bag is None and request[1] == HOST and len(fields) == 5 and fields[0] == "bag"
+              and native_resident_party.token(fields[1]) and slot == f"SFCoop_{fields[1]}"
+              and valid_coordinates(fields[2:], 1e8)):
+            bag = fields[1], tuple(map(float, fields[2:]))
+        else:
+            raise RuntimeError("The stock wipe partition did not match the planned inventory and bag")
+    if (request[1] == HOST and bool(rows["dropped"]) != (bag is not None)) or (
+            request[1] == GUEST and slot != "-"):
+        raise RuntimeError("The stock wipe partition did not provide the required bag binding")
+    return PreparedPartition(*(tuple(rows[name]) for name in DISPOSITIONS), bag)
 
 
 def parse_recovery(lines):
@@ -147,9 +189,9 @@ class Rules:
     drop_bone_pile: bool
     lose_slot_per_death: bool
 
-    def argument(self, guids):
+    def argument(self, guids, slot="-"):
         limit = "-" if self.keep_slots is None else str(self.keep_slots)
-        return f"{limit}|{int(self.drop_bone_pile)}|{int(self.lose_slot_per_death)}|{encode_selection(guids)}"
+        return f"{limit}|{int(self.drop_bone_pile)}|{int(self.lose_slot_per_death)}|{encode_selection(guids)}|{slot}"
 
 
 def parse_departure(lines):
@@ -177,6 +219,10 @@ class TravelRoute:
     def wire(self):
         return [self.destination, self.bed, str(int(self.default)), str(int(self.extraction)),
                 str(int(self.rules.drop_bone_pile)), str(int(self.rules.lose_slot_per_death)), str(self.slots)]
+
+    def arrival_rules(self):
+        slots = self.slots - 1 if self.extraction and self.rules.lose_slot_per_death and self.slots else self.slots
+        return [*self.wire()[3:6], str(slots)]
 
     @classmethod
     def parse(cls, fields, rules):
@@ -232,6 +278,8 @@ class Draft:
     manifests: dict = field(default_factory=dict, init=False)
     choices: dict = field(default_factory=dict, init=False)
     prepared: set = field(default_factory=set, init=False)
+    plans: dict[str, PreparedPartition] = field(default_factory=dict, init=False)
+    bags: dict[str, dict] = field(default_factory=dict, init=False)
 
     def __post_init__(self):
         if ("host" not in self.members or not 1 <= len(self.members) <= MAX_SEATS
@@ -276,6 +324,46 @@ class Draft:
     def confirmed(self):
         return self.ready and self.choices.keys() == self.members.keys()
 
+    def record_partition(self, actor, plan):
+        if not self.confirmed or actor not in self.members or not isinstance(plan, PreparedPartition):
+            raise party.RuleError("native_wipe_prepare_unconfirmed")
+        manifest = self.manifests[actor]
+        all_guids = (*plan.kept, *plan.dropped, *plan.discarded)
+        kept = (set(manifest) if self.rules.keep_slots is None else
+                set(self.choices[actor][1]) | {guid for guid, policy in manifest.items() if policy == "locked"})
+        eligible_drops = {guid for guid, policy in manifest.items() if guid not in kept and policy != "excluded"}
+        if (len(all_guids) != len(manifest) or set(all_guids) != manifest.keys() or set(plan.kept) != kept
+                or not set(plan.dropped) <= eligible_drops
+                or self.rules.drop_bone_pile and set(plan.dropped) != eligible_drops
+                or bool(plan.dropped) != bool(plan.bag)):
+            raise party.RuleError("native_wipe_partition_mismatch")
+        prior = self.plans.get(actor)
+        if prior is not None and prior != plan:
+            raise party.RuleError("native_wipe_partition_changed")
+        if plan.bag:
+            identifier, position = plan.bag
+            if identifier != self.bag_id(actor):
+                raise party.RuleError("native_wipe_bag_identity_changed")
+            area = self.visit[0]
+            self.bags.setdefault(identifier, {
+                "owner_id": actor, "position": {"map": area, "location": list(position)}, "count": len(plan.dropped),
+                "escrow": {"slot": f"SFCoop_{identifier}", "map": area, "pending": True}, "claimed": False,
+            })
+        self.plans[actor] = plan
+
+    def bag_id(self, actor):
+        return uuid.uuid5(uuid.UUID(hex=self.identifier), actor).hex
+
+    def publish_bags(self, state):
+        if not self.bags:
+            return
+        bags = state.setdefault("native_backpacks", {})
+        if any(identifier in bags and bags[identifier] != entry for identifier, entry in self.bags.items()):
+            raise party.RuleError("native_wipe_bag_identity_conflict")
+        # Source checkpoint flush replaces each pending escrow in this same record.
+        # The destination therefore keeps the verified source generation.
+        bags.update(self.bags)
+
     def prepare(self, actor, guids):
         if not self.confirmed or actor not in self.members or self.choices[actor][1] != guids:
             raise party.RuleError("native_wipe_prepare_unconfirmed")
@@ -299,7 +387,6 @@ class HostWipe:
     def __init__(self):
         self.draft = None
         self.shown = self.ack_pending = False
-        self.host_plans = set()
         self.recovery = self.travel = None
         self.arrived = set()
         self.retry_at = 0.0
@@ -314,7 +401,7 @@ class HostWipe:
         if not self.draft:
             return None
         return (self.draft.identifier, self.draft.ready, len(self.draft.choices), self.recovery is not None,
-                tuple(self.travel.placements) if self.travel else ())
+                len(self.draft.plans), tuple(self.travel.placements) if self.travel else ())
 
     def view(self, host, owner):
         draft = self.draft
@@ -334,7 +421,9 @@ class HostWipe:
         if view is not None:
             view.update(session=host.control.generation, epoch=draft.epoch, map=draft.visit[0],
                         drop=draft.rules.drop_bone_pile, lose=draft.rules.lose_slot_per_death)
-            if travel and draft.confirmed:
+            if owner in draft.plans:
+                view["partition"] = draft.plans[owner].digest
+            if travel and draft.can_commit:
                 view["departure"] = [travel.epoch, travel.route.wire()]
             if self.recovery is not None:
                 anchor, placements = self.recovery
@@ -363,6 +452,8 @@ class HostWipe:
                 host.control.event("native_resident_wipe_choice", wipe_id=identifier, character_id=actor,
                                    selected=len(guids))
         elif action == PREPARED:
+            if actor not in draft.plans:
+                raise party.RuleError("native_wipe_host_plan_unavailable")
             draft.prepare(actor, guids)
         elif action == DEPARTED and travel and actor in draft.prepared and not guids and draft.confirmed:
             travel.confirmed.add(actor)
@@ -416,8 +507,6 @@ class HostWipe:
         if self.draft is None:
             inspected = await self.command(bridge, visit, "host", host_pawn, identifier, "inspect")
             rules = inspected.rules if isinstance(inspected, TravelRoute) else inspected
-            if rules.keep_slots is not None and (rules.drop_bone_pile or rules.lose_slot_per_death):
-                raise party.RuleError("native_wipe_bone_pile_or_slot_loss_unavailable")
             if isinstance(inspected, TravelRoute):
                 if inspected.destination == visit[0] or inspected.destination not in host.allowed_maps:
                     raise party.RuleError("native_wipe_invalid_travel_route")
@@ -441,11 +530,13 @@ class HostWipe:
         if self.ack_pending:
             await self._poll_host(host, bridge, draft, host_pawn)
         for owner, binding in members.items():
-            if owner in self.host_plans:
+            if owner in draft.plans:
                 continue
             guids = draft.choices[owner][1]
-            await self.command(bridge, visit, owner, binding.pawn, identifier, "prepare", draft.rules.argument(guids))
-            self.host_plans.add(owner)
+            slot = f"SFCoop_{draft.bag_id(owner)}"
+            plan = await self.command(bridge, visit, owner, binding.pawn, identifier, "prepare",
+                                      draft.rules.argument(guids, slot))
+            draft.record_partition(owner, plan)
             if owner == "host":
                 draft.prepare(owner, guids)
             return
@@ -458,7 +549,6 @@ class HostWipe:
     def reset(self):
         self.draft = self.recovery = self.travel = None
         self.shown = self.ack_pending = False
-        self.host_plans.clear()
         self.arrived.clear()
 
     async def _depart(self, host, bridge, transport, draft, host_pawn):
@@ -487,6 +577,7 @@ class HostWipe:
         for member, maximum in travel.vitals.items():
             candidate["players"][member].update(health=maximum, max_health=maximum, downed=False)
         candidate["wipe"] = None
+        self.draft.publish_bags(candidate)
         return candidate
 
     def confirm_arrival(self, observed, travel):
@@ -494,7 +585,7 @@ class HostWipe:
         if (not isinstance(receipt, dict) or observed.get("map") != travel.route.destination
                 or receipt.get("id") != self.draft.identifier or receipt.get("map") != travel.route.destination
                 or not valid_anchor(anchor := receipt.get("anchor"))
-                or anchor[3] != travel.route.bed):
+                or anchor[3] != travel.route.bed or anchor[10:] != travel.route.arrival_rules()):
             raise RuntimeError("The game did not verify the saved stock rest arrival")
         travel.anchor = anchor
 
@@ -520,6 +611,7 @@ class HostWipe:
                 or any(pawn != draft.members[owner].pawn for owner, (pawn, _) in placements.items())
                 or native_resident_party.HostRecovery.current(host) != draft.visit or host.zone_epoch != draft.epoch):
             raise RuntimeError("The stock recovery receipt did not match the confirmed party")
+        draft.publish_bags(host.party)
         for owner, (_, values) in placements.items():
             maximum = float(values[3])
             host.party["players"][owner].update(health=maximum, max_health=maximum, downed=False)
@@ -623,8 +715,11 @@ class GuestWipe:
                 self.shown = True
             if choices is None or self.ack_pending:
                 await self._poll(client, key)
-            if not awaiting and not self.prepared:
-                await self.command(client, key, "prepare", rules.argument(choices))
+            digest = client.gameplay.get(FRAME, {}).get("partition")
+            if not awaiting and not self.prepared and isinstance(digest, str) and PARTITION_DIGEST.fullmatch(digest):
+                plan = await self.command(client, key, "prepare", rules.argument(choices))
+                if not isinstance(plan, PreparedPartition) or plan.digest != digest:
+                    raise party.RuleError("native_wipe_guest_partition_mismatch")
                 await self._send(client, key, PREPARED, "prepared", choices)
                 self.prepared = True
             departure = client.gameplay.get(FRAME, {}).get("departure")

@@ -63,13 +63,15 @@ PROJECTILES_PER_ROUND = {
 }
 
 
-def reload_transfer(weapon: dict) -> tuple[str, str]:
+def reload_transfer(weapon: dict) -> tuple[str, ...]:
     transfer = weapon.get("transfer")
-    if not isinstance(transfer, str) or len(transfer) > 4200:
+    if not isinstance(transfer, str) or len(transfer) > 12800:
         raise ValueError("The stock reload transfer is unavailable")
-    kind, ammo, rows = transfer.split("@", 2) if transfer.count("@") == 2 else ("", "", "")
-    if kind != "same" or ammo not in guest_weapon_profiles.AMMO_BY_PATH:
+    parts = transfer.split("@", 6)
+    if (len(parts) < 3 or (parts[0], len(parts)) not in {("same", 3), ("switch", 7)}
+            or parts[1] not in guest_weapon_profiles.AMMO_BY_PATH or len(parts[2]) > 4096):
         raise ValueError("The stock reload transfer has an unrecognized round")
+    kind, ammo, rows, *previous = parts
     stacks = rows.split(";")
     if not 1 <= len(stacks) <= 64:
         raise ValueError("The stock reload transfer has an invalid stack count")
@@ -91,7 +93,19 @@ def reload_transfer(weapon: dict) -> tuple[str, str]:
             or not 0 <= before < after <= 4096 or not 0 <= reserve_after < reserve_before < 2**31
             or debit != after - before or debit != reserve_before - reserve_after):
         raise ValueError("The stock reload transfer does not match the settled magazine")
-    return ammo, rows
+    if kind == "switch":
+        old_ammo, old_count, returned_guid, returned_row = previous
+        if (old_ammo not in guest_weapon_profiles.AMMO_BY_PATH or old_ammo == ammo or before != 0
+                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,3})", old_count) or int(old_count) > 4096):
+            raise ValueError("The stock reload transfer has an invalid previous load")
+        if old_count == "0":
+            if (returned_guid, returned_row) != ("-", "-"):
+                raise ValueError("An empty magazine cannot return an ammunition stack")
+        elif (not GUID.fullmatch(returned_guid) or returned_guid == "0" * 32 or returned_guid in identities
+              or len(returned_row.encode("utf-8")) > 8192 or not returned_row.startswith("(")
+              or not returned_row.endswith(")") or any(ord(value) < 32 or ord(value) == 127 for value in returned_row)):
+            raise ValueError("The returned stock ammunition row is invalid")
+    return (ammo, rows, *previous)
 
 
 def parse_reload_projection(raw: str, fields: tuple[str, ...]) -> dict:
@@ -115,13 +129,13 @@ async def project_ordinary_reload(client, visit, operation, revision, weapon):
     if (visit != client.stock_interaction_scope() or weapon.get("map") != area or not isinstance(guid, str)
             or not GUID.fullmatch(guid) or weapon.get("status") not in {"equipped", "underbarrel_equipped"}):
         raise ValueError("The stock reload result belongs to another guest or visit")
-    ammo, stacks = reload_transfer(weapon)
+    ammo, stacks, *previous = reload_transfer(weapon)
     token = uuid.UUID(client.invite["character_id"]).hex
     barrel = "loki" if weapon["status"] == "underbarrel_equipped" else "primary"
     result = await client.bridge.command(
         RELOAD_PROJECT, area, session, epoch, token, pawn, operation, guid, ammo, barrel, str(revision),
         *(str(weapon[key]) for key in ("before", "after", "reserve_before", "reserve_after")),
-        stacks, timeout=1.5, update_status=False)
+        stacks, *previous, timeout=1.5, update_status=False)
     if visit != client.stock_interaction_scope():
         return None
     proof = result.get(RELOAD_PROJECTION)
@@ -352,7 +366,7 @@ async def perform(host, bridge, character: str, operation_id: str, action: str, 
             or time.monotonic() - host.last_seen > 3 or host.last_game.get("state") != "hosting"):
         raise party.RuleError("native_guest_weapon_unavailable")
     resident_reload = action == RELOAD and getattr(host, "resident_native_host", False) is True
-    if resident_reload and not same_ammo:
+    if resident_reload and not (same_ammo or selected_round and GUID.fullmatch(guid)):
         raise party.RuleError("native_guest_reload_stock_round_required")
     implicit = action == "native-guest-weapon-reload" and guid == "equipped"
     if not implicit and (not isinstance(guid, str) or not GUID.fullmatch(guid)):
@@ -393,7 +407,7 @@ async def perform(host, bridge, character: str, operation_id: str, action: str, 
     deferred = mutates and (not fixture or operation == "fire") and await native_inventory.retain_guest_save(
         host, bridge, character, pawn,
     )
-    if same_ammo and not deferred:
+    if (same_ammo or resident_reload) and not deferred:
         raise party.RuleError("native_guest_reload_memory_scope_unavailable")
     if mutates:
         host.native_checkpoint_unsafe = True
@@ -519,7 +533,7 @@ async def perform(host, bridge, character: str, operation_id: str, action: str, 
                     or stored - before != reserve_before - reserve_after
                     or selected_round is not None and proof.get("ammo_class") != selected_round):
                 raise RuntimeError("Stock reserve ammunition did not move exactly into the guest magazine")
-            if same_ammo:
+            if same_ammo or resident_reload:
                 try:
                     reload_transfer(proof)
                 except ValueError as error:

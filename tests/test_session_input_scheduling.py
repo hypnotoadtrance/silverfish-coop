@@ -391,17 +391,28 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         session, epoch, character = "a" * 32, "b" * 32, uuid.UUID(hex="c" * 32)
         pawn, guid, stack = "Player_FP_C guest", "D" * 32, "E" * 32
         ammo = guest_weapon_profiles.NINE_MM_BALL.item_path
-        weapon = {"map": OBSERVATORY, "guid": guid, "status": "equipped", "before": 7, "after": 8,
-                  "reserve_before": 9, "reserve_after": 8, "transfer": f"same@{ammo}@{stack},9,8"}
-        edge = {"map": OBSERVATORY, "pawn": pawn, "guid": guid, "sequence": 3, "barrel": "primary"}
-        for left_visit in (False, True):
-            with self.subTest(left_visit=left_visit):
+        alternate = guest_weapon_profiles.NINE_MM_AP.item_path
+        old_guid, old_row = "F" * 32, "(Ammo=7)"
+        for left_visit, switched in ((True, False), (False, False), (False, True)):
+            with self.subTest(left_visit=left_visit, switched=switched):
+                edge = {"map": OBSERVATORY, "pawn": pawn, "guid": guid, "sequence": 3, "barrel": "primary"}
+                weapon = {"map": OBSERVATORY, "guid": guid, "status": "equipped", "before": 7, "after": 8,
+                          "reserve_before": 9, "reserve_after": 8, "transfer": f"same@{ammo}@{stack},9,8"}
+                target = f"{guid}@{epoch}@same-ammo"
+                projection = (ammo, "primary", "1", "7", "8", "9", "8", f"{stack},9,8")
+                if switched:
+                    edge["ammo_class"] = alternate
+                    weapon.update(before=0, reserve_after=1,
+                                  transfer=f"switch@{alternate}@{stack},9,1@{ammo}@7@{old_guid}@{old_row}")
+                    target = f"{guid}@{epoch}@primary@{alternate}"
+                    projection = (alternate, "primary", "1", "0", "8", "9", "1", f"{stack},9,1",
+                                  ammo, "7", old_guid, old_row)
                 requested = asyncio.Event()
                 reply_available = asyncio.Event()
 
                 async def request(payload, **_options):
                     self.assertEqual((payload["action"], payload["target"]),
-                                     (native_guest_weapon.RELOAD, f"{guid}@{epoch}@same-ammo"))
+                                     (native_guest_weapon.RELOAD, target))
                     requested.set()
                     await reply_available.wait()
                     return {"ok": True, "native_guest_weapon": weapon.copy()}
@@ -418,7 +429,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 client.gameplay = {"native_equipped_weapon": {"guid": guid, "kind": "rusty-pistol"}}
                 client.bridge.input_namespace = uuid.NAMESPACE_OID
                 operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{pawn}:reload:3").hex
-                proof = {"operation": operation, "guid": guid, "revision": 1, "rounds": 8, "reserve": 8, "clip": None}
+                proof = {"operation": operation, "guid": guid, "revision": 1, "rounds": 8,
+                         "reserve": weapon["reserve_after"], "clip": None}
                 client.bridge.command = AsyncMock(return_value={native_guest_weapon.RELOAD_PROJECTION: proof})
                 worker = asyncio.create_task(client.service_reload_input(True))
                 try:
@@ -436,8 +448,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     client.bridge.command.assert_awaited_once_with(
                         native_guest_weapon.RELOAD_PROJECT, OBSERVATORY, session, epoch, character.hex, pawn,
-                        operation, guid, ammo, "primary", "1", "7", "8", "9", "8", f"{stack},9,8",
-                        timeout=1.5, update_status=False)
+                        operation, guid, *projection, timeout=1.5, update_status=False)
 
     async def test_slow_snapshot_does_not_hold_guest_input_loop_or_start_duplicate(self):
         release = asyncio.Event()

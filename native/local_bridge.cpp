@@ -45,6 +45,7 @@
 #include "native_death.hpp"
 #include "resident_party_view.hpp"
 #include "inventory_wipe.hpp"
+#include "bag_projection.hpp"
 #include "resident_wipe_inventory.hpp"
 #include "stock_host_guest_prop.hpp"
 #include "stock_reputation.hpp"
@@ -136,7 +137,7 @@ namespace
     constexpr std::uint32_t guest_interaction_area_limit = 160;
     constexpr std::uint32_t guest_interaction_pawn_limit = 512;
     constexpr std::size_t native_command_limit = 1536;
-    constexpr std::size_t native_reload_command_limit = 6144;
+    constexpr std::size_t native_reload_command_limit = 16 * 1024;
     constexpr std::string_view guest_clock_action = "native-guest-clock-apply";
     constexpr std::string_view guest_clock_fixture_action = "native-guest-clock-fixture";
     constexpr std::string_view guest_health_action = "native-guest-health-project";
@@ -198,13 +199,14 @@ namespace
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
         resident_party_host, resident_party_guest, resident_wipe_host, resident_wipe_guest,
+        resident_bag_frame, resident_bag_claim, resident_bag_read, resident_bag_apply, resident_bag_receipt,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_wallet_sync, resident_wallet_report, resident_reputation_project, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
         resident_rest_inspect, resident_rest_apply,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
-        resident_placed_claim, resident_placed_view, resident_drop_escrow, resident_transport_stock,
+        resident_placed_claim, resident_placed_view, resident_drop_escrow, resident_transport_stock, resident_rest_travel,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim, resident_world_drop_release,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
     };
@@ -217,6 +219,11 @@ namespace
     constexpr std::size_t party_projection_fields = 10;
     constexpr std::string_view wipe_host_action = "native-resident-wipe-host";
     constexpr std::string_view wipe_guest_action = "native-resident-wipe-guest";
+    constexpr std::string_view bag_frame_action = "native-resident-bag-frame";
+    constexpr std::string_view bag_claim_action = "native-resident-bag-claim";
+    constexpr std::string_view bag_read_action = "native-resident-bag-read";
+    constexpr std::string_view bag_apply_action = "native-resident-bag-apply";
+    constexpr std::string_view bag_receipt_action = "native-resident-bag-receipt";
     constexpr std::size_t wipe_fields = 10;
     namespace party_view = silverfish::native_resident_party_view;
     namespace death = silverfish::native_death;
@@ -371,6 +378,8 @@ namespace
     }
 
     constexpr std::array resident_guest_loot_actions{
+        std::pair{bag_frame_action.data(), NativeCommand::resident_bag_frame},
+        std::pair{bag_apply_action.data(), NativeCommand::resident_bag_apply},
         std::pair{"native-loot-roll-local", NativeCommand::resident_crate_roll},
         std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
         std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
@@ -379,6 +388,10 @@ namespace
         std::pair{"native-resident-inventory-drop-release", NativeCommand::resident_world_drop_release}
     };
     constexpr std::array resident_host_loot_actions{
+        std::pair{bag_frame_action.data(), NativeCommand::resident_bag_frame},
+        std::pair{bag_claim_action.data(), NativeCommand::resident_bag_claim},
+        std::pair{bag_read_action.data(), NativeCommand::resident_bag_read},
+        std::pair{bag_receipt_action.data(), NativeCommand::resident_bag_receipt},
         std::pair{"native-loot-adopt-outcome", NativeCommand::resident_crate_adopt},
         std::pair{"native-loot-claim", NativeCommand::resident_crate_claim},
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
@@ -386,6 +399,7 @@ namespace
         std::pair{"native-resident-placed-pickup", NativeCommand::resident_placed_claim},
         std::pair{"native-resident-drop-escrow", NativeCommand::resident_drop_escrow},
         std::pair{"native-resident-transport-stock", NativeCommand::resident_transport_stock},
+        std::pair{"native-resident-host-rest-travel", NativeCommand::resident_rest_travel},
         std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
         std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
         std::pair{"native-resident-inventory-drop-release", NativeCommand::resident_world_drop_release}
@@ -460,6 +474,7 @@ namespace
     std::size_t native_field_limit(NativeCommand action)
     {
         if (resident_loot_command(action)) return 69;
+        if (action == NativeCommand::reload_project) return 21;
         if (action == NativeCommand::resident_storm) return 18;
         if (action == NativeCommand::resident_prop_host) return prop_handoff_fields;
         return action == NativeCommand::resident_world_view ? 27 : 17;
@@ -3081,7 +3096,7 @@ namespace
     struct ResidentReloadReceipt
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save;
-        std::string operation, guid;
+        std::string operation, guid, requested_round;
         bool underbarrel{};
         silverfish::native_guest_item::DetachedReload result;
     };
@@ -3558,27 +3573,37 @@ namespace
     void dispatch_reload_projection(std::int64_t ticket, std::span<const std::string_view> fields,
                                     std::string_view snapshot, RC::Unreal::UEngine* engine)
     {
+        const bool switched = fields.size() == 21;
         if (!claim_native_command(ticket, NativeCommand::reload_project,
-                                  fields.size() == 17 && resident_status_sequence(snapshot) > 0)) return;
+                                  (fields.size() == 17 || switched) && resident_status_sequence(snapshot) > 0)) return;
         namespace items = silverfish::native_guest_item;
         const auto revision = title_number<std::uint64_t>(fields[11]);
         const auto before = title_number<std::int32_t>(fields[12]);
         const auto after = title_number<std::int32_t>(fields[13]);
         const auto reserve_before = title_number<std::int32_t>(fields[14]);
         const auto reserve_after = title_number<std::int32_t>(fields[15]);
+        const auto previous_rounds = switched ? title_number<std::int32_t>(fields[18]) : before;
         const bool underbarrel = fields[10] == "loki";
         std::array<items::ReloadAmmoDebit, 64> debits;
         const auto count = read_reload_debits(fields[16], debits);
         auto* world = silverfish::native_title_startup::command_world(engine);
         std::string_view error = "guest_reload_projection_invalid";
         std::string clip;
-        if (revision && before && after && reserve_before && reserve_after && count &&
-            native_scope_id(fields[7]) && (underbarrel || fields[10] == "primary"))
+        if (revision && before && after && reserve_before && reserve_after && previous_rounds && count &&
+            native_scope_id(fields[7]) && (underbarrel || fields[10] == "primary") &&
+            (!switched || silverfish::content_paths::item_class(fields[17], 512)))
         {
-            error = items::project_ordinary_reload(world,
-                {fields[3], fields[4], fields[2], fields[5], fields[6], fields[8], fields[9],
-                 *revision, *before, *after, *reserve_before, *reserve_after, underbarrel,
-                 std::span{debits}.first(*count)});
+            items::ReloadProjection projection{fields[3], fields[4], fields[2], fields[5], fields[6], fields[8], fields[9],
+                *revision, *before, *after, *reserve_before, *reserve_after, underbarrel,
+                std::span{debits}.first(*count)};
+            if (switched)
+            {
+                projection.previous_ammo = fields[17];
+                projection.previous_rounds = *previous_rounds;
+                projection.returned_guid = fields[19];
+                projection.returned_row = fields[20];
+            }
+            error = items::project_ordinary_reload(world, projection);
             if (error.empty())
                 clip = silverfish::native_guest_reload_view::play(world, fields[4], fields[2], fields[6],
                     fields[8], *before, underbarrel);
@@ -3808,7 +3833,9 @@ namespace
         if (action == NativeCommand::resident_host_scripted_travel &&
             fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
         {
-            if (!stock_generation(value[8])) return reject("travel_source_changed");
+            const bool inspect_same_map = value[8] == "-" && fields.count == 9 &&
+                (value[6] == "red" || value[6] == "blue") && value[3] == value[4];
+            if (!inspect_same_map && !stock_generation(value[8])) return reject("travel_source_changed");
             std::array<guests::TravelSave, 3> saves;
             const auto count = (fields.count - 9) / 2;
             for (std::size_t i = 0; i < count; ++i)
@@ -4264,7 +4291,7 @@ namespace
         RC::Unreal::FWeakObjectPtr world, instance, stock, save;
         std::string scope, slot, crate, character, pawn;
         std::vector<escrow::StockRow> rows;
-        bool adopted{}, flushed{}, drop{};
+        bool adopted{}, flushed{}, drop{}, bag{};
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
 
@@ -4723,6 +4750,25 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
 
+    void dispatch_resident_rest_travel(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view status, RC::Unreal::UEngine* engine)
+    {
+        if (!claim_native_command(ticket, NativeCommand::resident_rest_travel, fields.size() == 5)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto current = world && resident_status_sequence(status)
+            ? silverfish::native_host_resume::observe_ordinary(world, std::nullopt) : std::nullopt;
+        std::string_view diagnostic = "scripted_travel_rest_host_unavailable";
+        std::optional<silverfish::native_stock_rest::SavedRestRoute> route;
+        if (current && current->scope == fields[2] && current->map == fields[3] && current->connection &&
+            !current->connection->pawns.empty() && current->connection->pawns.front().name == fields[4])
+            route = silverfish::native_stock_rest::inspect_saved_rest(*current, diagnostic);
+        std::string reply;
+        append_loot_columns(reply, {"native-resident-host-rest-travel-reply", "1", fields[0], fields[2], fields[3],
+            fields[4], route ? "ready" : diagnostic, route ? route->destination : "-",
+            route && !route->bed.empty() ? route->bed : "-"});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
     std::string_view adopt_resident_drop(const silverfish::session_observation::HostRoster& roster,
         RC::Unreal::UObject* stock, RC::Unreal::UObject* pawn, RC::Unreal::UObject* owner,
         std::string_view scope, std::span<const std::string_view> fields)
@@ -5098,9 +5144,12 @@ namespace
         namespace host = silverfish::native_host_resume;
         namespace guests = silverfish::native_host_guest_save;
         namespace items = silverfish::native_guest_item;
-        const bool underbarrel = fields.size() == 8 && fields[4] == "loki";
-        const auto count = underbarrel ? 8u : 7u;
-        if (!claim_native_command(ticket, NativeCommand::resident_weapon_reload, fields.size() == count)) return;
+        const auto count = fields.size();
+        const bool explicit_barrel = count == 8;
+        const bool underbarrel = explicit_barrel && fields[4] == "loki";
+        if (!claim_native_command(ticket, NativeCommand::resident_weapon_reload,
+                                  count == 7 || (explicit_barrel && (underbarrel || fields[4] == "primary")))) return;
+        const auto requested_round = fields[count - 3];
         const auto sequence = resident_status_sequence(status);
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = session::world_package(world);
@@ -5109,7 +5158,9 @@ namespace
         items::DetachedReload result{false, "guest_weapon_refused_detached_save"};
         int clients{};
         bool matched{};
-        if (world && sequence && fields[2].size() <= 512 && fields[count - 3] == "same-ammo" &&
+        if (world && sequence && fields[2].size() <= 512 &&
+            (requested_round == "same-ammo" ||
+             (explicit_barrel && silverfish::content_paths::item_class(requested_round, 512))) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             const auto observed = host::observe_ordinary(world, std::nullopt);
@@ -5129,16 +5180,17 @@ namespace
                             entry.save.Get() == save && entry.operation == operation;
                     });
                     if (prior != resident_reload_receipts.end())
-                        result = prior->guid == guid && prior->underbarrel == underbarrel ? prior->result
+                        result = prior->guid == guid && prior->underbarrel == underbarrel &&
+                            prior->requested_round == requested_round ? prior->result
                             : items::DetachedReload{false, "native_guest_weapon_operation_conflict"};
                     else
                     {
-                        result = items::reload_detached(member->pawn, save, guid, underbarrel);
+                        result = items::reload_detached(member->pawn, save, guid, underbarrel, requested_round);
                         if (result.accepted || result.status.starts_with("mutation_unverified_"))
                         {
                             if (resident_reload_receipts.size() >= 64) resident_reload_receipts.pop_front();
                             resident_reload_receipts.push_back({world, member->pawn, save, std::string{operation},
-                                std::string{guid}, underbarrel, result});
+                                std::string{guid}, std::string{requested_round}, underbarrel, result});
                         }
                         if (result.accepted)
                         {
@@ -6311,6 +6363,7 @@ namespace
     }
 
 #include "resident_wipe_bridge.cpp.inc"
+#include "resident_bag_bridge.cpp.inc"
 
     void dispatch_resident_wallet(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
@@ -6553,7 +6606,8 @@ namespace
             ticket = active_ticket;
             native_owner = native_resident_owner;
             if (action == NativeCommand::inventory_apply || action == NativeCommand::resident_shop_view ||
-                action == NativeCommand::resident_barter_view || action == NativeCommand::resident_reputation_project)
+                action == NativeCommand::resident_barter_view || action == NativeCommand::resident_reputation_project ||
+                action == NativeCommand::resident_bag_frame || action == NativeCommand::resident_bag_apply)
                 typed_body = typed_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
@@ -6638,13 +6692,19 @@ namespace
             dispatch_resident_equipment(ticket, fields, *snapshot, engine);
         else if (resident_loot_command(action))
         {
-            if (action == NativeCommand::resident_placed_claim || action == NativeCommand::resident_placed_view)
+            if (action == NativeCommand::resident_bag_frame || action == NativeCommand::resident_bag_claim ||
+                action == NativeCommand::resident_bag_read || action == NativeCommand::resident_bag_apply ||
+                action == NativeCommand::resident_bag_receipt)
+                dispatch_resident_bag(ticket, action, fields, engine, native_owner == ResidentOwner::host, typed_body);
+            else if (action == NativeCommand::resident_placed_claim || action == NativeCommand::resident_placed_view)
                 dispatch_placed_pickup(ticket, action, fields, engine);
             else if (action == NativeCommand::resident_world_loot_frame || action == NativeCommand::resident_world_loot_claim ||
                 action == NativeCommand::resident_world_loot_retire || action == NativeCommand::resident_world_drop_release)
                 dispatch_resident_world_loot(ticket, action, fields, *snapshot, engine, native_owner == ResidentOwner::host);
             else if (action == NativeCommand::resident_transport_stock)
                 dispatch_resident_transport_stock(ticket, fields, *snapshot, engine);
+            else if (action == NativeCommand::resident_rest_travel)
+                dispatch_resident_rest_travel(ticket, fields, *snapshot, engine);
             else if (action == NativeCommand::resident_drop_escrow)
                 dispatch_resident_drop_escrow(ticket, fields, *snapshot, engine);
             else dispatch_resident_crate(ticket, action, fields, *snapshot, engine);
@@ -7386,14 +7446,17 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     };
     const bool barter_ticket = has_verb(barter::paint_action) || has_verb(barter::settle_action);
     const bool reputation_ticket = has_verb(reputation_project_action);
+    const bool bag_frame_ticket = has_verb(bag_frame_action);
+    const bool bag_apply_ticket = has_verb(bag_apply_action);
+    const bool bag_ticket = bag_frame_ticket || bag_apply_ticket;
     std::shared_ptr<const std::string> typed_body;
     std::string large_catalog;
-    if (inventory_ticket || barter_ticket || reputation_ticket)
+    if (inventory_ticket || barter_ticket || reputation_ticket || bag_ticket)
     {
         namespace items = silverfish::native_guest_item;
         const auto body = request.substr(header.size());
         const auto limit = reputation_ticket ? reputation_body_limit :
-            barter_ticket ? 512 * 1024 : items::inventory_bootstrap_max_bytes;
+            barter_ticket ? 512 * 1024 : bag_frame_ticket ? 20 * 1024 : items::inventory_bootstrap_max_bytes;
         if (line_end == request.npos || body.empty() || body.back() != '\n' || body.size() > limit) return 0;
         try { typed_body = std::make_shared<const std::string>(body); }
         catch (const std::exception&) { return 0; }
@@ -7410,7 +7473,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_title_attached && !title_command(native_title_action)) return 0;
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
     const auto native_action = native_title_attached ? native_title_action :
-        classify_native_command(inventory_ticket || barter_ticket || reputation_ticket || (resident_guest && shop_ticket) ? header : request,
+        classify_native_command(inventory_ticket || barter_ticket || reputation_ticket || bag_ticket ||
+            (resident_guest && shop_ticket) ? header : request,
             native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
     if (clock_fixture && !silverfish::native_guest_clock::ordinary_fixture_enabled()) return 0;
@@ -7462,7 +7526,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool inventory_apply = native_action == NativeCommand::inventory_apply;
     const bool inventory_capture = native_action == NativeCommand::inventory_capture;
     const bool resident_loot = resident_loot_command(native_action);
-    if (inventory_ticket != inventory_apply) return 0;
+    if (inventory_ticket != inventory_apply || bag_frame_ticket != (native_action == NativeCommand::resident_bag_frame) ||
+        bag_apply_ticket != (native_action == NativeCommand::resident_bag_apply)) return 0;
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot
                           && !power_project && !power_release && !resident_weather && !resident_quest && !resident_shop_view &&
@@ -7476,13 +7541,14 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
-        const bool header_only = inventory_apply || barter_ticket || reputation_ticket || (resident_shop_view && shop_ticket);
+        const bool header_only = inventory_apply || barter_ticket || reputation_ticket || bag_ticket ||
+            (resident_shop_view && shop_ticket);
         const auto parsed = parse_native_command(header_only ? header : request,
             native_field_limit(native_action));
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
             (resident_health && parsed->count < 9) ||
             (reload_fixture && parsed->count != 3) ||
-            (reload_project && parsed->count != 17) ||
+            (reload_project && parsed->count != 17 && parsed->count != 21) ||
             (door_project && parsed->count < 5) || (door_dispatch && parsed->count != 6) ||
             (resident_select && parsed->count != 6) ||
             (resident_reload && parsed->count != 7 && parsed->count != 8) ||
@@ -7509,7 +7575,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             ((resident_ammo_host || resident_ammo_guest) && parsed->count != 9) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
-    if (inventory_apply || barter_ticket || reputation_ticket || (resident_shop_view && shop_ticket))
+    if (inventory_apply || barter_ticket || reputation_ticket || bag_ticket || (resident_shop_view && shop_ticket))
     {
         if (resident_shop_view && shop_ticket)
         {

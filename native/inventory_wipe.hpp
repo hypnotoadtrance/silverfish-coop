@@ -1,5 +1,9 @@
 #pragma once
 
+#include "loot_escrow.hpp"
+
+#include <functional>
+
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -12,11 +16,27 @@ namespace RC::LuaMadeSimple
     class Lua;
 }
 
-namespace RC::Unreal { class UWorld; }
+namespace RC::Unreal { class UWorld; class UObject; }
 namespace silverfish::native_resident_party_view { struct Target; }
 
 namespace silverfish::inventory_wipe
 {
+    struct BagRecovery
+    {
+        std::string_view status;
+        int count{};
+        bool accepted{};
+    };
+
+    // Exact stock rows are appended atomically. The borrowed owner predicate
+    // verifies the live visit before mutation and after the stock copy.
+    BagRecovery recover_stock_bag(RC::Unreal::UObject* pool, RC::Unreal::UObject* save, int expected_count,
+                                  const std::function<bool()>& owner_current);
+    BagRecovery apply_stock_bag(std::span<const loot_escrow::StockRow> rows, RC::Unreal::UObject* save,
+                                const std::function<bool()>& owner_current);
+    std::string_view read_stock_bag_rows(RC::Unreal::UObject* pool, int offset, int count,
+                                        std::vector<loot_escrow::StockRow>& rows);
+
     void install_screen_hooks();
     void uninstall_screen_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);

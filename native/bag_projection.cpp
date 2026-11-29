@@ -1,5 +1,8 @@
 #include "bag_projection.hpp"
 
+#include "guest_join.hpp"
+#include "host_resume.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,6 +23,7 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
@@ -51,6 +56,8 @@ namespace
         U::FWeakObjectPtr pawn, world, controller, driver, type;
         std::string epoch;
         bool host{};
+        U::FWeakObjectPtr save;
+        std::string session, visit, map, campaign;
     } scope;
 
     struct Bag
@@ -58,6 +65,7 @@ namespace
         std::string id;
         U::FWeakObjectPtr actor, box;
         std::array<double, 3> source{};
+        double visual_z{};
         bool active{}, begin_veto{}, ready{};
     };
 
@@ -176,9 +184,24 @@ namespace
         if (!live(player) || !local || !player->IsA(local) || object(player, STR("PlayerController")) != controller ||
             !live(instance) || instance->GetClassPrivate() != find<U::UClass>(instance_path) || !server_prop) return false;
         auto* server = read(server_prop, driver);
-        if (state.host) return !server && role(controller) == 3;
-        auto* connection = find<U::UClass>(STR("/Script/Engine.NetConnection"));
-        return live(server) && connection && server->IsA(connection) && object(server, STR("Driver")) == driver;
+        if (state.host)
+        {
+            if (server || role(controller) != 3) return false;
+        }
+        else
+        {
+            auto* connection = find<U::UClass>(STR("/Script/Engine.NetConnection"));
+            if (!live(server) || !connection || !server->IsA(connection) || object(server, STR("Driver")) != driver)
+                return false;
+        }
+        if (state.campaign.empty()) return true; // The file-worker binding keeps its existing validation.
+        auto* save = state.save.Get();
+        if (!live(save) || object(pawn, STR("Save")) != save || object(instance, STR("SaveSlot_Ref")) != save) return false;
+        if (state.host)
+            return silverfish::native_host_resume::ordinary_active() &&
+                silverfish::native_save_scope::selected_id() == state.campaign;
+        return silverfish::native_guest_join::ordinary_visit_matches(static_cast<U::UWorld*>(world), state.session,
+            state.visit, state.map, state.campaign);
     }
 
     bool mutable_actor(U::UObject* actor)
@@ -355,6 +378,61 @@ namespace
         }
     };
 
+    double stock_bag_ground(U::UObject* pawn, const std::array<double, 3>& source)
+    {
+        using Vector = std::array<double, 3>;
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        auto* trace = find<U::UFunction>(STR("/Script/Engine.KismetSystemLibrary:LineTraceSingle"));
+        if (!library || !trace || trace->GetOuterPrivate() != library->GetClassPrivate() ||
+            !trace->HasAnyFunctionFlags(U::FUNC_Native) || trace->GetNumParms() != 13 || trace->GetParmsSize() > 512)
+            return source[2];
+        auto* context = parameter<U::FObjectProperty>(trace, STR("WorldContextObject"), 0, sizeof(void*));
+        auto* top = parameter<U::FStructProperty>(trace, STR("Start"), 8, sizeof(Vector));
+        auto* bottom = parameter<U::FStructProperty>(trace, STR("End"), 0x20, sizeof(Vector));
+        auto* channel = parameter<U::FByteProperty>(trace, STR("TraceChannel"), 0x38, 1);
+        auto* ignore = field<U::FArrayProperty>(trace, STR("ActorsToIgnore"));
+        auto* hit = field<U::FStructProperty>(trace, STR("OutHit"));
+        auto* ignore_self = field<U::FBoolProperty>(trace, STR("bIgnoreSelf"));
+        auto* found = U::CastField<U::FBoolProperty>(trace->GetReturnProperty());
+        auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+        auto* hit_type = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
+        auto* point = field<U::FStructProperty>(hit_type, STR("ImpactPoint"));
+        auto* normal = field<U::FStructProperty>(hit_type, STR("ImpactNormal"));
+        if (!context || !top || !bottom || !vector || top->GetStruct().Get() != vector ||
+            bottom->GetStruct().Get() != vector || !channel || !ignore || !hit || !hit_type ||
+            hit->GetStruct().Get() != hit_type || !ignore_self || !found || !point || !normal ||
+            point->GetSize() != sizeof(Vector) || normal->GetSize() != sizeof(Vector)) return source[2];
+        struct Parameters
+        {
+            alignas(16) std::array<std::byte, 512> buffer{};
+            U::FArrayProperty* ignore;
+            U::FStructProperty* hit;
+            ~Parameters()
+            {
+                hit->DestroyValue_InContainer(buffer.data());
+                ignore->DestroyValue_InContainer(buffer.data());
+            }
+        } args{{}, ignore, hit};
+
+        auto* data = args.buffer.data();
+        ignore->InitializeValue_InContainer(data);
+        hit->InitializeValue_InContainer(data);
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), pawn);
+        const Vector above{source[0], source[1], source[2] + 15.}, below{source[0], source[1], source[2] - 145.};
+        std::memcpy(top->ContainerPtrToValuePtr<void>(data), above.data(), sizeof(Vector));
+        std::memcpy(bottom->ContainerPtrToValuePtr<void>(data), below.data(), sizeof(Vector));
+        channel->SetPropertyValueInContainer(data, 0); // The stock bag's simple floor trace.
+        ignore_self->SetPropertyValueInContainer(data, true);
+        library->ProcessEvent(trace, data);
+        if (!found->GetPropertyValueInContainer(data)) return source[2];
+        const auto* trace_result = hit->ContainerPtrToValuePtr<void>(data);
+        Vector location{}, facing{};
+        std::memcpy(location.data(), point->ContainerPtrToValuePtr<void>(trace_result), sizeof(Vector));
+        std::memcpy(facing.data(), normal->ContainerPtrToValuePtr<void>(trace_result), sizeof(Vector));
+        return std::isfinite(location[2]) && location[2] < above[2] - 1. && location[2] >= below[2] &&
+            std::isfinite(facing[2]) && facing[2] >= .65 ? location[2] + 3. : source[2];
+    }
+
     const char* spawn_bag(std::string_view id, const std::array<double, 3>& source, double visual_z)
     {
         auto* type = U::Cast<U::UClass>(scope.type.Get());
@@ -362,7 +440,8 @@ namespace
         if (!type || !local_scope(scope)) return "projection_scope_unavailable";
         prune();
         if (const auto* existing = bag_by_id(id))
-            return existing->ready && existing->source == source ? "projected" : "projection_conflict";
+            return existing->ready && existing->source == source && existing->visual_z == visual_z
+                ? "projected" : "projection_conflict";
         if (bags.size() >= maximum_bags) return "projection_capacity";
         auto* defaults = type->GetClassDefaultObject().Get();
         auto* begin_play = find<U::UFunction>(begin_play_path);
@@ -373,13 +452,14 @@ namespace
         DeferredArgs deferred;
         deferred.world = world;
         deferred.type = type;
-        deferred.transform = U::FTransform{U::FQuat(0, 0, 0, 1), U::FVector(source[0], source[1], visual_z), U::FVector(1, 1, 1)};
+        const auto height = scope.campaign.empty() ? visual_z : stock_bag_ground(scope.pawn.Get(), source);
+        deferred.transform = U::FTransform{U::FQuat(0, 0, 0, 1), U::FVector(source[0], source[1], height), U::FVector(1, 1, 1)};
         spawn.statics->ProcessEvent(spawn.begin, &deferred);
         auto* actor = deferred.result;
         if (!mutable_actor(actor) || actor->GetClassPrivate() != type || actor->GetWorld() != world)
             return "projection_spawn_unavailable";
 
-        bags.push_back({std::string{id}, actor, {}, source, true, false, false});
+        bags.push_back({std::string{id}, actor, {}, source, visual_z, true, false, false});
         auto& bag = bags.back();
         auto* fall = field<U::FBoolProperty>(actor, STR("Fall"));
         if (fall && inert(actor))
@@ -416,6 +496,20 @@ namespace
         return 2;
     }
 
+    std::string_view bind_scope(Scope next)
+    {
+        if (!local_scope(next)) return "projection_scope_unavailable";
+        if (!next.type.Get()) return "projection_stock_class_unavailable";
+        if (scope.world.Get() == next.world.Get() && scope.pawn.Get() == next.pawn.Get() &&
+            scope.controller.Get() == next.controller.Get() && scope.driver.Get() == next.driver.Get() &&
+            scope.type.Get() == next.type.Get() && scope.save.Get() == next.save.Get() &&
+            scope.host == next.host && scope.epoch == next.epoch && scope.session == next.session &&
+            scope.visit == next.visit && scope.map == next.map && scope.campaign == next.campaign) return {};
+        clear();
+        scope = std::move(next);
+        return {};
+    }
+
     int set_scope(const Lua& lua)
     {
         if (!ready() || lua.get_stack_size() != 4 || !lua.is_string(1) || !lua.is_string(2) ||
@@ -430,14 +524,17 @@ namespace
         auto* world = find<U::UWorld>(RC::to_wstring(world_path_arg).c_str());
         auto* pawn = find<U::AActor>(RC::to_wstring(pawn_path_arg).c_str());
         auto* type = find<U::UClass>(bag_path);
-        if (scope.world.Get() == world && scope.pawn.Get() == pawn && scope.epoch == epoch && scope.host == host &&
-            scope.type.Get() == type && local_scope(scope)) return result(lua, true, "projection_scope_bound");
-        clear();
-        Scope next{pawn, world, object(pawn, STR("Controller")), object(world, STR("NetDriver")), type, epoch, host};
-        if (!local_scope(next)) return result(lua, false, "projection_scope_unavailable");
-        if (!type) return result(lua, false, "projection_stock_class_unavailable");
-        scope = next;
-        return result(lua, true, "projection_scope_bound");
+        const auto reason = bind_scope({pawn, world, object(pawn, STR("Controller")),
+            object(world, STR("NetDriver")), type, epoch, host});
+        if (!reason.empty()) clear();
+        return result(lua, reason.empty(), reason.empty() ? std::string_view{"projection_scope_bound"} : reason);
+    }
+
+    bool valid_position(const std::array<double, 3>& source, double visual_z)
+    {
+        const auto coordinate = [](double axis) { return std::isfinite(axis) && std::abs(axis) <= 1e8; };
+        return std::ranges::all_of(source, coordinate) && coordinate(visual_z) &&
+            std::abs(visual_z - source[2]) <= 150.;
     }
 
     int show(const Lua& lua)
@@ -451,8 +548,8 @@ namespace
             if (!lua.is_number()) return result(lua, false, "projection_position_arguments");
             position[i] = lua.get_number();
         }
-        if (!id_valid(id) || !std::ranges::all_of(position, [](double x) { return std::isfinite(x) && std::abs(x) <= 1e8; }) ||
-            std::abs(position[3] - position[2]) > 150.0) return result(lua, false, "projection_position_arguments");
+        if (!id_valid(id) || !valid_position({position[0], position[1], position[2]}, position[3]))
+            return result(lua, false, "projection_position_arguments");
         const std::string_view status = spawn_bag(id, {position[0], position[1], position[2]}, position[3]);
         return result(lua, status == "projected", status);
     }
@@ -523,6 +620,14 @@ namespace
         return result(lua, proved, proved ? "projection_stock_event_vetoed" : "projection_fixture_unverified");
     }
 
+    bool resident_scope_matches(const silverfish::native_bag_projection::ResidentSeat& seat)
+    {
+        return ready() && local_scope(scope) && !scope.campaign.empty() && scope.world.Get() == seat.world &&
+            scope.pawn.Get() == seat.pawn && scope.save.Get() == seat.save && scope.host == seat.host &&
+            scope.session == seat.session && scope.visit == seat.visit && scope.map == seat.map &&
+            scope.campaign == seat.scope;
+    }
+
     int reset(const Lua&)
     {
         if (U::IsInGameThreadRaw()) clear();
@@ -532,6 +637,78 @@ namespace
 
 namespace silverfish::native_bag_projection
 {
+    std::string_view apply_resident_bags(const ResidentSeat& seat, std::string_view epoch,
+                                         std::span<const ResidentBag> rows)
+    {
+        if (!ready() || !live(seat.pawn) || !live(seat.world) || !live(seat.save) || !id_valid(epoch) ||
+            !id_valid(seat.scope) || !id_valid(seat.session) || !id_valid(seat.visit) ||
+            session_observation::world_package(seat.world) != seat.map || rows.size() > maximum_bags)
+            return "projection_scope_arguments";
+        for (std::size_t index = 0; index < rows.size(); ++index)
+        {
+            const auto& row = rows[index];
+            if (!id_valid(row.id) || !valid_position(row.source, row.visual_z) ||
+                std::ranges::find(rows.first(index), row.id, &ResidentBag::id) != rows.first(index).end())
+                return "projection_position_arguments";
+        }
+
+        auto* type = find<U::UClass>(bag_path);
+        if (!type && rows.empty()) return {};
+        Scope next{seat.pawn, seat.world, object(seat.pawn, STR("Controller")),
+            object(seat.world, STR("NetDriver")), type, std::string{epoch}, seat.host, seat.save,
+            std::string{seat.session}, std::string{seat.visit}, std::string{seat.map}, std::string{seat.scope}};
+        if (!type)
+        {
+            if (!local_scope(next)) return "projection_scope_unavailable";
+            static Clock::time_point next_load{};
+            const auto now = Clock::now();
+            if (now >= next_load && U::UnrealInitializer::ShouldUseHashTables())
+            {
+                next_load = now + std::chrono::seconds{2};
+                U::FSoftObjectPath asset{U::FString{bag_path}};
+                (void)asset.TryLoad();
+                next.type = find<U::UClass>(bag_path);
+            }
+        }
+        if (const auto error = bind_scope(std::move(next)); !error.empty()) return error;
+        for (auto& bag : bags)
+        {
+            if (!bag.active) continue;
+            auto row = std::ranges::find(rows, bag.id, &ResidentBag::id);
+            if (row == rows.end() || row->source != bag.source || row->visual_z != bag.visual_z) retire(bag);
+        }
+        prune();
+        for (const auto& row : rows)
+        {
+            const std::string_view status = spawn_bag(row.id, row.source, row.visual_z);
+            if (status != "projected") return status;
+        }
+        return {};
+    }
+
+    std::optional<ResidentPress> peek_resident_press(const ResidentSeat& seat)
+    {
+        if (!resident_scope_matches(seat) || intent.fixture || !intent.sequence ||
+            intent.expires <= Clock::now() || !bag_by_id(intent.id)) return {};
+        return ResidentPress{intent.id, static_cast<std::uint64_t>(intent.sequence)};
+    }
+
+    bool consume_resident_press(const ResidentSeat& seat, std::uint64_t requested)
+    {
+        const auto pending = peek_resident_press(seat);
+        if (!pending || requested != pending->sequence) return false;
+        intent = {};
+        return true;
+    }
+
+    bool retire_resident_bag(const ResidentSeat& seat, std::string_view epoch, std::string_view id)
+    {
+        if (!resident_scope_matches(seat) || scope.epoch != epoch || !id_valid(id)) return false;
+        if (auto* bag = bag_by_id(id)) retire(*bag);
+        prune();
+        return true;
+    }
+
     void install_hooks()
     {
         if (!env("SILVERFISH_COOP_NATIVE_ZONE") || installed.load(std::memory_order_acquire)) return;

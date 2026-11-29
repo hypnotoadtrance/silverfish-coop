@@ -92,7 +92,8 @@ async def flush_pending_escrows(host, bridge, state):
     from . import (native_enemy_loot, native_guest_drop_record, native_meet_broker, native_mosby_tape,
                    native_prototype_drill, native_stock_enemy_drops, native_subway_valve, native_wire_quest)
 
-    ledgers = STATE_KEY, native_stock_enemy_drops.STATE, native_enemy_loot.STATE_KEY, native_guest_drop_record.STATE
+    ledgers = (STATE_KEY, native_stock_enemy_drops.STATE, native_enemy_loot.STATE_KEY,
+               native_guest_drop_record.STATE, "native_backpacks")
     pending = {(ledger, identity): roll["escrow"]
                for ledger in ledgers
                for identity, roll in state.get(ledger, {}).items()

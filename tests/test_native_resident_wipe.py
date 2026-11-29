@@ -51,6 +51,28 @@ class WipeDraftTests(unittest.TestCase):
         self.draft.prepare(NEAR, (GUEST_ITEM,))
         self.assertTrue(self.draft.can_commit)
 
+    def test_bag_keeps_verified_source_generation_between_checkpoints(self):
+        draft = self.draft
+        draft.rules = wipe.Rules(2, True, False)
+        draft.confirm("host", OPERATION, ())
+        draft.confirm(NEAR, OPERATION, (GUEST_ITEM,))
+        identifier = draft.bag_id("host")
+        plan = wipe.PreparedPartition((LOCKED,), (HOST_ITEM,), (), (identifier, (1, 2, 3)))
+        draft.record_partition("host", plan)
+        draft.record_partition(NEAR, wipe.PreparedPartition((GUEST_ITEM,), (), ()))
+        source, destination = {}, {}
+        draft.publish_bags(source)
+        escrow = source["native_backpacks"][identifier]["escrow"]
+        self.assertEqual(escrow, {"slot": f"SFCoop_{identifier}", "map": AREA, "pending": True})
+        frame = {"slot": escrow["slot"], "map": AREA, "sha256": "a" * 64, "size": 100}
+        source["native_backpacks"][identifier]["escrow"] = frame
+        draft.publish_bags(destination)
+        self.assertEqual(destination["native_backpacks"][identifier]["escrow"], frame)
+        self.assertEqual(destination["native_backpacks"][identifier]["owner_id"], "host")
+        self.assertEqual(destination["native_backpacks"][identifier]["count"], 1)
+        with self.assertRaisesRegex(party.RuleError, "partition_mismatch"):
+            draft.record_partition("host", wipe.PreparedPartition((LOCKED,), (), (HOST_ITEM,)))
+
     def test_preserve_layout_still_requires_each_continue(self):
         self.draft.rules = wipe.Rules(None, False, False)
         self.assertRaisesRegex(party.RuleError, "selection_refused",
@@ -63,6 +85,26 @@ class WipeDraftTests(unittest.TestCase):
 
 
 class HostWipeTests(unittest.IsolatedAsyncioTestCase):
+    def test_cross_map_arrival_verifies_the_single_stock_retention_debit(self):
+        worker = wipe.HostWipe()
+        worker.draft = SimpleNamespace(identifier=IDENTIFIER)
+        for keeps, extra, expected in ((2, True, "1"), (0, True, "0"), (2, False, "2")):
+            with self.subTest(keeps=keeps, extraction=extra):
+                rules = wipe.Rules(keeps if extra else None, False, True)
+                route = wipe.TravelRoute(DESTINATION, ANCHOR[3], False, extra, keeps, rules)
+                travel = wipe.WipeTravel(route, DESTINATION_VISIT)
+                anchor = [*ANCHOR[:10], str(int(extra)), "0", "1", str(keeps)]
+                observed = {"map": DESTINATION, wipe.STOCK_ARRIVAL: {
+                    "id": IDENTIFIER, "map": DESTINATION, "anchor": anchor,
+                }}
+                if expected != str(keeps):
+                    with self.assertRaisesRegex(RuntimeError, "saved stock rest arrival"):
+                        worker.confirm_arrival(observed, travel)
+                anchor[-1] = expected
+                worker.confirm_arrival(observed, travel)
+                self.assertEqual(travel.anchor, anchor)
+                self.assertEqual(route.slots, keeps)
+
     async def test_resident_host_advances_wipe_after_requests_before_publication(self):
         for capable, has_draft, unsafe, advances in (
             (True, False, False, True),
@@ -82,7 +124,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
                     resident_quest_rewards=SimpleNamespace(settle=AsyncMock()), resident_wipe=worker,
                     resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
-                    resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
+                    party={}, resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
                     service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
                     publish_host_status=Mock(), native_request_ready=object(),
@@ -135,6 +177,8 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 return {(HOST_ITEM if owner == "host" else GUEST_ITEM): "selectable"}
             if verb == "poll":
                 return selected
+            if verb == "prepare":
+                return wipe.PreparedPartition((HOST_ITEM if owner == "host" else GUEST_ITEM,), (), ())
             if verb == "recover":
                 return ANCHOR, POSITIONS
             return True
@@ -203,7 +247,8 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         draft.prepare("host", (HOST_ITEM,))
         draft.prepare(NEAR, (GUEST_ITEM,))
         worker.shown = True
-        worker.host_plans.update(members)
+        draft.record_partition("host", wipe.PreparedPartition((HOST_ITEM,), (), ()))
+        draft.record_partition(NEAR, wipe.PreparedPartition((GUEST_ITEM,), (), ()))
         bridge = SimpleNamespace(command=AsyncMock(return_value={"host": 100, NEAR: 100}))
         transport = object()
         await worker.advance(host, bridge, transport)
@@ -227,16 +272,36 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_a_guest_partition_that_disagrees_with_the_retained_bag(self):
+        plan = wipe.PreparedPartition((HOST_ITEM,), (GUEST_ITEM,), ())
+        frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
+                 "limit": 1, "confirmed": [HOST_ITEM], "awaiting": 0, "drop": True, "lose": False,
+                 "partition": plan.digest}
+        bridge = SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock(side_effect=[
+            {}, True, wipe.PreparedPartition((HOST_ITEM,), (), (GUEST_ITEM,)),
+        ]))
+        client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, LOCAL_GUEST_PAWN),
+                                 last_game={"save_scope": SAVE}, gameplay={wipe.FRAME: frame},
+                                 gameplay_seen=wipe.time.monotonic(), invite={"character_id": NEAR},
+                                 bridge=bridge, gameplay_action=AsyncMock(), control=Mock())
+        worker = wipe.GuestWipe()
+        await worker.sync(client)
+        self.assertFalse(worker.prepared)
+        client.gameplay_action.assert_not_awaited()
+        self.assertEqual(worker.last_error, "native_wipe_guest_partition_mismatch")
+
     async def test_applies_recovery_after_local_plan_and_retries_failed_report(self):
         frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
                  "limit": 1, "confirmed": [GUEST_ITEM], "awaiting": 0, "drop": False, "lose": False}
+        plan = wipe.PreparedPartition((GUEST_ITEM,), (), ())
+        frame["partition"] = plan.digest
         commands = []
 
         async def command(action, session, epoch, area, save, pawn, identifier, verb, argument, **kwargs):
             self.assertEqual((action, session, epoch, area, save, pawn, identifier),
                              (wipe.GUEST, SESSION, EPOCH, AREA, SAVE, LOCAL_GUEST_PAWN, IDENTIFIER))
             commands.append(verb)
-            return True
+            return plan if verb == "prepare" else True
 
         async def relay(action, operation, target):
             if action == wipe.ARRIVED and commands.count("failed") == 0:
@@ -272,6 +337,8 @@ class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
         frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
                  "limit": 1, "confirmed": [GUEST_ITEM], "awaiting": 0, "drop": False, "lose": False,
                  "departure": [DESTINATION_VISIT, route.wire()]}
+        plan = wipe.PreparedPartition((GUEST_ITEM,), (), ())
+        frame["partition"] = plan.digest
         verbs = []
 
         async def command(action, session, epoch, area, save, pawn, identifier, verb, argument, **kwargs):
@@ -280,7 +347,7 @@ class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
             verbs.append(verb)
             if verb == "depart":
                 return {NEAR: 100}
-            return True
+            return plan if verb == "prepare" else True
 
         async def relay(action, operation, target):
             return {"wipe_id": IDENTIFIER, "action": action}
@@ -315,6 +382,18 @@ class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WipeReceiptTests(unittest.TestCase):
+    def test_host_bag_requires_the_prepared_generation(self):
+        slot = f"SFCoop_{IDENTIFIER}"
+        request = (OPERATION, wipe.HOST, AREA, SAVE, HOST_VISIT, "host", HOST_PAWN, IDENTIFIER, "prepare",
+                   f"1|1|0|{HOST_ITEM}|{slot}")
+        header = "\t".join((wipe.REPLY, "1", OPERATION, wipe.HOST, IDENTIFIER, "prepare", "planned", "-"))
+        rows = (f"kept\t{HOST_ITEM}", f"dropped\t{GUEST_ITEM}", f"bag\t{IDENTIFIER}\t1\t2\t3")
+        proof = wipe.parse_reply("\n".join((header, *rows, "")), request)
+        self.assertEqual(proof, wipe.PreparedPartition((HOST_ITEM,), (GUEST_ITEM,), (), (IDENTIFIER, (1, 2, 3))))
+        for broken in (rows[:2], (*rows[:2], f"bag\t{SAVE}\t1\t2\t3"), (*rows, rows[0])):
+            with self.assertRaises(RuntimeError):
+                wipe.parse_reply("\n".join((header, *broken, "")), request)
+
     def test_host_receipt_only_accepts_exact_id_and_unique_owners(self):
         req = (OPERATION, wipe.HOST, AREA, SAVE, HOST_VISIT, "host", HOST_PAWN, IDENTIFIER, "recover", "-")
         header = "\t".join((wipe.REPLY, "1", OPERATION, wipe.HOST, IDENTIFIER, "recover", "recovered", "-"))

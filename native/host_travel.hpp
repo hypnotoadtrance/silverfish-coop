@@ -24,6 +24,14 @@ namespace silverfish::native_host_travel
         std::string actor, placement;
         std::array<double, 3> position;
     };
+    struct StockMarker
+    {
+        RC::Unreal::FWeakObjectPtr actor, anchor;
+        std::array<double, 3> position, rotation;
+        std::string name;
+        std::string_view placement;
+        bool exact_host_anchor{};
+    };
 
     class Prepared
     {
@@ -62,6 +70,12 @@ namespace silverfish::native_host_travel
     bool request(const Prepared& prepared);
     std::optional<Arrival> place_overlap_arrival(const session_observation::HostRoster& roster,
         std::string_view tag, bool allow_stock_spawn, std::string_view& diagnostic);
+    // The caller authenticates the committed roster and canonical save.
+    // Inspect qualifies the same live roster and exact stock marker without moving anyone.
+    std::optional<Arrival> warp_entrance_party(const session_observation::HostRoster& roster, std::string_view tag,
+        bool inspect_only, std::string_view& diagnostic);
+    std::optional<Arrival> warp_stock_party(const session_observation::HostRoster&, const StockMarker&,
+        bool inspect_only, std::string_view& diagnostic);
     std::optional<Arrival> place_player_start_arrival(const session_observation::HostRoster& roster,
         std::string_view name, std::string_view& diagnostic);
     // The caller verifies its private save and ownership of the outgoing connection.

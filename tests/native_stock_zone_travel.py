@@ -9,7 +9,8 @@ import re
 import uuid
 
 from tools.silverfish import (
-    native_board_contract, native_finite_shop, native_host_save, native_inventory, native_resident_combat, native_resident_consumable,
+    native_board_contract, native_finite_shop, native_guest_weapon, native_host_save, native_inventory,
+    native_resident_combat, native_resident_consumable,
     native_stock_switch, native_storm_ambience,
     native_weather_view, runtime, steam_cloud,
 )
@@ -348,6 +349,126 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     assert units in sidearm[5] and units in stack[5], (sidearm, stack)
     assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
     runtime.write_json(shared / "b-stock-reload-proof.json", {**evidence, "verified": True, "checkpoint_unchanged": True})
+
+
+RELOAD_ROUNDS = re.compile(r"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=([0-9]+)\b")
+RELOAD_ALTERNATES = ((NINE_MM_AP, NINE_MM_BALL), (NINE_MM_BALL, NINE_MM_AP))
+
+
+def reload_switch_receipt(result, guid, selected, previous):
+    ammo, deltas, old_ammo, old_count, returned_guid, returned_row = native_guest_weapon.reload_transfer(result)
+    assert (result["guid"], result["ammo_class"], result["before"], result["after"]) == (guid, selected.item_path, 0, 8), result
+    assert (ammo, old_ammo, old_count) == (selected.item_path, previous.item_path, "8"), result
+    assert int(RELOAD_ROUNDS.search(returned_row)[1]) == 8, returned_row
+    changed = {}
+    for delta in deltas.split(";"):
+        stack, before, after = delta.split(",")
+        changed[stack] = int(before), int(after)
+    return changed, returned_guid, returned_row
+
+
+def stock_reload_rows(body):
+    rows = {}
+    for line in body.decode("utf-8").splitlines():
+        if line.startswith("item\t"):
+            _, source, _, guid, item, row = line.split("\t", 5)
+            assert guid not in rows, guid
+            rows[guid] = source, item, row
+    return rows
+
+
+async def guest_reload_row(fixture, guid):
+    raw = await fixture.action(133, guid)
+    assert raw.startswith(b"stock-reload-row\t"), raw
+    tag, actual, item, row = raw.decode("utf-8").split("\t", 3)
+    assert (tag, actual) == ("stock-reload-row", guid), raw
+    return item, row
+
+
+async def prove_guest_reload_switch(shared, fixture, client, identity):
+    initial = fingerprint(client.bridge.process.profile)
+    match = lambda row: quick_slot_match(identity, row)
+    seed = await message(shared / "b-stock-reload-switch-seed.json", match, timeout=11)
+    if reserve := seed["seed_ap"]:
+        assert await fixture.action(131, reserve) == b"stock_reload_alternate_reserve_seeded"
+    guid = seed["weapon_guid"]
+    for step, (selected, previous) in enumerate(RELOAD_ALTERNATES):
+        last_sequence = client.last_reload_intent
+        stock = await fixture.action(132, f"{guid}|{selected.item_path}")
+        assert stock.decode("ascii").split("\t") == ["stock-reload-ammo-choice", guid, selected.item_path, "8"], stock
+        receipt = await wait_for(lambda: next((row for row in worker_events(client.control)
+            if row.get("event") in {"native_guest_reload_input", "native_guest_reload_input_rejected"}
+            and row.get("sequence", 0) > last_sequence), None), "native held-R settlement", timeout=10)
+        assert (receipt["event"], receipt["input_source"]) == ("native_guest_reload_input", "memory_input"), receipt
+        result, view = receipt["native_guest_weapon"], receipt["native_guest_reload_projection"]
+        changed, returned, row = reload_switch_receipt(result, guid, selected, previous)
+        assert (view["guid"], view["rounds"], view["reserve"]) == (guid, 8, result["reserve_after"]), view
+        assert await guest_reload_row(fixture, returned) == (previous.item_path, row), returned
+        item, weapon = await guest_reload_row(fixture, guid)
+        assert item.encode("ascii") == QUICK_SLOT_PISTOL and selected.row in weapon and int(RELOAD_ROUNDS.search(weapon)[1]) == 8
+        for stack, (_, after) in changed.items():
+            if after:
+                item, reserve_row = await guest_reload_row(fixture, stack)
+                assert item == selected.item_path and int(RELOAD_ROUNDS.search(reserve_row)[1]) == after, reserve_row
+            else:
+                assert await fixture.action(133, stack) == b"stock_reload_fixture_row_missing"
+        assert fingerprint(client.bridge.process.profile) == initial
+        runtime.write_json(shared / f"a-stock-reload-switch-{step}.json",
+                           {**identity, "result": result, "projection": view, "guest_save_unchanged": True})
+        await message(shared / f"b-stock-reload-switch-{step}.json", match, timeout=12)
+
+
+async def prove_host_reload_switch(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    initial = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+    match = lambda row: quick_slot_match(identity, row)
+    checked = await message(shared / "b-stock-reload-proof.json", match, timeout=5)
+    guid = checked["result"]["guid"]
+
+    async def capture():
+        return stock_reload_rows(await engine.bridge.capture_guest_inventory(*scope))
+
+    before = await capture()
+    ap = next((guid for guid, row in before.items() if row[:2] == ("backpack", NINE_MM_AP.item_path)), None)
+    if not ap:
+        ap = uuid.uuid4().hex.upper()
+        assert await fixture.action(131, quick_slot_arguments(host, character, pawn, ap)) == b"stock_reload_alternate_reserve_seeded"
+        seed = ap
+        before = await capture()
+    else:
+        seed = None
+    source, item, reserve = before[ap]
+    assert (source, item) == ("backpack", NINE_MM_AP.item_path) and int(RELOAD_ROUNDS.search(reserve)[1]) >= 8, reserve
+    runtime.write_json(shared / "b-stock-reload-switch-seed.json", {**identity, "weapon_guid": guid, "seed_ap": seed})
+
+    proofs = []
+    for step, (selected, previous) in enumerate(RELOAD_ALTERNATES):
+        guest = await message(shared / f"a-stock-reload-switch-{step}.json", match, timeout=17)
+        assert guest["guest_save_unchanged"] is True
+        changed, returned, row = reload_switch_receipt(guest["result"], guid, selected, previous)
+        after = await capture()
+        assert returned not in before and after[returned] == ("backpack", previous.item_path, row), returned
+        source, item, weapon = after[guid]
+        assert (source, item.encode("ascii")) == ("equipment", QUICK_SLOT_PISTOL) and selected.row in weapon
+        assert int(RELOAD_ROUNDS.search(weapon)[1]) == 8, weapon
+        for stack, (original, remaining) in changed.items():
+            source, item, reserve = before[stack]
+            assert (source, item) == ("backpack", selected.item_path) and int(RELOAD_ROUNDS.search(reserve)[1]) == original
+            if remaining:
+                source, item, reserve = after[stack]
+                assert (source, item) == ("backpack", selected.item_path) and int(RELOAD_ROUNDS.search(reserve)[1]) == remaining
+            else:
+                assert stack not in after
+        assert after.keys() == (before.keys() | {returned}) - {stack for stack, (_, count) in changed.items() if count == 0}
+        assert all(after.get(item) == value for item, value in before.items() if item != guid and item not in changed)
+        assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+        evidence = {**guest, "returned_guid": returned, "returned_row_sha256": sha256(row.encode("utf-8")).hexdigest(),
+                    "host_save_unchanged": True, "checkpoint_unchanged": True}
+        runtime.write_json(shared / f"b-stock-reload-switch-{step}.json", evidence)
+        proofs.append(evidence)
+        before = after
+    runtime.write_json(shared / "b-stock-reload-switch-proof.json", {**identity, "verified": True, "switches": proofs})
 
 
 async def prove_guest_shot(shared, fixture, client, identity):
@@ -1960,6 +2081,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_reload(shared, fixture, client, identity),
                            name="reload", area=OBSERVATORY)
+        if (shared / "b-stock-reload-proof.json").is_file():
+            await run_optional(shared, identity, "a", prove_guest_reload_switch(shared, fixture, client, identity),
+                               name="reload-switch", area=OBSERVATORY)
         if os.environ.get(STOCK_FIRE_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_shot(shared, fixture, client, identity),
                                name="shot", area=OBSERVATORY)
@@ -2327,6 +2451,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_reload(shared, fixture, engine, host, guest,
                                                                   character, pawn, checkpoint),
                            name="reload", area=OBSERVATORY)
+        if (shared / "b-stock-reload-proof.json").is_file():
+            await run_optional(shared, guest, "b",
+                               prove_host_reload_switch(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                               name="reload-switch", area=OBSERVATORY)
         if os.environ.get(STOCK_FIRE_FLAG) == "1":
             await run_optional(shared, guest, "b", prove_host_shot(shared, engine, host, guest, character, pawn, checkpoint),
                                name="shot", area=OBSERVATORY)

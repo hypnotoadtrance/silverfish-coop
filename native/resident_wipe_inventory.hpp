@@ -45,6 +45,7 @@ namespace silverfish::native_resident_wipe_inventory
     {
         native_resident_party_view::Target target;
         std::shared_ptr<const Plan> plan;
+        RC::Unreal::UObject* admitted_bag_escrow{};
     };
 
     struct Commit
@@ -59,5 +60,7 @@ namespace silverfish::native_resident_wipe_inventory
     Capture capture(const native_resident_party_view::Target& target);
     Prepared prepare(const std::shared_ptr<const Frozen>& frozen, const Rules& rules,
                      std::span<const std::string_view> selected);
+    // The bridge must pin this exact typed bag in its owner-scoped escrow before accepting a recovery.
+    RC::Unreal::UObject* prepared_bag(const std::shared_ptr<const Plan>& plan);
     Commit commit(std::span<const OwnerCommit> owners);
 }

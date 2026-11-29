@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 import re
 
-from . import native_gold, native_red
+from . import native_blue, native_gold, native_red
 from .content_paths import named_actor
 from .native_map_preflight import valid_campaign_package
 from .travel import GOLD_NEXUS, RED_DESTINATIONS
@@ -14,7 +14,8 @@ INPUT = b"native-resident-transport-input\t"
 STOCK = "native-resident-transport-stock"
 REPLY = STOCK + "-reply"
 TRAVEL = "native-resident-host-scripted-travel"
-SUPPORTED = frozenset(("gold", "red"))
+REST_ROUTE = "native-resident-host-rest-travel"
+SUPPORTED = frozenset(("gold", "red", "blue"))
 KINDS = frozenset(("gold", "red", "blue", "green", "purple", "stardust", "fruiting-stardust", "matrix"))
 STACK_PAYLOADS = {"stardust": "stock-default-v1", "fruiting-stardust": "stock-fruiting-default-v1"}
 _TOKEN = re.compile(r"[0-9a-f]{32}")
@@ -79,23 +80,56 @@ def parse_reply(raw, request):
             "state": status, "quantity": amount, "payload": "" if payload == "-" else payload}
 
 
-async def operate(host, bridge, kind, operation, guid, *, quantity=0, payload=""):
-    before = host.last_game
+def _host_scope(host, before):
     scope = before.get("save_scope")
     area = before.get("map")
     pawn = before.get("pawns", {}).get("local", {}).get("name")
     if (not host.resident_native_host or not _token(scope) or scope != host.native_profile.id
-            or not named_actor(area, pawn, "Player_FP_C") or kind not in KINDS or not native_gold.valid_guid(guid)
+            or not named_actor(area, pawn, "Player_FP_C")
             or before.get("state") != "hosting"):
         raise RuntimeError("The resident stock transport scope is unavailable")
-    outcome = await bridge.command(STOCK, scope, area, pawn, kind, operation, guid, str(quantity), payload or "-",
-                                   timeout=4, update_status=False)
+    return scope, area, pawn
+
+
+def _observed_host(bridge, scope, area, pawn, before):
     observed = bridge.snapshot()
     if (not observed or observed.get("sequence", 0) < before.get("sequence", 0)
             or (observed.get("save_scope"), observed.get("map"), observed.get("state")) != (scope, area, "hosting")
             or observed.get("pawns", {}).get("local", {}).get("name") != pawn):
         raise RuntimeError("The resident stock transport host changed")
-    return observed, outcome
+    return observed
+
+
+async def operate(host, bridge, kind, operation, guid, *, quantity=0, payload=""):
+    before = host.last_game
+    scope, area, pawn = _host_scope(host, before)
+    if kind not in KINDS or not native_gold.valid_guid(guid):
+        raise RuntimeError("The resident stock transport item is unavailable")
+    outcome = await bridge.command(STOCK, scope, area, pawn, kind, operation, guid, str(quantity), payload or "-",
+                                   timeout=4, update_status=False)
+    return _observed_host(bridge, scope, area, pawn, before), outcome
+
+
+def parse_rest_reply(raw, request):
+    fields = raw[:-1].split("\t") if len(raw) <= 1536 and raw.endswith("\n") and "\n" not in raw[:-1] else ()
+    if (len(request) != 5 or len(fields) != 9
+            or tuple(fields[:6]) != (REST_ROUTE + "-reply", "1", request[0], *request[2:])):
+        raise RuntimeError("The stock rest receipt did not match its exact host request")
+    status, destination, bed = fields[6:]
+    if status.startswith("scripted_travel_rest_") and _STATUS.fullmatch(status) and destination == bed == "-":
+        raise RuntimeError(status)
+    source, pawn = request[3:]
+    bed = "" if bed == "-" else bed
+    if status != "ready" or not native_blue.valid_rest(source, destination, bed):
+        raise RuntimeError("The stock rest receipt did not identify a canonical saved bed")
+    return {"source": source, "pawn": pawn, "destination": destination, "bed": bed}
+
+
+async def saved_rest(host, bridge):
+    before = host.last_game
+    scope, area, pawn = _host_scope(host, before)
+    outcome = await bridge.command(REST_ROUTE, scope, area, pawn, timeout=4, update_status=False)
+    return _observed_host(bridge, scope, area, pawn, before), outcome
 
 
 @dataclass(frozen=True)
@@ -105,9 +139,15 @@ class Travel:
     source: str
     destination: str
     entrance: str
+    bed: str = ""
+
+    @property
+    def stays_in_world(self):
+        return self.source == self.destination
 
     def arguments(self, scope, generation):
-        return [scope, self.source, self.destination, self.entrance, self.kind, self.guid, generation]
+        marker = (self.bed or "-") if self.kind == "blue" else self.entrance
+        return [scope, self.source, self.destination, marker, self.kind, self.guid, generation]
 
     def verify_arrival(self, observed):
         proof = observed.get("native_authored_arrival", {})
@@ -123,19 +163,41 @@ class Travel:
             level = self.destination.rsplit("/", 1)[-1]
             if placement != "player_start" or actor != f"PlayerStart {self.destination}.{level}:PersistentLevel.{self.entrance}":
                 raise RuntimeError("The Golden Cube did not arrive at the stock Player Start")
+        elif self.kind == "blue":
+            level = self.destination.rsplit("/", 1)[-1]
+            bed = native_blue.BED_IDS[self.destination].split("-", 1)[0]
+            expected = f"SavePoint_BP_C {self.destination}.{level}:PersistentLevel.{bed}"
+            if not (placement == "arrow" and actor == expected
+                    or placement == "alternate" and named_actor(self.destination, actor, "LevelExit_Spawn_BP_C")):
+                raise RuntimeError("The Blue Cube did not arrive at its exact stock rest marker")
         elif placement not in ("arrow", "streamed-arrow") or not actor.startswith("LevelExit_Spawn_BP_C "):
             raise RuntimeError("The Red Cube did not arrive at its exact stock entrance")
 
 
-def committed_route(state, source, destination, entrance, *, gold_guid=None, random_plan=None):
+async def preflight_same_map(bridge, scope, route):
+    checked = await bridge.command(TRAVEL, *route.arguments(scope, "-"), timeout=4, update_status=False)
+    if checked.get("ack", {}).get("message") != f"stock {route.kind} cube party warp ready":
+        raise RuntimeError(f"The game did not verify the same-map {route.kind.title()} Cube route")
+
+
+async def preflight_same_map_red(bridge, scope, source, guid):
+    await preflight_same_map(bridge, scope, Travel("red", guid, source, source, native_red.ARRIVAL))
+
+
+def committed_route(state, source, destination, entrance, *, gold_guid=None, blue_plan=None, random_plan=None):
     if gold_guid:
         entry = native_gold.ledger(state)["pending"]
         if (entry and source in native_gold.SOURCES and destination == GOLD_NEXUS and entrance == native_gold.ARRIVAL
                 and entry == {"guid": gold_guid, "source": source, "destination": destination, "entrance": entrance}):
             return Travel("gold", gold_guid, source, destination, entrance)
+    if blue_plan:
+        entry = native_blue.ledger(state)["pending"]
+        if (entry and entry == blue_plan and source == entry["source"] and destination == entry["destination"]
+                and entrance == "Bed"):
+            return Travel("blue", entry["guid"], source, destination, entrance, entry["bed"])
     if random_plan and random_plan[0] == "red":
         entry = native_red.ledger(state)["pending"]
         if (entry and entry == random_plan[1] and source == entry["source"] and destination in RED_DESTINATIONS
-                and destination == entry["destination"] and entrance == native_red.ARRIVAL and source != destination):
+                and destination == entry["destination"] and entrance == native_red.ARRIVAL):
             return Travel("red", entry["guid"], source, destination, entrance)
     return None

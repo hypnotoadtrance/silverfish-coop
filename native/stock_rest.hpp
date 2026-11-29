@@ -91,7 +91,16 @@ namespace silverfish::native_stock_rest
         bool extraction{}, drop_bone_pile{}, lose_slot_per_death{};
         int keep_slots{};
         bool operator==(const RecoveryRules&) const = default;
+
+        RecoveryRules after_wipe() const
+        {
+            auto result = *this;
+            if (extraction && lose_slot_per_death && keep_slots > 0) --result.keep_slots;
+            return result;
+        }
     };
+
+    bool settle_wipe_retention(const native_resident_party_view::Target&, const RecoveryRules&, bool inspect_only = false);
 
     struct RecoveryRoute
     {
@@ -135,6 +144,15 @@ namespace silverfish::native_stock_rest
     // Read the canonical saved route before travel. No destination actors need to be loaded.
     std::optional<RecoveryRoute> inspect_recovery_route(const native_host_resume::OrdinaryObservation&,
         std::string_view* diagnostic = nullptr);
+    struct SavedRestRoute
+    {
+        std::string source, destination, bed;
+        bool operator==(const SavedRestRoute&) const = default;
+    };
+    std::optional<SavedRestRoute> inspect_saved_rest(const native_host_resume::OrdinaryObservation&,
+        std::string_view& diagnostic);
+    std::optional<native_host_travel::Arrival> warp_saved_rest(const session_observation::HostRoster&,
+        RC::Unreal::UObject* canonical, const SavedRestRoute&, bool inspect_only, std::string_view& diagnostic);
     // Resolve the saved arrival in the real destination world and recheck the canonical route.
     std::optional<RecoveryAnchor> resolve_recovery_arrival(const session_observation::HostRoster&,
         RC::Unreal::UObject* canonical, const RecoveryRoute&, std::string_view* diagnostic = nullptr);

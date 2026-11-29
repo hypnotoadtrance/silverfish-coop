@@ -115,9 +115,9 @@ namespace silverfish::native_guest_item
         std::string ammo_class, primary_ammo_class, transfer;
     };
 
-    // Settle the stock same-ammo reload against the authenticated detached guest inventory.
+    // Settle a stock reload against the authenticated detached guest inventory.
     DetachedReload reload_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
-        std::string_view guid, bool underbarrel);
+        std::string_view guid, bool underbarrel, std::string_view requested_round);
 
     struct DetachedShot
     {
@@ -146,9 +146,11 @@ namespace silverfish::native_guest_item
         std::int32_t rounds_before, rounds_after, reserve_before, reserve_after;
         bool underbarrel;
         std::span<const ReloadAmmoDebit> stacks;
+        std::string_view previous_ammo{}, returned_guid{}, returned_row{};
+        std::int32_t previous_rounds{};
     };
 
-    // Apply one authenticated same-ammo host settlement to the selected guest save.
+    // Apply one authenticated stock reload settlement to the selected guest save.
     std::string_view project_ordinary_reload(RC::Unreal::UWorld* world, const ReloadProjection& projection);
     RC::Unreal::UObject* active_loki_barrel(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     std::string shared_contact_identity(RC::Unreal::UObject* target);

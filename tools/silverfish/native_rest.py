@@ -3,7 +3,7 @@
 import math
 import time
 
-from . import native_host_dig_live, party
+from . import native_host_dig_live, native_resident_bags, party
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_blue import BED_IDS
 from .travel import OBSERVATORY
@@ -136,6 +136,8 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
             return receipt["result"]
+    if host.resident_bags.pending:
+        raise party.RuleError(native_resident_bags.PENDING)
     inspected = await checked(host, bridge, "native-rest-inspect")
     if insomnia and (hours == 0 or inspected["reason"] != "insomnia_requires_stock_sleep_selection"):
         raise party.RuleError("native_rest_insomnia_selection_unavailable")

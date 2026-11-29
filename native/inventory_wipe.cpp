@@ -804,6 +804,124 @@ namespace
         return armor.empty() ? check_row(inventory.helmet->ContainerPtrToValuePtr<void>(target)) : armor;
     }
 
+    silverfish::inventory_wipe::BagRecovery commit_stock_bag(Unreal::UObject* pool, Unreal::UObject* target,
+        int expected_count, const std::function<bool()>& owner_current, bool allow_present)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(pool) || !live(target) || pool == target || !owner_current())
+            return {"native_inventory_wipe_authoritative_owner_unavailable"};
+        if (pool->GetClassPrivate() != target->GetClassPrivate() ||
+            pool->GetClassPrivate() != find<Unreal::UClass>(save_path))
+            return {"native_inventory_wipe_stock_schema_unavailable"};
+        Inventory inventory;
+        if (!inventory.bind(pool)) return {"native_inventory_wipe_stock_schema_unavailable"};
+        if (!bag_gear_empty(inventory, pool)) return {"native_inventory_wipe_recovery_bag_invalid"};
+
+        auto* backpack = inventory.backpack;
+        auto* pool_data = backpack->ContainerPtrToValuePtr<void>(pool);
+        auto* target_data = backpack->ContainerPtrToValuePtr<void>(target);
+        Unreal::FScriptArrayHelper bag_rows(backpack, pool_data);
+        Unreal::FScriptArrayHelper target_rows(backpack, target_data);
+        const auto count = bag_rows.Num();
+        const auto carried = target_rows.Num();
+        if (count < 1 || count > max_items || (expected_count >= 0 && count != expected_count)) return {"native_inventory_wipe_recovery_bag_invalid"};
+        if (carried < 0 || carried > max_array_rows)
+            return {"native_inventory_wipe_recovery_backpack_capacity"};
+        auto* loadout = inventory.equipment->ContainerPtrToValuePtr<void>(target);
+        if (!independent_store(backpack, pool_data, target_data) || !independent_store(backpack, target_data, loadout))
+            return {"native_inventory_wipe_recovery_inventory_alias_or_bounds"};
+
+        std::set<Guid> seen;
+        const auto duplicate = [&](const void* bag_row) {
+            const auto guid = inventory.id(bag_row);
+            for (int index = 0; index < carried; ++index)
+            {
+                const auto* current = target_rows.GetRawPtr(index);
+                if (inventory.id(current) == guid && inventory.identical(current, bag_row)) return true;
+            }
+            return false;
+        };
+        if (allow_present)
+        {
+            bool present = true;
+            for (int index = 0; index < count; ++index)
+            {
+                const auto* bag_row = bag_rows.GetRawPtr(index);
+                Guid guid;
+                if (!read_recovery_guid(inventory, bag_row, guid) || guid == Guid{} || !seen.insert(guid).second)
+                    return {"native_inventory_wipe_recovery_bag_invalid"};
+                present &= duplicate(bag_row);
+            }
+            if (present)
+            {
+                seen.clear();
+                if (const auto failure = recovery_target_guids(inventory, target, seen); !failure.empty())
+                    return {failure};
+                return {"present", count, true};
+            }
+            seen.clear();
+        }
+        if (count > max_array_rows - carried) return {"native_inventory_wipe_recovery_backpack_capacity"};
+        std::vector<const void*> expected;
+        expected.reserve(static_cast<std::size_t>(carried + count));
+        for (int index = 0; index < carried; ++index) expected.push_back(target_rows.GetRawPtr(index));
+        for (int index = 0; index < count; ++index)
+        {
+            const auto* row = bag_rows.GetRawPtr(index);
+            Guid guid{};
+            if (!read_recovery_guid(inventory, row, guid) || guid == Guid{} || !seen.insert(guid).second)
+                return {"native_inventory_wipe_recovery_bag_invalid"};
+            expected.push_back(row);
+        }
+        if (const auto failure = recovery_target_guids(inventory, target, seen); !failure.empty())
+            return {failure};
+
+        auto original = new_value(backpack, target_data);
+        auto projected = new_value(backpack, target_data);
+        auto bag_shadow = new_value(backpack, pool_data);
+        if (!original || !projected || !bag_shadow ||
+            !matches_store(inventory, backpack, original.get(), target_data) ||
+            !matches_store(inventory, backpack, projected.get(), target_data) ||
+            !matches_store(inventory, backpack, bag_shadow.get(), pool_data))
+            return {"native_inventory_wipe_recovery_shadow_unverified"};
+        std::array gear{store(inventory.equipment, target, target), store(inventory.armor, target, target),
+                        store(inventory.helmet, target, target)};
+        for (auto& slot : gear)
+        {
+            slot.original = new_value(slot.property, slot.frozen);
+            if (!slot.original || !matches_store(inventory, slot.property, slot.original.get(), slot.frozen))
+                return {"native_inventory_wipe_recovery_shadow_unverified"};
+        }
+
+        Unreal::FScriptArrayHelper staged(backpack, projected.get());
+        for (int index = 0; index < count; ++index)
+            inventory.row->CopyCompleteValue(staged.GetRawPtr(staged.AddValue()), bag_rows.GetRawPtr(index));
+        if (!verify_rows(inventory, staged, expected))
+            return {"native_inventory_wipe_recovery_payload_unverified"};
+
+        // Only the current owner's backpack is written, in a single game-thread
+        // copy. The durable bag generation and the surrounding gear stay read-only.
+        if (!owner_current() || !matches_store(inventory, backpack, original.get(), target_data))
+            return {"native_inventory_wipe_authoritative_owner_unavailable"};
+        backpack->CopyCompleteValue(target_data, projected.get());
+        const auto verify_recovery = [&](const Value& expected_backpack) {
+            return matches_store(inventory, backpack, expected_backpack.get(), target_data) &&
+                matches_store(inventory, backpack, bag_shadow.get(), pool_data) &&
+                std::ranges::all_of(gear, [&](const auto& slot) {
+                    return matches_store(inventory, slot.property, slot.original.get(), slot.frozen);
+                });
+        };
+        if (owner_current())
+        {
+            if (verify_recovery(projected))
+            {
+                return {"recovered", count, true};
+            }
+            backpack->CopyCompleteValue(target_data, original.get());
+            if (verify_recovery(original)) return {"native_inventory_wipe_recovery_rolled_back"};
+        }
+        return {"mutation_unverified_native_inventory_wipe_recovery_rollback"};
+    }
+
     int recover_bag(const Lua& lua)
     {
         if (!enabled() || !Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 3)
@@ -816,84 +934,13 @@ namespace
         auto* pool = pools.front();
         auto* target = qualified_live_save(addresses[2], addresses[1]);
         if (!target) return result(lua, false, "native_inventory_wipe_authoritative_owner_unavailable");
-        Inventory inventory;
-        if (!inventory.bind(pool)) return result(lua, false, "native_inventory_wipe_stock_schema_unavailable");
-        if (!bag_gear_empty(inventory, pool)) return result(lua, false, "native_inventory_wipe_recovery_bag_invalid");
-
-        auto* backpack = inventory.backpack;
-        auto* pool_data = backpack->ContainerPtrToValuePtr<void>(pool);
-        auto* target_data = backpack->ContainerPtrToValuePtr<void>(target);
-        Unreal::FScriptArrayHelper bag_rows(backpack, pool_data);
-        Unreal::FScriptArrayHelper target_rows(backpack, target_data);
-        const auto count = bag_rows.Num();
-        const auto carried = target_rows.Num();
-        if (count < 1 || count > max_items) return result(lua, false, "native_inventory_wipe_recovery_bag_invalid");
-        if (carried < 0 || carried > max_array_rows || count > max_array_rows - carried)
-            return result(lua, false, "native_inventory_wipe_recovery_backpack_capacity");
-        auto* loadout = inventory.equipment->ContainerPtrToValuePtr<void>(target);
-        if (!independent_store(backpack, pool_data, target_data) || !independent_store(backpack, target_data, loadout))
-            return result(lua, false, "native_inventory_wipe_recovery_inventory_alias_or_bounds");
-
-        std::set<Guid> seen;
-        std::vector<const void*> expected;
-        expected.reserve(static_cast<std::size_t>(carried + count));
-        for (int index = 0; index < carried; ++index) expected.push_back(target_rows.GetRawPtr(index));
-        for (int index = 0; index < count; ++index)
-        {
-            const auto* row = bag_rows.GetRawPtr(index);
-            Guid guid{};
-            if (!read_recovery_guid(inventory, row, guid) || guid == Guid{} || !seen.insert(guid).second)
-                return result(lua, false, "native_inventory_wipe_recovery_bag_invalid");
-            expected.push_back(row);
-        }
-        if (const auto failure = recovery_target_guids(inventory, target, seen); !failure.empty())
-            return result(lua, false, failure);
-
-        auto original = new_value(backpack, target_data);
-        auto projected = new_value(backpack, target_data);
-        auto bag_shadow = new_value(backpack, pool_data);
-        if (!original || !projected || !bag_shadow ||
-            !matches_store(inventory, backpack, original.get(), target_data) ||
-            !matches_store(inventory, backpack, projected.get(), target_data) ||
-            !matches_store(inventory, backpack, bag_shadow.get(), pool_data))
-            return result(lua, false, "native_inventory_wipe_recovery_shadow_unverified");
-        std::array gear{store(inventory.equipment, target, target), store(inventory.armor, target, target),
-                        store(inventory.helmet, target, target)};
-        for (auto& slot : gear)
-        {
-            slot.original = new_value(slot.property, slot.frozen);
-            if (!slot.original || !matches_store(inventory, slot.property, slot.original.get(), slot.frozen))
-                return result(lua, false, "native_inventory_wipe_recovery_shadow_unverified");
-        }
-
-        Unreal::FScriptArrayHelper staged(backpack, projected.get());
-        for (int index = 0; index < count; ++index)
-            inventory.row->CopyCompleteValue(staged.GetRawPtr(staged.AddValue()), bag_rows.GetRawPtr(index));
-        if (!verify_rows(inventory, staged, expected))
-            return result(lua, false, "native_inventory_wipe_recovery_payload_unverified");
-
-        // Only the current owner's backpack is written, in a single game-thread
-        // copy. The durable bag generation and the surrounding gear stay read-only.
-        backpack->CopyCompleteValue(target_data, projected.get());
-        const auto verify_recovery = [&](const Value& expected_backpack) {
-            return matches_store(inventory, backpack, expected_backpack.get(), target_data) &&
-                matches_store(inventory, backpack, bag_shadow.get(), pool_data) &&
-                std::ranges::all_of(gear, [&](const auto& slot) {
-                    return matches_store(inventory, slot.property, slot.original.get(), slot.frozen);
-                });
-        };
-        if (qualified_live_save(addresses[2], addresses[1]) == target)
-        {
-            if (verify_recovery(projected))
-            {
-                result(lua, true, "recovered");
-                lua.set_integer(count);
-                return 3;
-            }
-            backpack->CopyCompleteValue(target_data, original.get());
-            if (verify_recovery(original)) return result(lua, false, "native_inventory_wipe_recovery_rolled_back");
-        }
-        return result(lua, false, "mutation_unverified_native_inventory_wipe_recovery_rollback");
+        const auto recovered = commit_stock_bag(pool, target, -1, [&] {
+            return qualified_live_save(addresses[2], addresses[1]) == target;
+        }, false);
+        result(lua, recovered.accepted, recovered.status);
+        if (!recovered.accepted) return 2;
+        lua.set_integer(recovered.count);
+        return 3;
     }
 
     int verify_prepared(const Lua& lua)
@@ -1573,6 +1620,76 @@ namespace
 
 namespace silverfish::inventory_wipe
 {
+    BagRecovery recover_stock_bag(Unreal::UObject* pool, Unreal::UObject* save, int expected_count,
+                                  const std::function<bool()>& owner_current)
+    {
+        return commit_stock_bag(pool, save, expected_count, owner_current, true);
+    }
+
+    std::string_view read_stock_bag_rows(Unreal::UObject* pool, int offset, int count,
+                                        std::vector<loot_escrow::StockRow>& rows)
+    {
+        Inventory inventory;
+        if (!Unreal::IsInGameThreadRaw() || !live(pool) || pool->GetClassPrivate() != find<Unreal::UClass>(save_path) ||
+            !inventory.bind(pool) || !bag_gear_empty(inventory, pool))
+            return "native_inventory_wipe_recovery_bag_invalid";
+        Unreal::FScriptArrayHelper typed(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(pool));
+        if (offset < 0 || count <= 0 || typed.Num() > max_items || offset > typed.Num() - count)
+            return "native_inventory_wipe_recovery_bag_page";
+        for (int index = offset; index < offset + count; ++index)
+        {
+            auto row = loot_escrow::export_stock_inventory_row(pool, inventory.row, typed.GetRawPtr(index));
+            if (!row) return "native_inventory_wipe_recovery_export_unverified";
+            rows.push_back(std::move(*row));
+        }
+        return {};
+    }
+
+    BagRecovery apply_stock_bag(std::span<const loot_escrow::StockRow> rows, Unreal::UObject* save,
+                                const std::function<bool()>& owner_current)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(save) || !owner_current() || rows.empty() || rows.size() > max_array_rows)
+            return {"native_inventory_wipe_recovery_bag_invalid"};
+        auto* defaults = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        namespace reflection = silverfish::weather_reflection;
+        reflection::Call create{defaults, STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"), 2, 16, true};
+        auto* input = create.param<Unreal::FClassProperty>(STR("SaveGameClass"), 0, sizeof(void*));
+        auto* type = find<Unreal::UClass>(save_path);
+        if (!input || !type || input->GetMetaClass().Get() != find<Unreal::UClass>(STR("/Script/Engine.SaveGame")) ||
+            !create.object(STR("ReturnValue"), sizeof(void*), STR("/Script/Engine.SaveGame"), true))
+            return {"native_inventory_wipe_recovery_scratch_unavailable"};
+        create.copy_at(0, type);
+        create.invoke(defaults);
+        auto* pool = create.output(sizeof(void*));
+        Inventory inventory;
+        if (!live(pool) || pool->GetClassPrivate() != type || !inventory.bind(pool) || !blank_bag(inventory, pool))
+            return {"native_inventory_wipe_recovery_scratch_unavailable"};
+
+        Unreal::FScriptArrayHelper projected(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(pool));
+        std::set<Guid> seen;
+        for (const auto& row : rows)
+        {
+            const auto guid = parse_guid(row.guid);
+            if (guid == Guid{} || !seen.insert(guid).second ||
+                !silverfish::content_paths::item_class(std::string_view{row.class_path}) ||
+                row.text.size() > 8192 || !row.text.starts_with('(') || !row.text.ends_with(')') ||
+                std::ranges::any_of(row.text, [](unsigned char byte) { return byte < 32; }))
+                return {"native_inventory_wipe_recovery_bag_row_invalid"};
+            const auto path = RC::to_wstring(row.class_path);
+            auto* item_class = find<Unreal::UClass>(path.c_str());
+            if (!live(item_class) || !item_class->IsChildOf(inventory.base))
+                return {"native_inventory_wipe_recovery_bag_class_unavailable"};
+            const auto decoded = RC::to_wstring(row.text);
+            auto* storage = projected.GetRawPtr(projected.AddValue());
+            const auto* tail = inventory.row->ImportText_Direct(decoded.c_str(), storage, pool, Unreal::PPF_Delimited, nullptr);
+            const auto proof = loot_escrow::export_stock_inventory_row(pool, inventory.row, storage);
+            if (tail != decoded.data() + decoded.size() || !proof ||
+                proof->guid != row.guid || proof->class_path != row.class_path || proof->text != row.text)
+                return {"native_inventory_wipe_recovery_bag_row_unverified"};
+        }
+        return commit_stock_bag(pool, save, static_cast<int>(rows.size()), owner_current, true);
+    }
+
     ChooserResult show_chooser(const party::Target& target, const ChooserDraft& draft)
     {
         if (!chooser_target(target) || !chooser_owner(draft.owner, target))

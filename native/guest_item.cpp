@@ -2276,9 +2276,9 @@ namespace
     };
     thread_local ReloadRevision projected_reload;
 
-    std::string settled_reload_debits(Unreal::UClass* ammo, std::span<const ReserveStack> stacks)
+    std::string settled_reload_debits(Unreal::UClass* ammo, std::span<const ReserveStack> stacks, bool switched)
     {
-        auto receipt = "same@" + RC::to_utf8_string(ammo->GetPathName()) + '@';
+        auto receipt = std::string{switched ? "switch@" : "same@"} + RC::to_utf8_string(ammo->GetPathName()) + '@';
         std::size_t count{};
         for (const auto& stack : stacks)
         {
@@ -2464,8 +2464,24 @@ namespace
         return row;
     }
 
-    auto reload_stock(const Context& context, Inventory inventory, bool underbarrel, std::string_view requested_round)
-        -> silverfish::native_guest_item::DetachedReload
+    const profiles::StockAmmo* selectable_round(std::string_view path, const profiles::Profile* magazine,
+                                                  bool bolt, Unreal::UClass*& selected)
+    {
+        const auto match = std::ranges::find_if(profiles::stock_ammo, [&](const auto* candidate) {
+            return path == RC::to_utf8_string(candidate->item);
+        });
+        if (match == profiles::stock_ammo.end()) return nullptr;
+        auto* ammo = find<Unreal::UClass>((*match)->item);
+        if (!ammo || (magazine ? !magazine_round(*magazine, ammo) :
+            !bolt || (ammo != find<Unreal::UClass>(rifle_fmj_path) &&
+                      ammo != find<Unreal::UClass>(profiles::thirty_06_incendiary.item))) ||
+            !ammo_item_row_matches(ammo, **match)) return nullptr;
+        selected = ammo;
+        return *match;
+    }
+
+    auto reload_stock(const Context& context, Inventory inventory, bool underbarrel, std::string_view requested_round,
+                      bool native_projection = false) -> silverfish::native_guest_item::DetachedReload
     {
         using Reload = silverfish::native_guest_item::DetachedReload;
         const auto report = [](bool accepted, std::string_view status, int before = -1, int after = -1,
@@ -2526,19 +2542,9 @@ namespace
         const profiles::StockAmmo* changed_round = nullptr;
         if (!requested_round.empty() && requested_round != RC::to_utf8_string(ammo_class->GetPathName()))
         {
-            const auto match = std::ranges::find_if(profiles::stock_ammo, [&](const auto* candidate) {
-                return requested_round == RC::to_utf8_string(candidate->item);
-            });
-            if (match == profiles::stock_ammo.end())
+            changed_round = selectable_round(requested_round, stock_profile, bolt != nullptr, ammo_class);
+            if (!changed_round || !stack_schema.read(ammo_class, inventory))
                 return report(false, "guest_weapon_ammo_selection_unqualified");
-            auto* selected = find<Unreal::UClass>((*match)->item);
-            if (!selected || (stock_profile ? !magazine_round(*stock_profile, selected)
-                : !bolt || (selected != find<Unreal::UClass>(rifle_fmj_path) &&
-                            selected != find<Unreal::UClass>(profiles::thirty_06_incendiary.item))) ||
-                !ammo_item_row_matches(selected, **match) || !stack_schema.read(selected, inventory))
-                return report(false, "guest_weapon_ammo_selection_unqualified");
-            ammo_class = selected;
-            changed_round = *match;
         }
 
         std::int32_t reserve_before{};
@@ -2611,9 +2617,22 @@ namespace
         }
         if (needed != 0 || !ownership_current(context))
             return report(false, "guest_weapon_reload_precondition_changed", before, before, reserve_before, reserve_before);
-        const auto debit_receipt = same_ammo_only ? settled_reload_debits(ammo_class, stacks) : std::string{};
-        if (same_ammo_only && debit_receipt.empty())
+        const bool project = native_projection || same_ammo_only;
+        auto debit_receipt = project ? settled_reload_debits(ammo_class, stacks, changed_round != nullptr) : std::string{};
+        if (project && debit_receipt.empty())
             return report(false, "guest_weapon_reload_projection_unavailable", before, before, reserve_before, reserve_before);
+        if (project && changed_round)
+        {
+            debit_receipt.append(std::format("@{}@{}@", RC::to_utf8_string(old_ammo->GetPathName()), before));
+            if (returned)
+            {
+                const auto row = silverfish::loot_escrow::export_stock_inventory_row(context.save, inventory.type, returned.get());
+                if (!row || row->text.find(char{127}) != std::string::npos)
+                    return report(false, "guest_weapon_reload_projection_unavailable", before, before, reserve_before, reserve_before);
+                debit_receipt.append(row->guid).append("@").append(row->text);
+            }
+            else debit_receipt.append("-@-");
+        }
 
         if (changed_round)
         {
@@ -2691,7 +2710,7 @@ namespace
         const bool settled = proven && returned_verified;
         auto receipt = report(settled, settled ? "reloaded" : "mutation_unverified_guest_weapon_reload_stacks",
                               loaded_before, observed, reserve_before, reserve_after);
-        if (settled && same_ammo_only)
+        if (settled && project)
         {
             receipt.transfer = debit_receipt;
             if (const auto* profile = stock_firearm(context.weapon)) receipt.kind = profile->kind;
@@ -5629,7 +5648,8 @@ silverfish::native_guest_item::DetachedEquipmentSelection silverfish::native_gue
 }
 
 silverfish::native_guest_item::DetachedReload silverfish::native_guest_item::reload_detached(
-    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, bool underbarrel)
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, bool underbarrel,
+    std::string_view requested_round)
 {
     Context context;
     if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !parse_guid(guid, context.guid) ||
@@ -5641,7 +5661,7 @@ silverfish::native_guest_item::DetachedReload silverfish::native_guest_item::rel
     if (!locate(context, inventory).empty() || !inventory.item) return {false, "owned_guest_weapon_guid_required"};
     context.weapon = qualified_weapon(inventory.row_class(inventory.item));
     if (!context.weapon) return {false, "guest_weapon_class_unqualified"};
-    return reload_stock(context, inventory, underbarrel, "same-ammo");
+    return reload_stock(context, inventory, underbarrel, requested_round, true);
 }
 
 Unreal::UClass* silverfish::native_guest_item::stock_resident_projectile(Unreal::UObject* receiver)
@@ -6663,7 +6683,15 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     constexpr std::string_view wrong_owner = "guest_reload_projection_owner_unavailable";
     constexpr std::string_view wrong_weapon = "guest_reload_projection_weapon_changed";
     constexpr std::string_view wrong_reserve = "guest_reload_projection_reserve_changed";
+    const bool switched = !projection.previous_ammo.empty();
+    const auto previous_rounds = switched ? projection.previous_rounds : projection.rounds_before;
     if (!Unreal::IsInGameThreadRaw() || projection.revision == 0 || projection.revision >= (1ULL << 53) ||
+        previous_rounds < 0 || previous_rounds > 4096 || projection.rounds_after > 4096 ||
+        (switched && (projection.rounds_before != 0 || projection.previous_ammo == projection.ammo_class ||
+            (previous_rounds == 0 ? projection.returned_guid != "-" || projection.returned_row != "-"
+                                  : projection.returned_guid.empty() || projection.returned_row.empty()))) ||
+        (!switched && (projection.previous_rounds != 0 || !projection.returned_guid.empty() ||
+                                         !projection.returned_row.empty())) ||
         projection.stacks.empty() || projection.stacks.size() > max_reload_debits ||
         projection.rounds_before < 0 || projection.rounds_after <= projection.rounds_before ||
         projection.reserve_after < 0 || projection.reserve_before <= projection.reserve_after ||
@@ -6705,27 +6733,40 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     const auto* bolt = projection.underbarrel ? nullptr : stock_bolt(context.weapon);
     const auto* receiver_profile = stock_magazine(context.weapon);
     const auto* profile = projection.underbarrel ? &loki_magazine : receiver_profile;
-    auto* ammo = mounted_ammo(actor);
-    const auto* round = profile ? magazine_round(*profile, ammo) : nullptr;
+    auto* old_ammo = mounted_ammo(actor);
+    const auto* old_round = profile ? magazine_round(*profile, old_ammo) : nullptr;
+    auto* ammo = old_ammo;
+    const auto* round = old_round;
+    const profiles::StockAmmo* restore_round{};
+    if (switched)
+    {
+        round = selectable_round(projection.ammo_class, profile, bolt != nullptr, ammo);
+        auto* restore_ammo = old_ammo;
+        restore_round = selectable_round(projection.previous_ammo, profile, bolt != nullptr, restore_ammo);
+        if (!round || !restore_round || restore_ammo != old_ammo) return wrong_weapon;
+    }
     auto* rounds = field<Unreal::FIntProperty>(actor, STR("Ammo"));
     auto* capacity = field<Unreal::FIntProperty>(actor, STR("MagSize"));
     auto* update = find<Unreal::UFunction>(projection.underbarrel ? loki_base_update : update_mag_path);
     AmmoStackSchema stack_schema;
-    if (!ammo || RC::to_utf8_string(ammo->GetPathName()) != projection.ammo_class || !stack_schema.read(ammo, view) ||
+    const auto expected_mounted = switched ? projection.previous_ammo : projection.ammo_class;
+    if (!old_ammo || RC::to_utf8_string(old_ammo->GetPathName()) != expected_mounted ||
+        !stack_schema.read(ammo, view) ||
         !rounds || !capacity || !update || actor->GetFunctionByNameInChain(Unreal::FName{STR("Update_Mag")}) != update ||
         update->GetNumParms() != 0 || update->GetParmsSize() != 0 || update->GetReturnProperty() ||
         !ordinary_magazine_payload(receiver_profile, context, view, receiver) ||
-        (bolt && (!stock_bolt_shape(actor, *bolt) || !bolt_round(actor, ammo, stock_projectile(actor)) ||
+        (bolt && (!stock_bolt_shape(actor, *bolt) || !bolt_round(actor, old_ammo, stock_projectile(actor)) ||
                   !mounted_payload_matches(receiver, view))) ||
-        (profile && (!round || !stock_magazine_shape(actor, *profile) ||
-            !stock_round_matches(actor, ammo, stock_projectile(actor, round->projectile_count), round))) ||
-        (projection.underbarrel && round != saved_magazine_round(loki_magazine, context.weapon, view, true)))
+        (profile && (!old_round || !stock_magazine_shape(actor, *profile) ||
+            !stock_round_matches(actor, old_ammo, stock_projectile(actor, old_round->projectile_count), old_round))) ||
+        (projection.underbarrel && old_round != saved_magazine_round(loki_magazine, context.weapon, view, true)))
         return wrong_weapon;
     const auto stored = [&](const Inventory& current) {
         return projection.underbarrel ? loki_rounds(current) : current.ammo->GetPropertyValueInContainer(current.item);
     };
     if (projection.rounds_after > capacity->GetPropertyValueInContainer(actor) ||
-        rounds->GetPropertyValueInContainer(actor) != projection.rounds_before || stored(view) != projection.rounds_before)
+        previous_rounds > capacity->GetPropertyValueInContainer(actor) ||
+        rounds->GetPropertyValueInContainer(actor) != previous_rounds || stored(view) != previous_rounds)
         return wrong_weapon;
 
     std::vector<ReserveStack> stacks;
@@ -6769,6 +6810,22 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
         }
     }
 
+    if (switched && previous_rounds > 0)
+    {
+        Guid returned_guid{};
+        AmmoStackSchema old_schema;
+        if (!parse_guid(projection.returned_guid, returned_guid) || !old_schema.read(old_ammo, view) ||
+            staged_rows.Num() >= max_inventory) return wrong_reserve;
+        auto returned_context = context;
+        returned_context.guid = returned_guid;
+        Inventory collision;
+        if (!locate(returned_context, collision).empty() || collision.item) return wrong_reserve;
+        auto* destination = staged_rows.GetRawPtr(staged_rows.AddValue());
+        if (!import_bootstrap_row(context, view, destination, returned_guid, old_ammo, projection.returned_row) ||
+            view.ammo->GetPropertyValueInContainer(destination) != previous_rounds ||
+            !old_schema.totals_match(destination, previous_rounds)) return wrong_reserve;
+    }
+
     const Unreal::FWeakObjectPtr pawn_handle{context.pawn}, save_handle{context.save},
         receiver_handle{receiver}, actor_handle{actor};
     const auto still_selected = [&](Inventory& current) {
@@ -6785,6 +6842,28 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
     // revision before stock callbacks so a reentrant submit cannot debit twice.
     projected_reload = {std::string{projection.session}, std::string{projection.visit},
         std::string{projection.scope}, projection.revision, snapshot->server_connection, context.pawn};
+    if (switched)
+    {
+        if (!select_stock_round(actor, ammo, *round, projection.underbarrel)) return wrong_weapon;
+        Inventory changed;
+        if (!still_selected(changed) || !changed.backpack->Identical(backpack, previous.get()))
+            return "mutation_unverified_guest_reload_projection";
+        if (mounted_ammo(actor) != ammo || rounds->GetPropertyValueInContainer(actor) != previous_rounds ||
+            stored(changed) != previous_rounds || projection.rounds_after > capacity->GetPropertyValueInContainer(actor) ||
+            !mounted_payload_matches(receiver, changed) ||
+            (bolt ? !bolt_round(actor, ammo, stock_projectile(actor))
+                  : !stock_round_matches(actor, ammo, stock_projectile(actor, round->projectile_count), round)))
+        {
+            if (select_stock_round(actor, old_ammo, *restore_round, projection.underbarrel) && still_selected(changed))
+            {
+                changed.type->CopyCompleteValue(changed.item, selected.get());
+                rounds->SetPropertyValueInContainer(actor, previous_rounds);
+                actor->ProcessEvent(update, nullptr);
+            }
+            return "mutation_unverified_guest_reload_projection";
+        }
+        view = changed;
+    }
     view.backpack->CopyCompleteValue(backpack, staged.get());
     if (!projection.underbarrel)
         view.ammo->SetPropertyValueInContainer(view.item, projection.rounds_after);
@@ -6797,14 +6876,18 @@ std::string_view silverfish::native_guest_item::project_ordinary_reload(
         const auto primary_before = view.ammo->GetPropertyValueInContainer(selected.get());
         if (rounds->GetPropertyValueInContainer(actor) == projection.rounds_after && stored(after) == projection.rounds_after &&
             mounted_ammo(actor) == ammo && ordinary_magazine_payload(receiver_profile, context, after, receiver) &&
+            (!switched || mounted_payload_matches(receiver, after)) &&
             (!projection.underbarrel || (after.ammo->GetPropertyValueInContainer(after.item) == primary_before &&
                 saved_magazine_round(loki_magazine, context.weapon, after, true) == round))) return {};
 
         // Restore both stock stores only while the same detached save and slot
         // still own the staged values. A replacement visit is never touched.
+        if (switched && (!select_stock_round(actor, old_ammo, *restore_round, projection.underbarrel) ||
+                         !still_selected(after) || !after.backpack->Identical(backpack, staged.get())))
+            return "mutation_unverified_guest_reload_projection";
         after.backpack->CopyCompleteValue(backpack, previous.get());
         after.type->CopyCompleteValue(after.item, selected.get());
-        rounds->SetPropertyValueInContainer(actor, projection.rounds_before);
+        rounds->SetPropertyValueInContainer(actor, previous_rounds);
         actor->ProcessEvent(update, nullptr);
     }
     return "mutation_unverified_guest_reload_projection";

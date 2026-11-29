@@ -1327,14 +1327,13 @@ namespace
     }
 
     // Saved stock routes name a map by package or by the authored world name.
-    std::optional<rest::RecoveryRoute> read_recovery_route(Unreal::UObject* save, std::string_view source,
+    std::optional<rest::SavedRestRoute> read_saved_rest(Unreal::UObject* save, std::string_view source,
         std::string_view* diagnostic)
     {
         if (diagnostic) *diagnostic = "party_recovery_stock_save_schema";
         auto* respawn = field<Unreal::FStrProperty>(save, STR("RespawnLevel"));
         auto* saved_bed = field<Unreal::FStrProperty>(save, STR("Bed"));
-        const auto rules = recovery_rules(save);
-        if (!respawn || !saved_bed || !rules) return {};
+        if (!respawn || !saved_bed) return {};
         const auto stored_level = respawn->GetPropertyValueInContainer(save);
         const auto stored_bed = saved_bed->GetPropertyValueInContainer(save);
         const auto level = bounded_text(stored_level);
@@ -1343,7 +1342,7 @@ namespace
         if (level->empty() || (bed_id->empty() && (*level == observatory_level || *level == observatory_package)))
         {
             if (diagnostic) *diagnostic = {};
-            return rest::RecoveryRoute{std::string{source}, RC::to_utf8_string(observatory_package), {}, true, *rules};
+            return rest::SavedRestRoute{std::string{source}, RC::to_utf8_string(observatory_package), {}};
         }
 
         const auto profile = std::ranges::find_if(profiles, [&](const Profile& candidate) {
@@ -1355,8 +1354,24 @@ namespace
             return {};
         }
         if (diagnostic) *diagnostic = {};
-        return rest::RecoveryRoute{std::string{source}, RC::to_utf8_string(profile_package(*profile)),
-            RC::to_utf8_string(*bed_id), false, *rules};
+        return rest::SavedRestRoute{std::string{source}, RC::to_utf8_string(profile_package(*profile)),
+            RC::to_utf8_string(*bed_id)};
+    }
+
+    std::optional<rest::RecoveryRoute> read_recovery_route(Unreal::UObject* save, std::string_view source,
+        std::string_view* diagnostic)
+    {
+        const auto rules = recovery_rules(save);
+        if (!rules)
+        {
+            if (diagnostic) *diagnostic = "party_recovery_stock_save_schema";
+            return {};
+        }
+        auto route = read_saved_rest(save, source, diagnostic);
+        if (!route) return {};
+        const bool default_start = route->bed.empty();
+        return rest::RecoveryRoute{std::move(route->source), std::move(route->destination), std::move(route->bed),
+            default_start, *rules};
     }
 
     bool recovery_listen_seat(const session::HostRoster& roster, Unreal::UObject* save)
@@ -1418,7 +1433,7 @@ namespace
     }
 
     std::optional<rest::RecoveryAnchor> recovery_anchor(Unreal::UWorld* world, std::string_view map, std::string_view placement,
-        std::string_view id, rest::RecoveryRules rules)
+        std::string_view id, rest::RecoveryRules rules, silverfish::native_host_travel::StockMarker* target = nullptr)
     {
         const auto* profile = recovery_profile(world);
         if (!profile || session::world_package(world) != map) return {};
@@ -1441,26 +1456,97 @@ namespace
                 const auto position = scene_vector(arrow, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
                 reflection::Call read{arrow, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"), 1, sizeof(Vector)};
                 auto* rotation = read.param<Unreal::FStructProperty>(STR("ReturnValue"), 0, sizeof(Vector), true);
-                if (!position || !rotation || rotation->GetStruct().Get() != find<Unreal::UScriptStruct>(rotator_type)) return {};
+                if (!position || !recovery_coordinates(*position) || !rotation ||
+                    rotation->GetStruct().Get() != find<Unreal::UScriptStruct>(rotator_type)) return {};
+                const Unreal::FWeakObjectPtr bed_ref{bed}, arrow_ref{arrow};
                 read.invoke(arrow);
                 anchor.position = *position;
                 std::memcpy(anchor.rotation.data(), read.data.data(), sizeof(Vector));
+                if (bed_ref.Get() != bed || arrow_ref.Get() != arrow || !recovery_coordinates(anchor.rotation)) return {};
                 anchor.actor = RC::to_utf8_string(bed->GetFullName());
-                return recovery_coordinates(anchor.rotation) ? std::optional{std::move(anchor)} : std::nullopt;
+                if (target) *target = {bed_ref, arrow_ref, anchor.position, anchor.rotation, anchor.actor, placement};
+                return anchor;
             }
             if (placement != "alternate" || profile->alternate.empty()) return {};
             marker = recovery_actor(world, *profile, profile->alternate,
                 STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C"));
-            if (object_field(bed, STR("Safe_AltSpawn")) != marker) return {};
+            if (!marker || object_field(bed, STR("Safe_AltSpawn")) != marker || !authority(marker, world)) return {};
         }
         if (!marker) return {};
         anchor.actor = RC::to_utf8_string(marker->GetFullName());
         anchor.position = recovery_position(static_cast<Unreal::AActor*>(marker));
         if (placement == "alternate") anchor.position[2] += 50.;
         anchor.rotation = recovery_rotation(static_cast<Unreal::AActor*>(marker));
-        return recovery_coordinates(anchor.position) && recovery_coordinates(anchor.rotation)
-            ? std::optional{std::move(anchor)} : std::nullopt;
+        if (!recovery_coordinates(anchor.position) || !recovery_coordinates(anchor.rotation)) return {};
+        if (target) *target = {marker, marker, anchor.position, anchor.rotation, anchor.actor, placement};
+        return anchor;
     }
+
+    std::optional<rest::RecoveryAnchor> faction_rest_anchor(const session::HostRoster& roster, Unreal::UObject* canonical,
+        std::string_view id, rest::RecoveryRules rules, std::string_view* diagnostic,
+        silverfish::native_host_travel::StockMarker* target = nullptr)
+    {
+        if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
+        auto* world = roster.world;
+        const auto* profile = recovery_profile(world);
+        auto* bed = profile ? recovery_actor(world, *profile, profile->bed, bed_class) : nullptr;
+        if (!bed || !authority(bed, world) || !exact_bed_profile(bed, *profile, world)) return {};
+        const auto expected_id = recovery_bed_id(*profile);
+        if ((!id.empty() && expected_id != RC::to_wstring(id)) || !verify_stock_bed_id(bed, expected_id)) return {};
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        const auto points = reputation(instance, bed, *profile);
+        if (!points || !recovery_listen_seat(roster, canonical)) return {};
+        auto anchor = recovery_anchor(world, roster.map, *points < profile->minimum && profile->faction ? "alternate" : "arrow",
+            RC::to_utf8_string(expected_id), rules, target);
+        if (anchor && diagnostic) *diagnostic = {};
+        return anchor;
+    }
+}
+
+std::optional<rest::SavedRestRoute> rest::inspect_saved_rest(const host_resume::OrdinaryObservation& host,
+    std::string_view& diagnostic)
+{
+    diagnostic = "scripted_travel_rest_host_unavailable";
+    if (!recovery_host(host)) return {};
+    const auto route = read_saved_rest(host.connection->pawns.front().save, host.map, nullptr);
+    diagnostic = route ? "" : "scripted_travel_rest_route_unavailable";
+    return route;
+}
+
+std::optional<silverfish::native_host_travel::Arrival> rest::warp_saved_rest(const session::HostRoster& roster,
+    Unreal::UObject* canonical, const SavedRestRoute& expected, bool inspect_only, std::string_view& diagnostic)
+{
+    diagnostic = "scripted_travel_rest_host_unavailable";
+    if (expected.source.empty() || roster.map != expected.destination || !recovery_listen_seat(roster, canonical)) return {};
+    const auto current = read_saved_rest(canonical, expected.source, nullptr);
+    diagnostic = "scripted_travel_rest_route_changed";
+    if (!current || *current != expected) return {};
+    // The item uses the Observatory bed for a fresh campaign. Party recovery
+    // keeps its separate Player Start for the same unbound stock save.
+    silverfish::native_host_travel::StockMarker target;
+    diagnostic = "scripted_travel_rest_marker_unavailable";
+    if (!faction_rest_anchor(roster, canonical, expected.bed, {}, nullptr, &target)) return {};
+    target.exact_host_anchor = true;
+    return silverfish::native_host_travel::warp_stock_party(roster, target, inspect_only, diagnostic);
+}
+
+bool rest::settle_wipe_retention(const party::Target& target, const RecoveryRules& expected, bool inspect_only)
+{
+    const auto next = expected.after_wipe();
+    if (next == expected) return true;
+    if (target.seat != party::Seat::host || target.save != target.canonical_save ||
+        silverfish::native_save_scope::selected_id() != target.scope) return false;
+    const auto roster = session::observe_host_roster(target.world, target.map, target.controller, target.pawn);
+    if (!roster.roster || roster.roster->driver != target.driver ||
+        !recovery_listen_seat(*roster.roster, target.save) || recovery_rules(target.save) != expected) return false;
+    if (inspect_only) return true;
+
+    auto* storage = field<Unreal::FStructProperty>(target.save, STR("GameRules"));
+    auto* slots = field<Unreal::FIntProperty>(storage->GetStruct().Get(),
+        STR("Items_KeptOnDeath_14_9602AB054254974168B43BB0C2924307"));
+    if (!slots) return false;
+    slots->SetPropertyValueInContainer(storage->ContainerPtrToValuePtr<void>(target.save), next.keep_slots);
+    return recovery_rules(target.save) == next;
 }
 
 std::optional<rest::RecoveryRoute> rest::inspect_recovery_route(const host_resume::OrdinaryObservation& host,
@@ -1483,22 +1569,11 @@ std::optional<rest::RecoveryAnchor> rest::resolve_recovery_arrival(const session
         if (current && diagnostic) *diagnostic = "party_recovery_plan_changed";
         return {};
     }
+    if (!expected.default_start) return faction_rest_anchor(roster, canonical, expected.bed, expected.rules, diagnostic);
     if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
-    auto* world = roster.world;
-    const auto resolve = [&](std::string_view placement) {
-        auto anchor = recovery_anchor(world, expected.destination, placement, expected.bed, expected.rules);
-        if (anchor && diagnostic) *diagnostic = {};
-        return anchor;
-    };
-    if (expected.default_start) return resolve("player_start");
-    const auto* profile = recovery_profile(world);
-    auto* bed = profile ? recovery_actor(world, *profile, profile->bed, bed_class) : nullptr;
-    if (!bed || !authority(bed, world) || !exact_bed_profile(bed, *profile, world) ||
-        !verify_stock_bed_id(bed, recovery_bed_id(*profile))) return {};
-    auto* instance = object_field(world, STR("OwningGameInstance"));
-    const auto points = reputation(instance, bed, *profile);
-    if (!points || !recovery_listen_seat(roster, canonical)) return {};
-    return resolve(*points < profile->minimum && profile->faction ? "alternate" : "arrow");
+    auto anchor = recovery_anchor(roster.world, expected.destination, "player_start", expected.bed, expected.rules);
+    if (anchor && diagnostic) *diagnostic = {};
+    return anchor;
 }
 
 std::optional<rest::RecoveryAnchor> rest::inspect_recovery(const host_resume::OrdinaryObservation& host,

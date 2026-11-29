@@ -449,6 +449,12 @@ namespace
         if (!observation || !observation->connection || observation->connection->pawns.empty() ||
             observation->connection->pawns.front().actor != pawn || observation->connection->pawns.front().save != save)
             return "stock_party_wipe_host_owner_unavailable";
+        if (argument == "keep-slots")
+        {
+            const auto route = wipe_test::inspect_recovery_route(*observation);
+            if (!route || !route->rules.extraction) return "stock_party_wipe_retention_unavailable";
+            return std::format("stock-party-wipe-keep-slots\t{}", route->rules.keep_slots);
+        }
         constexpr std::string_view restore_travel = "restore-travel|";
         if (argument.starts_with(restore_travel))
             return restore_stock_party_wipe_travel(*observation, world, pawn, save, argument.substr(restore_travel.size()));
@@ -497,7 +503,7 @@ namespace
             !stock_party_wipe_seed(remote, detached, std::span{fields}.subspan<4, 2>()))
             return "stock_party_wipe_host_seed_unverified";
         if (!witness.original) witness = {world, save, anchor->rules};
-        const wipe_test::RecoveryRules rules{extraction, false, false, extraction ? 1 : 0};
+        const wipe_test::RecoveryRules rules{extraction, extraction, extraction, extraction ? 1 : 0};
         schema.write(save, rules);
         const auto staged = wipe_test::inspect_recovery(*observation);
         if (!staged || staged->rules != rules || staged->bed != anchor->bed || staged->actor != anchor->actor)
@@ -650,6 +656,92 @@ namespace
             inventory.empty() ? "-" : inventory, party_fixture::downed(pawn->GetWorld(), pawn) ? 1 : 0);
     }
 
+    struct StockBoneWitness
+    {
+        U::FWeakObjectPtr pawn, world;
+        U::FVector position;
+        U::FRotator facing;
+    };
+    std::optional<StockBoneWitness> stock_bone_witness;
+
+    std::string stock_party_bone(U::UWorld* world, U::AActor* pawn, std::string_view argument)
+    {
+        if (party_fixture::downed(world, pawn)) return "stock_party_bone_owner_downed";
+        if (argument == "restore")
+        {
+            if (!stock_bone_witness || stock_bone_witness->pawn.Get() != pawn ||
+                stock_bone_witness->world.Get() != world ||
+                !pawn->K2_TeleportTo(stock_bone_witness->position, stock_bone_witness->facing))
+                return "stock_party_bone_restore_unverified";
+            stock_bone_witness.reset();
+            return "stock-party-bone-restored";
+        }
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+        const auto delimiter = argument.find('|');
+        const auto verb = argument.substr(0, delimiter);
+        if (delimiter == argument.npos || (verb != "visible" && verb != "interact"))
+            return "stock_party_bone_arguments";
+        argument.remove_prefix(delimiter + 1);
+        FixtureVector source{};
+        for (std::size_t index = 0; index < source.size(); ++index)
+        {
+            const auto end = argument.find('|');
+            const auto text = argument.substr(0, end);
+            const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), source[index]);
+            if (error != std::errc{} || last != text.data() + text.size() || !std::isfinite(source[index]) ||
+                std::abs(source[index]) > 1.e8 || (end == argument.npos) != (index == source.size() - 1))
+                return "stock_party_bone_arguments";
+            if (end != argument.npos) argument.remove_prefix(end + 1);
+        }
+        auto* type = find<U::UClass>(STR("/Game/Classes/Actors/BoneBag_BP.BoneBag_BP_C"));
+        if (!type) return "stock_party_bone_class_waiting";
+        std::vector<U::AActor*> actors;
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+        U::AActor* bag{};
+        for (auto* actor : actors)
+        {
+            if (!live(actor) || actor->GetWorld() != world || actor->GetClassPrivate() != type ||
+                !actor->GetActorEnableCollision()) continue;
+            const auto p = actor->K2_GetActorLocation();
+            if (std::hypot(p.X() - source[0], p.Y() - source[1]) > 2. || std::abs(p.Z() - source[2]) > 150.) continue;
+            if (bag) return "stock_party_bone_ambiguous";
+            bag = actor;
+        }
+        if (!bag) return "stock-party-bone-absent";
+        if (verb == "visible") return "stock-party-bone-visible";
+        auto* box = object_field(bag, STR("Box"));
+        const auto aim = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        auto* capsule = object_field(pawn, STR("CapsuleComponent"));
+        CrateFixtureFloor floor;
+        party_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
+        auto* half_height = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
+        if (!aim || !exact(box, stock_box_type) || !floor.qualified() || !half_height)
+            return "stock_party_bone_scope_unavailable";
+        height.invoke(capsule);
+        const auto half = half_height->GetPropertyValueInContainer(height.data.data());
+        if (!std::isfinite(half) || half < 20. || half > 150.) return "stock_party_bone_height_unavailable";
+        const auto original = pawn->K2_GetActorLocation();
+        const auto facing = pawn->K2_GetActorRotation();
+        constexpr std::array offsets{std::array{120., 0.}, std::array{-120., 0.}, std::array{0., 120.},
+            std::array{0., -120.}, std::array{85., 85.}, std::array{-85., 85.}, std::array{85., -85.},
+            std::array{-85., -85.}};
+        for (const auto& offset : offsets)
+        {
+            const auto x = source[0] + offset[0], y = source[1] + offset[1];
+            const auto ground = floor.ground(pawn, pawn, bag, x, y, source[2] + 110., source[2] - 180.);
+            if (!ground || !pawn->K2_TeleportTo(U::FVector{x, y, *ground + half + 3.}, facing)) continue;
+            const auto pressed = silverfish::stock_door_fixture::press(pawn, box, *aim,
+                "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
+            if (pressed != "stock_interact_pressed") continue;
+            stock_bone_witness = StockBoneWitness{pawn, world, original, facing};
+            return "stock-party-bone-interact";
+        }
+        return pawn->K2_TeleportTo(original, facing) ? "stock_party_bone_aim_waiting" : "stock_party_bone_restore_unverified";
+#else
+        return "stock_party_bone_floor_probe_not_compiled";
+#endif
+    }
+
     std::string stock_party_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -679,6 +771,7 @@ namespace
         if (request.action >= 104)
         {
             if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
+            if (request.action == 130) return stock_party_bone(world, local, request.pawn);
             if (request.action == 104) return stock_party_wipe_setup(seat, world, local, canonical, request.pawn, host);
             if (request.action == 106 || request.action == 107)
                 return stock_party_wipe_menu(seat, request.action, request.pawn);

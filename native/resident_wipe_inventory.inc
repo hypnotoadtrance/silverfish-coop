@@ -158,7 +158,7 @@ namespace silverfish::native_resident_wipe_inventory
     struct Plan
     {
         std::shared_ptr<const Frozen> before;
-        StockFrame after;
+        StockFrame after, bag;
         Unreal::UObject* proposed() const { return after ? after.get() : before->frame.get(); }
     };
 
@@ -189,7 +189,6 @@ namespace silverfish::native_resident_wipe_inventory
     {
         if (!Unreal::IsInGameThreadRaw() || !frozen || !live(frozen->frame.get()) || !party::downed(frozen->owner.get()))
             return {.reason = "native_resident_wipe_frozen_owner_unavailable"};
-        if (rules.lose_slot_per_death) return {.reason = "native_resident_wipe_slot_loss_unavailable"};
         const auto keep_slots = rules.keep_slots.value_or(0);
         if (keep_slots < 0 || keep_slots > 10 || selected.size() > static_cast<std::size_t>(keep_slots))
             return {.reason = "native_resident_wipe_invalid_selection_limit"};
@@ -223,10 +222,10 @@ namespace silverfish::native_resident_wipe_inventory
             const bool chosen = choices.erase(guid) != 0;
             if (chosen && policy != "selectable") return {.reason = "native_resident_wipe_item_cannot_be_kept"};
             const bool retained = chosen || policy == "locked";
-            if (!retained && policy != "excluded" && (rules.drop_bone_pile || item.important))
-                return {.reason = "native_resident_wipe_bag_unavailable"};
-            partition.choices.emplace(guid, Choice{retained ? Disposition::Keep : Disposition::Discard});
-            (retained ? result.kept : result.discarded).push_back(item.guid);
+            const bool dropped = !retained && policy != "excluded" && (rules.drop_bone_pile || item.important);
+            const auto disposition = retained ? Disposition::Keep : dropped ? Disposition::Drop : Disposition::Discard;
+            partition.choices.emplace(guid, Choice{disposition});
+            (retained ? result.kept : dropped ? result.dropped : result.discarded).push_back(item.guid);
         }
         if (!choices.empty()) return {.reason = "native_resident_wipe_item_unavailable"};
 
@@ -249,8 +248,26 @@ namespace silverfish::native_resident_wipe_inventory
             if (!matches_store(inventory, entry->property, entry->projected.get(), entry->destination))
                 return {.reason = "native_resident_wipe_plan_unverified"};
         }
-        result.plan = std::make_shared<Plan>(Plan{frozen, std::move(after)});
+        StockFrame bag;
+        if (!partition.bag_rows.empty())
+        {
+            bag = make_frame();
+            if (!bag || !blank_bag(inventory, bag.get()) || partition.bag_rows.size() != result.dropped.size())
+                return {.reason = "native_resident_wipe_bag_snapshot_unavailable"};
+            Unreal::FScriptArrayHelper rows(inventory.backpack,
+                inventory.backpack->ContainerPtrToValuePtr<void>(bag.get()));
+            for (const auto* row : partition.bag_rows)
+                inventory.row->CopyCompleteValue(rows.GetRawPtr(rows.AddValue()), row);
+            if (!verify_rows(inventory, rows, partition.bag_rows) || !bag_gear_empty(inventory, bag.get()))
+                return {.reason = "native_resident_wipe_bag_snapshot_unverified"};
+        }
+        result.plan = std::make_shared<Plan>(Plan{frozen, std::move(after), std::move(bag)});
         return result;
+    }
+
+    Unreal::UObject* prepared_bag(const std::shared_ptr<const Plan>& plan)
+    {
+        return Unreal::IsInGameThreadRaw() && plan && live(plan->bag.get()) ? plan->bag.get() : nullptr;
     }
 
     Commit commit(std::span<const OwnerCommit> owners)
@@ -273,6 +290,10 @@ namespace silverfish::native_resident_wipe_inventory
                 (target.seat == party::Seat::guest && owners.size() != 1) || !party::downed(target) ||
                 !saves.insert(target.save).second || !pawns.insert(target.pawn).second)
                 return {false, "native_resident_wipe_commit_owner_unavailable"};
+            if (owner.admitted_bag_escrow != owner.plan->bag.get() ||
+                (owner.admitted_bag_escrow && !live(owner.admitted_bag_escrow)))
+                return {false, "native_resident_wipe_bag_escrow_unavailable"};
+
             auto* before = owner.plan->before->frame.get();
             auto* after = owner.plan->proposed();
             if (!bounded(inventory, target.save) || !live(before) || !live(after) ||

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_rest, party
+from tools.silverfish import native_resident_bags, native_rest, party
 from tools.silverfish.service import Host
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.travel import OBSERVATORY
@@ -20,6 +20,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
             resident_native_host=True, stopping=False, transitioning=False, native_checkpoint_unsafe=False,
             item_travel_pending=lambda: False, world_flush_supported=False, checkpoint_native=AsyncMock(return_value=8),
             control=SimpleNamespace(event=Mock()),
+            resident_bags=native_resident_bags.HostBags(),
         )
         self.proof = {"map": OBSERVATORY, "pawn": "host-pawn", "actor": actor, "bed": bed, "level": level,
                       "location": [1, 2, 3], "eligible": True, "hours": 2, "before": 14400, "after": 21600}
@@ -48,6 +49,10 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock())
         host.resident_party = SimpleNamespace(visit=None)
         host.resident_wipe = SimpleNamespace(draft=None)
+        host.resident_placed_pickups = SimpleNamespace(pending={})
+        host.resident_drops = SimpleNamespace(pending={})
+        host.service_resident_placed_pickups = AsyncMock()
+        host.service_resident_transport = AsyncMock()
         host.service_native_rest_requests = partial(Host.service_native_rest_requests, host)
         host.service_guest_native_batch = AsyncMock()
         host.service_requests = AsyncMock()
@@ -79,6 +84,16 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         ]))
         with self.assertRaisesRegex(native_rest.RestRefused, "native_rest_bridge_busy"):
             await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9)
+        self.host.checkpoint_native.assert_not_awaited()
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+        self.assertFalse(self.host.stopping)
+
+    async def test_rest_defers_before_changing_stock_time_during_uncertain_bag_claim(self):
+        self.host.resident_bags.pending["bone-bag"] = (("session", "visit", OBSERVATORY), "claim")
+        bridge = SimpleNamespace(command=AsyncMock())
+        with self.assertRaisesRegex(party.RuleError, native_resident_bags.PENDING):
+            await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9)
+        bridge.command.assert_not_awaited()
         self.host.checkpoint_native.assert_not_awaited()
         self.assertFalse(self.host.native_checkpoint_unsafe)
         self.assertFalse(self.host.stopping)

@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_host_save, native_wire_quest
+from tools.silverfish import native_host_save, native_resident_bags, native_wire_quest, party
 from tools.silverfish.campaign import CampaignFormatError, CampaignStore
 from tools.silverfish.service import Host
 from tools.silverfish.travel import BOROUGH, CROSSROADS, OBSERVATORY
@@ -72,6 +72,8 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.host.pending_host_save = None
         self.host.pending_guest_saves = {}
         self.host.party = {}
+        self.host.resident_placed_pickups = SimpleNamespace(pending={})
+        self.host.resident_bags = native_resident_bags.HostBags()
         native_host_save.directory(self.host.native_profile).mkdir(parents=True)
         self.host.allowed_maps = {CROSSROADS}
         self.host.last_game = {"state": "hosting", "map": CROSSROADS,
@@ -115,6 +117,16 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.missing_proof = True
         with self.assertRaisesRegex(RuntimeError, "exact detached guest save"):
             await self.host.checkpoint_native(self.bridge)
+        self.host.commit_checkpoint.assert_not_awaited()
+
+    async def test_unresolved_bag_claim_defers_checkpoint_and_map_departure(self):
+        seat = ("session", "visit", CROSSROADS, "campaign", "host-pawn", "host")
+        self.host.resident_bags.pending["bone-bag"] = seat, "claim"
+        with self.assertRaisesRegex(party.RuleError, native_resident_bags.PENDING):
+            await self.host.checkpoint_native(self.bridge)
+        self.assertEqual(await self.host.switch_zone(self.bridge, None, OBSERVATORY, None, {"host": "host"}),
+                         {"ok": False, "error": native_resident_bags.PENDING})
+        self.bridge.command.assert_not_awaited()
         self.host.commit_checkpoint.assert_not_awaited()
 
     async def test_ordinary_party_update_cannot_save_a_half_persisted_pickup(self):

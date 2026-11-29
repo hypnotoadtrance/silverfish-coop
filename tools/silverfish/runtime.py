@@ -35,7 +35,7 @@ from . import native_guest_drop_projection, native_guest_drop_record, native_gue
 from . import native_crate_outcome, native_loot, native_pickup_audio, native_world_loot
 from . import native_loose_pickup, native_resident_inventory_drop, native_resident_placed_pickup
 from . import native_mushrooms, native_critters
-from . import native_prop_carry, native_resident_party, native_resident_wipe
+from . import native_prop_carry, native_resident_bags, native_resident_party, native_resident_wipe
 from . import native_flare
 from . import native_stock_enemy_drops
 from . import native_flashlight, native_lantern, native_stock_door, native_stock_switch
@@ -4703,7 +4703,7 @@ class Bridge:
                        (5, 6) if action == native_board_contract.MENU_OPEN else
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
                        (4,) if action == native_resident_consumable.ACTION and self.local_bridge is not None else
-                       (16,) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
+                       (16, 20) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
                        (11,) if action in (native_resident_placed_pickup.VIEW, native_resident_inventory_drop.COMMAND)
                        and self.local_bridge is not None else
                        (10 if self.resident_guest_native_status and action == native_world_loot.PRESENT_CLAIM else 9,)
@@ -4724,6 +4724,13 @@ class Bridge:
                     or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body):
                 raise ValueError("Invalid resident NPC barter view payload")
             limits = None
+        elif action in native_resident_bags.BODY_COMMANDS:
+            if (self.local_bridge is None or not isinstance(catalog_body, bytes) or len(header) > 1536
+                    or not 0 < len(catalog_body) <= (20 * 1024 if action == native_resident_bags.FRAME
+                                                     else native_resident_bags.BAG_BODY_LIMIT)
+                    or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body):
+                raise ValueError("Invalid resident bone bag payload")
+            limits = None
         elif action == native_stock_reputation.PROJECT:
             if self.local_bridge is None:
                 raise RuntimeError("Native reputation requires the resident in-memory bridge")
@@ -4742,17 +4749,20 @@ class Bridge:
                     or catalog_body and (not catalog_body.endswith(b"\n") or not _GUEST_UI_BYTES.fullmatch(catalog_body))):
                 raise ValueError("Invalid resident stash view payload" if action == native_stash.RENDER_MEMORY
                                  else "Invalid stock merchant catalog")
-        elif catalog_body is not None and not barter_view:
+        elif catalog_body is not None and not barter_view and action not in native_resident_bags.BODY_COMMANDS:
             raise ValueError("This command does not accept a catalog body")
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
+            if action in native_resident_bags.COMMANDS:
+                raise RuntimeError("Native bone bags require the resident in-memory bridge")
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
                           "native-resident-transport-stock", "native-resident-host-scripted-travel",
+                          "native-resident-host-rest-travel",
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
                           *native_resident_combat.ACTIONS,
                           *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS):
@@ -4775,6 +4785,12 @@ class Bridge:
                 from .native_resident_transport import parse_reply
 
                 return parse_reply(raw, fields)
+            if action == "native-resident-host-rest-travel":
+                from .native_resident_transport import parse_rest_reply
+
+                return parse_rest_reply(raw, fields)
+            if action in native_resident_bags.COMMANDS:
+                return native_resident_bags.parse_reply(raw, fields)
             if action == native_resident_inventory_drop.COMMAND:
                 return native_resident_inventory_drop.parse_reply(raw, fields)
             if action in (native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW):

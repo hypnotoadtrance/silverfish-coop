@@ -217,6 +217,30 @@ def _wipe_guid_set(state):
     return {row.split(":", 1)[1] for row in state["inventory"]}
 
 
+async def _bone_action(fixture, verb, bag, expected):
+    position = "|".join(map(str, bag["position"]["location"])) if bag else None
+    argument = f"{verb}|{position}" if position else verb
+    reply = None
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                reply = await fixture.action(130, argument)
+                if reply == expected:
+                    return
+                assert reply in (b"zone_fixture_pause_lease_unavailable", b"stock-party-bone-visible",
+                                 b"stock-party-bone-absent", b"stock_party_bone_class_waiting",
+                                 b"stock_party_bone_aim_waiting"), (verb, reply)
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Bone pile {verb} expected {expected!r}, last reply {reply!r}") from error
+
+
+def _bone_recovered(before, after, bag):
+    guids = [row.split(":", 1)[1] for row in after["inventory"]]
+    assert len(guids) == len(set(guids)), after
+    assert set(guids) == _wipe_guid_set(before) | set(bag["dropped"]), (before, after, bag)
+
+
 def _wipe_shared_inventory(state):
     backpack, equipment = set(), {}
     for row in state["inventory"]:
@@ -305,13 +329,32 @@ async def prove_guest_wipe(shared, fixture, client, identity):
         assert done["wipe"] == accepted["id"], (done, accepted)
         current = await _wipe_state(fixture, "local")
         _wipe_recovered(current, before, staging, own[0])
+        bag = done.get("guest_bag")
+        if mode == "extract":
+            assert own[1] in bag["dropped"], bag
+
+            def published():
+                rows = client.gameplay.get("native_backpacks", {})
+                expected = {key: bag[key] for key in ("owner_id", "position", "count")}
+                return rows.get(bag["id"]) == expected and done["host_bag"]["id"] not in rows
+
+            await wait_for(published, "guest's owner-scoped bone pile", timeout=10)
+            await _bone_action(fixture, "visible", done["host_bag"], b"stock-party-bone-absent")
+            await _bone_action(fixture, "interact", bag, b"stock-party-bone-interact")
+            await wait_for(lambda: any(
+                row.get("event") == "native_resident_bag_inventory_applied" and row.get("bag") == bag["id"]
+                and row.get("count") == bag["count"] for row in worker_events(client.control)
+            ), "exact guest bone pile inventory application", timeout=14)
+            await _bone_action(fixture, "visible", bag, b"stock-party-bone-absent")
+            _bone_recovered(current, await _wipe_state(fixture, "local"), bag)
+            await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
         assert (client.host_session, client.zone_epoch, client.last_game.get("map"), client.last_game.get("state"),
                 client.last_game.get("save_scope"), client.last_game.get("server_connection")) == (
                     identity["session"], identity["visit"], identity["map"], "connected", identity["scope"], True,
                 ), client.last_game
         assert fingerprint(client.bridge.process.profile) == before_files
         _write(shared, f"a-{names}-proof", identity, verified=True, wipe=done["wipe"],
-               before=before, after=current, stock_continue=True, no_guest_save=True)
+               before=before, after=current, stock_continue=True, no_guest_save=True, bone_recovered=bool(bag))
         cases[mode] = {"wipe": done["wipe"], "selected": selection, "health": current["health"],
                        "regen": current["regen"], "position": current["position"]}
     _write(shared, "a-stock-wipe-proof", identity, verified=True, cases=cases, stock_continue=True,
@@ -363,7 +406,8 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         expected_limit = 1 if mode == "extract" else None
         expected_choice = tuple(guest_items[:1]) if mode == "extract" else ()
         assert draft and draft.identifier == first["wipe"] and draft.members.keys() == {"host", character}
-        assert draft.rules.keep_slots == expected_limit and not draft.rules.drop_bone_pile and not draft.rules.lose_slot_per_death
+        assert draft.rules.keep_slots == expected_limit and draft.rules.drop_bone_pile == (mode == "extract")
+        assert draft.rules.lose_slot_per_death == (mode == "extract")
         assert draft.choices.keys() == {character} and draft.choices[character][1] == expected_choice
         assert not draft.can_commit and host.resident_wipe.recovery is None and not host.party["pending_spawns"] and same_world()
         assert await _wipe_screen(fixture) == initial
@@ -390,13 +434,35 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         _wipe_recovered(remote, guest_before, staging, guest_items[0])
         assert math.dist(local["position"], remote["position"]) >= 90, (local, remote)
         _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
-        _write(shared, f"b-{names}-recovered", identity, wipe=first["wipe"], receipt=receipt)
-        guest = await _read(shared, f"a-{names}-proof", identity)
+        bags = {}
+        if mode == "extract":
+            assert await _wipe_action(fixture, 104, "keep-slots", "stock-party-wipe-keep-slots", 2) == ["0"]
+            for name, owner, item in (("host_bag", "host", host_items[1]), ("guest_bag", character, guest_items[1])):
+                bag_id = draft.bag_id(owner)
+                row = host.party["native_backpacks"][bag_id]
+                dropped = draft.plans[owner].dropped
+                assert row["owner_id"] == owner and row["claimed"] is False and row["count"] == len(dropped), row
+                assert item in dropped, (item, dropped)
+                bags[name] = {"id": bag_id, "dropped": list(dropped),
+                              **{key: row[key] for key in ("owner_id", "position", "count")}}
+        _write(shared, f"b-{names}-recovered", identity, wipe=first["wipe"], receipt=receipt, **bags)
+        guest = await _read(shared, f"a-{names}-proof", identity, timeout=45 if bags else 14)
         assert guest["verified"] and guest["wipe"] == first["wipe"]
         assert math.dist(remote["position"], guest["after"]["position"]) <= 55, (remote, guest)
+        if bags:
+            assert guest["bone_recovered"] and host.party["native_backpacks"][bags["guest_bag"]["id"]]["claimed"]
+            _bone_recovered(remote, await _wipe_state(fixture, pawn), bags["guest_bag"])
+            bag = bags["host_bag"]
+            await _bone_action(fixture, "interact", bag, b"stock-party-bone-interact")
+            await wait_for(lambda: host.party["native_backpacks"][bag["id"]]["claimed"],
+                           "host's exact stock bone pile claim", timeout=12)
+            await _bone_action(fixture, "visible", bag, b"stock-party-bone-absent")
+            _bone_recovered(local, await _wipe_state(fixture, "local"), bag)
+            await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
         _write(shared, f"b-{names}-proof", identity, verified=True, wipe=first["wipe"],
                guest_first=True, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
-               rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True)
+               rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,
+               bone_recovered=bool(bags))
         cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["waiting"]["selected"],
                        "rest": actor, "health": [local["health"], remote["health"]],
                        "regen": [local["regen"], remote["regen"]], "guest_first": True}

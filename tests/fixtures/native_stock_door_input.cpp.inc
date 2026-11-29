@@ -97,6 +97,45 @@ namespace silverfish::stock_door_fixture
         return current() ? "stock_inventory_tab_invoked" : "stock_inventory_tab_owner_changed";
     }
 
+    std::string_view hold_stock_reload(U::UObject* pawn)
+    {
+        const auto& binding = resident.binding;
+        const auto current = [&] {
+            return available() && binding.pawn.Get() == pawn && live_scope(binding) && resident_visit_matches() &&
+                standing(pawn) && Clock::now() < binding.expires && !event_depth;
+        };
+        if (!env_flag("SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF") || !fixture_enabled() || !current())
+            return "stock_reload_hold_owner_unavailable";
+        auto* action = find<U::UObject>(STR("/Game/Classes/Player/Player_Inputs/IA_Reload.IA_Reload"));
+        auto* changing = field<U::FBoolProperty>(pawn, STR("IsChangingAmmo"));
+        if (!live(action) || !changing || changing->GetPropertyValueInContainer(pawn))
+            return "stock_reload_hold_input_unavailable";
+        auto* pawn_type = pawn->GetClassPrivate();
+        const auto started = bind_wrapper(pawn_type, action, STR(
+            "/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Reload_K2Node_EnhancedInputActionEvent_31"), 2);
+        const auto triggered = bind_wrapper(pawn_type, action, STR(
+            "/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Reload_K2Node_EnhancedInputActionEvent_30"), 1);
+        ValueFactory factory;
+        if (!started.function.Get() || !triggered.function.Get() || !factory.bind(action, started.value->GetStruct().Get()))
+            return "stock_reload_hold_wrappers_unavailable";
+        factory.dispatch(pawn, action, started, true);
+        if (!current()) return "stock_reload_hold_owner_changed";
+
+        alignas(std::max_align_t) std::array<std::byte, 0x40> input_value{};
+        alignas(std::max_align_t) std::array<std::byte, 0x30> parameters{};
+        StructParameter result(factory.output, input_value.data());
+        StructParameter value(triggered.value, parameters.data());
+        factory.make_value(input_value.data(), 1.0);
+        triggered.value->CopyCompleteValue(triggered.value->ContainerPtrToValuePtr<void>(parameters.data()),
+            factory.output->ContainerPtrToValuePtr<void>(input_value.data()));
+        triggered.elapsed->SetPropertyValueInContainer(parameters.data(), 0.35f);
+        triggered.triggered->SetPropertyValueInContainer(parameters.data(), 0.35f);
+        triggered.source->SetObjectPropertyValue(triggered.source->ContainerPtrToValuePtr<void>(parameters.data()), action);
+        pawn->ProcessEvent(static_cast<U::UFunction*>(triggered.function.Get()), parameters.data());
+        return current() && changing->GetPropertyValueInContainer(pawn) ? "stock_reload_hold_opened"
+            : "stock_reload_hold_did_not_open";
+    }
+
     template <bool host>
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
                                         const char* private_flag)
