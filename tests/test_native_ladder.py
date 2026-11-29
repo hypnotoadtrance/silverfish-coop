@@ -43,8 +43,11 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
             pickup_audio=SimpleNamespace(frame=lambda *args, **kwargs: None),
         )
         host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
-        bridge = SimpleNamespace(command=AsyncMock(side_effect=[{"ack": {"message": state}}
-                                                                for state in ("mounted", "released")]))
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            {"ack": {"message": "mounted"}},
+            RuntimeError(native_ladder.WAITING_FOR_SNAP),
+            {"ack": {"message": "released"}},
+        ]))
 
         def request(edge, visit=VISIT):
             return {"action": native_ladder.ACTION, "operation_id": uuid.uuid4().hex,
@@ -61,23 +64,55 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
 
         unauthorized = service.Host.guest_request(host, "unknown", request("mount"))
         self.assertEqual(unauthorized, {"ok": False, "error": "guest_not_active"})
-        for edge, state in (("mount", "mounted"), ("release", "released")):
-            with self.subTest(edge=edge):
-                self.assertEqual(await dispatch(request(edge)), {"ok": True, "native_ladder": {"state": state}})
+        mount, release = request("mount"), request("release")
+        self.assertEqual(await dispatch(mount), {"ok": True, "native_ladder": {"state": "mounted"}})
+        self.assertEqual(await dispatch(release), {"ok": False, "error": native_ladder.WAITING_FOR_SNAP})
+        self.assertEqual(await dispatch(release), {"ok": True, "native_ladder": {"state": "released"}})
         self.assertEqual(await dispatch(request("release", SESSION)), {"ok": False, "error": "ladder_scope_unavailable"})
         self.assertEqual(bridge.command.await_args_list, [
             call(native_ladder.COMMAND, SCOPE, VISIT, CROSSROADS, CHARACTER, PAWN, edge, "5", "-7", "9",
-                 timeout=2, update_status=False)
-            for edge in ("mount", "release")
+                 body["operation_id"], timeout=2, update_status=False)
+            for edge, body in (("mount", mount), ("release", release), ("release", release))
         ])
 
-    def test_ladder_reply_cannot_accept_other_pawn_or_action(self):
-        request = ["fixture", native_ladder.COMMAND, SCOPE, VISIT, CROSSROADS, CHARACTER, PAWN, "mount", "5", "-7", "9"]
-        base = [native_ladder.REPLY, "1", request[0], *request[2:7]]
+    async def test_waiting_release_reuses_operation_and_cannot_replay_after_travel(self):
+        scope = SESSION, VISIT, CROSSROADS, PAWN
+        target = "ladder:release:5,-7,9"
+        operation = "d" * 32
+        for travel in (False, True):
+            with self.subTest(travel=travel):
+                current = scope
+                released = {"ok": True, "native_ladder": {"state": "released"}}
+                attempts = 0
+
+                async def reply(*args):
+                    nonlocal attempts, current
+                    attempts += 1
+                    if attempts == 1:
+                        if travel:
+                            current = SESSION, "e" * 32, CROSSROADS, PAWN
+                        raise ValueError(native_ladder.WAITING_FOR_SNAP)
+                    return released
+
+                client = SimpleNamespace(stock_interaction_scope=lambda: current, gameplay_action=AsyncMock(side_effect=reply))
+                if travel:
+                    with self.assertRaisesRegex(ValueError, "ladder_scope_unavailable"):
+                        await native_ladder.report(client, scope, operation, target)
+                else:
+                    self.assertEqual(await native_ladder.report(client, scope, operation, target), released)
+                self.assertEqual(client.gameplay_action.await_args_list,
+                                 [call(native_ladder.ACTION, operation, f"{VISIT}@{target}")] * (1 if travel else 2))
+
+    def test_ladder_reply_cannot_accept_other_pawn_action_or_operation(self):
+        request = ["fixture", native_ladder.COMMAND, SCOPE, VISIT, CROSSROADS, CHARACTER, PAWN, "mount", "5", "-7", "9",
+                   "d" * 32]
+        base = [native_ladder.REPLY, "1", request[0], *request[2:7], request[11]]
         encode = lambda fields: "\t".join(fields) + "\n"
         self.assertEqual(native_ladder.parse_reply(encode([*base, "accepted", "mounted"]), request),
                          {"ack": {"message": "mounted"}})
         with self.assertRaisesRegex(RuntimeError, "did not match"):
-            native_ladder.parse_reply(encode([*base[:-1], PAWN + "0", "accepted", "mounted"]), request)
+            native_ladder.parse_reply(encode([*base[:-2], PAWN + "0", base[-1], "accepted", "mounted"]), request)
+        with self.assertRaisesRegex(RuntimeError, "did not match"):
+            native_ladder.parse_reply(encode([*base[:-1], "e" * 32, "accepted", "mounted"]), request)
         with self.assertRaisesRegex(RuntimeError, "did not verify"):
             native_ladder.parse_reply(encode([*base, "accepted", "released"]), request)

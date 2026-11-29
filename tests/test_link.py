@@ -1258,16 +1258,23 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.client.request({"action": "interact"}), {"ok": True})
                 await self.exchange(1200)
 
-        # aioquic can emit STOP_SENDING before the initial STREAM frame when
-        # cancellation happens while both are waiting for their first send.
+        # Another receive callback can flush an unsent request after its reply
+        # is cancelled and before the request coroutine resumes.
         self.assertEqual(self.client.statistics()["snapshot_requests_issued"], 2)
         self.assertEqual(self.client.statistics()["snapshot_client_timeouts"], 1)
         self.assertEqual(self.host.statistics()["snapshot_requests_received"], 2)
         self.assertEqual(self.host.statistics()["snapshot_replies_queued"], 0)
-        with patch.object(client, "transmit"):
+        stream_id = client._quic.get_next_available_stream_id()
+        with patch.object(client._quic, "datagrams_to_send", return_value=[]):
             request = asyncio.create_task(self.client.request({"action": "snapshot"}, timeout=1))
             await asyncio.sleep(0)
-        request.cancel()
+            stream = client._quic._streams[stream_id]
+            self.assertEqual(stream.sender.highest_offset, 0)
+            request.cancel()
+            self.assertTrue(client._actions[stream_id].response.cancelled())
+        client.transmit()
+        self.assertEqual(stream.sender._reset_error_code, link._SNAPSHOT_CANCELLED)
+        self.assertEqual(stream.sender.highest_offset, 0)
         with self.assertRaises(asyncio.CancelledError):
             await request
         self.assertEqual(await self.client.request({"action": "interact"}), {"ok": True})

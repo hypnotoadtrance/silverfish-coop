@@ -9472,7 +9472,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (sealed_package && parsed->count != 10) ||
             (tape_notice && parsed->count != 6) ||
             (scientist_progress && parsed->count != 9) ||
-            (ladder_apply && parsed->count != 11) ||
+            (ladder_apply && parsed->count != 12) ||
             ((party_host || party_guest) && parsed->count != party_projection_fields) ||
             ((wipe_host || wipe_guest) && parsed->count != wipe_fields) ||
             (guest_carry_arm && parsed->count != 6) || (guest_carry_refuse && parsed->count != 3) ||

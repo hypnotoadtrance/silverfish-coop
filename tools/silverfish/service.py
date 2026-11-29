@@ -3124,7 +3124,7 @@ class Host:
                 async with self.smg_holds.lock if self.smg_holds is not None else contextlib.nullcontext():
                     result = await native_loot.use_vehicle_pry_tool(self, bridge, character, target, request["operation_id"], action)
             elif action == native_ladder.ACTION:
-                result = await native_ladder.apply(self, bridge, character, target)
+                result = await native_ladder.apply(self, bridge, character, target, request["operation_id"])
             elif action == native_stock_door.ACTION:
                 result = await self.stock_doors.dispatch(
                     self, bridge, character, target, request["operation_id"], future, resident=self.resident_native_host,
@@ -9308,7 +9308,7 @@ class Client:
                 self.guest_ui.queue_stock_inventory(self)
             return result
         if native_ladder.target_parts(target):
-            return await self.gameplay_action(native_ladder.ACTION, operation, f"{self.zone_epoch}@{target}")
+            return await native_ladder.report(self, scope, operation, target)
         if native_stock_door.target_actor(target):
             return await self.gameplay_action(native_stock_door.ACTION, operation, target.removeprefix(native_stock_door.TARGET_PREFIX))
         if critter := native_critters.target_id(target):

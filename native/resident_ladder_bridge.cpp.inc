@@ -15,6 +15,12 @@ namespace resident_ladder
         Anchor anchor{};
     };
 
+    struct HostMount
+    {
+        Ladder ladder;
+        std::string visit, release_operation;
+    };
+
     struct GuestEdge
     {
         bool mount{};
@@ -31,10 +37,17 @@ namespace resident_ladder
     };
     thread_local GuestState guest;
     thread_local std::uint64_t sequence{};
-    thread_local std::vector<Ladder> host_mounts;
-    thread_local U::FWeakObjectPtr host_world;
+    thread_local std::vector<HostMount> host_mounts;
+    thread_local std::deque<HostMount> host_releases;
+    thread_local U::FWeakObjectPtr host_world, host_driver;
 
     void clear_guest() { guest = {}; }
+
+    void remember_release(HostMount receipt)
+    {
+        if (host_releases.size() >= 32) host_releases.pop_front();
+        host_releases.push_back(std::move(receipt));
+    }
 
     using calls::flag;
     using calls::live;
@@ -151,48 +164,88 @@ namespace resident_ladder
         }
     }
 
-    bool stop(U::UWorld* world, const Ladder& mounted)
+    bool released(U::AActor* actor, U::UObject* pawn)
+    {
+        if (!flag(actor, STR("Stick")).has_value() || owns(actor, pawn) ||
+            flag(pawn, STR("OnLadder")) != false) return false;
+        auto* movement = calls::object_field(pawn, STR("CharacterMovement"));
+        if (!calls::exact(movement, STR("/Script/Engine.CharacterMovementComponent")) ||
+            movement->GetOuterPrivate() != pawn) return false;
+        auto* mode = calls::member<U::FByteProperty>(movement, STR("MovementMode"));
+        const auto current = mode ? mode->GetPropertyValueInContainer(movement) : 0;
+        return current >= 1 && current <= 4; // Standard walking, nav walking, falling, or swimming.
+    }
+
+    enum class Release { verified, waiting_for_snap, unverified };
+
+    Release stop(U::UWorld* world, const Ladder& mounted)
     {
         auto* actor = U::Cast<U::AActor>(mounted.actor.Get());
-        auto* pawn = mounted.pawn.Get();
-        if (!box(world, actor) || !live(pawn) || !owns(actor, pawn)) return true;
+        auto* pawn = U::Cast<U::AActor>(mounted.pawn.Get());
+        auto* part = box(world, actor);
+        if (!part || !live(pawn) || pawn->GetWorld() != world || !live(mounted.save.Get()) ||
+            calls::object_field(pawn, STR("Save")) != mounted.save.Get() || anchor(part) != mounted.anchor)
+            return Release::unverified;
+        if (released(actor, pawn)) return Release::verified;
+        if (!owns(actor, pawn)) return Release::unverified;
         auto* action = calls::find<U::UFunction>(stop_call);
         auto* start = calls::field<U::FBoolProperty>(action, STR("Start"));
         if (!action || !start || action->GetOuterPrivate() != calls::find<U::UClass>(ladder_class) ||
             action->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) ||
             action->GetNumParms() != 1 || action->GetParmsSize() != 1 || action->GetReturnProperty() ||
             start->GetOffset_Internal() != 0 || !start->HasAnyPropertyFlags(U::CPF_Parm) ||
-            start->HasAnyPropertyFlags(U::CPF_OutParm)) return false;
+            start->HasAnyPropertyFlags(U::CPF_OutParm)) return Release::unverified;
+        // SnapToLadder keeps CanDismount false while its latent capsule move is running.
+        const auto can_dismount = flag(actor, STR("CanDismount"));
+        if (!can_dismount) return Release::unverified;
+        if (!*can_dismount) return Release::waiting_for_snap;
         std::byte data{};
         start->SetPropertyValueInContainer(&data, false);
         actor->ProcessEvent(action, &data);
-        return flag(pawn, STR("OnLadder")) == false && flag(actor, STR("Stick")) == false;
+        return mounted.actor.Get() == actor && mounted.pawn.Get() == pawn &&
+            calls::object_field(pawn, STR("Save")) == mounted.save.Get() &&
+            released(actor, pawn) && flag(actor, STR("Stick")) == false ? Release::verified : Release::unverified;
     }
 
     void maintain_host(const silverfish::native_host_resume::OrdinaryObservation* view)
     {
         auto* world = view && view->connection ? view->connection->world : nullptr;
-        if (host_world.Get() != world)
+        auto* driver = world ? view->connection->driver : nullptr;
+        if (host_world.Get() != world || host_driver.Get() != driver)
         {
             // An old world may be tearing down. Retire its weak bindings without invoking Blueprint there.
             host_mounts.clear();
+            host_releases.clear();
             host_world = world;
+            host_driver = driver;
             return;
         }
         if (!world || !view || !view->connection) return;
         const auto& scene = *view->connection;
-        std::erase_if(host_mounts, [&](const Ladder& bound) {
+        std::erase_if(host_mounts, [&](const HostMount& mount) {
+            const auto& bound = mount.ladder;
             auto* pawn = bound.pawn.Get();
-            if (!live(pawn) || !bound.actor.Get() || !owns(bound.actor.Get(), pawn)) return true;
+            if (!live(pawn) || !bound.actor.Get()) return true;
             const auto owner = std::ranges::find(scene.pawns, pawn, &observation::Pawn::actor);
-            if (owner != scene.pawns.end() && owner != scene.pawns.begin() && owner->save == bound.save.Get() &&
-                standing(pawn, owner->save) && flag(pawn, STR("OnLadder")) == true) return false;
-            return stop(world, bound);
+            const bool active = owner != scene.pawns.end() && owner != scene.pawns.begin() &&
+                owner->save == bound.save.Get() && standing(pawn, owner->save);
+            if (active && !mount.release_operation.empty())
+            {
+                if (owns(bound.actor.Get(), pawn) && flag(bound.actor.Get(), STR("CanDismount")) == false)
+                    return false;
+                if (stop(world, bound) != Release::verified) return false;
+                remember_release(mount);
+                return true;
+            }
+            if (!owns(bound.actor.Get(), pawn)) return !active || flag(pawn, STR("OnLadder")) == false;
+            if (active && flag(pawn, STR("OnLadder")) == true) return false;
+            return stop(world, bound) == Release::verified;
         });
     }
 
     std::string_view apply(const silverfish::native_host_resume::OrdinaryObservation& view,
-        std::string_view character, std::string_view pawn_name, bool mount, const Anchor& identity)
+        std::string_view visit, std::string_view character, std::string_view pawn_name, bool mount,
+        const Anchor& identity, std::string_view operation)
     {
         if (!view.roster || !view.connection || view.connection->pawns.empty()) return "ladder_scope_unavailable";
         const auto& scene = *view.connection;
@@ -203,20 +256,43 @@ namespace resident_ladder
         if (guest == peers.end() || guest->pawn_name != pawn_name || (mount && !standing(guest->pawn, guest->save)))
             return "ladder_guest_unavailable";
         maintain_host(&view);
-        const auto prior = std::ranges::find_if(host_mounts, [&](const auto& row) {
-            return row.pawn.Get() == guest->pawn && row.save.Get() == guest->save;
-        });
+        const auto same_pawn = [&](const HostMount& row) {
+            return row.ladder.pawn.Get() == guest->pawn && row.ladder.save.Get() == guest->save;
+        };
+        const auto prior = std::ranges::find_if(host_mounts, same_pawn);
         if (!mount)
         {
-            if (prior != host_mounts.end() && prior->anchor == identity)
+            if (std::ranges::any_of(host_releases, [&](const HostMount& row) {
+                    return same_pawn(row) && row.visit == visit && row.ladder.anchor == identity &&
+                        row.release_operation == operation;
+                })) return "released";
+            HostMount receipt;
+            if (prior == host_mounts.end())
             {
-                if (!stop(world, *prior)) return "ladder_stock_release_unverified";
+                const auto detached = find_ladder(world, guest->pawn, guest->save,
+                    [&](auto*, const auto& candidate) { return candidate == identity; });
+                if (!detached || !released(U::Cast<U::AActor>(detached->actor.Get()), guest->pawn))
+                    return "ladder_stock_release_unverified";
+                receipt = {*detached, std::string{visit}, std::string{operation}};
+            }
+            else
+            {
+                if (prior->visit != visit || prior->ladder.anchor != identity ||
+                    (!prior->release_operation.empty() && prior->release_operation != operation))
+                    return "ladder_scope_unavailable";
+                prior->release_operation = operation;
+                const auto result = stop(world, prior->ladder);
+                if (result == Release::waiting_for_snap) return "ladder_stock_release_waiting_snap";
+                if (result != Release::verified) return "ladder_stock_release_unverified";
+                receipt = std::move(*prior);
                 host_mounts.erase(prior);
             }
+            remember_release(std::move(receipt));
             return "released";
         }
         if (prior != host_mounts.end())
-            return prior->anchor == identity ? "mounted" : "ladder_guest_already_attached";
+            return prior->visit == visit && prior->ladder.anchor == identity && prior->release_operation.empty()
+                ? "mounted" : "ladder_guest_already_attached";
         if (host_mounts.size() >= observation::host_roster_limit) return "ladder_capacity_unavailable";
 
         const auto located = find_ladder(world, guest->pawn, guest->save, [&](auto*, const auto& candidate) {
@@ -227,7 +303,7 @@ namespace resident_ladder
         auto* part = box(world, actor);
         if (owns(actor, guest->pawn) && flag(guest->pawn, STR("OnLadder")) == true)
         {
-            host_mounts.push_back(*located);
+            host_mounts.push_back({*located, std::string{visit}, {}});
             return "mounted";
         }
         if (!part || flag(actor, STR("Stick")) != false || flag(guest->pawn, STR("OnLadder")) != false)
@@ -258,7 +334,7 @@ namespace resident_ladder
             if (owns(actor, guest->pawn)) (void)stop(world, *located);
             return "ladder_stock_mount_unverified";
         }
-        host_mounts.push_back(*located);
+        host_mounts.push_back({*located, std::string{visit}, {}});
         return "mounted";
     }
 }
@@ -266,25 +342,27 @@ namespace resident_ladder
     void dispatch_resident_ladder(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
     {
-        if (!claim_native_command(ticket, action, fields.size() == 11)) return;
+        if (!claim_native_command(ticket, action, fields.size() == 12)) return;
         const auto [scope, visit, area, character, pawn, mode] =
             std::tuple{fields[2], fields[3], fields[4], fields[5], fields[6], fields[7]};
+        const auto operation = fields[11];
         auto* world = silverfish::native_title_startup::command_world(engine);
         std::string_view result = "ladder_scope_unavailable";
         const bool mount = mode == "mount";
         // The admitted roster in apply() checks the full character UUID and exact pawn.
         if (world && observation::world_package(world) == area && native_scope_id(scope) && native_scope_id(visit) &&
+            native_scope_id(operation) &&
             (mount || mode == "release"))
         {
             const std::array coordinates{title_number<int>(fields[8]), title_number<int>(fields[9]), title_number<int>(fields[10])};
             if (std::ranges::all_of(coordinates, [](const auto& c) { return c && *c >= -10000000 && *c <= 10000000; }))
                 if (const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
                     host && host->phase == observation::Phase::hosting && host->scope == scope)
-                    result = resident_ladder::apply(*host, character, pawn, mount,
-                        {*coordinates[0], *coordinates[1], *coordinates[2]});
+                    result = resident_ladder::apply(*host, visit, character, pawn, mount,
+                        {*coordinates[0], *coordinates[1], *coordinates[2]}, operation);
         }
         const auto expected = mount ? "mounted" : "released";
-        auto reply = std::format("native-resident-ladder-reply\t1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            fields[0], scope, visit, area, character, pawn, result == expected ? "accepted" : "error", result);
+        auto reply = std::format("native-resident-ladder-reply\t1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            fields[0], scope, visit, area, character, pawn, operation, result == expected ? "accepted" : "error", result);
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }

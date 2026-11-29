@@ -634,6 +634,7 @@ class _OutgoingAction:
     response: asyncio.Future[Action]
     snapshot: bool = False
     body: bytearray = field(default_factory=bytearray)
+    abandoned: bool = False
 
 
 @dataclass
@@ -1932,6 +1933,26 @@ class _ClientProtocol(_LinkProtocol):
         self._keepalive_latest_ack = 0
         self._keepalive_probes: dict[int, int] = {}
 
+    def transmit(self) -> None:
+        if self._actions and self.authorized and not self.terminated:
+            for stream_id, action in self._actions.items():
+                # Cancellation marks the reply future before the task handling it resumes.
+                # An incoming datagram can flush the still-unsent request in between.
+                if action.snapshot and action.response.cancelled():
+                    self._abandon_snapshot(stream_id, action)
+        super().transmit()
+
+    def _abandon_snapshot(self, stream_id: int, action: _OutgoingAction) -> None:
+        if action.abandoned:
+            return
+        action.abandoned = True
+        self._snapshot_streams.pop(stream_id, None)
+        with suppress(OSError, ValueError):
+            stream = self._quic._streams.get(stream_id)
+            if stream is not None and stream.sender.highest_offset == 0:
+                self._quic.reset_stream(stream_id, _SNAPSHOT_CANCELLED)
+            self._quic.stop_stream(stream_id, _SNAPSHOT_CANCELLED)
+
     def quic_event_received(self, event: events.QuicEvent) -> None:
         if isinstance(event, events.HandshakeCompleted):
             self.handshake.set()
@@ -2049,9 +2070,8 @@ class _ClientProtocol(_LinkProtocol):
             if snapshot and self.authorized and not self.terminated:
                 # Stop the obsolete reply without promising rollback of a request
                 # already delivered to the host.
-                self._snapshot_streams.pop(stream_id, None)
+                self._abandon_snapshot(stream_id, action)
                 with suppress(OSError, ValueError):
-                    self._quic.stop_stream(stream_id, _SNAPSHOT_CANCELLED)
                     self.transmit()
             if isinstance(error, TimeoutError):
                 self._stats.snapshot_client_timeouts += snapshot
