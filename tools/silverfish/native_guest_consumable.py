@@ -37,6 +37,9 @@ MAIL_CLASSES = frozenset({
 })
 PERSONAL = "native-guest-personal-consumable"
 COOKED_MEAL = "native-guest-cooked-meal"
+RESIDENT_COOKED_MEAL = "native-resident-cooked-meal"
+COOKED_MEAL_REPLY = RESIDENT_COOKED_MEAL + "-reply"
+COOKED_MEAL_INPUT = RESIDENT_COOKED_MEAL.encode("ascii") + b"\t"
 PERSONAL_KEY = "native_guest_personal_consumable"
 PERSONAL_ENTRY = "use-personal-consumable"
 PERSONAL_PREVIEW = "native-guest-personal-consumable-preview"
@@ -211,25 +214,36 @@ class GuestCookedMeals:
         self.health_seen = None
 
     def _collect(self, client, scope):
+        from .native_inventory_layout import scoped_input
+
         session, epoch, area, pawn = scope
+        resident = client.last_game.get("native_resident_guest_status") is True
+        save = client.last_game.get("save_scope") if resident else None
         outcomes = {}
         for raw in client.bridge.native_cooked_meals():
             try:
-                label, serial, reported_area, owner, effect = raw.decode().rstrip("\n").split("\t")
-                sequence = int(serial)
-                if (label != COOKED_MEAL or (reported_area, owner) != (area, pawn)
-                        or not self.last_sequence < sequence < 2**53):
+                if resident:
+                    parsed = scoped_input(raw, COOKED_MEAL_INPUT)
+                    if not parsed or parsed[0] != (session, epoch, save, area, pawn):
+                        continue
+                    _, sequence, effect = parsed
+                else:
+                    label, serial, reported_area, owner, effect = raw.decode().rstrip("\n").split("\t")
+                    if label != COOKED_MEAL or (reported_area, owner) != (area, pawn):
+                        continue
+                    sequence = int(serial)
+                if not self.last_sequence < sequence < 2**53:
                     continue
                 _cooking_effect(effect)
-                outcomes.setdefault(sequence, (serial, effect))
+                outcomes.setdefault(sequence, effect)
             except ValueError as error:
                 client.control.event("native_guest_cooked_meal_rejected", reason=str(error))
-        for sequence, (serial, effect) in sorted(outcomes.items()):
+        for sequence, effect in sorted(outcomes.items()):
             self.last_sequence = sequence
             if len(self.pending) >= 16:
                 client.control.event("native_guest_cooked_meal_rejected", reason="cooked_meal_backlog_full")
                 continue
-            operation = uuid.uuid5(client.bridge.input_namespace, f"{session}:{epoch}:{COOKED_MEAL}:{serial}").hex
+            operation = uuid.uuid5(client.bridge.input_namespace, f"{session}:{epoch}:{COOKED_MEAL}:{sequence}").hex
             self.pending.append((operation, f"{epoch}@{effect}"))
 
     @staticmethod
@@ -284,6 +298,20 @@ class GuestCookedMeals:
         return bool(self.pending or self.health_seen is not None)
 
 
+def parse_cooked_meal_reply(raw, fields):
+    row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 1024 else ()
+    if (len(fields) != 6 or len(row) != 9
+            or tuple(row[:3]) != (COOKED_MEAL_REPLY, "1", fields[0])
+            or tuple(row[4:7]) != (fields[2], fields[3], fields[5])
+            or not row[8].isascii() or not row[8].isdecimal() or not 0 <= int(row[8]) < 2**53):
+        raise RuntimeError("The stock cooked meal receipt did not match the request")
+    if not row[7].startswith("cooked meal "):
+        raise RuntimeError(row[7] or "The stock cooked meal could not be applied")
+    if not int(row[8]):
+        raise RuntimeError("The stock cooked meal receipt did not verify the host frame")
+    return {"state": "hosting", "map": row[3], "ack": {"message": row[7]}}
+
+
 async def use_cooked_meal(host, bridge, character, target, operation):
     from .native_inventory import retain_guest_save
 
@@ -331,7 +359,11 @@ async def use_cooked_meal(host, bridge, character, target, operation):
     unknown = "guest_cooked_meal_outcome_unavailable"
     outcomes[key] = target, unknown
     try:
-        snapshot = await bridge.command(COOKED_MEAL, pawn, *map(str, amounts), timeout=4)
+        resident = getattr(host, "resident_native_host", False)
+        if resident:
+            snapshot = await bridge.command(RESIDENT_COOKED_MEAL, pawn, character, effect, f"op:{operation}", timeout=4)
+        else:
+            snapshot = await bridge.command(COOKED_MEAL, pawn, *map(str, amounts), timeout=4)
         message = snapshot.get("ack", {}).get("message", "").split()
         if (snapshot.get("state") != "hosting" or snapshot.get("map") != game.get("map")
                 or len(message) != 7 or message[:2] != ["cooked", "meal"]):
@@ -349,7 +381,8 @@ async def use_cooked_meal(host, bridge, character, target, operation):
             raise
         host.control.event("host_guest_cooked_meal_outcome_uncertain", operation_id=operation, reason=str(error))
         raise RuntimeError(unknown) from error
-    host.last_game, host.last_seen = snapshot, time.monotonic()
+    if not resident:
+        host.last_game, host.last_seen = snapshot, time.monotonic()
     result = {"cooked_meal": dict(food=food, health=health, regen=regen, fatigue=int(fatigue), intox=int(intox))}
     outcomes[key] = target, result
     recent = host.party["receipts"].setdefault(character, [])

@@ -2508,7 +2508,8 @@ class Host:
             return {"ok": False, "error": "native_session_leave_pending"}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
-            native_inventory_layout.ACTION, native_resident_consumable.ACTION, *native_resident_combat.ACTIONS,
+            native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_guest_consumable.COOKED_MEAL,
+            *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin",
         ):

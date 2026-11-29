@@ -62,6 +62,27 @@ class PersonalConsumableTests(unittest.IsolatedAsyncioTestCase):
                                cooked_meal_outcomes=(EPOCH, {}), party=state, native_pickup=Mock(),
                                control=Mock(), checkpoint_native=AsyncMock())
 
+    async def test_native_cooked_meal_uses_exact_detached_receipt_without_replacing_status(self):
+        host = self.host()
+        host.resident_native_host = True
+        original_status = host.last_game
+        effect = "20,0,1.25,0,-2"
+        arguments = (consumable.RESIDENT_COOKED_MEAL, PAWN, CHARACTER, effect, f"op:{OPERATION}")
+        fields = (OPERATION, *arguments)
+        reply = "\t".join((consumable.COOKED_MEAL_REPLY, "1", OPERATION, OBSERVATORY, PAWN,
+                           CHARACTER, f"op:{OPERATION}", "cooked meal 75 100 101.25 40 1", "7")) + "\n"
+        bridge = SimpleNamespace(command=AsyncMock(return_value=consumable.parse_cooked_meal_reply(reply, fields)))
+        with patch.object(native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True):
+            accepted = await consumable.use_cooked_meal(host, bridge, CHARACTER, f"{EPOCH}@{effect}", OPERATION)
+            self.assertEqual(await consumable.use_cooked_meal(host, bridge, CHARACTER, f"{EPOCH}@{effect}", OPERATION),
+                             accepted)
+        bridge.command.assert_awaited_once_with(*arguments, timeout=4)
+        self.assertIs(host.last_game, original_status)
+        self.assertEqual(accepted["cooked_meal"], dict(food=75, health=100, regen=101.25, fatigue=40, intox=1))
+        with self.assertRaisesRegex(RuntimeError, "receipt did not match"):
+            consumable.parse_cooked_meal_reply(reply.replace(f"op:{OPERATION}", f"op:{GUID}"), fields)
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_cooked_meal_replays_after_the_general_receipt_rotates_out(self):
         host = self.host()
         target = f"{EPOCH}@20,0,0,0,0"

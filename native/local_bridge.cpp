@@ -92,6 +92,7 @@ namespace
     constexpr std::uint32_t crate_outcome_input_limit = 4096;
     constexpr std::uint32_t resident_item_use_limit = 8960;
     constexpr std::size_t resident_container_body_limit = 8192;
+    constexpr std::string_view resident_cooked_meal_action = "native-resident-cooked-meal";
     constexpr std::string_view resident_personal_consumable_action = "native-resident-personal-consumable";
     constexpr std::string_view resident_personal_consumable_input = "native-resident-personal-consumable\t";
     constexpr std::size_t input_capacity = 64;
@@ -147,7 +148,7 @@ namespace
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release,
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
-        resident_personal_consumable, resident_weapon_shot, resident_weapon_contact,
+        resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact,
         resident_power_report, resident_power_project, resident_power_release,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project,
@@ -386,6 +387,7 @@ namespace
                 if (action == board_catalog_action) return NativeCommand::resident_board_catalog;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
+                if (action == resident_cooked_meal_action) return NativeCommand::resident_cooked_meal;
                 if (action == resident_personal_consumable_action && id_end + 1 + payload.size() <= resident_item_use_limit)
                     return NativeCommand::resident_personal_consumable;
                 for (const auto& [name, command] : resident_host_loot_actions)
@@ -1862,6 +1864,7 @@ namespace
     namespace escrow = silverfish::loot_escrow;
     namespace world_loot = silverfish::native_guest_drop_projection;
     namespace personal_use = silverfish::native_transport;
+    namespace cooked_meal = silverfish::native_guest_consumable;
     namespace weapon_input = silverfish::native_guest_primary_input;
     namespace board_view = silverfish::stock_board_view;
     namespace journal = silverfish::native_stock_quest_journal;
@@ -1933,6 +1936,7 @@ namespace
         resident_crate_rolls.clear();
         silverfish::native_guest_item::retire_inventory_layout();
         personal_use::retire_resident_personal_use();
+        cooked_meal::retire_resident_cooked_meals();
         weapon_input::retire_resident_shots();
         world_loot::clear_resident_scope();
         door::clear_scope();
@@ -2384,6 +2388,14 @@ namespace
                     }
                 }
                 else personal_use::retire_resident_personal_use();
+                if (const auto meal = cooked_meal::observe_resident_cooked_meal(connection, *visit))
+                {
+                    auto row = resident_input_prefix(resident_cooked_meal_action, *visit, pawn.name);
+                    row.append(std::to_string(meal->sequence)).push_back('\t');
+                    row.append(meal->body).push_back('\n');
+                    if (silverfish::local_bridge::queue_input(std::move(row)))
+                        cooked_meal::consume_resident_cooked_meal(meal->sequence);
+                }
                 if (items::inventory_bootstrap_ready(visit->save))
                 {
                     // Preserve every observed shot and late contact until it enters the worker's ordered queue.
@@ -2410,6 +2422,7 @@ namespace
             else
             {
                 personal_use::retire_resident_personal_use();
+                cooked_meal::retire_resident_cooked_meals();
                 weapon_input::retire_resident_shots();
             }
             if (const auto intent = silverfish::native_guest_reload_input::observe_ordinary(connection))
@@ -4213,20 +4226,21 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
-    void dispatch_resident_personal_consumable(std::int64_t ticket, std::span<const std::string_view> fields,
-        std::string_view status, RC::Unreal::UEngine* engine)
+    void dispatch_resident_personal_consumable(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, std::string_view status, RC::Unreal::UEngine* engine)
     {
         namespace session = silverfish::session_observation;
         namespace host = silverfish::native_host_resume;
         namespace guests = silverfish::native_host_guest_save;
         namespace consumables = silverfish::native_guest_consumable;
-        if (!claim_native_command(ticket, NativeCommand::resident_personal_consumable, fields.size() == 6)) return;
+        if (!claim_native_command(ticket, action, fields.size() == 6)) return;
+        const bool is_meal = action == NativeCommand::resident_cooked_meal;
         auto sequence = resident_status_sequence(status);
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = session::world_package(world);
         const auto operation = fields[5], body = fields[4];
         const bool container = body.starts_with("kit|");
-        std::string outcome = "native_personal_consumable_scope";
+        std::string outcome = is_meal ? "guest_cooked_meal_refused_scope" : "native_personal_consumable_scope";
         if (world && sequence && fields[2].size() <= 512 && body.size() <= (container ? resident_container_body_limit : 768) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
@@ -4251,9 +4265,19 @@ namespace
                     }
                     else
                     {
-                        outcome = container ? silverfish::native_guest_item::apply_detached_container_use(member->pawn, save, body) :
-                            consumables::apply_detached_personal_use(member->pawn, save, stock, body);
-                        if (outcome == "applied" || outcome.starts_with("mutation_unverified_"))
+                        if (is_meal)
+                        {
+                            const auto meal = consumables::apply_detached_cooked_meal(member->pawn, save, stock, body);
+                            outcome = meal.status == "applied"
+                                ? std::format("cooked meal {} {} {} {} {}", meal.food, meal.health, meal.regen, meal.fatigue, meal.intox)
+                                : std::string{meal.status};
+                        }
+                        else
+                        {
+                            outcome = container ? silverfish::native_guest_item::apply_detached_container_use(member->pawn, save, body) :
+                                consumables::apply_detached_personal_use(member->pawn, save, stock, body);
+                        }
+                        if (outcome == "applied" || outcome.starts_with("cooked meal ") || outcome.starts_with("mutation_unverified_"))
                         {
                             if (resident_consumable_receipts.size() >= 64) resident_consumable_receipts.pop_front();
                             resident_consumable_receipts.push_back({world, member->pawn, save,
@@ -4264,7 +4288,8 @@ namespace
             }
         }
         std::string output;
-        append_loot_columns(output, {"native-resident-personal-consumable-reply", "1", fields[0], area,
+        append_loot_columns(output, {is_meal ? "native-resident-cooked-meal-reply" : "native-resident-personal-consumable-reply",
+            "1", fields[0], area,
             fields[2], fields[3], operation, outcome, std::to_string(sequence)});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
@@ -4726,8 +4751,8 @@ namespace
             dispatch_resident_door(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_inventory_layout)
             dispatch_resident_inventory_layout(ticket, fields, *snapshot, engine);
-        else if (action == NativeCommand::resident_personal_consumable)
-            dispatch_resident_personal_consumable(ticket, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_personal_consumable || action == NativeCommand::resident_cooked_meal)
+            dispatch_resident_personal_consumable(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_weapon_shot || action == NativeCommand::resident_weapon_contact)
             dispatch_resident_weapon_shot(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_power_report)
@@ -5511,7 +5536,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_select = native_action == NativeCommand::resident_equipment_select;
     const bool resident_reload = native_action == NativeCommand::resident_weapon_reload;
     const bool resident_layout = native_action == NativeCommand::resident_inventory_layout;
-    const bool resident_consumable = native_action == NativeCommand::resident_personal_consumable;
+    const bool resident_consumable = native_action == NativeCommand::resident_personal_consumable ||
+        native_action == NativeCommand::resident_cooked_meal;
     const bool resident_fire = native_action == NativeCommand::resident_weapon_shot ||
         native_action == NativeCommand::resident_weapon_contact;
     const bool power_report = native_action == NativeCommand::resident_power_report;

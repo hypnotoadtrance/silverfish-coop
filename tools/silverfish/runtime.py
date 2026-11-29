@@ -1285,7 +1285,7 @@ class Bridge:
                     self._local_melee_records.append(record)
                 elif record.startswith(b"native-guest-melee-contact\t"):
                     self._local_melee_contacts.append(record)
-                elif record.startswith(b"native-guest-cooked-meal\t"):
+                elif record.startswith((b"native-guest-cooked-meal\t", native_guest_consumable.COOKED_MEAL_INPUT)):
                     self._local_cooked_meals.append(record)
                 elif record.startswith(b"native-prop-carry-input\t"):
                     self._local_prop_carry_records.append(record)
@@ -4733,6 +4733,8 @@ class Bridge:
                            native_board_contract.MENU_RESULT)
                     and raw.startswith(native_board_contract.MENU_REPLY + "\t")):
                 return self._local_board_menu_reply(raw, fields)
+            if action == native_guest_consumable.RESIDENT_COOKED_MEAL:
+                return native_guest_consumable.parse_cooked_meal_reply(raw, fields)
             if action in (native_stock_quest_journal.CAPTURE, native_stock_quest_journal.PROJECT):
                 return native_stock_quest_journal.parse_reply(raw, fields)
             if (action in (native_dead_drop.PROJECT, native_dead_drop.CLEAR)

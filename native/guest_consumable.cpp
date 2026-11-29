@@ -1,5 +1,6 @@
 #include "guest_consumable.hpp"
 #include "enemy_loot.hpp"
+#include "guest_join.hpp"
 #include "guest_meal_profiles.hpp"
 #include "guest_regen.hpp"
 #include "guest_sickness.hpp"
@@ -1456,6 +1457,20 @@ namespace
         bool operator==(const CookingEffect&) const = default;
     };
 
+    using CookedMealResult = silverfish::native_guest_consumable::CookedMealResult;
+    constexpr std::string_view cooked_meal_refused = "guest_cooked_meal_refused_scope";
+    constexpr auto cooked_meal_receipt_limit = 8;
+    constexpr auto cooked_meal_sequence_limit = std::uint64_t{1} << 53;
+
+    bool parse_cooking_effect(std::string_view body, CookingEffect& delta)
+    {
+        std::array<std::string_view, 5> fields;
+        return body.size() <= 128 && split_exact(body, ',', fields) &&
+            parse_number(fields[0], delta.food) && parse_number(fields[1], delta.health) &&
+            parse_number(fields[2], delta.regen) && parse_number(fields[3], delta.fatigue) &&
+            parse_number(fields[4], delta.intox) && delta.valid_delta() && delta != CookingEffect{};
+    }
+
     CookingEffect cooking_vitals(const Scope& scope, const Health& health, const Intoxication& flags)
     {
         const auto vitals = health.read(scope.guest);
@@ -1467,13 +1482,16 @@ namespace
     struct LocalCook
     {
         Unreal::FWeakObjectPtr pawn, save;
+        Unreal::FWeakObjectPtr world, controller, driver, server;
+        std::string session, visit, map, scope;
+        bool armed{};
         Unreal::FFrame* frame{};
         CookingEffect before;
         std::optional<int> fatigue_effect, intox_effect;
-        std::deque<std::pair<std::int64_t, CookingEffect>> receipts;
+        std::deque<std::pair<std::uint64_t, CookingEffect>> receipts;
     };
     LocalCook local_cook;
-    std::int64_t recipe_sequence{};
+    std::uint64_t recipe_sequence{};
 
     bool local_cooking_scope(Scope& scope)
     {
@@ -1483,15 +1501,26 @@ namespace
         scope.world = static_cast<Unreal::AActor*>(scope.pawn)->GetWorld();
         scope.instance = read_object(scope.world, STR("OwningGameInstance"));
         auto* driver = read_object(scope.world, STR("NetDriver"));
-        return live(scope.instance) && live(read_object(driver, STR("ServerConnection"))) &&
+        auto* server = read_object(driver, STR("ServerConnection"));
+        if (!local_cook.session.empty())
+        {
+            auto* controller = local_cook.controller.Get();
+            if (scope.world != local_cook.world.Get() || !live(controller) || driver != local_cook.driver.Get() ||
+                server != local_cook.server.Get() || read_object(scope.pawn, STR("Controller")) != controller ||
+                read_object(controller, STR("Pawn")) != scope.pawn ||
+                !silverfish::native_guest_join::ordinary_visit_matches(scope.world, local_cook.session,
+                    local_cook.visit, local_cook.map, local_cook.scope)) return false;
+        }
+        return live(scope.instance) && live(server) &&
             read_object(scope.instance, STR("SaveSlot_Ref")) == scope.guest &&
             read_object(scope.pawn, STR("As Game Instance FP")) == scope.instance;
     }
 
     void read_cooking_start(Hook::TCallbackIterationData<void>& iteration, Unreal::UObject* fire, Unreal::FFrame& frame, void*)
     {
+        if (!Unreal::IsInGameThreadRaw() || !local_cook.armed || iteration.OriginalFunctionCallPrevented()) return;
         auto* call = frame.Node();
-        if (!call || !Unreal::IsInGameThreadRaw() || iteration.OriginalFunctionCallPrevented()) return;
+        if (!call) return;
 
         static const Unreal::FName eat_name{STR("EatFood")};
         static const Unreal::FName fatigue_name{STR("Add_PlayerFatigue")};
@@ -1518,7 +1547,8 @@ namespace
             }
             return;
         }
-        if (name != eat_name || local_cook.receipts.size() >= 8 || !live(fire)) return;
+        if (name != eat_name || local_cook.receipts.size() >= cooked_meal_receipt_limit ||
+            recipe_sequence >= cooked_meal_sequence_limit - 1 || !live(fire)) return;
         Scope scope;
         if (!local_cooking_scope(scope)) return;
         auto* owner = call->GetOuterPrivate();
@@ -1560,9 +1590,10 @@ namespace
     int poll_cooking(const Lua& lua)
     {
         if (!Unreal::IsInGameThreadRaw() || cooking_pre == Hook::ERROR_ID || cooking_post == Hook::ERROR_ID) return 0;
+        if (!local_cook.session.empty()) return 0;
         if (lua.get_stack_size() == 0)
         {
-            if (local_cook.pawn.Get()) local_cook = {};
+            if (local_cook.armed) local_cook = {};
             return 0;
         }
         if (lua.get_stack_size() != 2 || !lua.is_integer(1) || !lua.is_integer(2)) return 0;
@@ -1575,12 +1606,13 @@ namespace
                 save->GetClassPrivate()->GetPathName() != save_path) return 0;
             local_cook.pawn = pawn;
             local_cook.save = save;
+            local_cook.armed = true;
         }
         // Polling can run in a map with no campfire package. Qualify stock functions only from their live script frames.
         if (local_cook.receipts.empty()) return 0;
         const auto [sequence, delta] = local_cook.receipts.front();
         local_cook.receipts.pop_front();
-        lua.set_integer(sequence);
+        lua.set_integer(static_cast<std::int64_t>(sequence));
         lua.set_number(delta.food);
         lua.set_number(delta.health);
         lua.set_number(delta.regen);
@@ -1589,9 +1621,64 @@ namespace
         return 6;
     }
 
+    CookedMealResult apply_cooking_effect(const Scope& scope, const CookingEffect& delta)
+    {
+        Health vitals;
+        Intoxication flags;
+        if (!delta.valid_delta() || delta == CookingEffect{} ||
+            !vitals.bind(scope, false).empty() || !flags.bind(scope.guest)) return {cooked_meal_refused};
+        auto* entries = flags.data(scope.guest);
+        auto* pawn_intox = field<Unreal::FIntProperty>(scope.pawn, STR("Intoxication"));
+        const auto before = cooking_vitals(scope, vitals, flags);
+        if (!pawn_intox || before.fatigue < 0 || before.fatigue > 100 || before.intox < 0 || before.intox > 100)
+            return {cooked_meal_refused};
+        const int pawn_intox_before = pawn_intox->GetPropertyValueInContainer(scope.pawn);
+        auto expected = before;
+        Value initial_flags, next_flags;
+        if (delta.fatigue || delta.intox)
+        {
+            std::int32_t trauma{};
+            const Unreal::FName trait{STR("LingeringTrauma"), Unreal::FNAME_Find};
+            if (delta.fatigue && !silverfish::native_enemy_loot::count_save_passive(scope.guest, trait, trauma))
+                return {cooked_meal_refused};
+            initial_flags = copy_value(flags.map, entries);
+            next_flags = copy_value(flags.map, entries);
+            if (!initial_flags || !next_flags) return {cooked_meal_refused};
+            auto* staged = static_cast<Unreal::FScriptMap*>(next_flags.get());
+            if (delta.fatigue)
+            {
+                expected.fatigue = std::clamp(before.fatigue + delta.fatigue, trauma > 0 ? 15 : 0, 100);
+                if (!flags.write(staged, fatigue_flag(), expected.fatigue)) return {cooked_meal_refused};
+            }
+            if (delta.intox)
+            {
+                expected.intox = std::clamp(before.intox + delta.intox, 0, 100);
+                if (!flags.write(staged, expected.intox)) return {cooked_meal_refused};
+            }
+        }
+        auto after = vitals.before;
+        after.food = std::clamp(after.food + delta.food, 0.0, 200.0);
+        after.health = std::clamp(after.health + delta.health, 0.0, vitals.max_health);
+        after.regen = std::clamp(after.regen + delta.regen, 0.0, vitals.max_health);
+        expected.food = after.food;
+        expected.health = after.health;
+        expected.regen = after.regen;
+        if (next_flags) flags.map->CopyCompleteValue(entries, next_flags.get());
+        if (delta.intox) pawn_intox->SetPropertyValueInContainer(scope.pawn, expected.intox);
+        vitals.write(scope.guest, after);
+        const auto observed = cooking_vitals(scope, vitals, flags);
+        if (observed == expected && (!delta.intox || pawn_intox->GetPropertyValueInContainer(scope.pawn) == expected.intox))
+            return {"applied", observed.food, observed.health, observed.regen, observed.fatigue, observed.intox};
+
+        if (initial_flags) flags.map->CopyCompleteValue(entries, initial_flags.get());
+        if (delta.intox) pawn_intox->SetPropertyValueInContainer(scope.pawn, pawn_intox_before);
+        vitals.write(scope.guest, vitals.before);
+        return {"mutation_unverified_guest_cooked_meal"};
+    }
+
     int settle_cooking(const Lua& lua)
     {
-        const auto refuse = [&] { return result(lua, false, "guest_cooked_meal_refused_scope"); };
+        const auto refuse = [&] { return result(lua, false, cooked_meal_refused); };
         if (!Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 8) return refuse();
         for (int i = 1; i <= 8; ++i)
             if (i >= 4 && i <= 6 ? !lua.is_number(i) : !lua.is_integer(i)) return refuse();
@@ -1599,39 +1686,11 @@ namespace
         const auto food = lua.get_number(), health = lua.get_number(), regen = lua.get_number();
         const auto fatigue = lua.get_integer(), intox = lua.get_integer();
         if (pawn <= 0 || guest <= 0 || stock <= 0 || fatigue < -100 || fatigue > 0 || intox < -100 || intox > 0) return refuse();
-        const CookingEffect delta{food, health, regen, static_cast<int>(fatigue), static_cast<int>(intox)};
         Scope scope;
-        Health vitals;
-        Intoxication flags;
-        if (!delta.valid_delta() || delta == CookingEffect{} || !scope.bind(pawn, guest, stock) ||
-            !vitals.bind(scope, false).empty() || !flags.bind(scope.guest)) return refuse();
-        auto* entries = flags.data(scope.guest);
-        auto* pawn_intox = field<Unreal::FIntProperty>(scope.pawn, STR("Intoxication"));
-        const auto before = cooking_vitals(scope, vitals, flags);
-        if (!pawn_intox || before.fatigue < 0 || before.fatigue > 100 || before.intox < 0 || before.intox > 100)
-            return refuse();
-        if (delta.fatigue || delta.intox)
-        {
-            std::int32_t trauma{};
-            const Unreal::FName trait{STR("LingeringTrauma"), Unreal::FNAME_Find};
-            if (delta.fatigue && !silverfish::native_enemy_loot::count_save_passive(scope.guest, trait, trauma)) return refuse();
-            auto copy = copy_value(flags.map, entries);
-            if (!copy) return refuse();
-            auto* next_flags = static_cast<Unreal::FScriptMap*>(copy.get());
-            if ((delta.fatigue && !flags.write(next_flags, fatigue_flag(),
-                    std::clamp(before.fatigue + delta.fatigue, trauma > 0 ? 15 : 0, 100))) ||
-                (delta.intox && !flags.write(next_flags, std::clamp(before.intox + delta.intox, 0, 100)))) return refuse();
-            flags.map->CopyCompleteValue(entries, next_flags);
-            if (delta.intox) pawn_intox->SetPropertyValueInContainer(scope.pawn, flags.read(entries));
-        }
-        auto after = vitals.before;
-        after.food = std::clamp(after.food + delta.food, 0.0, 200.0);
-        after.health = std::clamp(after.health + delta.health, 0.0, vitals.max_health);
-        after.regen = std::clamp(after.regen + delta.regen, 0.0, vitals.max_health);
-        vitals.write(scope.guest, after);
-        const auto observed = cooking_vitals(scope, vitals, flags);
-        if (observed.food != after.food || observed.health != after.health || observed.regen != after.regen)
-            return result(lua, false, "mutation_unverified_guest_cooked_meal");
+        if (!scope.bind(pawn, guest, stock)) return refuse();
+        const auto observed = apply_cooking_effect(scope,
+            {food, health, regen, static_cast<int>(fatigue), static_cast<int>(intox)});
+        if (observed.status != "applied") return result(lua, false, observed.status);
         lua.set_bool(true);
         lua.set_number(observed.food);
         lua.set_number(observed.health);
@@ -2062,6 +2121,71 @@ std::string silverfish::native_guest_consumable::apply_detached_personal_use(
     return std::string{"native_personal_consumable_refused_"}.append(outcome.status);
 }
 
+std::optional<silverfish::native_guest_consumable::ResidentCookedMeal>
+silverfish::native_guest_consumable::observe_resident_cooked_meal(
+    const session_observation::Snapshot& guest, const native_guest_join::OrdinaryVisit& visit)
+{
+    if (!Unreal::IsInGameThreadRaw() || cooking_pre == Hook::ERROR_ID || cooking_post == Hook::ERROR_ID) return {};
+    if (guest.pawns.empty() || !guest.world || !guest.driver || !guest.server_connection || !guest.controller ||
+        visit.session.empty() || visit.map != guest.map || !visit.save ||
+        guest.pawns.front().guest_slot != 0 || guest.pawns.front().controller != guest.controller)
+    {
+        retire_resident_cooked_meals();
+        return {};
+    }
+    auto* pawn = guest.pawns.front().actor;
+    if (local_cook.pawn.Get() != pawn || local_cook.save.Get() != visit.save ||
+        local_cook.world.Get() != guest.world || local_cook.controller.Get() != guest.controller ||
+        local_cook.driver.Get() != guest.driver || local_cook.server.Get() != guest.server_connection ||
+        local_cook.session != visit.session || local_cook.visit != visit.visit ||
+        local_cook.map != visit.map || local_cook.scope != visit.scope)
+    {
+        local_cook = {};
+        if (!live(pawn) || !live(visit.save) || pawn->GetClassPrivate()->GetPathName() != pawn_path ||
+            read_object(pawn, STR("Save")) != visit.save ||
+            visit.save->GetClassPrivate()->GetPathName() != save_path ||
+            !native_guest_join::ordinary_visit_matches(guest.world, visit.session, visit.visit, visit.map, visit.scope))
+            return {};
+        local_cook.pawn = pawn;
+        local_cook.save = visit.save;
+        local_cook.world = guest.world;
+        local_cook.controller = guest.controller;
+        local_cook.driver = guest.driver;
+        local_cook.server = guest.server_connection;
+        local_cook.session = visit.session;
+        local_cook.visit = visit.visit;
+        local_cook.map = visit.map;
+        local_cook.scope = visit.scope;
+        local_cook.armed = true;
+    }
+    if (local_cook.receipts.empty()) return {};
+    const auto& [sequence, delta] = local_cook.receipts.front();
+    return ResidentCookedMeal{sequence, std::format("{:.17g},{:.17g},{:.17g},{},{}",
+        delta.food, delta.health, delta.regen, delta.fatigue, delta.intox)};
+}
+
+void silverfish::native_guest_consumable::consume_resident_cooked_meal(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && !local_cook.session.empty() && !local_cook.receipts.empty() &&
+        local_cook.receipts.front().first == sequence) local_cook.receipts.pop_front();
+}
+
+void silverfish::native_guest_consumable::retire_resident_cooked_meals()
+{
+    if (Unreal::IsInGameThreadRaw() && !local_cook.session.empty()) local_cook = {};
+}
+
+silverfish::native_guest_consumable::CookedMealResult silverfish::native_guest_consumable::apply_detached_cooked_meal(
+    Unreal::UObject* pawn, Unreal::UObject* guest, Unreal::UObject* host, std::string_view body)
+{
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !guest || !host || guest == host) return {cooked_meal_refused};
+    Scope scope;
+    CookingEffect delta;
+    if (!parse_cooking_effect(body, delta) || !scope.bind_exact(pawn, address(guest), address(host)))
+        return {cooked_meal_refused};
+    return apply_cooking_effect(scope, delta);
+}
+
 bool silverfish::native_guest_consumable::qualifies_mail_package(Unreal::UClass* type)
 {
     if (!live(type)) return false;
@@ -2088,6 +2212,12 @@ void silverfish::native_guest_consumable::install_hooks()
             {false, false, owner, STR("Capture the local guest state before a stock meal")});
         cooking_post = Hook::RegisterProcessLocalScriptFunctionPostCallback(read_cooking_end,
             {false, false, owner, STR("Capture the completed stock meal's personal effects")});
+        if (cooking_pre == Hook::ERROR_ID || cooking_post == Hook::ERROR_ID)
+        {
+            if (cooking_pre != Hook::ERROR_ID) Hook::UnregisterCallback(cooking_pre);
+            if (cooking_post != Hook::ERROR_ID) Hook::UnregisterCallback(cooking_post);
+            cooking_pre = cooking_post = Hook::ERROR_ID;
+        }
     }
     if (!mre_enabled() || intox_hook != Hook::ERROR_ID) return;
     intox_hook = Hook::RegisterProcessLocalScriptFunctionPreCallback(redirect_guest_intox,
