@@ -1,0 +1,164 @@
+// Included only in the isolated stock zone verification translation unit, after the stock board fixture.
+#include "guest_world_view.hpp"
+
+namespace
+{
+    constexpr auto stock_rest_fixture_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+    constexpr auto stock_rest_fixture_bed_path = STR("/Game/Classes/Maps/Maps_OverWorld/"
+        "Observitory_P.Observitory_P:PersistentLevel.SavePoint_BP_C_3");
+    constexpr auto stock_rest_fixture_bed_class = STR("/Game/Classes/Actors/SavePoint_BP.SavePoint_BP_C");
+    constexpr auto stock_rest_fixture_sleep_menu = STR("/Game/Classes/GUI/New/SleepScreen.SleepScreen_C");
+    constexpr auto stock_rest_fixture_interact = STR("/Game/Classes/Actors/SavePoint_BP."
+        "SavePoint_BP_C:SendInteractionToActor");
+    constexpr auto stock_rest_fixture_select = STR("/Game/Classes/GUI/New/SleepScreen.SleepScreen_C:SetCount");
+    constexpr auto stock_rest_fixture_confirm = STR("/Game/Classes/GUI/New/SleepScreen.SleepScreen_C:ConfirmSleep");
+    constexpr auto stock_rest_fixture_hours = 1;
+
+    bool stock_rest_fixture_enabled()
+    {
+        static const bool permitted = zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF");
+        return permitted;
+    }
+
+    U::UFunction* stock_rest_fixture_script(U::UObject* receiver, const U::TCHAR* function, int count, int size)
+    {
+        auto* candidate = find<U::UFunction>(function);
+        return live(receiver) && live(candidate) && candidate->GetOuterPrivate() == receiver->GetClassPrivate() &&
+            receiver->GetFunctionByNameInChain(candidate->GetFName()) == candidate &&
+            !candidate->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) && !candidate->GetReturnProperty() &&
+            candidate->GetNumParms() == count && candidate->GetParmsSize() == size ? candidate : nullptr;
+    }
+
+    template <typename T>
+    T* stock_rest_fixture_input(U::UFunction* function, const U::TCHAR* name, int offset)
+    {
+        auto* value = field<T>(function, name);
+        return value && value->GetArrayDim() == 1 && value->GetOffset_Internal() == offset &&
+            value->HasAnyPropertyFlags(U::CPF_Parm) && !value->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm)
+            ? value : nullptr;
+    }
+
+    std::optional<std::int64_t> stock_rest_fixture_clock(U::UObject* save)
+    {
+        auto* time = field<U::FStructProperty>(save, STR("GameTime"));
+        if (!live(save) || !time || time->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Timespan")) ||
+            time->GetSize() != sizeof(std::int64_t)) return {};
+        std::int64_t ticks{};
+        std::memcpy(&ticks, time->ContainerPtrToValuePtr<void>(save), sizeof(ticks));
+        return ticks >= 0 ? std::optional{ticks} : std::nullopt;
+    }
+
+    bool stock_rest_fixture_at_bed(U::UObject* pawn, const FixtureVector& center)
+    {
+        auto* camera = object_field(pawn, STR("Camera"));
+        const auto eye = exact(camera, STR("/Script/Engine.CameraComponent")) && camera->GetOuterPrivate() == pawn
+            ? zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation")) : std::nullopt;
+        return eye && std::hypot((*eye)[0] - center[0], (*eye)[1] - center[1], (*eye)[2] - center[2]) <= 235.;
+    }
+
+    bool stock_rest_fixture_interaction(U::UObject* pawn, U::UObject* bed, U::UObject* box)
+    {
+        auto* interaction = stock_rest_fixture_script(bed, stock_rest_fixture_interact, 2, 2 * sizeof(void*));
+        auto* player = stock_rest_fixture_input<U::FObjectProperty>(interaction, STR("Player"), 0);
+        auto* hit = stock_rest_fixture_input<U::FObjectProperty>(interaction, STR("HitComponent"), sizeof(void*));
+        if (!player || !hit || player->GetPropertyClass().Get() != pawn->GetClassPrivate() ||
+            hit->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/Engine.SceneComponent"))) return false;
+        alignas(void*) std::array<std::byte, 2 * sizeof(void*)> args{};
+        player->SetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(args.data()), pawn);
+        hit->SetObjectPropertyValue(hit->ContainerPtrToValuePtr<void>(args.data()), box);
+        bed->ProcessEvent(interaction, args.data());
+        return true;
+    }
+
+    std::string stock_rest_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = seat.pawn.Get();
+        auto* controller = seat.controller.Get();
+        auto* instance = seat.instance.Get();
+        auto* save = object_field(instance, STR("SaveSlot_Ref"));
+        auto* bed = find<U::UObject>(stock_rest_fixture_bed_path);
+        auto* box = object_field(bed, STR("Box"));
+        if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map ||
+            !exact(bed, stock_rest_fixture_bed_class) || !bed->HasAnyFlags(U::RF_WasLoaded) ||
+            bed->GetPathName() != stock_rest_fixture_bed_path || !silverfish::weather_reflection::live_actor(bed, world) ||
+            (role == Role::host && !stock_actor(bed, world, 3)) ||
+            !exact(box, stock_box_type) || box->GetOuterPrivate() != bed ||
+            !exact(save, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C")) ||
+            object_field(pawn, STR("Save")) != save || !bool_field(pawn, STR("Dead"), false))
+            return "stock_rest_fixture_scope_unavailable";
+        const auto ticks = stock_rest_fixture_clock(save);
+        if (!ticks) return "stock_rest_fixture_clock_unavailable";
+        if (request.action == 87)
+        {
+            auto row = std::format("stock-rest-clock\t{}", *ticks);
+            if (role == Role::client)
+            {
+                auto projected = silverfish::native_guest_world_view::rows(world);
+                if (projected.empty()) return "stock_rest_waiting_guest_clock";
+                row += "\n" + projected;
+            }
+            return row;
+        }
+
+        ObjectArray menus(controller, STR("MenuStack"));
+        if (menus.size() != 0) return "stock_rest_fixture_menu_busy";
+        const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!center) return "stock_rest_fixture_bed_box_unavailable";
+        if (request.action == 84 && role == Role::host)
+        {
+            std::size_t next{};
+            auto* actor = static_cast<U::AActor*>(bed);
+            const ZoneFixtureRequest host_approach{request.token, "local", request.action, request.serial};
+            const auto local = stock_board_approach(seat, host_approach, actor, *center, "stock-rest-approach", &next);
+            if (!local.starts_with("stock-rest-approach\t")) return local;
+            const auto remote = stock_board_approach(seat, request, actor, *center, "stock-rest-approach", &next);
+            if (!remote.starts_with("stock-rest-approach\t")) return remote;
+            return std::format("stock-rest-staged\t{}\t{}", *ticks, RC::to_utf8_string(bed->GetFullName()));
+        }
+        const bool guest = request.action == 85 && role == Role::client;
+        if (!guest && (request.action != 86 || role != Role::host)) return "stock_rest_fixture_action_unavailable";
+        if (!stock_rest_fixture_at_bed(pawn, *center)) return "stock_rest_waiting_bed_approach";
+
+        const U::FWeakObjectPtr previous_player{object_field(bed, STR("Player"))};
+        if (!stock_rest_fixture_interaction(pawn, bed, box) || !live(controller) ||
+            !live(pawn) || !live(save) || object_field(pawn, STR("Save")) != save)
+            return "stock_rest_fixture_bed_interaction_unavailable";
+        if (guest)
+        {
+            const auto after = stock_rest_fixture_clock(save);
+            if (menus.size() != 0 || object_field(bed, STR("Player")) != previous_player.Get() || after != ticks)
+                return "stock_rest_fixture_guest_bed_not_denied";
+            return std::format("stock-rest-guest-denied\t{}\t{}", *ticks, *after);
+        }
+
+        auto* screen = menus.size() == 1 ? menus.at(0) : nullptr;
+        auto* maximum = field<U::FIntProperty>(screen, STR("Max"));
+        auto* count = field<U::FIntProperty>(screen, STR("Count"));
+        if (!exact(screen, stock_rest_fixture_sleep_menu) || screen->GetWorld() != world ||
+            object_field(screen, STR("Bed")) != bed || object_field(screen, STR("As Game Instance FP")) != instance ||
+            object_field(bed, STR("Player")) != pawn || !maximum || maximum->GetPropertyValueInContainer(screen) != 10 ||
+            !count) return "stock_rest_fixture_sleep_menu_unavailable";
+        const auto owner = widget_player(screen);
+        if (!owner || (*owner && *owner != controller)) return "stock_rest_fixture_sleep_menu_owner_unavailable";
+
+        auto* select = stock_rest_fixture_script(screen, stock_rest_fixture_select, 1, sizeof(std::int32_t));
+        auto* confirm = stock_rest_fixture_script(screen, stock_rest_fixture_confirm, 0, 0);
+        U::FIntProperty* input{};
+        if (select)
+            for (auto* candidate : U::TFieldRange<U::FProperty>(select, U::EFieldIterationFlags::None))
+                if (candidate->HasAnyPropertyFlags(U::CPF_Parm))
+                    input = stock_rest_fixture_input<U::FIntProperty>(select, candidate->GetFName().ToString().c_str(), 0);
+        if (!input || !confirm) return "stock_rest_fixture_sleep_menu_schema_unavailable";
+        std::int32_t argument{};
+        input->SetPropertyValueInContainer(&argument, stock_rest_fixture_hours);
+        screen->ProcessEvent(select, &argument);
+        if (menus.size() != 1 || menus.at(0) != screen || !live(screen) ||
+            count->GetPropertyValueInContainer(screen) != stock_rest_fixture_hours)
+            return "stock_rest_fixture_sleep_value_unverified";
+        screen->ProcessEvent(confirm, nullptr);
+        if (!live(controller) || !live(pawn) || object_field(controller, STR("Pawn")) != pawn || menus.size() != 0)
+            return "stock_rest_fixture_sleep_confirmation_unverified";
+        return std::format("stock-rest-confirmed\t{}\t{}", stock_rest_fixture_hours, *ticks);
+    }
+}

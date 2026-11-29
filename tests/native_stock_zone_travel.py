@@ -39,6 +39,7 @@ STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
 STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
+STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
@@ -1472,6 +1473,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity),
                            name="npc-identity", area=OBSERVATORY)
+    if os.environ.get(STOCK_REST_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
+
+        await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client),
+                           name="rest", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
 
@@ -1595,6 +1602,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b", prove_host_npc_identity(shared, fixture, guest, checkpoint, engine),
                            name="npc-identity", area=OBSERVATORY)
+    if os.environ.get(STOCK_REST_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_rest_proof_fixture import prove_host_stock_rest
+
+        await run_optional(shared, guest, "b", prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host),
+                           name="rest", area=OBSERVATORY)
     old_driver = None
     legs = []
 

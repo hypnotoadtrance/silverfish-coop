@@ -1,0 +1,141 @@
+"""Verify an Observatory stock sleep selection in the running private native pair."""
+
+import asyncio
+import math
+import uuid
+
+from tools.silverfish import native_rest, runtime
+
+from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+
+
+STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
+REST_STAGED = "b-stock-rest-staged.json"
+GUEST_DENIED = "a-stock-rest-denied.json"
+HOST_REST = "b-stock-rest-committed.json"
+GUEST_CLOCK = "a-stock-rest-clock.json"
+REST_PROOF = "b-stock-rest-proof.json"
+TICKS_PER_SECOND = 10_000_000
+HOURS = 1
+RETRY = {b"zone_fixture_pause_lease_unavailable", b"stock_rest_waiting_bed_approach",
+         b"stock_rest_waiting_guest_clock"}
+
+
+def _same_visit(identity, row):
+    return all(row.get(key) == identity[key] for key in ("session", "visit", "map"))
+
+
+async def _fixture(fixture, action, tag, fields, *arguments):
+    reply = None
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                reply = await fixture.action(action, *arguments)
+                if reply not in RETRY:
+                    break
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Stock rest action {action} stalled with {reply!r}") from error
+    data = reply.decode("utf-8").splitlines()[0].split("\t") if reply else []
+    assert len(data) == fields and data[0] == tag, (action, reply)
+    return data
+
+
+def _guest_world_clock(reply, visit):
+    rows = reply.decode("utf-8").splitlines()
+    assert len(rows) == 2, reply
+    tag, raw = rows[0].split("\t")
+    assert tag == "stock-rest-clock" and int(raw) >= 0, reply
+    fields = rows[1].split("\t")
+    assert fields[:3] == ["native-world-view", "applied", native_rest.OBSERVATORY] and fields[4] == visit, reply
+    projection = runtime._parse_world_view(fields, "connected")
+    assert projection["save_unchanged"] is True, projection
+    seconds = projection["game_seconds"]
+    minutes = int(seconds) // 60
+    assert seconds >= 0 and projection["clock_text"] == f"{minutes // 60 % 24}:{minutes % 60:02}", projection
+    return {"seconds": seconds, "clock_text": projection["clock_text"], "sequence": projection["sequence"],
+            "raw_saved_ticks": int(raw)}
+
+
+def _projected_clock(worker, visit, after):
+    view = worker.last_game.get("native_world_view", {})
+    if ((view.get("mode"), view.get("map"), view.get("epoch"), view.get("save_unchanged")) ==
+            ("applied", native_rest.OBSERVATORY, visit, True) and view.get("game_seconds", -1) >= after - .25):
+        return view
+    return None
+
+
+async def prove_guest_stock_rest(shared, fixture, identity, client):
+    assert identity["map"] == native_rest.OBSERVATORY
+    before = fingerprint(client.bridge.process.profile)
+    staged = await message(shared / REST_STAGED, lambda row: _same_visit(identity, row), timeout=18)
+    assert staged["actor"] == native_rest.ACTOR, staged
+    scope = staged["proof"]
+    matches = lambda row: _same_visit(identity, row) and row.get("proof") == scope
+    denied = await _fixture(fixture, 85, "stock-rest-guest-denied", 3)
+    assert int(denied[1]) == int(denied[2]), denied
+    runtime.write_json(shared / GUEST_DENIED, {
+        **identity, "proof": scope, "pre_rest_ticks": int(denied[1]), "stock_screen_denied": True,
+    })
+    committed = await message(shared / HOST_REST, matches, timeout=15)
+    after = committed["after"]
+    await wait_for(lambda: _projected_clock(client, identity["visit"], after),
+                   "the new stock rest time in the active guest projection", timeout=10)
+    projected = _guest_world_clock(await fixture.action(87), identity["visit"])
+    assert projected["seconds"] >= after - .25, (projected, committed)
+    assert fingerprint(client.bridge.process.profile) == before, "Guest rest wrote to the private save files"
+    runtime.write_json(shared / GUEST_CLOCK, {
+        **identity, "proof": scope, "verified": True, "clock": projected, "guest_files_unchanged": True,
+    })
+
+
+async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoint, engine, host):
+    assert identity["map"] == native_rest.OBSERVATORY and host.resident_native_host
+    baseline = checkpoint(engine)
+    before_revision = baseline["revision"]
+    proof_id = uuid.uuid4().hex
+    staged = await _fixture(fixture, 84, "stock-rest-staged", 3, guest_pawn)
+    assert int(staged[1]) > 0 and staged[2] == native_rest.ACTOR, staged
+    verified = await native_rest.checked(host, engine.bridge, "native-rest-inspect")
+    assert verified["eligible"] and verified["bed"] == native_rest.BED and verified["actor"] == native_rest.ACTOR, verified
+    assert checkpoint(engine)["revision"] == before_revision
+    prior_events = {row.get("revision") for row in worker_events(host.control)
+                    if row["event"] == "native_rest_checkpoint"}
+    runtime.write_json(shared / REST_STAGED, {**identity, "proof": proof_id, "actor": native_rest.ACTOR})
+    matches = lambda row: _same_visit(identity, row) and row.get("proof") == proof_id
+
+    denied = await message(shared / GUEST_DENIED, matches, timeout=12)
+    assert denied["stock_screen_denied"] is True and checkpoint(engine)["revision"] == before_revision
+    selected = await _fixture(fixture, 86, "stock-rest-confirmed", 3)
+    assert int(selected[1]) == HOURS and int(selected[2]) >= int(staged[1]), selected
+
+    def completed():
+        return [row for row in worker_events(host.control) if row["event"] == "native_rest_checkpoint"
+                and row.get("revision") not in prior_events]
+
+    rows = await wait_for(completed, "one normal checkpoint from the stock SleepScreen", timeout=12)
+    assert len(rows) == 1, rows
+    rest = rows[0]
+    assert (rest["map"], rest["actor"], rest["bed"], rest["hours"], rest["revision"]) == (
+        identity["map"], native_rest.ACTOR, native_rest.BED, HOURS, before_revision + 1), rest
+    assert math.isclose(rest["after"] - rest["before"], HOURS * 3600, rel_tol=0, abs_tol=.25), rest
+    assert rest["before"] >= int(selected[2]) / TICKS_PER_SECOND - .25, rest
+
+    saved = checkpoint(engine)
+    assert saved["revision"] == before_revision + 1 and saved["world"]["native_rest"]["bed"] == native_rest.BED, saved
+    assert saved["world"]["party"]["checkpoint"] == {"map": identity["map"], "location": rest["location"]}, saved
+    runtime.write_json(shared / HOST_REST, {
+        **identity, "proof": proof_id, "before": rest["before"], "after": rest["after"],
+        "revision": saved["revision"], "bed": rest["bed"],
+    })
+    guest = await message(shared / GUEST_CLOCK, matches, timeout=12)
+    assert guest["guest_files_unchanged"] is True and len(completed()) == 1 and checkpoint(engine)["revision"] == saved["revision"]
+    raw = await _fixture(fixture, 87, "stock-rest-clock", 2)
+    current = int(raw[1]) / TICKS_PER_SECOND
+    assert rest["after"] - .25 <= guest["clock"]["seconds"] <= current + .25, (guest, rest, current)
+    runtime.write_json(shared / REST_PROOF, {
+        **identity, "proof": proof_id, "verified": True, "bed": rest["bed"], "hours": HOURS,
+        "initial_revision": before_revision, "revision": saved["revision"], "host_before": rest["before"],
+        "host_after": rest["after"], "host_current": current, "guest_clock": guest["clock"],
+        "guest_denial": denied["stock_screen_denied"], "guest_files_unchanged": True,
+    })
