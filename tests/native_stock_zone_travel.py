@@ -34,6 +34,7 @@ STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
 STOCK_HOST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_HOST_PROP_PROOF"
+STOCK_GUEST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF"
 STOCK_HOST_PROP_ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
 STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
 STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
@@ -1711,6 +1712,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", prove_guest_host_prop(shared, fixture, client, identity),
                                name="host-prop")
+        if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+            from ._native_stock_guest_prop_proof_fixture import prove_guest_stock_prop
+
+            await run_optional(shared, identity, "a", prove_guest_stock_prop(shared, fixture, client, identity),
+                               name="guest-prop")
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):
@@ -2006,6 +2013,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
             await run_optional(shared, guest, "b", prove_host_local_prop(shared, fixture, engine, guest, checkpoint),
                                name="host-prop")
+        if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+            from ._native_stock_guest_prop_proof_fixture import prove_host_stock_guest_prop
+
+            await run_optional(shared, guest, "b", prove_host_stock_guest_prop(shared, fixture, engine, guest, checkpoint),
+                               name="guest-prop")
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):

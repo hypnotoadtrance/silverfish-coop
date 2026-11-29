@@ -87,6 +87,47 @@ class CarrierPoseTests(unittest.TestCase):
             carry.unpack_pose(b"short")
 
 
+class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_placed_grab_and_throw_use_one_visit_and_memory_bridge(self):
+        epoch, lease, session, character = "1" * 32, "2" * 32, "3" * 32, str(uuid.uuid4())
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        placement = f"{area}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
+        kind = "/Game/Assets/Props/Prop_TypeWriter.Prop_TypeWriter_C"
+        pawn, actor = "exact guest pawn", f"Prop_TypeWriter_C {placement}"
+        service = SimpleNamespace(
+            zone_epoch=epoch, last_game={"state": "hosting", "map": area},
+            resident_native_host=True, control=Mock(generation=session),
+        )
+        host = carry.Host(service)
+
+        async def execute(action, token, player, edge, serial, *_payload, timeout, update_status):
+            self.assertEqual((action, token, player, timeout, update_status), (carry.ACTION, lease, pawn, 4, False))
+            self.assertEqual(_payload[-3:], (session, epoch, character))
+            proof = dict(lease=lease, sequence=int(serial), edge=edge, pawn=pawn, actor=actor)
+            result = {"map": area, "sequence": 22, carry.PROOF: proof, carry.REPLY_BYTES: 240}
+            if edge == "grab":
+                self.assertEqual(_payload[2:-3], (kind, "40.0", "0.0", "3.0", placement))
+                result[carry.HELD] = {lease: dict(serial=1, pawn=pawn, actor=actor, remaining=1100)}
+            else:
+                self.assertEqual(_payload[2:-3], ("0.0",) * 12)
+                proof["release_pose_applied"] = True
+            return result
+
+        bridge = SimpleNamespace(local_bridge=Mock(), command=AsyncMock(side_effect=execute))
+        with patch.object(host, "_pawn", return_value=pawn):
+            request = f"{epoch}@{lease}@grab@1@0@0@{kind}@40@0@3"
+            with self.assertRaisesRegex(party.RuleError, "unavailable_target"):
+                await host.operate(bridge, character, request)
+            bridge.command.assert_not_awaited()
+            start = await host.operate(bridge, character, f"{request}@{placement}")
+            self.assertEqual(start[carry.FILTER]["actor"], actor)
+            self.assertEqual(host.aim(bridge, character, f"{epoch}@{lease}@1@40@2@3@0@0@0"), {"ok": True})
+            end = await host.operate(bridge, character, f"{epoch}@{lease}@throw@2@0@0" + "@0" * 12)
+            self.assertTrue(end[carry.PROOF]["release_pose_applied"])
+            self.assertFalse(host.holders)
+            self.assertFalse(host.poses)
+
+
 class CorpseCarryPayloadTests(unittest.TestCase):
     def setUp(self):
         self.area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

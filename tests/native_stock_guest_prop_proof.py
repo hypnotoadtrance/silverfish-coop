@@ -1,0 +1,236 @@
+"""Exercise a guest's stock placed typewriter through the ordinary paired runtime."""
+
+import asyncio
+import math
+
+from tools.silverfish import native_prop_carry, runtime
+from tools.silverfish.travel import CROSSROADS
+
+from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+
+
+STOCK_GUEST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF"
+ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
+FULL_ACTOR = f"Prop_TypeWriter_C {ACTOR}"
+ATTEMPTS = 3
+
+
+def _matches(identity, row):
+    return all(row.get(key) == identity[key] for key in ("session", "visit", "map"))
+
+
+def _write(shared, name, identity, **fields):
+    runtime.write_json(shared / f"{name}.json", {**identity, **fields})
+
+
+async def _read(shared, name, identity, *, timeout=9):
+    return await message(shared / f"{name}.json", lambda row: _matches(identity, row), timeout=timeout)
+
+
+async def _fixture(fixture, action, pawn="local"):
+    async with asyncio.timeout(8):
+        while (raw := await fixture.action(action, pawn)) == b"zone_fixture_pause_lease_unavailable":
+            await asyncio.sleep(.1)
+    return raw.decode("utf-8")
+
+
+def _numbers(fields):
+    numbers = tuple(float(value) for value in fields)
+    assert all(math.isfinite(value) for value in numbers), fields
+    return numbers
+
+
+async def _body(fixture, pawn):
+    report = await _fixture(fixture, 96, pawn)
+    row = report.split("\t")
+    assert (len(row) == 17 and row[:2] == ["stock-guest-prop-sample", ACTOR] and row[13] in {"guest", "other", "-"}
+            and all(row[i] in {"0", "1"} for i in (11, 12, 14, 15)) and row[16] in {"1", "2", "3"}), report
+    values = _numbers(row[2:11])
+    return {
+        "actor": row[1], "position": values[:3], "rotation": values[3:6], "velocity": values[6:9],
+        "held": row[11] == "1", "guest_grip": row[12] == "1", "holder": row[13],
+        "replicated": row[14] == "1", "movement": row[15] == "1", "role": int(row[16]),
+    }
+
+
+def _free(pose):
+    return not pose["held"] and not pose["guest_grip"] and pose["holder"] == "-"
+
+
+def _held(pose):
+    return pose["held"] and pose["guest_grip"] and pose["holder"] == "guest"
+
+
+async def _observe(fixture, pawn, accept, label, *, timeout=7):
+    seen = None
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                seen = await _body(fixture, pawn)
+                if accept(seen):
+                    return seen
+                await asyncio.sleep(.10)
+    except TimeoutError as error:
+        raise AssertionError(f"Guest typewriter {label} timed out with body readback {seen!r}") from error
+
+
+def _body_converged(local, remote, *, distance=65):
+    return math.dist(local["position"], remote["position"]) <= distance
+
+
+async def _settle(fixture, pawn, accept):
+    previous = None
+
+    def stable(current):
+        nonlocal previous
+        matches = _free(current) and math.hypot(*current["velocity"]) < 12 and accept(current)
+        settled = matches and previous is not None and _body_converged(previous, current, distance=4)
+        previous = current if matches else None
+        return settled
+
+    return await _observe(fixture, pawn, stable, "settled release")
+
+
+def _stock_target(client, serial=None, moved_from=None):
+    grip = client.last_game.get(native_prop_carry.TARGET, {})
+    pose = grip.get("pose", ())
+    if (grip.get("actor") == FULL_ACTOR and type(grip.get("grab")) is int and grip["grab"] > 0
+            and (serial is None or grip["grab"] == serial) and len(pose) == 6 and all(map(math.isfinite, pose))
+            and (moved_from is None or math.dist(pose[:3], moved_from) > 20)):
+        return grip
+    return None
+
+
+async def prove_guest_stock_prop(shared, fixture, client, identity):
+    assert identity["map"] == CROSSROADS
+    before = fingerprint(client.bridge.process.profile)
+    origin = await _observe(fixture, "local", _free, "guest baseline")
+    _write(shared, "a-stock-guest-prop-initial", identity, pose=origin)
+    failure = None
+    try:
+        for attempt in range(ATTEMPTS):
+            staged = await _read(shared, f"b-stock-guest-prop-stage-{attempt}", identity)
+
+            def approached():
+                point = client.last_game.get("pawns", {}).get("local", {}).get("location")
+                return point and math.dist(point, staged["position"]) < 65
+
+            await wait_for(approached, "the guest's stock typewriter approach", timeout=5)
+            reply = await _fixture(fixture, 98)
+            _write(shared, f"a-stock-guest-prop-attempt-{attempt}", identity, reply=reply)
+            if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
+                break
+        assert reply == f"stock-guest-prop-grab-dispatched\t{ACTOR}", reply
+        grip = await wait_for(lambda: _stock_target(client), "the guest's scoped typewriter target", timeout=7)
+        held = await _observe(fixture, "local", _held, "guest stock grip")
+        _write(shared, "a-stock-guest-prop-held", identity, pose=held, grip=grip)
+        await _read(shared, "b-stock-guest-prop-held", identity)
+
+        assert await _fixture(fixture, 99) == f"stock-guest-prop-turned\t{ACTOR}"
+        turned_target = await wait_for(lambda: _stock_target(client, grip["grab"], grip["pose"][:3]),
+                                       "the same stock typewriter grip after camera motion", timeout=7)
+        turned = await _observe(fixture, "local",
+                                lambda pose: _held(pose) and math.dist(pose["position"], held["position"]) > 20,
+                                "guest held movement")
+        _write(shared, "a-stock-guest-prop-turned", identity, pose=turned, grip=turned_target)
+        await _read(shared, "b-stock-guest-prop-turned", identity)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            released = await _fixture(fixture, 100)
+            if failure is None:
+                assert released == "stock-guest-prop-released\tstock-drop", released
+            elif released not in ("stock-guest-prop-released\tstock-drop", "stock-guest-prop-released\tno-grip",
+                                  "stock-guest-prop-released\talready-released"):
+                failure.add_note(f"Guest typewriter cleanup returned {released!r}")
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as cleanup:
+            if failure is None:
+                raise
+            failure.add_note(f"Guest typewriter cleanup failed with {cleanup!r}")
+
+    await wait_for(lambda: _stock_target(client, grip["grab"]) is None,
+                   "retirement of the released typewriter grip", timeout=5)
+    dropped = await _settle(fixture, "local", lambda pose: math.dist(pose["position"], origin["position"]) > 15)
+    _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped)
+    remote = await _read(shared, "b-stock-guest-prop-proof", identity)
+    assert remote["verified"] is True and _body_converged(dropped, remote["dropped"], distance=35), remote
+    assert fingerprint(client.bridge.process.profile) == before
+    _write(shared, "a-stock-guest-prop-proof", identity, verified=True, origin=origin, held=held, turned=turned,
+           dropped=dropped, grab_serial=grip["grab"], guest_files_unchanged=True)
+
+
+async def prove_host_stock_guest_prop(shared, fixture, engine, identity, checkpoint):
+    assert identity["map"] == CROSSROADS
+    pawn = identity["pawn"]
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    control = fixture.worker.control
+    prior = {event.get("lease") for event in worker_events(control) if event["event"] == "native_prop_carry_action"}
+
+    def edge(operation, *, after=0, lease=None, exact_serial=None):
+        return next((event for event in worker_events(control) if event["event"] == "native_prop_carry_action"
+                     and event.get("edge") == operation and event.get("actor") == FULL_ACTOR and event.get("pawn") == pawn
+                     and event.get("lease") not in prior and (lease is None or event["lease"] == lease)
+                     and type(event.get("sequence")) is int and event["sequence"] > after
+                     and (exact_serial is None or event["sequence"] == exact_serial)), None)
+
+    origin = await _observe(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3, "host baseline")
+    await _read(shared, "a-stock-guest-prop-initial", identity)
+    failure = None
+    try:
+        for attempt in range(ATTEMPTS):
+            stage = (await _fixture(fixture, 97, pawn)).split("\t")
+            assert len(stage) == 5 and stage[:2] == ["stock-guest-prop-staged", ACTOR], stage
+            _write(shared, f"b-stock-guest-prop-stage-{attempt}", identity, position=_numbers(stage[2:]))
+            opened = await _read(shared, f"a-stock-guest-prop-attempt-{attempt}", identity)
+            reply = opened["reply"]
+            if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
+                break
+        assert reply == f"stock-guest-prop-grab-dispatched\t{ACTOR}", reply
+
+        local = await _read(shared, "a-stock-guest-prop-held", identity)
+        serial = local["grip"]["grab"]
+        grab = await wait_for(lambda: edge("grab", exact_serial=serial),
+                              "the host to accept this guest's typewriter grab", timeout=7)
+        held = await _observe(fixture, pawn,
+                              lambda pose: _held(pose) and pose["replicated"] and pose["movement"]
+                              and pose["role"] == 3 and _body_converged(pose, local["pose"]), "host stock grip")
+        _write(shared, "b-stock-guest-prop-held", identity, pose=held, lease=grab["lease"], serial=serial)
+
+        local = await _read(shared, "a-stock-guest-prop-turned", identity)
+        assert local["grip"]["grab"] == serial, local
+        turned = await _observe(fixture, pawn,
+                                lambda pose: _held(pose) and pose["role"] == 3
+                                and math.dist(pose["position"], held["position"]) > 20
+                                and _body_converged(pose, local["pose"]), "host observed guest held motion")
+        _write(shared, "b-stock-guest-prop-turned", identity, pose=turned)
+        release = await wait_for(lambda: edge("drop", after=serial, lease=grab["lease"]),
+                                 "the host to accept this guest's typewriter release", timeout=9)
+        assert release.get("release_pose_applied") is True, release
+        local_drop = await _read(shared, "a-stock-guest-prop-dropped", identity)
+        dropped = await _settle(fixture, pawn, lambda pose: pose["role"] == 3
+                                and math.dist(pose["position"], origin["position"]) > 15
+                                and _body_converged(pose, local_drop["pose"], distance=35))
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            restored = await _fixture(fixture, 100, pawn)
+            if failure is None:
+                assert restored == "stock-guest-prop-stage-restored\trestored", restored
+            elif restored not in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"):
+                failure.add_note(f"Guest typewriter staging cleanup returned {restored!r}")
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as cleanup:
+            if failure is None:
+                raise
+            failure.add_note(f"Guest typewriter staging cleanup failed with {cleanup!r}")
+
+    assert checkpoint(engine)["revision"] == revision
+    assert fingerprint(engine.profile, engine.session_directory) == before
+    _write(shared, "b-stock-guest-prop-proof", identity, verified=True, origin=origin, held=held, turned=turned,
+           dropped=dropped, grab=grab, release=release, checkpoint_unchanged=True)
+    guest = await _read(shared, "a-stock-guest-prop-proof", identity)
+    assert guest["verified"] is True and guest["grab_serial"] == serial and guest["guest_files_unchanged"] is True, guest

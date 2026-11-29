@@ -48,6 +48,7 @@
 #include "bag_projection.hpp"
 #include "finite_shop.hpp"
 #include "interaction_input.hpp"
+#include "stock_guest_prop_carry.hpp"
 #include "authored_pickup.hpp"
 #include "mindcore.hpp"
 #include "mindcore_carry.hpp"
@@ -1666,6 +1667,7 @@ namespace
             silverfish::native_guest_stack_drop::uninstall_hooks();
             silverfish::native_guest_drop_projection::uninstall_hooks();
             silverfish::native_bag_projection::uninstall_hooks();
+            silverfish::native_stock_guest_prop_carry::uninstall_hooks();
             silverfish::native_interaction_input::uninstall_hooks();
             silverfish::native_authored_pickup::uninstall_hooks();
             silverfish::native_broker_menu::uninstall_hooks();

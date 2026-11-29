@@ -2520,6 +2520,7 @@ class Host:
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
             native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS,
+            native_prop_carry.ACTION, native_prop_carry.AIM,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if self.resident_native_host and action in ("native-quest-start", "native-quest-turnin"):
@@ -4732,11 +4733,17 @@ class Host:
     async def run(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
         self.relay = transport
         if self.resident_native_host:
-            world_updates = (asyncio.create_task(self.relay_gameplay_changes(transport))
-                             if isinstance(transport, link.HostLink) else None)
+            self.prop_carry_bridge = bridge
+            pose_link = isinstance(transport, link.HostLink)
+            if pose_link:
+                transport.set_prop_pose_handler(self.receive_prop_pose)
+            world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
             try:
                 await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
             finally:
+                self.prop_carry_bridge = None
+                if pose_link:
+                    transport.set_prop_pose_handler(None)
                 self.stock_doors.close()
                 if world_updates is not None:
                     world_updates.cancel()

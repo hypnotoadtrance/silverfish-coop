@@ -323,7 +323,17 @@ class Host:
         else:
             raise party.RuleError("native_prop_carry_wrong_holder")
         area = self.service.last_game["map"]
-        snapshot = await bridge.command(ACTION, lease, pawn, edge, str(number), str(pitch), str(yaw), *args, timeout=4)
+        command = (ACTION, lease, pawn, edge, str(number), str(pitch), str(yaw), *args)
+        if getattr(self.service, "resident_native_host", False):
+            if "placement" not in identity or bridge.local_bridge is None:
+                raise party.RuleError("native_prop_carry_unavailable_target")
+            snapshot = await bridge.command(
+                *command, self.service.control.generation, epoch, character, timeout=4, update_status=False,
+            )
+            if self.service.zone_epoch != epoch or self._pawn(character) != pawn:
+                raise party.RuleError("native_prop_carry_guest_scope_changed")
+        else:
+            snapshot = await bridge.command(*command, timeout=4)
         proof = snapshot.get(PROOF, {})
         actor = proof.get("actor")
         if (tuple(proof.get(key) for key in ("lease", "sequence", "edge", "pawn")) != (lease, number, edge, pawn)

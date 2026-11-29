@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace RC::LuaMadeSimple
 {
@@ -30,6 +31,9 @@ namespace silverfish::native_interaction_input
     std::optional<ResidentPress> peek_resident_interaction();
     bool consume_resident_interaction(std::uint64_t sequence);
     void clear_resident_interaction();
+    std::string_view arm_resident_prop_movement(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor,
+        RC::Unreal::UObject* root, std::string_view lease, std::int64_t duration_ms);
+    void release_resident_prop_movement();
     struct ResidentActorMenu
     {
         RC::Unreal::UObject* menu{};

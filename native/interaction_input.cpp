@@ -281,7 +281,7 @@ namespace
         std::string lease;
         Clock::time_point expires{};
         std::uint64_t suppressed{}, passed{};
-        bool released{};
+        bool released{}, resident_scope{};
     };
 
     struct StockBoardAction
@@ -1502,20 +1502,21 @@ namespace
 
     bool current_prop_grip(const PropCarryMovement& bound, Clock::time_point now)
     {
-        if (scope.host || now >= scope.expires || bound.scope_generation != scope.generation || !live_scope(scope) ||
-            bound.world.Get() != scope.world.Get() || bound.driver.Get() != scope.driver.Get() ||
-            bound.server.Get() != scope.server.Get()) return false;
+        const auto& binding = bound.resident_scope ? resident.binding : scope;
+        if ((bound.resident_scope && !resident_visit_matches()) || binding.host || now >= binding.expires || bound.scope_generation != binding.generation || !live_scope(binding) ||
+            bound.world.Get() != binding.world.Get() || bound.driver.Get() != binding.driver.Get() ||
+            bound.server.Get() != binding.server.Get()) return false;
         auto* pawn = bound.pawn.Get();
         auto* actor = bound.actor.Get();
         auto* root = bound.root.Get();
         auto* grip = bound.grip.Get();
         auto* level = bound.level.Get();
-        if (!pawn || pawn != scope.pawn.Get() || !standing(pawn) || !live(root) || !live(grip) || !live(level) ||
+        if (!pawn || pawn != binding.pawn.Get() || !standing(pawn) || !live(root) || !live(grip) || !live(level) ||
             !live_actor_role(actor, 1)) return false; // ROLE_SimulatedProxy
         auto* placed = static_cast<Unreal::AActor*>(actor);
         if (placed->GetLevel() != level ||
             (bound.level_visible ? !bound.level_visible->GetPropertyValueInContainer(level)
-                                 : placed->GetWorld() != scope.world.Get())) return false;
+                                 : placed->GetWorld() != binding.world.Get())) return false;
         auto* movement = field<Unreal::FBoolProperty>(actor, STR("bReplicateMovement"));
         return movement && movement->GetPropertyValueInContainer(actor) &&
             object_field(pawn, STR("HeldObject")) == actor && object_field(pawn, STR("PhysicsHandle")) == grip &&
@@ -1657,53 +1658,43 @@ namespace
         return 2;
     }
 
-    int arm_prop_carry_movement(const Lua& lua)
+    std::string_view arm_prop_movement(const Scope& binding, bool resident_scope, Unreal::UObject* pawn,
+        Unreal::UObject* actor, Unreal::UObject* root, std::string_view lease_id, std::int64_t duration)
     {
-        if (!available() || lua.get_stack_size() != 5 || !lua.is_integer(1) || !lua.is_integer(2) ||
-            !lua.is_integer(3) || !lua.is_string(4) || !lua.is_integer(5))
-            return report(lua, false, "stock_prop_movement_arguments");
-        const auto pawn_address = lua.get_integer();
-        const auto actor_address = lua.get_integer();
-        const auto root_address = lua.get_integer();
-        const std::string lease_id{lua.get_string()};
-        const auto duration = lua.get_integer();
-        if (lease_id.size() != 32 || lease_id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+        if (lease_id.size() != 32 || lease_id.find_first_not_of("0123456789abcdef") != std::string_view::npos ||
             duration <= 0 || duration > 1000)
-            return report(lua, false, "stock_prop_movement_lease");
-        auto* pawn = scope.pawn.Get();
-        if (!pawn || address(pawn) != pawn_address || scope.host)
-            return report(lua, false, "stock_prop_movement_pawn");
-        auto* actor = object_field(pawn, STR("HeldObject"));
-        auto* root = object_field(actor, STR("RootComponent"));
+            return "stock_prop_movement_lease";
+        if (!available() || !pawn || pawn != binding.pawn.Get() || binding.host)
+            return "stock_prop_movement_pawn";
         auto* grip = object_field(pawn, STR("PhysicsHandle"));
-        if (!live(actor) || address(actor) != actor_address || !live(root) || address(root) != root_address || !live(grip))
-            return report(lua, false, "stock_prop_movement_grip");
+        if (!live(actor) || !live(root) || !live(grip))
+            return "stock_prop_movement_grip";
 
         const auto now = Clock::now();
         if (prop_movement.lease == lease_id)
         {
-            if (prop_movement.released || prop_movement.pawn.Get() != pawn || prop_movement.actor.Get() != actor ||
+            if (prop_movement.resident_scope != resident_scope || prop_movement.released || prop_movement.pawn.Get() != pawn || prop_movement.actor.Get() != actor ||
                 prop_movement.root.Get() != root || prop_movement.grip.Get() != grip || !current_prop_grip(prop_movement, now))
             {
                 prop_movement.released = true;
-                return report(lua, false, "stock_prop_movement_released");
+                return "stock_prop_movement_released";
             }
             prop_movement.expires = now + std::chrono::milliseconds(duration);
-            return report(lua, true, "stock_prop_movement_armed");
+            return {};
         }
 
         auto* base = find<Unreal::UClass>(STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C"));
         auto* core = find<Unreal::UClass>(STR("/Game/Classes/Actors/MindCore_BP.MindCore_BP_C"));
         auto* mesh = find<Unreal::UClass>(STR("/Script/Engine.StaticMeshComponent"));
-        auto* world = scope.world.Get();
+        auto* world = binding.world.Get();
         if (!base || !actor->IsA(base) || (core && actor->IsA(core)) || !mesh || !root->IsA(mesh) ||
             !silverfish::native_zone::visible_actor_level(static_cast<Unreal::AActor*>(actor),
                                                           static_cast<Unreal::UWorld*>(world)))
-            return report(lua, false, "stock_prop_movement_replica");
+            return "stock_prop_movement_replica";
         auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
         const bool streamed = level != object_field(world, STR("PersistentLevel"));
         auto* visible = streamed ? field<Unreal::FBoolProperty>(level, STR("bIsVisible")) : nullptr;
-        if (streamed && !visible) return report(lua, false, "stock_prop_movement_replica");
+        if (streamed && !visible) return "stock_prop_movement_replica";
 
         auto* owner_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
         auto* notify = find<Unreal::UFunction>(STR("/Script/Engine.Actor:OnRep_ReplicatedMovement"));
@@ -1715,14 +1706,35 @@ namespace
             notify->HasAnyFunctionFlags(Unreal::FUNC_Net) ||
             actor->GetClassPrivate()->GetFunctionByNameInChain(notify->GetFName()) != notify ||
             !instance_type || !body || body->GetStruct().Get() != instance_type || !simulating)
-            return report(lua, false, "stock_prop_movement_schema");
+            return "stock_prop_movement_schema";
 
         PropCarryMovement next{notify, body, simulating, visible, pawn, actor, root, grip, level, world,
-                               scope.driver, scope.server, scope.generation, lease_id,
+                               binding.driver, binding.server, binding.generation, std::string{lease_id},
                                now + std::chrono::milliseconds(duration)};
-        if (!current_prop_grip(next, now)) return report(lua, false, "stock_prop_movement_grip");
+        next.resident_scope = resident_scope;
+        if (!current_prop_grip(next, now)) return "stock_prop_movement_grip";
         prop_movement = std::move(next);
-        return report(lua, true, "stock_prop_movement_armed");
+        return {};
+    }
+
+    int arm_prop_carry_movement(const Lua& lua)
+    {
+        if (!available() || lua.get_stack_size() != 5 || !lua.is_integer(1) || !lua.is_integer(2) ||
+            !lua.is_integer(3) || !lua.is_string(4) || !lua.is_integer(5))
+            return report(lua, false, "stock_prop_movement_arguments");
+        const auto pawn_address = lua.get_integer();
+        const auto actor_address = lua.get_integer();
+        const auto root_address = lua.get_integer();
+        const std::string lease_id{lua.get_string()};
+        const auto duration = lua.get_integer();
+        auto* pawn = scope.pawn.Get();
+        if (!pawn || address(pawn) != pawn_address) return report(lua, false, "stock_prop_movement_pawn");
+        auto* actor = object_field(pawn, STR("HeldObject"));
+        auto* root = object_field(actor, STR("RootComponent"));
+        if (!live(actor) || address(actor) != actor_address || !live(root) || address(root) != root_address)
+            return report(lua, false, "stock_prop_movement_grip");
+        const auto refusal = arm_prop_movement(scope, false, pawn, actor, root, lease_id, duration);
+        return report(lua, refusal.empty(), refusal.empty() ? "stock_prop_movement_armed" : refusal);
     }
 
     int release_prop_carry_movement(const Lua&)
@@ -3436,6 +3448,17 @@ namespace
 
 namespace silverfish::native_interaction_input
 {
+    std::string_view arm_resident_prop_movement(Unreal::UObject* pawn, Unreal::UObject* actor,
+        Unreal::UObject* root, std::string_view lease_id, std::int64_t duration_ms)
+    {
+        return arm_prop_movement(resident.binding, true, pawn, actor, root, lease_id, duration_ms);
+    }
+
+    void release_resident_prop_movement()
+    {
+        if (available() && prop_movement.resident_scope) prop_movement.released = true;
+    }
+
     Unreal::UObject* resident_stock_board_target(const ResidentPress& press)
     {
         const auto& binding = resident.binding;
@@ -3538,6 +3561,7 @@ namespace silverfish::native_interaction_input
 
     void clear_resident_interaction()
     {
+        release_resident_prop_movement();
         if (Unreal::IsInGameThreadRaw()) resident = {};
     }
 
