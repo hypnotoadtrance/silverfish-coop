@@ -526,9 +526,9 @@ namespace
         if (stack.size() == 0) return "stock_party_wipe_waiting_screen";
         auto* screen = stack.size() == 1 ? stack.at(0) : nullptr;
         if (!exact(screen, stock_party_wipe_screen) || screen->GetWorld() != seat.world.Get()) return "stock_party_wipe_screen_conflict";
-        party_calls::Call owner{screen, STR("/Script/UMG.UserWidget:GetOwningPlayer"), 1, sizeof(void*)};
+        party_calls::Call owner{screen, STR("/Script/UMG.Widget:GetOwningPlayer"), 1, sizeof(void*)};
         if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.PlayerController"), true) ||
-            party_calls::read_bool(screen, STR("/Script/UMG.UserWidget:IsInViewport")) != true)
+            party_calls::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport")) != true)
             return "stock_party_wipe_screen_unverified";
         owner.invoke(screen);
         if (owner.output(0) != controller) return "stock_party_wipe_screen_owner_changed";

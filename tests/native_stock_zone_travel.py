@@ -1664,11 +1664,19 @@ async def wipe_travel_return(shared, identity, side, run, host=None):
     route = shared / "b-stock-wipe-travel-route.json"
     if host is not None:
         outcomes = [runtime.read_json(shared / f"{seat}-stock-wipe-travel-outcome.json") for seat in ("a", "b")]
-        healthy_source = (host.last_game.get("map") == CROSSROADS and host.zone_epoch == identity["visit"]
-                          and host.party["wipe"] is None and all(
-                              not host.party["players"][owner]["downed"] for owner in host.roles().values()))
+        lethal = shared / "b-stock-wipe-travel-lethal-attempted.json"
+        attempted = lethal.is_file() and match(runtime.read_json(lethal))
+        frame = host.last_game
+        guest = host.native_recipients().get(identity["character"], {})
+        healthy_source = (
+            not attempted and not host.stopping and not host.transitioning and host.zone_epoch == identity["visit"]
+            and frame.get("state") == "hosting" and frame.get("map") == CROSSROADS
+            and frame.get("native_roster", {}).get("state") == "qualified"
+            and guest.get("connected") and host.party["wipe"] is None and not host.party["pending_spawns"]
+            and all(not host.party["players"][owner]["downed"] for owner in host.roles().values())
+        )
         mode = "recovered" if all(row["verified"] for row in outcomes) else "overlap" if healthy_source else "blocked"
-        runtime.write_json(route, {**identity, "mode": mode})
+        runtime.write_json(route, {**identity, "mode": mode, "lethal_attempted": attempted})
     choice = await message(route, match, timeout=14)
     if choice["mode"] == "blocked":
         raise AssertionError("Observatory checks require a live recovered party after the Crossroads wipe")

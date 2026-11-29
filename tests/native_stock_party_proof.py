@@ -210,6 +210,17 @@ def _wipe_guid_set(state):
     return {row.split(":", 1)[1] for row in state["inventory"]}
 
 
+def _wipe_shared_inventory(state):
+    backpack, equipment = set(), {}
+    for row in state["inventory"]:
+        slot, guid = row.split(":", 1)
+        if slot.startswith("B"):
+            backpack.add(guid)
+        else:
+            equipment[slot] = guid
+    return backpack, equipment, state["selected"]
+
+
 def _wipe_recovered(state, before, staging, keep):
     assert state["name"] == before["name"] and not state["dead"] and state["maximum"] == before["maximum"], state
     assert state["health"] == state["regen"] == state["maximum"], state
@@ -454,8 +465,9 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     _write(shared, "b-stock-wipe-travel-staged", identity, destination=OBSERVATORY, bed=native_rest.BED,
            host_items=host_items, guest_items=guest_items)
     seeded = await _read(shared, "a-stock-wipe-travel-seeded", identity)
-    assert seeded["before"]["inventory"] == guest_before["inventory"], (seeded, guest_before)
+    assert _wipe_shared_inventory(seeded["before"]) == _wipe_shared_inventory(guest_before), (seeded, guest_before)
 
+    _write(shared, "b-stock-wipe-travel-lethal-attempted", identity, guest_pawn=pawn)
     hit = await _wipe_action(fixture, 101, pawn, "stock-party-fatal-fired", 5)
     assert hit[0] == pawn and hit[-1] == "0", hit
     await _await_posture(fixture, pawn, lambda row: _down(row, guest_before, mirror=True))
@@ -529,7 +541,8 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     _write(shared, "b-stock-wipe-travel-arrived", destination, source_visit=identity["visit"], wipe=identifier,
            rest_position=position, guest_authority=remote)
     guest = await _read(shared, "a-stock-wipe-travel-proof", destination, timeout=22)
-    assert guest["verified"] and guest["wipe"] == identifier and guest["after"]["inventory"] == remote["inventory"], guest
+    assert guest["verified"] and guest["wipe"] == identifier, guest
+    assert _wipe_shared_inventory(guest["after"]) == _wipe_shared_inventory(remote), (guest, remote)
     await _wipe_action(fixture, 104, f"restore-travel|{identifier}", "stock-party-wipe-rules-restored", 1)
     assert checkpoint(engine)["revision"] == committed["revision"]
     _write(shared, "b-stock-wipe-travel-proof", destination, verified=True, source_visit=identity["visit"],
