@@ -23,6 +23,7 @@ An unofficial UE4SS mod that adds co-op via Steam invites or Direct IP to the Wi
 2. Check the features and test coverage in the release notes. Download **Silverfish-Coop-RC-*.zip**. Both players need the same ZIP and a compatible Steam game build. [Release candidates by publication date](docs/RELEASES.md)
 3. In Steam, right-click **Project Silverfish** and choose **Manage → Browse local files**. The game folder contains `SilverFish.exe`.
 4. Extract the ZIP and merge its `SilverFish` folder into the game folder. Replace existing bundled files when prompted. This also updates the included UE4SS loader and its settings.
+   If you are upgrading from a Lua build to a Lua-free candidate, follow the extra activation steps before launch. [Lua-free upgrade instructions](bootstrap/README.md#foreground-steam-development-package)
 5. Launch from Steam and select **Multiplayer**. Use these same steps for future updates.
 
 **Host.** Choose **Host**, then **New Game** to use the stock character creator or **Load Game** to resume a co-op campaign. In **Network**, choose Steam Networking or Direct IP. Direct IP uses a UDP port that defaults to **7777**. Either mode can use **Require password**.
