@@ -1737,7 +1737,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
 
         await run_optional(shared, identity, "a", prove_guest_placed_pickup(shared, fixture, client, identity),
-                           name="placed-pickup", area=OBSERVATORY, timeout=65)
+                           name="placed-pickup", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
@@ -2032,7 +2032,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b",
                            prove_host_placed_pickup(shared, fixture, engine, host, guest, character, pawn, checkpoint),
-                           name="placed-pickup", area=OBSERVATORY, timeout=65)
+                           name="placed-pickup", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest

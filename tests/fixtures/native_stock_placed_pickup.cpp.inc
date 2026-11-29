@@ -264,6 +264,105 @@ namespace
             values.empty() ? "-" : values);
     }
 
+    std::string stock_placed_press(const Seat& seat, const placed_pickup::ResidentSource& source)
+    {
+        auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
+        auto* controller = seat.controller.Get();
+        auto* camera = object_field(pawn, STR("Camera"));
+        constexpr auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        const auto center = zone_fixture_vector(source.box, location);
+        const auto control = stock_melee_control_rotation(controller);
+        auto* relative = field<U::FStructProperty>(camera, STR("RelativeRotation"));
+        if (!center || !control || !exact(camera, STR("/Script/Engine.CameraComponent")) ||
+            camera->GetOuterPrivate() != pawn || object_field(pawn, STR("Controller")) != controller ||
+            !relative || relative->GetSize() != sizeof(FixtureVector) ||
+            relative->GetStruct().Get() != find<U::UScriptStruct>(melee_fixture_rotator))
+            return "stock_placed_fixture_aim_schema";
+
+        const auto original_facing = pawn->K2_GetActorRotation();
+        melee_fixture::StockCameraPose original_camera;
+        std::memcpy(original_camera.rotation.data(), relative->ContainerPtrToValuePtr<void>(camera), sizeof(FixtureVector));
+        const U::FWeakObjectPtr pawn_ref{pawn}, controller_ref{controller}, camera_ref{camera};
+        const auto restore = [&] {
+            if (pawn_ref.Get() != pawn || controller_ref.Get() != controller || camera_ref.Get() != camera ||
+                object_field(pawn, STR("Controller")) != controller || object_field(pawn, STR("Camera")) != camera)
+                return false;
+            const bool facing = pawn->K2_SetActorRotation(original_facing, false);
+            const bool controlled = stock_melee_control(controller, *control);
+            const bool viewed = melee_fixture::restore_stock_camera_pose(camera, original_camera);
+            if (facing && controlled && viewed) (void)stock_melee_focus(pawn, source.actor);
+            return facing && controlled && viewed;
+        };
+
+        std::vector<FixtureVector> points{*center};
+        const auto extent = zone_fixture_vector(source.box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+        if (extent)
+        {
+            constexpr std::array axes{STR("/Script/Engine.SceneComponent:GetForwardVector"),
+                STR("/Script/Engine.SceneComponent:GetRightVector"), STR("/Script/Engine.SceneComponent:GetUpVector")};
+            for (std::size_t axis = 0; axis < axes.size(); ++axis)
+            {
+                const auto direction = zone_fixture_vector(source.box, axes[axis]);
+                if (!direction || (*extent)[axis] < 1. || std::abs(std::hypot(
+                    (*direction)[0], (*direction)[1], (*direction)[2]) - 1.) > .01) continue;
+                const double offset = std::min(20., (*extent)[axis] * .60);
+                for (const double sign : {1., -1.})
+                {
+                    auto point = *center;
+                    for (std::size_t component = 0; component < point.size(); ++component)
+                        point[component] += sign * offset * (*direction)[component];
+                    points.push_back(point);
+                }
+            }
+        }
+
+        std::string_view result = "door_fixture_guest_not_at_knob";
+        std::string hit = "none";
+        double reach{};
+        for (const auto& point : points)
+        {
+            const auto eye = zone_fixture_vector(camera, location);
+            if (!eye) return "stock_placed_fixture_camera_location";
+            const double x = point[0] - (*eye)[0], y = point[1] - (*eye)[1], z = point[2] - (*eye)[2];
+            const double planar = std::hypot(x, y);
+            reach = std::hypot(planar, z);
+            if (planar < 1. || reach >= 250.) continue;
+            constexpr double degrees = 180. / std::numbers::pi;
+            auto facing = original_facing;
+            facing.SetPitch(0.);
+            facing.SetYaw(std::atan2(y, x) * degrees);
+            facing.SetRoll(0.);
+            const auto aimed_eye = pawn->K2_SetActorRotation(facing, false) ? zone_fixture_vector(camera, location) : std::nullopt;
+            bool aligned = false;
+            if (aimed_eye)
+            {
+                const double dx = point[0] - (*aimed_eye)[0], dy = point[1] - (*aimed_eye)[1], dz = point[2] - (*aimed_eye)[2];
+                const FixtureVector aim{std::atan2(dz, std::hypot(dx, dy)) * degrees, std::atan2(dy, dx) * degrees, 0.};
+                melee_fixture::StockCameraPose temporary;
+                aligned = stock_melee_control(controller, aim) &&
+                    melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{aim, {}}, temporary);
+            }
+            if (aligned)
+            {
+                result = silverfish::stock_door_fixture::press(pawn, source.box, point, stock_placed_flag);
+                auto* actor = pawn_ref.Get() == pawn ? object_field(pawn, STR("ActorBeingLookedAt")) : nullptr;
+                hit = live(actor) ? RC::to_utf8_string(actor->GetFName().ToString()).substr(0, 40) : "none";
+            }
+            if (!restore()) return "stock_placed_fixture_aim_restore_unverified";
+            if (!aligned) return "stock_placed_fixture_aim_control_unavailable";
+            if (result == "stock_interact_pressed")
+                return std::format("stock-placed-fired\t{}\t{}", source.source, source.class_path);
+            if (result != "door_fixture_guest_not_at_knob" && result != "door_fixture_stock_focus_missed_exact_knob")
+            {
+                if (result == "door_fixture_guest_input_not_ready" || result == "door_fixture_stock_input_not_ready")
+                    return std::format("stock_placed_waiting_interact\t{}", result);
+                return std::format("stock_placed_fixture_interact_unverified\t{}", result);
+            }
+        }
+        return std::format("stock_placed_waiting_interact\t{}\treach={:.0f}\tpoints={}\thit={}",
+            result, reach, points.size(), hit);
+    }
+
     std::string stock_placed_pickup_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -313,11 +412,6 @@ namespace
         if (!source || source->source != first || source->class_path != path) return "stock_placed_fixture_source_unqualified";
         if (request.action == 112) return stock_placed_nearby(seat, world, actor, first, path, false);
 
-        const auto point = zone_fixture_vector(source->box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
-        if (!point) return "stock_placed_fixture_source_location";
-        const auto result = silverfish::stock_door_fixture::press(pawn, source->box, *point, stock_placed_flag);
-        return result == "stock_interact_pressed"
-            ? std::format("stock-placed-fired\t{}\t{}", source->source, source->class_path)
-            : std::format("stock_placed_waiting_interact\t{}", result);
+        return stock_placed_press(seat, *source);
     }
 }

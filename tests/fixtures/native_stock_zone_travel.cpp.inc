@@ -1344,29 +1344,35 @@ namespace
     struct WipeFixtureLease
     {
         Lease scene;
+        Seat seat;
         U::FWeakObjectPtr save;
         Clock::time_point expires;
     };
 
-    // The stock wipe chooser supersedes the real Pause exit offer. Keep
-    // only the proof's own seeded seat alive for bounded chooser actions.
+    // The active wipe deliberately revokes the real Pause offer and its native
+    // scene binding. Retain the fixture's own weak seat for chooser actions.
     std::optional<WipeFixtureLease> wipe_fixture_lease;
 
-    std::optional<Lease> seeded_wipe_lease(const ZoneFixtureRequest& request)
+    std::optional<std::string> run_seeded_wipe_fixture(const ZoneFixtureRequest& request)
     {
-        if (!wipe_fixture_lease) return {};
+        if (request.action < 106 || request.action > 108 ||
+            !enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") || !wipe_fixture_lease ||
+            request.token != wipe_fixture_lease->scene.token) return {};
         const auto& held = *wipe_fixture_lease;
-        if (!native_scene || native_scene->identity.native_scene != held.scene.native_scene ||
-            Clock::now() >= held.expires || !held.save.Get() ||
-            object_field(native_scene->seat.pawn.Get(), STR("Save")) != held.save.Get() ||
-            object_field(native_scene->seat.instance.Get(), STR("SaveSlot_Ref")) != held.save.Get())
-        {
-            wipe_fixture_lease.reset();
-            return {};
-        }
-        if (request.action < 106 || request.action > 108 || request.token != held.scene.token ||
-            !enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") || !native_scene->seat.current(held.scene)) return {};
-        return held.scene;
+        if (Clock::now() >= held.expires) return "stock_party_wipe_fixture_lease_expired";
+        if (native_scene && (native_scene->identity.role != held.scene.role ||
+            native_scene->seat.world.Get() != held.seat.world.Get() ||
+            native_scene->seat.driver.Get() != held.seat.driver.Get() ||
+            native_scene->seat.connection.Get() != held.seat.connection.Get() ||
+            native_scene->seat.controller.Get() != held.seat.controller.Get() ||
+            native_scene->seat.pawn.Get() != held.seat.pawn.Get()))
+            return "stock_party_wipe_fixture_scene_changed";
+        if (!held.seat.current(held.scene)) return "stock_party_wipe_fixture_seat_changed";
+        auto* save = held.save.Get();
+        if (!save || object_field(held.seat.pawn.Get(), STR("Save")) != save ||
+            object_field(held.seat.instance.Get(), STR("SaveSlot_Ref")) != save)
+            return "stock_party_wipe_fixture_save_changed";
+        return stock_party_fixture_run(held.seat, request, held.scene.role);
     }
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
@@ -1388,11 +1394,11 @@ namespace
         std::string result = "zone_fixture_pause_lease_unavailable";
         try
         {
-            auto lease = read_lease();
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-            if (const auto seeded = seeded_wipe_lease(*request)) lease = seeded;
+            if (auto seeded = run_seeded_wipe_fixture(*request)) result = std::move(*seeded);
+            else
 #endif
-            if (native_scene && lease && native_scene->identity.native_scene == lease->native_scene &&
+            if (const auto lease = read_lease(); native_scene && lease && native_scene->identity.native_scene == lease->native_scene &&
                 lease->token == request->token && native_scene->identity.role == lease->role &&
                 native_scene->seat.current(*lease))
             {
@@ -1437,7 +1443,7 @@ namespace
                         if (result.starts_with("stock-party-wipe-staged\t") ||
                             result.starts_with("stock-party-wipe-travel-staged\t") ||
                             result == "stock-party-wipe-guest-seeded")
-                            wipe_fixture_lease = WipeFixtureLease{*lease,
+                            wipe_fixture_lease = WipeFixtureLease{*lease, native_scene->seat,
                                 object_field(native_scene->seat.pawn.Get(), STR("Save")), Clock::now() + std::chrono::seconds{60}};
                         else if (result == "stock-party-wipe-rules-restored")
                             wipe_fixture_lease.reset();
