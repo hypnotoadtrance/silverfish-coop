@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include <DynamicOutput/DynamicOutput.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
@@ -1476,10 +1477,21 @@ namespace
 
     std::string_view mount_chooser(Chooser& bound, const party::Target& target)
     {
+        static const bool trace_enabled = flag("SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
+        static std::string last_traced_wipe;
+        const bool trace = trace_enabled && last_traced_wipe != bound.id;
+        if (trace) last_traced_wipe = bound.id;
+        const auto phase = [trace](const Unreal::TCHAR* name) {
+            if (trace) RC::Output::send(STR("[SilverfishCoopNative] Private wipe chooser {}\n"), name);
+        };
+
+        phase(STR("checking stock menu blockers"));
         auto* controller = bound.controller.Get();
         if (engine::flag(controller, STR("Loading")) != false || !clear_chooser_blockers(bound))
             return "party_wipe_stock_menu_busy";
+        phase(STR("resolving cooked widget class"));
         auto* type = load_chooser_asset(wipe_screen_path, chooser_asset);
+        phase(STR("checking widget creation schema"));
         auto* library = find<Object>(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
         engine::Call create{library, STR("/Script/UMG.WidgetBlueprintLibrary:Create"), 4, 4 * sizeof(void*), true};
         auto* kind = create.param<Unreal::FClassProperty>(STR("WidgetType"), sizeof(void*), sizeof(void*));
@@ -1497,6 +1509,7 @@ namespace
         create.copy_at(0, target.pawn);
         create.copy_at(sizeof(void*), type);
         create.copy_at(2 * sizeof(void*), controller);
+        phase(STR("creating widget"));
         create.invoke(library);
         auto* screen = create.output(3 * sizeof(void*));
         if (!engine::exact(screen, wipe_screen_path) || !chooser_widget_owner(screen, bound) ||
@@ -1506,17 +1519,20 @@ namespace
         if (!set_chooser_opacity(screen, 0.0f) || !set_chooser_enabled(screen, false))
             return "party_wipe_stock_widget_presentation";
 
+        phase(STR("adding widget to stock menu"));
         controller->ProcessEvent(add, &screen);
         const auto top = chooser_top(controller);
         if (bound.screen.Get() != screen || top.size != 1 || top.widget != screen || !chooser_target(target) ||
             engine::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport")) != true || (take_actions(screen) & 2) != 2 ||
             !engine::write_flag(screen, STR("Is Unclosable"), true))
             return "party_wipe_stock_widget_stack";
+        phase(STR("rendering frozen inventory"));
         const auto ui = chooser_widgets(bound);
         if (!ui || !render_chooser(bound, *ui) || !chooser_target(target))
             return "party_wipe_stock_inventory_projection";
         if (!set_chooser_opacity(screen, 1.0f) || !set_chooser_enabled(screen, true))
             return "party_wipe_stock_widget_presentation";
+        phase(STR("mounted in viewport"));
         return {};
     }
 

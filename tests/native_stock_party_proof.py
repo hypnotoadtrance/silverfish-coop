@@ -397,6 +397,7 @@ async def prove_guest_wipe_travel(shared, fixture, client, identity):
     assert not set(stage["host_items"]) & _wipe_guid_set(before), before
     _write(shared, "a-stock-wipe-travel-seeded", identity, before=before)
 
+    await _read(shared, "b-stock-wipe-travel-host-screen", identity, timeout=18)
     initial = await _wipe_screen(fixture)
     assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
 
@@ -474,6 +475,7 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     assert host.party["wipe"] is None and host.party["players"]["host"]["downed"] is False
     assert await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2) == [own_before["name"]]
     initial = await _wipe_screen(fixture)
+    _write(shared, "b-stock-wipe-travel-host-screen", identity, screen=initial)
     waited = await _read(shared, "a-stock-wipe-travel-waiting", identity, timeout=18)
     draft = host.resident_wipe.draft
     travel = host.resident_wipe.travel

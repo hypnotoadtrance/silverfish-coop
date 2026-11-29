@@ -10,6 +10,7 @@
 #include <set>
 #include <span>
 
+#include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 
@@ -526,12 +527,20 @@ namespace
         if (stack.size() == 0) return "stock_party_wipe_waiting_screen";
         auto* screen = stack.size() == 1 ? stack.at(0) : nullptr;
         if (!exact(screen, stock_party_wipe_screen) || screen->GetWorld() != seat.world.Get()) return "stock_party_wipe_screen_conflict";
+        static U::FWeakObjectPtr last_observed;
+        const bool trace = action == 106 && last_observed.Get() != screen;
+        if (trace) last_observed = screen;
+        const auto phase = [trace](const U::TCHAR* name) {
+            if (trace) RC::Output::send(STR("[SilverfishCoopNative] Private wipe readback {}\n"), name);
+        };
+        phase(STR("checking widget ownership and visibility"));
         party_calls::Call owner{screen, STR("/Script/UMG.Widget:GetOwningPlayer"), 1, sizeof(void*)};
         if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.PlayerController"), true) ||
             party_calls::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport")) != true)
             return "stock_party_wipe_screen_unverified";
         owner.invoke(screen);
         if (owner.output(0) != controller) return "stock_party_wipe_screen_owner_changed";
+        phase(STR("checking stock controls"));
         auto* button = object_field(screen, STR("Button_Continue"));
         auto* panel = object_field(screen, STR("InventoryPanel"));
         auto* manager = object_field(screen, STR("ItemManager"));
@@ -545,6 +554,7 @@ namespace
         MerchantItems items;
         const auto chosen = items.valid() ? stock_party_wipe_selected(screen, items) : std::nullopt;
         if (!button_enabled || !panel_enabled || !manager_enabled || !chosen) return "stock_party_wipe_screen_state_unverified";
+        phase(STR("stock control readback verified"));
         if (action == 106)
             return std::format("stock-party-wipe-screen\t{}\t{}\t{}\t{}\t{}", RC::to_utf8_string(screen->GetFullName()),
                 *chosen, *button_enabled ? 1 : 0, *panel_enabled ? 1 : 0, *manager_enabled ? 1 : 0);
