@@ -215,7 +215,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(stats["quic_datagrams_received"], 0)
             self.assertGreater(stats["quic_payload_bytes_sent"], sum(sizes))
             self.assertGreater(stats["quic_payload_bytes_received"], sum(sizes))
-            self.assertEqual(stats["relay_queue_departed_frames"], fragments)
+            self.assertGreaterEqual(stats["relay_queue_departed_frames"], fragments)
             self.assertGreaterEqual(stats["relay_queue_wait_total_ns"], stats["relay_queue_wait_max_ns"])
             self.assertEqual(stats["relay_queue_expired_frames"], 0)
             stats["game_packets_queued"] = 0
@@ -238,6 +238,27 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(client_after["keepalive_rtt_us"], 0)
         self.assertEqual(client_after["game_packets_queued"], 0)
         self.assertEqual(host_after["game_packets_queued"], 0)
+
+    async def test_heartbeat_continues_after_eight_missing_echoes(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        host = self.host._protocols[self.request["guest_id"]]
+        enqueue = host._queue_presentation
+
+        def drop_echo(header, payload):
+            if header == link._HEARTBEAT_HEADER:
+                return False
+            return enqueue(header, payload)
+
+        with patch.object(host, "_queue_presentation", side_effect=drop_echo):
+            before = self.client.statistics()
+            await asyncio.sleep(.63)
+            after = self.client.statistics()
+            self.assertGreaterEqual(after["keepalive_probes_queued"] - before["keepalive_probes_queued"], 10)
+            self.assertEqual(after["keepalive_probes_acked"], before["keepalive_probes_acked"])
+        async with asyncio.timeout(1):
+            while self.client.statistics()["keepalive_probes_acked"] == after["keepalive_probes_acked"]:
+                await asyncio.sleep(.01)
+        self.assertGreater(self.client.statistics()["keepalive_rtt_us"], 0)
 
     async def test_game_udp_burst_reuses_the_next_turn_flush_and_keeps_order(self):
         self.assertTrue((await self.connect_guest())["accepted"])
@@ -1795,7 +1816,8 @@ class ClientReconnectTests(unittest.IsolatedAsyncioTestCase):
             reserved, = store.status()["leases"]
             self.assertEqual((reserved["character_id"], reserved["state"]), (character_id, "reserved"))
             self.assertGreater(proxy.discarded, 0)
-            self.assertGreater(transport.statistics()["keepalive_ticks_congested"], 0)
+            outage = transport.statistics()
+            self.assertGreater(outage["keepalive_probes_queued"], outage["keepalive_probes_acked"])
             self.assertFalse(client.suspended)
             last_gameplay_before_resume = client.gameplay_seen
         finally:

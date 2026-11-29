@@ -1,5 +1,6 @@
 // Private paired proof of ordinary stock loose pickup through Interact and Nearby.
 #include "authored_pickup.hpp"
+#include "guest_drop_projection.hpp"
 #include "interaction_input.hpp"
 #include <tuple>
 #include <Unreal/UObjectHashTables.hpp>
@@ -9,10 +10,13 @@ namespace
     namespace placed_pickup = silverfish::native_authored_pickup;
     constexpr auto stock_placed_flag = "SILVERFISH_COOP_NATIVE_STOCK_PLACED_PICKUP_PROOF";
     constexpr auto stock_placed_base = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
+    constexpr std::string_view stock_placed_book = ".Item_Book_FreshEpoc01_C_1";
+    constexpr std::string_view stock_placed_board = ".Item_CompBoard_C_2";
 
     struct StockPlacedWitness
     {
-        U::FWeakObjectPtr world, guest, nearby_screen;
+        U::FWeakObjectPtr world, guest, nearby_screen, staged_board;
+        std::optional<U::FVector> board_home;
         std::array<std::string, 2> sources, classes;
         std::array<std::size_t, 2> next_approach{};
         bool opening_inventory{};
@@ -64,6 +68,45 @@ namespace
         return actor;
     }
 
+    bool stock_placed_position_board(U::AActor* board, const U::FVector& location)
+    {
+        const auto facing = board->K2_GetActorRotation();
+        if (!silverfish::native_actor_pose::set_location_rotation(board, {location.X(), location.Y(), location.Z()},
+            {facing.GetPitch(), facing.GetYaw(), facing.GetRoll()})) return false;
+        const auto at = board->K2_GetActorLocation();
+        return std::hypot(at.X() - location.X(), at.Y() - location.Y(), at.Z() - location.Z()) < 0.5;
+    }
+
+    bool stock_placed_expose_board(U::UWorld* world, U::AActor* actor, std::string_view source)
+    {
+        if (!source.ends_with(stock_placed_board)) return true;
+        auto& witness = stock_placed_witness;
+        if (witness.board_home && witness.staged_board.Get() != actor) return false;
+        auto* book = stock_placed_actor(world, RC::to_utf8_string(world->GetPathName()) +
+            ":PersistentLevel" + std::string{stock_placed_book});
+        if (!book || !bool_field(book, STR("bHidden"), true) || book->GetActorEnableCollision()) return false;
+        if (!witness.board_home)
+        {
+            witness.staged_board = actor;
+            witness.board_home = actor->K2_GetActorLocation();
+        }
+        // The exact Board begins inside a locked locker. Reuse the retired book's
+        // exposed placement so stock Nearby can see it without skipping the UI.
+        return stock_placed_position_board(actor, book->K2_GetActorLocation());
+    }
+
+    bool stock_placed_restore_board(U::UWorld* world)
+    {
+        auto& witness = stock_placed_witness;
+        if (!witness.board_home) return true;
+        auto* board = U::Cast<U::AActor>(witness.staged_board.Get());
+        if (witness.world.Get() != world || !live(board) || board->GetWorld() != world ||
+            !stock_placed_position_board(board, *witness.board_home)) return false;
+        witness.staged_board.Reset();
+        witness.board_home.reset();
+        return true;
+    }
+
     std::string stock_placed_stage(const Seat& seat, const ZoneFixtureRequest& request, U::UWorld* world,
         std::string_view mode, std::string_view owner)
     {
@@ -76,6 +119,8 @@ namespace
             witness.world = world;
             witness.guest = guest;
         }
+        if (mode == "nearby-restore")
+            return stock_placed_restore_board(world) ? "stock-placed-board-restored" : "stock_placed_fixture_board_restore";
         const std::size_t index = mode == "nearby" ? 1 : 0;
         if (index && witness.sources[0].empty()) return "stock_placed_fixture_stage_f_first";
 
@@ -98,10 +143,7 @@ namespace
                     source && source->source != witness.sources[1 - index])
                     sources.push_back(std::move(*source));
             if (sources.empty()) return "stock_placed_fixture_qualified_sources_unavailable";
-            // The Computer Board's stock locker and floor geometry obstructed direct Interact
-            // from the fixture's four lanes. Use the two natural placements in the opposite order.
-            constexpr std::array<std::string_view, 2> preferred{
-                ".Item_Book_FreshEpoc01_C_1", ".Item_CompBoard_C_2"};
+            constexpr std::array preferred{stock_placed_book, stock_placed_board};
             const auto origin = static_cast<U::AActor*>(seat.pawn.Get())->K2_GetActorLocation();
             const auto order = [&](const auto& source) {
                 const auto location = static_cast<U::AActor*>(source.actor)->K2_GetActorLocation();
@@ -115,9 +157,11 @@ namespace
         ZoneFixtureRequest approach{request.token, std::string{owner}, request.action, request.serial};
         for (const auto& source : sources)
         {
+            auto* actor = static_cast<U::AActor*>(source.actor);
+            if (index && !stock_placed_expose_board(world, actor, source.source))
+                return "stock_placed_fixture_board_exposure";
             const auto point = zone_fixture_vector(source.box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             if (!point) continue;
-            auto* actor = static_cast<U::AActor*>(source.actor);
             const auto result = stock_board_approach(seat, approach, actor, *point,
                 "stock-placed-approach", &witness.next_approach[index]);
             if (!result.starts_with("stock-placed-approach\t")) continue;
@@ -129,21 +173,30 @@ namespace
     }
 
     std::optional<MerchantGuid> stock_placed_floor_row(U::UWorld* world, U::UObject* screen, U::UObject* pawn,
-        U::AActor* actor, const MerchantItems& items)
+        U::AActor* actor, const MerchantItems& items, std::string_view& state)
     {
+        state = "floor-array-schema";
         auto* item_array = items.array(screen, STR("FloorItems"));
         ObjectArray actors(screen, STR("FloorActors"));
         if (!item_array || actors.size() < 0 || actors.size() > stock_merchant_row_limit) return {};
         U::FScriptArrayHelper rows(item_array, item_array->ContainerPtrToValuePtr<void>(screen));
+        state = "floor-array-length";
         if (rows.Num() != actors.size()) return {};
+        state = "actor-absent";
         for (int index = 0; index < rows.Num(); ++index)
         {
             if (actors.at(index) != actor) continue;
             const auto* row = rows.GetRawPtr(index);
+            state = "row-class";
             if (items.type(row) != actor->GetClassPrivate()) return {};
             const auto guid = items.identity(row);
+            state = "row-qualification";
             const auto qualified = placed_pickup::resident_nearby_source(world, screen, pawn, guid);
-            if (qualified && qualified->actor == actor) return guid;
+            if (qualified && qualified->actor == actor)
+            {
+                state = "card-absent";
+                return guid;
+            }
             return {};
         }
         return {};
@@ -184,13 +237,19 @@ namespace
             scene->driver != seat.driver.Get() || scene->server_connection != seat.connection.Get())
             return "stock_placed_waiting_inventory_scope";
 
+        if (!close && !witness.board_home && !stock_placed_expose_board(world, actor, source))
+            return "stock_placed_fixture_board_exposure";
+        const auto closed = [&]() {
+            return stock_placed_restore_board(world) ? std::format("stock-placed-nearby-closed\t{}\t{}", source, class_path)
+                                                     : std::string{"stock_placed_fixture_board_restore"};
+        };
         ObjectArray stack(controller, STR("MenuStack"));
         constexpr auto opened = "stock_inventory_tab_invoked";
         if (stack.size() == 0)
         {
             witness.opening_inventory = false;
             witness.nearby_screen = U::FWeakObjectPtr{};
-            if (close) return std::format("stock-placed-nearby-closed\t{}\t{}", source, class_path);
+            if (close) return closed();
             const auto tap = silverfish::stock_door_fixture::press_stock_inventory_tab(pawn);
             if (tap != opened) return "stock_placed_waiting_inventory_input";
             witness.opening_inventory = true;
@@ -211,18 +270,27 @@ namespace
             if (silverfish::stock_door_fixture::press_stock_inventory_tab(pawn) != opened)
                 return "stock_placed_waiting_inventory_close";
             return ObjectArray(controller, STR("MenuStack")).size() == 0
-                ? std::format("stock-placed-nearby-closed\t{}\t{}", source, class_path)
+                ? closed()
                 : "stock_placed_waiting_inventory_close";
         }
 
         const MerchantItems items;
         if (!items.valid()) return "stock_placed_fixture_item_schema";
-        const auto guid = stock_placed_floor_row(world, screen, pawn, actor, items);
+        std::string_view row_state;
+        const auto guid = stock_placed_floor_row(world, screen, pawn, actor, items, row_state);
         auto* manager = object_field(screen, STR("ItemManager"));
         if (!exact(manager, stock_merchant_manager) || object_field(manager, STR("ParentScreen")) != screen)
             return "stock_placed_waiting_nearby_manager";
         auto* card = guid ? stock_placed_floor_card(screen, manager, items, *guid) : nullptr;
-        if (!card) return "stock_placed_waiting_nearby_card";
+        if (!card)
+        {
+            const auto at = actor->K2_GetActorLocation();
+            const auto here = static_cast<U::AActor*>(pawn)->K2_GetActorLocation();
+            return std::format("stock_placed_waiting_nearby_card\t{}\tdistance={:.1f}\tactors={}\tcards={}",
+                row_state, std::hypot(at.X() - here.X(), at.Y() - here.Y(), at.Z() - here.Z()),
+                ObjectArray(screen, STR("FloorActors")).size(),
+                ObjectArray(object_field(screen, STR("FloorPanel")), STR("Cards")).size());
+        }
 
         auto* open = stock_merchant_method(manager, STR("OpenContextMenu"), 1, sizeof(void*));
         auto* input = field<U::FObjectProperty>(open, STR("ItemCard"));
@@ -387,7 +455,8 @@ namespace
         if (second.find('|') != second.npos) return "stock_placed_fixture_argument";
         if (request.action == 110)
         {
-            if (!host || second.empty() || (first != "f" && first != "nearby")) return "stock_placed_fixture_stage_argument";
+            if (!host || second.empty() || (first != "f" && first != "nearby" && first != "nearby-restore"))
+                return "stock_placed_fixture_stage_argument";
             return stock_placed_stage(seat, request, world, first, second);
         }
 
@@ -804,7 +873,7 @@ namespace
                                                             &proof.approach);
                 if (!approach.starts_with("stock-lockpick-approach\t")) return approach;
                 return std::format("stock-lockpick-staged\t{}\t{}\t{}", proof.slot, lockpick_guid_text,
-                                   RC::to_utf8_string(locker->GetPathName()));
+                                   RC::to_utf8_string(locker->GetFullName()));
             }
             if (selected->GetPropertyValueInContainer(save) != proof.slot && !stock_melee_select(pawn, proof.slot))
                 return "stock_lockpick_fixture_select_refused";

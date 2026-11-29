@@ -192,7 +192,7 @@ async def prove_guest_crossroads_fall(shared, fixture, client, identity):
            downed=downed, standing=standing, guest_files_unchanged=True)
 
 
-async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, host_scope):
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)
     await _read(shared, "a-stock-crossroads-fall-initial", identity)
@@ -200,7 +200,7 @@ async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, ch
         lambda: host.last_game if host.last_game.get(native_kill_volume.KEY, {}).get("state") == "armed" else None,
         "the native Crossroads KillVolume guard")
     assert initial.get("state") == "hosting" and initial.get("map") == CROSSROADS
-    assert initial.get("save_scope") == identity["scope"] and host.zone_epoch == identity["visit"]
+    assert initial.get("save_scope") == host_scope and host.zone_epoch == identity["visit"]
     recipient = host.native_recipients()[character]
     assert recipient["connected"] is True and recipient["pawn"] == pawn
     maximum = initial["pawns"][recipient["alias"]]["max_health"]
@@ -247,6 +247,7 @@ async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, ch
     assert status["overlaps_vetoed"] > initial[native_kill_volume.KEY]["overlaps_vetoed"] and not status["fault"], status
     assert len(receipts("downed")) == 1 and len(receipts("revive")) == 1
     assert host.zone_epoch == identity["visit"] and host.last_game.get("map") == CROSSROADS
+    assert host.last_game.get("save_scope") == host_scope
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     _write(shared, "b-stock-crossroads-fall-proof", identity, verified=True, recovery=recovered,
            overlaps_vetoed=status["overlaps_vetoed"], downed=downed, standing=standing, campaign_unchanged=True)

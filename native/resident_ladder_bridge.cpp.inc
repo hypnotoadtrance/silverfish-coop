@@ -39,10 +39,11 @@ namespace resident_ladder
     using calls::flag;
     using calls::live;
 
-    bool standing(U::UObject* pawn)
+    bool standing(U::UObject* pawn, U::UObject* save)
     {
-        auto* property = calls::member<U::FDoubleProperty>(pawn, STR("PlayerHealth"));
-        const auto health = property ? property->GetPropertyValueInContainer(pawn) : 0.;
+        if (!live(pawn) || !live(save) || calls::object_field(pawn, STR("Save")) != save) return false;
+        auto* property = calls::member<U::FDoubleProperty>(save, STR("PlayerHealth"));
+        const auto health = property ? property->GetPropertyValueInContainer(save) : 0.;
         return flag(pawn, STR("Dead")) == false && std::isfinite(health) && health > 0.;
     }
 
@@ -121,7 +122,7 @@ namespace resident_ladder
         {
             if (edge(false, guest.mounted.anchor)) guest.mounted = {};
         }
-        if (!guest.mounted.pawn.Get() && on_ladder == true && standing(pawn) && guest.pending.size() < 16)
+        if (!guest.mounted.pawn.Get() && on_ladder == true && standing(pawn, visit.save) && guest.pending.size() < 16)
         {
             const auto previous = door_input::peek_resident_interaction();
             if (previous && previous->pawn == pawn && live(previous->component))
@@ -185,7 +186,7 @@ namespace resident_ladder
             if (!live(pawn) || !bound.actor.Get() || !owns(bound.actor.Get(), pawn)) return true;
             const auto owner = std::ranges::find(scene.pawns, pawn, &observation::Pawn::actor);
             if (owner != scene.pawns.end() && owner != scene.pawns.begin() && owner->save == bound.save.Get() &&
-                standing(pawn) && flag(pawn, STR("OnLadder")) == true) return false;
+                standing(pawn, owner->save) && flag(pawn, STR("OnLadder")) == true) return false;
             return stop(world, bound);
         });
     }
@@ -199,7 +200,7 @@ namespace resident_ladder
         const auto peers = silverfish::native_host_guest_save::live_guests(
             *view.roster, scene.pawns.front().save, view.scope);
         const auto guest = std::ranges::find(peers, character, &silverfish::native_host_guest_save::LiveGuest::character);
-        if (guest == peers.end() || guest->pawn_name != pawn_name || (mount && !standing(guest->pawn)))
+        if (guest == peers.end() || guest->pawn_name != pawn_name || (mount && !standing(guest->pawn, guest->save)))
             return "ladder_guest_unavailable";
         maintain_host(&view);
         const auto prior = std::ranges::find_if(host_mounts, [&](const auto& row) {
@@ -271,8 +272,9 @@ namespace resident_ladder
         auto* world = silverfish::native_title_startup::command_world(engine);
         std::string_view result = "ladder_scope_unavailable";
         const bool mount = mode == "mount";
+        // The admitted roster in apply() checks the full character UUID and exact pawn.
         if (world && observation::world_package(world) == area && native_scope_id(scope) && native_scope_id(visit) &&
-            native_scope_id(character) && (mount || mode == "release"))
+            (mount || mode == "release"))
         {
             const std::array coordinates{title_number<int>(fields[8]), title_number<int>(fields[9]), title_number<int>(fields[10])};
             if (std::ranges::all_of(coordinates, [](const auto& c) { return c && *c >= -10000000 && *c <= 10000000; }))

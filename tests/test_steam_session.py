@@ -75,6 +75,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["overall"]["mean_receive_bps"], 7360)
         self.assertEqual(result["overall"]["peak_receive_bps"], 7200)
         self.assertEqual(result["overall"]["peak_heartbeat_rtt_us"], 42_000)
+        self.assertIsNone(result["overall"]["mean_heartbeat_rtt_us"])
         stable, travel = result["by_map_and_lobby_size"]
         self.assertEqual((stable["map"], stable["lobby_members"], stable["received_bytes"]), (OBSERVATORY, 3, 900))
         self.assertEqual((travel["map"], travel["lobby_members"], travel["received_bytes"]), (None, None, 250))
@@ -93,6 +94,21 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 "heartbeat_rtt_us": 42_000, "by_peer": {}}
         self.assertEqual(result["overall"]["peak_receive_interval"], peak)
         self.assertEqual(result["overall"]["peak_send_interval"], peak)
+
+    def test_network_report_keeps_heartbeat_and_timer_deltas(self):
+        report = steam_network_report._Report()
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        totals = {"keepalive_probes_acked": 3, "keepalive_rtt_total_us": 198_000,
+                  "keepalive_rtt_over_100ms": 1, "quic_timer_callbacks": 30,
+                  "quic_timer_late_over_20ms": 2, "quic_timer_late_over_100ms": 1}
+        report.sample(1, {**frame, "transport": dict.fromkeys(totals, 0)}, (0, 0, 0, 0, 2), {})
+        report.sample(2, {**frame, "transport": {**totals, "keepalive_rtt_us": 25_000}},
+                      (5, 1000, 3, 600, 2), {})
+        observed = report.result("guest", VERSION)["by_map_and_lobby_size"][0]
+        self.assertEqual(observed["link_activity"], totals)
+        self.assertEqual(observed["mean_heartbeat_rtt_us"], 66_000)
+        self.assertEqual(observed["peak_receive_interval"]["link_activity"], totals)
 
     def test_network_report_rebases_link_counters_without_changing_steam_totals(self):
         report = steam_network_report._Report()

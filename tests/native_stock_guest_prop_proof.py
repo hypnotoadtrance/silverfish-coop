@@ -206,7 +206,7 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
     await wait_for(lambda: _stock_target(client, grip["grab"]) is None,
                    "retirement of the released typewriter grip", timeout=5)
     dropped = await _observe_stable(fixture, "local", lambda pose: _free(pose) and pose["role"] == 1
-                                    and math.dist(pose["position"], origin["position"]) > 15,
+                                    and math.dist(pose["position"], turned["position"]) > 35,
                                     "settled guest release")
     _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped)
     remote = await _read(shared, "b-stock-guest-prop-proof", identity)
@@ -267,7 +267,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         assert release.get("release_pose_applied") is True, release
         local_drop = await _read(shared, "a-stock-guest-prop-dropped", identity)
         dropped = await _observe_stable(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3
-                                        and math.dist(pose["position"], origin["position"]) > 15
+                                        and math.dist(pose["position"], turned["position"]) > 35
                                         and _body_converged(pose, local_drop["pose"], distance=35),
                                         "settled host release")
     except BaseException as error:

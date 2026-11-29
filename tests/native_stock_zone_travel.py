@@ -372,7 +372,8 @@ async def prove_guest_stock_lockpick(shared, fixture, client, identity):
         assert accepted["guid"] == proof["guid"], accepted
 
         opened = await _lockpick_fixture_action(fixture, 151)
-        assert opened.startswith(b"stock-placed-fired\t" + proof["crate"].encode("ascii") + b"\t"), opened
+        crate_path = proof["crate"].partition(" ")[2]
+        assert crate_path and opened.startswith(b"stock-placed-fired\t" + crate_path.encode("ascii") + b"\t"), opened
         roll = await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(proof["crate"]),
                               "the newly opened locker's shared stock roll", timeout=12)
         assert fingerprint(client.bridge.process.profile) == before
@@ -465,10 +466,12 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
 
     counters = (
         "quic_payload_bytes_sent", "quic_payload_bytes_received", "quic_datagrams_sent", "quic_datagrams_received",
+        "quic_timer_callbacks", "quic_timer_late_over_20ms", "quic_timer_late_over_100ms",
         "game_packets_queued", "game_packets_compressed", "game_payload_bytes_queued", "game_wire_payload_bytes_queued",
         "game_payload_bytes_delivered", "snapshot_plaintext_bytes", "snapshot_encoded_bytes", "snapshot_received_bytes",
         "snapshot_responses_encoded", "snapshot_delta_responses", "snapshot_responses_decoded",
         "keepalive_probes_queued", "keepalive_probes_acked", "keepalive_ticks_congested",
+        "keepalive_rtt_total_us", "keepalive_rtt_over_100ms",
         "relay_queue_evicted_frames", "relay_queue_expired_frames",
     )
     delta = {key: last[key] - first[key] for key in counters}
@@ -490,6 +493,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         assert delta["keepalive_probes_queued"] > 0 and delta["keepalive_probes_acked"] > 0, delta
         result["keepalive_queued_hz"] = round(delta["keepalive_probes_queued"] / seconds, 2)
         result["keepalive_acknowledged_hz"] = round(delta["keepalive_probes_acked"] / seconds, 2)
+        result["mean_keepalive_rtt_us"] = round(delta["keepalive_rtt_total_us"] / delta["keepalive_probes_acked"])
         result["last_keepalive_rtt_us"] = last["keepalive_rtt_us"]
     runtime.write_json(shared / f"{side}-stock-crossroads-transport-proof.json", result)
 
@@ -1313,8 +1317,15 @@ async def prove_guest_packages(shared, fixture, client, identity):
         runtime.write_json(shared / f"a-stock-package-{seed_action}.json", {**identity, "guid": guid, "outcome": outcome})
 
 
+def package_save_fingerprint(engine):
+    # The installed headless host also mirrors earlier checkpoints to Steam Cloud.
+    cloud = f"{engine.profile / 'Saved' / 'SaveGames' / steam_cloud.FOLDER}{os.sep}"
+    return {path: state for path, state in fingerprint(engine.profile, engine.session_directory).items()
+            if not path.startswith(cloud)}
+
+
 async def prove_host_packages(shared, fixture, engine, host, identity, character, pawn, checkpoint):
-    before = fingerprint(engine.profile, engine.session_directory)
+    before = package_save_fingerprint(engine)
     revision = checkpoint(engine)["revision"]
     scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
     read = engine.bridge.capture_guest_inventory
@@ -1349,7 +1360,12 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
         assert await host.guest_personal_consumables.apply(
             host, engine.bridge, member.guest_id, character, operation, target) == proof
         assert await read(*scope) == payload
-        assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+        current_revision = checkpoint(engine)["revision"]
+        assert current_revision == revision, (item_class, "checkpoint revision", revision, current_revision)
+        current = package_save_fingerprint(engine)
+        changed = sorted(os.path.basename(path) for path in before.keys() | current.keys()
+                         if before.get(path) != current.get(path))
+        assert not changed, (item_class, "changed save or campaign files", changed)
         evidence[item_class] = {"debit": guid, "operation_id": operation, "replay_unchanged": True}
     runtime.write_json(shared / "b-stock-packages-proof.json", {**identity, "verified": True, "packages": evidence})
 
@@ -1842,8 +1858,13 @@ async def prove_guest_dialogue_shop(shared, fixture, client, identity):
         tag, *values = ready.decode("utf-8").split("\t")
         assert tag == "stock-dialogue-shop-ready", ready
         sequence, shown_wallet, count = map(int, values)
-        scope, wallet, offers = client.shop_view.stock_catalog
-        assert scope == (identity["session"], identity["visit"], sequence, OBSERVATORY, identity["pawn"], actor)
+        expected_scope = (identity["session"], identity["visit"], sequence, OBSERVATORY, identity["pawn"], actor)
+
+        def matching_catalog():
+            catalog = client.shop_view.stock_catalog
+            return catalog if catalog and catalog[0] == expected_scope else None
+
+        _, wallet, offers = await wait_for(matching_catalog, "the worker receipt for the rendered Castaway catalog", timeout=5)
         assert wallet == shown_wallet and count == len(offers) and count > 0, ready
         runtime.write_json(shared / "a-stock-dialogue-shop-proof.json", {
             **identity, "verified": True, "actor": actor, "sequence": sequence, "wallet": wallet,
@@ -2829,6 +2850,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="shot-contact", area=OBSERVATORY)
             await run_optional(shared, identity, "a", prove_guest_melee_contact(shared, fixture, client, identity),
                                name="melee", area=OBSERVATORY)
+    if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
+        identity = await scripted_stock_guest(shared, fixture, client, identity, name, role_frame)
     if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_guest_party
@@ -2843,8 +2866,6 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             else:
                 await run_optional(shared, identity, "a", prove_guest_wipe(shared, fixture, client, identity),
                                    name="wipe", area=OBSERVATORY, timeout=85)
-    if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
-        identity = await scripted_stock_guest(shared, fixture, client, identity, name, role_frame)
     return identity
 
 
@@ -3235,7 +3256,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             from ._native_stock_party_proof_fixture import prove_host_crossroads_fall
 
             await run_optional(shared, guest, "b",
-                               prove_host_crossroads_fall(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                               prove_host_crossroads_fall(shared, fixture, engine, host, guest, character, pawn, checkpoint,
+                                                          host_scope=identity["scope"]),
                                name="crossroads-fall", timeout=60)
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
@@ -3258,6 +3280,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                                name="melee", area=OBSERVATORY)
+    if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
+        pawn = await scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound)
+        guest = await message(shared / f"a-stock-scripted-{len(SCRIPTED_LEGS)}.json",
+            lambda row: row.get("session") == session and row.get("visit") == host.zone_epoch and row.get("pawn") == pawn)
     if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_host_party
@@ -3274,6 +3300,4 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     shared, guest, "b", prove_host_wipe(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                     name="wipe", area=OBSERVATORY, timeout=85,
                 )
-    if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
-        pawn = await scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound)
     return pawn

@@ -8,7 +8,8 @@ from tools.silverfish import native_ladder, party
 from tools.silverfish.travel import CROSSROADS
 
 
-SESSION, VISIT, SCOPE, CHARACTER = (letter * 32 for letter in "abcd")
+SESSION, VISIT, SCOPE = (letter * 32 for letter in "abc")
+CHARACTER = "5c96df27-dc9d-539f-8334-8629ab283fca"
 PAWN = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
 
 

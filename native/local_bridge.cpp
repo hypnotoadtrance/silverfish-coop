@@ -2748,14 +2748,9 @@ namespace
         while (const auto outcome = silverfish::native_loot_crate_input::peek_resident_lockpick(seat.pawn))
         {
             auto row = resident_input_prefix("native-resident-lockpick-input", visit, pawn);
-            for (const auto& value : {std::to_string(outcome->sequence), outcome->actor, outcome->guid,
-                std::string{outcome->unlocked ? "1" : "0"}, std::to_string(outcome->before),
-                std::to_string(outcome->spent), std::string{outcome->hinged ? "door" : "crate"}})
-            {
-                row.push_back('\t');
-                append_status_field(row, value);
-            }
-            row.push_back('\n');
+            append_loot_columns(row, {std::to_string(outcome->sequence), outcome->actor, outcome->guid,
+                outcome->unlocked ? "1" : "0", std::to_string(outcome->before), std::to_string(outcome->spent),
+                outcome->hinged ? "door" : "crate"});
             if (!silverfish::local_bridge::queue_input(std::move(row))) break;
             silverfish::native_loot_crate_input::consume_resident_lockpick(outcome->sequence);
         }

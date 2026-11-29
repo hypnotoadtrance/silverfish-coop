@@ -63,7 +63,8 @@ namespace
         auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
         auto* type = load_fixture_item_class(kind.klass, kind.asset);
         auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
-        if (!row || !live(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+        if (!row || !merchant_calls::valid(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            defaults->GetClassPrivate() != type ||
             !bool_field(defaults, STR("Stacks"), true)) return false;
         U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
         if (rows.Num() < 0 || rows.Num() >= stock_merchant_row_limit) return false;
@@ -340,7 +341,8 @@ namespace
         auto* stock_weight = field<U::FDoubleProperty>(defaults, STR("Weight"));
         auto* stock_value = field<U::FIntProperty>(defaults, STR("Value"));
         auto* stock_data = field<U::FStructProperty>(defaults, STR("DataStruct"));
-        if (!row || !live(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+        if (!row || !merchant_calls::valid(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            defaults->GetClassPrivate() != type ||
             !weight || !stock_weight || !stock_value || !stock_data ||
             stock_data->GetStruct().Get() != items.payload->GetStruct().Get() ||
             (units > 1 && !bool_field(defaults, STR("Stacks"), true))) return false;

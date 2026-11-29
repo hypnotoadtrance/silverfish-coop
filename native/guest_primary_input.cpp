@@ -2,6 +2,7 @@
 #include "campaign_npc.hpp"
 #include "content_paths.hpp"
 #include "host_dig.hpp"
+#include "guest_drop_projection.hpp"
 #include "guest_item.hpp"
 #include "guest_join.hpp"
 #include "guest_melee.hpp"
@@ -2530,8 +2531,11 @@ namespace silverfish::native_guest_primary_input
             {
                 if (!moved) return true;
                 auto* actor = static_cast<U::AActor*>(pawn.Get());
-                if (!live(actor) || actor->GetWorld() != world.Get() || !actor->K2_TeleportTo(position, rotation) ||
-                    pawn.Get() != actor) return false;
+                if (!live(actor) || actor->GetWorld() != world.Get()) return false;
+                // Restore the pre-test pose without collision adjustment or the UE4SS float rotator wrapper.
+                if (!native_actor_pose::set_location_rotation(actor, {position.X(), position.Y(), position.Z()},
+                        {rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()}) ||
+                    pawn.Get() != actor || actor->GetWorld() != world.Get()) return false;
                 const auto actual = actor->K2_GetActorLocation();
                 const auto facing = actor->K2_GetActorRotation();
                 if (std::hypot(actual.X() - position.X(), actual.Y() - position.Y(), actual.Z() - position.Z()) > 0.5 ||
@@ -2764,7 +2768,9 @@ namespace silverfish::native_guest_primary_input
         const bool position_restored = position.restore();
         if (!spread_restored) return {false, "native_resident_shot_fixture_stock_variance_restore_failed", before};
         if (!muzzle_restored) return {false, "native_resident_shot_fixture_stock_muzzle_restore_failed", before};
-        if (resident_shots.seat.pawn.Get() != pawn || !current_resident_shooter() || !camera_restored || !position_restored)
+        if (!camera_restored) return {false, "native_resident_shot_fixture_camera_restore_failed", before};
+        if (!position_restored) return {false, "native_resident_shot_fixture_position_restore_failed", before};
+        if (resident_shots.seat.pawn.Get() != pawn || !current_resident_shooter())
             return {false, "native_resident_shot_fixture_scope_changed", before};
 
         auto* live_receiver = shot_receiver.Get();

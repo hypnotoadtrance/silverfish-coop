@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from tools.silverfish import native_resident_party as recovery
 from tools.silverfish import native_resident_wipe as wipe
-from tools.silverfish import native_dream, party
+from tools.silverfish import native_dream, native_mindcore_carry, party
 from tools.silverfish.travel import EXCHANGE, OBSERVATORY
 from tools.silverfish.service import Host
 
@@ -133,15 +133,21 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     game[wipe.CAPABILITY] = True
                 worker = SimpleNamespace(draft=object() if has_draft else None, advance=AsyncMock())
                 host = SimpleNamespace(
-                    stopping=False, last_game=game, native_checkpoint_unsafe=unsafe,
+                    stopping=False, last_game=game, native_checkpoint_unsafe=unsafe, transitioning=False,
                     wire_board_enabled=False, observe=AsyncMock(), stock_doors=SimpleNamespace(settle=Mock()),
+                    mindcore_carry=Mock(spec_set=native_mindcore_carry.Authority),
                     sync_native_health_limits=Mock(), project_guest_sprints=AsyncMock(), remember_resident_guest_states=Mock(),
                     guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
                     resident_quest_rewards=SimpleNamespace(settle=AsyncMock()), resident_wipe=worker,
+                    resident_sealed_packages=SimpleNamespace(pending=None, poll_host=AsyncMock()),
+                    resident_package_handoff=SimpleNamespace(pending=None, poll=AsyncMock()),
                     resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
                     party={}, resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
                     service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
+                    control=SimpleNamespace(generation=SESSION), zone_epoch=EPOCH,
+                    voice_audio=Mock(), voice_playback=SimpleNamespace(sync=AsyncMock()),
+                    avatar_looks=Mock(), resident_avatar_view=SimpleNamespace(sync=AsyncMock()),
                     publish_host_status=Mock(), native_request_ready=object(),
                 )
 

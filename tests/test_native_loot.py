@@ -28,6 +28,20 @@ OPERATION = "f" * 32
 
 
 class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
+    def test_resident_host_admits_authenticated_stock_lockpick_report(self):
+        crate = full_name(OBSERVATORY, "LootLocker_Small_BP_C_0")
+        character = "11aa22bb-33cc-44dd-88ee-9900aabbccdd"
+        host = SimpleNamespace(stopping=False, resident_native_host=True,
+            authenticated_guest=Mock(return_value=("guest", character)), guest_leave_pending=lambda _: False,
+            enqueue_native_request=Mock(return_value={"ok": True}))
+        request = {"action": native_loot.LOCKPICK, "operation_id": OPERATION,
+                   "target": "@".join(("a" * 32, crate, "B" * 32, "1", "2", "1", "crate"))}
+        self.assertEqual(Host.guest_request(host, "connected guest", request), {"ok": True})
+        host.enqueue_native_request.assert_called_once_with("connected guest", request)
+        host.authenticated_guest.return_value = None
+        self.assertEqual(Host.guest_request(host, "unadmitted guest", request), {"ok": False, "error": "guest_not_active"})
+        host.enqueue_native_request.assert_called_once()
+
     async def test_reported_unlock_can_settle_once_without_discarding_stale_stack(self):
         await self.check_reported_unlock("unlocked:pick-stack-stale",
                                          {"remaining": 0, "inventory_reconciled": False},

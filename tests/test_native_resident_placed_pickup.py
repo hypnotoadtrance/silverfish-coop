@@ -389,6 +389,44 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stock_mushroom_projection_encodes_a_claimable_exact_pose(self):
+        area = CROSSROADS
+        level = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
+        patch = f"{level}.MushroomPatch_BP_C_1"
+        actor_class = "Item_BrownMushroom_C"
+        item_class = f"/Game/Classes/Items/Item_BrownMushroom.{actor_class}"
+        local_pawn = f"Player_FP_C {level}.Player_FP_C_1"
+        replica = f"{actor_class} {level}.{actor_class}_9"
+        row = native_mushrooms.parse(
+            ("native-mushroom", area, patch, GUID, f"{level}.{actor_class}_5", item_class, "1",
+             "-15433.56", "1330.46", "-202.35", "0", "-92.5", "0", "1.02", "1.02", "1.02"),
+            "hosting", area,
+        )
+        game = {"map": area, "state": "connected", "save_scope": SAVE,
+                "pawns": {"local": {"name": local_pawn, "location": [-15434, 1330, -198]}}}
+        frame = {"map": area, "epoch": EPOCH, "items": {row["id"]: row}}
+        metadata = f"{SESSION}@{EPOCH}@{SAVE}@{local_pawn}"
+
+        def apply(action, requested_map, epoch, scope, encoded, *, timeout):
+            self.assertEqual(encoded.split("|"), [
+                row["id"], item_class, "carry", "-15433.56", "1330.46", "-202.35", "0.0", "-92.5", "0.0",
+                "1.02", "1.02", "1.02", "1",
+            ])
+            request = ("1", action, requested_map, epoch, scope, encoded)
+            body = (native_world_loot.FRAME_REPLY, "1", "1", "connected", area, local_pawn, epoch, "accepted", "-")
+            proof = (native_world_loot.ROW, area, epoch, row["id"], local_pawn, replica, "0", item_class)
+            return native_world_loot.parse_frame_reply("\t".join(body) + "\n" + "\t".join(proof) + "\n", request)
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=apply))
+        projection = native_world_loot.Projection()
+        snapshot = await projection.sync(
+            bridge, game, {}, SESSION, EPOCH, active=True, resident=metadata, mushroom_frame=frame,
+        )
+        self.assertEqual(snapshot[native_world_loot.KEY][row["id"]]["actor"], replica)
+        target = pickup.target(EPOCH, native_mushrooms.placed_source(patch, GUID), item_class)
+        self.assertEqual(projection.claim_target(snapshot, (projection.epoch, row["id"], 1)),
+                         (native_mushrooms.CLAIM, target))
+
     async def test_dead_drop_placement_requires_current_visit_and_cannot_revive_claimed_source(self):
         drop = native_dead_drop.FLOOD_TOWN_DROP
         local = f"Player_FP_C {drop.world}:PersistentLevel.Player_FP_C_1"

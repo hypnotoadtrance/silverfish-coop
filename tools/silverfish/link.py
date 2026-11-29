@@ -130,7 +130,8 @@ _MAX_CERTIFICATE = 8192
 _ADMISSION_TIMEOUT = 8.0
 _IDLE_TIMEOUT = 12.0
 _CATALOG_KEEPALIVE_INTERVAL = 3.0
-_MAX_KEEPALIVE_PROBES = 8
+_MAX_CATALOG_KEEPALIVE_PROBES = 8
+_GAME_HEARTBEAT_HISTORY = 64
 _MAX_GAME_PACKET = 65507
 _FRAGMENT_SIZE = 1024
 LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
@@ -147,6 +148,8 @@ _AVATAR_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 4)
 _FOOTSTEP_HEADER = _FRAGMENT_HEADER.pack(0, 0, 5)
 _GAMEPLAY_CHANGE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 6)
 _DROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 7)
+_HEARTBEAT_HEADER = _FRAGMENT_HEADER.pack(0, 0, 8)
+_HEARTBEAT_SEQUENCE = struct.Struct("!Q")
 # The stock drop record begins with its version tag, visit and item identity.
 _DROP_POSE_KEY_SIZE = 36
 _GAMEPLAY_CHANGE_MAX_AGE = .25
@@ -493,9 +496,13 @@ class _TransportStatistics:
     quic_payload_bytes_received: int = 0
     quic_timer_callbacks: int = 0
     quic_timer_late_max_ns: int = 0
+    quic_timer_late_over_20ms: int = 0
+    quic_timer_late_over_100ms: int = 0
     keepalive_probes_queued: int = 0
     keepalive_probes_acked: int = 0
     keepalive_ticks_congested: int = 0
+    keepalive_rtt_total_us: int = 0
+    keepalive_rtt_over_100ms: int = 0
     game_packets_queued: int = 0
     game_payload_bytes_queued: int = 0
     game_wire_payload_bytes_queued: int = 0
@@ -756,6 +763,8 @@ class _LinkProtocol(QuicConnectionProtocol):
         if self._timer_at is not None:
             late = int((self._loop.time() - self._timer_at) * 1_000_000_000)
             stats.quic_timer_late_max_ns = max(stats.quic_timer_late_max_ns, late)
+            stats.quic_timer_late_over_20ms += late > 20_000_000
+            stats.quic_timer_late_over_100ms += late > 100_000_000
         super()._handle_timer()
 
     def send_admission(self, payload: bytes) -> None:
@@ -841,7 +850,8 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._expire_game_queue(now)
         pending = self._quic._datagrams_pending
         frame = header + data
-        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER, _DROP_POSE_HEADER):
+        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER, _DROP_POSE_HEADER,
+                      _HEARTBEAT_HEADER):
             key = frame[:len(header) + _DROP_POSE_KEY_SIZE] if header == _DROP_POSE_HEADER else header
             for index, queued in enumerate(pending):
                 if queued.startswith(key):
@@ -960,6 +970,7 @@ class _HostProtocol(_LinkProtocol):
         self._end_ack: asyncio.Event | None = None
         self._end_ack_bytes = bytearray()
         self._deferred_loot_motion: list[tuple[bytes, _GameRoute, int, float, Callable[[str], bool]]] = []
+        self._latest_heartbeat = 0
 
     def defer_loot_motion(self, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
         guest_id = self.guest_id
@@ -1028,6 +1039,14 @@ class _HostProtocol(_LinkProtocol):
                     action.deadline = None
                     self._actions.pop(event.stream_id)
         elif isinstance(event, events.DatagramFrameReceived):
+            if event.data.startswith(_HEARTBEAT_HEADER):
+                payload = event.data[_FRAGMENT_HEADER.size:]
+                if (self.guest_id is not None and self.host._protocols.get(self.guest_id) is self
+                        and len(payload) == _HEARTBEAT_SEQUENCE.size):
+                    sequence, = _HEARTBEAT_SEQUENCE.unpack(payload)
+                    if sequence > self._latest_heartbeat and self._queue_presentation(_HEARTBEAT_HEADER, payload):
+                        self._latest_heartbeat = sequence
+                return
             if event.data.startswith(_DROP_POSE_HEADER):
                 self.host._receive_drop_pose(self, event.data[_FRAGMENT_HEADER.size:])
                 return
@@ -1636,13 +1655,8 @@ class _ClientProtocol(_LinkProtocol):
     def quic_event_received(self, event: events.QuicEvent) -> None:
         if isinstance(event, events.HandshakeCompleted):
             self.handshake.set()
-        elif isinstance(event, events.PingAcknowledged):
-            sent_ns = self._keepalive_probes.pop(event.uid, None)
-            if sent_ns is not None:
-                self._stats.keepalive_probes_acked += 1
-                if event.uid > self._keepalive_latest_ack:
-                    self._keepalive_latest_ack = event.uid
-                    self.keepalive_rtt_us = (perf_counter_ns() - sent_ns) // 1000
+        elif isinstance(event, events.PingAcknowledged) and not self.game_access:
+            self._acknowledge_keepalive(event.uid)
         elif isinstance(event, events.StreamDataReceived):
             if event.stream_id == _ADMISSION_STREAM:
                 payload = self._admission_payload(event)
@@ -1665,6 +1679,13 @@ class _ClientProtocol(_LinkProtocol):
                 action.response.set_exception(LinkError("application request stream closed"))
         elif isinstance(event, events.DatagramFrameReceived):
             header = event.data[:_FRAGMENT_HEADER.size]
+            if header == _HEARTBEAT_HEADER:
+                payload = event.data[_FRAGMENT_HEADER.size:]
+                if (self.client._protocol is self and self.authorized and self.game_access and not self.terminated
+                        and self.session_end is None and len(payload) == _HEARTBEAT_SEQUENCE.size):
+                    sequence, = _HEARTBEAT_SEQUENCE.unpack(payload)
+                    self._acknowledge_keepalive(sequence)
+                return
             if header == _AVATAR_POSE_HEADER:
                 payload = event.data[_FRAGMENT_HEADER.size:]
                 if (self.client._protocol is self and self.authorized and self.game_access and not self.terminated
@@ -1795,20 +1816,40 @@ class _ClientProtocol(_LinkProtocol):
         except LinkError as error:
             action.response.set_exception(error)
 
+    def _acknowledge_keepalive(self, sequence: int) -> None:
+        sent_ns = self._keepalive_probes.pop(sequence, None)
+        if sent_ns is None:
+            return
+        elapsed_us = (perf_counter_ns() - sent_ns) // 1000
+        self._stats.keepalive_probes_acked += 1
+        self._stats.keepalive_rtt_total_us += elapsed_us
+        self._stats.keepalive_rtt_over_100ms += elapsed_us > 100_000
+        if sequence > self._keepalive_latest_ack:
+            self._keepalive_latest_ack = sequence
+            self.keepalive_rtt_us = elapsed_us
+
     async def keepalive(self) -> None:
         interval = STATE_INTERVAL if self.game_access else _CATALOG_KEEPALIVE_INTERVAL
         async for _ in network_ticks(interval):
             if not self.authorized or self.terminated:
                 return
-            # QUIC retries lost PINGs. Bound outstanding probes on a slow or blocked path.
-            if len(self._keepalive_probes) >= _MAX_KEEPALIVE_PROBES:
-                self._stats.keepalive_ticks_congested += 1
-                continue
             self._keepalive_serial += 1
             uid = self._keepalive_serial
+            if self.game_access:
+                # A heartbeat represents the current tick. Congested links replace
+                # an unsent pulse, and a missing echo never holds the next tick.
+                if not self._queue_presentation(_HEARTBEAT_HEADER, _HEARTBEAT_SEQUENCE.pack(uid)):
+                    self._stats.keepalive_ticks_congested += 1
+                    continue
+                if len(self._keepalive_probes) >= _GAME_HEARTBEAT_HISTORY:
+                    self._keepalive_probes.pop(next(iter(self._keepalive_probes)))
+            else:
+                if len(self._keepalive_probes) >= _MAX_CATALOG_KEEPALIVE_PROBES:
+                    self._stats.keepalive_ticks_congested += 1
+                    continue
+                self._quic.send_ping(uid)
             self._keepalive_probes[uid] = perf_counter_ns()
             self._stats.keepalive_probes_queued += 1
-            self._quic.send_ping(uid)
             self.transmit()
 
 

@@ -643,10 +643,13 @@ namespace
         auto* wanted = find<U::UClass>(path.c_str());
         auto* ammo_base = find<U::UClass>(STR("/Game/Classes/Items/Ammo_Master_BP.Ammo_Master_BP_C"));
         auto* rounds = field<U::FIntProperty>(weapon, STR("Ammo"));
-        auto* viewport = find<U::UFunction>(STR("/Script/UMG.UserWidget:IsInViewport"));
+        auto* widget_type = find<U::UClass>(STR("/Script/UMG.Widget"));
+        auto* viewport = find<U::UFunction>(STR("/Script/UMG.Widget:IsInViewport"));
         auto* visible = viewport ? U::CastField<U::FBoolProperty>(viewport->GetReturnProperty()) : nullptr;
         if (!wanted || !ammo_base || wanted == ammo_base || !wanted->IsChildOf(ammo_base) || !rounds ||
-            !visible || visible->GetOffset_Internal() || viewport->GetNumParms() != 1 || viewport->GetParmsSize() != 1)
+            !widget_type || !visible || viewport->GetOuterPrivate() != widget_type ||
+            !viewport->HasAnyFunctionFlags(U::FUNC_Native) || visible->GetOffset_Internal() ||
+            viewport->GetNumParms() != 1 || viewport->GetParmsSize() != 1)
             return "stock_reload_selector_schema_unavailable";
         const auto before = rounds->GetPropertyValueInContainer(weapon);
         if (before <= 0) return "stock_reload_selector_loaded_weapon_required";
@@ -654,7 +657,7 @@ namespace
             return std::string(held);
 
         const auto in_viewport = [&](U::UObject* widget) {
-            if (!live(widget)) return false;
+            if (!live(widget) || !widget->IsA(widget_type)) return false;
             std::byte parameter{};
             widget->ProcessEvent(viewport, &parameter);
             return visible->GetPropertyValueInContainer(&parameter);
@@ -1529,16 +1532,23 @@ namespace
             !shifted || !acceleration || shifted->GetPropertyValueInContainer(instance))
             return "stock_time_shift_fixture_scope_unavailable";
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        auto* library_class = find<U::UClass>(STR("/Script/Engine.GameplayStatics"));
         auto* read = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:GetGlobalTimeDilation"));
         auto* context = field<U::FObjectProperty>(read, STR("WorldContextObject"));
         auto* dilation = read ? U::CastField<U::FFloatProperty>(read->GetReturnProperty()) : nullptr;
-        if (!live(library) || !read || !read->HasAnyFunctionFlags(U::FUNC_Native) ||
-            !read->HasAnyFunctionFlags(U::FUNC_Static) || read->GetNumParms() != 2 || read->GetParmsSize() != 12 ||
-            !context || context->GetOffset_Internal() != 0 || !dilation || dilation->GetOffset_Internal() != 8)
+        struct DilationArgs { U::UObject* context; float dilation{}; };
+        static_assert(offsetof(DilationArgs, dilation) == 8);
+        if (!library || !library_class || library->IsUnreachable() ||
+            library_class->GetClassDefaultObject().Get() != library ||
+            !library->HasAnyFlags(U::RF_ClassDefaultObject) || library->GetClassPrivate() != library_class ||
+            !read || read->GetOuterPrivate() != library_class ||
+            !read->HasAllFunctionFlags(U::FUNC_Native | U::FUNC_Static) ||
+            read->GetNumParms() != 2 || read->GetParmsSize() < 12 || read->GetParmsSize() > sizeof(DilationArgs) ||
+            !context || context->GetOffset_Internal() != 0 || context->GetSize() != sizeof(void*) ||
+            !dilation || dilation->GetOffset_Internal() != 8 || dilation->GetSize() != sizeof(float))
             return "stock_time_shift_fixture_reader_unavailable";
         const auto value = [&]() {
-            struct Args { U::UObject* context; float dilation{}; } args{pawn};
-            static_assert(offsetof(Args, dilation) == 8);
+            DilationArgs args{pawn};
             library->ProcessEvent(read, &args);
             return args.dilation;
         };

@@ -299,10 +299,14 @@ async def prove_host_placed_pickup(shared, fixture, engine, host, identity, char
     sources = set()
     cases = {}
     for method, action, _ in METHODS:
-        cases[method] = await _case_result(
-            shared, identity, "b", method,
-            _host_case(shared, fixture, engine, host, identity, character, pawn, checkpoint, method, action, sources),
-        )
+        try:
+            cases[method] = await _case_result(
+                shared, identity, "b", method,
+                _host_case(shared, fixture, engine, host, identity, character, pawn, checkpoint, method, action, sources),
+            )
+        finally:
+            if method == "nearby" and _current_host(host, identity):
+                await _action(fixture, 110, f"nearby-restore|{pawn}", "stock-placed-board-restored", 1, timeout=3)
     _finish(shared, identity, "b", cases,
             host_files_unchanged=fingerprint(engine.profile, engine.session_directory) == before_files,
             checkpoint_unchanged=checkpoint(engine)["revision"] == revision)

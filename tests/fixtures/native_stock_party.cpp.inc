@@ -574,12 +574,29 @@ namespace
         }
 
         const auto wanted = stock_merchant_identity(argument);
-        auto* hover = field<U::FObjectProperty>(manager, STR("HoveredCard"));
+        if (!wanted || *chosen != "-") return "stock_party_wipe_keep_request_invalid";
+        auto* card_type = find<U::UClass>(stock_merchant_card);
+        auto* hovered = field<U::FObjectProperty>(manager, STR("HoveredCard"));
+        auto* hover = stock_merchant_method(manager, STR("StartHoverCard"), 1, sizeof(void*));
+        auto* unhover = stock_merchant_method(manager, STR("EndHoverCard"), 1, sizeof(void*));
         auto* move = stock_merchant_method(manager, STR("QuickMove"), 0, 0);
+        const auto takes_card = [card_type](U::UFunction* method) {
+            auto* parameter = field<U::FObjectProperty>(method, STR("Card"));
+            return parameter && parameter->GetOffset_Internal() == 0 &&
+                parameter->HasAnyPropertyFlags(U::CPF_Parm) && parameter->GetPropertyClass().Get() == card_type;
+        };
+        if (!card_type || !hovered || hovered->GetPropertyClass().Get() != card_type ||
+            !takes_card(hover) || !takes_card(unhover) || !move) return "stock_party_wipe_keep_controls_unverified";
+        if (!bool_field(manager, STR("HoldingItem"), false) || !bool_field(manager, STR("IsTakingItem"), false) ||
+            !bool_field(manager, STR("IsSplittingStack"), false)) return "stock_party_wipe_keep_cursor_busy";
         ObjectArray cards(panel, STR("Cards"));
-        if (!wanted || !hover || hover->GetPropertyClass().Get() != find<U::UClass>(stock_merchant_card) ||
-            !move || cards.size() < 1 || cards.size() > 96 || *chosen != "-" ||
-            object_field(manager, STR("HoveredCard"))) return "stock_party_wipe_keep_unavailable";
+        if (cards.size() < 1 || cards.size() > 96)
+            return std::format("stock_party_wipe_keep_card_count_unverified\t{}", cards.size());
+        const U::FWeakObjectPtr visible{screen}, manager_identity{manager};
+        const auto current = [&] {
+            return visible.Get() == screen && manager_identity.Get() == manager &&
+                object_field(screen, STR("ItemManager")) == manager;
+        };
         for (int index = 0; index < cards.size(); ++index)
         {
             auto* card = cards.at(index);
@@ -588,15 +605,18 @@ namespace
                 object_field(card, STR("InventoryWidget")) != panel || object_field(card, STR("ItemManager")) != manager) continue;
             const auto* item = row->ContainerPtrToValuePtr<void>(card);
             if (items.identity(item) != *wanted || items.type(item) != find<U::UClass>(stock_party_bandage)) continue;
-            const U::FWeakObjectPtr visible{screen}, manager_identity{manager};
-            auto* hovered = hover->ContainerPtrToValuePtr<void>(manager);
-            hover->SetObjectPropertyValue(hovered, card);
+            const U::FWeakObjectPtr card_identity{card};
+            // Mounting the stock widget can already place a card under the cursor.
+            // Enter the target card through the same hover event as normal input.
+            if (object_field(manager, STR("HoveredCard")) != card) manager->ProcessEvent(hover, &card);
+            if (!current() || card_identity.Get() != card || object_field(manager, STR("HoveredCard")) != card)
+                return "stock_party_wipe_keep_hover_unverified";
             manager->ProcessEvent(move, nullptr);
-            if (visible.Get() != screen || manager_identity.Get() != manager) return "stock_party_wipe_keep_scope_changed";
-            const auto first = stock_party_wipe_selected(screen, items);
-            if (first && *first != argument) manager->ProcessEvent(move, nullptr);
-            if (manager_identity.Get() == manager) hover->SetObjectPropertyValue(hovered, nullptr);
-            const auto selected = visible.Get() == screen ? stock_party_wipe_selected(screen, items) : std::nullopt;
+            if (!current()) return "stock_party_wipe_keep_scope_changed";
+            if (card_identity.Get() == card && object_field(manager, STR("HoveredCard")) == card)
+                manager->ProcessEvent(unhover, &card);
+            const auto selected = current() && bool_field(manager, STR("HoldingItem"), false)
+                ? stock_party_wipe_selected(screen, items) : std::nullopt;
             return selected && *selected == argument ? "stock-party-wipe-selected\t" + *selected : "stock_party_wipe_keep_unverified";
         }
         return "stock_party_wipe_keep_card_unavailable";

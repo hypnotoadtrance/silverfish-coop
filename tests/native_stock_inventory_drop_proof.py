@@ -94,9 +94,16 @@ async def _projected(worker, identity, case, drop_id):
     expected = native_world_loot.player_drop_identity(drop_id)
 
     def projection():
-        row = worker.last_game.get(native_world_loot.KEY, {}).get(expected)
-        if row and (row.get("epoch"), row.get("map"), row.get("class_path")) == (
-            identity["visit"], identity["map"], case.class_path,
+        game = worker.last_game
+        area = game.get("map")
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        view = worker.world_loot
+        if (worker.zone_epoch != identity["visit"] or area != identity["map"] or not pawn or not view.epoch
+                or view.seat != (game.get("state"), area, pawn)):
+            return None
+        row = game.get(native_world_loot.KEY, {}).get(expected)
+        if row and (row.get("epoch"), row.get("map"), row.get("pawn"), row.get("class_path")) == (
+            view.epoch, area, pawn, case.class_path,
         ):
             return row
         return None
@@ -265,9 +272,9 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
            guest_position=guest_position)
 
     origin_job = claim_job = None
-    try:
+    async with asyncio.TaskGroup() as tasks:
         if case.owner == "b":
-            origin_job = asyncio.create_task(_origin(shared, identity, fixture, host, case, seed, seeded))
+            origin_job = tasks.create_task(_origin(shared, identity, fixture, host, case, seed, seeded))
         born = await _read(shared, identity, case, "born")
         assert born["guid"] == seed, born
         published = await _receipt(host, PUBLISHED, case, owner, seed)
@@ -278,7 +285,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
 
         if case.claimant == "b":
-            claim_job = asyncio.create_task(_claim(shared, identity, fixture, host, case, receiver))
+            claim_job = tasks.create_task(_claim(shared, identity, fixture, host, case, receiver))
         pressed = await _read(shared, identity, case, "pressed")
         claim = await _receipt(host, CLAIMED, case, owner, seed)
         assert (claim["drop_id"], claim["claimed_by"]) == (published["drop_id"], claimant), claim
@@ -298,12 +305,6 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         assert await _receipt(host, CLAIMED, case, owner, seed) == claim
         _write(shared, identity, case, "host-proof", verified=True, birth=born, published=published,
                nearby=pressed, claim=claim, backpack=final, checkpoint_unchanged=True)
-    finally:
-        for job in (origin_job, claim_job):
-            if job is not None:
-                if not job.done():
-                    job.cancel()
-                await asyncio.gather(job, return_exceptions=True)
 
 
 async def _run(shared, identity, side, run):

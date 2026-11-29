@@ -2914,6 +2914,7 @@ class Host:
             return {"ok": self.resident_drops.move(self, character, *pose)}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
+            native_loot.LOCKPICK,
             native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
             native_sealed_package.ACTION,

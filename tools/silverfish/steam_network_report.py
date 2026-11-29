@@ -43,9 +43,14 @@ LINK_COUNTERS = (
     "relay_queue_wait_over_50ms_frames",
     "relay_queue_evicted_frames",
     "relay_queue_expired_frames",
+    "quic_timer_callbacks",
+    "quic_timer_late_over_20ms",
+    "quic_timer_late_over_100ms",
     "keepalive_probes_queued",
     "keepalive_probes_acked",
     "keepalive_ticks_congested",
+    "keepalive_rtt_total_us",
+    "keepalive_rtt_over_100ms",
 )
 
 
@@ -108,6 +113,8 @@ class _Traffic:
     def result(self):
         departed = self.link_activity.get("relay_queue_departed_frames", 0)
         wait = self.link_activity.get("relay_queue_wait_total_ns", 0)
+        acknowledged = self.link_activity.get("keepalive_probes_acked", 0)
+        heartbeat_rtt = self.link_activity.get("keepalive_rtt_total_us")
         totals = asdict(self)
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
@@ -117,6 +124,8 @@ class _Traffic:
             "mean_send_bps": round(self.sent_bytes * 8 / self.seconds),
             "mean_receive_bps": round(self.received_bytes * 8 / self.seconds),
             "peak_heartbeat_rtt_us": self.peak_heartbeat_rtt_us or None,
+            "mean_heartbeat_rtt_us": round(heartbeat_rtt / acknowledged)
+            if acknowledged and heartbeat_rtt is not None else None,
             "mean_relay_queue_wait_us": round(wait / departed / 1000) if departed else None,
         }
 
