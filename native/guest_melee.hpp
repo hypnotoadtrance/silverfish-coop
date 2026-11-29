@@ -1,11 +1,14 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; class UWorld; }
+namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_death
 {
@@ -20,6 +23,38 @@ namespace silverfish::native_guest_melee
     bool ordinary_weapon(RC::Unreal::UObject* weapon);
     bool present_local_input(RC::Unreal::UObject* pawn, RC::Unreal::UObject* weapon, bool down,
                              std::string_view guid = {});
+
+    struct MeleeContact
+    {
+        std::string identity, component;
+        std::array<double, 3> offset{}, direction{};
+        std::array<double, 11> damage{};
+        double knockback{};
+        bool breach{};
+    };
+
+    struct ResidentContact
+    {
+        std::uint64_t sequence{};
+        std::string guid;
+        MeleeContact contact;
+    };
+
+    struct MeleeContactResult
+    {
+        std::string_view status;
+        double before{}, after{}, damage{};
+        bool lethal{}, applied{};
+    };
+
+    // The bridge calls these on the game thread. Pop only after enqueuing the report.
+    std::optional<ResidentContact> observe_ordinary_contact(const session_observation::Snapshot& snapshot);
+    void consume_ordinary_contact(std::uint64_t sequence);
+    void retire_ordinary_contacts();
+    // The caller authenticates the visit and owns operation deduplication.
+    MeleeContactResult apply_ordinary_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* detached,
+        RC::Unreal::UObject* canonical, std::string_view guid, const MeleeContact& contact);
+
     struct StockCameraPose
     {
         std::array<double, 3> rotation{};

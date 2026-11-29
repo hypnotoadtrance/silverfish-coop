@@ -15,6 +15,7 @@ OWNER = "77777777-7777-4777-8777-777777777777"
 GUID = "ABCDEF0123456789" * 2
 SHOT = f"{GUID}|8|7"
 CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
+MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12"])
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
@@ -27,6 +28,9 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         contact = combat.parse_input(wire(combat.CONTACT, 2, CONTACT))
         self.assertEqual(shot.target, f"{SESSION}@{EPOCH}@1@{SHOT}")
         self.assertEqual(contact.target, f"{SESSION}@{EPOCH}@2@{CONTACT}")
+        melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
+        self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
+        self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(";750;0;", ";nan;0;"))))
         self.assertIsNone(combat.parse_input(wire(combat.SHOT, 1, f"{GUID}|8|6")))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 1, CONTACT)))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace("4000.25", "nan"))))
@@ -57,6 +61,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
             patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
                 combat.ShotReceiptError("verify again"), {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
+                {**receipt, "effect": "hit"},
             )) as dispatch,
         ):
             shot = f"{SESSION}@{EPOCH}@1@{SHOT}"
@@ -68,6 +73,11 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "defeated")
             self.assertEqual(dispatch.await_args_list[0], dispatch.await_args_list[1])
             self.assertEqual(dispatch.await_count, 3)
+            melee = f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}"
+            strike = await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE)
+            self.assertEqual(strike[combat.MeleeContactInput.result_key]["effect"], "hit")
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE), strike)
+            self.assertEqual(dispatch.await_count, 4)
             with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
                 await state.apply(host, bridge, "peer", OWNER, OP, contact, combat.CONTACT)
             with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):

@@ -1,10 +1,10 @@
-"""Settle stock shots and projectile contacts already observed on a resident guest."""
+"""Settle stock weapon outcomes already observed on a resident guest."""
 
 from collections import OrderedDict
 import re
 import time
 
-from . import native_guest_inventory, native_inventory, native_inventory_layout, party
+from . import native_guest_inventory, native_guest_melee, native_inventory, native_inventory_layout, party
 from .content_paths import actor_source_map, named_actor
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .native_gold import valid_guid
@@ -12,13 +12,15 @@ from .native_gold import valid_guid
 
 SHOT = "native-resident-weapon-shot"
 CONTACT = "native-resident-weapon-contact"
-ACTIONS = (SHOT, CONTACT)
+MELEE = "native-resident-melee-contact"
+ACTIONS = (SHOT, CONTACT, MELEE)
 INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
 MAX_BODY = 640
+MAX_MELEE_BODY = 768
 _MAX_RECEIPTS = 64
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
-_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|mutation_unverified_)[a-z0-9_]{1,88}")
+_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|native_melee_|reported_contact_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
 class ShotInput(native_inventory_layout.PersonalInput):
@@ -36,12 +38,27 @@ class ContactInput(native_inventory_layout.PersonalInput):
         return super().verifies(proof, character, operation) and proof.get("effect") in ("damaged", "defeated")
 
 
-_REPORT = {SHOT: ShotInput, CONTACT: ContactInput}
+class MeleeContactInput(native_inventory_layout.PersonalInput):
+    action = MELEE
+    result_key = "native_resident_melee_contact"
+    body_key = "contact"
+
+    def verifies(self, proof, character, operation):
+        return super().verifies(proof, character, operation) and proof.get("effect") in ("hit", "defeated")
+
+
+_REPORT = {SHOT: ShotInput, CONTACT: ContactInput, MELEE: MeleeContactInput}
 
 
 def parse_body(action: str, body: str, sequence: int) -> tuple:
-    if not isinstance(body, str) or not 0 < len(body) <= MAX_BODY or not body.isascii():
+    limit = MAX_MELEE_BODY if action == MELEE else MAX_BODY
+    if not isinstance(body, str) or not 0 < len(body) <= limit or not body.isascii():
         raise ValueError("Invalid native stock shot report")
+    if action == MELEE:
+        guid, _, contact = body.partition("|")
+        if not valid_guid(guid) or not native_guest_melee.contact_payload(contact):
+            raise ValueError("Invalid native stock melee contact")
+        return guid, contact
     parts = body.split("|")
     if action == SHOT:
         guid, before, after = parts
@@ -84,7 +101,8 @@ def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     tag, schema, nonce, area, pawn, character, visit, sequence, operation, status, effect = row
     expected = fields[1] + "-reply", "1", fields[0], *fields[2:6], fields[7]
     accepted = status in native_inventory_layout.ACCEPTED
-    expected_effects = ("damaged", "defeated") if accepted and fields[1] == CONTACT else ("-",)
+    effects = {CONTACT: ("damaged", "defeated"), MELEE: ("hit", "defeated")}
+    expected_effects = effects.get(fields[1], ("-",)) if accepted else ("-",)
     if ((tag, schema, nonce, pawn, character, visit, sequence, operation) != expected
             or accepted and not named_actor(area, pawn, "Player_FP_C")
             or not accepted and not _REFUSAL.fullmatch(status) or effect not in expected_effects):
@@ -97,10 +115,11 @@ class HostCombat:
 
     def __init__(self):
         self.completed = {}
+        self.melee_completed = {}
         self.quarantined = {}
 
     async def apply(self, host, bridge, guest_id, character, operation, target, action):
-        parts = native_inventory_layout.scoped_target(target, MAX_BODY)
+        parts = native_inventory_layout.scoped_target(target, MAX_MELEE_BODY if action == MELEE else MAX_BODY)
         if (action not in ACTIONS or parts is None or not isinstance(operation, str)
                 or not native_inventory_layout._token(operation)):
             raise party.RuleError("native_weapon_shot_invalid_report")
@@ -122,10 +141,11 @@ class HostCombat:
         if player is None or character in host.party["pending_spawns"]:
             raise party.RuleError("native_weapon_shot_player_unavailable")
 
-        recorded_visit, receipts = self.completed.get(character, (None, None))
+        history = self.melee_completed if action == MELEE else self.completed
+        recorded_visit, receipts = history.get(character, (None, None))
         if recorded_visit != visit:
             receipts = OrderedDict()
-            self.completed[character] = visit, receipts
+            history[character] = visit, receipts
         if sequence in receipts:
             fingerprint, result = receipts[sequence]
             if fingerprint == (action, operation, body):
@@ -172,8 +192,9 @@ class HostCombat:
         receipts[sequence] = ((action, operation, body), result)
         if len(receipts) > _MAX_RECEIPTS:
             receipts.popitem(last=False)
-        for departed in (self.completed.keys() | self.quarantined.keys()) - host.guest_lease_ids().keys():
+        for departed in (self.completed.keys() | self.melee_completed.keys() | self.quarantined.keys()) - host.guest_lease_ids().keys():
             self.completed.pop(departed, None)
+            self.melee_completed.pop(departed, None)
             self.quarantined.pop(departed, None)
         return result
 
