@@ -9,7 +9,7 @@ import uuid
 
 from tools.silverfish import (
     native_host_save, native_resident_combat, native_resident_consumable, native_stock_switch, native_storm_ambience,
-    native_weather_view, runtime,
+    native_weather_view, runtime, steam_cloud,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.embedded_engine import _current_startup
@@ -640,6 +640,23 @@ async def prove_guest_weather(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-weather-applied.json", {**identity, "view": view, "light": float(observed[1])})
 
 
+def assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before):
+    current = checkpoint(engine)
+    assert current["revision"] == revision, (revision, current["revision"])
+    after = fingerprint(engine.profile, engine.session_directory)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    if not changed:
+        return
+    campaign = current["campaign_id"].replace("-", "")
+    mirror = engine.profile / "Saved" / "SaveGames" / steam_cloud.FOLDER / f"SFCoopBackup-{campaign}.sav"
+    # The worker can finish mirroring the already committed travel during a weather check.
+    assert changed == {str(mirror)}, sorted(changed)
+    with steam_cloud._open_backup(mirror) as archive:
+        exported, slots, _ = steam_cloud._read_archive(archive, mirror, engine.profile)
+        assert exported == current and all(steam_cloud._verified(archive.read(name), record)
+                                           for name, record in slots.items()), revision
+
+
 async def prove_host_weather(shared, fixture, engine, host, identity, checkpoint):
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
@@ -654,7 +671,7 @@ async def prove_host_weather(shared, fixture, engine, host, identity, checkpoint
         assert guest["light"] == intensity
     finally:
         assert await fixture.action(38) == b"stock-weather-restored"
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / "b-stock-weather-proof.json", {
         **guest, "verified": True, "host_view": view, "checkpoint_unchanged": True,
     })
@@ -703,7 +720,7 @@ async def prove_host_rain(shared, fixture, engine, host, identity, checkpoint):
         assert host.last_game["native_world_view"]["rain_intensity"] == result["dry"]["rain_intensity"] == 0
     finally:
         assert await fixture.action(43) == b"stock-weather-rain-restored"
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / "b-stock-rain-proof.json", {**result, "verified": True, "checkpoint_unchanged": True})
 
 
@@ -768,7 +785,7 @@ async def prove_host_weather_cue(shared, fixture, engine, host, identity, checkp
         guest = await message(shared / f"a-stock-{kind}-{index}-applied.json", match, timeout=15)
         assert guest["effect"]["serial"] == cue["serial"]
         results.append({"host": cue, "guest": guest["effect"]})
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / f"b-stock-{kind}-proof.json", {
         **identity, "verified": True, "cues": results, "checkpoint_unchanged": True,
     })
@@ -837,7 +854,7 @@ async def prove_host_storm(shared, fixture, engine, host, identity, checkpoint):
     finally:
         restored = await fixture.action(48)
     assert restored == b"stock-storm-host-restored", restored
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / "b-stock-storm-proof.json", {
         **identity, "verified": True, "steps": steps, "checkpoint_unchanged": True,
     })
