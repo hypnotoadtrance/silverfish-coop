@@ -1297,7 +1297,8 @@ namespace
         if (!extent) return false;
         for (const auto& [size, path] : {
             std::pair{(*extent)[2], STR("/Script/Engine.SceneComponent:GetUpVector")},
-            std::pair{(*extent)[1], STR("/Script/Engine.SceneComponent:GetRightVector")}})
+            std::pair{(*extent)[1], STR("/Script/Engine.SceneComponent:GetRightVector")},
+            std::pair{(*extent)[0], STR("/Script/Engine.SceneComponent:GetForwardVector")}})
         {
             if (size <= 0 || size > 100) continue;
             const auto axis = scene_vector(box, path);
