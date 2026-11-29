@@ -39,10 +39,13 @@ namespace silverfish::native_guest_join
         std::string_view diagnostic;
     };
 
+    enum class OrdinaryPoll { status_only, when_due };
+
     // Backend objects and world-start strings are borrowed for a synchronous game-thread read.
     // The optional title context must come from the current qualified stock title.
+    // The recurring publisher may also poll and consume its successful bound snapshot in this call.
     std::optional<OrdinaryStatus> observe_ordinary(RC::Unreal::UWorld* world,
-        const std::optional<native_title_entry::Input>& title);
+        const std::optional<native_title_entry::Input>& title, OrdinaryPoll poll = OrdinaryPoll::status_only);
 
     struct ClockSeat
     {

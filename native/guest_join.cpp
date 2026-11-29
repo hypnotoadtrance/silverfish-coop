@@ -181,6 +181,19 @@ namespace
                                : save::guest_view_matches(world, guest->id, guest->save.Get());
     }
 
+    std::optional<census::Snapshot> observe_bound_guest(U::UWorld* world)
+    {
+        if (guest->world.Get() != world) return {};
+        auto connection = observe(world, false);
+        census::Pawn local;
+        // The all-pawn census hides shared saves. Only the possessed pawn may supply this private health.
+        if (!connection || !guest_view_matches(world) ||
+            !census::read_pawn(world, connection->pawns.front().actor, true, local) || local.save != guest->save.Get())
+            return {};
+        connection->pawns.front().health = local.health;
+        return connection;
+    }
+
     std::optional<U::UObject*> object_field(U::UObject* owner, const U::TCHAR* name)
     {
         auto* property = owner ? U::CastField<U::FObjectProperty>(owner->GetPropertyByNameInChain(name)) : nullptr;
@@ -321,6 +334,9 @@ namespace
     }
 }
 
+static bool poll_guest(U::UWorld* world, const std::optional<title::Input>& current,
+    std::optional<census::Snapshot>* checked_connection);
+
 bool join::active() { return guest.has_value(); }
 
 bool join::ordinary_active() { return guest && guest->ordinary; }
@@ -439,9 +455,13 @@ rest::RecoveryResult join::apply_recovery_arrival(U::UWorld* world, const Recove
 }
 
 std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
-    const std::optional<title::Input>& current_title)
+    const std::optional<title::Input>& current_title, OrdinaryPoll poll)
 {
-    if (!U::IsInGameThreadRaw() || !ordinary_active()) return {};
+    if (!U::IsInGameThreadRaw()) return {};
+    std::optional<census::Snapshot> checked_connection;
+    if (poll == OrdinaryPoll::when_due && observation_due())
+        poll_guest(world, current_title, &checked_connection);
+    if (!ordinary_active()) return {};
     OrdinaryStatus result;
     result.map = census::world_package(world);
     result.diagnostic = guest->error;
@@ -465,13 +485,9 @@ std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
 
     if (guest->stage == Stage::connected && guest->world.Get() == world)
     {
-        // The all-pawn census hides shared save references. Verify the possessed pawn's private save directly.
-        auto connection = observe(world, false);
-        census::Pawn local;
-        if (connection && guest_view_matches(world) &&
-            census::read_pawn(world, connection->pawns.front().actor, true, local) && local.save == guest->save.Get())
+        auto connection = checked_connection ? std::move(checked_connection) : observe_bound_guest(world);
+        if (connection)
         {
-            connection->pawns.front().health = local.health;
             result.phase = census::Phase::connected;
             result.clients = connection->clients;
             result.server = true;
@@ -753,7 +769,8 @@ bool join::accept_load(U::UWorld* source, std::wstring_view map, bool listen,
     return true;
 }
 
-bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
+static bool poll_guest(U::UWorld* world, const std::optional<title::Input>& current,
+    std::optional<census::Snapshot>* checked_connection)
 {
     if (!guest || Clock::now() < guest->next_poll) return false;
     const auto now = Clock::now();
@@ -809,17 +826,22 @@ bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
         return now >= guest->deadline && report_error("The native guest did not adopt the stock connection");
     }
     if (guest->stage != Stage::connected) return false;
-    const auto observed = observe(world, false);
-    if (world == guest->world.Get() && observed && guest_view_matches(world))
+    if (auto observed = observe_bound_guest(world))
     {
-        census::Pawn local;
-        if (census::read_pawn(world, observed->pawns.front().actor, true, local) && local.save == guest->save.Get())
-            return false;
+        // A join or closing poll can change ownership. Reuse only this successful, read-only poll.
+        if (checked_connection && guest->ordinary && !guest->closing)
+            *checked_connection = std::move(observed);
+        return false;
     }
     guest->stage = Stage::disconnected;
     retire_ordinary_gameplay();
     if (!guest->ordinary) census::observe_phase({guest->map, false, false, false, false, false});
     return report_error("The scoped native guest connection or pawn save was lost");
+}
+
+bool join::poll(U::UWorld* world, const std::optional<title::Input>& current)
+{
+    return poll_guest(world, current, nullptr);
 }
 
 void join::close()

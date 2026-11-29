@@ -62,11 +62,17 @@ async def sample_guest_ticks(fixture):
         try:
             await asyncio.sleep(.14)
             result = (await fixture.action(179)).decode("ascii").split("\t")
-            assert result[0] == "stock-crate-frame-sample" and len(result) == 8, result
-            intervals, p50, p99, longest, max_pre, max_engine, viewport_frames = map(int, result[1:])
-            assert intervals > 0 and 0 < p50 <= p99 <= longest and min(max_pre, max_engine, viewport_frames) >= 0, result
+            assert result[0] == "stock-crate-frame-sample" and len(result) == 12, result
+            intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch = (
+                map(int, result[1:])
+            )
+            assert intervals > 0 and 0 < p50 <= p99 <= longest, result
+            assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch) >= 0, result
+            assert engine <= max_engine and engine + between <= longest, result
             sample["engine_tick"] = {"intervals": intervals, "p50_us": p50, "p99_us": p99, "max_us": longest,
-                "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames}
+                "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames,
+                "longest_frame_engine_us": engine, "longest_frame_between_us": between,
+                "max_resident_us": resident, "max_dispatch_us": dispatch}
         except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
             sample["engine_tick_error"] = repr(error)
 

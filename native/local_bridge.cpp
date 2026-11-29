@@ -1398,9 +1398,32 @@ namespace
         std::int64_t viewport_frames{}, viewport_unpaired_frames{}, viewport_outside{};
         BridgeClock::time_point isolated_deadline{};
         std::vector<std::int64_t> isolated_intervals;
+        std::int64_t max_resident_us{}, max_dispatch_us{};
     };
 
     thread_local EngineTickProfile engine_profile;
+
+    class IsolatedWorkTimer
+    {
+        std::int64_t& maximum;
+        BridgeClock::time_point started;
+
+    public:
+        explicit IsolatedWorkTimer(std::int64_t& maximum) : maximum(maximum)
+        {
+            if (engine_profile.active && engine_profile.isolated_deadline != BridgeClock::time_point{})
+                started = BridgeClock::now();
+        }
+
+        ~IsolatedWorkTimer()
+        {
+            if (started == BridgeClock::time_point{}) return;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                BridgeClock::now() - started).count();
+            maximum = std::max(maximum, elapsed);
+        }
+    };
+
     Hooks::GlobalCallbackId engine_profile_early = Hooks::ERROR_ID;
     Hooks::GlobalCallbackId engine_profile_late = Hooks::ERROR_ID;
     Hooks::GlobalCallbackId engine_profile_post = Hooks::ERROR_ID;
@@ -3040,9 +3063,9 @@ namespace
         native_resident_next_sample = now + resident_status_period;
         const auto current = startup::command_context(engine);
         auto* world = current ? current->world : startup::command_world(engine);
-        if (guest::observation_due()) guest::poll(world, current);
         if (retiring)
         {
+            if (guest::observation_due()) guest::poll(world, current);
             auto scope = save::selected_id();
             if (guest::ordinary_active())
             {
@@ -3060,7 +3083,8 @@ namespace
             if (!retire_resident_role(ResidentOwner::guest, current) || native_selectable_requested()) return true;
         }
 
-        const auto observation = guest::observe_ordinary(world, current);
+        const auto observation = guest::observe_ordinary(world, current,
+            retiring ? guest::OrdinaryPoll::status_only : guest::OrdinaryPoll::when_due);
         const auto sequence = ++native_resident_sequence;
         const auto rows = current ? title::rows(*current, sequence) : std::nullopt;
         const bool ready = rows && rows->startup && (!observation || observation->phase == session::Phase::ready);
@@ -9591,7 +9615,10 @@ namespace silverfish::local_bridge
         save::cleanup_retired_host_resume();
         if (dispatch_campaign_map_package()) return;
         if (tick_selectable_resident_title(engine)) return;
-        if (tick_native_resident_guest(engine) || tick_native_resident_host(engine)) return;
+        {
+            const IsolatedWorkTimer timer{engine_profile.max_resident_us};
+            if (tick_native_resident_guest(engine) || tick_native_resident_host(engine)) return;
+        }
         if (guest::ordinary_active())
         {
             if (guest::observation_due())
@@ -9797,7 +9824,8 @@ namespace silverfish::local_bridge
             return intervals[(ratio * intervals.size() + 99) / 100 - 1];
         };
         return IsolatedTickSample{sample.count, percentile(50), percentile(99), sample.longest.micros,
-            sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames};
+            sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames,
+            sample.longest.engine_micros, sample.longest.between_micros, sample.max_resident_us, sample.max_dispatch_us};
     }
 
     void append_status_text(std::string& row, std::string_view text)
@@ -9818,7 +9846,10 @@ namespace silverfish::local_bridge
             !environment_enabled(L"SILVERFISH_COOP_INSTALLED_TITLE") ||
             !environment_enabled(L"SILVERFISH_COOP_NATIVE_ZONE")) return;
         native_dispatch_hook = Hooks::RegisterEngineTickPreCallback(
-            [](auto&, RC::Unreal::UEngine* engine, float, bool) { dispatch_native_command(engine); },
+            [](auto&, RC::Unreal::UEngine* engine, float, bool) {
+                const IsolatedWorkTimer timer{engine_profile.max_dispatch_us};
+                dispatch_native_command(engine);
+            },
             {false, false, STR("SilverfishCoopNative"), STR("Dispatch qualified local gameplay commands")});
         native_dispatch_installed.store(native_dispatch_hook != Hooks::ERROR_ID, std::memory_order_release);
         if (native_dispatch_hook != Hooks::ERROR_ID) native_host_weather::install_hooks();

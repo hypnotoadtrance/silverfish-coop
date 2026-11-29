@@ -2136,8 +2136,10 @@ namespace
         {
             auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
             auto* world = destructible_world(static_cast<U::AActor*>(actor));
+            const bool resident_guest = ordinary_breakable_guest_world.Get() == world ||
+                (stock_placed_mine && silverfish::native_guest_join::ordinary_active());
             if (replicates && !replicates->GetPropertyValueInContainer(actor) &&
-                (guest_world(world) || (ordinary_breakable_guest_world.Get() == world && guest_network_world(world))))
+                (guest_world(world) || (resident_guest && guest_network_world(world))))
                 call.PreventOriginalFunctionCall();
             return;
         }

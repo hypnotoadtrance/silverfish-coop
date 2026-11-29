@@ -7,7 +7,7 @@
     constexpr auto game_effects_class = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C");
     constexpr std::size_t stock_explosion_limit = 12;
 
-    enum class ExplosionSource { grenade, propane, standing_tank, fixed_library };
+    enum class ExplosionSource { grenade, placed_mine, propane, standing_tank, fixed_library };
 
     struct ExplosionCall
     {
@@ -160,7 +160,7 @@
         return false;
     }
 
-    bool grenade_explosion_source(U::AActor* explosion, U::AActor* source, U::UWorld* world,
+    bool detonated_explosion_source(U::AActor* explosion, U::AActor* source, U::UWorld* world,
         const std::array<double, 3>& location)
     {
         if (!ignored_stock_source(explosion, source)) return false;
@@ -231,13 +231,15 @@
         for (auto& candidate : explosion_calls)
         {
             auto* origin = U::Cast<U::AActor>(candidate.source.Get());
-            if (!candidate.call || candidate.blast || !origin || candidate.world.Get() != world ||
-                !explosion_authority(origin, world)) continue;
+            if (!candidate.call || candidate.blast || !origin || candidate.world.Get() != world) continue;
+            const bool placed_mine = candidate.kind == ExplosionSource::placed_mine;
+            if (!explosion_authority(origin, placed_mine ? origin->GetWorld() : world) ||
+                (placed_mine && destructible_world(origin) != world)) continue;
             auto sampled = read_explosion(actor, candidate.expected);
             if (!sampled) continue;
-            if (candidate.kind == ExplosionSource::grenade)
+            if (candidate.kind == ExplosionSource::grenade || placed_mine)
             {
-                if (!grenade_explosion_source(actor, origin, world, sampled->point)) continue;
+                if (!detonated_explosion_source(actor, origin, world, sampled->point)) continue;
             }
             else
             {
@@ -278,16 +280,28 @@
         ExplosionSource kind{};
         if (name == stock_detonate)
         {
-            if (function->GetNumParms() || function->GetParmsSize() || actor->HasAnyFlags(U::RF_WasLoaded) ||
-                (owner != type && owner->GetPathName() != grenade_projectile_class)) return;
-            const auto path = type->GetPathName();
-            auto* base = reflected::find<U::UClass>(grenade_projectile_class);
-            if (!base || type == base || !type->IsChildOf(base)) return;
-            // All derived projectiles can use the stock blast if their actual
-            // explosion advertises the same authored particles and sound.
-            media = blast_media::find(path == flash_bang_class ? "flashbang" : "pipebomb");
+            if (function->GetNumParms() || function->GetParmsSize()) return;
+            if (placed_landmine_class(type))
+            {
+                if (owner != type || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+                    reflected::flag(actor, STR("bReplicates")) != false) return;
+                // The stock mine spawns the same frag particles and grenade sound.
+                media = blast_media::find("blast");
+                kind = ExplosionSource::placed_mine;
+            }
+            else
+            {
+                if (actor->HasAnyFlags(U::RF_WasLoaded) ||
+                    (owner != type && owner->GetPathName() != grenade_projectile_class)) return;
+                const auto path = type->GetPathName();
+                auto* base = reflected::find<U::UClass>(grenade_projectile_class);
+                if (!base || type == base || !type->IsChildOf(base)) return;
+                // All derived projectiles can use the stock blast if their actual
+                // explosion advertises the same authored particles and sound.
+                media = blast_media::find(path == flash_bang_class ? "flashbang" : "pipebomb");
+                kind = ExplosionSource::grenade;
+            }
             if (!media) return;
-            kind = ExplosionSource::grenade;
         }
         else
         {
@@ -317,9 +331,11 @@
             else return;
         }
         auto* source = static_cast<U::AActor*>(actor);
-        auto* world = source->GetWorld();
-        if (!resident_listen_world(world) || !explosion_authority(source, world) ||
-            (kind != ExplosionSource::grenade && !placed_canister(source, world))) return;
+        auto* actor_world = source->GetWorld();
+        auto* world = kind == ExplosionSource::placed_mine ? destructible_world(source) : actor_world;
+        if (!resident_listen_world(world) || !explosion_authority(source, actor_world) ||
+            ((kind == ExplosionSource::propane || kind == ExplosionSource::standing_tank) &&
+                !placed_canister(source, world))) return;
         remember_explosion_call(call, source, world, media, kind);
     }
 

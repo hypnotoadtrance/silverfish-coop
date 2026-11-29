@@ -17,6 +17,7 @@ namespace silverfish::local_bridge
     struct IsolatedTickSample
     {
         std::int64_t intervals, p50_us, p99_us, max_us, max_pre_us, max_engine_us, viewport_frames;
+        std::int64_t longest_frame_engine_us, longest_frame_between_us, max_resident_us, max_dispatch_us;
     };
     bool start_isolated_tick_sample();
     std::optional<IsolatedTickSample> finish_isolated_tick_sample();
