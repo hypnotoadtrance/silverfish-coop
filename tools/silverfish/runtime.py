@@ -1321,6 +1321,7 @@ class Bridge:
             streams.extend((
                 ("native-mosby-station-events", self.mosby_station_offset),
             ))
+        waited = False
         while (remaining := deadline - time.monotonic()) > 0:
             if ((wake_event is not None and wake_event.is_set()) or (wake_if is not None and wake_if())
                     or (self.local_bridge is not None
@@ -1348,6 +1349,7 @@ class Bridge:
             if ready:
                 break
             delay = min(.025, remaining)
+            waited = True
             if wake_event is None:
                 await asyncio.sleep(delay)
             else:
@@ -1359,6 +1361,10 @@ class Bridge:
                     pass
         if guest_wake:
             self._guest_update_wakeup.clear()
+        if not waited:
+            # A ready native frame can resolve the wait inline. Give network
+            # callbacks a turn before processing another batch.
+            await asyncio.sleep(0)
 
     def _take_local_inputs(self, pending: deque[bytes]) -> list[bytes]:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.

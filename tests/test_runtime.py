@@ -671,6 +671,16 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
                 for sequence, target in ((8, None), (10, "stock-critter:1"))
             ])
 
+    async def test_ready_native_input_yields_to_network_callbacks(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge.local_bridge = Mock(input_ready=Mock(return_value=True))
+        network_callback = asyncio.Event()
+        asyncio.get_running_loop().call_soon(network_callback.set)
+
+        await bridge.wait_for_interaction(1)
+
+        self.assertTrue(network_callback.is_set())
+
     async def test_resident_menu_inputs_wake_guest_after_another_lane_reads_the_fifo(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
         pawn = "Player_FP_C ClientView"
