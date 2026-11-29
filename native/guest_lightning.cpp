@@ -5,6 +5,7 @@
 #include "guest_world_view.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
+#include "stock_drum_blast.hpp"
 #include "title_startup.hpp"
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -785,6 +786,27 @@ namespace
         catch (const std::exception&) {}
         return 0;
     }
+}
+
+unsigned silverfish::stock_drum_blast::play(U::AActor* pawn, const Vector& point, double scale, double volume)
+{
+    if (!U::IsInGameThreadRaw() || !live(pawn)) return {};
+    const U::FWeakObjectPtr seat{pawn};
+    const U::FWeakObjectPtr visual{asset(particle, system_class)};
+    const U::FWeakObjectPtr sound_asset{asset(sound, meta_sound)};
+    auto* falloff = asset(attenuation, STR("/Script/Engine.SoundAttenuation"));
+    if (seat.Get() != pawn) return {};
+    unsigned played{};
+    if (auto* effect = visual.Get(); effect && add_effect(pawn, effect, point, {}, {scale, scale, scale}))
+        played |= native_weapon_cues::Effect::particles;
+    if (seat.Get() != pawn) return played;
+    if (auto* source = sound_asset.Get(); source && falloff && volume > 0)
+        if (auto* audio = add_sound(pawn, source, point, {}, static_cast<float>(volume), falloff))
+        {
+            set_distance(audio, pawn, point);
+            played |= native_weapon_cues::Effect::audio;
+        }
+    return played;
 }
 
 unsigned silverfish::native_weapon_cues::play(U::AActor* pawn, std::string_view weapon,

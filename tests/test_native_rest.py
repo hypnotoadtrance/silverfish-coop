@@ -44,6 +44,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.observe = AsyncMock()
         host.stock_doors = SimpleNamespace(settle=Mock())
         host.sync_native_health_limits = Mock()
+        host.project_guest_sprints = AsyncMock()
         host.remember_resident_guest_states = Mock()
         host.guest_inventory_snapshots = SimpleNamespace(transfers={})
         host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock())

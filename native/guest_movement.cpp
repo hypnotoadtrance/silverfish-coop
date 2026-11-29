@@ -159,6 +159,56 @@ namespace
     }
 }
 
+std::optional<bool> silverfish::native_guest_movement::sprinting(U::UObject* pawn)
+{
+    if (!U::IsInGameThreadRaw() || !pawn || pawn->IsUnreachable()) return {};
+    auto* state = U::CastField<U::FBoolProperty>(pawn->GetPropertyByNameInChain(STR("Sprinting")));
+    if (!state || state->GetArrayDim() != 1) return {};
+    return state->GetPropertyValueInContainer(pawn);
+}
+
+bool silverfish::native_guest_movement::apply_resident_sprint(
+    U::UObject* pawn, U::UObject* save, U::UObject* stock, bool requested)
+{
+    if (!U::IsInGameThreadRaw() || !native_guest_regen::qualifies_detached_guest(pawn, save, stock)) return false;
+    const auto before = sprinting(pawn);
+    if (!before) return false;
+    const auto stock_function = [pawn](const U::TCHAR* name) {
+        auto* function = pawn->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find});
+        return function && function->GetOuterPrivate() == pawn->GetClassPrivate() &&
+            !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) &&
+            function->GetNumParms() == 1 && function->GetParmsSize() == 1 && !function->GetReturnProperty()
+            ? function : nullptr;
+    };
+    bool desired = requested;
+    if (requested)
+    {
+        const auto flag = [pawn](const U::TCHAR* name, bool expected) {
+            auto* field = U::CastField<U::FBoolProperty>(pawn->GetPropertyByNameInChain(name));
+            return field && field->GetArrayDim() == 1 && field->GetPropertyValueInContainer(pawn) == expected;
+        };
+        auto* check = stock_function(STR("Check_CanSprint"));
+        auto* allowed = check ? parameter<U::FBoolProperty>(check, STR("CanSprint"), 0, true) : nullptr;
+        if (!allowed) return false;
+        std::uint8_t result{};
+        auto* movement = object(pawn, STR("CharacterMovement"));
+        auto* mode = movement ? U::CastField<U::FByteProperty>(
+            movement->GetPropertyByNameInChain(STR("MovementMode"))) : nullptr;
+        if (mode && mode->GetArrayDim() == 1 && mode->GetPropertyValueInContainer(movement) != 0 &&
+            flag(STR("MoveInputs_Enabled"), true) && flag(STR("Stunned"), false) && flag(STR("Dead"), false))
+            pawn->ProcessEvent(check, &result);
+        desired = allowed->GetPropertyValueInContainer(&result);
+    }
+    if (*before == desired) return true;
+    auto* action = stock_function(STR("Action_Sprint"));
+    auto* value = action ? parameter<U::FBoolProperty>(action, STR("Sprinting_True"), 0) : nullptr;
+    if (!value) return false;
+    std::uint8_t argument{};
+    value->SetPropertyValueInContainer(&argument, desired);
+    pawn->ProcessEvent(action, &argument);
+    return sprinting(pawn) == desired;
+}
+
 void silverfish::native_guest_movement::install_hooks()
 {
     if (callback != Hook::ERROR_ID) return;

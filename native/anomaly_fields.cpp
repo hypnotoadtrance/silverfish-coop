@@ -5,6 +5,7 @@
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
 #include "stock_enemy_drops.hpp"
+#include "stock_drum_blast.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
@@ -128,7 +129,7 @@ namespace
     U::FName lingering_teleport, artifact_spawner, spawn_anomalies, travel_pool, teleport_fx, teleport_actor;
     std::array<U::FName, canister_classes.size()> canister_names;
     std::array<U::FName, 16> canister_events;
-    U::FName fuel_drum, fuel_drum_graph, prop_broken, receive_tick, drum_fire_name, standing_tank_name;
+    U::FName fuel_drum, fuel_drum_graph, prop_broken, receive_tick, drum_fire_name, drum_explosion_name, standing_tank_name;
     U::FName user_construction_script, scrap_wood_post_name;
     std::array<U::FName, 5> fixed_prop_events;
     U::FName destructible_name, landmine_name, detonate_mine;
@@ -631,10 +632,19 @@ namespace
     thread_local std::array<DrumFire, 4> drum_fires;
     thread_local std::array<DrumFire, 4> sampled_drum_fires;
 
+    struct DrumBlast
+    {
+        std::array<double, 3> point;
+        double scale, volume;
+    };
+
+    void queue_drum_blast(U::UWorld* world, const DrumBlast& blast);
+
     struct DrumBreak
     {
         const Iteration* call{};
         U::FWeakObjectPtr source, world, child;
+        std::optional<DrumBlast> blast;
     };
     thread_local std::array<DrumBreak, 4> drum_breaks;
 
@@ -698,9 +708,12 @@ namespace
         const auto ended = std::ranges::find_if(drum_breaks, [&call](const auto& active) { return active.call == &call; });
         if (ended == drum_breaks.end()) return;
         auto* child = ended->child.Get();
-        auto* world = ended->world.Get();
+        auto* world = U::Cast<U::UWorld>(ended->world.Get());
+        const auto blast = ended->blast;
         *ended = {};
-        if (!child || !world || call.OriginalFunctionCallPrevented() ||
+        if (!world || call.OriginalFunctionCallPrevented()) return;
+        if (blast) queue_drum_blast(world, *blast);
+        if (!child ||
             std::ranges::any_of(drum_fires, [child](const auto& slot) { return slot.actor.Get() == child; })) return;
         const auto slot = std::ranges::find_if(drum_fires, [world](const auto& fire) {
             return !fire.actor.Get() || fire.world.Get() != world;
@@ -1536,6 +1549,7 @@ namespace
 #include "anomaly_fixed_props.inc"
 #include "anomaly_mobile_props.inc"
 #include "anomaly_drum_fire.inc"
+#include "anomaly_drum_blast.inc"
 
     struct TravelSpawn
     {
@@ -2410,6 +2424,40 @@ namespace silverfish::native_anomaly_fields
         return sample_resident_drum_fire(world);
     }
 
+    std::string ordinary_drum_blast_rows(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !resident_listen_world(world)) return {};
+        std::string rows;
+        const auto now = Clock::now();
+        for (const auto& cue : drum_blasts)
+            if (cue.world.Get() == world && now < cue.expires) rows.append(cue.row);
+        return rows;
+    }
+
+    bool apply_ordinary_drum_blast(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
+    {
+        auto* actor = U::Cast<U::AActor>(pawn);
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
+            !guest_network_world(world) || !reflected::live_actor(actor, world) || frame.empty() || frame.back() == '|')
+            return false;
+        std::uint32_t serial{};
+        DrumBlast cue{};
+        if (!parse_drum_number(drum_column(frame, '|'), serial) || !serial || serial > drum_revision_limit) return false;
+        for (auto& axis : cue.point)
+            if (!parse_drum_number(drum_column(frame, '|'), axis) || std::abs(axis) > 1e7) return false;
+        if (!parse_drum_number(drum_column(frame, '|'), cue.scale) || !parse_drum_number(frame, cue.volume) ||
+            !(cue.scale > 0 && cue.scale <= 10 && cue.volume >= 0 && cue.volume <= 10)) return false;
+        auto& state = guest_drum_blast;
+        if (state.world.Get() != world || state.pawn.Get() != pawn || state.visit != visit)
+            state = {world, pawn, std::string{visit}};
+        if (std::ranges::find(state.played, serial) != state.played.end()) return true;
+        const auto origin = actor->K2_GetActorLocation();
+        if (std::hypot(cue.point[0] - origin.X(), cue.point[1] - origin.Y(), cue.point[2] - origin.Z()) <= 500100 &&
+            !drum_media::play(actor, cue.point, cue.scale, cue.volume)) return false;
+        state.played[state.next++ % state.played.size()] = serial;
+        return true;
+    }
+
     bool apply_ordinary_drum_fire(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
     {
         if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
@@ -2453,6 +2501,7 @@ namespace silverfish::native_anomaly_fields
         if (!U::IsInGameThreadRaw()) return;
         clear_guest_drum_fire();
         clear_resident_canisters();
+        clear_resident_drum_blasts();
         host_ground_fire = {};
         drum_fires = {};
     }
@@ -2552,6 +2601,7 @@ namespace silverfish::native_anomaly_fields
         user_construction_script = U::FName{STR("UserConstructionScript"), U::FNAME_Add};
         scrap_wood_post_name = U::FName{STR("Prop_ScrapWood_Post_C"), U::FNAME_Add};
         drum_fire_name = U::FName{STR("Fire_Molotov_C"), U::FNAME_Add};
+        drum_explosion_name = U::FName{STR("ExplosionActor_BP_C"), U::FNAME_Add};
         receive_tick = U::FName{STR("ReceiveTick"), U::FNAME_Add};
         receive_begin = U::FName{STR("ReceiveBeginPlay"), U::FNAME_Add};
         acid_pool_name = U::FName{STR("AcidPool_BP_C"), U::FNAME_Add};
@@ -2688,6 +2738,7 @@ namespace silverfish::native_anomaly_fields
             [](Iteration& call, U::AActor* actor) {
                 capture_lingering(call, actor);
                 capture_drum_fire(call, actor);
+                capture_drum_blast(call, actor);
                 capture_acid_instigator(call, actor);
                 capture_resident_acid(call, actor);
                 capture_resident_fixed(actor);

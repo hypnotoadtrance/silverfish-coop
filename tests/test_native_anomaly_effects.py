@@ -5,6 +5,7 @@ from tools.silverfish.native_anomaly_effects import (
     ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
     FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosivePlayback, fixed_resident_reply,
     MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, RESIDENT_MOBILE_CANISTERS, MobileCanisterPlayback, valid_mobile_canisters,
+    DRUM_BLAST_VIEW, RESIDENT_DRUM_BLAST, ResidentDrumBlastPlayback,
     ANGLER_COLORS, ANGLER_MAP, CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
     KEY, VORTEX_SENSORS,
     angler_frame, observer_frame, project_angler_colors, project_canisters, project_electrodes,
@@ -21,6 +22,26 @@ from tools.silverfish.native_weather_view import (
 
 
 class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_drum_blast_accepts_one_receipt_for_the_current_visit(self):
+        area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value={DRUM_BLAST_VIEW: {"map": area, "epoch": epoch}})
+        blast = [7, "fueldrum", [100, -200, 31.5], 1.2, .8]
+        other = [8, "vortex", [100, -200, 31.5], 1, 1]
+        malformed = [9, "fueldrum", [1e8, 0, 0], 1, 1]
+        frame = {"map": area, "epoch": epoch, "cues": [other, malformed, blast]}
+        playback = ResidentDrumBlastPlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+            await playback.project(client, frame, visit)
+            await playback.project(client, frame, visit)
+        client.bridge.command.assert_awaited_once_with(
+            RESIDENT_DRUM_BLAST, area, session, epoch, save, pawn, "7|100.000|-200.000|31.500|1.20000|0.80000",
+            timeout=.35, update_status=False, skip_if_busy=True,
+        )
+
     async def test_native_mobile_canister_phase_is_scoped_and_idempotent(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
         area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"

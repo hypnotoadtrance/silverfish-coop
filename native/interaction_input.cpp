@@ -3815,6 +3815,12 @@ namespace silverfish::native_interaction_input
         return bind_resident(snapshot, save, true, {}, {}, save_scope);
     }
 
+    std::optional<std::uint64_t> reserve_resident_interaction_sequence()
+    {
+        if (!available() || resident_sequence == max_sequence) return {};
+        return ++resident_sequence;
+    }
+
     std::optional<ResidentPress> peek_resident_interaction()
     {
         if (!available() || !resident.count) return {};

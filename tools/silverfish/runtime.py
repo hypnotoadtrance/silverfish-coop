@@ -129,7 +129,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-return", "native-resident-guest-release",
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
-    "native-resident-host-friendly-fire",
+    "native-resident-host-friendly-fire", native_player_avatar.RESIDENT_GUEST_SPRINTS,
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
     "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
     "native-resident-host-scripted-travel", "native-resident-host-dream-travel", MATRIX_TRAVEL,
@@ -4932,7 +4932,7 @@ class Bridge:
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
             if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED,
-                          native_anomaly_effects.RESIDENT_MOBILE_CANISTERS):
+                          native_anomaly_effects.RESIDENT_MOBILE_CANISTERS, native_anomaly_effects.RESIDENT_DRUM_BLAST):
                 raise RuntimeError("Resident world rosters require the in-memory bridge")
             if action == native_drum_fire.RESIDENT:
                 raise RuntimeError("Resident ground fire requires the in-memory bridge")
@@ -5101,6 +5101,8 @@ class Bridge:
                 return native_drum_fire.resident_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_MOBILE_CANISTERS:
                 return native_anomaly_effects.mobile_canister_resident_reply(raw, fields)
+            if action == native_anomaly_effects.RESIDENT_DRUM_BLAST:
+                return native_anomaly_effects.drum_blast_resident_reply(raw, fields)
             if action == native_player_avatar.PROJECT and raw.startswith(native_player_avatar.REPLY + "\t"):
                 return self._local_avatar_outfit_reply(raw, fields)
             if (action in (native_player_avatar.HOST_AIM, native_player_avatar.GUEST_SPRINTS)

@@ -1,15 +1,22 @@
 #include "datasilo_lift.hpp"
 
+#include "interaction_input.hpp"
+#include "weather_reflection.hpp"
+
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cwctype>
 #include <optional>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -37,6 +44,9 @@ namespace
     constexpr auto move_path = STR("/Game/Classes/Actors/RailLift_BP.RailLift_BP_C:SendCar");
     constexpr auto graph_path = STR("/Game/Classes/Actors/RailLift_BP.RailLift_BP_C:ExecuteUbergraph_RailLift_BP");
     constexpr auto activate_path = STR("/Game/Classes/GUI/Menu_Terminal_Widget.Menu_Terminal_Widget_C:Activate_FunctionActor");
+    constexpr auto lab_world = STR("/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P.Lab_E206_P");
+    constexpr auto lab_terminal = STR("/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P.Lab_E206_P:PersistentLevel.Terminal_BP_C_1");
+    constexpr RC::StringViewType lab_door_command{STR("DOOR-CTRL")};
 
     // The cooked wrappers enter the graph at these offsets. Latent completion enters at a separate offset.
     constexpr int power_entry = 287;
@@ -52,6 +62,15 @@ namespace
     thread_local U::UFunction* event_lift_wrapper{};
     thread_local U::UObject* script_lift{};
     thread_local U::FFrame* script_lift_frame{};
+
+    struct LabTerminal
+    {
+        U::FWeakObjectPtr world, pawn, save, link;
+        bool guest{}, active{};
+        std::optional<bool> powered;
+        std::optional<silverfish::native_datasilo_lift::LabTerminalPower> pending;
+    };
+    thread_local LabTerminal lab;
 
     bool env(const char* key)
     {
@@ -206,6 +225,91 @@ namespace
             (widget->GetOuterPrivate() == scene.instance || widget->GetOuterPrivate() == scene.world)));
     }
 
+    U::UObject* lab_link(U::UObject* terminal, U::UWorld* world)
+    {
+        if (!exact(terminal, terminal_type) || terminal->GetPathName() != lab_terminal ||
+            !stock_actor(terminal, world) || !flag(terminal, STR("Locked_ByPassword"), false)) return nullptr;
+        auto* source = field<U::FMapProperty>(terminal, STR("Active_Actors"));
+        auto* key = source ? U::CastField<U::FObjectProperty>(source->GetKeyProp()) : nullptr;
+        auto* label = source ? U::CastField<U::FStrProperty>(source->GetValueProp()) : nullptr;
+        if (!key || !label || key->GetArrayDim() != 1 || label->GetArrayDim() != 1 || key->GetOffset_Internal())
+            return nullptr;
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            label->GetSize(), label->GetMinAlignment());
+        if (label->GetOffset_Internal() != layout.ValueOffset) return nullptr;
+        auto* rows = source->ContainerPtrToValuePtr<U::FScriptMap>(terminal);
+        if (rows->Num() <= 0 || rows->Num() > rows->GetMaxIndex() || rows->GetMaxIndex() > 64) return nullptr;
+        U::UObject* link{};
+        for (int index = 0; index < rows->GetMaxIndex(); ++index)
+        {
+            if (!rows->IsValidIndex(index)) continue;
+            auto* row = rows->GetData(index, layout);
+            const auto& text = label->GetPropertyValueInContainer(row);
+            if (text.Len() != lab_door_command.size() ||
+                !std::ranges::equal(RC::StringViewType{*text}, lab_door_command, [](wchar_t a, wchar_t b) {
+                    return std::towupper(a) == b;
+                })) continue;
+            auto* actor = key->GetObjectPropertyValue(row);
+            if (link || !silverfish::weather_reflection::live_actor(actor, world)) return nullptr;
+            link = actor;
+        }
+        return link;
+    }
+
+    struct LabPowerCall
+    {
+        U::UFunction* function{};
+        U::FBoolProperty* powered{};
+        U::FObjectProperty* instigator{};
+
+        explicit LabPowerCall(U::UObject* link)
+        {
+            static const U::FName name{STR("Send_PowerSignal")};
+            function = live(link) ? link->GetFunctionByNameInChain(name) : nullptr;
+            auto* type = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
+            if (!function || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+                function->GetNumParms() != 2 || function->GetReturnProperty() || function->GetParmsSize() > 32 ||
+                !type || !link->GetClassPrivate()->IsChildOf(type)) return;
+            powered = input<U::FBoolProperty>(function, STR("Powered"));
+            instigator = input<U::FObjectProperty>(function, STR("Instigator"));
+        }
+
+        explicit operator bool() const
+        {
+            return powered && instigator && instigator->GetSize() == sizeof(void*) &&
+                instigator->GetOffset_Internal() % alignof(void*) == 0 &&
+                (powered->GetOffset_Internal() < instigator->GetOffset_Internal() ||
+                 powered->GetOffset_Internal() >= instigator->GetOffset_Internal() + instigator->GetSize());
+        }
+    };
+
+    void capture_lab_power(U::UObject* receiver, U::UFunction* function, const void* args)
+    {
+        auto* world = static_cast<U::UWorld*>(lab.world.Get());
+        auto* pawn = lab.pawn.Get();
+        auto* widget = script_terminal ? script_terminal : event_terminal;
+        if (!lab.active || !world || !live(pawn) || !args || !live(widget) || !lab.save.Get() ||
+            lab.pending ||
+            widget->GetWorld() != world || !stock_actor(pawn, world) || authority(pawn) == lab.guest ||
+            object(pawn, STR("Save")) != lab.save.Get()) return;
+        auto* controller = object(pawn, STR("Controller"));
+        auto* terminal = object(widget, STR("TerminalRef"));
+        auto* driver = object(world, STR("NetDriver"));
+        if (!live(controller) || !live(driver) || live(object(driver, STR("ServerConnection"))) != lab.guest ||
+            object(terminal, STR("Player")) != pawn ||
+            array_element(controller, STR("MenuStack"), false) != widget || lab_link(terminal, world) != receiver) return;
+        const auto owner = widget_owner(widget);
+        if (!owner || (*owner != controller && (*owner || (widget->GetOuterPrivate() != world &&
+            widget->GetOuterPrivate() != object(world, STR("OwningGameInstance")))))) return;
+        const LabPowerCall power{receiver};
+        if (!power || function != power.function || read(power.instigator, args)) return;
+        lab.link = receiver;
+        lab.powered = power.powered->GetPropertyValueInContainer(args);
+        if (lab.guest)
+            if (const auto sequence = silverfish::native_interaction_input::reserve_resident_interaction_sequence())
+                lab.pending = {*sequence, *lab.powered};
+    }
+
     void admit_movement(U::UObject* receiver, U::UFunction* function, U::FFrame* frame)
     {
         if (frame && !script_lift_frame)
@@ -240,6 +344,7 @@ namespace
             return;
         }
         if (name != interact && name != power && name != move && name != graph) return;
+        if (name == power && (script_terminal || event_terminal)) capture_lab_power(receiver, function, args);
         Scene scene;
         if (!scene.bind(receiver)) return;
 
@@ -290,6 +395,55 @@ namespace
 
 namespace silverfish::native_datasilo_lift
 {
+    void observe_lab_terminal(U::UWorld* world, U::UObject* pawn, U::UObject* save, bool guest)
+    {
+        if (!available()) return;
+        if (!live(world) || !live(pawn) || !live(save))
+        {
+            lab = {};
+            return;
+        }
+        if (lab.world.Get() != world || lab.pawn.Get() != pawn || lab.save.Get() != save || lab.guest != guest)
+            lab = {world, pawn, save, {}, guest, world->GetPathName() == lab_world};
+    }
+
+    std::optional<LabTerminalPower> pending_lab_terminal_power()
+    {
+        return available() ? lab.pending : std::nullopt;
+    }
+
+    void consume_lab_terminal_power(std::uint64_t sequence)
+    {
+        if (available() && lab.pending && lab.pending->sequence == sequence) lab.pending.reset();
+    }
+
+    std::optional<bool> lab_terminal_power(U::UWorld* world)
+    {
+        return available() && world && lab.world.Get() == world && lab.link.Get() ? lab.powered : std::nullopt;
+    }
+
+    bool apply_lab_terminal_power(U::UWorld* world, bool powered, bool guest)
+    {
+        if (!available() || !lab.active || !live(world) || lab.world.Get() != world || lab.guest != guest ||
+            !stock_actor(lab.pawn.Get(), world) || object(lab.pawn.Get(), STR("Save")) != lab.save.Get()) return false;
+        auto* driver = object(world, STR("NetDriver"));
+        if (!live(driver) || live(object(driver, STR("ServerConnection"))) != guest) return false;
+        auto* terminal = find<U::UObject>(lab_terminal);
+        auto* link = lab_link(terminal, world);
+        const LabPowerCall call{link};
+        if (!call || (!guest && (!authority(link) || !authority(terminal)))) return false;
+        if (lab.link.Get() == link && lab.powered == powered) return true;
+        U::FWeakObjectPtr retained{link};
+        alignas(void*) std::array<std::byte, 32> args{};
+        call.powered->SetPropertyValueInContainer(args.data(), powered);
+        call.instigator->SetObjectPropertyValue(call.instigator->ContainerPtrToValuePtr<void>(args.data()), nullptr);
+        link->ProcessEvent(call.function, args.data());
+        if (lab.world.Get() != world || !stock_actor(retained.Get(), world)) return false;
+        lab.link = retained;
+        lab.powered = powered;
+        return true;
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;

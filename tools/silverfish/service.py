@@ -2745,8 +2745,24 @@ class Host:
         states = tuple(sorted((record[1], "1" if record[2] else "0") for record in active.values()))
         receipt = (self.zone_epoch, states)
         if receipt != self.applied_guest_sprints:
-            view = await bridge.command(native_player_avatar.GUEST_SPRINTS, area,
-                                        *(value for state in states for value in state), timeout=2)
+            arguments = tuple(value for state in states for value in state)
+            if self.resident_native_host:
+                scope = self.last_game.get("save_scope")
+                if not native_guest_drop_record.valid_id(scope):
+                    return
+                try:
+                    view = await bridge.command(native_player_avatar.RESIDENT_GUEST_SPRINTS, scope, area, *arguments,
+                                                timeout=.15, update_status=False, skip_if_busy=True)
+                except LocalCommandNotSubmitted:
+                    return
+                except (OSError, RuntimeError, TimeoutError) as error:
+                    self.control.event("native_guest_sprint_unavailable", reason=str(error))
+                    return
+                if (self.last_game.get("save_scope") != scope or view.get("save_scope") != scope
+                        or view.get("ack", {}).get("message") != "native_guest_sprint_applied"):
+                    return
+            else:
+                view = await bridge.command(native_player_avatar.GUEST_SPRINTS, area, *arguments, timeout=2)
             if ((self.zone_epoch, self.last_game.get("map")) != (receipt[0], area)
                     or self.last_game.get("state") != "hosting"):
                 return
@@ -2807,9 +2823,12 @@ class Host:
                     if native_flashlight.GUEST_SOURCE in request:
                         native_flashlight.receive_guest(self, character, member["pawn"], request[native_flashlight.GUEST_SOURCE])
                     if type(request.get("sprinting")) is bool:
+                        prior = self.guest_sprints.get(character)
                         self.guest_sprints[character] = (
                             self.zone_epoch, member["pawn"], request["sprinting"], time.monotonic() + 1.5,
                         )
+                        if self.resident_native_host and (not prior or prior[:3] != self.guest_sprints[character][:3]):
+                            self.native_request_ready.set()
             reply = self.snapshot_for_guest(guest_id, role)
             if (request.get(native_guest_clock.WORLD_START) is True and reply.get("travel_in_progress") is False
                     and (start := self.guest_world_start_frame(request.get("zone_epoch"))) is not None):
@@ -5402,6 +5421,7 @@ class Host:
                 await pause_exit.poll(scope, end_session)
             if not self.stopping:
                 self.sync_native_health_limits()
+                await self.project_guest_sprints(bridge)
                 self.remember_resident_guest_states()
                 if self.guest_inventory_snapshots.transfers:
                     self.guest_inventory_snapshots.expire()
@@ -6515,6 +6535,7 @@ class Client:
         self.fixed_explosive_playback = native_anomaly_effects.FixedExplosivePlayback()
         self.drum_fire_playback = native_drum_fire.ResidentPlayback()
         self.mobile_canister_playback = native_anomaly_effects.MobileCanisterPlayback()
+        self.drum_blast_playback = native_anomaly_effects.ResidentDrumBlastPlayback()
         self.destructible_playback = native_destructibles.Playback()
         self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
@@ -7942,6 +7963,8 @@ class Client:
                 await self.drum_fire_playback.project(self, ground_fire, visit)
             if mobile := self.gameplay.get(native_anomaly_effects.MOBILE_CANISTERS):
                 await self.mobile_canister_playback.project_resident(self, mobile, visit)
+            if anomaly_cues := self.gameplay.get(native_anomaly_effects.KEY):
+                await self.drum_blast_playback.project(self, anomaly_cues, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:
