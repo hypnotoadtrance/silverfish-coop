@@ -81,6 +81,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     sync_native_health_limits=Mock(), remember_resident_guest_states=Mock(),
                     guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
                     resident_quest_rewards=SimpleNamespace(settle=AsyncMock()), resident_wipe=worker,
+                    resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
                     service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
                     publish_host_status=Mock(), native_request_ready=object(),

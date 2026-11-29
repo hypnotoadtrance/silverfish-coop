@@ -59,7 +59,7 @@ from . import native_anomaly_effects
 from . import native_destructibles
 from . import native_drum_fire
 from . import native_weapon_fire_view
-from . import native_loose_pickup
+from . import native_loose_pickup, native_resident_placed_pickup
 from . import native_mushrooms, native_critters
 from . import native_prop_carry
 from . import native_avatar_lean
@@ -89,7 +89,8 @@ NATIVE_RUNTIME_RETIRING = "native_runtime_retiring"
 NATIVE_RUNTIME_RETIREMENT_WAIT = 130.0
 NOTHING_VOLUME = f"KillVolume_BP_C {NOTHING}.Nothing_P:PersistentLevel.KillVolume_BP_C_0"
 _TIMED_INTERACTIONS = (frozenset({"native-loot-inspect", "native-loot-open", "native-loot-claim", native_crate_outcome.REPORT,
-                                  native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_loot.LOCKPICK})
+                                  native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_loot.LOCKPICK,
+                                  native_resident_placed_pickup.ACTION})
                        if os.environ.get("SILVERFISH_COOP_TITLE_FIXTURES") == "1" else frozenset())
 _NATIVE_REQUESTS_PER_PASS = 3
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
@@ -125,6 +126,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         *native_finite_shop.ACTIONS, native_npc_barter.OPEN, native_npc_barter.EXCHANGE,
                         *native_resident_barter.ACTIONS,
                         native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_enemy_loot.CLAIM, native_stock_enemy_drops.CLAIM,
+                        native_resident_placed_pickup.ACTION,
                         native_mushrooms.CLAIM, native_critters.ACTION,
                         native_prop_carry.ACTION, native_flare.ACTION,
                         *native_guest_weapon.GUEST_ACTIONS, native_guest_weapon.SELECT_EQUIPMENT,
@@ -329,6 +331,8 @@ class Host:
         self.prop_carry = native_prop_carry.Host(self)
         self.prop_carry_bridge = None
         self.loose_pickups = native_loose_pickup.Visibility()
+        self.resident_placed_pickups = native_resident_placed_pickup.HostClaims()
+        self.resident_placed_inputs = deque(maxlen=_LOCAL_STOCK_INPUT_BACKLOG)
         self.processed_stock_enemy_drops = set()
         self.stock_drop_input = native_host_stack_drop.HostDropInput()
         self.pickup_audio, self.pickup_playback = native_pickup_audio.PickupAudio(), native_pickup_audio.Playback()
@@ -821,6 +825,10 @@ class Host:
                                 unleased_states: dict | None = None,
                                 require_guest_frames: frozenset[str] = frozenset(),
                                 dig_token: str | None = None, typed_inventory: bool = False) -> int:
+        if self.resident_placed_pickups.pending:
+            await self.resident_placed_pickups.reconcile(self, bridge)
+            if self.resident_placed_pickups.pending:
+                raise party.RuleError(native_resident_placed_pickup.PENDING)
         if self.native_profile is None:
             if typed_inventory:
                 raise RuntimeError("The typed inventory requires a stock campaign checkpoint")
@@ -2323,6 +2331,8 @@ class Host:
         gameplay = self.public_gameplay()
         if self.resident_native_host and (recovery := self.resident_party.frame(self)) is not None:
             gameplay[native_resident_party.FRAME] = recovery
+        if self.resident_native_host and (placed := self.resident_placed_pickups.frame(self)) is not None:
+            gameplay[native_resident_placed_pickup.FRAME] = placed
         gameplay[native_loot.ROLL_REVISION] = self.crate_publication.observe(
             gameplay.get(native_loot.STATE_KEY, {}), (self.last_game.get("map"), self.zone_epoch))
         if self.native_guest and self.prop_carry_bridge is not None:
@@ -2576,6 +2586,7 @@ class Host:
                 return {"ok": False, "error": str(error)}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
+            native_resident_placed_pickup.ACTION,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_guest_consumable.COOKED_MEAL,
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
@@ -2898,6 +2909,8 @@ class Host:
                 result = await native_npc_barter.perform(self, bridge, character, action, target, request["operation_id"])
             elif action == native_loose_pickup.CLAIM:
                 result = await native_loose_pickup.claim(self, bridge, character, target, request["operation_id"])
+            elif action == native_resident_placed_pickup.ACTION and self.resident_native_host:
+                result = await self.resident_placed_pickups.claim(self, bridge, character, target, request["operation_id"])
             elif action == native_critters.ACTION:
                 result = await native_critters.pickup(self, bridge, character, target, request["operation_id"])
             elif action == native_mushrooms.CLAIM:
@@ -4864,6 +4877,27 @@ class Host:
             if self.mindcore_carry:
                 self.mindcore_carry.close()
 
+    async def service_resident_placed_pickups(self, bridge):
+        await self.resident_placed_pickups.reconcile(self, bridge)
+        for press in bridge.resident_placed_pickup_presses(host=True):
+            if len(self.resident_placed_inputs) < self.resident_placed_inputs.maxlen:
+                self.resident_placed_inputs.append((self.zone_epoch, press))
+        for _ in range(_NATIVE_REQUESTS_PER_PASS):
+            if not self.resident_placed_inputs or self.resident_placed_pickups.pending:
+                break
+            epoch, (scope, area, pawn, source, class_path, sequence) = self.resident_placed_inputs.popleft()
+            game = self.last_game
+            if (epoch, scope, area, pawn) != (self.zone_epoch, game.get("save_scope"), game.get("map"),
+                                              game.get("pawns", {}).get("local", {}).get("name")):
+                continue
+            operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:placed-pickup:{sequence}").hex
+            try:
+                target = native_resident_placed_pickup.target(epoch, source, class_path)
+                await self.resident_placed_pickups.claim(self, bridge, "host", target, operation)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.control.event("native_resident_placed_pickup_refused", operation_id=operation,
+                                   reason=str(error), source=source)
+
     async def run_resident_host(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
         board = native_wire_board.WireBoardView(bridge, self.control) if self.wire_board_enabled else None
 
@@ -4883,6 +4917,7 @@ class Host:
             if pause_exit is not None and not self.stopping:
                 pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 can_end = (not (self.transitioning or self.native_checkpoint_unsafe or self.party.get("wipe"))
+                           and not self.resident_placed_pickups.pending
                            and self.last_game.get("state") == "hosting" and pawn
                            and time.monotonic() - self.last_seen <= 1.5)
                 scope = (self.control.generation, self.zone_epoch, pawn) if can_end else None
@@ -4898,12 +4933,15 @@ class Host:
                     await self.resident_party.project(self, bridge)
                 await self.resident_quest_rewards.settle(self, bridge)
             if not self.stopping:
-                await self.service_native_rest_requests(bridge)
+                await self.service_resident_placed_pickups(bridge)
+                if not self.resident_placed_pickups.pending:
+                    await self.service_native_rest_requests(bridge)
             if not self.stopping:
-                await self.service_authored_zone_requests(bridge, transport)
+                if not self.resident_placed_pickups.pending:
+                    await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
-                if (not self.stopping and not self.native_checkpoint_unsafe
+                if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
                         and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
                     await self.resident_wipe.advance(self, bridge, transport)
                 if board and not self.stopping and not self.native_checkpoint_unsafe:
@@ -5969,6 +6007,7 @@ class Client:
         self.expected_zone = None
         self.loot_tracking = None
         self.loose_pickup_view = native_loose_pickup.PickupView()
+        self.resident_placed_pickup_view = native_resident_placed_pickup.GuestView()
         self.quest_placement_view = native_loose_pickup.QuestPlacementView()
         self.pickup_playback = native_pickup_audio.Playback()
         self.voice_playback = native_voice.Playback()
@@ -7392,6 +7431,8 @@ class Client:
                     await self.resident_party.project(self)
                 await self.resident_party.presses(self, self.bridge.resident_party_presses())
             visit = self.stock_interaction_scope()
+            if placed := self.gameplay.get(native_resident_placed_pickup.FRAME):
+                await self.resident_placed_pickup_view.project(self, placed)
             if now >= self.next_resident_door_projection:
                 await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)
             switches = self.gameplay.get(native_stock_switch.KEY)
@@ -7934,6 +7975,69 @@ class Client:
                 operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:stock-loot:{projection}:{identity}:{sequence}")
                 yield operation.hex, f"world-loot:{projection}:{identity}:{sequence}"
 
+    def resident_placed_pickup_inputs(self, visit):
+        scope = self.last_game.get("save_scope")
+        for session, epoch, selected, area, pawn, source, class_path, sequence in self.bridge.resident_placed_pickup_presses():
+            if visit == (session, epoch, area, pawn) and selected == scope:
+                operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{scope}:placed-pickup:{sequence}").hex
+                try:
+                    yield operation, native_resident_placed_pickup.target(epoch, source, class_path)
+                except ValueError:
+                    continue
+
+    async def finish_resident_placed_pickup(self, scope, operation, target):
+        _, source, class_path = native_resident_placed_pickup.parse_target(target)
+        view = self.resident_placed_pickup_view
+        try:
+            for delay in (0., .12, .28, .45):
+                if delay:
+                    await asyncio.sleep(delay)
+                async with self.stock_pickup_slots:
+                    if self.stock_interaction_scope() != scope:
+                        return
+                    try:
+                        reply = await self.gameplay_action(native_resident_placed_pickup.ACTION, operation, target)
+                        break
+                    except ValueError as error:
+                        if str(error) != native_resident_placed_pickup.PENDING:
+                            raise
+                    except link.LinkError:
+                        continue
+            else:
+                self.control.event("native_resident_placed_pickup_reply_deferred", operation_id=operation, source=source)
+                return
+        except (OSError, RuntimeError, ValueError) as error:
+            if self.stock_interaction_scope() == scope:
+                with contextlib.suppress(OSError, RuntimeError, ValueError):
+                    if str(error) == "native_placed_pickup_already_claimed":
+                        await view.retire(self, scope, source, class_path)
+                    else:
+                        await view.restore(self, scope, source, class_path)
+            self.control.event("interaction_rejected", operation_id=operation, reason=str(error))
+            return
+
+        if self.stock_interaction_scope() != scope:
+            return
+        claimed = reply.get(native_loose_pickup.PROOF, {})
+        inventory = reply.get(native_inventory_grant.PICKUP)
+        if (not isinstance(claimed, dict) or
+                (claimed.get("actor"), claimed.get("class_path"), claimed.get("epoch"), claimed.get("owner")) !=
+                (source, class_path, scope[1], self.invite["character_id"])):
+            self.control.event("native_resident_placed_pickup_reply_unmatched", operation_id=operation)
+            return
+        present = partial(view.present_claim, self, scope, claimed)
+        try:
+            applied = False
+            if isinstance(inventory, dict):
+                _, applied = await self.guest_ui.present_pickup(self, scope, operation, claimed, inventory, present)
+            if applied:
+                await view.retire(self, scope, source, class_path)
+            else:
+                self.guest_ui.queue_stock_inventory(self)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.guest_ui.queue_stock_inventory(self)
+            self.control.event("native_resident_placed_pickup_projection_deferred", operation_id=operation, reason=str(error))
+
     async def run_stock_interactions(self) -> None:
         interact = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         controls = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
@@ -7987,6 +8091,10 @@ class Client:
                     inputs.extend(self.resident_stock_door_inputs(scope))
                     inputs.extend(self.resident_power_inputs(scope))
                     inputs.extend(self.resident_world_loot_inputs(scope))
+                    for operation, target in self.resident_placed_pickup_inputs(scope):
+                        key = scope, target
+                        if key not in pickups and len(pickups) < _LOCAL_STOCK_INPUT_BACKLOG:
+                            pickups[key] = asyncio.create_task(self.finish_resident_placed_pickup(scope, operation, target))
                 if scope is not None:
                     for operation, target in inputs:
                         loot = native_world_loot.target_parts(target)

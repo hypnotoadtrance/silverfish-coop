@@ -1,4 +1,6 @@
 #include "interaction_input.hpp"
+#include "authored_pickup.hpp"
+#include "guest_item.hpp"
 #include "resident_party_view.hpp"
 #include "stock_board_view.hpp"
 #include "content_paths.hpp"
@@ -65,6 +67,8 @@ namespace
         STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21");
     constexpr auto binding_path =
         STR("/Game/Classes/Player/Player_FP.Player_FP_C:EnhancedInputActionDelegateBinding_0");
+    constexpr auto item_interaction =
+        STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:SendInteractionToActor");
     constexpr auto wire_board_class = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C");
     constexpr auto wire_interaction_path = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:SendInteractionToActor");
     constexpr auto wire_script_path = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:ExecuteUbergraph_BountyBoard_BP");
@@ -254,6 +258,7 @@ namespace
         Unreal::FWeakObjectPtr focus{};
         std::optional<bool> desired_power;
         Unreal::FWeakObjectPtr revive_peer{};
+        bool placed_loose_pickup{};
     };
 
     struct ResidentInteraction
@@ -266,6 +271,7 @@ namespace
         std::size_t peers_count{};
         std::size_t first{}, count{}, event_depth{};
         Receipt event_press;
+        bool event_stock_interact{};
     };
 
     struct ScopedInteraction
@@ -1360,9 +1366,12 @@ namespace
     }
 
     void record_resident_ignition(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
+    void intercept_resident_loose_pickup(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
 
-    void route_interaction(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters)
+    void route_interaction(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters,
+        Unreal::FFrame* frame = nullptr)
     {
+        intercept_resident_loose_pickup(iteration, actor, function, parameters, frame);
         record_resident_ignition(iteration, actor, function, parameters);
         intercept_critter_pickup(iteration, actor, function, parameters);
         intercept_stock_switch(iteration, actor, function, parameters);
@@ -1555,6 +1564,79 @@ namespace
         }
     }
 
+    Receipt* pending_loose_pickup(Unreal::UObject* component)
+    {
+        for (std::size_t offset = 0; offset < resident.count; ++offset)
+        {
+            auto& pending = resident.receipts[(resident.first + offset) % pending_limit];
+            if (pending.focus.Get() == component && !pending.desired_power && !pending.revive_peer.Get())
+                return &pending;
+        }
+        return nullptr;
+    }
+
+    bool record_loose_pickup(Unreal::UObject* component, Clock::time_point now)
+    {
+        prune_resident_presses(now);
+        if (auto* pending = pending_loose_pickup(component))
+        {
+            pending->placed_loose_pickup = true;
+            return true;
+        }
+        if (resident.count == pending_limit || resident_sequence == max_sequence) return false;
+        resident.receipts[(resident.first + resident.count) % pending_limit] = {
+            ++resident_sequence, now + receipt_lifetime, component, {}, {}, true};
+        ++resident.count;
+        return true;
+    }
+
+    bool resident_stock_interact_caller(Unreal::UObject* pawn, Unreal::FFrame* frame)
+    {
+        if (resident.event_depth) return resident.event_stock_interact;
+        // Direct Blueprint dispatch may stay entirely in the VM.
+        for (int depth = 0; frame && depth < 6; ++depth)
+        {
+            frame = frame->PreviousFrame();
+            if (!frame || frame->Object() != pawn) return false;
+            if (exact_dispatch(pawn, frame->Node(), resident.binding))
+                return action_source_matches(resident.binding, frame->Locals());
+        }
+        return false;
+    }
+
+    void intercept_resident_loose_pickup(Iteration& iteration, Unreal::UObject* actor,
+        Unreal::UFunction* function, const void* parameters, Unreal::FFrame* frame)
+    {
+        static const Unreal::FName interact{STR("SendInteractionToActor"), Unreal::FNAME_Add};
+        if (!function || function->GetFName() != interact || !parameters || !live(actor) ||
+            iteration.OriginalFunctionCallPrevented() || function != find<Unreal::UFunction>(item_interaction) ||
+            function->GetNumParms() != 2 || function->GetParmsSize() != 2 * sizeof(void*) ||
+            function->GetReturnProperty() || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
+            return;
+
+        namespace input_route = silverfish::native_interaction_input;
+        auto* pawn = resident.binding.pawn.Get();
+        if (!input_route::resident_loose_pickup_active(pawn) || !resident_stock_interact_caller(pawn, frame)) return;
+        auto* player = input<Unreal::FObjectProperty>(function, STR("Player"), 0);
+        auto* hit = input<Unreal::FObjectProperty>(function, STR("HitComponent"), sizeof(void*));
+        if (!player || player->GetPropertyClass().Get() != pawn->GetClassPrivate() || !hit ||
+            hit->GetPropertyClass().Get() != find<Unreal::UClass>(STR("/Script/Engine.SceneComponent")) ||
+            player->GetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(parameters)) != pawn) return;
+        auto* component = hit->GetObjectPropertyValue(hit->ContainerPtrToValuePtr<void>(parameters));
+        auto* holding = field<Unreal::FBoolProperty>(pawn, STR("Holding_Interact"));
+        if (!component || object_field(pawn, STR("InteractionTarget_Component")) != component ||
+            !holding || !holding->GetPropertyValueInContainer(pawn)) return;
+        auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
+        const auto source = silverfish::native_authored_pickup::resident_source(world, component);
+        if (!source || source->actor != actor || source->box != component)
+            return;
+
+        iteration.PreventOriginalFunctionCall();
+        if (!iteration.OriginalFunctionCallPrevented()) return;
+        (void)record_loose_pickup(component, Clock::now());
+        resident.event_press = {};
+    }
+
     silverfish::native_stock_power::Seat resident_power_seat(Unreal::UObject* pawn)
     {
         return {static_cast<Unreal::UWorld*>(resident.binding.world.Get()), resident.binding.driver.Get(),
@@ -1688,6 +1770,7 @@ namespace
         {
             if (resident.event_depth++ == 0)
             {
+                resident.event_stock_interact = valid_press(iteration, resident.binding, pawn, parameters, Clock::now());
                 resident.event_press = action_source_matches(resident.binding, parameters)
                     ? capture_resident_press(pawn) : Receipt{};
             }
@@ -1729,6 +1812,7 @@ namespace
         {
             if (resident.event_depth && --resident.event_depth == 0)
             {
+                resident.event_stock_interact = false;
                 record_resident(iteration, pawn, parameters, std::exchange(resident.event_press, {}));
             }
             return;
@@ -1760,7 +1844,7 @@ namespace
         {
             if (!event_depth) record(iteration, pawn, frame.Locals(), pressed_focus(pawn, scope.host));
         }
-        else route_interaction(iteration, pawn, frame.Node(), frame.Locals());
+        else route_interaction(iteration, pawn, frame.Node(), frame.Locals(), &frame);
     }
 
     int report(const Lua& lua, bool ok, std::string_view status)
@@ -3618,7 +3702,7 @@ namespace silverfish::native_interaction_input
     bool configure_resident_host_interaction(const session_observation::Snapshot& snapshot, std::string_view save_scope)
     {
         if (!available()) return false;
-        auto* save = snapshot.pawns.size() > 1 ? snapshot.pawns.front().save : nullptr;
+        auto* save = snapshot.pawns.empty() ? nullptr : snapshot.pawns.front().save;
         if (!native_host_resume::ordinary_active() || save_scope.empty() ||
             snapshot.server_connection || snapshot.map.empty() || !live(save) ||
             object_field(object_field(snapshot.world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != save ||
@@ -3644,7 +3728,27 @@ namespace silverfish::native_interaction_input
         prune_resident_presses(now);
         if (!resident.count) return {};
         const auto& press = resident.receipts[resident.first];
-        return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr};
+        return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
+            press.placed_loose_pickup};
+    }
+
+    bool resident_loose_pickup_active(Unreal::UObject* pawn)
+    {
+        if (!available() || !pawn || pawn != resident.binding.pawn.Get()) return false;
+        auto* world = Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get());
+        return world && Clock::now() < resident.binding.expires && live_scope(resident.binding) && standing(pawn) &&
+            resident_visit_matches() && !silverfish::native_resident_party_view::downed(world,
+                static_cast<Unreal::AActor*>(pawn)) &&
+            (resident.binding.host || silverfish::native_guest_item::inventory_bootstrap_ready(resident.save.Get()));
+    }
+
+    bool queue_resident_loose_pickup(Unreal::UObject* pawn, Unreal::UObject* component)
+    {
+        if (!resident_loose_pickup_active(pawn) || !component) return false;
+        const auto source = silverfish::native_authored_pickup::resident_source(
+            static_cast<Unreal::UWorld*>(resident.binding.world.Get()), component);
+        return source && source->box == component && interaction_in_reach(pawn, source->actor, component) &&
+            record_loose_pickup(component, Clock::now());
     }
 
     bool consume_resident_interaction(std::uint64_t sequence)

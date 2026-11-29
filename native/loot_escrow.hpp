@@ -53,6 +53,12 @@ namespace silverfish::loot_escrow
                                 RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
                                 RC::Unreal::UObject* crate, std::string_view guid);
 
+    // Stage the exact ordinary pickup row and settle it in memory. Retiring
+    // an already qualified actor must be reversible if it returns false.
+    using RetirePlacedSource = bool (*)(RC::Unreal::UWorld*, RC::Unreal::UObject*);
+    ClaimResult claim_placed_stock_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, RC::Unreal::UObject* actor,
+        RetirePlacedSource retire);
     bool convert_stock_item(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor, void* initialized_row);
     bool stock_stack_matches(RC::Unreal::UObject* pawn, RC::Unreal::FStructProperty* row,
                              const void* previous, const void* expected, int difference);

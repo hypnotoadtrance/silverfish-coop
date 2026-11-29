@@ -48,6 +48,7 @@
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -1199,6 +1200,141 @@ namespace
         return true;
     }
 
+    using ResidentSource = silverfish::native_authored_pickup::ResidentSource;
+    struct ResidentPreview
+    {
+        U::FWeakObjectPtr world;
+        Scope visibility;
+        Clock::time_point expires;
+    };
+    std::array<std::optional<ResidentPreview>, 16> resident_previews;
+
+    auto preview_for(U::UWorld* world, U::UObject* actor)
+    {
+        return std::ranges::find_if(resident_previews, [&](const auto& item) {
+            return item && item->world.Get() == world && item->visibility.actor.Get() == actor;
+        });
+    }
+
+    bool resident_placement(U::UWorld* world, U::UObject* item)
+    {
+        auto* base = find<U::UClass>(base_class);
+        if (!live(world) || !live(item) || !base || !item->IsA(base) ||
+            !boolean(item, STR("bActorIsBeingDestroyed"), false) ||
+            !boolean(item, STR("bNetLoadOnClient"), true) || !source_box(item) ||
+            item->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
+            static_cast<U::AActor*>(item)->GetWorld() != world ||
+            authored_path(item->GetPathName()) || generic_payload_fault(item, false) ||
+            silverfish::stock_cash::is_family(item->GetClassPrivate())) return false;
+        auto* mode = loose_respawn_mode(item);
+        auto* type = field<U::FByteProperty>(item, STR("ItemType"));
+        auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
+        if (!mode || mode->GetPropertyValueInContainer(item) != 0 || !type ||
+            (quest && !quest->GetPropertyValueInContainer(item).IsNone())) return false;
+        const auto category = type->GetPropertyValueInContainer(item);
+        // Stock categories 2–5 can take the auto-equip branch. This path
+        // handles the stock categories that always enter the backpack.
+        return category <= 1 || (category >= 6 && category <= 11);
+    }
+
+    bool resident_visible(U::UObject* item)
+    {
+        return boolean(item, STR("bHidden"), false) && static_cast<U::AActor*>(item)->GetActorEnableCollision();
+    }
+
+    bool resident_retired(U::UObject* item)
+    {
+        return boolean(item, STR("bHidden"), true) && !static_cast<U::AActor*>(item)->GetActorEnableCollision();
+    }
+
+    std::optional<ResidentSource> resident_binding(U::UWorld* world, U::UObject* item)
+    {
+        if (!resident_placement(world, item)) return {};
+        auto source = RC::to_utf8_string(item->GetPathName());
+        auto class_path = RC::to_utf8_string(item->GetClassPrivate()->GetPathName());
+        if (loose_actor_path(source, RC::to_utf8_string(world->GetPathName())).empty() ||
+            !silverfish::content_paths::item_class(std::string_view{class_path})) return {};
+        return ResidentSource{item, source_box(item), std::move(source), std::move(class_path)};
+    }
+
+    std::optional<ResidentSource> lookup_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
+    {
+        if (!ready() || !U::UnrealInitializer::ShouldUseHashTables() || !live(world) || source.contains('|') ||
+            !silverfish::content_paths::item_class(class_path)) return {};
+        const auto path = loose_actor_path(source, RC::to_utf8_string(world->GetPathName()));
+        if (path.empty()) return {};
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!live(level) || level->GetOuterPrivate() != world || level->GetName() != STR("PersistentLevel")) return {};
+
+        const auto leaf = RC::to_generic_string(path.substr(path.rfind('.') + 1));
+        const U::FName name{leaf.c_str(), U::FNAME_Find};
+        if (name.IsNone()) return {};
+        // The general object finder can scan the global object array on a miss.
+        auto* actor = U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, level, name);
+        auto binding = resident_binding(world, actor);
+        if (!binding || binding->source != source || binding->class_path != class_path) return {};
+        return binding;
+    }
+
+    bool restore_resident_visibility(ResidentPreview& saved)
+    {
+        auto* world = U::Cast<U::UWorld>(saved.world.Get());
+        auto* actor = U::Cast<U::AActor>(saved.visibility.actor.Get());
+        if (!resident_placement(world, actor) || source_box(actor) != saved.visibility.box.Get()) return false;
+        if (!restore_loose_location(saved.visibility, actor) || saved.visibility.actor.Get() != actor) return false;
+        actor->SetActorHiddenInGame(false);
+        if (saved.visibility.actor.Get() != actor) return false;
+        actor->SetActorEnableCollision(true);
+        if (saved.visibility.actor.Get() != actor || !resident_visible(actor)) return false;
+        if (saved.visibility.restore_simulation && !set_loose_simulation(saved.visibility, true)) return false;
+        saved.visibility.restore_simulation = false;
+        return true;
+    }
+
+    bool hide_resident_actor(U::UWorld* world, U::UObject* item, ResidentPreview& saved)
+    {
+        if (!resident_placement(world, item) || !resident_visible(item)) return false;
+        auto* actor = static_cast<U::AActor*>(item);
+        saved.world = world;
+        saved.visibility.actor = actor;
+        saved.visibility.box = source_box(item);
+        if (carryable_placed_item(item))
+        {
+            const auto simulation = loose_simulating(saved.visibility);
+            if (!simulation || saved.visibility.actor.Get() != actor) return false;
+            if (*simulation)
+            {
+                saved.visibility.hidden_at = actor->K2_GetActorLocation();
+                saved.visibility.restore_simulation = true;
+                if (!set_loose_simulation(saved.visibility, false))
+                {
+                    (void)restore_resident_visibility(saved);
+                    return false;
+                }
+            }
+        }
+        if (saved.visibility.actor.Get() != actor) return false;
+        actor->SetActorHiddenInGame(true);
+        if (saved.visibility.actor.Get() != actor) return false;
+        actor->SetActorEnableCollision(false);
+        if (saved.visibility.actor.Get() == actor && resident_retired(actor)) return true;
+        (void)restore_resident_visibility(saved);
+        return false;
+    }
+
+    bool retire_resident_actor(U::UWorld* world, U::UObject* item)
+    {
+        if (!resident_placement(world, item)) return false;
+        auto pending = preview_for(world, item);
+        if (!resident_retired(item))
+        {
+            ResidentPreview current;
+            if (!hide_resident_actor(world, item, current)) return false;
+        }
+        if (pending != resident_previews.end()) pending->reset();
+        return true;
+    }
+
     void clear(Scope& scope)
     {
         auto* actor = static_cast<U::AActor*>(scope.actor.Get());
@@ -1397,6 +1533,14 @@ namespace
         if (name != interact_name && name != put_name && name != pickup_name && name != add_name) return;
         if (name == interact_name)
         {
+            if (function == interaction(false) && args)
+            {
+                auto* pawn = read(field<U::FObjectProperty>(function, STR("Player")), args);
+                auto* hit = read(field<U::FObjectProperty>(function, STR("HitComponent")), args);
+                if (silverfish::native_interaction_input::resident_loose_pickup_active(pawn) && exact(pawn, pawn_path) &&
+                    source_box(context) == hit && resident_placement(static_cast<U::AActor*>(pawn)->GetWorld(), context))
+                    return;
+            }
             if (auto* pawn = cabinet_client_pawn(context, function, args))
             {
                 call.PreventOriginalFunctionCall();
@@ -1751,6 +1895,18 @@ namespace
         const auto selected = nearby_selection(screen, rows, rows.read_guid(key->ContainerPtrToValuePtr<void>(args)));
         const bool projected = silverfish::native_guest_drop_projection::owns_actor(selected.actor);
         auto* pawn = nearby_viewer(screen);
+        if (!projected && selected.matching_row && exact(pawn, pawn_path) &&
+            silverfish::native_interaction_input::resident_loose_pickup_active(pawn))
+        {
+            auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
+            if (const auto binding = silverfish::native_authored_pickup::resident_source(world, source_box(selected.actor));
+                binding && in_range(pawn, binding->actor) &&
+                silverfish::native_interaction_input::queue_resident_loose_pickup(pawn, binding->box))
+            {
+                call.PreventOriginalFunctionCall();
+                return;
+            }
+        }
         auto* scope = !projected && pawn ? loose_floor_scope(selected.actor, pawn) : nullptr;
         if (!projected && !scope) return;
         call.PreventOriginalFunctionCall();
@@ -3522,6 +3678,84 @@ namespace
 
 namespace silverfish::native_authored_pickup
 {
+    std::optional<ResidentSource> resident_source(U::UWorld* world, U::UObject* focus)
+    {
+        if (!ready() || !exact(focus, STR("/Script/Engine.BoxComponent"))) return {};
+        auto source = resident_binding(world, focus->GetOuterPrivate());
+        if (!source || focus != source->box || (!resident_visible(source->actor) &&
+            preview_for(world, source->actor) == resident_previews.end())) return {};
+        return source;
+    }
+
+    std::optional<ResidentSource> resident_nearby_source(U::UWorld* world, U::UObject* screen, U::UObject* pawn,
+        const std::array<std::uint32_t, 4>& guid)
+    {
+        if (!ready() || !exact(screen, inventory_screen) || !exact(pawn, pawn_path) ||
+            nearby_viewer(screen) != pawn || static_cast<U::AActor*>(pawn)->GetWorld() != world) return {};
+        RowSchema rows;
+        if (!rows.bind()) return {};
+        const auto selected = nearby_selection(screen, rows, guid);
+        if (!selected.matching_row) return {};
+        auto source = resident_source(world, source_box(selected.actor));
+        return source && in_range(pawn, source->actor) ? std::move(source) : std::nullopt;
+    }
+
+    loot_escrow::ClaimResult claim_resident(U::UWorld* world, U::UObject* pawn, U::UObject* save,
+        U::UObject* canonical, std::string_view source, std::string_view class_path)
+    {
+        const auto binding = lookup_resident(world, source, class_path);
+        if (!binding || !exact(pawn, pawn_path) || static_cast<U::AActor*>(pawn)->GetWorld() != world ||
+            role(binding->actor) != 3)
+            return {false, "native_placed_pickup_source_unavailable"};
+        if (!resident_visible(binding->actor) && preview_for(world, binding->actor) == resident_previews.end())
+            return {false, "native_placed_pickup_already_claimed"};
+        return loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, binding->actor, retire_resident_actor);
+    }
+
+    bool preview_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
+    {
+        const auto binding = lookup_resident(world, source, class_path);
+        if (!binding) return false;
+        if (const auto existing = preview_for(world, binding->actor); existing != resident_previews.end())
+            return resident_retired(binding->actor);
+        auto free = std::ranges::find_if(resident_previews, [](const auto& entry) { return !entry; });
+        if (free == resident_previews.end()) return false;
+        ResidentPreview saved;
+        if (!hide_resident_actor(world, binding->actor, saved)) return false;
+        saved.expires = Clock::now() + std::chrono::seconds{4};
+        free->emplace(std::move(saved));
+        return true;
+    }
+
+    bool restore_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
+    {
+        const auto binding = lookup_resident(world, source, class_path);
+        if (!binding) return false;
+        const auto pending = preview_for(world, binding->actor);
+        if (pending == resident_previews.end()) return false;
+        if (!restore_resident_visibility(**pending)) return false;
+        pending->reset();
+        return true;
+    }
+
+    bool retire_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
+    {
+        const auto binding = lookup_resident(world, source, class_path);
+        return binding && retire_resident_actor(world, binding->actor);
+    }
+
+    void maintain_resident_previews(U::UWorld* current)
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        const auto now = Clock::now();
+        for (auto& item : resident_previews)
+        {
+            if (!item || (item->world.Get() == current && now < item->expires)) continue;
+            if (item->visibility.actor.Get()) (void)restore_resident_visibility(*item);
+            item.reset();
+        }
+    }
+
     bool queue_nearby_pickup(U::UObject* screen, U::UObject* pawn, const Guid& guid)
     {
         if (!ready() || !live(screen) ||
@@ -3656,6 +3890,8 @@ namespace silverfish::native_authored_pickup
 
     void clear_scope()
     {
-        if (U::IsInGameThreadRaw()) clear();
+        if (!U::IsInGameThreadRaw()) return;
+        maintain_resident_previews(nullptr);
+        clear();
     }
 }

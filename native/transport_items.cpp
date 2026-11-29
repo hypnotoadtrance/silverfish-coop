@@ -1,5 +1,6 @@
 #include "transport_items.hpp"
 #include "authored_pickup.hpp"
+#include "interaction_input.hpp"
 #include "drop_item_class.hpp"
 #include "guest_drop_maps.hpp"
 #include "guest_consumable.hpp"
@@ -1965,17 +1966,23 @@ namespace
         receipt = {receipt.count + 1, role, item.name, entry, reason};
     }
 
-    Unreal::UObject* selected_floor_card(Unreal::UObject* manager, bool context_menu)
+    Unreal::UObject* selected_floor_card(Unreal::UObject* manager, bool context_menu,
+        Unreal::UObject* controller, Unreal::UObject* pawn)
     {
         auto* screen = object_field(manager, STR("ParentScreen"));
         auto* floor = object_field(screen, STR("FloorPanel"));
         auto* menu = context_menu ? object_field(manager, STR("ItemContextMenu")) : nullptr;
-        if (context_menu && (!exact_class(menu, context_menu_path) || !same_widget_player(menu) ||
+        if (context_menu && (!exact_class(menu, context_menu_path) || !same_widget_player(menu, controller, pawn) ||
                              object_field(menu, STR("ItemManager")) != manager)) return nullptr;
         auto* card = context_menu ? object_field(menu, STR("Item Card")) : object_field(manager, STR("HoveredCard"));
         return exact_class(card, card_path) && object_field(card, STR("InventoryWidget")) == floor &&
-               same_widget_player(card) && object_field(card, STR("ItemManager")) == manager &&
+               same_widget_player(card, controller, pawn) && object_field(card, STR("ItemManager")) == manager &&
                array_has_widget(floor, STR("Cards"), card, false) ? card : nullptr;
+    }
+
+    Unreal::UObject* selected_floor_card(Unreal::UObject* manager, bool context_menu)
+    {
+        return selected_floor_card(manager, context_menu, scope.controller.Get(), scope.pawn.Get());
     }
 
     struct StashCard
@@ -2178,6 +2185,93 @@ namespace
         if (holding->GetPropertyValueInContainer(manager)) return true;
         clear_stash_cursor(manager);
         return false;
+    }
+
+    struct ResidentLooseCursor
+    {
+        Unreal::FWeakObjectPtr manager, screen, pawn, box;
+        Guid guid{};
+        bool held{};
+    };
+
+    thread_local ResidentLooseCursor resident_loose_cursor;
+
+    void intercept_resident_nearby(Iteration& iteration, Unreal::UObject* manager, Unreal::UFunction* function,
+        const void* parameters)
+    {
+        if (!entries || !function || iteration.OriginalFunctionCallPrevented()) return;
+        const auto name = function->GetFName();
+        const bool context = name == entries->action_pickup || name == entries->action_quick_move;
+        const bool quick = name == entries->quick_move;
+        const bool begin = name == entries->begin_take;
+        const bool finish = name == entries->finish_take;
+        const bool insert = name == entries->insert_item;
+        const bool cancel = name == entries->return_item || name == entries->use_held || name == entries->confirm_use;
+        if ((!context && !quick && !begin && !finish && !insert && !cancel) || !exact_class(manager, manager_path) ||
+            function->GetOuterPrivate() != manager->GetClassPrivate() || function->GetNumParms() != (insert ? 2 : 0) ||
+            function->GetReturnProperty() || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+
+        namespace input = silverfish::native_interaction_input;
+        namespace pickup = silverfish::native_authored_pickup;
+        auto* screen = object_field(manager, STR("ParentScreen"));
+        auto* pawn = object_field(screen, STR("PlayerFP"));
+        auto* controller = object_field(pawn, STR("Controller"));
+        if (!input::resident_loose_pickup_active(pawn) || !exact_class(screen, inventory_screen_path) ||
+            object_field(screen, STR("ItemManager")) != manager ||
+            !array_has_widget(controller, STR("MenuStack"), screen, true) || !same_widget_player(manager, controller, pawn)) return;
+
+        auto& cursor = resident_loose_cursor;
+        const bool owns_cursor = cursor.manager.Get() == manager && cursor.screen.Get() == screen &&
+            cursor.pawn.Get() == pawn && cursor.guid != Guid{};
+        if (insert || cancel)
+        {
+            if (!owns_cursor) return;
+            const auto selected = std::exchange(cursor, {});
+            if (!selected.held) return;
+            iteration.PreventOriginalFunctionCall();
+            if (!iteration.OriginalFunctionCallPrevented()) return;
+
+            auto* panel = object_field(screen, STR("BackpackPanel"));
+            auto* target = insert ? field<Unreal::FObjectProperty>(function, STR("InventoryWidget")) : nullptr;
+            const auto held = inventory_item(manager, STR("HeldItem"));
+            const GuidFields keys(held.structure);
+            if (insert && parameters && exact_backpack_panel(panel, manager) && object_value(target, parameters) == panel &&
+                held.value && keys.valid() && keys.read(held.value) == selected.guid)
+                input::queue_resident_loose_pickup(pawn, selected.box.Get());
+            clear_stash_cursor(manager);
+            return;
+        }
+
+        auto* card = selected_floor_card(manager, context, controller, pawn);
+        const auto item = card_item(card);
+        const GuidFields keys(item.structure);
+        const auto guid = item.value && keys.valid() ? keys.read(item.value) : Guid{};
+        auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
+        const auto source = guid != Guid{} ? pickup::resident_nearby_source(world, screen, pawn, guid) : std::nullopt;
+        if (begin)
+        {
+            if (!owns_cursor || !cursor.held)
+                cursor = source ? ResidentLooseCursor{manager, screen, pawn, source->box, guid} : ResidentLooseCursor{};
+            return; // Let the stock drag timer run.
+        }
+        if (finish)
+        {
+            if (!owns_cursor || cursor.held) return;
+            iteration.PreventOriginalFunctionCall();
+            if (!iteration.OriginalFunctionCallPrevented()) return;
+            if (source && source->box == cursor.box.Get() && guid == cursor.guid)
+                cursor.held = start_stock_cursor(manager, item);
+            if (!cursor.held) cursor = {};
+            return;
+        }
+        if (!source) return;
+        iteration.PreventOriginalFunctionCall();
+        if (!iteration.OriginalFunctionCallPrevented()) return;
+        if (input::queue_resident_loose_pickup(pawn, source->box) && context)
+        {
+            if (auto* close = stock_no_args(manager, Unreal::FName(STR("CloseContextMenu"))))
+                manager->ProcessEvent(close, nullptr);
+        }
     }
 
     void start_stash_cursor(Unreal::UObject* manager, const StashCard& selected)
@@ -5334,6 +5428,7 @@ void silverfish::native_transport::install_hooks()
         [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, void* parameters) {
             if (Unreal::IsInGameThreadRaw())
             {
+                intercept_resident_nearby(iteration, context, function, parameters);
                 intercept(iteration, context, function, parameters);
                 resident_use_pre(iteration, context, function, StockCall::event, parameters);
             }
@@ -5341,6 +5436,7 @@ void silverfish::native_transport::install_hooks()
     const auto before_stock_use = []<StockCall call>(Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
         if (!Unreal::IsInGameThreadRaw()) return;
         auto* function = frame.Node();
+        intercept_resident_nearby(iteration, context, function, frame.Locals());
         intercept(iteration, context, function, frame.Locals());
         resident_use_pre(iteration, context, function, call, frame.Locals(), &frame);
     };
@@ -5392,6 +5488,7 @@ void silverfish::native_transport::clear_scope()
     if (Unreal::IsInGameThreadRaw())
     {
         scope = {};
+        resident_loose_cursor = {};
         transport_request.reset();
         matrix_inputs = {};
         clear_host_drop();

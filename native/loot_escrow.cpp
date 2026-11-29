@@ -1305,6 +1305,117 @@ namespace silverfish::loot_escrow
         }
     }
 
+    ClaimResult claim_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn,
+        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, RetirePlacedSource retire)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(pawn) || !live(save) ||
+            !live(canonical) || !live(actor) || !retire)
+            return {false, "native_placed_pickup_owner_unavailable"};
+        const Unreal::FWeakObjectPtr saved_world{world}, saved_pawn{pawn}, saved_save{save},
+            saved_canonical{canonical}, saved_actor{actor};
+        const auto current_owner = [&](Owner& owner) {
+            return saved_world.Get() == world && saved_pawn.Get() == pawn && saved_save.Get() == save &&
+                saved_canonical.Get() == canonical &&
+                shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
+                    reinterpret_cast<Address>(save), reinterpret_cast<Address>(canonical), owner);
+        };
+        Owner owner;
+        if (!current_owner(owner)) return {false, "native_placed_pickup_owner_unavailable"};
+        Unreal::UObject* instance{};
+        Unreal::UFunction* refresh{};
+        if (save == canonical)
+        {
+            instance = canonical_game_instance(owner);
+            refresh = find<Unreal::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
+            if (!instance || !refresh || refresh->GetOuterPrivate() != instance->GetClassPrivate() ||
+                instance->GetFunctionByNameInChain(Unreal::FName{STR("Calc_CarryWeight")}) != refresh ||
+                refresh->GetNumParms() || refresh->GetParmsSize() || refresh->GetReturnProperty() ||
+                refresh->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
+                return {false, "native_placed_pickup_carry_schema"};
+        }
+        Inventory inventory;
+        if (!inventory.bind()) return {false, "native_placed_pickup_inventory_schema"};
+        std::array<Unreal::UObject*, max_party> protected_saves{};
+        if (!other_saves(owner, inventory, protected_saves)) return {false, "native_placed_pickup_owner_conflict"};
+
+        auto* backpack = inventory.backpack;
+        auto* target = backpack->ContainerPtrToValuePtr<void>(save);
+        auto before = copy_value(backpack, target);
+        if (!before) return {false, "native_placed_pickup_snapshot_unavailable"};
+        auto item = convert(inventory, pawn, actor);
+        if (!item || saved_actor.Get() != actor || !current_owner(owner) || !backpack->Identical(before.get(), target))
+            return {false, "native_placed_pickup_payload_unverified"};
+        const auto guid = inventory.identity(item.get());
+        auto* type = Unreal::Cast<Unreal::UClass>(inventory.klass(item.get()));
+        if (!type || guid == Guid{} || silverfish::stock_cash::is_family(type))
+            return {false, "native_placed_pickup_payload_unverified"};
+        const auto exclusive = [&](const Guid& id, const void* expected) {
+            Match local;
+            if (!inspect_owner(inventory, save, id, local) ||
+                (expected ? local.count != 1 || local.row != expected : local.count != 0)) return false;
+            for (auto* other : protected_saves)
+            {
+                if (!other) break;
+                Match remote;
+                if (!inspect_owner(inventory, other, id, remote) || remote.count) return false;
+            }
+            return true;
+        };
+        if (!exclusive(guid, nullptr)) return {false, "native_placed_pickup_guid_conflict"};
+
+        Unreal::FScriptArrayHelper live_rows(backpack, target);
+        auto* source_stacks = field<Unreal::FBoolProperty>(actor, STR("Stacks"));
+        if (!source_stacks) return {false, "native_placed_pickup_stack_schema"};
+        const bool can_stack = source_stacks->GetPropertyValueInContainer(actor);
+        auto stack = can_stack ? propose_stack(inventory, type, item.get(), live_rows) : StackPickup{};
+        if (stack.row)
+        {
+            const auto* current = live_rows.GetRawPtr(stack.index);
+            if (!exclusive(stack.guid, current)) return {false, "native_placed_pickup_stack_guid_conflict"};
+            if (!stock_stack_matches(pawn, inventory.row, current, stack.row.get(), stack.units)) stack = {};
+            if (saved_actor.Get() != actor || !current_owner(owner) || !backpack->Identical(before.get(), target))
+                return {false, "native_placed_pickup_stack_unverified"};
+        }
+
+        if (can_stack && !stack.row)
+        {
+            Unreal::FScriptArrayHelper loadout(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(save));
+            for (int index = 0; index < loadout.Num(); ++index)
+                if (inventory.klass(loadout.GetRawPtr(index)) == type)
+                    return {false, "native_placed_pickup_stock_loadout_stack_unavailable"};
+        }
+
+        auto proposed = copy_value(backpack, before.get());
+        if (!proposed) return {false, "native_placed_pickup_snapshot_unavailable"};
+        Unreal::FScriptArrayHelper staged(backpack, proposed.get());
+        if (!stack.row && staged.Num() >= max_inventory) return {false, "native_placed_pickup_backpack_full"};
+        const auto index = stack.row ? stack.index : staged.AddValue();
+        const auto* expected = stack.row ? stack.row.get() : item.get();
+        inventory.row->CopyCompleteValue(staged.GetRawPtr(index), expected);
+        if (!inventory.identical(staged.GetRawPtr(index), expected)) return {false, "native_placed_pickup_row_unverified"};
+        ClaimResult receipt{true, stack.row ? "merged" : "claimed", stack.units, stack.before, stack.before + stack.units,
+                            print_guid(stack.row ? stack.guid : guid)};
+        if (!export_row(inventory, save, expected, receipt.inventory.emplace()) ||
+            receipt.inventory->guid != receipt.inventory_guid)
+            return {false, "native_placed_pickup_export_unverified"};
+
+        const auto rollback = [&]() -> ClaimResult {
+            if (saved_save.Get() == save && backpack->Identical(proposed.get(), target))
+                backpack->CopyCompleteValue(target, before.get());
+            return saved_save.Get() == save && backpack->Identical(before.get(), target)
+                ? ClaimResult{false, "native_placed_pickup_not_committed"}
+                : ClaimResult{false, "mutation_unverified_native_placed_pickup"};
+        };
+        backpack->CopyCompleteValue(target, proposed.get());
+        if (!backpack->Identical(proposed.get(), target) || !current_owner(owner) || saved_actor.Get() != actor ||
+            !retire(world, actor)) return rollback();
+        if (refresh && current_owner(owner) && canonical_game_instance(owner) == instance)
+            instance->ProcessEvent(refresh, nullptr);
+        if (!current_owner(owner) || !backpack->Identical(proposed.get(), target))
+            return {false, "mutation_unverified_native_placed_pickup"};
+        return receipt;
+    }
+
     template <typename Receive>
     static bool with_stock_stack(Unreal::UObject* pawn, Unreal::FStructProperty* row,
                                  const void* previous, int difference, Receive receive)
