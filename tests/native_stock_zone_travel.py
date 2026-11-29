@@ -37,6 +37,7 @@ STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
 STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
 STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
 STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
+STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
@@ -1267,6 +1268,49 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     await message(shared / "a-stock-simmi-proof.json", match, timeout=14)
 
 
+async def await_npc_fixture(fixture, action, key, *waiting):
+    timeout = 15 if action in (75, 76) else 10
+    async with asyncio.timeout(timeout):
+        while (row := (await fixture.action(action, key)).decode("utf-8")) in waiting:
+            await asyncio.sleep(.12)
+        return row
+
+
+async def prove_guest_npc_identity(shared, fixture, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    ready = await message(shared / "b-stock-npc-identity-ready.json", match, timeout=18)
+    key = ready["key"]
+    observed = await await_npc_fixture(fixture, 76, key, "stock_npc_identity_waiting_replica")
+    tag, shared_key, item_class, replica = observed.split("\t")
+    assert (tag, shared_key, item_class) == ("stock-npc-identity-observed", key, ready["npc_class"]), observed
+    runtime.write_json(shared / "a-stock-npc-identity-observed.json", {**identity, "key": key, "actor": replica})
+    await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
+    retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
+    assert retired == f"stock-npc-identity-retired\t{key}", retired
+    runtime.write_json(shared / "a-stock-npc-identity-proof.json", {
+        **identity, "verified": True, "key": key, "class": item_class, "local_actor": replica,
+    })
+
+
+async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row)
+    baseline = checkpoint(engine)["revision"]
+    result = await await_npc_fixture(fixture, 75, "", "stock_npc_identity_waiting_roster",
+                                    "stock_npc_identity_waiting_marker")
+    tag, key, item_class, actor = result.split("\t")
+    assert tag == "stock-npc-identity-ready" and re.fullmatch(r"[A-F0-9]{32}", key), result
+    ready = {**identity, "key": key, "npc_class": item_class, "actor": actor}
+    runtime.write_json(shared / "b-stock-npc-identity-ready.json", ready)
+    replica = await message(shared / "a-stock-npc-identity-observed.json", match, timeout=18)
+    assert replica["key"] == key, replica
+    retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
+    assert retired == f"stock-npc-identity-retired\t{key}", retired
+    runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
+    await message(shared / "a-stock-npc-identity-proof.json", match, timeout=14)
+    assert baseline == checkpoint(engine)["revision"]
+    runtime.write_json(shared / "b-stock-npc-identity-proof.json", {**ready, "verified": True, "checkpoint_unchanged": True})
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -1315,6 +1359,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="board", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_simmi(shared, fixture, client, identity),
                            name="simmi", area=OBSERVATORY)
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity),
+                           name="npc-identity", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
 
@@ -1433,6 +1482,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                                                 checkpoint, engine), name="board", area=OBSERVATORY)
         await run_optional(shared, guest, "b", prove_host_simmi(shared, fixture, host, guest, character, pawn,
                                                                 checkpoint, engine), name="simmi", area=OBSERVATORY)
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_npc_identity(shared, fixture, guest, checkpoint, engine),
+                           name="npc-identity", area=OBSERVATORY)
     old_driver = None
     legs = []
 
