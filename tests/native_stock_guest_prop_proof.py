@@ -13,6 +13,7 @@ STOCK_GUEST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF"
 ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
 FULL_ACTOR = f"Prop_TypeWriter_C {ACTOR}"
 ATTEMPTS = 3
+RELEASE_REQUEST = "b-stock-guest-prop-release-request"
 
 
 def _matches(identity, row):
@@ -25,6 +26,21 @@ def _write(shared, name, identity, **fields):
 
 async def _read(shared, name, identity, *, timeout=9):
     return await message(shared / f"{name}.json", lambda row: _matches(identity, row), timeout=timeout)
+
+
+async def _read_host_grip(shared, name, identity):
+    observed = asyncio.create_task(_read(shared, name, identity))
+    release = asyncio.create_task(_read(shared, RELEASE_REQUEST, identity))
+    try:
+        done, _ = await asyncio.wait((observed, release), return_when=asyncio.FIRST_COMPLETED)
+        if release in done and release.exception() is None:
+            request = release.result()
+            raise AssertionError(f"The host requested stock typewriter release: {request['reason']}")
+        return await observed
+    finally:
+        for task in (observed, release):
+            task.cancel()
+        await asyncio.gather(observed, release, return_exceptions=True)
 
 
 async def _fixture(fixture, action, pawn="local"):
@@ -48,6 +64,16 @@ async def stage_stock_guest_prop(fixture, pawn):
 
 async def restore_stock_guest_prop(fixture, pawn):
     return await _fixture(fixture, 100, pawn)
+
+
+async def _restore_after_release(fixture, pawn):
+    try:
+        async with asyncio.timeout(10):
+            while (restored := await restore_stock_guest_prop(fixture, pawn)) == "stock_guest_prop_fixture_stage_body_busy":
+                await asyncio.sleep(.10)
+            return restored
+    except TimeoutError as error:
+        raise AssertionError("The authoritative stock typewriter grip did not clear before restoration") from error
 
 
 async def await_stock_guest_prop_approach(client, position):
@@ -99,17 +125,17 @@ def _body_converged(local, remote, *, distance=65):
     return math.dist(local["position"], remote["position"]) <= distance
 
 
-async def _settle(fixture, pawn, accept):
+async def _observe_stable(fixture, pawn, accept, label):
     previous = None
 
     def stable(current):
         nonlocal previous
-        matches = _free(current) and math.hypot(*current["velocity"]) < 12 and accept(current)
+        matches = math.hypot(*current["velocity"]) < 12 and accept(current)
         settled = matches and previous is not None and _body_converged(previous, current, distance=4)
         previous = current if matches else None
         return settled
 
-    return await _observe(fixture, pawn, stable, "settled release")
+    return await _observe(fixture, pawn, stable, label)
 
 
 def _stock_target(client, serial=None, moved_from=None):
@@ -141,17 +167,19 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
         grip = await wait_for(lambda: _stock_target(client), "the guest's scoped typewriter target", timeout=7)
         held = await _observe(fixture, "local", _held, "guest stock grip")
         _write(shared, "a-stock-guest-prop-held", identity, pose=held, grip=grip)
-        await _read(shared, "b-stock-guest-prop-held", identity)
-        await _observe(fixture, "local", lambda pose: _held(pose) and pose["role"] == 1, "guest replica stock grip")
+        await _read_host_grip(shared, "b-stock-guest-prop-held", identity)
+        before_turn = await _observe_stable(fixture, "local", lambda pose: _held(pose) and pose["role"] == 1,
+                                            "stable guest replica stock grip")
 
         assert await _fixture(fixture, 99) == f"stock-guest-prop-turned\t{ACTOR}"
         turned_target = await wait_for(lambda: _stock_target(client, grip["grab"], grip["pose"][:3]),
                                        "the same stock typewriter grip after camera motion", timeout=7)
-        turned = await _observe(fixture, "local",
-                                lambda pose: _held(pose) and math.dist(pose["position"], held["position"]) > 20,
-                                "guest held movement")
-        _write(shared, "a-stock-guest-prop-turned", identity, pose=turned, grip=turned_target)
-        await _read(shared, "b-stock-guest-prop-turned", identity)
+        turned = await _observe_stable(fixture, "local",
+                                       lambda pose: _held(pose) and pose["role"] == 1
+                                       and math.dist(pose["position"], before_turn["position"]) > 20,
+                                       "guest held position after camera motion")
+        _write(shared, "a-stock-guest-prop-turned", identity, pose=turned, grip=turned_target, before_turn=before_turn)
+        await _read_host_grip(shared, "b-stock-guest-prop-turned", identity)
     except BaseException as error:
         failure = error
         raise
@@ -170,8 +198,9 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
 
     await wait_for(lambda: _stock_target(client, grip["grab"]) is None,
                    "retirement of the released typewriter grip", timeout=5)
-    dropped = await _settle(fixture, "local", lambda pose: pose["role"] == 1
-                            and math.dist(pose["position"], origin["position"]) > 15)
+    dropped = await _observe_stable(fixture, "local", lambda pose: _free(pose) and pose["role"] == 1
+                                    and math.dist(pose["position"], origin["position"]) > 15,
+                                    "settled guest release")
     _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped)
     remote = await _read(shared, "b-stock-guest-prop-proof", identity)
     assert remote["verified"] is True and _body_converged(dropped, remote["dropped"], distance=35), remote
@@ -211,31 +240,38 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         serial = local["grip"]["grab"]
         grab = await wait_for(lambda: edge("grab", exact_serial=serial),
                               "the host to accept this guest's typewriter grab", timeout=7)
-        held = await _observe(fixture, pawn,
-                              lambda pose: _held(pose) and pose["replicated"] and pose["movement"]
-                              and pose["role"] == 3 and _body_converged(pose, local["pose"]), "host stock grip")
+        held = await _observe_stable(fixture, pawn,
+                                     lambda pose: _held(pose) and pose["replicated"] and pose["movement"]
+                                     and pose["role"] == 3 and _body_converged(pose, local["pose"]),
+                                     "stable host stock grip")
         _write(shared, "b-stock-guest-prop-held", identity, pose=held, lease=grab["lease"], serial=serial)
 
         local = await _read(shared, "a-stock-guest-prop-turned", identity)
         assert local["grip"]["grab"] == serial, local
-        turned = await _observe(fixture, pawn,
-                                lambda pose: _held(pose) and pose["role"] == 3
-                                and math.dist(pose["position"], held["position"]) > 20
-                                and _body_converged(pose, local["pose"]), "host observed guest held motion")
+        turned = await _observe_stable(fixture, pawn,
+                                       lambda pose: _held(pose) and pose["role"] == 3
+                                       and math.dist(pose["position"], held["position"]) > 20
+                                       and _body_converged(pose, local["pose"]),
+                                       "host held position after guest camera motion")
         _write(shared, "b-stock-guest-prop-turned", identity, pose=turned)
         release = await wait_for(lambda: edge("drop", after=serial, lease=grab["lease"]),
                                  "the host to accept this guest's typewriter release", timeout=9)
         assert release.get("release_pose_applied") is True, release
         local_drop = await _read(shared, "a-stock-guest-prop-dropped", identity)
-        dropped = await _settle(fixture, pawn, lambda pose: pose["role"] == 3
-                                and math.dist(pose["position"], origin["position"]) > 15
-                                and _body_converged(pose, local_drop["pose"], distance=35))
+        dropped = await _observe_stable(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3
+                                        and math.dist(pose["position"], origin["position"]) > 15
+                                        and _body_converged(pose, local_drop["pose"], distance=35),
+                                        "settled host release")
     except BaseException as error:
         failure = error
+        try:
+            _write(shared, RELEASE_REQUEST, identity, reason=str(error)[:300] or type(error).__name__)
+        except (OSError, TypeError, ValueError) as notice:
+            failure.add_note(f"Guest typewriter release notice failed with {notice!r}")
         raise
     finally:
         try:
-            restored = await restore_stock_guest_prop(fixture, pawn)
+            restored = await _restore_after_release(fixture, pawn)
             if failure is None:
                 assert restored == "stock-guest-prop-stage-restored\trestored", restored
             elif restored not in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"):
