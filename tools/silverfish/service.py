@@ -4628,8 +4628,7 @@ class Host:
         self._zone_roster = signature
         self.next_zone_heartbeat = now + 0.6
 
-    async def service_native_zones(self, bridge: Bridge, transport, now: float) -> None:
-        self.refresh_native_zone_heartbeat(bridge, now)
+    async def service_native_rest_requests(self, bridge: Bridge) -> None:
         rests = (bridge.resident_rest_requests() if self.resident_native_host else
                  ((*entry, None) for entry in bridge.native_rest_requests()))
         for operation_id, source, pawn, bed, hours, insomnia, sequence in rests:
@@ -4643,6 +4642,12 @@ class Host:
                 self.control.event("native_rest_input_denied", operation_id=operation_id, reason=str(error))
                 if self.stopping:
                     return
+
+    async def service_native_zones(self, bridge: Bridge, transport, now: float) -> None:
+        self.refresh_native_zone_heartbeat(bridge, now)
+        await self.service_native_rest_requests(bridge)
+        if self.stopping:
+            return
         await self.service_authored_zone_requests(bridge, transport)
         if self.matrix_supported:
             for request in bridge.native_matrix_requests():
@@ -4818,6 +4823,9 @@ class Host:
                 if self.guest_inventory_snapshots.transfers:
                     self.guest_inventory_snapshots.expire()
                 await self.resident_quest_rewards.settle(self, bridge)
+            if not self.stopping:
+                await self.service_native_rest_requests(bridge)
+            if not self.stopping:
                 await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)

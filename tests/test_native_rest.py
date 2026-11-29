@@ -1,8 +1,10 @@
+from functools import partial
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_rest, party
+from tools.silverfish.service import Host
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.travel import OBSERVATORY
 
@@ -34,6 +36,40 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.assertEqual(retry.args[-3:], ("9", "2", "0"))
         self.host.checkpoint_native.assert_awaited_once()
         self.assertFalse(self.host.native_checkpoint_unsafe)
+
+    async def test_resident_host_loop_consumes_stock_rest_before_travel(self):
+        host = self.host
+        host.wire_board_enabled = False
+        host.observe = AsyncMock()
+        host.stock_doors = SimpleNamespace(settle=Mock())
+        host.sync_native_health_limits = Mock()
+        host.remember_resident_guest_states = Mock()
+        host.guest_inventory_snapshots = SimpleNamespace(transfers={})
+        host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock())
+        host.service_native_rest_requests = partial(Host.service_native_rest_requests, host)
+        host.service_guest_native_batch = AsyncMock()
+        host.service_requests = AsyncMock()
+        host.publish_host_status = Mock()
+        host.native_request_ready = object()
+
+        async def travel(_bridge, _transport):
+            perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False, sequence=9)
+
+        async def stop(*_args, **_kwargs):
+            host.stopping = True
+
+        host.service_authored_zone_requests = travel
+        bridge = SimpleNamespace(
+            process=Mock(poll=Mock(return_value=None)), stock_door_confirmations=Mock(return_value=[]),
+            resident_rest_requests=Mock(return_value=[
+                (self.operation, OBSERVATORY, "another pawn", self.proof["actor"], 2, False, 8),
+                (self.operation, OBSERVATORY, self.proof["pawn"], self.proof["actor"], 2, False, 9),
+            ]),
+            wait_for_interaction=AsyncMock(side_effect=stop),
+        )
+        with patch.object(native_rest, "perform", new_callable=AsyncMock) as perform:
+            await Host.run_resident_host(host, bridge, object())
+        bridge.resident_rest_requests.assert_called_once_with()
 
     async def test_unsubmitted_rest_clears_save_guard_and_leaves_session_running(self):
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[
