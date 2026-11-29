@@ -1,4 +1,5 @@
 // Included after the merchant and NPC identity fixtures in the private stock zone build.
+#include "campaign_npc.hpp"
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
 #include "resident_wallet.hpp"
@@ -25,7 +26,7 @@ namespace
 
     struct StockBarterWitness
     {
-        U::FWeakObjectPtr world, detached, screen, reputation_save;
+        U::FWeakObjectPtr world, detached, controller, screen, reputation_save;
         MerchantGuid source{};
         U::FString host_pack;
         int cash_before{}, price{};
@@ -212,6 +213,76 @@ namespace
             screen->GetWorld() == seat.world.Get() ? screen : nullptr;
     }
 
+    std::string stock_barter_close(const Seat& seat, const StockBarterWitness& witness)
+    {
+        auto* controller = seat.controller.Get();
+        auto* screen = witness.screen.Get();
+        ObjectArray stack(controller, STR("MenuStack"));
+        if (!screen)
+            return stack.size() == 0 ? "stock-npc-barter-closed\tno-screen" : "stock_npc_barter_close_unowned_stack";
+        if (controller != witness.controller.Get() || !exact(screen, stock_barter::screen_class) ||
+            screen->GetWorld() != seat.world.Get() || stack.size() < 0 || stack.size() > 16)
+            return "stock_npc_barter_close_scope_changed";
+        if (stack.count(screen) == 0) return "stock-npc-barter-closed\talready-closed";
+        if (stack.at(0) != screen || stack.size() > 2) return "stock_npc_barter_close_unowned_stack";
+
+        auto* close = stock_merchant_method(controller, STR("CloseMenu"), 1, sizeof(bool));
+        auto* success = field<U::FBoolProperty>(close, STR("Success"));
+        if (!success || success->GetOffset_Internal() != 0 || success->GetSize() != sizeof(bool) ||
+            !success->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm)) return "stock_npc_barter_close_unavailable";
+        bool closed{};
+        if (stack.size() == 2)
+        {
+            auto* top = stack.at(1);
+            if (!exact(top, STR("/Game/Classes/GUI/New/ConfirmationScreen.ConfirmationScreen_C")))
+                return "stock_npc_barter_close_unowned_stack";
+            auto* tree = top->GetOuterPrivate();
+            if (!exact(tree, STR("/Script/UMG.WidgetTree")) || tree->GetOuterPrivate() != screen)
+                return "stock_npc_barter_close_unowned_stack";
+            controller->ProcessEvent(close, &closed);
+            ObjectArray after_confirmation(controller, STR("MenuStack"));
+            if (after_confirmation.size() != 1 || after_confirmation.at(0) != screen)
+                return "stock_npc_barter_close_confirmation_unverified";
+        }
+
+        closed = false;
+        controller->ProcessEvent(close, &closed);
+        ObjectArray after_close(controller, STR("MenuStack"));
+        return after_close.size() == 0 ? "stock-npc-barter-closed\tclosed" : "stock_npc_barter_close_screen_unverified";
+    }
+
+    std::string stock_barter_waiting_catalog(const Seat& seat, U::AActor* npc, U::UObject* trader,
+                                            U::UObject* screen, std::string_view state, std::optional<bool> enabled)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = seat.pawn.Get();
+        const auto flag = [](std::optional<bool> value) { return value ? (*value ? "true" : "false") : "unavailable"; };
+        barter_calls::Call owner{screen, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, sizeof(void*)};
+        std::optional<bool> owning_pawn;
+        if (owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true))
+        {
+            owner.invoke(screen);
+            owning_pawn = owner.output(0) == pawn;
+        }
+
+        if (const auto first = state.find('\t'); first != state.npos)
+        {
+            state.remove_prefix(first + 1);
+            state = state.substr(0, state.find('\t'));
+        }
+        auto* save = field<U::FBoolProperty>(trader, STR("Save"));
+        const auto save_flag = save ? std::optional{save->GetPropertyValueInContainer(trader)} : std::nullopt;
+        const auto contact = silverfish::native_guest_item::shared_contact_identity(npc);
+        return std::format("stock_npc_barter_waiting_catalog\tphase={}\tsave={}\tenabled={}\tin_viewport={}"
+            "\towner_pawn={}\twidget_pawn={}\twidget_instance={}\tstock_npc_visible={}\tcontact={}",
+            state.empty() ? "absent" : state, flag(save_flag), flag(enabled),
+            flag(barter_calls::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport"))), flag(owning_pawn),
+            object_field(screen, STR("PlayerFP")) == pawn,
+            object_field(screen, STR("GameInstanceFP")) == object_field(world, STR("OwningGameInstance")),
+            silverfish::campaign_npc::is_actor_in_visible_world(npc, world),
+            contact.empty() ? "absent" : contact);
+    }
+
     std::string_view stock_barter_open_failure(const Seat& seat, U::UObject* trader)
     {
         if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
@@ -363,6 +434,8 @@ namespace
         }
         if (role == Role::host && request.action == 82 && argument == "restore")
             return stock_barter_restore_reputation(seat, witness);
+        if (role == Role::client && request.action == 83 && argument == "close")
+            return stock_barter_close(seat, witness);
 
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         auto* save = object_field(pawn, STR("Save"));
@@ -477,19 +550,22 @@ namespace
             trader->ProcessEvent(open, &args);
             auto* created = stock_barter_screen(seat, trader);
             if (!created) return std::string{stock_barter_open_failure(seat, trader)};
+            witness.controller = controller;
             witness.screen = created;
             witness.source = *expected;
-            return std::format("stock-npc-barter-opened\t{}\t{}\t{}\t{}", stock_merchant_identity(*expected),
-                *reputation, static_cast<unsigned>(*disposition), RC::to_utf8_string(save->GetPathName()));
+            return std::format("stock-npc-barter-opened\t{}\t{}\t{}\t{}\t{}", stock_merchant_identity(*expected),
+                *reputation, static_cast<unsigned>(*disposition), RC::to_utf8_string(save->GetPathName()),
+                RC::to_utf8_string(created->GetPathName()));
         }
 
         auto* screen = stock_barter_screen(seat, trader);
         if (!screen || screen != witness.screen.Get() || witness.source != *expected)
             return "stock_npc_barter_screen_changed";
         const auto state = silverfish::native_npc_barter_view::rows(world);
+        const auto screen_enabled = barter_calls::read_bool(screen, STR("/Script/UMG.Widget:GetIsEnabled"));
         if (!state.starts_with("native-npc-barter-session\tready\t") || !bool_field(trader, STR("Save"), false) ||
-            barter_calls::read_bool(screen, STR("/Script/UMG.Widget:GetIsEnabled")) != true)
-            return "stock_npc_barter_waiting_catalog";
+            screen_enabled != true)
+            return stock_barter_waiting_catalog(seat, npc, trader, screen, state, screen_enabled);
         StockNpcBarterMenu menu{screen};
         if (const auto failure = menu.bind(seat, trader); !failure.empty()) return std::string{failure};
         const auto wallet = silverfish::resident_wallet::Wallet::read_balances(save);

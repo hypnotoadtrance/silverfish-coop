@@ -1,0 +1,415 @@
+// Included only in the private stock combat verification translation unit.
+#include "guest_melee.hpp"
+#include "weather_reflection.hpp"
+
+namespace
+{
+    namespace melee_fixture = silverfish::native_guest_melee;
+    namespace melee_items = silverfish::native_guest_item;
+    namespace melee_calls = silverfish::weather_reflection;
+
+    constexpr std::string_view melee_fixture_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+    constexpr std::string_view melee_fixture_guid_text = "EBD502C901224172B283C30AF740991E";
+    constexpr auto melee_fixture_save = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto melee_fixture_target = STR("/Game/Classes/Maps/Maps_OverWorld/"
+        "Observitory_P.Observitory_P:PersistentLevel.Prop_ToolBox01_C_7");
+    constexpr auto melee_fixture_prop = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_ToolBox01.Prop_ToolBox01_C");
+    constexpr auto melee_fixture_pipe = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe_C");
+    constexpr auto melee_fixture_asset = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe");
+    constexpr auto melee_fixture_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+    constexpr auto melee_fixture_rotator = STR("/Script/CoreUObject.Rotator");
+    using MeleeGuid = std::array<std::uint32_t, 4>;
+    constexpr MeleeGuid melee_fixture_guid{0xebd502c9, 0x01224172, 0xb283c30a, 0xf740991e};
+    constexpr int melee_fixture_slot = 0;
+
+    bool stock_melee_fixture_enabled()
+    {
+        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF");
+    }
+
+    struct MeleeFixtureWitness
+    {
+        U::FWeakObjectPtr world, pawn, save, prop, camera;
+        U::FVector original_pawn;
+        U::FRotator original_facing;
+        FixtureVector prop_origin{}, control_original{};
+        melee_fixture::StockCameraPose original_camera;
+        std::string old_held;
+        double health{};
+        int selected{-1};
+        std::size_t next_approach{};
+        bool changed_aim{}, tapped{};
+
+        bool matches(U::UWorld* w, U::UObject* p, U::UObject* s) const
+        {
+            return world.Get() == w && pawn.Get() == p && save.Get() == s;
+        }
+    };
+    MeleeFixtureWitness melee_witness;
+
+    struct MeleeFixtureSlots
+    {
+        U::FArrayProperty* equipment{};
+        U::FStructProperty* row{};
+        U::FClassProperty* item_class{};
+        U::FStructProperty* identity{};
+        U::FIntProperty* selected{};
+
+        explicit MeleeFixtureSlots(U::UObject* save)
+        {
+            equipment = field<U::FArrayProperty>(save, STR("PlayerEquipment"));
+            row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
+            auto* layout = row ? row->GetStruct().Get() : nullptr;
+            item_class = field<U::FClassProperty>(layout, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
+            identity = field<U::FStructProperty>(layout, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
+            selected = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+        }
+
+        bool qualified() const
+        {
+            return row && item_class && selected && identity && identity->GetSize() == sizeof(MeleeGuid) &&
+                identity->GetStruct().Get() == find<U::UScriptStruct>(STR("/Script/CoreUObject.Guid"));
+        }
+
+        MeleeGuid guid(const void* item) const
+        {
+            MeleeGuid result{};
+            std::memcpy(result.data(), identity->ContainerPtrToValuePtr<void>(item), sizeof(result));
+            return result;
+        }
+
+        U::UObject* type(const void* item) const
+        {
+            return item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(item));
+        }
+
+        bool seed(U::UObject* pawn, U::UObject* save, U::UClass* pipe, U::FScriptArrayHelper& slots) const
+        {
+            auto* slot = slots.GetRawPtr(melee_fixture_slot);
+            auto* backpack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
+            auto* pack_row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
+            if (!pack_row || pack_row->GetStruct().Get() != row->GetStruct().Get() ||
+                guid(slot) != MeleeGuid{} || type(slot)) return false;
+            U::FScriptArrayHelper pack(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+            if (pack.Num() < 0 || pack.Num() > 4096) return false;
+            for (int index = 0; index < pack.Num(); ++index)
+                if (guid(pack.GetRawPtr(index)) == melee_fixture_guid) return false;
+            const auto count = slots.Num();
+            for (int index = 0; index < count; ++index)
+                if (guid(slots.GetRawPtr(index)) == melee_fixture_guid) return false;
+
+            auto* defaults = pipe->GetClassDefaultObject().Get();
+            const auto free_value = [row = row](void* value) { row->DestroyAndFreeValue(value); };
+            std::unique_ptr<void, decltype(free_value)> staged{row->AllocateAndInitializeValue(), free_value};
+            if (!defaults || defaults->GetClassPrivate() != pipe || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+                !staged || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) ||
+                type(staged.get()) != pipe || !live(pawn) || !live(save) || object_field(pawn, STR("Save")) != save ||
+                slots.Num() != count || slots.GetRawPtr(melee_fixture_slot) != slot ||
+                guid(slot) != MeleeGuid{} || type(slot)) return false;
+            std::memcpy(identity->ContainerPtrToValuePtr<void>(staged.get()), melee_fixture_guid.data(), sizeof(MeleeGuid));
+            row->CopyCompleteValue(slot, staged.get());
+            return row->Identical(slot, staged.get());
+        }
+    };
+
+    bool stock_melee_select(U::UObject* pawn, int slot)
+    {
+        if (slot < 0 || slot >= 8) return false;
+        auto* action = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Equip_NextItem"));
+        auto* index = field<U::FIntProperty>(action, STR("Index"));
+        auto* prev = field<U::FBoolProperty>(action, STR("Prev"));
+        struct { std::int32_t slot{}; bool previous{}; } arguments;
+        if (!action || action->GetOuterPrivate() != pawn->GetClassPrivate() || action->GetNumParms() != 2 ||
+            action->GetReturnProperty() || action->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            action->GetParmsSize() < 5 || action->GetParmsSize() > sizeof(arguments) || !index || !prev ||
+            index->GetOffset_Internal() != 0 || prev->GetOffset_Internal() != 4 ||
+            !index->HasAnyPropertyFlags(U::CPF_Parm) || !prev->HasAnyPropertyFlags(U::CPF_Parm) ||
+            index->HasAnyPropertyFlags(U::CPF_OutParm) || prev->HasAnyPropertyFlags(U::CPF_OutParm)) return false;
+        index->SetPropertyValueInContainer(&arguments, slot);
+        prev->SetPropertyValueInContainer(&arguments, false);
+        pawn->ProcessEvent(action, &arguments);
+        return true;
+    }
+
+    bool stock_melee_remove(U::UObject* pawn, const MeleeFixtureSlots& layout)
+    {
+        auto* action = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:RemoveItem"));
+        auto* id = field<U::FStructProperty>(action, STR("ItemGuid"));
+        auto* inventory = field<U::FIntProperty>(action, STR("Inventory"));
+        auto* removed = field<U::FStructProperty>(action, STR("Item"));
+        auto* success = field<U::FBoolProperty>(action, STR("Success"));
+        if (!action || action->GetOuterPrivate() != pawn->GetClassPrivate() || action->GetNumParms() != 4 ||
+            action->GetReturnProperty() || action->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            action->GetParmsSize() < 0x69 || action->GetParmsSize() > 0x70 ||
+            !id || id->GetOffset_Internal() != 0 || id->GetStruct().Get() != layout.identity->GetStruct().Get() ||
+            !inventory || inventory->GetOffset_Internal() != 0x10 ||
+            !removed || removed->GetOffset_Internal() != 0x18 || removed->GetStruct().Get() != layout.row->GetStruct().Get() ||
+            !success || success->GetOffset_Internal() != 0x68 || !removed->HasAnyPropertyFlags(U::CPF_OutParm) ||
+            !success->HasAnyPropertyFlags(U::CPF_OutParm)) return false;
+        alignas(16) std::array<std::byte, 0x70> arguments{};
+        removed->InitializeValue_InContainer(arguments.data());
+        const auto destroy = [removed](std::byte* data) { removed->DestroyValue_InContainer(data); };
+        const std::unique_ptr<std::byte, decltype(destroy)> cleanup(arguments.data(), destroy);
+        std::memcpy(arguments.data(), melee_fixture_guid.data(), sizeof(MeleeGuid));
+        inventory->SetPropertyValueInContainer(arguments.data(), 0);
+        pawn->ProcessEvent(action, arguments.data());
+        return success->GetPropertyValueInContainer(arguments.data()) &&
+            layout.guid(removed->ContainerPtrToValuePtr<void>(arguments.data())) == melee_fixture_guid;
+    }
+
+    bool stock_melee_control(U::UObject* controller, const FixtureVector& rotation)
+    {
+        melee_calls::Call set{controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(rotation)};
+        if (!set.structure(STR("NewRotation"), 0, sizeof(rotation), melee_fixture_rotator)) return false;
+        set.copy_at(0, rotation);
+        set.invoke(controller);
+        return true;
+    }
+
+    std::optional<FixtureVector> stock_melee_control_rotation(U::UObject* controller)
+    {
+        melee_calls::Call read{controller, STR("/Script/Engine.Controller:GetControlRotation"), 1, sizeof(FixtureVector)};
+        auto* result = read.param<U::FStructProperty>(STR("ReturnValue"), 0, sizeof(FixtureVector), true);
+        if (!result || result->GetStruct().Get() != find<U::UScriptStruct>(melee_fixture_rotator)) return {};
+        read.invoke(controller);
+        FixtureVector rotation{};
+        std::memcpy(rotation.data(), read.data.data(), sizeof(rotation));
+        for (const double axis : rotation)
+            if (!std::isfinite(axis) || std::abs(axis) > 3600.) return {};
+        return rotation;
+    }
+
+    std::optional<FixtureVector> stock_melee_velocity(U::UObject* mesh)
+    {
+        constexpr auto vector = STR("/Script/CoreUObject.Vector");
+        melee_calls::Call call{mesh, STR("/Script/Engine.PrimitiveComponent:GetPhysicsLinearVelocity"),
+            2, sizeof(U::FName) + sizeof(FixtureVector)};
+        auto* bone = call.param<U::FNameProperty>(STR("BoneName"), 0, sizeof(U::FName));
+        auto* result = call.param<U::FStructProperty>(STR("ReturnValue"), sizeof(U::FName), sizeof(FixtureVector), true);
+        if (!bone || !result || result->GetStruct().Get() != find<U::UScriptStruct>(vector))
+            return zone_fixture_vector(mesh, STR("/Script/Engine.SceneComponent:GetComponentVelocity"));
+        bone->SetPropertyValueInContainer(call.data.data(), U::FName{});
+        call.invoke(mesh);
+        FixtureVector velocity{};
+        std::memcpy(velocity.data(), result->ContainerPtrToValuePtr<void>(call.data.data()), sizeof(velocity));
+        for (const double axis : velocity)
+            if (!std::isfinite(axis) || std::abs(axis) > 1000000.) return {};
+        return velocity;
+    }
+
+    bool stock_melee_focus(U::UObject* pawn, U::UObject* toolbox)
+    {
+        auto* trace = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:LookTrace"));
+        if (!trace || trace->GetOuterPrivate() != pawn->GetClassPrivate() || trace->GetNumParms() ||
+            trace->GetReturnProperty() || trace->GetParmsSize() || trace->HasAnyFunctionFlags(U::FUNC_Net)) return false;
+        pawn->ProcessEvent(trace, nullptr);
+        return object_field(pawn, STR("ActorBeingLookedAt")) == toolbox;
+    }
+
+    std::string stock_melee_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* local = static_cast<U::AActor*>(seat.pawn.Get());
+        auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
+        auto* controller = seat.controller.Get();
+        const bool host = role == Role::host;
+        if (!stock_melee_fixture_enabled() || session::world_package(world) != melee_fixture_map ||
+            !stock_actor(local, world, host ? 3 : 2) || !exact(canonical, melee_fixture_save) ||
+            object_field(local, STR("Save")) != canonical || !bool_field(local, STR("Dead"), false) ||
+            ObjectArray(controller, STR("MenuStack")).size() != 0)
+            return "stock_melee_fixture_scope_unavailable";
+
+        auto* pawn = local;
+        auto* save = canonical;
+        auto owner = std::string_view{request.pawn};
+        if (host)
+        {
+            const auto split = owner.find('|');
+            const auto following = split == owner.npos ? owner.npos : owner.find('|', split + 1);
+            if (following == owner.npos || owner.find('|', following + 1) != owner.npos)
+                return "stock_melee_fixture_host_owner_unavailable";
+            const auto name = owner.substr(following + 1);
+            const auto roster = session::observe_host_roster(world, melee_fixture_map, controller, local, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "stock_melee_fixture_guest_roster_unavailable";
+            const auto& peer = roster.roster->guests.front();
+            save = silverfish::native_host_guest_save::find_live(*roster.roster, canonical,
+                owner.substr(0, split), owner.substr(split + 1, following - split - 1), name);
+            pawn = peer.pawn;
+            if (peer.pawn_name != name || peer.state != session::RosterMemberState::ready ||
+                !stock_actor(pawn, world, 3) || !bool_field(pawn, STR("Dead"), false) ||
+                save == canonical || !exact(save, melee_fixture_save) || object_field(pawn, STR("Save")) != save)
+                return "stock_melee_fixture_detached_save_unavailable";
+            owner = name;
+        }
+        else if (role != Role::client || request.pawn != "local" || !melee_items::inventory_bootstrap_ready(save))
+            return "stock_melee_fixture_admitted_guest_required";
+
+        const bool stage = request.action == (host ? 88u : 89u);
+        const bool cleanup = request.action == 92;
+        if (!stage && !cleanup && request.action != (host ? 91u : 90u))
+            return "stock_melee_fixture_action_unavailable";
+        auto* toolbox = find<U::AActor>(melee_fixture_target);
+        auto* mesh = object_field(toolbox, STR("PropMesh"));
+        auto* health = field<U::FDoubleProperty>(toolbox, STR("Health"));
+        if (!cleanup && (!exact(toolbox, melee_fixture_prop) || toolbox->GetWorld() != world ||
+            !toolbox->HasAnyFlags(U::RF_WasLoaded) || !health || !live(mesh) || mesh->GetOuterPrivate() != toolbox ||
+            !bool_field(toolbox, STR("BeingHeld"), false) ||
+            (host && !stock_actor(toolbox, world, 3))))
+            return "stock_melee_fixture_exact_toolbox_unavailable";
+
+        MeleeFixtureSlots layout{save};
+        auto* pipe = stage ? load_fixture_item_class(melee_fixture_pipe, melee_fixture_asset) : find<U::UClass>(melee_fixture_pipe);
+        if (!layout.qualified() || !live(pipe) || pipe->GetPathName() != melee_fixture_pipe)
+            return "stock_melee_fixture_pipe_schema_unavailable";
+        U::FScriptArrayHelper slots(layout.equipment, layout.equipment->ContainerPtrToValuePtr<void>(save));
+        if (slots.Num() < 8 || slots.Num() > 64) return "stock_melee_fixture_slots_unavailable";
+        const auto exact_slot = [&] {
+            return layout.guid(slots.GetRawPtr(melee_fixture_slot)) == melee_fixture_guid &&
+                layout.type(slots.GetRawPtr(melee_fixture_slot)) == pipe;
+        };
+        const auto held_matches = [&] {
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            return exact(held, melee_fixture_pipe) && melee_fixture::ordinary_weapon(held) &&
+                melee_items::local_equipped_identity(pawn, held) == melee_fixture_guid_text;
+        };
+        auto& witness = melee_witness;
+        const auto label = RC::to_utf8_string(melee_fixture_target);
+        if ((!stage || witness.matches(world, pawn, save)) && (!witness.matches(world, pawn, save) || !exact_slot()))
+            return "stock_melee_fixture_exact_seed_unavailable";
+        if (stage && !witness.matches(world, pawn, save))
+        {
+            const auto old_index = layout.selected->GetPropertyValueInContainer(save);
+            auto* old_held = object_field(pawn, STR("EquipedItem"));
+            const auto old_guid = live(old_held) ? melee_items::local_equipped_identity(pawn, old_held) : std::string{};
+            if (old_index < 0 || old_index >= 8 || (live(old_held) && old_guid.empty()) ||
+                !layout.seed(pawn, save, pipe, slots))
+                return "stock_melee_fixture_exact_pipe_seed_failed";
+            witness = {};
+            witness.world = world;
+            witness.pawn = pawn;
+            witness.save = save;
+            witness.prop = toolbox;
+            witness.selected = old_index;
+            witness.old_held = old_guid;
+            witness.original_pawn = pawn->K2_GetActorLocation();
+            witness.original_facing = pawn->K2_GetActorRotation();
+        }
+        if (cleanup)
+        {
+            if (!host && witness.changed_aim)
+            {
+                if (!stock_melee_control(controller, witness.control_original) ||
+                    !melee_fixture::restore_stock_camera_pose(witness.camera.Get(), witness.original_camera))
+                    return "stock_melee_fixture_aim_restore_unverified";
+                witness.changed_aim = false;
+            }
+            if (held_matches())
+            {
+                const bool restored = witness.selected == melee_fixture_slot
+                    ? stock_melee_remove(pawn, layout) : stock_melee_select(pawn, witness.selected);
+                if (!restored || held_matches()) return "stock_melee_fixture_stock_holster_unverified";
+            }
+            if (!witness.old_held.empty() && (layout.selected->GetPropertyValueInContainer(save) != witness.selected ||
+                melee_items::local_equipped_identity(pawn, object_field(pawn, STR("EquipedItem"))) != witness.old_held))
+                return "stock_melee_fixture_previous_selection_unverified";
+
+            auto* cell = slots.GetRawPtr(melee_fixture_slot);
+            if (layout.guid(cell) != MeleeGuid{} || layout.type(cell))
+            {
+                if (layout.guid(cell) != melee_fixture_guid || layout.type(cell) != pipe)
+                    return "stock_melee_fixture_cleanup_row_changed";
+                const auto free_value = [row = layout.row](void* value) { row->DestroyAndFreeValue(value); };
+                std::unique_ptr<void, decltype(free_value)> empty{layout.row->AllocateAndInitializeValue(), free_value};
+                if (!empty) return "stock_melee_fixture_cleanup_storage_unavailable";
+                layout.row->CopyCompleteValue(cell, empty.get());
+                if (!layout.row->Identical(cell, empty.get())) return "stock_melee_fixture_cleanup_unverified";
+            }
+            if (host && pawn->K2_TeleportTo(witness.original_pawn, witness.original_facing))
+                melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            witness = {};
+            return std::format("stock-melee-clean\t{}", melee_fixture_guid_text);
+        }
+
+        if (witness.prop.Get() != toolbox) return "stock_melee_fixture_toolbox_changed";
+        const auto center = zone_fixture_vector(mesh, melee_fixture_location);
+        const double hp = health->GetPropertyValueInContainer(toolbox);
+        if (!center || !std::isfinite(hp) || hp <= 0. || hp > 1000000.)
+            return "stock_melee_fixture_toolbox_state_unavailable";
+        if (host && stage)
+        {
+            const ZoneFixtureRequest approach{request.token, std::string{owner}, request.action, request.serial};
+            const auto path = stock_board_approach(seat, approach, toolbox, *center,
+                "stock-melee-approach", &witness.next_approach);
+            if (!path.starts_with("stock-melee-approach\t")) return path;
+            witness.health = hp;
+            witness.prop_origin = *center;
+            return std::format("stock-melee-host-staged\t{}\t{}\t{:.8f}", melee_fixture_guid_text, label, hp);
+        }
+        if (host)
+        {
+            const auto velocity = stock_melee_velocity(mesh);
+            if (!velocity || witness.health <= 0.) return "stock_melee_fixture_host_motion_unavailable";
+            const double offset = std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
+                (*center)[2] - witness.prop_origin[2]);
+            const double speed = std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]);
+            return std::format("stock-melee-host-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{:.8f}\t{:.8f}\t{}",
+                melee_fixture_guid_text, label, witness.health, hp, offset, speed, held_matches() ? 1 : 0);
+        }
+
+        if (stage)
+        {
+            if (!held_matches())
+            {
+                if (!stock_melee_select(pawn, melee_fixture_slot)) return "stock_melee_fixture_stock_selection_unavailable";
+                if (!held_matches()) return "stock_melee_waiting_guest_equipped";
+            }
+            return std::format("stock-melee-guest-staged\t{}\t{}", melee_fixture_guid_text, label);
+        }
+        if (witness.tapped || witness.changed_aim || !held_matches())
+            return "stock_melee_fixture_guest_tap_unavailable";
+        auto* camera = object_field(pawn, STR("Camera"));
+        const auto eye = zone_fixture_vector(camera, melee_fixture_location);
+        if (!exact(camera, STR("/Script/Engine.CameraComponent")) || camera->GetOuterPrivate() != pawn || !eye)
+            return "stock_melee_fixture_guest_eye_unavailable";
+        const double x = (*center)[0] - (*eye)[0], y = (*center)[1] - (*eye)[1], z = (*center)[2] - (*eye)[2];
+        const double horizontal = std::hypot(x, y), distance = std::hypot(horizontal, z);
+        if (distance < 85. || distance > 215. || horizontal < 40.)
+            return std::format("stock_melee_waiting_guest_approach {:.4f}", distance);
+        const auto old_rotation = stock_melee_control_rotation(controller);
+        constexpr double degrees = 180. / std::numbers::pi;
+        const FixtureVector rotation{std::atan2(z, horizontal) * degrees, std::atan2(y, x) * degrees, 0.};
+        if (!old_rotation || !stock_melee_control(controller, rotation)) return "stock_melee_fixture_control_rotation_unavailable";
+        if (!melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{rotation, {}},
+            witness.original_camera))
+        {
+            (void)stock_melee_control(controller, *old_rotation);
+            return "stock_melee_fixture_camera_aim_unavailable";
+        }
+        witness.control_original = *old_rotation;
+        witness.camera = camera;
+        witness.changed_aim = true;
+        const auto restore_aim = [&] {
+            const bool control_restored = stock_melee_control(controller, *old_rotation);
+            const bool camera_restored = melee_fixture::restore_stock_camera_pose(camera, witness.original_camera);
+            witness.changed_aim = !(control_restored && camera_restored);
+        };
+        if (!stock_melee_focus(pawn, toolbox) || !held_matches())
+        {
+            restore_aim();
+            return "stock_melee_fixture_stock_focus_missed_toolbox";
+        }
+        auto* weapon = object_field(pawn, STR("EquipedItem"));
+        const bool started = melee_fixture::present_local_input(pawn, weapon, true, melee_fixture_guid_text);
+        if (!started)
+        {
+            restore_aim();
+            return "stock_melee_fixture_stock_start_not_bound";
+        }
+        witness.tapped = true;
+        if (!melee_fixture::present_local_input(pawn, weapon, false, melee_fixture_guid_text))
+            return "stock_melee_fixture_stock_release_unverified";
+        // Keep the verified stock aim until the AnimNotify runs and the other
+        // seat proves the result. Cleanup restores the exact previous view.
+        return std::format("stock-melee-guest-tap\t{}\t{}\t{:.8f}", melee_fixture_guid_text, label, distance);
+    }
+}

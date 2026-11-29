@@ -1298,23 +1298,35 @@ async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=F
         77: ("stock-npc-identity-retired", 2, 10),
         78: ("stock-npc-identity-retired", 2, 10),
         79: ("stock-npc-barter-staged", 8, 10),
-        80: ("stock-npc-barter-opened", 5, 10),
+        80: ("stock-npc-barter-opened", 6, 10),
         81: ("stock-npc-barter-confirmed", 4, 12),
         82: ("stock-npc-barter-host", 6, 10),
         83: ("stock-npc-barter-guest", 6, 12),
     }[action]
     if reputation_restore:
         tag, columns = "stock-npc-barter-reputation-restored", 2
+    if action == 83 and key.endswith("|close"):
+        tag, columns, timeout = "stock-npc-barter-closed", 2, 8
     row = None
+    catalog_states = []
     try:
         async with asyncio.timeout(timeout):
             while True:
                 row = (await fixture.action(action, key)).decode("utf-8")
-                if row not in waiting and row != "zone_fixture_pause_lease_unavailable":
+                status = row.partition("\t")[0]
+                if status == "stock_npc_barter_waiting_catalog" and (not catalog_states or row != catalog_states[-1]):
+                    catalog_states = [*catalog_states[-3:], row]
+                if status not in waiting and status != "zone_fixture_pause_lease_unavailable":
                     break
                 await asyncio.sleep(.12)
     except TimeoutError as error:
-        raise TimeoutError(f"Stock NPC identity action {action} timed out with reply {row!r}") from error
+        detail = f"Stock NPC identity action {action} timed out with reply {row!r}"
+        if catalog_states:
+            session = fixture.worker.last_game.get("native_resident_barter_session")
+            deferred = [event.get("reason") for event in worker_events(fixture.worker.control)
+                        if event.get("event") == "native_resident_guest_barter_deferred"]
+            detail += f"; catalog states {catalog_states!r}; worker session {session!r}; deferred {deferred[-3:]!r}"
+        raise TimeoutError(detail) from error
     fields = row.split("\t")
     if len(fields) != columns or fields[0] != tag:
         raise RuntimeError(f"Stock NPC identity action {action} returned {row!r}")
@@ -1350,29 +1362,51 @@ async def restore_npc_barter_reputation(fixture, key):
 
 async def prove_guest_npc_barter(shared, fixture, identity, key):
     match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
-    async with asyncio.timeout(33):
-        staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=10)
-        source, before = staged["source"], staged["wallet"]
-        arguments = f"{key}|{source}"
-        opened = await await_npc_fixture(fixture, 80, arguments, "stock_npc_barter_waiting_stock_link",
-                                        "stock_npc_barter_waiting_approach", "stock_npc_barter_waiting_reputation")
-        _, offered, value, relation, owned_save = opened
-        assert offered == source and npc_barter_reputation(value) == staged["reputation_staged"], opened
-        assert 0 <= int(relation) <= 2 and owned_save, opened
-        confirmed = await await_npc_fixture(fixture, 81, arguments, "stock_npc_barter_waiting_catalog")
-        price = int(confirmed[3])
-        assert confirmed[1] == source and int(confirmed[2]) == before and 0 < price <= before, confirmed
-        runtime.write_json(shared / "a-stock-npc-barter-confirmed.json", {
-            **identity, "key": key, "source": source, "price": price,
-        })
-        host = await message(shared / "b-stock-npc-barter-settled.json", match, timeout=12)
-        raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
-                                      "stock_npc_barter_waiting_guest_commit")
-        observed = npc_barter_receipt(raw, source, before - price)
-        assert observed == host["settlement"], (observed, host)
-        runtime.write_json(shared / "a-stock-npc-barter-settled.json", {
-            **identity, "key": key, "settlement": observed,
-        })
+    opening = None
+    failure = None
+    try:
+        async with asyncio.timeout(33):
+            staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=10)
+            source, before = staged["source"], staged["wallet"]
+            arguments = f"{key}|{source}"
+            opened = await await_npc_fixture(fixture, 80, arguments, "stock_npc_barter_waiting_stock_link",
+                                            "stock_npc_barter_waiting_approach", "stock_npc_barter_waiting_reputation")
+            _, offered, value, relation, owned_save, screen = opened
+            assert offered == source and npc_barter_reputation(value) == staged["reputation_staged"], opened
+            assert 0 <= int(relation) <= 2 and owned_save and screen, opened
+            opening = {
+                **identity, "key": key, "source": source, "reputation_staged": npc_barter_reputation(value),
+                "reputation_save": owned_save, "stock_disposition": int(relation), "stock_screen": screen,
+            }
+            runtime.write_json(shared / "a-stock-npc-barter-opened.json", opening)
+            confirmed = await await_npc_fixture(fixture, 81, arguments, "stock_npc_barter_waiting_catalog")
+            price = int(confirmed[3])
+            assert confirmed[1] == source and int(confirmed[2]) == before and 0 < price <= before, confirmed
+            runtime.write_json(shared / "a-stock-npc-barter-confirmed.json", {
+                **identity, "key": key, "source": source, "price": price,
+            })
+            host = await message(shared / "b-stock-npc-barter-settled.json", match, timeout=12)
+            raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
+                                          "stock_npc_barter_waiting_guest_commit")
+            observed = npc_barter_receipt(raw, source, before - price)
+            assert observed == host["settlement"], (observed, host)
+            runtime.write_json(shared / "a-stock-npc-barter-settled.json", {
+                **identity, "key": key, "settlement": observed,
+            })
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            closed = await await_npc_fixture(fixture, 83, f"{key}|close")
+            assert closed[1] in {"closed", "already-closed", "no-screen"}, closed
+            runtime.write_json(shared / "a-stock-npc-barter-closed.json", {
+                **identity, "key": key, "close": closed[1], "stock_screen": opening and opening["stock_screen"],
+            })
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as close_error:
+            if failure is None:
+                raise
+            failure.add_note(f"Stock barter fixture cleanup failed with {close_error!r}")
 
     restored = await message(shared / "b-stock-npc-barter-restored.json", match, timeout=12)
     original = restored["reputation_restored"]
@@ -1383,9 +1417,7 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
     )
     assert npc_barter_reputation(raw[1]) == original, raw
     runtime.write_json(shared / "a-stock-npc-barter-proof.json", {
-        **identity, "key": key, "verified": True, "price": price, "settlement": observed,
-        "reputation_staged": npc_barter_reputation(value), "reputation_restored": original, "reputation_save": owned_save,
-        "stock_disposition": int(relation),
+        **opening, "verified": True, "price": price, "settlement": observed, "reputation_restored": original,
     })
 
 
@@ -1525,17 +1557,17 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="board", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_simmi(shared, fixture, client, identity),
                            name="simmi", area=OBSERVATORY)
-    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
-        from ._native_stock_door_live_fixture import run_optional
-
-        await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity),
-                           name="npc-identity", area=OBSERVATORY)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
 
         await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client),
                            name="rest", area=OBSERVATORY)
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity),
+                           name="npc-identity", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
 
@@ -1596,7 +1628,100 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="shot", area=OBSERVATORY)
             await run_optional(shared, identity, "a", prove_guest_shot_contact(shared, fixture, client, identity),
                                name="shot-contact", area=OBSERVATORY)
+            await run_optional(shared, identity, "a", prove_guest_melee_contact(shared, fixture, client, identity),
+                               name="melee", area=OBSERVATORY)
     return identity
+
+
+async def _stock_melee_fixture(fixture, action, argument, tag, columns):
+    raw = await fixture.action(action, argument)
+    row = raw.decode("ascii").split("\t")
+    assert len(row) == columns and row[0] == tag, (action, raw)
+    return row[1:]
+
+
+async def prove_guest_melee_contact(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    initial = fingerprint(client.bridge.process.profile)
+    prepared = await message(shared / "b-stock-melee-staged.json", match, timeout=10)
+    guid, target = prepared["guid"], prepared["target"]
+    try:
+        staged = await _stock_melee_fixture(fixture, 89, "local", "stock-melee-guest-staged", 3)
+        assert staged == [guid, target], staged
+        await message(shared / "b-stock-melee-held.json", match, timeout=10)
+        start = len(worker_events(client.control))
+        used = await _stock_melee_fixture(fixture, 90, "local", "stock-melee-guest-tap", 4)
+        assert used[:2] == [guid, target] and 0 < float(used[2]) < 1000, used
+        contact = await wait_for(lambda: next((event for event in worker_events(client.control)[start:]
+                                               if event.get("event", "").startswith("native_melee_contact_")), None),
+                                 "the guest's stock melee contact relay", timeout=10)
+        assert contact["event"] == "native_melee_contact_relayed", contact
+        applied = await message(shared / "b-stock-melee-applied.json", match, timeout=8)
+        proof = applied["contact"]
+        assert (proof["sequence"], proof["operation_id"]) == (contact["sequence"], contact["operation_id"]), contact
+        requested = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
+        replay = await client.gameplay_action(native_resident_combat.MELEE, proof["operation_id"], requested)
+        assert replay[native_resident_combat.MeleeContactInput.result_key] == proof, replay
+        assert fingerprint(client.bridge.process.profile) == initial
+        runtime.write_json(shared / "a-stock-melee-replayed.json", {**identity, "verified": True, "contact": proof})
+    finally:
+        clean = await _stock_melee_fixture(fixture, 92, "local", "stock-melee-clean", 2)
+        assert clean == [guid], clean
+        runtime.write_json(shared / "a-stock-melee-cleaned.json", {**identity, "guid": guid})
+
+
+async def prove_host_melee_contact(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    match = lambda row: quick_slot_match(identity, row)
+    owner = f"{host.last_game['save_scope']}|{character}|{pawn}"
+    revision = checkpoint(engine)["revision"]
+    initial = fingerprint(engine.profile, engine.session_directory)
+    guid, target, before = await _stock_melee_fixture(fixture, 88, owner, "stock-melee-host-staged", 4)
+    before = float(before)
+
+    async def readback():
+        row = await _stock_melee_fixture(fixture, 91, owner, "stock-melee-host-readback", 8)
+        assert row[:2] == [guid, target] and float(row[2]) == before and row[6] in ("0", "1"), row
+        return float(row[3]), float(row[4]), float(row[5]), row[6] == "1"
+
+    def outcome():
+        visit, receipts = host.resident_combat.melee_completed.get(character, (None, {}))
+        if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+                identity["session"], identity["visit"], OBSERVATORY, pawn):
+            return None
+        for _, result in receipts.values():
+            proof = result.get(native_resident_combat.MeleeContactInput.result_key)
+            if proof and proof["contact"].startswith(f"{guid}|{target};"):
+                return proof
+        return None
+
+    try:
+        assert before > 0
+        runtime.write_json(shared / "b-stock-melee-staged.json",
+                           {**identity, "guid": guid, "target": target, "health": before})
+        async with asyncio.timeout(10):
+            while not (await readback())[3]:
+                await asyncio.sleep(.12)
+        runtime.write_json(shared / "b-stock-melee-held.json", {**identity, "guid": guid})
+        contact = await wait_for(outcome, "the host's exact toolbox melee receipt", timeout=15)
+        async with asyncio.timeout(5):
+            while True:
+                after, displacement, speed, _held = await readback()
+                if 0 <= after < before and (displacement > .1 or speed > .1):
+                    break
+                await asyncio.sleep(.10)
+        runtime.write_json(shared / "b-stock-melee-applied.json", {**identity, "contact": contact})
+        replay = await message(shared / "a-stock-melee-replayed.json", match, timeout=8)
+        assert replay["contact"] == contact and (await readback())[0] == after
+        cleaned = await message(shared / "a-stock-melee-cleaned.json", match, timeout=8)
+        assert cleaned["guid"] == guid, cleaned
+        assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+        runtime.write_json(shared / "b-stock-melee-proof.json", {
+            **identity, "verified": True, "target": target, "guid": guid, "before": before, "after": after,
+            "displacement_cm": displacement, "speed_cm_s": speed, "contact": contact,
+        })
+    finally:
+        clean = await _stock_melee_fixture(fixture, 92, owner, "stock-melee-clean", 2)
+        assert clean == [guid], clean
 
 
 async def travel_host(shared, engine, host, pause_exit, identity, character, pawn, name, checkpoint, bound):
@@ -1654,17 +1779,17 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                                                 checkpoint, engine), name="board", area=OBSERVATORY)
         await run_optional(shared, guest, "b", prove_host_simmi(shared, fixture, host, guest, character, pawn,
                                                                 checkpoint, engine), name="simmi", area=OBSERVATORY)
-    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
-        from ._native_stock_door_live_fixture import run_optional
-
-        await run_optional(shared, guest, "b", prove_host_npc_identity(shared, fixture, guest, checkpoint, engine),
-                           name="npc-identity", area=OBSERVATORY)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest
 
         await run_optional(shared, guest, "b", prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host),
                            name="rest", area=OBSERVATORY)
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_npc_identity(shared, fixture, guest, checkpoint, engine),
+                           name="npc-identity", area=OBSERVATORY)
     old_driver = None
     legs = []
 
@@ -1767,4 +1892,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_shot_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                                name="shot-contact", area=OBSERVATORY)
+            await run_optional(shared, guest, "b",
+                               prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                               name="melee", area=OBSERVATORY)
     return pawn
