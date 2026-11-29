@@ -2594,11 +2594,23 @@ class Host:
             start[key] = static["value"]
         return start
 
-    def snapshot_for_guest(self, guest_id: str, role: str) -> dict:
+    def snapshot_for_guest(self, guest_id: str, role: str, world_start_only: bool = False) -> dict:
         if (source := getattr(self, "_resident_travel_source", None)) and self.last_game.get("map") != source[1]:
             # Destination gameplay cannot use the old epoch while its checkpoint is pending.
-            return {"ok": True, "gameplay": {}, "zone_epoch": source[0], "viewer_role": role,
-                    "zone": source[1], "travel_in_progress": True}
+            reply = {"ok": True, "zone_epoch": source[0], "viewer_role": role,
+                     "zone": source[1], "travel_in_progress": True}
+            if not world_start_only:
+                reply["gameplay"] = {}
+            return reply
+        reply = {"ok": True, "zone_epoch": self.zone_epoch, "viewer_role": role,
+                 "zone": self.last_game["map"], "travel_in_progress": self.transitioning}
+        if self.transitioning and (destination := getattr(self, "loading_zone", None)) and destination != reply["zone"]:
+            reply["loading_zone"] = destination
+        if source := getattr(self, "zone_fade_from", None):
+            reply["zone_fade_from"] = source
+        # Startup only needs visit metadata and its clock receipt. Normal snapshots establish the gameplay baseline.
+        if world_start_only:
+            return reply
         gameplay = self.public_gameplay()
         if self.resident_native_host and (recovery := self.resident_party.frame(self)) is not None:
             gameplay[native_resident_party.FRAME] = recovery
@@ -2743,12 +2755,7 @@ class Host:
                   and self.last_game.get(native_turret_photo.STOCK_READY) == self.last_game["map"]):
                 gameplay["native_equipped_weapon"] = dict(equipped, pawn=pawn, map=self.last_game["map"],
                                                          quest=native_turret_photo.STOCK_SCOPE)
-        reply = {"ok": True, "gameplay": gameplay, "zone_epoch": self.zone_epoch, "viewer_role": role,
-                 "zone": self.last_game["map"], "travel_in_progress": self.transitioning}
-        if self.transitioning and (destination := getattr(self, "loading_zone", None)) and destination != reply["zone"]:
-            reply["loading_zone"] = destination
-        if source := getattr(self, "zone_fade_from", None):
-            reply["zone_fade_from"] = source
+        reply["gameplay"] = gameplay
         if self.map_preflight and (challenge := self.map_preflight.offer(character)):
             reply[native_map_preflight.CHALLENGE] = challenge
         return reply
@@ -2863,13 +2870,15 @@ class Host:
                         )
                         if self.resident_native_host and (not prior or prior[:3] != self.guest_sprints[character][:3]):
                             self.native_request_ready.set()
-            reply = self.snapshot_for_guest(guest_id, role)
+            world_start = request.get(native_guest_clock.WORLD_START) is True
+            world_start_only = world_start and request.keys() == {"action", "zone_epoch", native_guest_clock.WORLD_START}
+            reply = self.snapshot_for_guest(guest_id, role, world_start_only)
             if look_ack is not None:
                 reply[resident_avatar.ACK] = look_ack
-            if (request.get(native_guest_clock.WORLD_START) is True and reply.get("travel_in_progress") is False
+            if (world_start and reply.get("travel_in_progress") is False
                     and (start := self.guest_world_start_frame(request.get("zone_epoch"))) is not None):
                 reply[native_guest_clock.WORLD_START] = start
-            if "gameplay" not in reply or request.get(native_guest_clock.WORLD_START) is True:
+            if "gameplay" not in reply or world_start:
                 return reply
             return self.gameplay_snapshots.encode(
                 guest_id, character, request.get(gameplay_snapshot.BASE), reply,

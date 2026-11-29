@@ -111,8 +111,8 @@ class MultiHost(Host):
             return member.role, member.character_id
         return None
 
-    def snapshot_for_guest(self, guest_id: str, role: str) -> dict:
-        result = super().snapshot_for_guest(guest_id, role)
+    def snapshot_for_guest(self, guest_id: str, role: str, world_start_only: bool = False) -> dict:
+        result = super().snapshot_for_guest(guest_id, role, world_start_only)
         if guest_id in self.returning_guests:
             pending = self.enrollment.pending
             owns_reservation = pending is not None and pending.guest_id == guest_id

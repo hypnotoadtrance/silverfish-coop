@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock
 
+from tools.silverfish import gameplay_snapshot
 from tools.silverfish.link import ClientLink
+from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_guest_clock import WORLD_START
 from tools.silverfish.native_zone_rejoin import EmptyZoneRetry
 from tools.silverfish.runtime import MENU
@@ -506,17 +508,31 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         transport.request.assert_not_awaited()
         bridge.command.assert_not_awaited()
 
+    @staticmethod
+    def world_start_host(host_type=Host):
+        host = object.__new__(host_type)
+        host.stopping = host.transitioning = host.native_checkpoint_unsafe = host.native_guest = False
+        host.native_zones = True
+        host.zone_epoch = "b" * 32
+        host.allowed_maps = {CITY}
+        host.last_seen = time.monotonic()
+        host.last_game = {"state": "hosting", "map": CITY, "server_connection": False,
+                          "native_scene": {"active_map": CITY, "instance_seed": -123.0, "game_seconds": 113312.523}}
+        host.control = SimpleNamespace(generation="a" * 32)
+        host.map_preflight = host.relay = host.prop_carry_bridge = None
+        host.roles = Mock(return_value={"guest": "guest-character"})
+        host.party = {}
+        host.prepared_guest_leaves, host.confirmed_guest_leaves = {}, set()
+        host.public_gameplay = Mock(side_effect=lambda: {"native_quests": {"example": {"step": 1}}})
+        host.crate_publication = SimpleNamespace(observe=Mock(return_value=0))
+        host.gameplay_snapshots = gameplay_snapshot.HostSnapshots()
+        return host
+
     def test_host_omits_world_start_from_a_stale_scene_for_the_same_authenticated_visit(self):
-        session, visit = "a" * 32, "b" * 32
-        game = {"state": "hosting", "map": CITY, "server_connection": False,
-                "native_scene": {"active_map": CITY, "instance_seed": -123.0, "game_seconds": 113312.523}}
-        host = SimpleNamespace(stopping=False, transitioning=False, native_checkpoint_unsafe=False, native_guest=False,
-                               native_zones=True, zone_epoch=visit, allowed_maps={CITY}, last_game=game, map_preflight=None,
-                               last_seen=time.monotonic() - 10, control=SimpleNamespace(generation=session),
-                               authenticated_guest=Mock(return_value=("guest", "guest-character")),
-                               snapshot_for_guest=lambda *_args: {"ok": True, "travel_in_progress": False,
-                                                                   "zone": CITY, "zone_epoch": visit})
-        host.guest_world_start_frame = Host.guest_world_start_frame.__get__(host)
+        host = self.world_start_host()
+        host.authenticated_guest = Mock(return_value=("guest", "guest-character"))
+        session, visit, game = host.control.generation, host.zone_epoch, host.last_game
+        host.last_seen -= 10
         query = {"action": "snapshot", "zone_epoch": visit, WORLD_START: True}
         self.assertNotIn(WORLD_START, Host.guest_request(host, "authenticated-guest", query))
         host.last_seen = time.monotonic()
@@ -529,6 +545,76 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         self.assertIsNone(Host.guest_request(host, "authenticated-guest", query)[WORLD_START]["static_world_seed"])
         game["static_world_seed"]["map"] = BOROUGH
         self.assertNotIn("static_world_seed", Host.guest_request(host, "authenticated-guest", query)[WORLD_START])
+
+    def test_clock_only_request_skips_gameplay_without_replacing_a_snapshot_base(self):
+        host = self.world_start_host()
+        host.authenticated_guest = Mock(return_value=("guest", "guest-character"))
+        initial = host.guest_request("peer", {"action": "snapshot", gameplay_snapshot.BASE: ""})
+        self.assertIn("native_quests", initial["gameplay"])
+        host.public_gameplay.reset_mock()
+
+        query = {"action": "snapshot", "zone_epoch": host.zone_epoch, WORLD_START: True}
+        # A stock join retry uses the same narrow response as the first attempt.
+        for _ in range(2):
+            reply = host.guest_request("peer", query)
+            self.assertEqual((reply["zone"], reply["zone_epoch"], reply["travel_in_progress"]),
+                             (CITY, host.zone_epoch, False))
+            self.assertEqual(reply[WORLD_START]["milliseconds"], 113312523)
+            self.assertNotIn("gameplay", reply)
+            self.assertNotIn(gameplay_snapshot.REVISION, reply)
+        host.public_gameplay.assert_not_called()
+
+        base = initial[gameplay_snapshot.REVISION]
+        delta = host.guest_request("peer", {"action": "snapshot", gameplay_snapshot.BASE: base})
+        self.assertEqual(delta[gameplay_snapshot.BASE], base)
+        self.assertEqual(delta[gameplay_snapshot.DELTA], {"changed": {}, "removed": []})
+
+        mixed = host.guest_request("peer", {**query, gameplay_snapshot.BASE: base})
+        self.assertIn("native_quests", mixed["gameplay"])
+        self.assertIn(WORLD_START, mixed)
+        self.assertNotIn(gameplay_snapshot.REVISION, mixed)
+        self.assertEqual(host.guest_request("peer", {**query, "unknown": True}),
+                         {"ok": False, "error": "action_unavailable"})
+
+        host.transitioning = True
+        host._resident_travel_source = ("d" * 32, BOROUGH)
+        host.public_gameplay.reset_mock()
+        fenced = host.guest_request("peer", query)
+        self.assertEqual((fenced["zone"], fenced["zone_epoch"], fenced["travel_in_progress"]),
+                         (BOROUGH, "d" * 32, True))
+        self.assertNotIn(WORLD_START, fenced)
+        host.public_gameplay.assert_not_called()
+
+        host.authenticated_guest.return_value = None
+        self.assertEqual(host.guest_request("peer", query), {"ok": False, "error": "guest_not_active"})
+
+    def test_clock_only_request_keeps_multi_host_return_reservations(self):
+        host = self.world_start_host(MultiHost)
+        guest = SimpleNamespace(character_id="guest-character", role="guest2", disconnected_at=None, binding=None)
+        host.members = {"peer": guest}
+        host.returning_guests = ["peer"]
+        host.party = {"wipe": None, "pending_spawns": {}}
+        host.enrollment = SimpleNamespace(pending=SimpleNamespace(guest_id="other", id=4))
+        host.return_waiting, host.return_census_floor = 7, None
+        query = {"action": "snapshot", "zone_epoch": host.zone_epoch, WORLD_START: True}
+
+        blocked = host.guest_request("peer", query)
+        self.assertTrue(blocked["travel_in_progress"])
+        self.assertNotIn(WORLD_START, blocked)
+        self.assertNotIn("native_return_reservation", blocked)
+
+        host.enrollment.pending = SimpleNamespace(guest_id="peer", id=7)
+        allowed = host.guest_request("peer", query)
+        self.assertFalse(allowed["travel_in_progress"])
+        self.assertEqual((allowed["viewer_role"], allowed["native_return_reservation"],
+                          allowed["native_return_retry_allowed"]), ("guest2", 7, True))
+        self.assertIn(WORLD_START, allowed)
+
+        host.return_census_floor = host.last_game["sequence"] = 10
+        waiting = host.guest_request("peer", query)
+        self.assertTrue(waiting["travel_in_progress"])
+        self.assertNotIn(WORLD_START, waiting)
+        host.public_gameplay.assert_not_called()
 
     async def test_client_zone_change_recovers_zero_packet_attempt_at_fresh_local_port(self):
         game = {"map": BOROUGH, "state": "connected", "mode": "client", "server_connection": True,
