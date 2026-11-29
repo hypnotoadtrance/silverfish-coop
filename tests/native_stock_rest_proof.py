@@ -134,8 +134,13 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     assert rest["before"] >= int(selected[2]) / TICKS_PER_SECOND - .25, rest
 
     saved = checkpoint(engine)
-    assert saved["revision"] == before_revision + 1 and saved["world"]["native_rest"]["bed"] == native_rest.BED, saved
-    assert saved["world"]["party"]["checkpoint"] == {"map": identity["map"], "location": rest["location"]}, saved
+    saved_party = saved["world"]["party"]
+    receipts = [entry["result"].get("native_rest") for entry in saved_party["receipts"]["host"]
+                if entry["id"] == rest["operation_id"]]
+    assert saved["revision"] == before_revision + 1 and len(receipts) == 1 and receipts[0] is not None, saved
+    assert (receipts[0]["bed"], receipts[0]["hours"], receipts[0]["before"], receipts[0]["after"]) == (
+        native_rest.BED, HOURS, rest["before"], rest["after"]), receipts
+    assert saved_party["checkpoint"] == {"map": identity["map"], "location": rest["location"]}, saved
     runtime.write_json(shared / HOST_REST, {
         **identity, "proof": proof_id, "before": rest["before"], "after": rest["after"],
         "revision": saved["revision"], "bed": rest["bed"],
