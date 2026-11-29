@@ -5302,21 +5302,25 @@ namespace
             sequence, error.empty() ? "accepted" : "error", error.empty() ? "-" : error});
         if (result && error.empty())
         {
+            std::string release_pose_tag;
+            if (result->release_pose_applied) release_pose_tag = "release-pose";
+            else if (!result->release_pose_failure.empty())
+                release_pose_tag = std::format("release-pose-failed:{}", result->release_pose_failure);
             if (result->corpse)
                 append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
                     result->actor, std::to_string(result->corpse), result->bone});
             else if (result->runtime)
             {
                 const auto identity = std::format("runtime:{}", result->runtime);
-                if (result->release_pose_applied)
+                if (!release_pose_tag.empty())
                     append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
-                        result->actor, identity, "release-pose"});
+                        result->actor, identity, release_pose_tag});
                 else append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
                     result->actor, identity});
             }
-            else if (result->release_pose_applied)
+            else if (!release_pose_tag.empty())
                 append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
-                    result->actor, "release-pose"});
+                    result->actor, release_pose_tag});
             else
                 append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3], result->actor});
             if (fields[4] == "grab" && result->remaining_ms > 0)

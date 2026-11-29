@@ -487,20 +487,23 @@ namespace
         }
     };
 
-    bool apply_handoff(const Grip& grip, U::UWorld* world, const carry::BodyPose& pose)
+    std::string_view apply_handoff(const Grip& grip, U::UWorld* world, const carry::BodyPose& pose)
     {
         if (!bounded(pose.location, 1e7) || !bounded(pose.rotation, 360.) ||
-            !bounded(pose.velocity, max_linear) || !bounded(pose.spin, max_angular)) return false;
+            !bounded(pose.velocity, max_linear) || !bounded(pose.spin, max_angular)) return "invalid-pose";
         auto* body = grip.body.Get();
         const auto pawn = actor_position(grip.pawn.Get());
-        if (!pawn || distance(*pawn, pose.location) > carry_reach || !simulating(body)) return false;
+        if (!pawn) return "holder-unavailable";
+        if (distance(*pawn, pose.location) > carry_reach) return "out-of-reach";
+        if (!simulating(body)) return "body-not-simulating";
         const auto prior = read_body(body);
-        if (!prior || distance(prior->location, pose.location) > handoff_offset) return false;
+        if (!prior) return "prior-body-unavailable";
+        if (distance(prior->location, pose.location) > handoff_offset) return "too-far-from-host-body";
         BodyWriter writer{body};
-        if (!writer.qualified()) return false;
-        if (writer.apply(pose)) return true;
+        if (!writer.qualified()) return "body-writer-schema";
+        if (writer.apply(pose)) return {};
         if (held(grip, world)) (void)writer.apply(*prior);
-        return false;
+        return "body-readback";
     }
 
     void attribute_throw(const Grip& grip, U::UWorld* world)
@@ -741,15 +744,16 @@ namespace silverfish::native_stock_host_guest_prop
         const auto now = Clock::now();
         if (grip.expires <= now || grip.release_attempts || !held(grip, scope.world))
             return {"native_prop_carry_wrong_holder"};
-        const bool handoff = !grip.corpse && request.solved && apply_handoff(grip, scope.world, *request.solved);
+        const bool handoff_requested = !grip.corpse && request.solved.has_value();
+        const auto handoff_failure = handoff_requested ? apply_handoff(grip, scope.world, *request.solved) : std::string_view{};
         if (!finish_grip(grip, scope.world, request.throwing ? Edge::throwing : Edge::drop, request.pitch, request.yaw))
         {
             grip.expires = now;
             grip.pending.reset();
             return {"native_prop_carry_stock_release_unverified"};
         }
-        const Result result{"stock physics prop action verified", grip.actor_name, request.sequence, 0, true, handoff,
-            grip.corpse, grip.bone, grip.runtime};
+        const Result result{"stock physics prop action verified", grip.actor_name, request.sequence, 0, true,
+            handoff_requested && handoff_failure.empty(), grip.corpse, grip.bone, grip.runtime, handoff_failure};
         entry->reset();
         return result;
     }

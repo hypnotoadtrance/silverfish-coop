@@ -63,6 +63,7 @@ namespace silverfish::native_stock_host_guest_prop
         unsigned corpse{};
         std::string bone;
         unsigned runtime{};
+        std::string_view release_pose_failure;
     };
 
     // Game thread only. The wire worker owns reliable action deduplication.

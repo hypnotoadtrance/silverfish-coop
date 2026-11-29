@@ -47,6 +47,11 @@ _EDGES = {"grab", "drop", "throw"}
 _ORDER_LIMIT = 2**53
 _POSE_LIMITS = (1e7, 1e7, 1e7, 360, 360, 360)
 _RELEASE_LIMITS = (*_POSE_LIMITS, 6000, 6000, 6000, 7200, 7200, 7200)
+_RELEASE_FAILURE_PREFIX = "release-pose-failed:"
+_RELEASE_FAILURES = {
+    "invalid-pose", "holder-unavailable", "out-of-reach", "body-not-simulating", "prior-body-unavailable",
+    "too-far-from-host-body", "body-writer-schema", "body-readback",
+}
 _POSE_FRAME = Struct("!16s16sQiiihhh")
 _LOCAL_POSE_INTERVAL = STATE_INTERVAL
 
@@ -135,12 +140,19 @@ def parse(fields, phase, area):
     if fields[0] == ACTION:
         if len(fields) not in (7, 8, 9) or phase != "hosting" or not _token(fields[2]) or fields[4] not in _EDGES:
             raise ValueError("Invalid physics carry receipt")
-        releases_with_pose = len(fields) >= 8 and fields[4] in ("drop", "throw") and fields[-1] == "release-pose"
-        identity = _identity(fields[7:-1] if releases_with_pose else fields[7:], area)
-        if releases_with_pose:
+        release_pose = fields[-1] if len(fields) >= 8 and fields[4] in ("drop", "throw") else ""
+        has_pose_result = release_pose == "release-pose" or release_pose.startswith(_RELEASE_FAILURE_PREFIX)
+        identity = _identity(fields[7:-1] if has_pose_result else fields[7:], area)
+        if has_pose_result:
             if identity and "runtime" not in identity:
                 raise ValueError("Unexpected physics release pose target")
-            identity["release_pose_applied"] = True
+            if release_pose == "release-pose":
+                identity["release_pose_applied"] = True
+            else:
+                reason = release_pose.removeprefix(_RELEASE_FAILURE_PREFIX)
+                if reason not in _RELEASE_FAILURES:
+                    raise ValueError("Invalid physics release pose failure")
+                identity["release_pose_failure"] = reason
         if "placement" in identity:
             raise ValueError("Unexpected placed item in physics carry receipt")
         return dict(lease=fields[2], sequence=_serial(fields[3]), edge=fields[4], pawn=fields[5], actor=fields[6],
@@ -352,14 +364,15 @@ class Host:
             raise party.RuleError("native_prop_carry_unavailable_target")
         else:
             snapshot = await bridge.command(*command, timeout=4)
-        proof = snapshot.get(PROOF, {})
+        proof = dict(snapshot.get(PROOF, {}))
+        release_pose_failure = proof.pop("release_pose_failure", None)
         actor = proof.get("actor")
         if (tuple(proof.get(key) for key in ("lease", "sequence", "edge", "pawn")) != (lease, number, edge, pawn)
                 or not isinstance(actor, str) or not actor
                 or any(proof.get(key) != identity.get(key) for key in ("corpse", "bone", "loot_id", "runtime"))
                 or (edge == "grab" and "runtime" in identity and actor.partition(" ")[0] != item_class_name(payload[2], 200))
                 or (REPLY_BYTES in snapshot and snapshot["map"] != area)
-                or (proof.get("release_pose_applied") and (edge == "grab" or not args))
+                or ((proof.get("release_pose_applied") or release_pose_failure) and (edge == "grab" or not args))
                 or ("placement" in identity and actor.partition(" ")[2] != identity["placement"])):
             raise RuntimeError("The stock physics carry did not return the exact action")
         compact = REPLY_BYTES in snapshot
@@ -374,7 +387,8 @@ class Host:
         else:
             self.holders.pop(character, None)
             self.poses.pop(lease, None)
-        self.service.control.event("native_prop_carry_action", **proof, filter_confirmed=FILTER in result,
+        diagnostics = {"release_pose_failure": release_pose_failure} if release_pose_failure else {}
+        self.service.control.event("native_prop_carry_action", **proof, **diagnostics, filter_confirmed=FILTER in result,
                                    release_pose_reported=edge != "grab" and bool(args),
                                    bridge_reply_bytes=snapshot.get(REPLY_BYTES))
         return result

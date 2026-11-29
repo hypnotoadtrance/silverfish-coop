@@ -385,6 +385,46 @@ class ReleaseHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(guest.lease)
         self.assertNotIn(character, host.holders)
 
+    async def test_failed_native_release_pose_is_logged_without_changing_the_stock_receipt(self):
+        epoch, lease, session, scope = (digit * 32 for digit in "1234")
+        character = str(uuid.uuid4())
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        placement = f"{area}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
+        pawn, actor = "exact guest pawn", f"Prop_TypeWriter_C {placement}"
+        reason = "body-readback"
+        service = SimpleNamespace(
+            zone_epoch=epoch, last_game={"state": "hosting", "map": area, "save_scope": scope},
+            resident_native_host=True, control=Mock(generation=session),
+        )
+        host = carry.Host(service)
+        host._reset()
+        host.holders[character] = {
+            "lease": lease, "pawn": pawn, "sequence": 1, "identity": {"placement": placement},
+        }
+        header = (carry.REPLY, "1", "ticket", carry.ACTION, "hosting", area, "2", "accepted", "-")
+        row = (carry.ACTION, area, lease, "2", "drop", pawn, actor)
+        command = ("ticket", carry.ACTION, lease, pawn, "drop", "2")
+        tag = f"release-pose-failed:{reason}"
+        raw = "\t".join(header) + "\n" + "\t".join((*row, tag)) + "\n"
+        reply = carry.parse_local_reply(raw, command)
+        self.assertEqual(reply[carry.PROOF]["release_pose_failure"], reason)
+        self.assertNotIn("release_pose_applied", reply[carry.PROOF])
+        self.assertEqual(carry.parse([*row, "runtime:47", tag], "hosting", area)["runtime"], 47)
+        for suffix in (("release-pose-failed:unrecognized",), ("513", "leg_f_R", tag), ("release-pose", tag)):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                carry.parse([*row, *suffix], "hosting", area)
+        with self.assertRaises(ValueError):
+            carry.parse([*row[:4], "grab", *row[5:], tag], "hosting", area)
+
+        bridge = SimpleNamespace(local_bridge=Mock(), command=AsyncMock(return_value=reply))
+        with patch.object(host, "_pawn", return_value=pawn):
+            released = await host.operate(bridge, character, f"{epoch}@{lease}@drop@2@0@0" + "@0" * 12)
+        self.assertEqual(released[carry.PROOF]["edge"], "drop")
+        self.assertNotIn("release_pose_failure", released[carry.PROOF])
+        self.assertFalse(host.holders)
+        self.assertTrue(service.control.event.call_args.kwargs["release_pose_reported"])
+        self.assertEqual(service.control.event.call_args.kwargs["release_pose_failure"], reason)
+
     async def test_guest_uses_the_stock_release_format_with_an_older_host(self):
         epoch, lease = "a" * 32, "b" * 32
         service = SimpleNamespace(bridge=SimpleNamespace(input_namespace=uuid.NAMESPACE_URL),
