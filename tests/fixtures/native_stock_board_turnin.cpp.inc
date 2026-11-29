@@ -1,0 +1,159 @@
+// Included after the stock board fixture in the isolated stock zone translation unit.
+#include "host_guest_save.hpp"
+#include "save_scope.hpp"
+
+namespace
+{
+    constexpr auto turnin_save_type = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+
+    bool stock_board_turnin_fixture_enabled()
+    {
+        return stock_board_fixture_enabled();
+    }
+
+    struct TurninQuest
+    {
+        std::string_view id;
+        const U::TCHAR* name;
+        int cash;
+    };
+
+    constexpr std::array turnin_quests{
+        TurninQuest{"Jmr_CrossRoads", STR("Jmr_CrossRoads"), 200},
+        TurninQuest{"Photo_BrnzQuarry", STR("Photo_BrnzQuarry"), 100},
+    };
+
+    struct TurninMap
+    {
+        U::FNameProperty* key{};
+        U::FScriptMap* map{};
+        U::FScriptMapLayout layout{};
+
+        template<typename T>
+        T* bind(U::UObject* save, const U::TCHAR* field_name)
+        {
+            auto* property = field<U::FMapProperty>(save, field_name);
+            key = property ? U::CastField<U::FNameProperty>(property->GetKeyProp()) : nullptr;
+            auto* row = property ? U::CastField<T>(property->GetValueProp()) : nullptr;
+            if (!key || !row || key->GetArrayDim() != 1 || row->GetArrayDim() != 1 ||
+                key->GetSize() != sizeof(U::FName) || key->GetOffset_Internal() != 0 ||
+                !key->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash)) return nullptr;
+            layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+                row->GetSize(), row->GetMinAlignment());
+            if (layout.ValueOffset != row->GetOffset_Internal()) return nullptr;
+            map = property->ContainerPtrToValuePtr<U::FScriptMap>(save);
+            if (!map || map->Num() < 0 || map->Num() > map->GetMaxIndex() || map->GetMaxIndex() > 4096) return nullptr;
+            return row;
+        }
+
+        void* row(const U::FName& name) const
+        {
+            return name.IsNone() ? nullptr : map->FindValue(&name, layout,
+                [this](const void* raw) { return key->GetValueTypeHash(raw); },
+                [this](const void* left, const void* right) { return key->Identical(left, right); });
+        }
+    };
+
+    bool stock_board_turnin_unbound(U::AActor* board)
+    {
+        auto* property = field<U::FMulticastInlineDelegateProperty>(board, STR("TurnedInQuest"));
+        auto* signature = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature"));
+        if (!property || !signature || property->GetSignatureFunction().Get() != signature ||
+            property->GetSize() != sizeof(U::FMulticastScriptDelegate)) return false;
+        return property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board)->Num() == 0;
+    }
+
+    std::string stock_board_seed_turnin(U::UObject* canonical, U::AActor* board, const TurninQuest& quest)
+    {
+        if (!stock_board_turnin_unbound(board) || !bool_field(board, STR("BountyBoard_RedeemableHere"), true) ||
+            !bool_field(board, STR("AcceptAllGlobalContracts"), true)) return "stock_board_turnin_requires_ordinary_global_board";
+        TurninMap active;
+        auto* binding = active.bind<U::FStructProperty>(canonical, STR("ActiveQuests"));
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        if (!binding || !schema || binding->GetStruct().Get() != schema) return "stock_board_turnin_journal_schema_unavailable";
+        const U::FName name{quest.name, U::FNAME_Find};
+        auto* entry = active.row(name);
+        if (!entry) return "stock_board_turnin_exact_active_row_unavailable";
+
+        auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+        auto* final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+        auto* tracking = field<U::FNameProperty>(schema, STR("TrackFlag_ForStep_111_31112EA54B887C1D869E1291BC819774"));
+        auto* kind = field<U::FByteProperty>(schema, STR("QuestType_47_1031681D471E9929E30B17985E174BBE"));
+        auto* redemption = field<U::FByteProperty>(schema, STR("RedeemAt_83_FAE34B6C471D2019508A4898E9A0080F"));
+        auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+        auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+        auto* ping = field<U::FStrProperty>(schema, STR("GlobalPing_OnTurnIn_108_68CA1968452BFC635A107EBB1EE3AA7F"));
+        const auto empty = [&](const U::TCHAR* field_name) {
+            auto* property = field<U::FArrayProperty>(schema, field_name);
+            return property && U::FScriptArrayHelper(property, property->ContainerPtrToValuePtr<void>(entry)).Num() == 0;
+        };
+        if (!step || !final || !tracking || !kind || !redemption || !cash || !xp || !ping ||
+            step->GetPropertyValueInContainer(entry) != 1 || final->GetPropertyValueInContainer(entry) != 2 ||
+            !tracking->GetPropertyValueInContainer(entry).IsNone() || kind->GetPropertyValueInContainer(entry) != 2 ||
+            redemption->GetPropertyValueInContainer(entry) != 0 || cash->GetPropertyValueInContainer(entry) != quest.cash ||
+            xp->GetPropertyValueInContainer(entry) != 1 ||
+            !empty(STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083")) ||
+            !empty(STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A")) ||
+            !empty(STR("Add_Quests_OnComplete_66_06ACA8C44193595C2DFAD8A85B7FC8B9")))
+            return "stock_board_turnin_objective_or_reward_changed";
+        const auto* signal = ping->ContainerPtrToValuePtr<U::FString>(entry);
+        if (signal->Len() != 0 && (signal->Len() != 4 || !**signal || std::wstring_view{**signal, 4} != STR("None")))
+            return "stock_board_turnin_objective_effect_changed";
+
+        // Stand in for completing the real objective without changing maps or minting rewards.
+        step->SetPropertyValueInContainer(entry, 2);
+        if (step->GetPropertyValueInContainer(entry) != 2) return "stock_board_turnin_objective_unverified";
+        return std::format("stock-board-objective-ready\t{}\t1\t2\t{}\t1", quest.id, quest.cash);
+    }
+
+    std::optional<int> stock_board_turnin_xp(U::UObject* save)
+    {
+        if (!exact(save, turnin_save_type)) return {};
+        TurninMap flags;
+        auto* value = flags.bind<U::FIntProperty>(save, STR("Flags"));
+        const U::FName xp{STR("Player_Xp"), U::FNAME_Find};
+        if (!value || value->GetSize() != sizeof(std::int32_t) || xp.IsNone()) return {};
+        const auto* entries = flags.row(xp);
+        const auto balance = entries ? value->GetPropertyValue(entries) : 0;
+        return balance >= 0 ? std::optional{balance} : std::nullopt;
+    }
+
+    std::string stock_board_turnin_xp_read(const Seat& seat, U::UObject* canonical, std::string_view identity)
+    {
+        const auto separator = identity.find('|');
+        if (separator == identity.npos || separator == 0 || separator == identity.size() - 1 ||
+            identity.find('|', separator + 1) != identity.npos) return "stock_board_turnin_exact_guest_required";
+        const auto pawn = identity.substr(0, separator), character = identity.substr(separator + 1);
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* local = static_cast<U::AActor*>(seat.pawn.Get());
+        const auto observed = session::observe_host_roster(world, stock_board_map, seat.controller.Get(), local, 1);
+        if (!observed.roster || observed.roster->guests.size() != 1 ||
+            observed.roster->guests.front().pawn_name != pawn ||
+            observed.roster->guests.front().state != session::RosterMemberState::ready)
+            return "stock_board_turnin_exact_guest_required";
+        auto* detached = silverfish::native_host_guest_save::find_live(*observed.roster, canonical,
+            silverfish::native_save_scope::selected_id(), character, pawn);
+        if (detached == canonical) return "stock_board_turnin_exact_guest_required";
+        const auto host = stock_board_turnin_xp(canonical), guest = stock_board_turnin_xp(detached);
+        if (!host || !guest) return "stock_board_turnin_xp_schema_unavailable";
+        return std::format("stock-board-xp\t{}\t{}", *host, *guest);
+    }
+
+    std::string stock_board_turnin_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
+        if (!stock_board_turnin_fixture_enabled() || session::world_package(world) != stock_board_map ||
+            !bool_field(seat.pawn.Get(), STR("Dead"), false) || !exact(canonical, turnin_save_type) ||
+            object_field(seat.pawn.Get(), STR("Save")) != canonical)
+            return "stock_board_turnin_fixture_scope_unavailable";
+        if (request.action == 72 && role == Role::host) return stock_board_turnin_xp_read(seat, canonical, request.pawn);
+        const auto quest = std::ranges::find(turnin_quests, request.pawn, &TurninQuest::id);
+        if (quest == turnin_quests.end()) return "stock_board_turnin_fixture_quest_unavailable";
+        auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
+        if (!board) return "stock_board_turnin_fixture_board_unavailable";
+        if (request.action == 70 && role == Role::host) return stock_board_seed_turnin(canonical, board, *quest);
+        if (request.action == 71 && role == Role::client) return stock_board_click(seat, board, true, quest->id, true);
+        return "stock_board_turnin_fixture_action_unavailable";
+    }
+}

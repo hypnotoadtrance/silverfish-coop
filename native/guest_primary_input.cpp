@@ -24,6 +24,7 @@
 #include <string_view>
 #include <utility>
 
+#include <DynamicOutput/DynamicOutput.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
@@ -1509,6 +1510,15 @@ namespace
         bool contact;
     };
 
+    struct FixtureImpactWitness
+    {
+        U::FWeakObjectPtr projectile;
+        ShotVector intended_contact;
+        std::uint64_t sequence;
+        Clock::time_point expires;
+        bool saw_impact{};
+    };
+
     struct ResidentShotScope
     {
         LocalPlayer seat;
@@ -1517,6 +1527,7 @@ namespace
         std::optional<StockShot> active;
         std::deque<PendingImpact> impacts;
         std::deque<ShotRecord> records;
+        std::optional<FixtureImpactWitness> fixture_impact;
     };
 
     thread_local ResidentShotScope resident_shots;
@@ -1638,11 +1649,31 @@ namespace
         return ResidentImpact{std::move(actor), *point, *velocity};
     }
 
+    void log_fixture_impact(std::uint64_t sequence, U::UFunction* function, const void* arguments, bool reportable)
+    {
+        auto& witness = resident_shots.fixture_impact;
+        if (!witness || witness->sequence != sequence || witness->saw_impact) return;
+        witness->saw_impact = true;
+        auto* hit = function == find<U::UFunction>(stock_impact_path) && arguments
+            ? input<U::FStructProperty>(function, STR("Hit"), 0) : nullptr;
+        auto* type = hit ? hit->GetStruct().Get() : nullptr;
+        auto* component_field = type && type == find<U::UScriptStruct>(STR("/Script/Engine.HitResult")) &&
+            function->GetParmsSize() == hit->GetSize() ? field<U::FWeakObjectProperty>(type, STR("Component")) : nullptr;
+        auto* component = component_field ? component_field->GetPropertyValueInContainer(
+            hit->ContainerPtrToValuePtr<void>(arguments)).Get() : nullptr;
+        auto* actor = live(component) ? U::Cast<U::AActor>(component->GetOuterPrivate()) : nullptr;
+        RC::Output::send<RC::LogLevel::Warning>(
+            STR("[SilverfishCoopNative] Stock projectile fixture shot={} impact_actor={} component={} reportable={}\n"),
+            sequence, live(actor) ? actor->GetPathName() : STR("-"),
+            live(component) ? component->GetName() : STR("-"), reportable);
+    }
+
     void capture_resident_contact(U::UObject* projectile, U::UFunction* function, const void* arguments)
     {
         if (auto& shot = resident_shots.active; shot && shot->projectile.Get() == projectile)
         {
             if (!shot->impact) shot->impact = read_resident_impact(projectile, function, arguments);
+            log_fixture_impact(resident_shot_sequence + 1, function, arguments, shot->impact.has_value());
             return;
         }
         auto& impacts = resident_shots.impacts;
@@ -1651,7 +1682,9 @@ namespace
             return candidate.expires > now && candidate.projectile.Get() == projectile;
         });
         if (shot == impacts.end()) return;
-        if (const auto impact = read_resident_impact(projectile, function, arguments))
+        const auto impact = read_resident_impact(projectile, function, arguments);
+        log_fixture_impact(shot->shot, function, arguments, impact.has_value());
+        if (impact)
         {
             queue_resident_impact(shot->shot, shot->guid, *impact);
             impacts.erase(shot);
@@ -1752,6 +1785,18 @@ namespace
 
         const auto serial = ++resident_shot_sequence;
         resident_shots.records.push_back({serial, std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after), false});
+        if (auto& witness = resident_shots.fixture_impact; witness && witness->sequence == serial)
+        {
+            witness->projectile = shot.projectile;
+            auto* projectile = shot.projectile.Get();
+            const auto velocity = live(projectile) ? read_stock_vector(field<U::FStructProperty>(projectile, STR("Velocity")),
+                projectile, STR("/Script/CoreUObject.Vector")) : std::nullopt;
+            const auto& point = witness->intended_contact;
+            const auto direction = velocity.value_or(ShotVector{});
+            RC::Output::send<RC::LogLevel::Warning>(
+                STR("[SilverfishCoopNative] Stock projectile fixture shot={} target=({},{},{}) velocity=({},{},{})\n"),
+                serial, point[0], point[1], point[2], direction[0], direction[1], direction[2]);
+        }
         if (shot.impact)
         {
             queue_resident_impact(serial, shot.guid, *shot.impact);
@@ -1883,6 +1928,14 @@ namespace silverfish::native_guest_primary_input
         }
 
         const auto now = Clock::now();
+        if (auto& witness = current.fixture_impact; witness && (witness->saw_impact || now >= witness->expires))
+        {
+            if (!witness->saw_impact)
+                RC::Output::send<RC::LogLevel::Warning>(
+                    STR("[SilverfishCoopNative] Stock projectile fixture shot={} no CalcDmg callback projectile_live={}\n"),
+                    witness->sequence, live(witness->projectile.Get()));
+            witness.reset();
+        }
         if (current.active && current.active->expires <= now) current.active.reset();
         std::erase_if(current.impacts, [now](const PendingImpact& shot) {
             return now >= shot.expires || !shot.projectile.Get();
@@ -1907,6 +1960,7 @@ namespace silverfish::native_guest_primary_input
                                                U::AActor* target)
     {
         if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") ||
+            !env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") ||
             !U::IsInGameThreadRaw() || !resident_shot_hooks_ready || !pawn || !save ||
             resident_shots.seat.pawn.Get() != pawn || resident_shots.save.Get() != save || !current_resident_shooter())
             return {false, "native_resident_shot_fixture_scope_unavailable"};
@@ -1982,6 +2036,7 @@ namespace silverfish::native_guest_primary_input
         };
         FixturePosition position{shooter, shooter->K2_GetActorLocation(), shooter->K2_GetActorRotation()};
         FixtureCamera aim{U::FWeakObjectPtr(camera)};
+        std::optional<ShotVector> intended_contact;
         bool clear = false;
         if (target)
         {
@@ -2000,7 +2055,7 @@ namespace silverfish::native_guest_primary_input
                 const auto& eye = *view.eye;
                 const double dx = center.X() - eye[0], dy = center.Y() - eye[1];
                 const double distance = std::hypot(dx, dy);
-                if (distance < 175.0 || distance > 1000.0) return false;
+                if (distance < 175.0 || distance > 440.0) return false;
                 constexpr double degrees = 180.0 / std::numbers::pi;
                 for (const double height : {20.0, 45.0, -20.0})
                 {
@@ -2010,23 +2065,31 @@ namespace silverfish::native_guest_primary_input
                     if (!camera_pose::apply_stock_camera_pose(camera, controller, candidate, aim.previous)) return false;
                     aim.changed = true;
                     const auto aimed = native_guest_item::capture_shot_view(pawn, receiver);
-                    if (aimed.contact && aimed.contact_actor == actor) return true;
+                    if (aimed.contact && aimed.contact_actor == actor)
+                    {
+                        intended_contact = aimed.contact;
+                        return true;
+                    }
                     if (!aim.restore()) return false;
                 }
                 return false;
             };
             clear = try_local();
-            constexpr std::array<std::array<double, 2>, 8> approaches{{
-                {340., 0.}, {0., 340.}, {-340., 0.}, {0., -340.},
-                {240., 240.}, {-240., 240.}, {-240., -240.}, {240., -240.},
+            constexpr std::array<std::array<double, 2>, 8> directions{{
+                {1., 0.}, {0., 1.}, {-1., 0.}, {0., -1.},
+                {0.707, 0.707}, {-0.707, 0.707}, {-0.707, -0.707}, {0.707, -0.707},
             }};
-            for (const auto& offset : approaches)
+            for (const double distance : {260.0, 340.0})
             {
                 if (clear) break;
-                const U::FVector candidate{center.X() + offset[0], center.Y() + offset[1], center.Z() + 10.0};
-                if (!shooter->K2_TeleportTo(candidate, position.rotation)) continue;
-                position.moved = true;
-                clear = try_local();
+                for (const auto& offset : directions)
+                {
+                    const U::FVector candidate{center.X() + distance * offset[0],
+                        center.Y() + distance * offset[1], center.Z() + 10.0};
+                    if (!shooter->K2_TeleportTo(candidate, position.rotation)) continue;
+                    position.moved = true;
+                    if ((clear = try_local())) break;
+                }
             }
             if (!clear) return {false, "native_resident_shot_fixture_target_lane_unavailable", before};
         }
@@ -2054,13 +2117,71 @@ namespace silverfish::native_guest_primary_input
             if (!clear) return {false, "native_resident_shot_fixture_clear_sky_required", before};
         }
 
+        struct FixtureSpread
+        {
+            U::FWeakObjectPtr receiver;
+            std::array<U::FDoubleProperty*, 2> properties{};
+            std::array<double, 2> previous{};
+            bool applied{};
+
+            bool zero(U::UObject* weapon)
+            {
+                auto* type = find<U::UClass>(STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"));
+                auto* base = find<U::UClass>(STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C"));
+                if (!type || !base || !live(weapon) || weapon->GetClassPrivate() != type || !type->IsChildOf(base))
+                    return false;
+                constexpr std::array names{STR("Variance_Horz"), STR("Variance_Vert")};
+                for (std::size_t index = 0; index < names.size(); ++index)
+                {
+                    auto* property = field<U::FDoubleProperty>(base, names[index]);
+                    if (!property || property != field<U::FDoubleProperty>(weapon, names[index]) ||
+                        property->GetSize() != sizeof(double)) return false;
+                    properties[index] = property;
+                    previous[index] = property->GetPropertyValueInContainer(weapon);
+                    if (!std::isfinite(previous[index])) return false;
+                }
+                receiver = weapon;
+                applied = true;
+                for (auto* property : properties) property->SetPropertyValueInContainer(weapon, 0.0);
+                return std::ranges::all_of(properties, [weapon](auto* property) {
+                    return property->GetPropertyValueInContainer(weapon) == 0.0;
+                });
+            }
+
+            bool restore()
+            {
+                if (!applied) return true;
+                auto* weapon = receiver.Get();
+                if (!live(weapon)) return false;
+                bool verified = true;
+                for (std::size_t index = 0; index < properties.size(); ++index)
+                {
+                    properties[index]->SetPropertyValueInContainer(weapon, previous[index]);
+                    verified &= properties[index]->GetPropertyValueInContainer(weapon) == previous[index];
+                }
+                applied = !verified;
+                return verified;
+            }
+
+            ~FixtureSpread() { restore(); }
+        } spread;
+
         const U::FWeakObjectPtr shot_receiver(receiver);
         const auto previous_sequence = resident_shot_sequence;
+        if (intended_contact)
+        {
+            if (object_field(pawn, STR("EquipedItem")) != receiver || !current_resident_shooter() || !spread.zero(receiver))
+                return {false, "native_resident_shot_fixture_stock_variance_unavailable", before};
+            resident_shots.fixture_impact = FixtureImpactWitness{
+                {}, *intended_contact, previous_sequence + 1, Clock::now() + flight_window};
+        }
         factory.dispatch(pawn, action, started, true);
+        const bool spread_restored = spread.restore();
         if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())
             factory.dispatch(pawn, action, completed, false);
         const bool camera_restored = aim.restore();
         const bool position_restored = position.restore();
+        if (!spread_restored) return {false, "native_resident_shot_fixture_stock_variance_restore_failed", before};
         if (resident_shots.seat.pawn.Get() != pawn || !current_resident_shooter() || !camera_restored || !position_restored)
             return {false, "native_resident_shot_fixture_scope_changed", before};
 

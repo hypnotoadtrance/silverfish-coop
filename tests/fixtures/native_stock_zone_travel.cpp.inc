@@ -1319,6 +1319,8 @@ namespace
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
     bool stock_board_fixture_enabled();
     std::string stock_board_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_board_turnin_fixture_enabled();
+    std::string stock_board_turnin_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_cooked_meal_fixture_enabled();
     std::string stock_cooked_meal_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_merchant_fixture_enabled();
@@ -1354,8 +1356,12 @@ namespace
                     result = stock_weather_fixture_run(native_scene->seat, request->action, lease->role);
                 else if (request->action >= 44 && request->action <= 48 && stock_storm_fixture_enabled())
                     result = stock_storm_fixture_run(native_scene->seat, request->action, lease->role);
-                else if (request->action >= 49 && request->action <= 53 && stock_board_fixture_enabled())
+                else if (((request->action >= 49 && request->action <= 53) ||
+                          (request->action >= 66 && request->action <= 69) || request->action == 73) &&
+                         stock_board_fixture_enabled())
                     result = stock_board_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 70 && request->action <= 72 && stock_board_turnin_fixture_enabled())
+                    result = stock_board_turnin_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 54 && request->action <= 56 && stock_cooked_meal_fixture_enabled())
                     result = stock_cooked_meal_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
@@ -1421,7 +1427,9 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action == 32 || action == 33) && stock_personal_use_fixture_enabled();
     action_enabled |= (action >= 36 && action <= 43) && stock_weather_fixture_enabled();
     action_enabled |= (action >= 44 && action <= 48) && stock_storm_fixture_enabled();
-    action_enabled |= (action >= 49 && action <= 53) && stock_board_fixture_enabled();
+    action_enabled |= ((action >= 49 && action <= 53) || (action >= 66 && action <= 69) || action == 73) &&
+        stock_board_fixture_enabled();
+    action_enabled |= (action >= 70 && action <= 72) && stock_board_turnin_fixture_enabled();
     action_enabled |= (action >= 54 && action <= 56) && stock_cooked_meal_fixture_enabled();
     action_enabled |= (action >= 57 && action <= 65) && stock_merchant_fixture_enabled();
 #endif

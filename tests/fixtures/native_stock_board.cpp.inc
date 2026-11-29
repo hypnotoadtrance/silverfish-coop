@@ -1,11 +1,13 @@
 // Included only in the private stock zone verification translation unit.
 #include "stock_board_contract.hpp"
 #include "stock_board_view.hpp"
+#include "stock_wallet.hpp"
 #include "weather_reflection.hpp"
 
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+    std::string_view press_host(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
 }
 
 namespace
@@ -27,6 +29,15 @@ namespace
         "BndEvt__Quest_DetailsWindow_Widget_Button_Clear_Accept_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature");
     constexpr auto stock_board_turnin_click = STR("/Game/Classes/GUI/SubWidgets/Quest_TurnIn_Widget.Quest_TurnIn_Widget_C:"
         "BndEvt__Quest_TurnIn_Widget_Button_K2Node_ComponentBoundEvent_2_OnButtonReleasedEvent__DelegateSignature");
+    constexpr auto stock_simmi_path = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:PersistentLevel.NPC_Simmi_C_1");
+    constexpr auto stock_simmi_class = STR("/Game/Classes/NPCs/NPC_Characters/NPC_Simmi.NPC_Simmi_C");
+    constexpr std::string_view stock_simmi_board =
+        "BountyBoard_BP_C /Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:PersistentLevel.BountyBoard_BP_C_0";
+    constexpr std::string_view stock_simmi_quest = "Clt_Brandy";
+    constexpr auto stock_dialogue_menu = STR("/Game/Classes/GUI/Dialogue_Widget.Dialogue_Widget_C");
+    constexpr auto stock_dialogue_response = STR("/Game/Classes/GUI/SubWidgets/PlayerResponce_Widget.PlayerResponce_Widget_C");
+    constexpr auto stock_dialogue_click = STR("/Game/Classes/GUI/SubWidgets/PlayerResponce_Widget.PlayerResponce_Widget_C:"
+        "BndEvt__PlayerResponce_Widget_Button_0_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature");
 
     bool stock_board_fixture_enabled()
     {
@@ -34,7 +45,8 @@ namespace
         return allowed;
     }
 
-    std::optional<std::array<std::string_view, 8>> stock_board_state(std::string_view frame, std::string_view expected)
+    std::optional<std::array<std::string_view, 8>> stock_board_state(std::string_view frame, std::string_view expected,
+        std::string_view area = stock_board_map, std::string_view board = stock_board_actor)
     {
         if (!frame.ends_with('\n')) return {};
         frame.remove_suffix(1);
@@ -46,9 +58,18 @@ namespace
             fields[index] = frame.substr(0, tab);
             if (tab != frame.npos) frame.remove_prefix(tab + 1);
         }
-        if (fields[0] != "native-wire-board-stock" || fields[1] != stock_board_map || fields[3] != stock_board_actor ||
+        if (fields[0] != "native-wire-board-stock" || fields[1] != area || fields[3] != board ||
             fields[5] != expected || fields[6].empty() || fields[7].empty()) return {};
         return fields;
+    }
+
+    bool stock_board_widget_owner(const Seat& seat, U::UObject* widget)
+    {
+        if (!live(widget) || widget->GetWorld() != seat.world.Get() || !mounted(widget)) return false;
+        board_calls::Call owner{widget, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, 8};
+        if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return false;
+        owner.invoke(widget);
+        return owner.output(0) == seat.pawn.Get();
     }
 
     U::UObject* stock_board_widget(const Seat& seat, U::AActor* board)
@@ -56,13 +77,8 @@ namespace
         ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
         if (stack.size() < 1 || stack.size() > 16) return nullptr;
         auto* menu = stack.at(stack.size() - 1);
-        if (!exact(menu, stock_board_menu) || menu->GetWorld() != seat.world.Get() ||
-            object_field(menu, STR("BountyBoard_Ref")) != board || !bool_field(menu, STR("BountyBoard"), true) || !mounted(menu))
-            return nullptr;
-        board_calls::Call owner{menu, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, 8};
-        if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return nullptr;
-        owner.invoke(menu);
-        return owner.output(0) == seat.pawn.Get() ? menu : nullptr;
+        return exact(menu, stock_board_menu) && object_field(menu, STR("BountyBoard_Ref")) == board &&
+            bool_field(menu, STR("BountyBoard"), true) && stock_board_widget_owner(seat, menu) ? menu : nullptr;
     }
 
     U::UFunction* stock_board_button(U::UObject* widget, const U::TCHAR* path)
@@ -73,11 +89,15 @@ namespace
             !callback->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ? callback : nullptr;
     }
 
-    std::string stock_board_click(const Seat& seat, U::AActor* board, bool redeem)
+    std::string stock_board_click(const Seat& seat, U::AActor* board, bool redeem,
+        std::string_view preferred = stock_board_preferred_quest, bool require_preferred = false)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        if (!live(board)) return "board_fixture_exact_board_unavailable";
+        const auto area = session::world_package(world);
+        const auto identity = RC::to_utf8_string(board->GetFullName());
         const auto current = silverfish::stock_board_view::rows(world);
-        const auto shown = stock_board_state(current, "visible");
+        const auto shown = stock_board_state(current, "visible", area, identity);
         auto* menu = stock_board_widget(seat, board);
         if (!shown || !menu || (*shown)[2] != RC::to_utf8_string(seat.pawn.Get()->GetFullName()))
             return "board_fixture_stock_menu_not_visible";
@@ -108,21 +128,22 @@ namespace
             const auto name = tag->GetPropertyValueInContainer(widget);
             auto id = RC::to_utf8_string(name.ToString());
             if (name.IsNone() || id.empty()) return "board_fixture_stock_offer_tag";
-            if (!chosen || id < quest || id == stock_board_preferred_quest)
+            if (!chosen || id < quest || id == preferred)
             {
                 chosen = widget;
                 quest = std::move(id);
                 key = name;
             }
-            if (quest == stock_board_preferred_quest) break;
+            if (quest == preferred) break;
         }
+        if (require_preferred && quest != preferred) return "board_fixture_exact_preferred_quest_unavailable";
         if (redeem)
         {
             auto* click = stock_board_button(chosen, stock_board_turnin_click);
-            if (!click || quest != stock_board_preferred_quest) return "board_fixture_stock_turnin_unavailable";
+            if (!click || quest != preferred) return "board_fixture_stock_turnin_unavailable";
             chosen->ProcessEvent(click, nullptr);
             const auto after = silverfish::stock_board_view::rows(world);
-            const auto clicked = stock_board_state(after, "redeeming");
+            const auto clicked = stock_board_state(after, "redeeming", area, identity);
             if (!clicked || (*clicked)[4] != quest || (*clicked)[7] != (*shown)[7] || (*clicked)[6] == (*shown)[6])
                 return "board_fixture_stock_turnin_unobserved";
             return std::format("stock-board-turnin-pressed\t{}\t{}\t{}", quest, (*shown)[7], (*clicked)[6]);
@@ -146,10 +167,27 @@ namespace
         selected->ProcessEvent(click, nullptr);
 
         const auto after = silverfish::stock_board_view::rows(world);
-        const auto clicked = stock_board_state(after, "starting");
+        const auto clicked = stock_board_state(after, "starting", area, identity);
         if (!clicked || (*clicked)[4] != quest || (*clicked)[7] != (*shown)[7] || (*clicked)[6] == (*shown)[6])
             return "board_fixture_stock_accept_unobserved";
         return std::format("stock-board-accept-pressed\t{}\t{}\t{}", quest, (*shown)[7], (*clicked)[6]);
+    }
+
+    std::optional<void*> stock_board_active_quest(U::UObject* save, U::UScriptStruct* schema, const U::TCHAR* id)
+    {
+        auto* quests = field<U::FMapProperty>(save, STR("ActiveQuests"));
+        auto* tags = quests ? U::CastField<U::FNameProperty>(quests->GetKeyProp()) : nullptr;
+        auto* rows = quests ? U::CastField<U::FStructProperty>(quests->GetValueProp()) : nullptr;
+        if (!tags || !rows || !schema || rows->GetStruct().Get() != schema || tags->GetSize() != sizeof(U::FName) ||
+            tags->GetOffset_Internal() != 0 || !tags->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash)) return {};
+        const auto layout = U::FScriptMap::GetScriptLayout(tags->GetSize(), tags->GetMinAlignment(), rows->GetSize(), rows->GetMinAlignment());
+        if (layout.ValueOffset != rows->GetOffset_Internal()) return {};
+        auto* map = quests->ContainerPtrToValuePtr<U::FScriptMap>(save);
+        const U::FName quest{id, U::FNAME_Find};
+        if (quest.IsNone() || map->Num() < 0 || map->Num() > map->GetMaxIndex() || map->GetMaxIndex() > 4096) return {};
+        return map->FindValue(&quest, layout,
+            [&](const void* key) { return tags->GetValueTypeHash(key); },
+            [&](const void* a, const void* b) { return tags->Identical(a, b); });
     }
 
     std::string stock_board_mark_photo(const Seat& seat)
@@ -158,22 +196,10 @@ namespace
         constexpr auto save_type = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
         if (!exact(canonical, save_type) || object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "board_fixture_canonical_quest_save_unavailable";
-        auto* quests = field<U::FMapProperty>(canonical, STR("ActiveQuests"));
-        auto* tags = quests ? U::CastField<U::FNameProperty>(quests->GetKeyProp()) : nullptr;
-        auto* rows = quests ? U::CastField<U::FStructProperty>(quests->GetValueProp()) : nullptr;
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
-        if (!tags || !rows || !schema || rows->GetStruct().Get() != schema || tags->GetSize() != sizeof(U::FName) ||
-            tags->GetOffset_Internal() != 0 || !tags->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash))
-            return "board_fixture_canonical_quest_schema_unavailable";
-        const auto layout = U::FScriptMap::GetScriptLayout(tags->GetSize(), tags->GetMinAlignment(), rows->GetSize(), rows->GetMinAlignment());
-        if (layout.ValueOffset != rows->GetOffset_Internal()) return "board_fixture_canonical_quest_layout_changed";
-        auto* map = quests->ContainerPtrToValuePtr<U::FScriptMap>(canonical);
-        if (map->Num() < 1 || map->Num() > map->GetMaxIndex() || map->GetMaxIndex() > 4096)
-            return "board_fixture_canonical_quest_extent";
-        const U::FName quest{STR("Photo_BrnzQuarry"), U::FNAME_Find};
-        auto* row = quest.IsNone() ? nullptr : map->FindValue(&quest, layout,
-            [&](const void* key) { return tags->GetValueTypeHash(key); },
-            [&](const void* a, const void* b) { return tags->Identical(a, b); });
+        const auto found = stock_board_active_quest(canonical, schema, STR("Photo_BrnzQuarry"));
+        if (!found) return "board_fixture_canonical_quest_schema_unavailable";
+        auto* row = *found;
         auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
         auto* final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
         auto* tracked = field<U::FNameProperty>(schema, STR("TrackFlag_ForStep_111_31112EA54B887C1D869E1291BC819774"));
@@ -189,18 +215,22 @@ namespace
         return "stock-board-photo-ready\tPhoto_BrnzQuarry\t1\t2";
     }
 
-    std::string stock_board_approach(const Seat& seat, const ZoneFixtureRequest& request, U::AActor* board,
-                                    const FixtureVector& point)
+    std::string stock_board_approach(const Seat& seat, const ZoneFixtureRequest& request, U::AActor* target,
+        const FixtureVector& point, std::string_view tag = "stock-board-approach", std::size_t* next = nullptr)
     {
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* local = static_cast<U::AActor*>(seat.pawn.Get());
-        const auto roster = session::observe_host_roster(world, stock_board_map, seat.controller.Get(), local, 1);
-        if (!roster.roster || roster.roster->guests.size() != 1) return "board_fixture_roster_unavailable";
-        const auto& guest = roster.roster->guests.front();
-        auto* pawn = guest.pawn;
-        if (!pawn || guest.pawn_name != request.pawn || guest.state != session::RosterMemberState::ready ||
-            !bool_field(pawn, STR("Dead"), false)) return "board_fixture_exact_guest_unavailable";
+        auto* pawn = local;
+        if (request.pawn != "local" || !next)
+        {
+            const auto roster = session::observe_host_roster(world, stock_board_map, seat.controller.Get(), local, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "board_fixture_roster_unavailable";
+            const auto& guest = roster.roster->guests.front();
+            pawn = guest.pawn;
+            if (!pawn || guest.pawn_name != request.pawn || guest.state != session::RosterMemberState::ready ||
+                !bool_field(pawn, STR("Dead"), false)) return "board_fixture_exact_guest_unavailable";
+        }
 
         auto* capsule = object_field(pawn, STR("CapsuleComponent"));
         auto* height = find<U::UFunction>(STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"));
@@ -215,10 +245,13 @@ namespace
             return "board_fixture_capsule_height_unavailable";
 
         constexpr std::array offsets{std::array{0., -125.}, std::array{-125., 0.}, std::array{0., 125.}, std::array{125., 0.}};
-        for (const auto& offset : offsets)
+        const auto start = next ? *next : 0;
+        for (std::size_t index = 0; index < offsets.size(); ++index)
         {
+            const auto candidate = (start + index) % offsets.size();
+            const auto& offset = offsets[candidate];
             const auto x = point[0] + offset[0], y = point[1] + offset[1];
-            const auto ground = floor.ground(pawn, local, board, x, y, point[2] + 250, point[2] - 380);
+            const auto ground = floor.ground(pawn, local, target, x, y, point[2] + 250, point[2] - 380);
             if (!ground) continue;
             const auto z = *ground + capsule_height + 2;
             if (std::hypot(125., z - point[2]) > 205. || !pawn->K2_TeleportTo(U::FVector{x, y, z}, pawn->K2_GetActorRotation()))
@@ -226,13 +259,211 @@ namespace
             auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
             if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 && update->HasAnyFunctionFlags(U::FUNC_Native))
                 pawn->ProcessEvent(update, nullptr);
+            if (next) *next = (candidate + 1) % offsets.size();
             const auto actual = pawn->K2_GetActorLocation();
-            return std::format("stock-board-approach\t{:.4f}\t{:.4f}\t{:.4f}", actual.X(), actual.Y(), actual.Z());
+            return std::format("{}\t{:.4f}\t{:.4f}\t{:.4f}", tag, actual.X(), actual.Y(), actual.Z());
         }
         return "board_fixture_exact_floor_unavailable";
 #else
         return "board_fixture_floor_probe_not_compiled";
 #endif
+    }
+
+    struct SimmiConversation
+    {
+        U::FWeakObjectPtr world, pawn, dialogue;
+        bool introduced{}, chose_jobs{};
+    };
+    SimmiConversation simmi_conversation;
+
+    std::string stock_simmi_stage(const Seat& seat, const ZoneFixtureRequest& request, U::AActor* simmi,
+        const FixtureVector& point)
+    {
+        auto* instance = seat.instance.Get();
+        auto* save = object_field(instance, STR("SaveSlot_Ref"));
+        constexpr auto save_type = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        if (!exact(save, save_type) || object_field(seat.pawn.Get(), STR("Save")) != save ||
+            ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
+            return "simmi_fixture_host_save_or_menu_unavailable";
+        const auto active = stock_board_active_quest(save, schema, STR("Clt_Brandy"));
+        if (!active || *active) return "simmi_fixture_fine_vintage_already_active_or_schema_unavailable";
+        silverfish::stock_wallet::Wallet reader;
+        if (!reader.bind(instance)) return "simmi_fixture_xp_read_unavailable";
+        constexpr auto xp_key = STR("Player_Xp");
+        const int before = reader.flag_value(instance, xp_key).first;
+        if (before < 0) return "simmi_fixture_xp_unqualified";
+        if (before < 3)
+        {
+            auto* give = find<U::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:GivePlayer_XP"));
+            auto* amount = field<U::FIntProperty>(give, STR("Ammount"));
+            if (!amount || amount->GetOffset_Internal() != 0 || !amount->HasAnyPropertyFlags(U::CPF_Parm) ||
+                amount->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
+                give->GetOuterPrivate() != instance->GetClassPrivate() || give->GetNumParms() != 1 ||
+                give->GetParmsSize() != sizeof(std::int32_t) || give->GetReturnProperty() ||
+                give->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return "simmi_fixture_stock_xp_grant_unavailable";
+            std::int32_t needed = 3 - before;
+            instance->ProcessEvent(give, &needed);
+        }
+        const int after = reader.flag_value(instance, xp_key).first;
+        if (after != std::max(3, before) || object_field(instance, STR("SaveSlot_Ref")) != save)
+            return "simmi_fixture_stock_xp_grant_unverified";
+        static U::FWeakObjectPtr position_world;
+        static std::size_t next{};
+        if (position_world.Get() != seat.world.Get())
+        {
+            position_world = seat.world.Get();
+            next = 0;
+        }
+        auto position = stock_board_approach(seat, request, simmi, point, "stock-simmi-approach", &next);
+        if (!position.starts_with("stock-simmi-approach\t")) return position;
+        return std::format("{}\t{}\t{}", position, before, after);
+    }
+
+    std::string stock_simmi_advance(const Seat& seat, U::UObject* simmi, U::AActor* board)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto& conversation = simmi_conversation;
+        if (conversation.world.Get() != world || conversation.pawn.Get() != seat.pawn.Get())
+            return "simmi_fixture_no_stock_interact";
+        if (conversation.chose_jobs && stock_board_widget(seat, board))
+        {
+            const auto rows = silverfish::stock_board_view::rows(world);
+            const auto shown = stock_board_state(rows, "visible", stock_board_map, stock_simmi_board);
+            return shown ? std::format("stock-simmi-board\t{}\t{}", (*shown)[7], stock_simmi_board)
+                         : "stock-simmi-waiting-dialogue";
+        }
+        ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        if (stack.size() < 1 || stack.size() > 16 || conversation.chose_jobs) return "stock-simmi-waiting-dialogue";
+        auto* menu = stack.at(stack.size() - 1);
+        if (!exact(menu, stock_dialogue_menu) || object_field(menu, STR("Speaking_NPC")) != simmi ||
+            !stock_board_widget_owner(seat, menu)) return "stock-simmi-waiting-dialogue";
+        conversation.dialogue = menu;
+        auto* responses = object_field(menu, STR("VerticalBox_PlayerResponces"));
+        if (!exact(responses, STR("/Script/UMG.VerticalBox"))) return "simmi_fixture_stock_responses_unavailable";
+        board_calls::Call count{responses, STR("/Script/UMG.PanelWidget:GetChildrenCount"), 1, 4};
+        board_calls::Call child{responses, STR("/Script/UMG.PanelWidget:GetChildAt"), 2, 16};
+        auto* length = count.param<U::FIntProperty>(STR("ReturnValue"), 0, 4, true);
+        if (!length || !child.param<U::FIntProperty>(STR("Index"), 0, 4) ||
+            !child.object(STR("ReturnValue"), 8, STR("/Script/UMG.Widget"), true))
+            return "simmi_fixture_stock_response_panel_schema";
+        count.invoke(responses);
+        const int size = length->GetPropertyValueInContainer(count.data.data());
+        if (size <= 0 || size > 8) return "stock-simmi-waiting-dialogue";
+
+        auto* schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct"));
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
+        auto* signal = pings ? U::CastField<U::FStrProperty>(pings->GetInner()) : nullptr;
+        auto* next = field<U::FStructProperty>(schema, STR("NextConvo_8_59FA977C44DA6739371CD9992F385F4F"));
+        auto* row = field<U::FNameProperty>(handle, STR("RowName"));
+        if (!schema || !handle || !signal || !next || next->GetStruct().Get() != handle || !row)
+            return "simmi_fixture_stock_response_schema";
+        U::UObject *introduction{}, *jobs{};
+        for (int index = 0; index < size; ++index)
+        {
+            child.copy_at(0, index);
+            child.invoke(responses);
+            auto* response = child.output(8);
+            if (!exact(response, stock_dialogue_response) || object_field(response, STR("ParentWidget_Ref")) != menu) continue;
+            auto* entry = field<U::FStructProperty>(response, STR("Entry"));
+            if (!entry || entry->GetStruct().Get() != schema) return "simmi_fixture_stock_response_entry_schema";
+            const auto* data = entry->ContainerPtrToValuePtr<void>(response);
+            U::FScriptArrayHelper signals(pings, pings->ContainerPtrToValuePtr<void>(data));
+            if (signals.Num() == 1)
+            {
+                const auto& value = signal->GetPropertyValue(signals.GetRawPtr(0));
+                constexpr std::wstring_view want = STR("Simmi_Contracts");
+                if (value.Len() == static_cast<int>(want.size()) && std::wstring_view{*value, want.size()} == want)
+                {
+                    if (jobs) return "simmi_fixture_ambiguous_jobs_response";
+                    jobs = response;
+                }
+            }
+            else if (!signals.Num() && !conversation.introduced &&
+                     row->GetPropertyValueInContainer(next->ContainerPtrToValuePtr<void>(data)).ToString() == STR("Simmi_Root"))
+            {
+                if (introduction) return "simmi_fixture_ambiguous_introduction";
+                introduction = response;
+            }
+        }
+        auto* selected = jobs ? jobs : introduction;
+        if (!selected) return "stock-simmi-waiting-dialogue";
+        auto* click = stock_board_button(selected, stock_dialogue_click);
+        if (!click) return "simmi_fixture_stock_response_callback_unavailable";
+        if (jobs) conversation.chose_jobs = true;
+        else conversation.introduced = true;
+        selected->ProcessEvent(click, nullptr);
+        return jobs ? "stock-simmi-jobs-pressed" : "stock-simmi-introduction-pressed";
+    }
+
+    std::string stock_simmi_close(const Seat& seat, U::UObject* simmi, U::AActor* board)
+    {
+        auto* controller = seat.controller.Get();
+        ObjectArray original(controller, STR("MenuStack"));
+        if (original.size() == 0)
+        {
+            simmi_conversation = {};
+            return "stock-simmi-closed";
+        }
+        auto* close = controller->GetClassPrivate()->GetFunctionByNameInChain(U::FName{STR("CloseMenu"), U::FNAME_Find});
+        auto* success = field<U::FBoolProperty>(close, STR("Success"));
+        if (!success || close->GetOuterPrivate() != controller->GetClassPrivate() || close->GetNumParms() != 1 ||
+            close->GetParmsSize() != 1 || success->GetOffset_Internal() != 0 ||
+            !success->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm))
+            return "simmi_fixture_stock_close_unavailable";
+        for (int index = 0; index < 4; ++index)
+        {
+            ObjectArray stack(controller, STR("MenuStack"));
+            if (stack.size() == 0)
+            {
+                simmi_conversation = {};
+                return "stock-simmi-closed";
+            }
+            if (stack.size() < 1 || stack.size() > 16) return "simmi_fixture_stock_menu_stack_unavailable";
+            auto* menu = stack.at(stack.size() - 1);
+            if (!live(menu)) return "simmi_fixture_stock_menu_stack_unavailable";
+            const bool dialogue = exact(menu, stock_dialogue_menu) && stock_board_widget_owner(seat, menu) &&
+                (object_field(menu, STR("Speaking_NPC")) == simmi || menu == simmi_conversation.dialogue.Get());
+            if (!dialogue && stock_board_widget(seat, board) != menu) return "simmi_fixture_unrelated_stock_menu";
+            bool closed{};
+            controller->ProcessEvent(close, &closed);
+            ObjectArray after(controller, STR("MenuStack"));
+            if (after.size() < 0 || (after.size() > 0 && after.at(after.size() - 1) == menu))
+                return "simmi_fixture_stock_close_unverified";
+        }
+        return "simmi_fixture_stock_menu_stack_not_empty";
+    }
+
+    std::string stock_simmi_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* simmi = find<U::AActor>(stock_simmi_path);
+        auto* board = silverfish::stock_board_contract::resolve_board(world, stock_simmi_board);
+        if (!exact(simmi, stock_simmi_class) || simmi->GetWorld() != world || !board)
+            return "simmi_fixture_exact_stock_actors_unavailable";
+        if (request.action == 73) return stock_simmi_close(seat, simmi, board);
+        if (!bool_field(simmi, STR("Alive"), true)) return "simmi_fixture_stock_speaker_unavailable";
+        if (request.action == 68) return stock_simmi_advance(seat, simmi, board);
+        if (request.action == 69)
+        {
+            if (!simmi_conversation.chose_jobs || simmi_conversation.world.Get() != world ||
+                simmi_conversation.pawn.Get() != seat.pawn.Get()) return "simmi_fixture_stock_jobs_not_selected";
+            return stock_board_click(seat, board, false, stock_simmi_quest, true);
+        }
+        auto* sphere = object_field(simmi, STR("Sphere_Interact"));
+        if (!exact(sphere, STR("/Script/Engine.SphereComponent")) || sphere->GetOuterPrivate() != simmi)
+            return "simmi_fixture_stock_sphere_unavailable";
+        const auto point = zone_fixture_vector(sphere, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!point) return "simmi_fixture_stock_sphere_location_unavailable";
+        if (request.action == 66 && role == Role::host) return stock_simmi_stage(seat, request, simmi, *point);
+        if (request.action != 67) return "simmi_fixture_stock_role_unavailable";
+        if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0) return "simmi_fixture_stock_menu_busy";
+        const auto press = role == Role::host ? silverfish::stock_door_fixture::press_host : silverfish::stock_door_fixture::press;
+        const auto pressed = press(seat.pawn.Get(), sphere, *point, stock_board_flag);
+        if (pressed != "stock_interact_pressed") return std::string(pressed);
+        simmi_conversation = {world, seat.pawn.Get()};
+        return "stock-simmi-interact";
     }
 
     std::string stock_board_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -241,6 +472,8 @@ namespace
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         if (!stock_board_fixture_enabled() || session::world_package(world) != stock_board_map ||
             !bool_field(pawn, STR("Dead"), false)) return "board_fixture_wrong_stock_world";
+        if ((request.action >= 66 && request.action <= 69) || request.action == 73)
+            return stock_simmi_fixture_run(seat, request, role);
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
         if (!board) return "board_fixture_exact_board_unavailable";
         if ((request.action == 50 || request.action == 53) && role == Role::client)
