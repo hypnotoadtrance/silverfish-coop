@@ -20,6 +20,8 @@ namespace silverfish::native_guest_hurt
 
     void install_hooks();
     void uninstall_hooks();
+    void queue_passive_damage(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        double damage);
     void append_host(std::string& frame, RC::Unreal::UWorld* world);
     std::string_view play(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::string_view session, std::string_view visit, const Cue& cue);

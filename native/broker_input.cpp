@@ -36,6 +36,11 @@ namespace
     constexpr auto speaker_class = STR("/Game/Classes/NPCs/NPC_Characters/NPC_Broker.NPC_Broker_C");
     constexpr auto dialogue_class = STR("/Game/Classes/ScriptingActors/Dialogue_Controler_BP.Dialogue_Controler_BP_C");
     constexpr auto dialogue_table = STR("/Game/Classes/Libraries/Tables_Dialogue/Dialogue_Broker_DT.Dialogue_Broker_DT");
+    constexpr auto scientist_world = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01");
+    constexpr auto scientist_speaker = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.NPC_DrMosby_C_1");
+    constexpr auto scientist_class = STR("/Game/Classes/NPCs/NPC_Characters/NPC_DrMosby.NPC_DrMosby_C");
+    constexpr auto scientist_conversation = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.Dialogue_Controler_BP_C_1");
+    constexpr auto scientist_dialogue_table = STR("/Game/Classes/Libraries/Tables_Dialogue/Dialogue_DrMosby_DT.Dialogue_DrMosby_DT");
     constexpr auto quests_table = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
     constexpr auto response_type = STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct");
     constexpr auto station_path = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01:PersistentLevel.ItemRequest_TradeStation_BP_C_1");
@@ -61,6 +66,12 @@ namespace
          STR("Broker_Questline_01"), STR("/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C"),
          STR("BrokerQuest_02"), STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_1Mil.Item_DebtVoucher_1Mil_C"),
          2, 0, 1000000, drill_flags},
+        {"Clt_Tape_StoneMaze_01", nullptr, scientist_conversation, STR("Mosby_DrillQuest_01"),
+         STR("/Game/Classes/Items/DataTapes/DataTape_StoneMaze_01.DataTape_StoneMaze_01_C"), nullptr,
+         STR("/Game/Classes/Armor_Items/Armor_HazOp.Armor_HazOp_C"), 2, 7500, 0, {}, 1, true},
+        {"Clt_DrillHead", STR("Clt_Tape_StoneMaze_01"), scientist_conversation, STR("Mosby_DrillQuest_02"),
+         STR("/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C"), nullptr,
+         STR("/Game/Classes/Armor_Items/Armor_HazzardSuit.Armor_HazzardSuit_C"), 2, 10000, 0, {}, 1, true},
     };
 
     struct Scope
@@ -315,12 +326,13 @@ namespace
     const void* cooked_offer(U::UWorld* world, const Quest& profile)
     {
         namespace broker = silverfish::native_broker_input;
-        if (!broker::resident_speaker(world)) return nullptr;
+        if (!live(world) || world->GetPathName() != (profile.scientist ? scientist_world : world_path) ||
+            !broker::resident_offer_speaker(world)) return nullptr;
         auto* conversation = find<U::UObject>(profile.conversation);
         if (!exact(conversation, find<U::UClass>(dialogue_class)) || !conversation->HasAnyFlags(U::RF_WasLoaded) ||
             !in_world(conversation, world) ||
             static_cast<U::AActor*>(conversation)->GetLevel() != object(world, STR("PersistentLevel"))) return nullptr;
-        auto* table = find<U::UDataTable>(dialogue_table);
+        auto* table = find<U::UDataTable>(profile.scientist ? scientist_dialogue_table : dialogue_table);
         auto* journal = find<U::UDataTable>(quests_table);
         auto* schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Conversation_Struct.Conversation_Struct"));
         auto* response_schema = find<U::UScriptStruct>(response_type);
@@ -328,13 +340,14 @@ namespace
         auto* pointer = field<U::FStructProperty>(conversation, STR("ConversationPointer"));
         auto* priority = field<U::FBoolProperty>(conversation, STR("Prioroty"));
         const U::FName row{profile.row, U::FNAME_Find};
+        const U::FName root{profile.scientist ? STR("Mosby_Greet") : profile.row, U::FNAME_Find};
         const auto quest_id = RC::to_wstring(profile.id);
         const U::FName quest{quest_id.c_str(), U::FNAME_Find};
         if (!table || !journal || !schema || !response_schema || !handle || table->GetRowStruct().Get() != schema ||
             table->GetRowMap().Num() > 256 || row.IsNone() || quest.IsNone() ||
-            !priority || !priority->GetPropertyValueInContainer(conversation) ||
+            (!profile.scientist && (!priority || !priority->GetPropertyValueInContainer(conversation))) ||
             !pointer || pointer->GetStruct().Get() != handle ||
-            !row_pointer(pointer->ContainerPtrToValuePtr<void>(conversation), handle, table, row)) return nullptr;
+            !row_pointer(pointer->ContainerPtrToValuePtr<void>(conversation), handle, table, root)) return nullptr;
 
         const auto* line = table->FindRowUnchecked(row);
         auto* responses = field<U::FArrayProperty>(schema, STR("PlayerResponces_6_DA452ED342AF8EEEC7BD299C134AF0F3"));
@@ -342,7 +355,7 @@ namespace
         if (!line || !response_row || response_row->GetStruct().Get() != response_schema) return nullptr;
         U::FScriptArrayHelper choices(responses, responses->ContainerPtrToValuePtr<void>(line));
         if (choices.Num() != profile.choices) return nullptr;
-        const auto* result = choices.GetRawPtr(0);
+        const auto* result = choices.GetRawPtr(profile.response_index);
         auto* terminal = field<U::FBoolProperty>(response_schema, STR("Terminate_Convo_5_BAA128604982D7FC877B498C6500026C"));
         auto* activate = field<U::FArrayProperty>(response_schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
         auto* activated = activate ? U::CastField<U::FStructProperty>(activate->GetInner()) : nullptr;
@@ -441,6 +454,17 @@ namespace silverfish::native_broker_input
             static_cast<U::AActor*>(actor)->GetLevel() == object(world, STR("PersistentLevel")) ? actor : nullptr;
     }
 
+    U::UObject* resident_offer_speaker(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world)) return nullptr;
+        if (world->GetPathName() != scientist_world) return resident_speaker(world);
+        auto* actor = find<U::UObject>(scientist_speaker);
+        auto* alive = field<U::FBoolProperty>(actor, STR("Alive"));
+        return exact(actor, find<U::UClass>(scientist_class)) && actor->HasAnyFlags(U::RF_WasLoaded) && in_world(actor, world) &&
+            static_cast<U::AActor*>(actor)->GetLevel() == object(world, STR("PersistentLevel")) &&
+            alive && alive->GetPropertyValueInContainer(actor) ? actor : nullptr;
+    }
+
     const Quest* quest(std::string_view id)
     {
         const auto match = std::ranges::find(quests, id, &Quest::id);
@@ -454,7 +478,7 @@ namespace silverfish::native_broker_input
 
     const Quest* selected_offer(U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
     {
-        auto* speaker = resident_speaker(world);
+        auto* speaker = resident_offer_speaker(world);
         if (!speaker || !selected_response(world, pawn, menu, response) || object(menu, STR("Speaking_NPC")) != speaker) return nullptr;
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
         if (!entry || entry->GetStruct().Get() != find<U::UScriptStruct>(response_type)) return nullptr;

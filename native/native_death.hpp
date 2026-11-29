@@ -49,6 +49,8 @@ namespace silverfish::native_death
     bool publish_resident_hit(RC::Unreal::UWorld*, std::uint64_t visit, std::uint64_t sequence);
     bool resident_hit_matches(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::uint64_t visit, std::uint64_t sequence);
+    // Admit a verified guest-local fatal outcome without replaying its stock presentation.
+    bool resident_passive_fatal(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, bool commit);
 
     // Call after verified standing projection on this save, with the original fatal sequence.
     bool rearm_resident(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,

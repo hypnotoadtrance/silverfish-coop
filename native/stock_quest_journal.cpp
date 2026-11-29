@@ -1,12 +1,16 @@
 #include "stock_quest_journal.hpp"
 
 #include "guest_join.hpp"
+#include "local_bridge.hpp"
 #include "session_observation.hpp"
+#include "weather_reflection.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
+#include <deque>
 #include <exception>
 #include <format>
 #include <memory>
@@ -17,9 +21,12 @@
 #include <Helpers/String.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Hooks.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectHashTables.hpp>
@@ -106,7 +113,7 @@ namespace
             return data->FindValue(&name, layout, hash(), equal());
         }
 
-        void* add(U::FScriptMap* data, const U::FName& name, U::FStructProperty* row) const
+        void* add(U::FScriptMap* data, const U::FName& name, U::FProperty* row) const
         {
             return data->FindOrAdd(&name, layout, hash(), equal(), [&](void* key_value, void* row_value) {
                 key->InitializeValue(key_value);
@@ -296,6 +303,8 @@ namespace
         return seat && current_save(world, seat->pawn, seat->controller, seat->save) ? seat->save : nullptr;
     }
 
+#include "stock_quest_photo.inc"
+
     std::optional<std::vector<Row>> collect(U::UObject* save, const QuestMap& quests, U::UDataTable* table,
         bool resolve_tracked)
     {
@@ -342,6 +351,37 @@ namespace
         void operator()(void* value) const { property->DestroyAndFreeValue(value); }
     };
     using PropertyValue = std::unique_ptr<void, PropertyDeleter>;
+
+    bool sync_mosby_progress(U::UObject* save, std::span<const Row> rows)
+    {
+        const auto completed = [&](std::string_view quest) {
+            const auto row = std::ranges::find(rows, quest, &Row::id);
+            return row != rows.end() && row->step == -10 && row->final == 2;
+        };
+        const bool readings = completed("Clt_Tape_StoneMaze_01");
+        const bool drill = completed("Clt_DrillHead");
+        if (!readings && !drill) return true;
+
+        auto* property = field<U::FMapProperty>(save, STR("Flags"));
+        auto* stage = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+        NameMap flags;
+        if (!stage || stage->GetSize() != sizeof(int) || !flags.bind(save, STR("Flags"), stage, flag_limit))
+            return false;
+        auto* values = flags.data(save);
+        const auto retain = [&](const U::TCHAR* name) {
+            const U::FName key{name, U::FNAME_Find};
+            if (key.IsNone()) return false;
+            auto* slot = flags.find_value(values, key);
+            if (!slot && values->GetMaxIndex() < flag_limit) slot = flags.add(values, key, stage);
+            if (!slot) return false;
+            if (stage->GetPropertyValue(slot) < 1) stage->SetPropertyValue(slot, 1);
+            return stage->GetPropertyValue(slot) >= 1;
+        };
+
+        // A completed stock Readings turn-in enables Mosby's follow-up.
+        // A guest may already have heard it and reached stage 2 locally.
+        return (!readings || retain(STR("Mosby_SM_Readings"))) && (!drill || retain(STR("Mosby_DrillTest")));
+    }
 
     journal::Projection apply(U::UWorld* world, std::string_view visit, std::string_view map,
         std::span<const std::string_view> rows)
@@ -417,6 +457,9 @@ namespace
                 return {"native_quest_journal_readback_mismatch"};
             }
         }
+        if (map == "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01" &&
+            (guest_save(world, visit, map) != save || !sync_mosby_progress(save, next.rows)))
+            return {"native_quest_journal_mosby_unavailable"};
         last = std::move(next);
         return {"applied", last.rows.size()};
     }
@@ -478,7 +521,11 @@ std::string journal::guest_rows(U::UWorld* world)
     catch (const std::exception&) { return {}; }
 }
 
+#include "stock_quest_photo_hooks.inc"
+
 void journal::clear(U::UWorld* world)
 {
     if (U::IsInGameThreadRaw() && (!world || last.world.Get() == world)) last = {};
+    if (U::IsInGameThreadRaw() && (!world || photo_guest.world.Get() == world)) photo_guest = {};
+    if (U::IsInGameThreadRaw() && !world) photo_host = {};
 }

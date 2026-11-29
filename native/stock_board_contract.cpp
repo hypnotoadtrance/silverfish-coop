@@ -275,11 +275,12 @@ namespace
         if (source != Source::board)
         {
             auto* actor = U::Cast<U::AActor>(source == Source::broker_station
-                ? broker_input::resident_station(world) : broker_input::resident_speaker(world));
+                ? broker_input::resident_station(world) : broker_input::resident_offer_speaker(world));
             auto* redemption = find<U::UEnum>(turn_in_enum_path);
             if (!actor || !redemption || !authority(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return {};
+            const int turn_in = host.map == "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01" ? 4 : 1;
             return Context{world, driver, instance, local.actor, local.save, seat->actor, seat->save,
-                Board{actor, actor->GetClassPrivate(), redemption, nullptr, nullptr, 1}};
+                Board{actor, actor->GetClassPrivate(), redemption, nullptr, nullptr, turn_in}};
         }
         const auto board = resolve(world, name);
         if (!board || !authority(board->actor)) return {};
@@ -776,6 +777,45 @@ namespace
 
     struct Effect { U::FName key; int amount{}; };
 
+    std::optional<std::vector<Effect>> scientist_offer_effects(const QuestFields& fields, const Map& active,
+        const Map& flags, const broker_input::Quest& offer, const void* row)
+    {
+        const auto objectives = item_classes(fields.objectives, row, 1, true);
+        const auto rewards = item_classes(fields.items, row, 1, true);
+        if (fields.final->GetPropertyValueInContainer(row) != 2 || fields.kind->GetPropertyValueInContainer(row) != 1 ||
+            fields.cash->GetPropertyValueInContainer(row) != offer.cash || fields.xp->GetPropertyValueInContainer(row) != 3 ||
+            !fields.consumed->GetPropertyValueInContainer(row) || !objectives || objectives->size() != 1 ||
+            objectives->front().type != find<U::UClass>(offer.objective) || !rewards || rewards->size() != 1 ||
+            rewards->front().type != find<U::UClass>(offer.reward)) return {};
+
+        const U::FName readings{STR("Mosby_SM_Readings"), U::FNAME_Find};
+        if (readings.IsNone()) return {};
+        const int stage = flag_value(flags, readings).value_or(0);
+        std::vector<Effect> result;
+        const auto retain = [&](U::FName name, int value) {
+            if (name.IsNone()) return false;
+            result.push_back({name, std::max(value, flag_value(flags, name).value_or(0))});
+            return true;
+        };
+        // A guest already reached the authored offer through the stock choices.
+        // Mirror their qualifying topics when the party accepts the quest.
+        if (!offer.predecessor)
+        {
+            if (stage != 0 || !retain(U::FName{STR("Topic_EatherDrill"), U::FNAME_Find}, 1) ||
+                !retain(U::FName{STR("Topic_DrillData"), U::FNAME_Find}, 1)) return {};
+        }
+        else
+        {
+            const U::FName predecessor{offer.predecessor, U::FNAME_Find};
+            const U::FName tested{STR("Mosby_DrillTest"), U::FNAME_Find};
+            const auto* parent = predecessor.IsNone() ? nullptr : active.get(predecessor);
+            if (!parent || fields.step->GetPropertyValueInContainer(parent) != complete || stage < 1 ||
+                tested.IsNone() || flag_value(flags, tested).value_or(0) >= 1 || !retain(readings, 2) ||
+                !retain(U::FName{STR("Topic_MicroDrill"), U::FNAME_Find}, 1)) return {};
+        }
+        return result;
+    }
+
     std::optional<std::vector<Effect>> effects(const Context& context, const QuestFields& fields, const Map& flags, void* row)
     {
         Map set, reputation;
@@ -1082,7 +1122,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     const bool start = verb == "start", applying = mode == "apply";
     const auto* broker = source == Source::board ? nullptr : broker_input::quest(quest);
     if ((!start && verb != "turnin") || (!applying && mode != "inspect") || !quest_id(quest) ||
-        (source != Source::board && (!broker || start != (source == Source::broker_dialogue))) ||
+        (source != Source::board && (!broker || start != (source == Source::broker_dialogue) ||
+            (broker->scientist && source != Source::broker_dialogue))) ||
         !args_text(pawn) || !args_text(board) || (applying ? inspected.size() < 3 || inspected.size() > 4 : !inspected.empty()))
         return refusal("arguments");
     const auto room = context(host, pawn, board, source);
@@ -1118,17 +1159,27 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             auto* stock = templates ? templates->FindRowUnchecked(*key) : nullptr;
             if (!broker_input::authored_offer(room->world, *broker) || !stock ||
                 fields.start(stock) != 1 ||
-                fields.redeem->GetPropertyValueInContainer(stock) != room->board.turn_in ||
-                !recipe(fields, active, flags, *key, stock, broker)) return refusal("dialogue_offer_unqualified");
-            const U::FName predecessor{broker->predecessor, U::FNAME_Find};
-            const auto* parent = predecessor.IsNone() ? nullptr : active.get(predecessor);
-            if (!parent || fields.step->GetPropertyValueInContainer(parent) != complete)
-                return refusal("dialogue_predecessor_incomplete");
-            for (const auto flag : broker->issue_flags)
+                fields.redeem->GetPropertyValueInContainer(stock) != room->board.turn_in)
+                return refusal("dialogue_offer_unqualified");
+            if (broker->scientist)
             {
-                const U::FName name{flag.data(), U::FNAME_Find};
-                if (name.IsNone()) return refusal("dialogue_effect_unqualified");
-                expected_effects.push_back({name, std::max(1, flag_value(flags, name).value_or(0))});
+                auto effects = scientist_offer_effects(fields, active, flags, *broker, stock);
+                if (!effects) return refusal("dialogue_effect_unqualified");
+                expected_effects = std::move(*effects);
+            }
+            else
+            {
+                if (!recipe(fields, active, flags, *key, stock, broker)) return refusal("dialogue_offer_unqualified");
+                const U::FName predecessor{broker->predecessor, U::FNAME_Find};
+                const auto* parent = predecessor.IsNone() ? nullptr : active.get(predecessor);
+                if (!parent || fields.step->GetPropertyValueInContainer(parent) != complete)
+                    return refusal("dialogue_predecessor_incomplete");
+                for (const auto flag : broker->issue_flags)
+                {
+                    const U::FName name{flag.data(), U::FNAME_Find};
+                    if (name.IsNone()) return refusal("dialogue_effect_unqualified");
+                    expected_effects.push_back({name, std::max(1, flag_value(flags, name).value_or(0))});
+                }
             }
             offer = stock;
         }

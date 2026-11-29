@@ -292,6 +292,8 @@ std::optional<health::OrdinaryDamage> health::observe_ordinary(const session_obs
         retire_ordinary();
         return {};
     }
+    if (guard->dead) native_guest_sickness::retire_local_tick();
+    else native_guest_sickness::observe_local_tick(pawn.actor, visit->save, visit->session, visit->visit);
     return guard;
 }
 
@@ -299,6 +301,7 @@ void health::retire_ordinary()
 {
     if (!U::IsInGameThreadRaw()) return;
     if (binding.ordinary) binding = {};
+    native_guest_sickness::retire_local_tick();
     retire_ordinary_damage();
 }
 
@@ -345,6 +348,7 @@ void health::retire_resident_host_vitals()
 
 std::optional<health::Prepared> health::prepare(std::span<const std::string_view> fields, bool ordinary)
 {
+    if (ordinary && native_guest_sickness::pending_local_tick()) return {};
     if (!U::IsInGameThreadRaw() || !binding.id || binding.ordinary != ordinary || (fields.size() != 9 && fields.size() != 11 &&
         fields.size() != 12 && fields.size() != 14 && fields.size() != 15 && fields.size() != 16) ||
         fields[1] != "native-guest-health-project" || fields[2] != binding.map || fields[3] != binding.session ||

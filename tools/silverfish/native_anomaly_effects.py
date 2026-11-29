@@ -11,8 +11,8 @@ from .native_guest_drop_record import valid_id, valid_position
 
 KEY = "native_anomaly_cues"
 PLAY_CUES = "native-anomaly-play-cues"
-RESIDENT_DRUM_BLAST = "native-resident-drum-blast-play"
-DRUM_BLAST_VIEW = "native_drum_blast_view"
+RESIDENT_STOCK_EXPLOSION = "native-resident-stock-explosion-play"
+STOCK_EXPLOSION_VIEW = "native_stock_explosion_view"
 VORTEX_SENSORS = "native_vortex_sensors"
 ELECTRODE_PHASES = "native_electrode_phases"
 ANGLER_COLORS = "native_angler_colors"
@@ -32,6 +32,7 @@ RESIDENT_FIXED = "native-resident-fixed-explosives-project"
 FIXED_EXPLOSIVE_VIEW = "native_fixed_explosive_view"
 MAX_FIXED_ROSTER_BYTES = 28 * 1024
 FIXED_CUES = ("powerbox", "fixedtank", "fixedfire")
+STOCK_EXPLOSION_CUES = frozenset(("fueldrum", "canister", "pipebomb", "flashbang", *FIXED_CUES))
 OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue", "observerpurple", "observergold")
 OTHER_PROP_BREAKS = ("ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips", "woodsplinters")
 PROP_BREAK_CUES = ("bottle", *OTHER_PROP_BREAKS)
@@ -105,8 +106,8 @@ def mobile_canister_resident_reply(raw, fields):
     return _resident_roster_reply(raw, fields, "native-resident-mobile-canisters-reply", MOBILE_CANISTER_VIEW)
 
 
-def drum_blast_resident_reply(raw, fields):
-    return _resident_roster_reply(raw, fields, "native-resident-drum-blast-reply", DRUM_BLAST_VIEW)
+def stock_explosion_resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-stock-explosion-reply", STOCK_EXPLOSION_VIEW)
 
 
 def valid_mobile_canisters(states):
@@ -205,10 +206,11 @@ class MobileCanisterPlayback:
             await _project_resident_roster(self, client, visit, RESIDENT_MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, states)
 
 
-class ResidentDrumBlastPlayback:
+class ResidentStockExplosionPlayback:
     def __init__(self):
         self.lease = None
         self.played = deque(maxlen=4 * MAX_CUES)
+        self.retry = None
 
     async def project(self, client, frame, visit):
         if not _current_roster(client, frame, visit):
@@ -221,24 +223,30 @@ class ResidentDrumBlastPlayback:
         if self.lease != (visit, save):
             self.lease = visit, save
             self.played.clear()
+            self.retry = None
         for row in cues:
             if type(row) is not list or len(row) != 5:
                 continue
             serial, kind, position, scale, volume = row
-            if (kind != "fueldrum" or type(serial) is not int or not 0 < serial < 2**31 or serial in self.played
+            if (type(kind) is not str or kind not in STOCK_EXPLOSION_CUES
+                    or type(serial) is not int or not 0 < serial < 2**31 or serial in self.played
                     or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
                     or type(volume) not in (int, float) or not 0 <= volume <= 10):
                 continue
+            if self.retry and self.retry[0] == serial and time.monotonic() < self.retry[1]:
+                continue
             location = "|".join(f"{axis:.3f}" for axis in position)
-            payload = f"{serial}|{location}|{scale:.5f}|{volume:.5f}"
+            payload = f"{serial}|{kind}|{location}|{scale:.5f}|{volume:.5f}"
             try:
-                result = await client.bridge.command(RESIDENT_DRUM_BLAST, area, session, epoch, save, pawn, payload,
+                result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                     timeout=.35, update_status=False, skip_if_busy=True)
             except (OSError, RuntimeError, ValueError):
-                return
+                result = {}
             if (client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save
-                    and result.get(DRUM_BLAST_VIEW) == {"map": area, "epoch": epoch}):
+                    and result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}):
                 self.played.append(serial)
+            else:
+                self.retry = (serial, time.monotonic() + .25)
             return
 
 

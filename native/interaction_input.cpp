@@ -1697,7 +1697,8 @@ namespace
         const void* parameters)
     {
         if (!resident.binding.generation || resident.binding.host ||
-            resident.map != "/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01" ||
+            (resident.map != "/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01" &&
+             resident.map != "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01") ||
             !function || iteration.OriginalFunctionCallPrevented()) return;
         static const Unreal::FName click{STR("BndEvt__PlayerResponce_Widget_Button_0_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature")};
         static const Unreal::FName graph{STR("ExecuteUbergraph_PlayerResponce_Widget")};
@@ -1724,7 +1725,7 @@ namespace
         const auto now = Clock::now();
         prune_resident_presses(now);
         if (resident.count == pending_limit || resident_sequence == max_sequence) return;
-        auto* speaker = broker::resident_speaker(world);
+        auto* speaker = broker::resident_offer_speaker(world);
         if (!speaker) return;
         for (std::size_t offset = 0; offset < resident.count; ++offset)
         {

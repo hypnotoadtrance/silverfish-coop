@@ -5,7 +5,7 @@
 #include "guest_world_view.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
-#include "stock_drum_blast.hpp"
+#include "stock_explosion_cue.hpp"
 #include "title_startup.hpp"
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -788,12 +788,12 @@ namespace
     }
 }
 
-unsigned silverfish::stock_drum_blast::play(U::AActor* pawn, const Vector& point, double scale, double volume)
+unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& media, const Vector& point, double scale, double volume)
 {
     if (!U::IsInGameThreadRaw() || !live(pawn)) return {};
     const U::FWeakObjectPtr seat{pawn};
-    const U::FWeakObjectPtr visual{asset(particle, system_class)};
-    const U::FWeakObjectPtr sound_asset{asset(sound, meta_sound)};
+    const U::FWeakObjectPtr visual{asset(media.particle, system_class)};
+    const U::FWeakObjectPtr sound_asset{asset(media.sound, meta_sound)};
     auto* falloff = asset(attenuation, STR("/Script/Engine.SoundAttenuation"));
     if (seat.Get() != pawn) return {};
     unsigned played{};

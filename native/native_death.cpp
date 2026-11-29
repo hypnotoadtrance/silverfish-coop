@@ -1781,6 +1781,8 @@ namespace
             outputs = damage_outputs(scope.damage, parameters, frame);
         iteration.PreventOriginalFunctionCall();
         if (!iteration.OriginalFunctionCallPrevented()) return false;
+        if (scope.ordinary && callee == scope.direct && scope.pawn.object.Get() == context)
+            silverfish::native_guest_sickness::note_local_sickness_damage(context, callee, frame);
         if (callee == scope.damage.damage)
         {
             ++scope.deal_blocked;
@@ -2357,6 +2359,21 @@ bool silverfish::native_death::resident_hit_matches(Unreal::UWorld* world, Unrea
     const auto* member = resident_target(world, pawn);
     return member && member->delivery != FatalDelivery::standing && member->sequence == sequence &&
         member->ownership.save.Get() == save;
+}
+
+bool silverfish::native_death::resident_passive_fatal(Unreal::UWorld* world, Unreal::UObject* pawn,
+    Unreal::UObject* save, bool commit)
+{
+    if (!Unreal::IsInGameThreadRaw() || !resident_death_scope.intercept_fatal ||
+        next_resident_hit >= resident_serial_limit) return false;
+    auto* member = resident_target(world, pawn);
+    if (!member || member->ownership.save.Get() != save || member->delivery != FatalDelivery::standing) return false;
+    if (commit)
+    {
+        member->sequence = ++next_resident_hit;
+        member->delivery = FatalDelivery::pending;
+    }
+    return true;
 }
 
 bool silverfish::native_death::rearm_resident(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,

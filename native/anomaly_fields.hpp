@@ -27,8 +27,8 @@ namespace silverfish::native_anomaly_fields
     bool apply_ordinary_mobile_canisters(RC::Unreal::UWorld* world, std::string_view roster);
 
     const std::string& ordinary_drum_fire_rows(RC::Unreal::UWorld* world);
-    std::string ordinary_drum_blast_rows(RC::Unreal::UWorld* world);
-    bool apply_ordinary_drum_blast(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+    std::string ordinary_stock_explosion_rows(RC::Unreal::UWorld* world);
+    bool apply_ordinary_stock_explosion(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view visit, std::string_view frame);
     bool apply_ordinary_drum_fire(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view visit, std::string_view frame);

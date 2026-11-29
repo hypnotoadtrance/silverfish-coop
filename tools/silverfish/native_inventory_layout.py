@@ -30,7 +30,9 @@ _RETRYABLE = {
     "native_inventory_layout_owner", "native_inventory_layout_reply_unavailable",
     "native_guest_save_scope_changed",
     "native_personal_consumable_host_unavailable", "native_personal_consumable_reply_unavailable",
+    "native_passive_tick_host_unavailable", "native_passive_tick_owner", "native_passive_tick_reply_unavailable",
     "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
+    "stock_photo_owner_unavailable", "stock_photo_reply_unavailable",
 }
 
 
@@ -68,6 +70,7 @@ class PersonalInput:
     result_key: ClassVar[str]
     body_key: ClassVar[str]
     affects_health: ClassVar[bool] = False
+    affects_quest_journal: ClassVar[bool] = False
     scope: tuple[str, str, str, str, str]
     sequence: int
     body: str
@@ -294,6 +297,8 @@ class GuestPersonalActions:
         except (RuntimeError, ValueError) as error:
             if str(error) in _RETRYABLE:
                 return True
+            if record.affects_quest_journal:
+                client.stock_quest_journal.applied = None
             client.control.event(f"{record.event}_rejected", sequence=record.sequence,
                                  operation_id=operation, reason=str(error)[:160])
             return False

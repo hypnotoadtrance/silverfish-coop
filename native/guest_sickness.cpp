@@ -2,15 +2,23 @@
 
 #include "anomaly_fields.hpp"
 #include "enemy_loot.hpp"
+#include "guest_health.hpp"
+#include "guest_hurt.hpp"
 #include "guest_regen.hpp"
+#include "native_death.hpp"
+#include "resident_party_view.hpp"
 #include "session_observation.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <format>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -36,11 +44,13 @@ namespace
     using Clock = std::chrono::steady_clock;
     using Address = std::uintptr_t;
     using Iteration = Hook::TCallbackIterationData<void>;
+    namespace sickness = silverfish::native_guest_sickness;
 
     constexpr auto pawn_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto instance_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
     constexpr auto infect_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:InfectPlayer");
     constexpr auto slow_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:SlowCheck");
+    constexpr auto direct_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:Deal_DirectDamage");
     constexpr auto check_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Check_SaveFlag");
     constexpr auto add_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Add_PointTo_SaveFlag");
     constexpr auto shadow_class = STR("/Game/Classes/Anomalies/ShadowSphere_BP.ShadowSphere_BP_C");
@@ -54,6 +64,8 @@ namespace
     constexpr auto max_entries = silverfish::session_observation::host_roster_limit;
     constexpr int max_flags = 16384;
     constexpr auto lease = std::chrono::seconds(2);
+    constexpr std::uint64_t tick_limit = std::uint64_t{1} << 53;
+    constexpr double severe_damage = 60.;
 
     bool opt_in(const char* name)
     {
@@ -265,6 +277,122 @@ namespace
         }
     };
 
+    enum VitalFlag : std::size_t { fatigue_flag, intox_flag, sickness_flag, vital_count };
+
+    const auto& vital_names()
+    {
+        static const std::array names{U::FName{STR("Player_Fatigue")}, U::FName{STR("Player_Intox")}, U::FName{STR("Sickness")}};
+        return names;
+    }
+
+    using VitalFlags = std::array<std::optional<std::int32_t>, vital_count>;
+
+    bool apply_flags(const Flags& flags, const VitalFlags& values)
+    {
+        const auto& names = vital_names();
+        std::array<Flag, vital_count> before{};
+        std::array<bool, vital_count> changed{};
+        for (std::size_t index = 0; index < names.size(); ++index)
+        {
+            if (!values[index]) continue;
+            before[index] = flags.read(names[index]);
+            changed[index] = before[index].value != *values[index];
+            if (!changed[index] || flags.write(names[index], before[index], *values[index])) continue;
+            for (std::size_t rollback = 0; rollback <= index; ++rollback)
+                if (changed[rollback]) flags.restore(names[rollback], before[rollback]);
+            return false;
+        }
+        return true;
+    }
+
+    using PassiveState = std::array<std::int32_t, vital_count>;
+
+    PassiveState read_flags(const Flags& flags)
+    {
+        const auto& names = vital_names();
+        return {flags.read(names[0]).value, flags.read(names[1]).value, flags.read(names[2]).value};
+    }
+
+    struct StockTick
+    {
+        PassiveState before{}, after{};
+        bool severe{};
+
+        bool valid() const
+        {
+            const auto fatigue_before = before[fatigue_flag], fatigue_after = after[fatigue_flag];
+            const auto intox = before[intox_flag], illness = std::clamp(before[sickness_flag], 0, 120);
+            return fatigue_before >= 0 && fatigue_before <= 100 && (fatigue_after == fatigue_before ||
+                (fatigue_before < 15 && fatigue_after == 15)) && intox >= 0 && intox <= 100 &&
+                after[intox_flag] == std::max(0, intox - 1) &&
+                (after[sickness_flag] == illness || after[sickness_flag] == illness - 1) &&
+                (!severe || illness >= 100) && (severe || before != after);
+        }
+    };
+
+    struct LocalTick
+    {
+        U::FWeakObjectPtr pawn, save, slow, direct;
+        std::string session, visit;
+        const U::FFrame* active{};
+        PassiveState before{};
+        bool severe{};
+        std::deque<sickness::ResidentTick> pending;
+    };
+    thread_local LocalTick local_tick;
+    std::uint64_t next_tick{};
+
+    bool local_tick_current()
+    {
+        const auto seat = silverfish::native_guest_health::client_damage_seat(local_tick.session, local_tick.visit, true);
+        return seat && seat->pawn == local_tick.pawn.Get() && object(seat->pawn, STR("Save")) == local_tick.save.Get()
+            && object(seat->instance, STR("SaveSlot_Ref")) == local_tick.save.Get();
+    }
+
+    void slow_pre(U::UObject* pawn, U::FFrame& frame)
+    {
+        if (local_tick.active || frame.Node() != local_tick.slow.Get() || pawn != local_tick.pawn.Get() ||
+            frame.Object() != pawn || !local_tick_current()) return;
+        auto* dead = field<U::FBoolProperty>(pawn, STR("Dead"));
+        Flags flags;
+        if (!dead || dead->GetPropertyValueInContainer(pawn) || !flags.bind(local_tick.save.Get())) return;
+        local_tick.before = read_flags(flags);
+        local_tick.severe = false;
+        local_tick.active = &frame;
+    }
+
+    void slow_post(const U::FFrame& frame)
+    {
+        if (local_tick.active != &frame) return;
+        local_tick.active = nullptr;
+        Flags flags;
+        if (!local_tick_current() || !flags.bind(local_tick.save.Get()) || next_tick + 1 >= tick_limit ||
+            local_tick.pending.size() >= 8) return;
+        const StockTick tick{local_tick.before, read_flags(flags), local_tick.severe};
+        if (!tick.valid()) return;
+        local_tick.pending.push_back({++next_tick, std::format("{},{},{},{},{},{},{}",
+            tick.before[sickness_flag], tick.after[sickness_flag], tick.before[intox_flag], tick.after[intox_flag],
+            tick.before[fatigue_flag], tick.after[fatigue_flag], tick.severe ? 1 : 0)});
+    }
+
+    std::optional<StockTick> tick_body(std::string_view body)
+    {
+        std::array<std::int32_t, 7> values{};
+        for (std::size_t index = 0; index < values.size(); ++index)
+        {
+            const auto separator = body.find(',');
+            if ((index + 1 == values.size()) != (separator == body.npos)) return {};
+            const auto part = body.substr(0, separator);
+            if (part.empty() || part.size() > 11) return {};
+            const auto parsed = std::from_chars(part.data(), part.data() + part.size(), values[index]);
+            if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size()) return {};
+            if (separator != body.npos) body.remove_prefix(separator + 1);
+        }
+        if (values[6] != 0 && values[6] != 1) return {};
+        const StockTick tick{{values[4], values[2], values[0]}, {values[5], values[3], values[1]}, values[6] == 1};
+        return tick.valid() ? std::optional{tick} : std::nullopt;
+    }
+
     struct Proof
     {
         int infect_reads{}, infect_writes{}, slow_reads{}, slow_writes{};
@@ -466,6 +594,7 @@ namespace
     void redirect(Iteration& iteration, U::UObject* receiver, U::FFrame& frame, void*)
     {
         if (!U::IsInGameThreadRaw() || iteration.OriginalFunctionCallPrevented()) return;
+        if (frame.Node() == local_tick.slow.Get()) slow_pre(receiver, frame);
         if (redirect_psy(iteration, receiver, frame)) return;
         if (!(sickness_routing || crossroads_routing || food_infection_scope) || !schema_bound) return;
         const bool lookup = frame.Node() == schema.check_flag;
@@ -771,21 +900,123 @@ bool silverfish::native_guest_sickness::project_vital_flags(U::UObject* private_
         private_save->HasAnyFlags(excluded) || !private_save->GetOuterPrivate() ||
         private_save->GetOuterPrivate()->GetPathName() != STR("/Engine/Transient")) return false;
     Flags flags;
-    if (!flags.bind(private_save)) return false;
-    static const std::array names{U::FName{STR("Player_Fatigue")}, U::FName{STR("Player_Intox")}, U::FName{STR("Sickness")}};
-    std::array<Flag, names.size()> before{};
-    std::array<bool, names.size()> changed{};
-    for (std::size_t index = 0; index < names.size(); ++index)
+    return flags.bind(private_save) && apply_flags(flags, values);
+}
+
+void sickness::observe_local_tick(U::UObject* pawn, U::UObject* save, std::string_view session, std::string_view visit)
+{
+    if (!available() || !resident_enabled()) return;
+    if (local_tick.pawn.Get() == pawn && local_tick.save.Get() == save &&
+        local_tick.session == session && local_tick.visit == visit) return;
+    local_tick = {};
+    auto* slow = find<U::UFunction>(slow_path);
+    auto* direct = find<U::UFunction>(direct_path);
+    if (!pawn || !save || !slow || slow->GetOuterPrivate() != pawn->GetClassPrivate() || slow->GetNumParms() ||
+        slow->GetReturnProperty() || slow->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !direct ||
+        direct->GetOuterPrivate() != pawn->GetClassPrivate() || direct->GetNumParms() != 4 ||
+        direct->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || direct->GetReturnProperty()) return;
+    local_tick.pawn = pawn;
+    local_tick.save = save;
+    local_tick.slow = slow;
+    local_tick.direct = direct;
+    local_tick.session = session;
+    local_tick.visit = visit;
+}
+
+void sickness::retire_local_tick()
+{
+    if (U::IsInGameThreadRaw()) local_tick = {};
+}
+
+const sickness::ResidentTick* sickness::pending_local_tick()
+{
+    return U::IsInGameThreadRaw() && !local_tick.pending.empty() && local_tick_current() ? &local_tick.pending.front() : nullptr;
+}
+
+void sickness::consume_local_tick(std::uint64_t sequence)
+{
+    if (const auto* tick = pending_local_tick(); tick && tick->sequence == sequence) local_tick.pending.pop_front();
+}
+
+void sickness::note_local_sickness_damage(U::UObject* pawn, U::UFunction* function, U::FFrame* frame)
+{
+    if (!local_tick.active || !frame || frame->PreviousFrame() != local_tick.active || frame->Object() != pawn ||
+        local_tick.pawn.Get() != pawn || local_tick.direct.Get() != function || !frame->Locals()) return;
+    auto* amount = parameter<U::FDoubleProperty>(function, STR("Damage"), 0);
+    auto* instigator = parameter<U::FObjectProperty>(function, STR("Instagator"), 8);
+    auto* cancel = parameter<U::FBoolProperty>(function, STR("ForceScopeCancel"), 0x20);
+    auto* args = frame->Locals();
+    local_tick.severe = local_tick.severe || (amount && instigator && cancel &&
+        amount->GetPropertyValueInContainer(args) == severe_damage &&
+        !instigator->GetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args)) &&
+        cancel->GetPropertyValueInContainer(args));
+}
+
+std::string_view sickness::apply_detached_tick(U::UObject* pawn, U::UObject* detached, U::UObject* stock,
+    std::string_view body)
+{
+    namespace death = silverfish::native_death;
+    const auto tick = tick_body(body);
+    if (!tick) return "native_passive_tick_invalid";
+    if (!silverfish::native_guest_regen::qualifies_detached_guest(pawn, detached, stock))
+        return "native_passive_tick_owner";
+    auto* actor = static_cast<U::AActor*>(pawn);
+    auto* world = actor->GetWorld();
+    auto* dead = field<U::FBoolProperty>(pawn, STR("Dead"));
+    if (!world || !dead || dead->GetPropertyValueInContainer(pawn) ||
+        silverfish::native_resident_party_view::downed(world, actor)) return "native_passive_tick_inactive";
+    Flags flags;
+    if (!flags.bind(detached)) return "native_passive_tick_schema";
+    const auto current = read_flags(flags);
+
+    VitalFlags result;
+    const auto before_sick = tick->before[sickness_flag];
+    const auto after_sick = tick->after[sickness_flag];
+    const bool decayed = after_sick < std::clamp(before_sick, 0, 120);
+    if (before_sick != after_sick)
     {
-        if (!values[index]) continue;
-        before[index] = flags.read(names[index]);
-        changed[index] = before[index].value != *values[index];
-        if (!changed[index] || flags.write(names[index], before[index], *values[index])) continue;
-        for (std::size_t rollback = 0; rollback <= index; ++rollback)
-            if (changed[rollback]) flags.restore(names[rollback], before[rollback]);
-        return false;
+        // Retain any unrelated dose applied on the authority during this tick.
+        if (current[sickness_flag] == before_sick) result[sickness_flag] = after_sick;
+        else if (decayed && current[sickness_flag] > 0) result[sickness_flag] = current[sickness_flag] - 1;
     }
-    return true;
+    if (tick->before[intox_flag] != tick->after[intox_flag] && current[intox_flag] > 0)
+        result[intox_flag] = current[intox_flag] - 1;
+    if (tick->before[fatigue_flag] != tick->after[fatigue_flag] && current[fatigue_flag] == tick->before[fatigue_flag])
+        result[fatigue_flag] = tick->after[fatigue_flag];
+
+    auto* hp = field<U::FDoubleProperty>(detached, STR("PlayerHealth"));
+    auto* delay = field<U::FDoubleProperty>(pawn, STR("Regen_Delay"));
+    auto* max_delay = field<U::FDoubleProperty>(pawn, STR("Max_RegenDelay"));
+    auto* actor_sickness = field<U::FIntProperty>(pawn, STR("Sickness"));
+    auto* actor_intox = field<U::FIntProperty>(pawn, STR("Intoxication"));
+    if (!hp || !delay || !max_delay || !actor_sickness || !actor_intox) return "native_passive_tick_schema";
+    const auto initial = hp->GetPropertyValueInContainer(detached);
+    const auto recovery_delay = max_delay->GetPropertyValueInContainer(pawn);
+    if (!std::isfinite(initial) || initial <= 0. || !std::isfinite(recovery_delay) || recovery_delay < 0.)
+        return "native_passive_tick_inactive";
+    const auto after_hp = initial - (tick->severe ? severe_damage : 0.);
+    const bool fatal = after_hp <= 0.;
+    if (fatal && !death::resident_passive_fatal(world, pawn, detached, false)) return "native_passive_tick_owner";
+    if (!apply_flags(flags, result)) return "mutation_unverified_passive_tick_flags";
+    if (const auto value = result[sickness_flag])
+        actor_sickness->SetPropertyValueInContainer(pawn, std::clamp(*value, 0, 120));
+    if (const auto value = result[intox_flag])
+        actor_intox->SetPropertyValueInContainer(pawn, *value);
+    if (tick->severe)
+    {
+        // Stock Deal_DirectDamage reduces current health and leaves its regeneration ceiling alone.
+        hp->SetPropertyValueInContainer(detached, after_hp);
+        if (fatal)
+        {
+            if (!death::resident_passive_fatal(world, pawn, detached, true)) return "mutation_unverified_passive_tick_fatal";
+        }
+        else
+        {
+            delay->SetPropertyValueInContainer(pawn, recovery_delay);
+            silverfish::native_guest_hurt::queue_passive_damage(world, pawn, detached, severe_damage);
+        }
+    }
+    return hp->GetPropertyValueInContainer(detached) == after_hp ? "applied" : "mutation_unverified_passive_tick_health";
 }
 
 void silverfish::native_guest_sickness::observe_resident(U::UObject* pawn, U::UObject* detached, U::UObject* stock)
@@ -819,6 +1050,7 @@ void silverfish::native_guest_sickness::install_hooks()
         resolve_psy_name = U::FName{STR("Resolve_PsyAttack"), U::FNAME_Add};
         shadow_feedback_callback = Hook::RegisterProcessLocalScriptFunctionPostCallback(
             [](Iteration&, U::UObject*, U::FFrame& frame, void*) {
+                slow_post(frame);
                 if (shadow_feedback_frame == &frame)
                 {
                     shadow_feedback_frame = nullptr;
@@ -836,6 +1068,7 @@ void silverfish::native_guest_sickness::uninstall_hooks()
     shadow_feedback_callback = Hook::ERROR_ID;
     shadow_feedback_frame = nullptr;
     shadow_feedback_pawn = U::FWeakObjectPtr{};
+    retire_local_tick();
     schema_bound = false;
     schema = {};
     entries = {};

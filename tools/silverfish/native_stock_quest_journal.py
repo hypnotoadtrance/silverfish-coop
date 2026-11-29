@@ -1,8 +1,10 @@
 """Relay the canonical stock quest journal for the resident native session."""
 
+import re
 import time
 
-from .content_paths import quest_id
+from . import native_guest_inventory, native_inventory_layout, party
+from .content_paths import actor_package, quest_id
 
 
 CAPTURE = "native-stock-quest-journal-capture"
@@ -12,6 +14,45 @@ HEADER = "native-stock-quest-journal"
 ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
 MAX_ROWS = 128
+PHOTO = "native-resident-stock-photo"
+PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
+PHOTO_RESULT = "native_resident_stock_photo"
+PHOTO_VISIT = "native_stock_photo_visit"
+_PHOTO_BODY_LIMIT = 578
+_PHOTO_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,95}")
+_PHOTO_REFUSAL = re.compile(r"stock_photo_[a-z_]{1,48}")
+
+
+class PhotoInput(native_inventory_layout.PersonalInput):
+    action = PHOTO
+    result_key = PHOTO_RESULT
+    body_key = "target"
+    affects_quest_journal = True
+
+
+def _photo_target(body):
+    if not isinstance(body, str) or not 0 < len(body) <= _PHOTO_BODY_LIMIT:
+        return None
+    fields = body.split("|")
+    if (len(fields) == 3 and actor_package(fields[0]) and _PHOTO_COMPONENT.fullmatch(fields[1])
+            and quest_id(fields[2])):
+        return tuple(fields)
+    return None
+
+
+def parse_photo_input(raw):
+    args = native_inventory_layout.scoped_input(raw, PHOTO_INPUT)
+    return PhotoInput(*args) if args and _photo_target(args[2]) else None
+
+
+def parse_photo_reply(raw, fields):
+    row = raw[:-1].split("\t") if len(raw) <= 2048 and raw.endswith("\n") and raw.isascii() else ()
+    if len(row) != 12 or len(fields) != 10 or tuple(row[:-1]) != (PHOTO + "-reply", "1", fields[0], *fields[2:]):
+        raise RuntimeError("The stock photo reply did not match its request")
+    outcome = row[-1]
+    if outcome not in native_inventory_layout.ACCEPTED and not _PHOTO_REFUSAL.fullmatch(outcome):
+        raise RuntimeError("The stock photo reply returned an unknown outcome")
+    return {PHOTO_RESULT: outcome}
 
 
 def _rows(records):
@@ -86,6 +127,33 @@ class HostView:
 
     def frame(self, area, epoch):
         return self.snapshot if self.snapshot and (self.snapshot["map"], self.snapshot["epoch"]) == (area, epoch) else None
+
+    async def record_photo(self, host, bridge, guest_id, character, operation, target):
+        parsed = native_inventory_layout.scoped_target(target, _PHOTO_BODY_LIMIT)
+        source = _photo_target(parsed[3]) if parsed else None
+        if not source or not native_inventory_layout._token(operation):
+            raise party.RuleError("stock_photo_invalid_target")
+        session, epoch, sequence, body = parsed
+        lookup = native_guest_inventory.HostSnapshots.visit
+        visit = lookup(host, guest_id, character, session, epoch)
+        native_visit = host.last_game.get(PHOTO_VISIT)
+        if (visit is None or type(native_visit) is not int or native_visit <= 0
+                or not host.resident_native_host or bridge.local_bridge is None
+                or host.party.get("wipe") or time.monotonic() - host.last_seen > 3):
+            raise party.RuleError("stock_photo_owner_unavailable")
+        try:
+            reply = await bridge.command(PHOTO, visit.area, operation, *source,
+                                         str(native_visit), character, visit.pawn, timeout=2, update_status=False)
+            outcome = reply[PHOTO_RESULT]
+        except (OSError, RuntimeError, KeyError) as error:
+            raise party.RuleError("stock_photo_reply_unavailable") from error
+        if lookup(host, guest_id, character, session, epoch) != visit or host.last_game.get(PHOTO_VISIT) != native_visit:
+            raise party.RuleError("stock_photo_owner_unavailable")
+        self.next_capture = 0.
+        if outcome not in native_inventory_layout.ACCEPTED:
+            raise party.RuleError(outcome)
+        return {PHOTO_RESULT: {"session": session, "visit": epoch, "map": visit.area, "character": character,
+                "sequence": sequence, "operation_id": operation, "target": body, "status": outcome}}
 
 
 class GuestView:

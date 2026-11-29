@@ -3,10 +3,11 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from tools.silverfish import native_inventory_layout as layout, native_resident_consumable as consumable, runtime, service
+from tools.silverfish import native_resident_passives as passives, party
 
 
 AREA = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
@@ -68,18 +69,59 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         bridge = runtime.Bridge(Path("."), None)
         crate = b"loot-crate-open\texact crate"
         meal = "\t".join((consumable.ACTION, *SCOPE, "1", MEAL)).encode("ascii")
+        illness = "104,103,7,6,11,15,1"
+        tick = "\t".join((passives.ACTION, *SCOPE, "1", illness)).encode("ascii")
         bridge.local_bridge = SimpleNamespace(
             input_ready=Mock(side_effect=(True, False)),
-            read_input=Mock(return_value=(crate, record(11), meal, record(12, MOVE_BACK),
+            read_input=Mock(return_value=(crate, record(11), meal, tick, record(12, MOVE_BACK),
                                          "\t".join((consumable.ACTION, *SCOPE, "2", KIT)).encode("ascii"))),
         )
         self.assertEqual(bridge.native_crate_inputs(), [crate])
         self.assertTrue(bridge.resident_personal_input_pending())
         self.assertEqual(bridge.resident_personal_inputs(), [
             layout.LayoutInput(SCOPE, 11, DELTA), consumable.ConsumableInput(SCOPE, 1, MEAL),
+            passives.PassiveInput(SCOPE, 1, illness),
             layout.LayoutInput(SCOPE, 12, MOVE_BACK), consumable.ContainerInput(SCOPE, 2, KIT),
         ])
         self.assertFalse(bridge.resident_personal_input_pending())
+
+    async def test_passive_tick_rejects_invalid_effects_and_settles_once_for_the_same_visit(self):
+        body = "104,103,7,6,11,15,1"
+        for malformed in ("92,91,0,0,0,0,1", "104,102,0,0,0,0,0", "0,0,7,5,0,0,0",
+                          "0,0,0,0,3,16,0", "0,0,0,0,0,0,0", "2147483648,120,0,0,0,0,0"):
+            with self.subTest(malformed=malformed):
+                self.assertFalse(passives.valid_body(malformed))
+        self.assertTrue(passives.valid_body("135,120,0,0,0,0,0"))
+        self.assertTrue(passives.valid_body("0,-1,0,0,0,0,0"))
+
+        request = passives.PassiveInput(SCOPE, 4, body)
+        operation = request.operation(NAMESPACE)
+        owner = passives.HostPassiveTicks()
+        seat = SimpleNamespace(pawn=PAWN, area=AREA)
+        host = SimpleNamespace(resident_native_host=True, last_seen=time.monotonic(),
+                               party={"players": {OWNER: {"downed": False}}},
+                               guest_lease_ids=lambda: {OWNER: "lease"},
+                               relay=SimpleNamespace(guest_runtime_id=Mock(return_value="runtime1")))
+        bridge = SimpleNamespace(local_bridge=object())
+        native = {"status": "applied", "map": AREA, "pawn": PAWN, "character": OWNER, "health_after": 12}
+        with (patch.object(passives.native_guest_inventory.HostSnapshots, "visit", return_value=seat) as visit,
+              patch.object(passives, "combat_command", AsyncMock(return_value=native)) as apply):
+            result = await owner.apply(host, bridge, "guest", OWNER, operation, request.target)
+            self.assertTrue(request.verifies(result[passives.RESULT], OWNER, operation))
+            self.assertEqual(await owner.apply(host, bridge, "guest", OWNER, operation, request.target), result)
+            apply.assert_awaited_once_with(bridge, (passives.ACTION, PAWN, OWNER, body), operation, timeout=3)
+            with self.assertRaisesRegex(party.RuleError, "sequence_conflict"):
+                await owner.apply(host, bridge, "guest", OWNER, "e" * 32, request.target)
+            host.relay.guest_runtime_id.return_value = "runtime2"
+            rejoined = passives.PassiveInput(SCOPE, 1, body)
+            rejoined_nonce = rejoined.operation(uuid.uuid4())
+            self.assertTrue(rejoined.verifies(
+                (await owner.apply(host, bridge, "guest", OWNER, rejoined_nonce, rejoined.target))[passives.RESULT],
+                OWNER, rejoined_nonce))
+            self.assertEqual(apply.await_count, 2)
+            visit.return_value = None
+            with self.assertRaisesRegex(party.RuleError, "host_unavailable"):
+                await owner.apply(host, bridge, "guest", OWNER, operation, request.target)
 
     def test_native_consumables_accept_stock_and_mod_items_with_bounded_effects(self):
         self.assertEqual(consumable.parse_body(MEAL), (FIRST, FOOD_CLASS, 2))

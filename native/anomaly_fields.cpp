@@ -5,7 +5,7 @@
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
 #include "stock_enemy_drops.hpp"
-#include "stock_drum_blast.hpp"
+#include "stock_explosion_cue.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
@@ -130,6 +130,8 @@ namespace
     std::array<U::FName, canister_classes.size()> canister_names;
     std::array<U::FName, 16> canister_events;
     U::FName fuel_drum, fuel_drum_graph, prop_broken, receive_tick, drum_fire_name, drum_explosion_name, standing_tank_name;
+    U::FName stock_detonate, stock_spawn_explosion;
+    std::array<U::FName, 3> explosion_prop_graphs;
     U::FName user_construction_script, scrap_wood_post_name;
     std::array<U::FName, 5> fixed_prop_events;
     U::FName destructible_name, landmine_name, detonate_mine;
@@ -632,19 +634,20 @@ namespace
     thread_local std::array<DrumFire, 4> drum_fires;
     thread_local std::array<DrumFire, 4> sampled_drum_fires;
 
-    struct DrumBlast
+    struct StockExplosion
     {
         std::array<double, 3> point;
         double scale, volume;
+        const silverfish::stock_explosion_cue::Media* media{};
     };
 
-    void queue_drum_blast(U::UWorld* world, const DrumBlast& blast);
+    void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast);
 
     struct DrumBreak
     {
         const Iteration* call{};
         U::FWeakObjectPtr source, world, child;
-        std::optional<DrumBlast> blast;
+        std::optional<StockExplosion> blast;
     };
     thread_local std::array<DrumBreak, 4> drum_breaks;
 
@@ -712,7 +715,7 @@ namespace
         const auto blast = ended->blast;
         *ended = {};
         if (!world || call.OriginalFunctionCallPrevented()) return;
-        if (blast) queue_drum_blast(world, *blast);
+        if (blast) queue_stock_explosion(world, *blast);
         if (!child ||
             std::ranges::any_of(drum_fires, [child](const auto& slot) { return slot.actor.Get() == child; })) return;
         const auto slot = std::ranges::find_if(drum_fires, [world](const auto& fire) {
@@ -1549,7 +1552,7 @@ namespace
 #include "anomaly_fixed_props.inc"
 #include "anomaly_mobile_props.inc"
 #include "anomaly_drum_fire.inc"
-#include "anomaly_drum_blast.inc"
+#include "anomaly_stock_explosion.inc"
 
     struct TravelSpawn
     {
@@ -2424,36 +2427,37 @@ namespace silverfish::native_anomaly_fields
         return sample_resident_drum_fire(world);
     }
 
-    std::string ordinary_drum_blast_rows(U::UWorld* world)
+    std::string ordinary_stock_explosion_rows(U::UWorld* world)
     {
         if (!U::IsInGameThreadRaw() || !resident_listen_world(world)) return {};
         std::string rows;
         const auto now = Clock::now();
-        for (const auto& cue : drum_blasts)
+        for (const auto& cue : stock_explosions)
             if (cue.world.Get() == world && now < cue.expires) rows.append(cue.row);
         return rows;
     }
 
-    bool apply_ordinary_drum_blast(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
+    bool apply_ordinary_stock_explosion(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
     {
         auto* actor = U::Cast<U::AActor>(pawn);
         if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
             !guest_network_world(world) || !reflected::live_actor(actor, world) || frame.empty() || frame.back() == '|')
             return false;
         std::uint32_t serial{};
-        DrumBlast cue{};
+        StockExplosion cue{};
         if (!parse_drum_number(drum_column(frame, '|'), serial) || !serial || serial > drum_revision_limit) return false;
+        cue.media = blast_media::find(drum_column(frame, '|'));
         for (auto& axis : cue.point)
             if (!parse_drum_number(drum_column(frame, '|'), axis) || std::abs(axis) > 1e7) return false;
         if (!parse_drum_number(drum_column(frame, '|'), cue.scale) || !parse_drum_number(frame, cue.volume) ||
-            !(cue.scale > 0 && cue.scale <= 10 && cue.volume >= 0 && cue.volume <= 10)) return false;
-        auto& state = guest_drum_blast;
+            !valid_stock_explosion(cue)) return false;
+        auto& state = guest_stock_explosion;
         if (state.world.Get() != world || state.pawn.Get() != pawn || state.visit != visit)
             state = {world, pawn, std::string{visit}};
         if (std::ranges::find(state.played, serial) != state.played.end()) return true;
         const auto origin = actor->K2_GetActorLocation();
         if (std::hypot(cue.point[0] - origin.X(), cue.point[1] - origin.Y(), cue.point[2] - origin.Z()) <= 500100 &&
-            !drum_media::play(actor, cue.point, cue.scale, cue.volume)) return false;
+            !blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume)) return false;
         state.played[state.next++ % state.played.size()] = serial;
         return true;
     }
@@ -2501,7 +2505,7 @@ namespace silverfish::native_anomaly_fields
         if (!U::IsInGameThreadRaw()) return;
         clear_guest_drum_fire();
         clear_resident_canisters();
-        clear_resident_drum_blasts();
+        clear_resident_stock_explosions();
         host_ground_fire = {};
         drum_fires = {};
     }
@@ -2602,6 +2606,13 @@ namespace silverfish::native_anomaly_fields
         scrap_wood_post_name = U::FName{STR("Prop_ScrapWood_Post_C"), U::FNAME_Add};
         drum_fire_name = U::FName{STR("Fire_Molotov_C"), U::FNAME_Add};
         drum_explosion_name = U::FName{STR("ExplosionActor_BP_C"), U::FNAME_Add};
+        stock_detonate = U::FName{STR("Detonate"), U::FNAME_Add};
+        stock_spawn_explosion = U::FName{STR("SpawnExplosion"), U::FNAME_Add};
+        explosion_prop_graphs = {
+            U::FName{STR("ExecuteUbergraph_Prop_PropaneTank_Small"), U::FNAME_Add},
+            U::FName{STR("ExecuteUbergraph_Prop_PropaneTank_Tall"), U::FNAME_Add},
+            U::FName{STR("ExecuteUbergraph_Prop_Standing_FuelTank"), U::FNAME_Add},
+        };
         receive_tick = U::FName{STR("ReceiveTick"), U::FNAME_Add};
         receive_begin = U::FName{STR("ReceiveBeginPlay"), U::FNAME_Add};
         acid_pool_name = U::FName{STR("AcidPool_BP_C"), U::FNAME_Add};
@@ -2666,7 +2677,11 @@ namespace silverfish::native_anomaly_fields
                     begin_travel_spawn(call, actor, function);
                 intercept(call, actor, function);
                 if (stock_actor_begin != H::ERROR_ID && stock_event_post != H::ERROR_ID)
+                {
                     begin_drum_break(call, actor, function);
+                    begin_explosion_actor(call, actor, function);
+                    begin_fixed_explosion(call, actor, function, locals);
+                }
                 if (stock_event_post != H::ERROR_ID)
                     begin_prop_break(call, actor, function, locals);
             },
@@ -2677,7 +2692,11 @@ namespace silverfish::native_anomaly_fields
                     begin_travel_spawn(call, actor, frame.Node());
                 script(call, actor, frame, result);
                 if (stock_actor_begin != H::ERROR_ID && stock_script_post != H::ERROR_ID)
+                {
                     begin_drum_break(call, actor, frame.Node());
+                    begin_explosion_actor(call, actor, frame.Node());
+                    begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
+                }
                 if (stock_script_post != H::ERROR_ID)
                     begin_prop_break(call, actor, frame.Node(), frame.Locals());
             },
@@ -2688,7 +2707,11 @@ namespace silverfish::native_anomaly_fields
                     begin_travel_spawn(call, actor, frame.Node());
                 script(call, actor, frame, result);
                 if (stock_actor_begin != H::ERROR_ID && stock_internal_post != H::ERROR_ID)
+                {
                     begin_drum_break(call, actor, frame.Node());
+                    begin_explosion_actor(call, actor, frame.Node());
+                    begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
+                }
                 if (stock_internal_post != H::ERROR_ID)
                     begin_prop_break(call, actor, frame.Node(), frame.Locals());
             },
@@ -2714,6 +2737,7 @@ namespace silverfish::native_anomaly_fields
         const auto stock_result = [](Iteration& call, U::UObject* actor, U::FFrame& frame, void* result) {
             end_travel_spawn(call);
             end_drum_break(call, frame.Node());
+            end_stock_explosion(call, frame.Node());
             end_prop_break(call, frame.Node());
             if (observer_enabled)
             {
@@ -2732,13 +2756,14 @@ namespace silverfish::native_anomaly_fields
             [](Iteration& call, U::UObject*, U::UFunction* function, void*) {
                 end_travel_spawn(call);
                 end_drum_break(call, function);
+                end_stock_explosion(call, function);
                 end_prop_break(call, function);
             }, {false, false, owner, STR("Read stock prop break results")});
         stock_actor_begin = H::RegisterBeginPlayPostCallback(
             [](Iteration& call, U::AActor* actor) {
                 capture_lingering(call, actor);
                 capture_drum_fire(call, actor);
-                capture_drum_blast(call, actor);
+                capture_stock_explosion(call, actor);
                 capture_acid_instigator(call, actor);
                 capture_resident_acid(call, actor);
                 capture_resident_fixed(actor);

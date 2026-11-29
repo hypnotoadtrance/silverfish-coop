@@ -5,8 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_board_contract as board, native_computer_board, native_quest, native_rewards, party, runtime
-from tools.silverfish.travel import OBSERVATORY, SHOPKEEP
+from tools.silverfish import native_board_contract as board, native_broker, native_computer_board, native_quest, native_rewards, party, runtime
+from tools.silverfish.travel import BLACK_MARKET, OBSERVATORY, SCIENTIST_SHOP, SHOPKEEP
 
 
 EYE = "Clt_Eye_02"
@@ -80,6 +80,25 @@ class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
+    def test_mosby_stock_offer_and_receipt_stay_bound_to_the_scientist(self):
+        for quest in ("Clt_Tape_StoneMaze_01", "Clt_DrillHead"):
+            offer = board.menu_target(VISIT, native_broker.MOSBY, quest)
+            self.assertEqual(native_broker.offer_selection(offer), (VISIT, native_broker.MOSBY, quest))
+            self.assertFalse(native_broker.stock_offer(BLACK_MARKET, native_broker.MOSBY, quest))
+            with self.assertRaises(party.RuleError):
+                native_broker.offer_selection(board.menu_target(VISIT, native_broker.BROKER, quest))
+            fields = (VISIT, board.BROKER_OFFER_COMMAND, "start", "inspect", PAWN, native_broker.MOSBY, quest)
+            header = (board.MENU_REPLY, "1", VISIT, "hosting", SCIENTIST_SHOP, "accepted", "inspected")
+            row = (board.COMMAND, "start", "inspect", SCIENTIST_SHOP, PAWN, native_broker.MOSBY, quest,
+                   "qualified", "-", "-", "1", "17", "17", "3", "3", "0", "0",
+                   "-", "-", "-", "-", "-", "-")
+            reply = "\t".join(header) + "\n" + "\t".join(row) + "\n"
+            proof = runtime.Bridge._local_board_menu_reply(reply, fields)[board.KEY]
+            self.assertEqual((proof["board"], proof["quest"], proof["expected_step"]), (native_broker.MOSBY, quest, 1))
+            with self.assertRaises(RuntimeError):
+                runtime.Bridge._local_board_menu_reply(reply.replace(quest, native_broker.QUEST_ID),
+                                                       (*fields[:-1], native_broker.QUEST_ID))
+
     async def test_simmi_collection_offer_can_start_through_the_stock_board(self):
         host = self.host()
         host.zone_epoch = VISIT

@@ -334,6 +334,12 @@ namespace silverfish::native_guest_hurt
         playback = {};
     }
 
+    void queue_passive_damage(U::UWorld* world, U::UObject* pawn, U::UObject* save, double damage)
+    {
+        const auto target = death::resident_hurt_target(world, pawn);
+        if (target && target->save == save) record(world, pawn, *target, damage, {}, 0);
+    }
+
     void append_host(std::string& frame, U::UWorld* world)
     {
         if (!U::IsInGameThreadRaw()) return;

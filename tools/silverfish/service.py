@@ -43,7 +43,7 @@ from . import native_guest_melee
 from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_inventory_layout
 from . import (native_resident_bags, native_resident_combat, native_resident_consumable, native_resident_dream,
-               native_resident_party, native_resident_wipe)
+               native_resident_party, native_resident_passives, native_resident_wipe)
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -119,7 +119,8 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         native_inventory.STORE_EQUIPMENT, native_inventory.UNEQUIP,
                         native_stash.LIST, native_stash.MOVE,
                         native_guest_ui.ACTION, native_guest_inventory.ACTION, native_inventory_layout.ACTION,
-                        native_resident_consumable.ACTION, *native_resident_combat.ACTIONS,
+                         native_resident_consumable.ACTION, native_resident_passives.ACTION,
+                         native_stock_quest_journal.PHOTO, *native_resident_combat.ACTIONS,
                         native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
@@ -442,6 +443,7 @@ class Host:
         self.guest_inventory_snapshots = native_guest_inventory.HostSnapshots()
         self.guest_inventory_layouts = native_inventory_layout.HostLayouts()
         self.guest_personal_consumables = native_resident_consumable.HostConsumables()
+        self.guest_passive_ticks = native_resident_passives.HostPassiveTicks()
         self.resident_combat = native_resident_combat.HostCombat()
         self.guest_pickup_revisions = {}
         self.resident_loot_claim_replays = {}
@@ -2879,7 +2881,9 @@ class Host:
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
             native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS,
-            native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_guest_consumable.COOKED_MEAL,
+            native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
+            native_guest_consumable.COOKED_MEAL,
+            native_stock_quest_journal.PHOTO,
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
@@ -3107,6 +3111,12 @@ class Host:
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_resident_consumable.ACTION:
                 result = await self.guest_personal_consumables.apply(
+                    self, bridge, guest_id, character, request["operation_id"], target)
+            elif action == native_resident_passives.ACTION:
+                result = await self.guest_passive_ticks.apply(
+                    self, bridge, guest_id, character, request["operation_id"], target)
+            elif action == native_stock_quest_journal.PHOTO:
+                result = await self.stock_quest_journal.record_photo(
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action in native_resident_combat.ACTIONS:
                 result = await self.resident_combat.apply(
@@ -6535,7 +6545,7 @@ class Client:
         self.fixed_explosive_playback = native_anomaly_effects.FixedExplosivePlayback()
         self.drum_fire_playback = native_drum_fire.ResidentPlayback()
         self.mobile_canister_playback = native_anomaly_effects.MobileCanisterPlayback()
-        self.drum_blast_playback = native_anomaly_effects.ResidentDrumBlastPlayback()
+        self.stock_explosion_playback = native_anomaly_effects.ResidentStockExplosionPlayback()
         self.destructible_playback = native_destructibles.Playback()
         self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
@@ -7964,7 +7974,7 @@ class Client:
             if mobile := self.gameplay.get(native_anomaly_effects.MOBILE_CANISTERS):
                 await self.mobile_canister_playback.project_resident(self, mobile, visit)
             if anomaly_cues := self.gameplay.get(native_anomaly_effects.KEY):
-                await self.drum_blast_playback.project(self, anomaly_cues, visit)
+                await self.stock_explosion_playback.project(self, anomaly_cues, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:
@@ -9021,7 +9031,8 @@ class Client:
         return result
 
     async def apply_stock_interaction(self, scope, operation, target):
-        if isinstance(target, str) and target.startswith(f"{scope[1]}|{native_broker.BROKER}|"):
+        if isinstance(target, str) and any(target.startswith(f"{scope[1]}|{speaker}|")
+                                           for speaker in native_broker.OFFER_ORIGINS):
             return await self.gameplay_action(native_broker.RESIDENT_ACCEPT, operation, target)
         if target == f"{scope[1]}|{native_broker.STATION}":
             result = await self.gameplay_action(native_broker.RESIDENT_INTERACT, operation, target)

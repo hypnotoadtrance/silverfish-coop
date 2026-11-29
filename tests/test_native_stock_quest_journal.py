@@ -1,14 +1,26 @@
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
+from uuid import UUID
 
-from tools.silverfish import native_stock_quest_journal as journal
+from tools.silverfish import native_stock_quest_journal as journal, party, runtime
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
 NONCE = "a" * 32
 VISIT = "b" * 32
 NEXT_VISIT = "c" * 32
+SESSION = "d" * 32
+CHARACTER = "12345678-1234-4234-8234-123456789abc"
+PHOTO_MAP = "/Game/Classes/Maps/Maps_OverWorld/Quarry_01_P"
+PHOTO_LEVEL = f"{PHOTO_MAP}.Quarry_01_P:PersistentLevel"
+PHOTO_PAWN = f"Player_FP_C {PHOTO_LEVEL}.Player_FP_C_2"
+PHOTO_SOURCE = f"{PHOTO_LEVEL}.StaticMeshActor_1147", "CameraTarget_BP", "Photo_BrnzQuarry"
+PHOTO_BODY = "|".join(PHOTO_SOURCE)
+PHOTO_SCOPE = SESSION, VISIT, CHARACTER.replace("-", ""), PHOTO_MAP, PHOTO_PAWN
+PHOTO_NATIVE_VISIT = 17
+PHOTO_BINDING = str(PHOTO_NATIVE_VISIT), CHARACTER, PHOTO_PAWN
 QUESTS = [
     (journal.ROW, "Jmr_CrossRoads", "1", "3"),
     (journal.ROW, "Clt_StolenBag", "-10", "2"),
@@ -94,3 +106,124 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.bridge.command.await_count, 2)
             client.bridge.command.assert_awaited_with(journal.PROJECT, NEXT_VISIT, OBSERVATORY,
                                                       "Jmr_CrossRoads|1|3", timeout=1)
+
+    def test_photo_needs_an_exact_scoped_actor_and_objective(self):
+        fields = (journal.PHOTO, *PHOTO_SCOPE, "7", PHOTO_BODY)
+        self.assertEqual(journal.parse_photo_input("\t".join(fields).encode("ascii")),
+                         journal.PhotoInput(PHOTO_SCOPE, 7, PHOTO_BODY))
+        self.assertIsNone(journal.parse_photo_input(PHOTO_BODY.encode("ascii")))
+        for index, replacement in (
+            (1, "0" * 32), (2, ""), (3, CHARACTER), (4, CROSSROADS),
+            (5, "Player_FP_C Missing"), (6, "0"), (6, str(2**53)),
+            (7, "MissingActor|CameraTarget_BP|Photo_BrnzQuarry"),
+            (7, PHOTO_BODY.replace("CameraTarget_BP", "Other.Component")),
+            (7, PHOTO_BODY.replace("Photo_BrnzQuarry", "Photo/BrnzQuarry")),
+        ):
+            with self.subTest(index=index, value=replacement):
+                invalid = (*fields[:index], replacement, *fields[index + 1:])
+                self.assertIsNone(journal.parse_photo_input("\t".join(invalid).encode("ascii")))
+
+    def test_photo_reply_covers_the_exact_request_and_known_outcome(self):
+        fields = (NONCE, journal.PHOTO, PHOTO_MAP, NEXT_VISIT, *PHOTO_SOURCE, *PHOTO_BINDING)
+        reply = (journal.PHOTO + "-reply", "1", fields[0], *fields[2:], "applied")
+        self.assertEqual(journal.parse_photo_reply(wire(reply), fields), {journal.PHOTO_RESULT: "applied"})
+        for index, wrong in ((2, VISIT), (3, CROSSROADS), (4, VISIT), (5, PHOTO_SOURCE[0] + "_2"),
+                             (6, "CameraTarget_BP_2"), (7, "Photo_Other"), (8, str(PHOTO_NATIVE_VISIT + 1)),
+                             (9, "a" * 32), (10, PHOTO_PAWN + "3")):
+            with self.subTest(index=index), self.assertRaisesRegex(RuntimeError, "match its request"):
+                journal.parse_photo_reply(wire((*reply[:index], wrong, *reply[index + 1:])), fields)
+        with self.assertRaisesRegex(RuntimeError, "unknown outcome"):
+            journal.parse_photo_reply(wire((*reply[:-1], "accepted")), fields)
+
+    @staticmethod
+    def photo_host():
+        return SimpleNamespace(
+            last_game={"state": "hosting", "map": PHOTO_MAP, journal.PHOTO_VISIT: PHOTO_NATIVE_VISIT},
+            zone_epoch=VISIT, last_seen=20.,
+            transitioning=False, stopping=False, native_checkpoint_unsafe=False, resident_native_host=True, party={},
+            control=SimpleNamespace(generation=SESSION),
+            authenticated_guest=lambda guest_id: ("guest", CHARACTER) if guest_id == "photographer" else None,
+            native_recipients=lambda: {CHARACTER: {"connected": True, "pawn": PHOTO_PAWN}},
+        )
+
+    async def test_stale_unauthorized_or_unscoped_photo_never_dispatches(self):
+        host = self.photo_host()
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock())
+        view = journal.HostView()
+        live = journal.PhotoInput(PHOTO_SCOPE, 7, PHOTO_BODY).target
+        stale = journal.PhotoInput((SESSION, NEXT_VISIT, *PHOTO_SCOPE[2:]), 7, PHOTO_BODY).target
+        with patch.object(journal.time, "monotonic", return_value=20.1):
+            for guest, target, error in (
+                ("photographer", PHOTO_BODY, "invalid_target"),
+                ("photographer", stale, "owner_unavailable"),
+                ("unauthorized", live, "owner_unavailable"),
+            ):
+                with self.subTest(guest=guest, target=target), self.assertRaisesRegex(party.RuleError, error):
+                    await view.record_photo(host, bridge, guest, CHARACTER, NONCE, target)
+            host.last_game.pop(journal.PHOTO_VISIT)
+            with self.assertRaisesRegex(party.RuleError, "owner_unavailable"):
+                await view.record_photo(host, bridge, "photographer", CHARACTER, NONCE, live)
+        bridge.command.assert_not_awaited()
+
+    async def test_photo_retry_preserves_operation_and_accepts_native_duplicate_receipt(self):
+        host = self.photo_host()
+        request = journal.PhotoInput(PHOTO_SCOPE, 7, PHOTO_BODY)
+        operation = request.operation(UUID(CHARACTER))
+        outcomes = iter(("applied", "already-applied"))
+
+        async def reply(action, *args, **_):
+            fields = (NONCE, action, *args)
+            return journal.parse_photo_reply(wire((journal.PHOTO + "-reply", "1", NONCE,
+                                                  *args, next(outcomes))), fields)
+
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=reply))
+        view = journal.HostView()
+        view.next_capture = 21.
+        with patch.object(journal.time, "monotonic", return_value=20.1):
+            first = await view.record_photo(host, bridge, "photographer", CHARACTER, operation, request.target)
+            replay = await view.record_photo(host, bridge, "photographer", CHARACTER, operation, request.target)
+        first, replay = first[journal.PHOTO_RESULT], replay[journal.PHOTO_RESULT]
+        self.assertTrue(request.verifies(first, CHARACTER, operation))
+        self.assertTrue(request.verifies(replay, CHARACTER, operation))
+        self.assertEqual(first, {**replay, "status": "applied"})
+        self.assertEqual(replay["status"], "already-applied")
+        sent = call(journal.PHOTO, PHOTO_MAP, operation, *PHOTO_SOURCE, *PHOTO_BINDING,
+                    timeout=2, update_status=False)
+        self.assertEqual(bridge.command.await_args_list, [sent, sent])
+        self.assertEqual(view.next_capture, 0.)
+
+    async def test_photo_receipt_is_dropped_if_visit_changes_during_command(self):
+        request = journal.PhotoInput(PHOTO_SCOPE, 7, PHOTO_BODY)
+        for native_only in (False, True):
+            host = self.photo_host()
+
+            async def reply(action, *args, **_):
+                if native_only:
+                    host.last_game[journal.PHOTO_VISIT] += 1
+                else:
+                    host.zone_epoch = NEXT_VISIT
+                fields = (NONCE, action, *args)
+                return journal.parse_photo_reply(wire((journal.PHOTO + "-reply", "1", NONCE, *args, "applied")), fields)
+
+            bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=reply))
+            view = journal.HostView()
+            view.next_capture = 21.
+            with self.subTest(native_only=native_only), patch.object(journal.time, "monotonic", return_value=20.1):
+                with self.assertRaisesRegex(party.RuleError, "owner_unavailable"):
+                    await view.record_photo(host, bridge, "photographer", CHARACTER, NONCE, request.target)
+                bridge.command.assert_awaited_once_with(journal.PHOTO, PHOTO_MAP, NONCE, *PHOTO_SOURCE,
+                                                        *PHOTO_BINDING, timeout=2, update_status=False)
+                self.assertEqual(view.next_capture, 21.)
+
+    def test_native_status_only_exposes_a_positive_host_photo_visit(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        for role, phase, visit, expected in (
+            ("host", "hosting", str(PHOTO_NATIVE_VISIT), PHOTO_NATIVE_VISIT),
+            ("host", "hosting", "0", None),
+            ("host", "hosting", str(2**53), None),
+            ("client", "connected", str(PHOTO_NATIVE_VISIT), None),
+        ):
+            status = wire(("schema", "1"), ("seq", "7"), ("session", role, phase, PHOTO_MAP, "0", "1"),
+                          ("native-stock-photo-visit", visit))
+            with self.subTest(phase=phase, visit=visit):
+                self.assertEqual(bridge._parse_status(status, cache=False).get(journal.PHOTO_VISIT), expected)

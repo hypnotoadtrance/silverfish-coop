@@ -14,6 +14,8 @@ namespace silverfish::native_broker_input
         const wchar_t *predecessor, *conversation, *row, *objective, *ping, *reward;
         int choices, cash, debt;
         std::span<const std::wstring_view> issue_flags;
+        int response_index{};
+        bool scientist{};
     };
 
     void install_hooks();
@@ -22,6 +24,7 @@ namespace silverfish::native_broker_input
     void clear_scope();
     RC::Unreal::UObject* resident_station(RC::Unreal::UWorld* world, RC::Unreal::UObject* component = nullptr);
     RC::Unreal::UObject* resident_speaker(RC::Unreal::UWorld* world);
+    RC::Unreal::UObject* resident_offer_speaker(RC::Unreal::UWorld* world);
     const Quest* quest(std::string_view id);
     bool authored_offer(RC::Unreal::UWorld* world, const Quest& quest);
     // Menu comes from the current local controller's actual top menu.

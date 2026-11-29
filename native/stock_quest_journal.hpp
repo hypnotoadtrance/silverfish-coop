@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,4 +28,11 @@ namespace silverfish::native_stock_quest_journal
         std::span<const std::string_view> rows);
     std::string guest_rows(RC::Unreal::UWorld* world);
     void clear(RC::Unreal::UWorld* world = nullptr);
+
+    void install_photo_hooks();
+    void uninstall_photo_hooks();
+    void observe_guest_photo(const session_observation::Snapshot& guest);
+    std::uint64_t observe_host_photo(const session_observation::Snapshot& host);
+    std::string_view settle_photo(const session_observation::Snapshot& host, std::uint64_t visit, std::string_view operation,
+        std::string_view actor, std::string_view component, std::string_view quest);
 }

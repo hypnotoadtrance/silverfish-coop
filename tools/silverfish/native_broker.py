@@ -4,7 +4,7 @@ import time
 
 from . import native_board_contract, native_rewards, party
 from .native_gold import valid_guid
-from .travel import BLACK_MARKET
+from .travel import BLACK_MARKET, SCIENTIST_SHOP
 
 
 QUEST_ID = "Clct_EManifest"
@@ -23,11 +23,21 @@ RESIDENT_ACCEPT = "native-resident-broker-accept"
 HOST_INPUT = b"native-resident-broker-host"
 GUEST_INPUT = b"native-resident-broker-guest"
 OFFER_INPUT = b"native-resident-broker-offer-input"
+MOSBY = f"NPC_DrMosby_C {SCIENTIST_SHOP}.Shop_Scientist_01:PersistentLevel.NPC_DrMosby_C_1"
+OFFER_ORIGINS = {
+    BROKER: (BLACK_MARKET, frozenset(QUESTS)),
+    MOSBY: (SCIENTIST_SHOP, frozenset({"Clt_Tape_StoneMaze_01", "Clt_DrillHead"})),
+}
+
+
+def stock_offer(area, speaker, quest):
+    current_area, quests = OFFER_ORIGINS.get(speaker, (None, ()))
+    return area == current_area and quest in quests
 
 
 def offer_selection(target):
     visit, speaker, quest = native_board_contract.menu_selection(target)
-    if speaker != BROKER or quest not in QUESTS:
+    if not stock_offer(native_board_contract.board_map(speaker), speaker, quest):
         raise party.RuleError("stock_broker_dialogue_selection_invalid")
     return visit, speaker, quest
 
