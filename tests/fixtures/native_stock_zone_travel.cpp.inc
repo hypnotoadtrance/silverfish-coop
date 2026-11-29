@@ -1597,11 +1597,12 @@ namespace
     std::string finish_frame_sample(std::string_view label)
     {
         if (const auto sample = silverfish::local_bridge::finish_isolated_tick_sample())
-            return std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            return std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 label, sample->intervals, sample->p50_us, sample->p99_us, sample->max_us,
                 sample->max_pre_us, sample->max_engine_us, sample->viewport_frames,
                 sample->longest_frame_engine_us, sample->longest_frame_between_us,
-                sample->max_resident_us, sample->max_dispatch_us);
+                sample->max_resident_us, sample->max_dispatch_us,
+                sample->max_crate_roll_us, sample->max_crate_receipt_us);
         return "stock_frame_sample_empty";
     }
 

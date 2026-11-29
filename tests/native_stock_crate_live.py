@@ -6,6 +6,7 @@ from hashlib import sha256
 import os
 import re
 import time
+from unittest.mock import patch
 
 from tools.silverfish import native_crate_outcome, native_loot, native_world_loot, party, runtime
 from tools.silverfish.travel import OBSERVATORY
@@ -62,17 +63,18 @@ async def sample_guest_ticks(fixture):
         try:
             await asyncio.sleep(.14)
             result = (await fixture.action(179)).decode("ascii").split("\t")
-            assert result[0] == "stock-crate-frame-sample" and len(result) == 12, result
-            intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch = (
-                map(int, result[1:])
-            )
+            assert result[0] == "stock-crate-frame-sample" and len(result) == 14, result
+            (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
+             crate_roll, crate_receipt) = map(int, result[1:])
             assert intervals > 0 and 0 < p50 <= p99 <= longest, result
-            assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch) >= 0, result
+            assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
+                       crate_roll, crate_receipt) >= 0, result
             assert engine <= max_engine and engine + between <= longest, result
             sample["engine_tick"] = {"intervals": intervals, "p50_us": p50, "p99_us": p99, "max_us": longest,
                 "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames,
                 "longest_frame_engine_us": engine, "longest_frame_between_us": between,
-                "max_resident_us": resident, "max_dispatch_us": dispatch}
+                "max_resident_us": resident, "max_dispatch_us": dispatch,
+                "max_crate_roll_us": crate_roll, "max_crate_receipt_us": crate_receipt}
         except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
             sample["engine_tick_error"] = repr(error)
 
@@ -104,23 +106,58 @@ async def guest(shared, fixture, client, identity):
     assert await fixture.action(9) == b"crate\t0\t0"
     assert local_roll(client.control) is None
     runtime.write_json(shared / "a-stock-crate-ready.json", identity)
-    for side in (1, 2):
-        await wait_message(shared, f"b-stock-crate-stage-{side}.json", identity)
-        async with sample_guest_ticks(fixture) as sample:
-            for _ in range(15):
-                requested = time.time()
-                pressed = await fixture.action(12)
-                if pressed not in RETRY:
+    expected_scope = (identity["session"], identity["visit"], OBSERVATORY, identity["pawn"])
+    release_report = asyncio.Event()
+    gameplay_action = client.gameplay_action
+
+    async def hold_report(action, operation, target, *args, **kwargs):
+        if action == native_crate_outcome.REPORT:
+            await release_report.wait()
+        return await gameplay_action(action, operation, target, *args, **kwargs)
+
+    def visible_preview(operation):
+        pending = client.provisional_crate_rolls.get(CRATE)
+        if pending is None:
+            return None
+        scope, preview, settlement = pending
+        assert scope == expected_scope and preview["id"] == operation and not settlement.done()
+        assert CRATE not in client.gameplay.get(native_loot.STATE_KEY, {})
+        replicas = client.last_game.get(native_world_loot.KEY, {})
+        for row in preview["items"]:
+            projected = native_world_loot.crate_identity(operation, row["guid"])
+            if replica := replicas.get(projected):
+                assert (replica["id"], replica["pawn"], replica["map"], replica["class_path"]) == (
+                    projected, identity["pawn"], OBSERVATORY, row["class_path"]
+                ), replica
+                return replica["actor"]
+        return None
+
+    try:
+        with patch.object(client, "gameplay_action", hold_report):
+            for side in (1, 2):
+                await wait_message(shared, f"b-stock-crate-stage-{side}.json", identity)
+                async with sample_guest_ticks(fixture) as sample:
+                    for _ in range(15):
+                        requested = time.time()
+                        pressed = await fixture.action(12)
+                        if pressed not in RETRY:
+                            break
+                        await asyncio.sleep(.1)
+                    assert pressed == PRESSED or pressed in RETRY, pressed
+                    if pressed == PRESSED:
+                        rolled = await wait_for(lambda: local_roll(client.control), "the exact stock local crate roll")
+                        sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
+                        actor = await wait_for(lambda: visible_preview(rolled["operation_id"]),
+                                               "the guest's stock loot before sending its report", timeout=5)
+                        sample["input_to_visible_loot_ms"] = elapsed_ms(requested, time.time())
+                        sample["actor_before_report"] = actor
+                        release_report.set()
+                runtime.write_json(shared / f"a-stock-crate-press-{side}.json",
+                                   {**identity, "result": pressed.decode("ascii")})
+                if pressed == PRESSED:
                     break
-                await asyncio.sleep(.1)
-            assert pressed == PRESSED or pressed in RETRY, pressed
-            if pressed == PRESSED:
-                rolled = await wait_for(lambda: local_roll(client.control), "the exact stock local crate roll")
-                sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
-        runtime.write_json(shared / f"a-stock-crate-press-{side}.json",
-                           {**identity, "result": pressed.decode("ascii")})
-        if pressed == PRESSED:
-            break
+    finally:
+        release_report.set()
     assert pressed == PRESSED, pressed
     host = await wait_message(shared, "b-stock-crate-adopted.json", identity, timeout=14)
     roll = await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(CRATE),
@@ -128,7 +165,10 @@ async def guest(shared, fixture, client, identity):
     check_roll(roll, identity["character"])
     assert roll == host["roll"]
     assert (rolled["operation_id"], rolled["item_count"]) == (roll["id"], len(roll["items"])), rolled
-    assert rolled["outcome_source"] in {"memory_input", "bridge_command"}, rolled
+    assert rolled["outcome_source"] == "memory_input", rolled
+    if os.environ.get(FRAME_SAMPLE_FLAG) == "1":
+        timing = sample.get("engine_tick")
+        assert timing and timing["max_crate_roll_us"] > 0 and timing["max_crate_receipt_us"] > 0, sample
     assert (await fixture.action(9)).startswith(b"crate\t1\t")
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-crate-adopted.json", {**identity, "roll": roll,

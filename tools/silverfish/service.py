@@ -7487,24 +7487,25 @@ class Client:
         if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
             if scope is None or self.stock_interaction_scope() != scope:
                 return
-            save_scope = self.last_game.get("save_scope")
             await self.service_lockpick_results(scope, self.bridge.native_crate_inputs(), schedule=schedule_lockpick)
-            intents = [(sequence, crate, "stock", "resident_stock_input")
-                       for host_session, visit, selected, area, pawn, sequence, crate
+            if self.stock_interaction_scope() != scope or self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True:
+                return
+            save_scope = self.last_game.get("save_scope")
+            intents = [(sequence, crate, "stock", "resident_stock_input", outcome)
+                       for host_session, visit, selected, area, pawn, sequence, crate, outcome
                        in self.bridge.resident_crate_presses()
                        if scope == (host_session, visit, area, pawn) and selected == save_scope
                        and native_crate_outcome.supported(crate, area, resident=True)]
-            local_outcomes = {}
         else:
             inputs, local_outcomes = split_crate_input_outcomes(self.last_game, self.bridge.native_crate_inputs())
             await self.service_lockpick_results(scope, inputs, schedule=schedule_lockpick)
-            intents = self.crate_intents.take(self.last_game, inputs)
-        for sequence, crate, _, source in intents:
+            intents = [(*intent, local_outcomes.get(intent[:2]))
+                       for intent in self.crate_intents.take(self.last_game, inputs)]
+        for sequence, crate, _, source, outcome in intents:
             if scope is None or self.stock_interaction_scope() != scope:
                 continue
             operation = uuid.uuid5(self.bridge.input_namespace,
                                    f"{session}:{epoch}:{self.invite['character_id']}:crate:{sequence}:{crate}").hex
-            outcome = local_outcomes.get((sequence, crate))
             if drained_us is not None:
                 self.control.event("native_crate_input_timing", crate=crate, sequence=sequence, operation_id=operation,
                                    worker_input_drained_us=drained_us)
@@ -7543,27 +7544,38 @@ class Client:
                 raise party.RuleError("native_loot_outcome_unavailable")
             return await self.gameplay_action("native-loot-open", operation, crate)
 
+        def prepare_report(frame):
+            outcome = frame.get("outcome")
+            if outcome is None:
+                return None
+            report = native_crate_outcome.report_body(epoch, crate, outcome)
+            if len(report.encode("utf-8")) > native_crate_outcome.MAX_REPORT_BYTES:
+                return None
+            try:
+                native_crate_outcome.decode_report(report, area, resident=resident)
+            except party.RuleError as error:
+                self.control.event("native_loot_outcome_local_payload_unavailable", crate=crate, reason=str(error))
+                return None
+            return outcome, report
+
         if self.bridge.local_bridge is None or not native_crate_outcome.supported(crate, area, resident=resident):
             return await unavailable()
-        if isinstance(local_outcome, native_crate_outcome.Refused):
-            raise local_outcome
-        frame = local_outcome
-        if frame is None:
-            frame = await self.bridge.command(native_crate_outcome.LOCAL_ROLL, crate, str(sequence),
-                                              timeout=3, update_status=False)
         if self.stock_interaction_scope() != scope:
             raise ValueError("The stock crate visit changed")
-        outcome = frame.get("outcome")
-        if outcome is None:
+        if isinstance(local_outcome, native_crate_outcome.Refused):
+            raise local_outcome
+        prepared = prepare_report(local_outcome) if local_outcome is not None else None
+        from_input = prepared is not None
+        if prepared is None and (resident or local_outcome is None):
+            # In the resident path LOCAL_ROLL only reads the saved result of this press.
+            frame = await self.bridge.command(native_crate_outcome.LOCAL_ROLL, crate, str(sequence),
+                                              timeout=3, update_status=False)
+            if self.stock_interaction_scope() != scope:
+                raise ValueError("The stock crate visit changed")
+            prepared = prepare_report(frame)
+        if prepared is None:
             return await unavailable()
-        report = native_crate_outcome.report_body(epoch, crate, outcome)
-        if len(report.encode("utf-8")) > native_crate_outcome.MAX_REPORT_BYTES:
-            return await unavailable()
-        try:
-            native_crate_outcome.decode_report(report, area, resident=resident)
-        except party.RuleError as error:
-            self.control.event("native_loot_outcome_local_payload_unavailable", crate=crate, reason=str(error))
-            return await unavailable()
+        outcome, report = prepared
         local_roll = native_crate_outcome.observed_roll(crate, area, self.invite["character_id"], operation, outcome)
         settlement = asyncio.get_running_loop().create_future()
         self.provisional_crate_rolls[crate] = scope, local_roll, settlement
@@ -7571,7 +7583,7 @@ class Client:
         self.world_loot_wake.set()
         self.control.event("native_loot_locally_rolled", crate=crate, operation_id=operation,
                            item_count=len(local_roll["items"]),
-                           outcome_source="memory_input" if local_outcome is not None else "bridge_command", **timing)
+                           outcome_source="memory_input" if from_input else "bridge_command", **timing)
         settled = None
         try:
             try:

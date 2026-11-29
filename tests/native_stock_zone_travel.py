@@ -619,18 +619,19 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        assert tag == "stock-crossroads-frame-sample" and len(values) == 11, interval_frame
-        intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch = (
-            map(int, values)
-        )
+        assert tag == "stock-crossroads-frame-sample" and len(values) == 13, interval_frame
+        (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
+         crate_roll, crate_receipt) = map(int, values)
         assert intervals > 0 and 0 < p50 <= p99 <= longest, interval_frame
-        assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch) >= 0, interval_frame
+        assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
+                   crate_roll, crate_receipt) >= 0, interval_frame
         assert engine <= max_engine and engine + between <= longest, interval_frame
         result["engine_tick"] = {
             "intervals": intervals, "p50_us": p50, "p99_us": p99, "max_us": longest,
             "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames,
             "longest_frame_engine_us": engine, "longest_frame_between_us": between,
             "max_resident_us": resident, "max_dispatch_us": dispatch,
+            "max_crate_roll_us": crate_roll, "max_crate_receipt_us": crate_receipt,
         }
         result["verified"] = True
     except (AssertionError, RuntimeError, ValueError, TimeoutError, OSError) as error:

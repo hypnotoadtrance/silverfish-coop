@@ -90,7 +90,7 @@ from .native_quest_catalog import parse as parse_quest_catalog
 from .native_roster import Assignment
 from .travel import CROSSROADS, SCIENTIST_SHOP
 from . import udp_ownership
-from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES
+from .local_bridge import CRATE_OUTCOME_INPUT_LIMIT, SPATIAL_CUE_RECEIPT_BYTES
 
 REPO = Path(__file__).resolve().parents[2]
 MOD_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -1091,8 +1091,10 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
     ]):
         raise RuntimeError("The stock crate outcome receipt did not match the request")
     status, message = rows[0][7:]
-    if status != "accepted":
+    if status == "error" and message and len(rows) == 1:
         raise native_crate_outcome.Refused(message)
+    if status != "accepted":
+        raise RuntimeError("The stock crate outcome payload did not verify")
     result = {"map": area, "state": phase, "crate": crate, "scope": scope, "message": message}
     if (adopter or message == "unavailable") and len(rows) == 1:
         return result
@@ -1116,6 +1118,16 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
         raise RuntimeError("The stock crate outcome payload did not verify") from error
 
 
+def _parse_queued_crate_outcome(reply: bytes, sequence: str, crate: str) -> dict | native_crate_outcome.Refused | None:
+    try:
+        return _parse_crate_outcome(reply.decode("utf-8").rstrip("\n") + "\n",
+                                    (sequence, native_crate_outcome.LOCAL_ROLL, crate, sequence))
+    except native_crate_outcome.Refused as error:
+        return error
+    except (ValueError, RuntimeError):
+        return None
+
+
 def split_crate_input_outcomes(game: dict, inputs: list[bytes]) -> tuple[list[bytes], dict]:
     """Read compact local results from the same input record as their initiating press."""
     presses, outcomes = [], {}
@@ -1131,14 +1143,10 @@ def split_crate_input_outcomes(game: dict, inputs: list[bytes]) -> tuple[list[by
             if ((source, owner) != (area, pawn) or not native_crate_outcome.supported(crate, area)
                     or not 0 < len(sequence) <= 16 or not sequence.isdigit() or not 0 < int(sequence) < 2**53):
                 continue
-            outcomes[int(sequence), crate] = _parse_crate_outcome(
-                reply.decode("utf-8").rstrip("\n") + "\n",
-                (sequence, native_crate_outcome.LOCAL_ROLL, crate, sequence))
-        except native_crate_outcome.Refused as error:
-            outcomes[int(sequence), crate] = error
-        except (UnicodeError, ValueError, RuntimeError):
-            # A malformed early result can be requested again through the bridge command.
+        except ValueError:
             continue
+        if (outcome := _parse_queued_crate_outcome(reply, sequence, crate)) is not None:
+            outcomes[int(sequence), crate] = outcome
     return presses, outcomes
 
 
@@ -1550,14 +1558,20 @@ class Bridge:
     def resident_ladder_records(self) -> list[bytes]:
         return self._take_local_inputs(self._local_resident_ladder_records)
 
-    def resident_crate_presses(self) -> list[tuple[str, str, str, str, str, int, str]]:
+    def resident_crate_presses(self) -> list[tuple[str, str, str, str, str, int, str,
+                                                   dict | native_crate_outcome.Refused | None]]:
         presses = []
         for raw in self._take_local_inputs(self._local_resident_crate_presses):
-            row = self._resident_loot_press(raw, 8)
+            prefix, _, reply = raw.partition(b"\n")
+            row = self._resident_loot_press(prefix, 8)
             if row:
                 _, session, visit, scope, area, pawn, sequence, crate = row
                 if (press := _held_input_sequence(sequence)) and native_crate_outcome.supported(crate, area, resident=True):
-                    presses.append((session, visit, scope, area, pawn, press, crate))
+                    # The bridge reader strips the terminating newline. Include it in the negotiated size.
+                    size = len(raw) + (not raw.endswith(b"\n"))
+                    outcome = (_parse_queued_crate_outcome(reply, str(press), crate)
+                               if reply and size <= CRATE_OUTCOME_INPUT_LIMIT else None)
+                    presses.append((session, visit, scope, area, pawn, press, crate, outcome))
         return presses
 
     def resident_world_loot_presses(self) -> list[tuple[str, str, str, str, str, str, str, int]]:

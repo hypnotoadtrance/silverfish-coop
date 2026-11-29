@@ -132,6 +132,11 @@
 #endif
 #include <Windows.h>
 
+namespace silverfish::local_bridge
+{
+    static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued);
+}
+
 namespace
 {
     using Lua = RC::LuaMadeSimple::Lua;
@@ -1399,6 +1404,7 @@ namespace
         BridgeClock::time_point isolated_deadline{};
         std::vector<std::int64_t> isolated_intervals;
         std::int64_t max_resident_us{}, max_dispatch_us{};
+        std::int64_t max_crate_roll_us{}, max_crate_receipt_us{};
     };
 
     thread_local EngineTickProfile engine_profile;
@@ -2717,15 +2723,31 @@ namespace
         return body;
     }
 
+    void append_resident_crate_reply(std::string& output, std::string_view request, std::string_view area,
+        std::string_view crate, std::string_view sequence, const ResidentCrateRoll* roll)
+    {
+        const auto state = roll ? std::string_view{"rolled"} : std::string_view{"unavailable"};
+        const auto error = roll ? std::string_view{roll->error} : std::string_view{};
+        append_loot_columns(output, {"native-loot-outcome-reply", "1", request, "connected", area,
+            crate, sequence, error.empty() ? "accepted" : "error", error.empty() ? state : error});
+        if (roll && error.empty()) output.append(roll->receipt);
+    }
+
     bool publish_resident_crate_roll(ResidentCrateRoll& roll,
         const silverfish::native_guest_join::OrdinaryVisit& visit, std::string_view pawn)
     {
         if (roll.sent) return true;
         auto row = resident_input_prefix("native-resident-crate-press", visit, pawn);
-        row.append(std::to_string(roll.sequence)).append("\t");
+        const auto sequence = std::to_string(roll.sequence);
+        row.append(sequence).push_back('\t');
         append_status_field(row, roll.crate);
         row.push_back('\n');
-        return roll.sent = silverfish::local_bridge::queue_input(std::move(row));
+        const auto press_size = row.size();
+        const auto payload_size = (roll.error.empty() ? roll.receipt : roll.error).size();
+        if (press_size > crate_outcome_input_limit || payload_size > crate_outcome_input_limit - press_size)
+            return roll.sent = silverfish::local_bridge::queue_input(std::move(row));
+        append_resident_crate_reply(row, sequence, visit.map, roll.crate, sequence, &roll);
+        return roll.sent = silverfish::local_bridge::queue_input_record(std::move(row), press_size, &roll.delivered);
     }
 
     void cache_resident_roll(const door::Seat& seat, const silverfish::native_guest_join::OrdinaryVisit& visit,
@@ -2843,14 +2865,23 @@ namespace
                     if (const auto old = std::ranges::find(resident_crate_rolls, true, &ResidentCrateRoll::delivered);
                         old != resident_crate_rolls.end()) resident_crate_rolls.erase(old);
                 if (resident_crate_rolls.size() < 8)
-                    if (const auto roll = loot::open_resident_crate(seat.world, *press, seat.save))
+                {
+                    const auto roll = [&] {
+                        const IsolatedWorkTimer timer{engine_profile.max_crate_roll_us};
+                        return loot::open_resident_crate(seat.world, *press, seat.save);
+                    }();
+                    if (roll)
                     {
-                        cache_resident_roll(seat, visit, pawn, *press, *roll);
+                        {
+                            const IsolatedWorkTimer timer{engine_profile.max_crate_receipt_us};
+                            cache_resident_roll(seat, visit, pawn, *press, *roll);
+                        }
                         const auto pending = door_input::peek_resident_interaction();
                         if (pending && pending->sequence == press->sequence)
                             door_input::consume_resident_interaction(press->sequence);
                         continue;
                     }
+                }
             }
             if (press->broker_station)
             {
@@ -5360,8 +5391,6 @@ namespace
         ResidentCrateRoll* delivered{};
         if (rolling)
         {
-            std::string_view state = "unavailable";
-            std::string_view body, error;
             const auto observed = active ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
             if (observed && observed->phase == session::Phase::connected && observed->connection &&
                 !observed->connection->pawns.empty())
@@ -5375,16 +5404,9 @@ namespace
                         result != resident_crate_rolls.end() && result->expiry > now && result->world.Get() == world &&
                         result->save.Get() == visit->save && result->pawn.Get() == connection.pawns.front().actor &&
                         result->session == visit->session && result->visit == visit->visit && result->crate == fields[2])
-                    {
-                        state = "rolled";
-                        body = result->receipt;
-                        error = result->error;
                         delivered = &*result;
-                    }
             }
-            append_loot_columns(output, {"native-loot-outcome-reply", "1", fields[0], "connected", area,
-                fields[2], fields[3], error.empty() ? "accepted" : "error", error.empty() ? state : error});
-            if (error.empty()) output.append(body);
+            append_resident_crate_reply(output, fields[0], area, fields[2], fields[3], delivered);
         }
         else
         {
@@ -9825,7 +9847,8 @@ namespace silverfish::local_bridge
         };
         return IsolatedTickSample{sample.count, percentile(50), percentile(99), sample.longest.micros,
             sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames,
-            sample.longest.engine_micros, sample.longest.between_micros, sample.max_resident_us, sample.max_dispatch_us};
+            sample.longest.engine_micros, sample.longest.between_micros, sample.max_resident_us, sample.max_dispatch_us,
+            sample.max_crate_roll_us, sample.max_crate_receipt_us};
     }
 
     void append_status_text(std::string& row, std::string_view text)
@@ -9882,9 +9905,13 @@ namespace silverfish::local_bridge
         native_stock_door::shutdown();
     }
 
-    bool queue_input(std::string record)
+    static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued)
     {
         std::lock_guard lock(mutex);
+        const bool resident_crate_outcome = crate_press_size && crate_outcome_input_enabled &&
+            native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
+            record.size() <= crate_outcome_input_limit;
+        if (crate_press_size && !resident_crate_outcome) record.resize(crate_press_size);
         const bool resident_container = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
             record.starts_with(resident_personal_consumable_input) &&
             std::string_view(record).substr(record.rfind('\t') + 1).starts_with("kit|");
@@ -9899,11 +9926,17 @@ namespace silverfish::local_bridge
                 record.starts_with("native-resident-buried-drop-host\t"))));
         const auto limit = resident_drop ? resident_drop_input_limit : resident_container ? resident_item_use_limit :
             resident_large_layout ? silverfish::native_guest_item::resident_stash_report_limit + 1024 :
-            crate_outcome_input_enabled && record.starts_with("loot-crate-open\t")
+            resident_crate_outcome || (crate_outcome_input_enabled && record.starts_with("loot-crate-open\t"))
             ? crate_outcome_input_limit : input_limit;
         if (!attached || record.empty() || record.size() > limit || input.size() >= input_capacity) return false;
         input.emplace_back(std::move(record));
+        if (crate_outcome_queued) *crate_outcome_queued = resident_crate_outcome;
         return true;
+    }
+
+    bool queue_input(std::string record)
+    {
+        return queue_input_record(std::move(record), 0, nullptr);
     }
 
     void register_lua(RC::LuaMadeSimple::Lua& lua)

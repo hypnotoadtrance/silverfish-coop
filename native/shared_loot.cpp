@@ -36,6 +36,16 @@
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
 
+namespace silverfish::shared_loot
+{
+    static RC::Unreal::UWorld* checked_crate_world(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
+        RC::Unreal::UWorld* expected_world, std::string_view* failure = nullptr);
+    static bool check_crate_settings(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
+        std::string_view* reason = nullptr);
+    static bool check_crate_spawners(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
+        RC::Unreal::UObject* instance, ContainerActors& spawners, std::string_view* reason = nullptr);
+}
+
 namespace
 {
     namespace Unreal = RC::Unreal;
@@ -126,7 +136,8 @@ namespace
 
     // Placed actors load with a simulated role on the guest, even when stock
     // marks them non-replicated. Only that local copy may run the guest roll.
-    bool crate_on_seat(Unreal::UObject* crate, Unreal::UWorld* world, bool guest)
+    bool crate_on_seat(Unreal::UObject* crate, Unreal::UWorld* world, bool guest,
+                       const silverfish::authored_loot::Profile* profile)
     {
         if (!live(crate) || !live(world) || !read_bool(crate, STR("bActorIsBeingDestroyed"), false)) return false;
         auto* actor = static_cast<Unreal::AActor*>(crate);
@@ -138,7 +149,6 @@ namespace
         auto* role = field<Unreal::FByteProperty>(crate, STR("Role"));
         if (guest)
         {
-            const auto* profile = silverfish::shared_loot::authored_profile(crate);
             if (profile && profile->runtime_id) return role && role->GetPropertyValueInContainer(crate) == 1;
             return read_bool(crate, STR("bReplicates"), false);
         }
@@ -167,6 +177,15 @@ namespace
     {
         return env_flag("SILVERFISH_COOP_NATIVE_FIXTURES") && env_flag("SILVERFISH_COOP_HEADLESS");
     }
+
+    struct ResidentOpen
+    {
+        Unreal::UWorld* world;
+        Unreal::UObject* crate;
+        Unreal::UObject* pawn;
+        Unreal::UClass* type;
+        const silverfish::authored_loot::Profile* profile;
+    };
 
     struct Context
     {
@@ -376,25 +395,27 @@ namespace
 
     std::string_view qualify(const Unreal::TCHAR* crate_path, Address crate, Address pawn, Address box,
                              Address save, Address stock, Context& context, bool guest,
-                             Unreal::UObject* resident_pawn = nullptr)
+                             const ResidentOpen* resident = nullptr)
     {
-        context.crate = find<Unreal::UObject>(crate_path);
-        if (!context.crate || address(context.crate) != crate)
+        using namespace silverfish::shared_loot;
+        context.crate = resident ? resident->crate : find<Unreal::UObject>(crate_path);
+        if (!live(context.crate) || address(context.crate) != crate ||
+            (resident && context.crate->GetClassPrivate() != resident->type))
             return "exact_stock_crate_unavailable";
-        context.profile = silverfish::shared_loot::authored_profile(context.crate);
-        context.world = silverfish::shared_loot::authored_crate_world(context.crate);
-        if (!context.profile || !context.world ||
-            !crate_on_seat(context.crate, context.world, guest)) return "exact_stock_crate_unavailable";
+        context.profile = resident ? resident->profile : authored_profile(context.crate);
+        context.world = checked_crate_world(context.crate, context.profile, resident ? resident->world : nullptr);
+        if (!context.world || !crate_on_seat(context.crate, context.world, guest, context.profile))
+            return "exact_stock_crate_unavailable";
         // An authored replica can run the ordinary stock roll on its own seat.
         // Replicated actors and authored external triggers retain the host route.
         if (guest && ((context.profile->stock_class->pry_entry &&
-                        (!resident_pawn || !read_bool(context.crate, STR("Locked"), false))) ||
+                        (!resident || !read_bool(context.crate, STR("Locked"), false))) ||
             silverfish::electronic_locker::is_electronic(*context.profile)))
             return "stock_guest_crate_requires_host";
         auto* value = field<Unreal::FIntProperty>(context.crate, STR("SpawnedValue"));
         if (!value || value->GetPropertyValueInContainer(context.crate) != 0 ||
             !read_bool(context.crate, STR("Looted"), false) ||
-            !silverfish::shared_loot::qualified_crate_settings(context.crate)) return "stock_crate_not_ready";
+            !check_crate_settings(context.crate, context.profile)) return "stock_crate_not_ready";
         context.guarantee_spawn = read_bool(context.crate, STR("GuaranteeSpawn"), true);
         if (context.profile->stock_class == &silverfish::authored_loot::red_lockbox)
         {
@@ -406,7 +427,7 @@ namespace
             context.red_lockbox_empty = empty->GetPropertyValueInContainer(context.crate);
         }
 
-        if (const auto error = guest ? qualify_guest_opener(pawn, save, stock, context, resident_pawn)
+        if (const auto error = guest ? qualify_guest_opener(pawn, save, stock, context, resident ? resident->pawn : nullptr)
                                      : qualify_opener(pawn, save, stock, context); !error.empty()) return error;
         context.box = object_field(context.crate, STR("Box"));
         auto* component_type = find<Unreal::UClass>(STR("/Script/Engine.BoxComponent"));
@@ -414,7 +435,7 @@ namespace
             context.box->GetClassPrivate() != component_type || context.box->GetOuterPrivate() != context.crate ||
             object_field(context.crate, STR("As Game Instance FP")) != context.instance)
             return "stock_crate_components_unavailable";
-        if (!silverfish::shared_loot::read_spawners(context.crate, context.instance, context.spawners))
+        if (!check_crate_spawners(context.crate, context.profile, context.instance, context.spawners))
             return "stock_crate_child_spawner_unavailable";
         if (!query_collision_enabled(context.box)) return "stock_crate_box_not_interactable";
         return {};
@@ -818,6 +839,9 @@ namespace
 
     struct VerifiedRoll
     {
+        Unreal::FWeakObjectPtr resident_world{};
+        Unreal::FWeakObjectPtr resident_type{};
+        const silverfish::authored_loot::Profile* resident_profile{};
         Unreal::FWeakObjectPtr crate{};
         Unreal::FWeakObjectPtr pawn{};
         Unreal::FWeakObjectPtr save{};
@@ -825,7 +849,7 @@ namespace
         std::array<Unreal::FWeakObjectPtr, max_container_slots> items{};
         std::array<bool, max_container_slots> produced{};
         Clock::time_point expires{};
-        bool guest{}, resident{};
+        bool guest{};
     };
 
     thread_local OpenScope* opening = nullptr;
@@ -1174,7 +1198,7 @@ namespace
     template <bool guest>
     OpenReceipt run_open(const Unreal::TCHAR* stock_path, const std::array<Address, 5>& addresses, bool lucky,
         std::int64_t guest_press, bool force_nonempty, bool pried, std::int64_t power_receipt,
-        Unreal::UObject* resident_pawn = nullptr)
+        const ResidentOpen* resident = nullptr)
     {
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) || opening)
             return open_receipt(false, "native_loot_scope_unavailable");
@@ -1198,7 +1222,7 @@ namespace
             }
         }
         if (const auto failure = qualify(stock_path, addresses[0], addresses[1], addresses[2],
-                                         addresses[3], addresses[4], context, guest, resident_pawn); !failure.empty())
+                                         addresses[3], addresses[4], context, guest, resident); !failure.empty())
             return open_receipt(false, failure);
         if (timing) timing->qualified = timing_us();
         Unreal::UClass* key{};
@@ -1234,9 +1258,9 @@ namespace
             if (const auto failure = fixture.bind(context, schema); !failure.empty())
                 return open_receipt(false, failure);
         }
-        if (resident_pawn && !silverfish::native_interaction_input::consume_resident_interaction(guest_press))
+        if (resident && !silverfish::native_interaction_input::consume_resident_interaction(guest_press))
             return open_receipt(false, "stock_guest_crate_input_unavailable");
-        if (!resident_pawn && guest_press && !silverfish::native_loot_crate_input::consume_guest_open(
+        if (!resident && guest_press && !silverfish::native_loot_crate_input::consume_guest_open(
                 context.crate, context.pawn, static_cast<std::uint64_t>(guest_press)))
             return open_receipt(false, "stock_guest_crate_input_unavailable");
         OpenParams input;
@@ -1262,7 +1286,8 @@ namespace
         }
         if (timing) timing->stock_returned = timing_us();
 
-        const bool looted = crate_on_seat(context.crate, context.world, guest) && read_bool(context.crate, STR("Looted"), true);
+        const bool looted = crate_on_seat(context.crate, context.world, guest, context.profile) &&
+            read_bool(context.crate, STR("Looted"), true);
         const bool opener_unchanged = object_field(context.crate, STR("Player")) == context.pawn;
         const bool save_owner_unchanged = object_field(context.world, STR("OwningGameInstance")) == context.instance &&
             object_field(context.instance, STR("SaveSlot_Ref")) == context.stock &&
@@ -1325,7 +1350,12 @@ namespace
             latest_roll.produced = scope.produced;
             latest_roll.expires = Clock::now() + std::chrono::seconds(2);
             latest_roll.guest = guest;
-            latest_roll.resident = resident_pawn != nullptr;
+            if (resident)
+            {
+                latest_roll.resident_world = resident->world;
+                latest_roll.resident_type = resident->type;
+                latest_roll.resident_profile = resident->profile;
+            }
         }
         if (timing) timing->verified = timing_us();
         const std::string_view detail = force_nonempty ? "opened_fixture_seeded" : "opened";
@@ -1677,23 +1707,25 @@ namespace silverfish::shared_loot
 {
     namespace
     {
-        bool resident_crate(Unreal::UObject* actor, Unreal::UWorld* world)
+        const authored_loot::Profile* resident_crate_profile(Unreal::UObject* actor, Unreal::UWorld* world)
         {
             const auto* profile = authored_profile(actor);
-            if (!profile || profile->discovery_index || profile->runtime_id) return false;
+            if (!profile || profile->discovery_index || profile->runtime_id) return nullptr;
             const auto* type = profile->stock_class;
             const bool ordinary_lock = type == &authored_loot::small_locker || type == &authored_loot::secure_locker ||
                 type == &authored_loot::armor_locker;
-            return (!type->pry_entry || ordinary_lock) && type != &authored_loot::dumpster &&
-                !electronic_locker::is_electronic(*profile) && authored_crate_world(actor) == world;
+            if ((type->pry_entry && !ordinary_lock) || type == &authored_loot::dumpster ||
+                electronic_locker::is_electronic(*profile)) return nullptr;
+            return checked_crate_world(actor, profile, world) ? profile : nullptr;
         }
     }
 
     std::size_t resident_crate_capacity(Unreal::UWorld* world, Unreal::UObject* crate)
     {
-        if (!Unreal::IsInGameThreadRaw() || !world || !resident_crate(crate, world) ||
-            !crate_on_seat(crate, world, false) || !qualified_crate_settings(crate)) return 0;
-        return authored_profile(crate)->stock_class->slots;
+        if (!Unreal::IsInGameThreadRaw() || !world) return 0;
+        const auto* profile = resident_crate_profile(crate, world);
+        if (!profile || !crate_on_seat(crate, world, false, profile) || !check_crate_settings(crate, profile)) return 0;
+        return profile->stock_class->slots;
     }
 
     Unreal::UObject* find_resident_crate(Unreal::UWorld* world, std::string_view name)
@@ -1703,7 +1735,7 @@ namespace silverfish::shared_loot
             name.find_first_of("\t\r\n") != name.npos) return nullptr;
         const auto path = RC::to_generic_string(std::string{name.substr(space + 1)});
         auto* actor = find<Unreal::UObject>(path.c_str());
-        return resident_crate(actor, world) && RC::to_utf8_string(actor->GetFullName()) == name ? actor : nullptr;
+        return resident_crate_profile(actor, world) && RC::to_utf8_string(actor->GetFullName()) == name ? actor : nullptr;
     }
 
     std::optional<ResidentRoll> open_resident_crate(Unreal::UWorld* world,
@@ -1712,8 +1744,8 @@ namespace silverfish::shared_loot
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
             opening || !world || !live(press.component) || !live(press.pawn)) return {};
         auto* actor = press.component->GetOuterPrivate();
-        if (!resident_crate(actor, world) || object_field(actor, STR("Box")) != press.component) return {};
-        const auto* profile = authored_profile(actor);
+        const auto* profile = resident_crate_profile(actor, world);
+        if (!profile || object_field(actor, STR("Box")) != press.component) return {};
         if (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)) return {};
         const auto current = native_interaction_input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
@@ -1726,9 +1758,10 @@ namespace silverfish::shared_loot
             report.error = "native_loot_trait_schema_unavailable";
             return report;
         }
-        const auto result = run_open<true>(actor->GetPathName().c_str(),
+        const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile};
+        const auto result = run_open<true>(nullptr,
             {address(actor), address(press.pawn), address(press.component), address(save), address(save)},
-            report.trait != "none", static_cast<std::int64_t>(press.sequence), false, false, 0, press.pawn);
+            report.trait != "none", static_cast<std::int64_t>(press.sequence), false, false, 0, &resident);
         report.items = result.items;
         report.slots = result.slots;
         report.trait_calls = result.trait_calls;
@@ -1764,12 +1797,14 @@ namespace silverfish::shared_loot
 
     std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn)
     {
+        if (!Unreal::IsInGameThreadRaw() || !world) return "native_loot_outcome_scope_unavailable";
+        const auto* profile = resident_crate_profile(actor, world);
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* stock = object_field(instance, STR("SaveSlot_Ref"));
-        if (!Unreal::IsInGameThreadRaw() || !world || !resident_crate(actor, world) || !authority(actor, world) ||
-            !authority(pawn, world) || !live(stock) || object_field(pawn, STR("Save")) != stock ||
-            object_field(actor, STR("As Game Instance FP")) != instance || !qualified_crate_settings(actor) ||
-            (authored_profile(actor)->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)))
+        if (!profile || !authority(actor, world) || !authority(pawn, world) || !live(stock) ||
+            object_field(pawn, STR("Save")) != stock || object_field(actor, STR("As Game Instance FP")) != instance ||
+            !check_crate_settings(actor, profile) ||
+            (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)))
             return "native_loot_outcome_scope_unavailable";
         auto* looted = field<Unreal::FBoolProperty>(actor, STR("Looted"));
         auto* spawned = field<Unreal::FIntProperty>(actor, STR("SpawnedValue"));
@@ -1952,19 +1987,20 @@ namespace silverfish::shared_loot
         return index < discovered.size() ? &discovered[index].profile : nullptr;
     }
 
-    Unreal::UWorld* authored_crate_world(Unreal::UObject* crate, std::string_view* failure)
+    static Unreal::UWorld* checked_crate_world(Unreal::UObject* crate, const authored_loot::Profile* profile,
+        Unreal::UWorld* expected_world, std::string_view* failure)
     {
         const auto refuse = [&](std::string_view reason) -> Unreal::UWorld* {
             if (failure) *failure = reason;
             return nullptr;
         };
         if (!live(crate)) return refuse("crate_missing");
-        const auto* profile = authored_profile(crate);
         if (!profile) return refuse("crate_identity");
         auto* actor = static_cast<Unreal::AActor*>(crate);
         auto* world = crate_level_world(actor);
         if (!live(world) || world->GetPathName() != profile->world ||
-            world != find<Unreal::UWorld>(profile->world)) return refuse("world_identity");
+            world != (expected_world ? expected_world : find<Unreal::UWorld>(profile->world)))
+            return refuse("world_identity");
         if (!read_bool(crate, STR("bActorIsBeingDestroyed"), false)) return refuse("crate_destroying");
         auto* level = object_field(world, STR("PersistentLevel"));
         if (!level || (actor->GetLevel() != level &&
@@ -1974,13 +2010,18 @@ namespace silverfish::shared_loot
         return world;
     }
 
-    bool qualified_crate_settings(Unreal::UObject* crate, std::string_view* reason)
+    Unreal::UWorld* authored_crate_world(Unreal::UObject* crate, std::string_view* failure)
+    {
+        return checked_crate_world(crate, authored_profile(crate), nullptr, failure);
+    }
+
+    static bool check_crate_settings(Unreal::UObject* crate, const authored_loot::Profile* profile,
+        std::string_view* reason)
     {
         const auto refuse = [&](std::string_view detail) {
             if (reason) *reason = detail;
             return false;
         };
-        const auto* profile = authored_profile(crate);
         if (!profile) return refuse("crate_settings_profile");
         if (profile->discovery_index && !profile->runtime_id &&
             !read_bool(crate, STR("bReplicates"), false)) return refuse("crate_settings_replication");
@@ -2070,6 +2111,11 @@ namespace silverfish::shared_loot
         return true;
     }
 
+    bool qualified_crate_settings(Unreal::UObject* crate, std::string_view* reason)
+    {
+        return check_crate_settings(crate, authored_profile(crate), reason);
+    }
+
     bool jiggle_container_lock(Unreal::UObject* crate)
     {
         const auto* profile = authored_profile(crate);
@@ -2081,13 +2127,13 @@ namespace silverfish::shared_loot
         return true;
     }
 
-    bool read_spawners(Unreal::UObject* crate, Unreal::UObject* instance, ContainerActors& spawners, std::string_view* reason)
+    static bool check_crate_spawners(Unreal::UObject* crate, const authored_loot::Profile* profile,
+        Unreal::UObject* instance, ContainerActors& spawners, std::string_view* reason)
     {
         const auto refuse = [&](std::string_view detail) {
             if (reason) *reason = detail;
             return false;
         };
-        const auto* profile = authored_profile(crate);
         auto* type = find<Unreal::UClass>(child_class);
         if (!profile || !type || !instance) return refuse("crate_children_context");
         constexpr std::array regular{STR("Loot_Spawner"), STR("Loot_Spawner1"), STR("Loot_Spawner2"), STR("Loot_Spawner3"),
@@ -2127,13 +2173,20 @@ namespace silverfish::shared_loot
         return true;
     }
 
+    bool read_spawners(Unreal::UObject* crate, Unreal::UObject* instance, ContainerActors& spawners,
+        std::string_view* reason)
+    {
+        return check_crate_spawners(crate, authored_profile(crate), instance, spawners, reason);
+    }
+
     int qualified_container_capacity(Address address_value, Unreal::UWorld* expected_world)
     {
         if (!address_value || !Unreal::IsInGameThreadRaw() || opening) return 0;
         auto* crate = live_object_at(address_value);
         const auto* profile = authored_profile(crate);
         auto* world = authored_crate_world(crate);
-        if (!profile || !world || (expected_world && expected_world != world) || !crate_on_seat(crate, world, false) ||
+        if (!profile || !world || (expected_world && expected_world != world) ||
+            !crate_on_seat(crate, world, false, profile) ||
             !qualified_crate_settings(crate) || !read_bool(crate, STR("Looted"), true)) return 0;
         return profile->stock_class->slots;
     }
@@ -2171,10 +2224,19 @@ namespace silverfish::shared_loot
                               EscrowOwner& owner, ContainerActors& actors, bool consume)
     {
         auto* expected = latest_roll.crate.Get();
-        auto* world = authored_crate_world(expected);
-        const auto* profile = authored_profile(expected);
-        if (!crate || !expected || crate != address(expected) || Clock::now() >= latest_roll.expires ||
-            !world || !profile || slots != profile->stock_class->slots) return false;
+        if (!crate || !live(expected) || crate != address(expected) || Clock::now() >= latest_roll.expires) return false;
+        const auto* profile = latest_roll.resident_profile;
+        Unreal::UWorld* resident_world{};
+        if (profile)
+        {
+            auto* saved_world = latest_roll.resident_world.Get();
+            if (!live(saved_world) || expected->GetClassPrivate() != latest_roll.resident_type.Get() ||
+                expected->GetPathName() != profile->actor) return false;
+            resident_world = static_cast<Unreal::UWorld*>(saved_world);
+        }
+        else profile = authored_profile(expected);
+        auto* world = checked_crate_world(expected, profile, resident_world);
+        if (!world || slots != profile->stock_class->slots) return false;
         const auto pawn = address(latest_roll.pawn.Get());
         const auto save = address(latest_roll.save.Get());
         const auto stock = address(latest_roll.stock.Get());
@@ -2183,11 +2245,11 @@ namespace silverfish::shared_loot
             Context context;
             context.world = world;
             if (!qualify_guest_opener(pawn, save, stock, context,
-                    latest_roll.resident ? latest_roll.pawn.Get() : nullptr).empty()) return false;
+                    resident_world ? latest_roll.pawn.Get() : nullptr).empty()) return false;
             owner = {world, context.pawn, context.save, context.stock};
         }
         else if (!qualify_escrow_owner_in_world(world, pawn, save, stock, owner)) return false;
-        if (!crate_on_seat(expected, owner.world, latest_roll.guest) || !read_bool(expected, STR("Looted"), true) ||
+        if (!crate_on_seat(expected, owner.world, latest_roll.guest, profile) || !read_bool(expected, STR("Looted"), true) ||
             object_field(expected, STR("Player")) != owner.pawn) return false;
 
         for (std::size_t index = 0; index < actors.size(); ++index)

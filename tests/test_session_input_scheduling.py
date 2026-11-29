@@ -1626,8 +1626,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.stock_interaction_scope = Mock(return_value=None)
         client.bridge.native_crate_inputs.return_value = []
         client.bridge.resident_crate_presses.return_value = [
-            (session, "d" * 32, selected, OBSERVATORY, pawn, 1, crate),
-            (session, epoch, selected, OBSERVATORY, pawn, 2, crate),
+            (session, "d" * 32, selected, OBSERVATORY, pawn, 1, crate, None),
+            (session, epoch, selected, OBSERVATORY, pawn, 2, crate, None),
         ]
         schedule = Mock()
         await client.service_crate_interaction(None, schedule=schedule)

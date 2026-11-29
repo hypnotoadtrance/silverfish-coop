@@ -8,6 +8,7 @@ import uuid
 
 from tools.silverfish import link, native_crate_outcome as transfer, native_guest_ui, native_inventory_grant
 from tools.silverfish import native_loot, native_world_loot, party, runtime, service
+from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT
 from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_state, split_crate_input_outcomes
 from tools.silverfish.travel import OBSERVATORY
 
@@ -132,7 +133,8 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
         session, character = "d" * 32, uuid.UUID(int=1)
-        scope = session, self.epoch, OBSERVATORY, "guest pawn"
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = session, self.epoch, OBSERVATORY, pawn
         client = service.Client.__new__(service.Client)
         client.invite = {"native_loot_input": True, "character_id": str(character)}
         client.host_session, client.zone_epoch = session, self.epoch
@@ -144,15 +146,20 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.provisional_crate_rolls = {}
         client.world_loot_wake = asyncio.Event()
         client.gameplay = {}
-        current = session, self.epoch, character.hex, OBSERVATORY, "guest pawn", 7, self.crate
-        client.bridge = SimpleNamespace(local_bridge=object(), input_namespace=uuid.UUID(int=2),
-                                        native_crate_inputs=lambda: [],
-                                        resident_crate_presses=lambda: [
-                                            (*current[:1], "f" * 32, *current[2:]),
-                                            (*current[:2], "c" * 32, *current[3:]),
-                                            (*current[:4], "old pawn", *current[5:]), current,
-                                        ],
-                                        command=AsyncMock(return_value={"outcome": self.outcome}))
+        client.bridge = runtime.Bridge(None, None)
+        client.bridge.command = AsyncMock(return_value={"outcome": self.outcome})
+        records = []
+        client.bridge.local_bridge = SimpleNamespace(
+            input_ready=lambda: bool(records),
+            read_input=lambda limit: [records.pop(0) for _ in range(min(limit, len(records)))],
+        )
+        prefix = "\t".join(("native-resident-crate-press", session, self.epoch, character.hex,
+                            OBSERVATORY, pawn, "7", self.crate)).encode()
+        header = f"{transfer.REPLY}\t1\t7\tconnected\t{OBSERVATORY}\t{self.crate}\t7".encode()
+        accepted = (header + b"\taccepted\trolled\nloot-traits\t1\tpermanent\t0\n"
+                    + f"native-loot-item\t{self.item['actor']}\t{self.item['class_path']}\t{self.item['guid']}"
+                      f"\t1\t12\t30\t50\t0\t0\t0\t1\t1\t1\nloot-typed\t{self.item['guid']}\t(Ammo=1)".encode())
+        refused = header + b"\terror\tnative_loot_stock_refused"
 
         async def report(action, operation, body):
             self.assertEqual((action, transfer.decode_report(body, OBSERVATORY)["epoch"]),
@@ -161,11 +168,44 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                                                               operation, self.outcome)}
 
         client.gameplay_action = AsyncMock(side_effect=report)
-        await client.service_crate_interaction(scope)
-        client.bridge.command.assert_awaited_once_with(transfer.LOCAL_ROLL, self.crate, "7",
-                                                      timeout=3, update_status=False)
-        client.gameplay_action.assert_awaited_once()
-        self.assertEqual(client.provisional_crate_rolls, {})
+        for label, reply, source in (
+            ("inline", accepted, "memory_input"),
+            ("refused", refused, None),
+            ("absent", b"", "bridge_command"),
+            ("oversized", refused + b"x" * CRATE_OUTCOME_INPUT_LIMIT, "bridge_command"),
+            ("wrong nonce", accepted.replace(b"\t1\t7\tconnected", b"\t1\t6\tconnected"), "bridge_command"),
+            ("wrong press", accepted.replace(b"\t7\taccepted", b"\t6\taccepted"), "bridge_command"),
+            ("invalid refusal", refused + b"\nloot-traits\t0\tnone\t0", "bridge_command"),
+            ("unknown status", refused.replace(b"\terror\t", b"\tbroken\t"), "bridge_command"),
+            ("invalid encoding", accepted + b"\xff", "bridge_command"),
+            ("invalid typed item", accepted.replace(b"(Ammo=1)", b"(Ammo=1"), "bridge_command"),
+        ):
+            with self.subTest(label=label):
+                client.bridge.command.reset_mock()
+                client.gameplay_action.reset_mock()
+                client.control.event.reset_mock()
+                records.extend([
+                    stale + b"\n" + accepted
+                    for stale in (prefix.replace(self.epoch.encode(), b"f" * 32),
+                                  prefix.replace(character.hex.encode(), b"c" * 32),
+                                  prefix.replace(pawn.encode(), pawn.replace("_1", "_2").encode()))
+                ])
+                records.append(prefix + b"\n" + reply if reply else prefix)
+                await client.service_crate_interaction(scope)
+                if source == "bridge_command":
+                    client.bridge.command.assert_awaited_once_with(transfer.LOCAL_ROLL, self.crate, "7",
+                                                                  timeout=3, update_status=False)
+                else:
+                    client.bridge.command.assert_not_awaited()
+                if source is None:
+                    client.gameplay_action.assert_not_awaited()
+                    self.assertEqual(client.control.event.call_args.kwargs["reason"], "native_loot_stock_refused")
+                else:
+                    client.gameplay_action.assert_awaited_once()
+                    rolled = next(call for call in client.control.event.call_args_list
+                                  if call.args == ("native_loot_locally_rolled",))
+                    self.assertEqual(rolled.kwargs["outcome_source"], source)
+                self.assertEqual(client.provisional_crate_rolls, {})
         client.gameplay_action.reset_mock()
         client.bridge.command.return_value = {"message": "unavailable"}
         with self.assertRaisesRegex(party.RuleError, "native_loot_outcome_unavailable"):
@@ -184,7 +224,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                    pickup.replace(b"\t8", b"\t0"), b"interact\t3"]
         bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records),
                                              read_input=lambda limit: [records.pop(0) for _ in range(min(limit, len(records)))])
-        self.assertEqual(bridge.resident_crate_presses(), [(*owner, 7, self.crate)])
+        self.assertEqual(bridge.resident_crate_presses(), [(*owner, 7, self.crate, None)])
         self.assertTrue(bridge.stock_interaction_ready())
         self.assertEqual(bridge.resident_world_loot_presses(), [(*owner, projection, identity, 8)])
         self.assertEqual(len(bridge.interactions()), 1)
