@@ -1,9 +1,15 @@
 // Included only in the isolated stock zone verification translation unit.
 #include "weather_reflection.hpp"
 
+namespace silverfish::stock_door_fixture
+{
+    std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+}
+
 namespace
 {
     namespace cook_calls = silverfish::weather_reflection;
+    constexpr auto stock_cook_flag = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF";
     constexpr std::string_view stock_cook_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr auto stock_cook_fire = STR("/Game/Classes/Maps/Maps_OverWorld/"
         "Observitory_P.Observitory_P:PersistentLevel.CampFire_02_BP_C_1");
@@ -12,7 +18,6 @@ namespace
     constexpr auto stock_cook_button = STR("/Game/Classes/GUI/Menu_Cook_Widget.Menu_Cook_Widget_C:"
         "BndEvt__Menu_Cook_Widget_Button_Eat_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature");
     constexpr auto stock_cook_save = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
-    constexpr auto stock_cook_user_widget = STR("/Script/UMG.UserWidget");
     constexpr auto stock_cook_food = 55.0;
     constexpr auto stock_cook_fatigue = 50;
 
@@ -161,6 +166,43 @@ namespace
         return nullptr;
     }
 
+    std::string_view stock_cook_interact(U::AActor* pawn, U::AActor* pot)
+    {
+        constexpr std::array meshes{
+            STR("SM_Prop_Camp_Fireplace_01"), STR("SM_Prop_Camp_Fireplace_Stones_01"), STR("SM_Prop_Camp_Fire_Tripod_01"),
+        };
+        constexpr auto mesh_type = STR("/Script/Engine.StaticMeshComponent");
+        constexpr auto get_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        constexpr auto missed = "door_fixture_stock_focus_missed_exact_knob";
+        constexpr auto distant = "door_fixture_guest_not_at_knob";
+        bool has_mesh = false;
+        bool tested_focus = false;
+        for (const auto* name : meshes)
+        {
+            auto* mesh = object_field(pot, name);
+            if (!exact(mesh, mesh_type) || mesh->GetOuterPrivate() != pot) continue;
+            const auto center = zone_fixture_vector(mesh, get_location);
+            if (!center) continue;
+            has_mesh = true;
+            for (double rise : {25., 50., 0., 75.})
+            {
+                auto target = *center;
+                target[2] += rise;
+                // Use the normal LookTrace and exact Enhanced Input binding. Never force focus.
+                const auto input = silverfish::stock_door_fixture::press(pawn, mesh, target, stock_cook_flag);
+                if (input != missed && input != distant)
+                {
+                    if (input == "door_fixture_guest_input_not_ready" || input == "door_fixture_stock_input_not_ready")
+                        return "stock_cook_approach_not_arrived";
+                    return input;
+                }
+                if (input == missed) tested_focus = true;
+            }
+        }
+        if (!has_mesh) return "stock_cook_interaction_mesh_unavailable";
+        return tested_focus ? "stock_cook_interaction_focus_missed" : "stock_cook_approach_not_arrived";
+    }
+
     std::string stock_cook_eat(const Seat& seat, U::AActor* fire, U::FDoubleProperty* ready,
                               const StockCookStats& stats, bool empty)
     {
@@ -173,44 +215,30 @@ namespace
         if (menus.size() != 0 || ready->GetPropertyValueInContainer(fire) != 0.)
             return "stock_cook_guest_menu_or_pot_busy";
 
-        auto* library = find<U::UObject>(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
-        auto* menu_type = find<U::UClass>(stock_cook_widget);
-        auto* user_widget = find<U::UClass>(stock_cook_user_widget);
-        cook_calls::Call create{library, STR("/Script/UMG.WidgetBlueprintLibrary:Create"), 4, 32, true};
-        auto* type = create.param<U::FClassProperty>(STR("WidgetType"), 8, 8);
-        auto* add_menu = stock_cook_script(controller, STR("AddMenu"), 1, 8);
-        auto* add_parameter = field<U::FObjectProperty>(add_menu, STR("Menu"));
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* flame = object_field(fire, STR("FireRef"));
+        if (!exact(flame, STR("/Game/Classes/Anomalies/Fire_Camp_BP.Fire_Camp_BP_C")) ||
+            !cook_calls::live_actor(flame, world)) return "stock_cook_stock_fire_unavailable";
+
         auto* close_menu = stock_cook_script(controller, STR("CloseMenu"), 1, 1);
         auto* closed = field<U::FBoolProperty>(close_menu, STR("Success"));
         U::UFunction* add_food{};
         auto* add_input = empty ? nullptr : stock_cook_add_input(fire, add_food);
-        if (!menu_type || !user_widget || !menu_type->IsChildOf(user_widget) || !type || type->GetMetaClass().Get() != user_widget ||
-            !create.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
-            !create.object(STR("OwningPlayer"), 16, STR("/Script/Engine.PlayerController")) ||
-            !create.object(STR("ReturnValue"), 24, stock_cook_user_widget, true) ||
-            !add_parameter || add_parameter->GetPropertyClass().Get() != user_widget ||
-            add_parameter->GetOffset_Internal() != 0 || !add_parameter->HasAnyPropertyFlags(U::CPF_Parm) ||
-            add_parameter->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
-            !closed || closed->GetOffset_Internal() != 0 || !closed->HasAnyPropertyFlags(U::CPF_Parm) ||
+        if (!closed || closed->GetOffset_Internal() != 0 || !closed->HasAnyPropertyFlags(U::CPF_Parm) ||
             !closed->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || (!empty && !add_input))
             return "stock_cook_widget_schema_unavailable";
-        create.copy_at(0, controller);
-        create.copy_at(8, menu_type);
-        create.copy_at(16, controller);
-        create.invoke(library);
-        auto* menu = create.output(24);
-        auto* fire_ref = field<U::FObjectProperty>(menu, STR("FireRef"));
-        auto* reference_class = fire_ref ? fire_ref->GetPropertyClass().Get() : nullptr;
+
+        const auto opened = stock_cook_interact(pawn, fire);
+        if (opened != "stock_interact_pressed") return std::string(opened);
+        auto* menu = menus.size() == 1 ? menus.at(0) : nullptr;
         auto* press = find<U::UFunction>(stock_cook_button);
-        cook_calls::Call owner{menu, STR("/Script/UMG.Widget:GetOwningPlayer"), 1, 8};
-        if (!exact(menu, stock_cook_widget) || menu->GetWorld() != seat.world.Get() || !reference_class ||
-            !fire->IsA(reference_class) || !press || press->GetOuterPrivate() != menu_type ||
+        if (!exact(menu, stock_cook_widget) || menu->GetWorld() != world ||
+            object_field(menu, STR("FireRef")) != fire || !press || press->GetOuterPrivate() != menu->GetClassPrivate() ||
             press->GetNumParms() || press->GetParmsSize() || press->GetReturnProperty() ||
-            press->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
-            !owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.PlayerController"), true))
-            return "stock_cook_widget_unavailable";
-        owner.invoke(menu);
-        if (owner.output(0) != controller) return "stock_cook_widget_owner_unavailable";
+            press->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+            return "stock_cook_widget_not_opened_by_interact";
+        const auto owner = widget_player(menu);
+        if (!owner || (*owner && *owner != controller)) return "stock_cook_widget_owner_unavailable";
 
         if (add_input)
         {
@@ -219,23 +247,15 @@ namespace
             else if (auto* convert = U::CastField<U::FFloatProperty>(add_input)) convert->SetPropertyValueInContainer(arguments.data(), 40.f);
             else U::CastField<U::FIntProperty>(add_input)->SetPropertyValueInContainer(arguments.data(), 40);
             fire->ProcessEvent(add_food, arguments.data());
-            if (!cook_calls::live_actor(fire, static_cast<U::UWorld*>(seat.world.Get())))
+            if (!cook_calls::live_actor(fire, world))
                 return "stock_cook_widget_pot_retired";
             // Make one already cooked portion available without waiting out the stock cooking timer.
             ready->SetPropertyValueInContainer(fire, 20.);
         }
-        fire_ref->SetObjectPropertyValue(fire_ref->ContainerPtrToValuePtr<void>(menu), fire);
-        controller->ProcessEvent(add_menu, &menu);
-        if (menus.size() != 1 || menus.at(0) != menu || object_field(menu, STR("FireRef")) != fire)
-        {
-            if (add_input) ready->SetPropertyValueInContainer(fire, 0.);
-            return "stock_cook_widget_not_mounted";
-        }
-
         const auto before = stats.read();
         menu->ProcessEvent(press, nullptr);
         if (!live(stats.save) || object_field(pawn, STR("Save")) != stats.save ||
-            !cook_calls::live_actor(fire, static_cast<U::UWorld*>(seat.world.Get())))
+            !cook_calls::live_actor(fire, world))
             return "stock_cook_eat_scope_changed";
         const auto after = stats.read();
         const auto remaining = ready->GetPropertyValueInContainer(fire);
