@@ -39,7 +39,7 @@ from .native_pickup import NativePickup, STAGED_SHOPS
 from . import native_guest_drop, native_guest_drop_projection, native_guest_drop_record
 from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
-from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant
+from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_inventory_layout
 from . import native_resident_combat, native_resident_consumable
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
@@ -2324,6 +2324,8 @@ class Host:
         member = self.native_recipients().get(character) if self.native_guest else None
         if member and member["connected"] and current_world:
             pawn = member["pawn"]
+            if reputation := native_stock_reputation.host_frame(self):
+                gameplay[native_stock_reputation.FRAME] = reputation
             if self.resident_native_host and (quest_xp := self.resident_quest_rewards.frame(self, character)):
                 gameplay[native_rewards.FRAME] = quest_xp
             if revision := self.guest_pickup_revisions.get(character):
@@ -5120,7 +5122,7 @@ class Host:
                                   if row["map"] == scope[0] and row["claim_id"] is None)
         journal = self.stock_quest_journal.frame(*scope) if self.resident_native_host else None
         state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal,
-                 game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS),
+                 game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops)
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
@@ -5934,6 +5936,7 @@ class Client:
         self.guest_personal_actions = native_inventory_layout.GuestPersonalActions()
         self.guest_wallet = native_wallet.GuestWallet()
         self.guest_quest_rewards = native_rewards.GuestRewards()
+        self.guest_reputation = native_stock_reputation.GuestReputation()
         self.guest_grants = native_inventory_grant.GuestGrants()
         self.crate_intents = native_loot.OpenIntents()
         self.crate_lids = native_loot.GuestCrateProjection()
@@ -8435,6 +8438,7 @@ class Client:
             await self.guest_ui.close()
             await self.guest_wallet.close()
             await self.guest_quest_rewards.close()
+            await self.guest_reputation.close()
             await self.guest_grants.close()
             if pause_exit is not None:
                 pause_exit.close()
@@ -8551,7 +8555,9 @@ class Client:
                 epoch = f"{self.host_session}:{self.zone_epoch}"
                 self.last_game = await self.dialogue_view.sync(self.last_game, epoch, current, self.gameplay_action)
             await self.guest_wallet.sync(self)
-            if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            resident_guest = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+            await self.guest_reputation.sync(self, active and resident_guest)
+            if resident_guest:
                 await self.guest_quest_rewards.sync(self, active)
             await self.guest_grants.sync(self)
             if self.resident_barter_view and self.last_game.get("native_resident_guest_status"):

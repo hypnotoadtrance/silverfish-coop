@@ -1291,18 +1291,20 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     await message(shared / "a-stock-simmi-proof.json", match, timeout=14)
 
 
-async def await_npc_fixture(fixture, action, key, *waiting):
+async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=False):
     tag, columns, timeout = {
         75: ("stock-npc-identity-ready", 4, 15),
         76: ("stock-npc-identity-observed", 4, 15),
         77: ("stock-npc-identity-retired", 2, 10),
         78: ("stock-npc-identity-retired", 2, 10),
-        79: ("stock-npc-barter-staged", 6, 9),
-        80: ("stock-npc-barter-opened", 2, 8),
+        79: ("stock-npc-barter-staged", 8, 10),
+        80: ("stock-npc-barter-opened", 5, 10),
         81: ("stock-npc-barter-confirmed", 4, 12),
         82: ("stock-npc-barter-host", 6, 10),
         83: ("stock-npc-barter-guest", 6, 12),
     }[action]
+    if reputation_restore:
+        tag, columns = "stock-npc-barter-reputation-restored", 2
     row = None
     try:
         async with asyncio.timeout(timeout):
@@ -1326,53 +1328,108 @@ def npc_barter_receipt(row, source, expected_wallet):
     return {"source": guid, "stock": int(stock), "acquired": acquired, "quantity": int(quantity), "wallet": int(wallet)}
 
 
+def npc_barter_reputation(value):
+    if value == "-":
+        return None
+    assert re.fullmatch(r"-?(?:0|[1-9][0-9]{0,9})", value), value
+    signed = int(value)
+    assert -(2**31) <= signed < 2**31, value
+    return signed
+
+
+async def restore_npc_barter_reputation(fixture, key):
+    async with asyncio.timeout(8):
+        while (raw := (await fixture.action(82, f"{key}|restore")).decode("utf-8")) == "zone_fixture_pause_lease_unavailable":
+            await asyncio.sleep(.12)
+    if raw == "stock_npc_barter_reputation_not_staged":
+        return raw, None
+    tag, _, value = raw.partition("\t")
+    assert tag == "stock-npc-barter-reputation-restored", raw
+    return tag, npc_barter_reputation(value)
+
+
 async def prove_guest_npc_barter(shared, fixture, identity, key):
     match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
-    async with asyncio.timeout(30):
-        staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=9)
+    async with asyncio.timeout(33):
+        staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=10)
         source, before = staged["source"], staged["wallet"]
         arguments = f"{key}|{source}"
         opened = await await_npc_fixture(fixture, 80, arguments, "stock_npc_barter_waiting_stock_link",
-                                        "stock_npc_barter_waiting_approach")
-        assert opened[1] == source, opened
+                                        "stock_npc_barter_waiting_approach", "stock_npc_barter_waiting_reputation")
+        _, offered, value, relation, owned_save = opened
+        assert offered == source and npc_barter_reputation(value) == staged["reputation_staged"], opened
+        assert 0 <= int(relation) <= 2 and owned_save, opened
         confirmed = await await_npc_fixture(fixture, 81, arguments, "stock_npc_barter_waiting_catalog")
         price = int(confirmed[3])
         assert confirmed[1] == source and int(confirmed[2]) == before and 0 < price <= before, confirmed
         runtime.write_json(shared / "a-stock-npc-barter-confirmed.json", {
             **identity, "key": key, "source": source, "price": price,
         })
-        host = await message(shared / "b-stock-npc-barter-proof.json", match, timeout=12)
+        host = await message(shared / "b-stock-npc-barter-settled.json", match, timeout=12)
         raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
                                       "stock_npc_barter_waiting_guest_commit")
         observed = npc_barter_receipt(raw, source, before - price)
         assert observed == host["settlement"], (observed, host)
-        runtime.write_json(shared / "a-stock-npc-barter-proof.json", {
-            **identity, "key": key, "verified": True, "price": price, "settlement": observed,
+        runtime.write_json(shared / "a-stock-npc-barter-settled.json", {
+            **identity, "key": key, "settlement": observed,
         })
+
+    restored = await message(shared / "b-stock-npc-barter-restored.json", match, timeout=12)
+    original = restored["reputation_restored"]
+    assert original == staged["reputation_before"], (restored, staged)
+    expected = "-" if original is None else str(original)
+    raw = await await_npc_fixture(
+        fixture, 83, f"{key}|restored|{expected}", "stock_npc_barter_waiting_reputation_restore", reputation_restore=True,
+    )
+    assert npc_barter_reputation(raw[1]) == original, raw
+    runtime.write_json(shared / "a-stock-npc-barter-proof.json", {
+        **identity, "key": key, "verified": True, "price": price, "settlement": observed,
+        "reputation_staged": npc_barter_reputation(value), "reputation_restored": original, "reputation_save": owned_save,
+        "stock_disposition": int(relation),
+    })
 
 
 async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engine):
     match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
-    async with asyncio.timeout(30):
-        revision = checkpoint(engine)["revision"]
-        staged = await await_npc_fixture(fixture, 79, key, "stock_npc_barter_waiting_stock_link")
-        _, source, cash, x, y, z = staged
-        assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 1200, staged
-        runtime.write_json(shared / "b-stock-npc-barter-staged.json", {
-            **identity, "key": key, "source": source, "wallet": int(cash), "approach": [float(x), float(y), float(z)],
-        })
-        confirmed = await message(shared / "a-stock-npc-barter-confirmed.json", match, timeout=16)
-        price = confirmed["price"]
-        assert confirmed["source"] == source and 0 < price <= int(cash), confirmed
-        raw = await await_npc_fixture(fixture, 82, key, "stock_npc_barter_waiting_host_commit")
-        observed = npc_barter_receipt(raw, source, int(cash) - price)
-        assert revision == checkpoint(engine)["revision"]
-        runtime.write_json(shared / "b-stock-npc-barter-proof.json", {
-            **identity, "key": key, "verified": True, "price": price, "settlement": observed,
-            "host_backpack_unchanged": True, "checkpoint_unchanged": True,
-        })
-        await message(shared / "a-stock-npc-barter-proof.json", match, timeout=12)
-        assert revision == checkpoint(engine)["revision"]
+    revision = checkpoint(engine)["revision"]
+    staging = None
+    try:
+        async with asyncio.timeout(33):
+            staged = await await_npc_fixture(fixture, 79, key, "stock_npc_barter_waiting_stock_link")
+            _, source, cash, x, y, z, old_rep, staged_rep = staged
+            assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 1200, staged
+            assert npc_barter_reputation(staged_rep) == 1100, staged
+            staging = {
+                **identity, "key": key, "source": source, "wallet": int(cash), "approach": [float(x), float(y), float(z)],
+                "reputation_staged": npc_barter_reputation(staged_rep), "reputation_before": npc_barter_reputation(old_rep),
+            }
+            runtime.write_json(shared / "b-stock-npc-barter-staged.json", staging)
+            confirmed = await message(shared / "a-stock-npc-barter-confirmed.json", match, timeout=20)
+            price = confirmed["price"]
+            assert confirmed["source"] == source and 0 < price <= int(cash), confirmed
+            raw = await await_npc_fixture(fixture, 82, key, "stock_npc_barter_waiting_host_commit")
+            observed = npc_barter_receipt(raw, source, int(cash) - price)
+            assert revision == checkpoint(engine)["revision"]
+            runtime.write_json(shared / "b-stock-npc-barter-settled.json", {
+                **identity, "key": key, "settlement": observed,
+            })
+            guest = await message(shared / "a-stock-npc-barter-settled.json", match, timeout=12)
+            assert guest["settlement"] == observed, guest
+    finally:
+        restore_tag, original = await restore_npc_barter_reputation(fixture, key)
+        if staging is not None:
+            assert restore_tag == "stock-npc-barter-reputation-restored" and original == staging["reputation_before"]
+            runtime.write_json(shared / "b-stock-npc-barter-restored.json", {
+                **identity, "key": key, "reputation_restored": original,
+            })
+
+    await message(shared / "a-stock-npc-barter-proof.json", match, timeout=12)
+    assert revision == checkpoint(engine)["revision"]
+    runtime.write_json(shared / "b-stock-npc-barter-proof.json", {
+        **identity, "key": key, "verified": True, "price": price, "settlement": observed,
+        "host_backpack_unchanged": True, "checkpoint_unchanged": True,
+        "reputation_staged": staging["reputation_staged"], "reputation_restored": original,
+    })
 
 
 async def prove_guest_npc_identity(shared, fixture, identity):

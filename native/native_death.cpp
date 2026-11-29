@@ -87,6 +87,7 @@
 #include "save_scope.hpp"
 #include "shared_loot.hpp"
 #include "loot_catalog.hpp"
+#include "stock_reputation.hpp"
 #include "stock_rest.hpp"
 #include "title_entry.hpp"
 #include "title_startup.hpp"
@@ -1651,6 +1652,7 @@ namespace
             silverfish::native_guest_item::shutdown();
             silverfish::native_zone::uninstall_hooks();
             silverfish::native_transport::uninstall_hooks();
+            silverfish::stock_reputation::uninstall_hooks();
             silverfish::native_stock_rest::uninstall_hooks();
             silverfish::native_session_exit_input::uninstall_hooks();
             silverfish::native_listener_bind::uninstall_hooks();
@@ -1712,6 +1714,7 @@ namespace
             silverfish::native_zone::install_hooks();
             silverfish::native_transport::install_hooks();
             silverfish::native_stock_rest::install_hooks();
+            silverfish::stock_reputation::install_hooks();
             silverfish::native_session_exit_input::install_hooks();
             silverfish::native_listener_bind::install_hooks();
             silverfish::native_mindcore_carry::install_hooks();

@@ -39,7 +39,7 @@ from . import native_prop_carry
 from . import native_flare
 from . import native_stock_enemy_drops
 from . import native_flashlight, native_lantern, native_stock_door, native_stock_switch
-from . import native_player_avatar, native_wallet, native_inventory_grant
+from . import native_player_avatar, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_weapon_fire_view
 from . import native_damage_feedback, native_guest_clock, native_storm_ambience, native_weather_view
 from . import native_voice
@@ -3908,6 +3908,9 @@ class Bridge:
                     debt = int(fields[1])
                     if native_wallet.MIN_CASH <= debt <= native_wallet.MAX_CASH:
                         data[native_wallet.DEBT_STATUS] = debt
+                elif fields[0] == native_stock_reputation.STATUS and len(fields) == 3 and data.get("state") == "hosting":
+                    if reputation := native_stock_reputation.parse_status(*fields[1:]):
+                        data[native_stock_reputation.STATUS] = reputation
                 elif fields[0] == "wallet-guest-change" and len(fields) == 5 and data.get("state") == "connected":
                     data[native_wallet.CHANGE] = native_wallet.parse_change(fields)
                 elif fields[0] == "vitals" and len(fields) == 6:
@@ -4614,6 +4617,10 @@ class Bridge:
                     or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body):
                 raise ValueError("Invalid resident NPC barter view payload")
             limits = None
+        elif action == native_stock_reputation.PROJECT:
+            if self.local_bridge is None:
+                raise RuntimeError("Native reputation requires the resident in-memory bridge")
+            limits = 1536, native_stock_reputation.MAX_BODY
         elif action == native_stash.RENDER_MEMORY:
             if self.local_bridge is None:
                 raise ValueError("Invalid resident stash view payload")
@@ -4774,6 +4781,8 @@ class Bridge:
                 return native_rewards.parse_resident_reply(raw, fields)
             if action == native_rewards.PROJECT:
                 return native_rewards.parse_projection_reply(raw, fields)
+            if action == native_stock_reputation.PROJECT:
+                return native_stock_reputation.parse_reply(raw, fields)
             if action in native_rest.RESIDENT_ACTIONS:
                 return native_rest.parse_resident_reply(raw, fields)
             if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):
