@@ -98,11 +98,16 @@ namespace
                     source && source->source != witness.sources[1 - index])
                     sources.push_back(std::move(*source));
             if (sources.empty()) return "stock_placed_fixture_qualified_sources_unavailable";
+            // The Computer Board's stock locker and floor geometry obstructed direct Interact
+            // from the fixture's four lanes. Use the two natural placements in the opposite order.
+            constexpr std::array<std::string_view, 2> preferred{
+                ".Item_Book_FreshEpoc01_C_1", ".Item_CompBoard_C_2"};
             const auto origin = static_cast<U::AActor*>(seat.pawn.Get())->K2_GetActorLocation();
             const auto order = [&](const auto& source) {
                 const auto location = static_cast<U::AActor*>(source.actor)->K2_GetActorLocation();
                 const auto distance = std::hypot(location.X() - origin.X(), location.Y() - origin.Y(), location.Z() - origin.Z());
-                return std::tuple{index && source.class_path == witness.classes[0], std::isfinite(distance) ? distance : 1e9, std::string_view{source.source}};
+                return std::tuple{!source.source.ends_with(preferred[index]), index && source.class_path == witness.classes[0],
+                    std::isfinite(distance) ? distance : 1e9, std::string_view{source.source}};
             };
             std::ranges::sort(sources, {}, order);
         }

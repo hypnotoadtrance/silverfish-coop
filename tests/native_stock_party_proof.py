@@ -2,9 +2,10 @@
 
 import asyncio
 import math
+from pathlib import Path
 import uuid
 
-from tools.silverfish import native_host_save, native_resident_wipe, native_rest, runtime
+from tools.silverfish import native_host_save, native_resident_wipe, native_rest, runtime, steam_cloud
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
@@ -242,6 +243,31 @@ def _wipe_recovered(state, before, staging, keep):
         assert state["inventory"] == [f"B0:{keep}"] and state["selected"] == state["equipped"] == "-", state
 
 
+def _assert_same_map_wipe_saves(engine, checkpoint, before, before_files):
+    committed = checkpoint(engine)
+    assert committed["revision"] == before["revision"], (before["revision"], committed["revision"])
+    current = fingerprint(engine.profile, engine.session_directory)
+    campaign = before["campaign_id"].replace("-", "")
+    backup = engine.profile / "Saved" / "SaveGames" / steam_cloud.FOLDER / f"SFCoopBackup-{campaign}.sav"
+    backup_key = str(backup)
+    added = set(current) - before_files.keys() - {backup_key}
+    removed = set(before_files) - current.keys()
+    changed = {path for path in (before_files.keys() & current.keys()) - {backup_key}
+               if before_files[path] != current[path]}
+    assert not (added or removed or changed), {
+        label: sorted(Path(path).name for path in paths)
+        for label, paths in (("added", added), ("removed", removed), ("changed", changed))
+    }
+
+    # The title worker can publish a cloud mirror of an already-authorized
+    # save during the wipe. Require the same checkpoint and stock generations.
+    if before_files.get(backup_key) != current.get(backup_key):
+        with steam_cloud._open_backup(backup) as archive:
+            mirrored, slots, _ = steam_cloud._read_archive(archive, backup, engine.profile)
+            assert mirrored == before, (before["revision"], mirrored["revision"])
+            assert all(steam_cloud._verified(archive.read(name), frame) for name, frame in slots.items()), slots
+
+
 async def prove_guest_wipe(shared, fixture, client, identity):
     before_files = fingerprint(client.bridge.process.profile)
     assert client.last_game.get(native_resident_wipe.CAPABILITY) is True, client.last_game.get("diagnostic")
@@ -294,7 +320,7 @@ async def prove_guest_wipe(shared, fixture, client, identity):
 
 async def prove_host_wipe(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     assert identity["map"] == native_rest.OBSERVATORY and host.last_game.get(native_resident_wipe.CAPABILITY) is True
-    revision = checkpoint(engine)["revision"]
+    committed = checkpoint(engine)
     before_files = fingerprint(engine.profile, engine.session_directory)
     scope = host.last_game["save_scope"]
     driver = host.last_game["native_roster"]["driver"]
@@ -343,7 +369,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         assert await _wipe_screen(fixture) == initial
         waiting = await _wipe_state(fixture, "local")
         assert _down(waiting, host_before) and waiting["inventory"] == host_before["inventory"]
-        assert checkpoint(engine)["revision"] == revision
+        _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
 
         selection = host_items[0] if mode == "extract" else "-"
         if mode == "extract":
@@ -363,7 +389,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         _wipe_recovered(local, host_before, staging, host_items[0])
         _wipe_recovered(remote, guest_before, staging, guest_items[0])
         assert math.dist(local["position"], remote["position"]) >= 90, (local, remote)
-        assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before_files
+        _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
         _write(shared, f"b-{names}-recovered", identity, wipe=first["wipe"], receipt=receipt)
         guest = await _read(shared, f"a-{names}-proof", identity)
         assert guest["verified"] and guest["wipe"] == first["wipe"]
@@ -376,8 +402,8 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
                        "regen": [local["regen"], remote["regen"]], "guest_first": True}
 
     await _wipe_action(fixture, 104, "restore", "stock-party-wipe-rules-restored", 1)
-    assert same_world() and checkpoint(engine)["revision"] == revision
-    assert fingerprint(engine.profile, engine.session_directory) == before_files
+    assert same_world()
+    _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
     _write(shared, "b-stock-wipe-proof", identity, verified=True, cases=cases, stock_continue=True,
            rules_restored=True, driver_unchanged=True, campaign_unchanged=True)
 

@@ -2022,6 +2022,7 @@ namespace silverfish::native_guest_primary_input
         struct FixturePosition
         {
             U::FWeakObjectPtr pawn;
+            U::FWeakObjectPtr world;
             U::FVector position;
             U::FRotator rotation;
             bool moved{};
@@ -2030,21 +2031,28 @@ namespace silverfish::native_guest_primary_input
             {
                 if (!moved) return true;
                 auto* actor = static_cast<U::AActor*>(pawn.Get());
-                if (!live(actor) || !actor->K2_TeleportTo(position, rotation)) return false;
+                if (!live(actor) || actor->GetWorld() != world.Get() || !actor->K2_TeleportTo(position, rotation) ||
+                    pawn.Get() != actor) return false;
+                const auto actual = actor->K2_GetActorLocation();
+                const auto facing = actor->K2_GetActorRotation();
+                if (std::hypot(actual.X() - position.X(), actual.Y() - position.Y(), actual.Z() - position.Z()) > 0.5 ||
+                    std::abs(std::remainder(facing.GetPitch() - rotation.GetPitch(), 360.0)) > 0.02 ||
+                    std::abs(std::remainder(facing.GetYaw() - rotation.GetYaw(), 360.0)) > 0.02 ||
+                    std::abs(std::remainder(facing.GetRoll() - rotation.GetRoll(), 360.0)) > 0.02) return false;
                 moved = false;
                 return true;
             }
 
             ~FixturePosition() { restore(); }
         };
-        FixturePosition position{shooter, shooter->K2_GetActorLocation(), shooter->K2_GetActorRotation()};
+        auto* world = shooter->GetWorld();
+        FixturePosition position{shooter, world, shooter->K2_GetActorLocation(), shooter->K2_GetActorRotation()};
         FixtureComponentPose aim{U::FWeakObjectPtr(camera)}, muzzle_aim{};
         struct FixtureLane { ShotVector muzzle, contact; };
         std::optional<FixtureLane> lane;
         bool clear = false;
         if (target)
         {
-            auto* world = shooter->GetWorld();
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             const auto actor = native_guest_item::shared_contact_identity(target);
             if (!placed_enemy(target) || actor.empty() || !alive || !alive->GetPropertyValueInContainer(target) ||
@@ -2099,24 +2107,54 @@ namespace silverfish::native_guest_primary_input
         }
         else
         {
-            for (double yaw : {0.0, 90.0, 180.0, 270.0})
-            {
-                const camera_pose::StockCameraPose sky{{80.0, yaw, 0.0}, {}};
-                if (!camera_pose::apply_stock_camera_pose(camera, controller, sky, aim.previous))
-                    return {false, "native_resident_shot_fixture_camera_unavailable", before};
-                aim.changed = true;
-                const auto view = native_guest_item::capture_shot_view(pawn, receiver);
-                if (view.eye && view.target && view.muzzle && !view.contact && view.direction[2] > 0.9)
+            const auto try_sky = [&]() -> std::string_view {
+                if (!current_resident_shooter()) return "native_resident_shot_fixture_scope_changed";
+                constexpr std::array sightlines{ShotVector{89.0, 0.0, 0.0}, ShotVector{75.0, 0.0, 0.0},
+                    ShotVector{75.0, 90.0, 0.0}, ShotVector{75.0, 180.0, 0.0}, ShotVector{75.0, 270.0, 0.0}};
+                for (const auto& angles : sightlines)
                 {
-                    const auto& from = *view.eye;
-                    const auto& to = *view.target;
-                    const auto& direction = view.direction;
-                    // No obstruction shortened the stock camera trace.
-                    clear = std::hypot(to[0] - from[0] - range * direction[0],
-                        to[1] - from[1] - range * direction[1], to[2] - from[2] - range * direction[2]) < 1.0;
+                    const camera_pose::StockCameraPose sky{angles, {}};
+                    if (!camera_pose::apply_stock_camera_pose(camera, controller, sky, aim.previous))
+                        return "native_resident_shot_fixture_camera_unavailable";
+                    aim.changed = true;
+                    const auto view = native_guest_item::capture_shot_view(pawn, receiver);
+                    if (view.eye && view.target && view.muzzle && !view.contact && view.direction[2] > 0.9)
+                    {
+                        const auto& from = *view.eye;
+                        const auto& to = *view.target;
+                        const auto& direction = view.direction;
+                        // The stock visibility trace reached its full endpoint.
+                        clear = std::hypot(to[0] - from[0] - range * direction[0],
+                            to[1] - from[1] - range * direction[1], to[2] - from[2] - range * direction[2]) < 1.0;
+                    }
+                    if (clear) return {};
+                    if (!aim.restore()) return "native_resident_shot_fixture_camera_restore";
                 }
-                if (clear) break;
-                if (!aim.restore()) return {false, "native_resident_shot_fixture_camera_restore", before};
+                return {};
+            };
+            if (const auto error = try_sky(); !error.empty()) return {false, error, before};
+            if (!clear)
+            {
+                // Earlier grouped actions may have left the guest under a roof.
+                constexpr auto campfire = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:"
+                    "PersistentLevel.CampFire_02_BP_C_1");
+                auto* anchor = find<U::AActor>(campfire);
+                if (live(anchor) && anchor->GetWorld() == world && anchor->GetPathName() == campfire &&
+                    anchor->HasAnyFlags(U::RF_WasLoaded) &&
+                    silverfish::campaign_npc::is_actor_in_visible_world(anchor, world))
+                {
+                    const auto point = anchor->K2_GetActorLocation();
+                    constexpr std::array offsets{std::array{220.0, 0.0}, std::array{-220.0, 0.0},
+                        std::array{0.0, 220.0}, std::array{0.0, -220.0}};
+                    for (const auto& offset : offsets)
+                    {
+                        const U::FVector candidate{point.X() + offset[0], point.Y() + offset[1], point.Z() + 120.0};
+                        if (!shooter->K2_TeleportTo(candidate, position.rotation)) continue;
+                        position.moved = true;
+                        if (const auto error = try_sky(); !error.empty()) return {false, error, before};
+                        if (clear) break;
+                    }
+                }
             }
             if (!clear) return {false, "native_resident_shot_fixture_clear_sky_required", before};
         }

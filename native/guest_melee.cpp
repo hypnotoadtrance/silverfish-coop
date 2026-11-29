@@ -2229,7 +2229,7 @@ namespace
         return 0;
     }
 
-    bool make_reported_melee_hit(U::UObject* target, U::UObject* component, const Vector& point,
+    std::string_view make_reported_melee_hit(U::UObject* target, U::UObject* component, const Vector& point,
         const Vector& heading, U::FStructProperty* result, void* destination)
     {
         auto* statics = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
@@ -2250,7 +2250,8 @@ namespace
             call->GetReturnProperty() != returned || !fields.bound() || returned->GetStruct().Get() != fields.type ||
             result->GetStruct().Get() != fields.type ||
             !std::ranges::all_of(points, [](auto* prop) { return vector_field(prop); }) ||
-            !std::ranges::all_of(normals, [](auto* prop) { return vector_field(prop); })) return false;
+            !std::ranges::all_of(normals, [](auto* prop) { return vector_field(prop); }))
+            return "reported_contact_hit_result_abi";
 
         TraceBuffer arguments;
         arguments.initialize(returned);
@@ -2265,29 +2266,31 @@ namespace
         statics->ProcessEvent(call, data);
         const auto* hit = returned->ContainerPtrToValuePtr<void>(data);
         if (!fields.blocking->GetPropertyValueInContainer(hit) ||
-            fields.component->GetPropertyValueInContainer(hit).Get() != component) return false;
+            fields.component->GetPropertyValueInContainer(hit).Get() != component)
+            return "reported_contact_hit_result_unverified";
         result->CopyCompleteValue(destination, hit);
-        return true;
+        return {};
     }
 
-    bool copy_reported_melee_hit(U::UObject* target, const GuestMeleeContact& report,
+    std::string_view copy_reported_melee_hit(U::UObject* target, const GuestMeleeContact& report,
         U::FStructProperty* result, void* destination, bool replay_point, U::UObject* expected_component)
     {
         auto* component_type = find<U::UClass>(STR("/Script/Engine.PrimitiveComponent"));
         const auto center = enemy_origin(target);
-        if (!component_type || !center) return false;
+        if (!component_type || !center) return "reported_contact_actor_transform";
         const auto components = static_cast<U::AActor*>(target)->K2_GetComponentsByClass(component_type);
-        if (components.Num() <= 0 || components.Num() > 128) return false;
+        if (components.Num() <= 0 || components.Num() > 128) return "reported_contact_component_list";
         const auto name = RC::to_generic_string(report.component);
         U::UObject* component{};
         for (int i = 0; i < components.Num(); ++i)
         {
             auto* candidate = components[i];
             if (!live(candidate) || candidate->GetOuterPrivate() != target || candidate->GetFName().ToString() != name) continue;
-            if (component) return false;
+            if (component) return "reported_contact_component_ambiguous";
             component = candidate;
         }
-        if (!component || (expected_component && component != expected_component)) return false;
+        if (!component) return "reported_contact_component_missing";
+        if (expected_component && component != expected_component) return "reported_contact_prop_body_mismatch";
 
         const Vector contact{(*center)[0] + report.offset[0], (*center)[1] + report.offset[1],
             (*center)[2] + report.offset[2]};
@@ -2307,7 +2310,7 @@ namespace
             !vector_field(start) || !vector_field(end) || !hit || !fields.bound() ||
             !hit->HasAnyPropertyFlags(U::CPF_OutParm) || hit->GetStruct().Get() != fields.type ||
             result->GetStruct().Get() != fields.type || !complex || !found || trace->GetReturnProperty() != found)
-            return false;
+            return "reported_contact_component_trace_abi";
         const auto component_center = component_vector(component, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         for (const auto& anchor : {std::optional{contact}, component_center})
         {
@@ -2327,10 +2330,10 @@ namespace
                 if (!found->GetPropertyValueInContainer(storage) ||
                     fields.component->GetPropertyValueInContainer(row).Get() != component) continue;
                 result->CopyCompleteValue(destination, row);
-                return true;
+                return {};
             }
         }
-        return false;
+        return "reported_contact_component_trace_miss";
     }
 
     void reported_prop_impulse(U::UObject* target, const void* hit, const Vector& force)
@@ -2469,9 +2472,10 @@ namespace
         auto* storage = args.values.data();
         auto* expected_component = prop ? object(target, STR("PropMesh")) : nullptr;
         auto* impact = hit->ContainerPtrToValuePtr<void>(storage);
-        if ((prop && !live(expected_component)) ||
-            !copy_reported_melee_hit(target, report, hit, impact, prop || player || destructible, expected_component))
-            return {"reported_contact_component"};
+        if (prop && !live(expected_component)) return {"reported_contact_prop_body_missing"};
+        if (const auto error = copy_reported_melee_hit(target, report, hit, impact,
+                prop || player || destructible, expected_component); !error.empty())
+            return {error};
         auto* channels = damage->ContainerPtrToValuePtr<void>(storage);
         for (std::size_t i = 0; i < report.damage.size(); ++i)
             fields.field_by_channel[i]->SetPropertyValueInContainer(channels, report.damage[i]);

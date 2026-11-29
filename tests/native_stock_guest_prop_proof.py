@@ -165,11 +165,18 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
                 break
         assert reply == f"stock-guest-prop-grab-dispatched\t{ACTOR}", reply
         grip = await wait_for(lambda: _stock_target(client), "the guest's scoped typewriter target", timeout=7)
-        held = await _observe(fixture, "local", _held, "guest stock grip")
+        serial = grip["grab"]
+        held = await _observe_stable(fixture, "local",
+                                     lambda pose: _held(pose) and pose["role"] == 1 and _stock_target(client, serial),
+                                     "stable guest replica stock grip")
+        grip = _stock_target(client, serial)
+        assert grip is not None, "The stock typewriter grip changed before the guest reported its settled body"
         _write(shared, "a-stock-guest-prop-held", identity, pose=held, grip=grip)
         await _read_host_grip(shared, "b-stock-guest-prop-held", identity)
-        before_turn = await _observe_stable(fixture, "local", lambda pose: _held(pose) and pose["role"] == 1,
-                                            "stable guest replica stock grip")
+        before_turn = await _observe_stable(fixture, "local",
+                                            lambda pose: _held(pose) and pose["role"] == 1
+                                            and _stock_target(client, serial) and _body_converged(pose, held, distance=20),
+                                            "the same guest stock grip before camera motion")
 
         assert await _fixture(fixture, 99) == f"stock-guest-prop-turned\t{ACTOR}"
         turned_target = await wait_for(lambda: _stock_target(client, grip["grab"], grip["pose"][:3]),
@@ -238,12 +245,13 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
 
         local = await _read(shared, "a-stock-guest-prop-held", identity)
         serial = local["grip"]["grab"]
+        assert _held(local["pose"]) and math.hypot(*local["pose"]["velocity"]) < 12, local
         grab = await wait_for(lambda: edge("grab", exact_serial=serial),
                               "the host to accept this guest's typewriter grab", timeout=7)
         held = await _observe_stable(fixture, pawn,
                                      lambda pose: _held(pose) and pose["replicated"] and pose["movement"]
                                      and pose["role"] == 3 and _body_converged(pose, local["pose"]),
-                                     "stable host stock grip")
+                                     f"stable host stock grip near guest settled body {local['pose']['position']}")
         _write(shared, "b-stock-guest-prop-held", identity, pose=held, lease=grab["lease"], serial=serial)
 
         local = await _read(shared, "a-stock-guest-prop-turned", identity)
@@ -265,7 +273,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
     except BaseException as error:
         failure = error
         try:
-            _write(shared, RELEASE_REQUEST, identity, reason=str(error)[:300] or type(error).__name__)
+            _write(shared, RELEASE_REQUEST, identity, reason=str(error)[:1200] or type(error).__name__)
         except (OSError, TypeError, ValueError) as notice:
             failure.add_note(f"Guest typewriter release notice failed with {notice!r}")
         raise
