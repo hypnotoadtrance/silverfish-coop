@@ -650,6 +650,16 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
 
         selection = host_items[0] if mode == "extract" else "-"
         if mode == "extract":
+            await _wipe_action(fixture, 188, "arm", "stock-party-wipe-collection-queued", 1)
+            async with asyncio.timeout(12):
+                while True:
+                    collected = await fixture.action(188, "read")
+                    if collected == b"stock-party-wipe-collected":
+                        break
+                    assert collected == b"stock_party_wipe_collection_waiting", collected
+                    await asyncio.sleep(.1)
+            _write(shared, f"b-{names}-collected", identity, wipe=first["wipe"], sentinel_released=True)
+            assert await _wipe_screen(fixture) == initial
             assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
         assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
 
@@ -697,7 +707,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         _write(shared, f"b-{names}-proof", identity, verified=True, wipe=first["wipe"],
                guest_first=True, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
                rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,
-               bone_recovered=bool(bags))
+               bone_recovered=bool(bags), verified_after_collection=mode == "extract")
         cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["waiting"]["selected"],
                        "rest": actor, "health": [local["health"], remote["health"]],
                        "regen": [local["regen"], remote["regen"]], "guest_first": True}

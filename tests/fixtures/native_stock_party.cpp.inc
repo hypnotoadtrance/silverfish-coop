@@ -319,6 +319,48 @@ namespace
     };
     StockPartyWipeWitness stock_party_wipe_witness;
 
+    struct StockPartyWipeCollection
+    {
+        U::FWeakObjectPtr world, save, sentinel;
+    };
+    std::optional<StockPartyWipeCollection> stock_party_wipe_collection;
+
+    std::string stock_party_wipe_collect(U::UWorld* world, U::AActor* pawn, U::UObject* save, std::string_view action)
+    {
+        if (!party_fixture::downed(world, pawn) || stock_party_wipe_witness.world.Get() != world ||
+            stock_party_wipe_witness.save.Get() != save) return "stock_party_wipe_collection_scope";
+        if (action == "read")
+        {
+            if (!stock_party_wipe_collection || stock_party_wipe_collection->world.Get() != world ||
+                stock_party_wipe_collection->save.Get() != save) return "stock_party_wipe_collection_unarmed";
+            if (stock_party_wipe_collection->sentinel.Get()) return "stock_party_wipe_collection_waiting";
+            stock_party_wipe_collection.reset();
+            return "stock-party-wipe-collected";
+        }
+        if (action != "arm" || stock_party_wipe_collection) return "stock_party_wipe_collection_arguments";
+
+        namespace reflection = silverfish::weather_reflection;
+        auto* factory = reflection::find(STR("/Script/Engine.Default__GameplayStatics"));
+        auto* system = reflection::find(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        auto* type = reflection::find<U::UClass>(stock_party_save);
+        reflection::Call create{factory, STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"), 2, 16, true};
+        reflection::Call collect{system, STR("/Script/Engine.KismetSystemLibrary:CollectGarbage"), 0, 0, true};
+        auto* kind = create.param<U::FClassProperty>(STR("SaveGameClass"), 0, sizeof(void*));
+        if (!collect.target || !type || !kind ||
+            kind->GetMetaClass().Get() != reflection::find<U::UClass>(STR("/Script/Engine.SaveGame")) ||
+            !create.object(STR("ReturnValue"), sizeof(void*), STR("/Script/Engine.SaveGame"), true))
+            return "stock_party_wipe_collection_schema";
+        create.copy_at(0, type);
+        create.invoke(factory);
+        auto* sentinel = create.output(sizeof(void*));
+        if (!live(sentinel) || sentinel->GetClassPrivate() != type || sentinel->IsRootSet())
+            return "stock_party_wipe_collection_sentinel";
+        // This unreferenced SaveGame must die while the wipe's frozen saves remain usable.
+        stock_party_wipe_collection.emplace(StockPartyWipeCollection{world, save, sentinel});
+        collect.invoke(system);
+        return "stock-party-wipe-collection-queued";
+    }
+
     struct CrossMapWipeWitness
     {
         U::FWeakObjectPtr source, source_save;
@@ -881,6 +923,8 @@ namespace
         if (request.action >= 104 && !fall)
         {
             if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
+            if (request.action == 188 && host)
+                return stock_party_wipe_collect(world, local, canonical, request.pawn);
             if (request.action == 130) return stock_party_bone(world, local, request.pawn, role);
             if (request.action == 104) return stock_party_wipe_setup(seat, world, local, canonical, request.pawn, host);
             if (request.action == 106 || request.action == 107)

@@ -1872,7 +1872,7 @@ namespace
                     result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 96 && request->action <= 100 && stock_guest_prop_fixture_enabled(request->action))
                     result = stock_guest_prop_fixture_run(native_scene->seat, *request, lease->role);
-                else if (((request->action >= 101 && request->action <= 109) || request->action == 130 ||
+                else if (((request->action >= 101 && request->action <= 109) || request->action == 130 || request->action == 188 ||
                     (request->action >= 175 && request->action <= 177)) && stock_party_fixture_enabled())
                 {
                     result = stock_party_fixture_run(native_scene->seat, *request, lease->role);
@@ -2004,7 +2004,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 93 && action <= 95) && stock_host_prop_fixture_enabled();
     action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);
     action_enabled |= (action >= 125 && action <= 129) && stock_ladder_fixture_enabled();
-    action_enabled |= ((action >= 101 && action <= 109) || action == 130 ||
+    action_enabled |= ((action >= 101 && action <= 109) || action == 130 || action == 188 ||
         (action >= 175 && action <= 177)) && stock_party_fixture_enabled();
     action_enabled |= (action >= 110 && action <= 113) && stock_placed_pickup_fixture_enabled();
     action_enabled |= (action >= 146 && action <= 151) && stock_lockpick_fixture_enabled();
