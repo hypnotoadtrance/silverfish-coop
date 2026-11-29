@@ -1,5 +1,6 @@
 #include "guest_lightning.hpp"
 
+#include "content_paths.hpp"
 #include "guest_join.hpp"
 #include "guest_world_view.hpp"
 #include "interaction_input.hpp"
@@ -484,7 +485,8 @@ namespace
         return visibility(component, true) && visible(component);
     }
 
-    U::UObject* add_effect(U::AActor* pawn, U::UObject* effect, const Vector& position)
+    U::UObject* add_effect(U::AActor* pawn, U::UObject* effect, const Vector& position,
+        const Vector& rotation = {}, const Vector& scale = {1, 1, 1})
     {
         auto* library = find(STR("/Script/Niagara.Default__NiagaraFunctionLibrary"));
         const Call call{library, STR("/Script/Niagara.NiagaraFunctionLibrary:SpawnSystemAtLocation"), 10, 0x68, true};
@@ -503,13 +505,15 @@ namespace
             Vector point, rotation{}, scale{1, 1, 1};
             Byte autodestroy{1}, active{1}, pool{}, cull{1};
             U::UObject* result{};
-        } args{pawn, effect, position};
+        } args{pawn, effect, position, rotation, scale};
         static_assert(sizeof(Args) == 0x68 && offsetof(Args, result) == 0x60);
         library->ProcessEvent(call.function, &args);
         return exact(args.result, niagara_class) ? args.result : nullptr;
     }
 
-    U::UObject* add_sound(U::AActor* pawn, U::UObject* sound, const Vector& position)
+    U::UObject* add_sound(U::AActor* pawn, U::UObject* sound, const Vector& position,
+        const Vector& rotation = {}, float volume = 1.0f, U::UObject* attenuation = nullptr,
+        U::UObject* concurrency = nullptr)
     {
         auto* library = find(STR("/Script/Engine.Default__GameplayStatics"));
         const Call call{library, STR("/Script/Engine.GameplayStatics:SpawnSoundAtLocation"), 11, 0x70, true};
@@ -530,23 +534,27 @@ namespace
             U::UObject *attenuation{}, *concurrency{};
             Byte autodestroy{1};
             U::UObject* result{};
-        } args{pawn, sound, position};
+        } args{pawn, sound, position, rotation, volume, 1.0f, 0.0f, attenuation, concurrency};
         static_assert(sizeof(Args) == 0x70 && offsetof(Args, result) == 0x68);
         library->ProcessEvent(call.function, &args);
         return exact(args.result, audio_class) ? args.result : nullptr;
     }
 
-    void set_distance(U::UObject* audio, U::AActor* pawn, const Vector& point)
+    void set_audio_parameter(U::UObject* audio, const U::TCHAR* name, float value)
     {
         const Call call{audio, STR("/Script/Engine.AudioComponent:SetFloatParameter"), 2, 12};
         if (!call.parameter<U::FNameProperty>(STR("InName"), 0, 8) || !call.real(STR("InFloat"), 8)) return;
+        struct Args { U::FName name; float value; };
+        static_assert(offsetof(Args, value) == 8);
+        Args args{U::FName{name, U::FNAME_Add}, value};
+        audio->ProcessEvent(call.function, &args);
+    }
+
+    void set_distance(U::UObject* audio, U::AActor* pawn, const Vector& point)
+    {
         auto from = pawn->K2_GetActorLocation();
         const auto distance = std::hypot(from.GetX() - point[0], from.GetY() - point[1], from.GetZ() - point[2]);
-        if (!std::isfinite(distance)) return;
-        struct Args { U::FName name; float distance; };
-        static_assert(offsetof(Args, distance) == 8);
-        Args args{U::FName{STR("Distance"), U::FNAME_Add}, static_cast<float>(distance)};
-        audio->ProcessEvent(call.function, &args);
+        if (std::isfinite(distance)) set_audio_parameter(audio, STR("Distance"), static_cast<float>(distance));
     }
 
     light::Playback play(U::UWorld* world, U::AActor* pawn, std::string_view visit, std::uint64_t serial,
@@ -777,6 +785,53 @@ namespace
         catch (const std::exception&) {}
         return 0;
     }
+}
+
+unsigned silverfish::native_weapon_cues::play(U::AActor* pawn, std::string_view weapon,
+    const Vector& point, const Vector& rotation, double scale, double volume, double pitch_shift)
+{
+    if (!U::IsInGameThreadRaw() || !live(pawn)) return {};
+    constexpr auto attenuation_type = STR("/Script/Engine.SoundAttenuation");
+    if (weapon == "dry")
+    {
+        auto* sound = asset(STR("/Game/Assets/Sounds/CUEs/Weapon_Cues/Reload_Cues/TriggerClick_Cue.TriggerClick_Cue"),
+            sound_cue_class);
+        auto* attenuation = asset(STR("/Game/Assets/Sounds/SoundClasses/SmallSound_Attenuation.SmallSound_Attenuation"),
+            attenuation_type);
+        return (sound ? Effect::sound : 0u) |
+            (sound && attenuation && add_sound(pawn, sound, point, {}, 1.0f, attenuation) ? Effect::audio : 0u);
+    }
+    if (!content_paths::item_class(weapon, 160)) return {};
+    auto* type = find<U::UClass>(RC::to_wstring(weapon).c_str());
+    auto* root = find<U::UClass>(STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C"));
+    auto* defaults = live(type) && root && type->IsChildOf(root) ? type->GetClassDefaultObject().Get() : nullptr;
+    if (!valid(defaults)) return {};
+    const auto member = [defaults](const U::TCHAR* name) {
+        auto* property = field<U::FObjectProperty>(defaults->GetClassPrivate(), name);
+        return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(defaults)) : nullptr;
+    };
+    auto* effect = member(STR("MuzzleFlash"));
+    const bool particles = scale > 0 && exact(effect, system_class) &&
+        add_effect(pawn, effect, point, rotation, {scale, scale, scale});
+    auto* sound = member(STR("FireSound"));
+    auto* sound_type = find<U::UClass>(STR("/Script/Engine.SoundBase"));
+    const bool has_sound = live(sound) && sound_type && sound->IsA(sound_type);
+    bool heard{};
+    if (volume > 0 && has_sound)
+    {
+        auto* attenuation = asset(STR("/Game/Assets/Sounds/SoundClasses/Weapon_Attenuation.Weapon_Attenuation"),
+            attenuation_type);
+        auto* concurrency = member(STR("Concurrency Settings"));
+        if (!exact(concurrency, STR("/Script/Engine.SoundConcurrency"))) concurrency = nullptr;
+        if (attenuation)
+            if (auto* audio = add_sound(pawn, sound, point, rotation, static_cast<float>(volume), attenuation, concurrency))
+            {
+                set_distance(audio, pawn, point);
+                set_audio_parameter(audio, STR("PitchShift"), static_cast<float>(pitch_shift));
+                heard = true;
+            }
+    }
+    return (particles ? Effect::particles : 0u) | (heard ? Effect::audio : 0u) | (has_sound ? Effect::sound : 0u);
 }
 
 light::Playback light::play_ordinary(U::UWorld* world, std::string_view visit, std::string_view map,

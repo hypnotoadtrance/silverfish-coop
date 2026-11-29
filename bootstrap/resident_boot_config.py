@@ -113,6 +113,8 @@ def configure(game: Path, work: Path, *, seat: str = "local", campaign: str = "d
 
     embedded = game / runtime.SHIPPING.parent / "ue4ss" / "Mods" / install_stage.MOD
     with runtime.installed_content(work, game):
+        if runtime.foreground_native_stage(work):
+            raise ValueError("Use the foreground native package's automatic portable startup")
         if runtime.private_native_stage(work) != native_only:
             raise ValueError("Choose the startup mode that matches the installed stage")
         if native_only:

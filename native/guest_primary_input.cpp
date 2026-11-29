@@ -1,10 +1,12 @@
 #include "guest_primary_input.hpp"
 #include "campaign_npc.hpp"
+#include "content_paths.hpp"
 #include "host_dig.hpp"
 #include "guest_item.hpp"
 #include "guest_join.hpp"
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
+#include "local_bridge.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1603,6 +1605,102 @@ namespace
         }) ? std::optional{vector} : std::nullopt;
     }
 
+    struct WeaponCueSource
+    {
+        U::FWeakObjectPtr pawn, last_weapon;
+        std::string map;
+        Clock::time_point last_capture{};
+        bool last_dry{};
+    };
+    thread_local WeaponCueSource weapon_cue_source;
+    std::uint64_t weapon_cue_serial{};
+    constexpr auto weapon_sound_path = STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation");
+    U::FWeakObjectPtr weapon_sound_function;
+    U::CallbackId weapon_sound_hook = U::InvalidCallbackId;
+
+    std::optional<ShotVector> muzzle_pose(U::UObject* muzzle, const U::TCHAR* path, const U::TCHAR* type)
+    {
+        auto* function = find<U::UFunction>(path);
+        auto* result = function ? field<U::FStructProperty>(function, STR("ReturnValue")) : nullptr;
+        if (!result || result != function->GetReturnProperty() || result->GetOffset_Internal() != 0 ||
+            !function->HasAnyFunctionFlags(U::FUNC_Native) || function->GetNumParms() != 1 ||
+            function->GetParmsSize() != sizeof(ShotVector)) return {};
+        ShotVector args{};
+        muzzle->ProcessEvent(function, args.data());
+        return read_stock_vector(result, args.data(), type);
+    }
+
+    std::optional<double> weapon_cue_value(U::UObject* weapon, const U::TCHAR* name, double low, double high)
+    {
+        auto* property = field<U::FNumericProperty>(weapon, name);
+        if (!property || !property->IsFloatingPoint()) return {};
+        const auto value = property->GetFloatingPointPropertyValue(property->ContainerPtrToValuePtr<void>(weapon));
+        return std::isfinite(value) && value >= low && value <= high ? std::optional{value} : std::nullopt;
+    }
+
+    void capture_weapon_cue(U::UObject* receiver, U::UFunction* function, const void* arguments, bool dry)
+    {
+        auto* pawn = U::Cast<U::AActor>(weapon_cue_source.pawn.Get());
+        auto* equipped = live(pawn) ? object_field(pawn, STR("EquipedItem")) : nullptr;
+        if (!live(equipped) || weapon_cue_serial >= max_sequence) return;
+        constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
+        std::optional<ShotVector> click_point;
+        if (dry)
+        {
+            constexpr auto click_path =
+                STR("/Game/Assets/Sounds/CUEs/Weapon_Cues/Reload_Cues/TriggerClick_Cue.TriggerClick_Cue");
+            if (!arguments) return;
+            auto* sound = input<U::FObjectProperty>(function, STR("Sound"), 8);
+            auto* click = find<U::UObject>(click_path);
+            if (!sound || !click || sound->GetObjectPropertyValue(sound->ContainerPtrToValuePtr<void>(arguments)) != click)
+                return;
+            auto* context = input<U::FObjectProperty>(function, STR("WorldContextObject"), 0);
+            if (!context) return;
+            receiver = context->GetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(arguments));
+            click_point = read_stock_vector(input<U::FStructProperty>(function, STR("Location"), 16), arguments, vector_type);
+            if (!click_point) return;
+        }
+        else if (function != find<U::UFunction>(
+            STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C:SpawnProjectile"))) return;
+        if (!live(receiver) || (receiver != equipped &&
+            receiver != silverfish::native_guest_item::active_loki_barrel(pawn, equipped))) return;
+        auto* weapon = U::Cast<U::AActor>(receiver);
+        if (!weapon || weapon->GetWorld() != pawn->GetWorld()) return;
+        const auto now = Clock::now();
+        if (weapon_cue_source.last_weapon.Get() == weapon && weapon_cue_source.last_dry == dry &&
+            now - weapon_cue_source.last_capture <= std::chrono::milliseconds{4}) return;
+        std::string row;
+        if (click_point)
+        {
+            row = std::format("{}|dry|{:.2f}|{:.2f}|{:.2f}", weapon_cue_serial + 1,
+                (*click_point)[0], (*click_point)[1], (*click_point)[2]);
+        }
+        else
+        {
+            const auto path = RC::to_utf8_string(weapon->GetClassPrivate()->GetPathName());
+            if (!silverfish::content_paths::item_class(std::string_view{path}, 160)) return;
+            auto* muzzle = object_field(weapon, STR("Arrow_Muzzle"));
+            auto* scene = find<U::UClass>(STR("/Script/Engine.SceneComponent"));
+            if (!live(muzzle) || !scene || !muzzle->IsA(scene) || muzzle->GetOuterPrivate() != weapon) return;
+            const auto point = muzzle_pose(muzzle, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), vector_type);
+            const auto rotation = muzzle_pose(muzzle, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"),
+                STR("/Script/CoreUObject.Rotator"));
+            const auto scale = weapon_cue_value(weapon, STR("MuzzleFlash_Scale"), 0, 10);
+            const auto volume = weapon_cue_value(weapon, STR("Fire_Volume"), 0, 10);
+            const auto pitch = weapon_cue_value(weapon, STR("Fire_PitchShift"), -24, 24);
+            if (!point || !rotation || !scale || !volume || !pitch) return;
+            row = std::format("{}|{}|{:.2f}|{:.2f}|{:.2f}|{:.2f}|{:.2f}|{:.2f}|{:.2f}|{:.2f}|{:.2f}",
+                weapon_cue_serial + 1, path, (*point)[0], (*point)[1], (*point)[2],
+                std::remainder((*rotation)[0], 360.0), std::remainder((*rotation)[1], 360.0),
+                std::remainder((*rotation)[2], 360.0), *scale, *volume, *pitch - 2.0);
+        }
+        if (!silverfish::local_bridge::publish_weapon_cue(weapon_cue_source.map, row)) return;
+        ++weapon_cue_serial;
+        weapon_cue_source.last_weapon = weapon;
+        weapon_cue_source.last_capture = now;
+        weapon_cue_source.last_dry = dry;
+    }
+
     bool placed_enemy(U::UObject* target)
     {
         if (!live(target) || !target->HasAnyFlags(U::RF_WasLoaded)) return false;
@@ -1634,12 +1732,15 @@ namespace
         auto* component_field = field<U::FWeakObjectProperty>(type, STR("Component"));
         auto* component = component_field ? component_field->GetPropertyValueInContainer(data).Get() : nullptr;
         auto* target = live(component) ? U::Cast<U::AActor>(component->GetOuterPrivate()) : nullptr;
-        auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
-        if (!target || !placed_enemy(target) || !alive || !alive->GetPropertyValueInContainer(target) ||
-            !silverfish::campaign_npc::is_actor_in_visible_world(target, static_cast<U::UWorld*>(resident_shots.seat.world.Get())))
-            return {};
-
-        auto actor = silverfish::native_guest_item::shared_contact_identity(target);
+        auto* world = static_cast<U::UWorld*>(resident_shots.seat.world.Get());
+        if (!target || target == pawn || !silverfish::campaign_npc::is_actor_in_visible_world(target, world)) return {};
+        auto actor = silverfish::native_guest_melee::player_contact_identity(target);
+        if (actor.empty())
+        {
+            auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
+            if (!placed_enemy(target) || !alive || !alive->GetPropertyValueInContainer(target)) return {};
+            actor = silverfish::native_guest_item::shared_contact_identity(target);
+        }
         const auto point = read_stock_vector(field<U::FStructProperty>(type, STR("ImpactPoint")), data,
             STR("/Script/Engine.Vector_NetQuantize"));
         const auto velocity = read_stock_vector(field<U::FStructProperty>(projectile, STR("Velocity")), projectile,
@@ -1696,9 +1797,18 @@ namespace
     void resident_shot_pre(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* arguments,
         ShotCall source, const U::FFrame* frame = nullptr)
     {
-        if (!receiver || !function || resident_shots.session.empty() || !U::IsInGameThreadRaw()) return;
+        if (!receiver || !function || (resident_shots.session.empty() && weapon_cue_source.map.empty()) ||
+            !U::IsInGameThreadRaw()) return;
         static const U::FName fire_name{STR("FireWeapon")}, impact_name{STR("CalcDmg")};
+        static const U::FName spawn_name{STR("SpawnProjectile")};
         const auto name = function->GetFName();
+        if (name == spawn_name)
+        {
+            if (!weapon_cue_source.map.empty() && !call.OriginalFunctionCallPrevented())
+                capture_weapon_cue(receiver, function, arguments, false);
+            return;
+        }
+        if (resident_shots.session.empty()) return;
         if (name == impact_name)
         {
             if (!call.OriginalFunctionCallPrevented()) capture_resident_contact(receiver, function, arguments);
@@ -1817,6 +1927,16 @@ namespace
     {
         if (resident_shot_hooks_ready || !env("SILVERFISH_COOP_RESIDENT_TITLE") || !env("SILVERFISH_COOP_NATIVE_ZONE"))
             return;
+        if (auto* sound = find<U::UFunction>(weapon_sound_path); sound && sound->HasAnyFunctionFlags(U::FUNC_Native))
+        {
+            weapon_sound_hook = sound->RegisterPreHook(
+                [sound](U::UnrealScriptFunctionCallableContext& call, void*) {
+                    if (!U::IsInGameThreadRaw() || weapon_cue_source.map.empty() ||
+                        (call.TheStack.Node() != sound && call.TheStack.CurrentNativeFunction() != sound)) return;
+                    capture_weapon_cue(call.Context, sound, call.TheStack.Locals(), true);
+                }, nullptr);
+            if (weapon_sound_hook != U::InvalidCallbackId) weapon_sound_function = sound;
+        }
         resident_shot_hooks[0] = Hook::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* receiver, U::UFunction* function, void* arguments) {
                 resident_shot_pre(call, receiver, function, arguments, ShotCall::event);
@@ -1826,7 +1946,7 @@ namespace
                 resident_shot_post(call, receiver, function, ShotCall::event);
             }, {false, false, owner, STR("Read completed resident firearm calls")});
         const auto script_pre = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
-            if (!resident_shots.session.empty() && frame.Object() == receiver)
+            if ((!resident_shots.session.empty() || !weapon_cue_source.map.empty()) && frame.Object() == receiver)
                 resident_shot_pre(call, receiver, frame.Node(), frame.Locals(), source, &frame);
         };
         const auto script_post = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
@@ -1855,6 +1975,11 @@ namespace
 
     void uninstall_resident_shot_hooks()
     {
+        if (auto* sound = static_cast<U::UFunction*>(weapon_sound_function.Get());
+            sound && weapon_sound_hook != U::InvalidCallbackId) sound->UnregisterHook(weapon_sound_hook);
+        weapon_sound_hook = U::InvalidCallbackId;
+        weapon_sound_function.Reset();
+        weapon_cue_source = {};
         resident_shot_hooks_ready = false;
         for (auto& id : resident_shot_hooks)
         {
@@ -1866,6 +1991,12 @@ namespace
 
 namespace silverfish::native_guest_primary_input
 {
+    void observe_weapon_cues(U::AActor* pawn, std::string_view map)
+    {
+        if (weapon_cue_source.pawn.Get() == pawn && weapon_cue_source.map == map) return;
+        weapon_cue_source = {pawn, {}, std::string{map}};
+    }
+
     bool matches_stock_spade_started(U::UObject* pawn, U::UFunction* function, const void* arguments)
     {
         static const U::FName name{STR("InpActEvt_IA_Use_Primary_K2Node_EnhancedInputActionEvent_36")};

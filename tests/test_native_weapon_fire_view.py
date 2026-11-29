@@ -7,8 +7,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-from tools.silverfish.local_bridge import LocalBridge, WEAPON_CUES_LIMIT
-from tools.silverfish.native_weapon_fire_view import Playback, _captured, relay
+from tools.silverfish.local_bridge import LocalBridge, LocalCommandDeferred, WEAPON_CUES_LIMIT
+from tools.silverfish.native_weapon_fire_view import Playback, RESIDENT_PLAY, _captured, relay
 from tools.silverfish.runtime import Bridge
 
 
@@ -16,6 +16,41 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
     item = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
     epoch = "1" * 32
     area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
+
+    async def test_native_shots_use_current_pawn_and_never_wait_for_the_local_lane(self):
+        pawn, save, session = "Player_FP_C CurrentPawn", "2" * 32, "3" * 32
+        game = {"state": "connected", "map": self.area, "pawns": {"local": {"name": pawn}}, "save_scope": save}
+        sound = [1, "dry", 1.0, 2.0, 3.0]
+        invalid = [2, "cycle", 4, "/Game/Classes/Weapons/Gun.Gun_C", "/Game/Classes/Weapons/Wep_Assets/Wep_Anim/A.A"]
+        packet = lambda epoch, cue: json.dumps([self.area, epoch, cue]).encode("ascii")
+        control = Mock()
+        bridge = SimpleNamespace(command=AsyncMock(return_value={
+            "state": "connected", "map": self.area, "pawn": pawn, "ack": {"message": "1:dry"}}))
+        playback = Playback()
+        await playback.sync(bridge, control, game,
+                            [packet("4" * 32, sound), packet(self.epoch, invalid), packet(self.epoch, sound)],
+                            self.epoch, resident_session=session)
+        bridge.command.assert_awaited_once_with(
+            RESIDENT_PLAY, self.area, self.epoch, f"{session}@{save}@{pawn}", "1|dry|1.00|2.00|3.00",
+            timeout=.15, update_status=False, skip_if_busy=True)
+        control.event.assert_called_once_with("native_weapon_dry_fire_played", serial=1)
+
+    def test_native_capture_accepts_cooked_mounted_weapon_identity(self):
+        mounted = "/Frontier-Pack/Guns/Carbine.Carbine_C"
+        record = f"{self.area}\n1|{mounted}|1|2|3|0|0|0|1|1|0\n"
+        self.assertEqual(_captured(record), (self.area, []))
+        self.assertEqual(_captured(record, resident=True)[1][0][1], mounted)
+
+    async def test_native_cue_can_retry_before_entering_the_busy_bridge(self):
+        pawn = "Player_FP_C CurrentPawn"
+        game = {"state": "hosting", "map": self.area, "pawns": {"local": {"name": pawn}}, "save_scope": "2" * 32}
+        receipt = {"state": "hosting", "map": self.area, "pawn": pawn, "ack": {"message": "1:dry"}}
+        packet = json.dumps([self.area, self.epoch, [1, "dry", 1, 2, 3]]).encode("ascii")
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[LocalCommandDeferred(), receipt]))
+        control = Mock()
+        await Playback().sync(bridge, control, game, [packet], self.epoch, resident_session=self.epoch)
+        self.assertEqual(bridge.command.await_count, 2)
+        control.event.assert_called_once_with("native_weapon_dry_fire_played", serial=1)
 
     def test_accepts_stock_item_use_and_discards_malformed_cues(self):
         mailbox = (f"{self.area}\n1|consume|{self.item}|121|-59|2.05|257\n"

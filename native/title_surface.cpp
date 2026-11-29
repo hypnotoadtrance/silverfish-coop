@@ -402,30 +402,40 @@ namespace
 
     struct Reference { U::UObject* button; U::UObject* inner; U::UObject* label; };
 
-    std::optional<Reference> stock_style(U::UObject* menu)
+    std::optional<Reference> button_style(U::UObject* button)
     {
-        auto* button = object(menu, STR("Button_NewGame"));
         auto* inner = object(button, STR("Button_63"));
         auto* label = object(button, STR("TextBlock_0"));
         if (!exact(button, button_class) || !exact(inner, inner_button_class) || !exact(label, text_class)) return {};
         return Reference{button, inner, label};
     }
 
-    std::optional<Button> mount_button(U::UObject* controller, U::UObject* panel, const Reference& reference,
+    std::optional<Reference> stock_style(U::UObject* menu)
+    {
+        return button_style(object(menu, STR("Button_NewGame")));
+    }
+
+    bool button_text(U::UObject* widget, std::string_view label)
+    {
+        auto* update = widget->GetFunctionByNameInChain(U::FName{STR("UpdateText"), U::FNAME_Find});
+        return update && update->GetOuterPrivate() == widget->GetClassPrivate() &&
+            text(widget, update, STR("ButtonText"), label, false);
+    }
+
+    std::optional<Button> mount_button(U::UObject* controller, U::UObject* panel, const Reference* reference,
         const surface::Choice& choice, const std::optional<double>& y, std::string_view& failure)
     {
         auto* widget = create_widget(controller, find<U::UClass>(button_class), failure);
         if (!widget) return {};
         auto* inner = object(widget, STR("Button_63"));
         auto* label = object(widget, STR("TextBlock_0"));
-        auto* update = widget ? widget->GetFunctionByNameInChain(U::FName{STR("UpdateText"), U::FNAME_Find}) : nullptr;
         auto* focusable = field<U::FBoolProperty>(inner, STR("IsFocusable"));
         if (!exact(widget, button_class) || !exact(inner, inner_button_class) || !exact(label, text_class) || !focusable)
         {
             failure = "button_parts";
             return {};
         }
-        if (!update || update->GetOuterPrivate() != widget->GetClassPrivate() || !text(widget, update, STR("ButtonText"), choice.label, false))
+        if (!button_text(widget, choice.label))
         {
             failure = "button_update_text";
             return {};
@@ -438,16 +448,16 @@ namespace
             return {};
         };
         if (!slot || (y && !place(slot, {padding, *y}, {content_width, row_height}, 1))) return reject("button_slot");
-        if (!copy_style(inner, reference.inner, STR("WidgetStyle"), STR("/Script/UMG.Button:SetStyle"), STR("InStyle"),
+        if (reference && !copy_style(inner, reference->inner, STR("WidgetStyle"), STR("/Script/UMG.Button:SetStyle"), STR("InStyle"),
                 STR("/Script/SlateCore.ButtonStyle"))) return reject("button_style");
-        if (!copy_style(inner, reference.inner, STR("BackgroundColor"), STR("/Script/UMG.Button:SetBackgroundColor"),
+        if (reference && (!copy_style(inner, reference->inner, STR("BackgroundColor"), STR("/Script/UMG.Button:SetBackgroundColor"),
                 STR("InBackgroundColor"), linear_color) ||
-            !copy_style(inner, reference.inner, STR("ColorAndOpacity"), STR("/Script/UMG.Button:SetColorAndOpacity"),
-                STR("InColorAndOpacity"), linear_color)) return reject("button_colors");
-        if (!copy_style(label, reference.label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct,
+            !copy_style(inner, reference->inner, STR("ColorAndOpacity"), STR("/Script/UMG.Button:SetColorAndOpacity"),
+                STR("InColorAndOpacity"), linear_color))) return reject("button_colors");
+        if (reference && (!copy_style(label, reference->label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct,
                 y ? std::optional{22.0f} : std::nullopt) ||
-            !copy_style(label, reference.label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
-                STR("InColorAndOpacity"), slate_color)) return reject("button_label_style");
+            !copy_style(label, reference->label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
+                STR("InColorAndOpacity"), slate_color))) return reject("button_label_style");
         if (!show(widget, Visibility::visible)) return reject("button_visibility");
         return Button{std::string{choice.key}, widget, inner, panel};
     }
@@ -892,7 +902,7 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     next->buttons.reserve(page.choices.size());
     for (const auto& choice : page.choices)
     {
-        auto button = mount_button(input.controller, canvas, *reference, choice, y, failure);
+        auto button = mount_button(input.controller, canvas, &*reference, choice, y, failure);
         if (!button) return fail(failure);
         next->buttons.push_back(std::move(*button));
         y += row_height + row_gap;
@@ -930,7 +940,7 @@ bool surface::Surface::render_stock_back(const title::Input& input)
     auto* callback = reference ? pressed_function(reference->button) : nullptr;
     if (!live(stock_root) || !live(panel) || !callback || parent(object(seen->menu, STR("Button_SETTINGS"))) != panel ||
         parent(object(seen->menu, STR("Button_QUIT"))) != panel) return reject("stock_back_panel");
-    auto button = mount_button(input.controller, panel, *reference, {"modes", "Back to modes"}, {}, failure);
+    auto button = mount_button(input.controller, panel, &*reference, {"modes", "Back to modes"}, {}, failure);
     if (!button) return false;
 
     auto next = std::make_unique<State>();
@@ -1110,4 +1120,36 @@ bool surface::Surface::activate_stock_quit(const title::Input& input)
     return reference && exact(widget, button_class) && exact(inner, inner_button_class) && parent(widget) &&
         parent(widget) == parent(reference->button) && widget_bit(inner, STR("/Script/UMG.Widget:GetIsEnabled")) == true &&
         broadcast_pressed(widget, inner);
+}
+
+U::UObject* surface::append_stock_button(U::UObject* controller, U::UObject* anchor, std::string_view label)
+{
+    if (!ready_thread() || !live(controller) || !live(anchor) || label.empty() || !valid_text(label, 128)) return nullptr;
+    auto* panel = parent(anchor);
+    if (!exact(panel, vertical_class) || panel->GetWorld() != controller->GetWorld()) return nullptr;
+    const auto reference = button_style(anchor);
+    std::string_view failure;
+    const auto button = mount_button(controller, panel, reference ? &*reference : nullptr, {"", label}, {}, failure);
+    return button ? button->widget.Get() : nullptr;
+}
+
+bool surface::update_stock_button(U::UObject* widget, std::string_view label, bool enabled)
+{
+    return ready_thread() && exact(widget, button_class) && !label.empty() && valid_text(label, 128) &&
+        button_text(widget, label) &&
+        scalar_set<U::FBoolProperty>(widget, STR("/Script/UMG.Widget:SetIsEnabled"), STR("bInIsEnabled"), enabled);
+}
+
+bool surface::is_stock_button_press(U::UObject* widget, U::UFunction* function, U::UObject* controller, U::UObject* anchor)
+{
+    if (!ready_thread() || !function || !live(controller) || !live(anchor) || function != pressed_function(widget)) return false;
+    auto* panel = parent(anchor);
+    return exact(panel, vertical_class) && Button{{}, widget, object(widget, STR("Button_63")), panel}.enabled(controller);
+}
+
+void surface::remove_stock_button(U::UObject* widget, U::UObject* anchor)
+{
+    auto* panel = ready_thread() && live(anchor) ? parent(anchor) : nullptr;
+    if (exact(panel, vertical_class) && exact(widget, button_class) && parent(widget) == panel)
+        no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
 }

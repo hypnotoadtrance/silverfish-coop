@@ -1330,6 +1330,27 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.connect_guest())["accepted"])
         self.assertEqual(self.client.take_weapon_shots(), [])
 
+    async def test_guest_weapon_cues_require_a_current_game_route(self):
+        guest_id = self.request["guest_id"]
+        self.assertTrue((await self.connect_guest())["accepted"])
+        inbound = asyncio.Queue()
+        self.host.set_weapon_shot_handler(lambda guest, data: inbound.put_nowait((guest, data)))
+        self.host.restrict_game_routes(set())
+        received = asyncio.Event()
+        receive = self.host._receive_weapon_shot
+
+        def observed(protocol, data):
+            receive(protocol, data)
+            received.set()
+
+        with patch.object(self.host, "_receive_weapon_shot", observed):
+            self.assertTrue(self.client.send_weapon_shot(b"old visit"))
+            await asyncio.wait_for(received.wait(), 1)
+            self.assertTrue(inbound.empty())
+        self.host.restrict_game_routes(None)
+        self.assertTrue(self.client.send_weapon_shot(b"current visit"))
+        self.assertEqual(await asyncio.wait_for(inbound.get(), 1), (guest_id, b"current visit"))
+
     async def test_weapon_cue_burst_shares_quic_packets_without_changing_cue_frames(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         cues = [bytes([index]) * 128 for index in range(1, 5)]

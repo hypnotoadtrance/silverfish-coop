@@ -1788,10 +1788,11 @@ namespace
         Unreal::FBoolProperty *breacher{}, *lethal{};
         Unreal::FDoubleProperty *total{}, *kinetic{}, *penetration{};
 
-        bool bind(Unreal::UObject* target, Unreal::UObject* pawn)
+        bool bind(Unreal::UObject* target, Unreal::UObject* pawn, bool player)
         {
             const Unreal::FName name{STR("DealDamage"), Unreal::FNAME_Find};
-            auto* base = find<Unreal::UFunction>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage"));
+            auto* base = find<Unreal::UFunction>(player ? STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")
+                : STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage"));
             function = target->GetFunctionByNameInChain(name);
             if (!base || !function || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
                 function->GetNumParms() != 7 || function->GetReturnProperty() ||
@@ -1866,7 +1867,7 @@ namespace
             !std::isfinite(force_mass) || force_mass < 0) return "native_weapon_contact_velocity";
 
         // CalcDmg's stock inputs. Use the contact's actual velocity and the
-        // verified spent round's defaults, then let the NPC apply its own
+        // verified spent round's defaults, then let the stock target apply its own
         // resistances, critical components, reactions, and death handling.
         const double ratio = speed / reference_speed;
         const double kinetic_damage = kinetic->GetPropertyValueInContainer(defaults) * ratio;
@@ -1877,12 +1878,18 @@ namespace
         const auto direction = ahead(AimVector{}, velocity, 1 / speed);
         const double force_magnitude = force_mass > 0 ? std::clamp(force_mass * .003 * speed, 50.0, 10'000.0) : 0.0;
         const auto impulse = ahead(AimVector{}, direction, force_magnitude);
-        auto* target = resolve_shared_npc(identity, context.world);
-        auto* health = field<Unreal::FDoubleProperty>(target, STR("Health"));
-        const double before = health ? health->GetPropertyValueInContainer(target) : 0.0;
+        const bool player = identity.starts_with("player:");
+        auto* target = player ? silverfish::native_guest_melee::player_contact_target(identity, context.world)
+                              : resolve_shared_npc(identity, context.world);
+        if (!target) return "native_weapon_contact_target";
+        if (player && !silverfish::native_death::friendly_fire_pair(context.pawn, target))
+            return "native_weapon_contact_friendly_fire_disabled";
+        auto* owner = player ? object(target, STR("Save")) : target;
+        auto* health = field<Unreal::FDoubleProperty>(owner, player ? STR("PlayerHealth") : STR("Health"));
+        const double before = health ? health->GetPropertyValueInContainer(owner) : 0.0;
         if (!std::isfinite(before) || before <= 0) return "native_weapon_contact_target";
         ResidentDamageCall call;
-        if (!call.bind(target, context.pawn)) return "native_weapon_contact_stock_schema";
+        if (!call.bind(target, context.pawn, player)) return "native_weapon_contact_stock_schema";
         AimParameters arguments;
         arguments.initialize(call.damage);
         arguments.initialize(call.hit);
@@ -1903,13 +1910,17 @@ namespace
         call.instigator->SetObjectPropertyValue(call.instigator->ContainerPtrToValuePtr<void>(data), context.pawn);
         call.breacher->SetPropertyValueInContainer(data, breach->GetPropertyValueInContainer(defaults));
         Unreal::FWeakObjectPtr lifetime{target};
+        Unreal::FWeakObjectPtr owner_lifetime{owner};
         target->ProcessEvent(call.function, data);
         auto* remaining = lifetime.Get();
         if (!live(remaining)) return "defeated";
-        const double after = health->GetPropertyValueInContainer(remaining);
+        if (player && (owner_lifetime.Get() != owner || object(remaining, STR("Save")) != owner))
+            return "mutation_unverified_guest_weapon_contact";
+        const double after = health->GetPropertyValueInContainer(player ? owner : remaining);
         if (!std::isfinite(after) || !std::isfinite(call.total->GetPropertyValueInContainer(data)))
             return "mutation_unverified_guest_weapon_contact";
-        if (after <= 0 || boolean(remaining, STR("Alive"), false)) return "defeated";
+        if (after <= 0 || (player ? boolean(remaining, STR("Dead"), true) : boolean(remaining, STR("Alive"), false)))
+            return "defeated";
         return after < before ? "damaged" : "native_weapon_contact_no_damage";
     }
 

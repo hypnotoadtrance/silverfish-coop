@@ -9,6 +9,7 @@ namespace RC::Unreal { class UEngine; class UPendingNetGame; class UWorld; }
 namespace silverfish::local_bridge
 {
     bool queue_input(std::string record);
+    bool publish_weapon_cue(std::string_view area, std::string_view record, int remaining_ms = 250);
     void append_status_text(std::string& row, std::string_view text);
     void append_status_number(std::string& row, double value);
     void initialize();

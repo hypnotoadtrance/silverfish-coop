@@ -96,6 +96,7 @@
 #include "stock_rest.hpp"
 #include "title_entry.hpp"
 #include "title_startup.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
 namespace
@@ -292,6 +293,8 @@ namespace
         Unreal::FBoolProperty *destroying{}, *dead{};
         Unreal::FDoubleProperty* health{};
         std::string name, character;
+        Unreal::FWeakObjectPtr melee_capsule;
+        std::uint8_t melee_response{};
         std::uint64_t sequence{};
         FatalDelivery delivery{FatalDelivery::standing};
     };
@@ -300,12 +303,14 @@ namespace
     {
         Unreal::FWeakObjectPtr world;
         Unreal::UFunction* die{};
+        FriendlyFire friendly_fire;
         ListenerBinding listener;
         ResidentMember host;
         std::array<ResidentMember, max_guests> guests;
         std::string save_scope;
         std::uint64_t visit{};
         Clock::time_point expires{};
+        bool intercept_fatal{}, allow_friendly_fire{};
     };
 
     thread_local Probe probe;
@@ -813,6 +818,72 @@ namespace
         return guest != scope.guests.end() && resident_guest_current(scope, *guest, world) ? &*guest : nullptr;
     }
 
+    constexpr std::uint8_t melee_channel = 18;
+    constexpr std::uint8_t melee_overlap = 1;
+
+    struct MeleeCollision
+    {
+        silverfish::weather_reflection::Call read, write;
+        Unreal::FByteProperty* response;
+
+        explicit MeleeCollision(Unreal::UObject* capsule)
+            : read{capsule, STR("/Script/Engine.PrimitiveComponent:GetCollisionResponseToChannel"), 2, 2},
+              write{capsule, STR("/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel"), 2, 2},
+              response{read.param<Unreal::FByteProperty>(STR("ReturnValue"), 1, 1, true)}
+        {
+            if (!read.param<Unreal::FByteProperty>(STR("Channel"), 0, 1) ||
+                !write.param<Unreal::FByteProperty>(STR("Channel"), 0, 1) ||
+                !write.param<Unreal::FByteProperty>(STR("NewResponse"), 1, 1)) response = nullptr;
+            read.copy_at(0, melee_channel);
+            write.copy_at(0, melee_channel);
+        }
+
+        std::optional<std::uint8_t> get(Unreal::UObject* capsule)
+        {
+            if (!response) return {};
+            read.invoke(capsule);
+            return response->GetPropertyValueInContainer(read.data.data());
+        }
+
+        void set(Unreal::UObject* capsule, std::uint8_t value)
+        {
+            write.copy_at(1, value);
+            write.invoke(capsule);
+        }
+    };
+
+    void restore_melee_capsule(ResidentMember& member)
+    {
+        auto* capsule = member.melee_capsule.Get();
+        member.melee_capsule.Reset();
+        if (!live_object(capsule) || capsule->GetOuterPrivate() != member.pawn.object.Get()) return;
+        MeleeCollision collision{capsule};
+        if (collision.get(capsule) == melee_overlap) collision.set(capsule, member.melee_response);
+    }
+
+    void sync_melee_capsule(ResidentMember& member, bool active)
+    {
+        namespace engine = silverfish::weather_reflection;
+        auto* pawn = member.pawn.object.Get();
+        auto* capsule = active && live_object(pawn) ? engine::object_field(pawn, STR("CapsuleComponent")) : nullptr;
+        if (capsule == member.melee_capsule.Get()) return;
+        restore_melee_capsule(member);
+        if (!engine::exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != pawn) return;
+        MeleeCollision collision{capsule};
+        const auto previous = collision.get(capsule);
+        if (!previous || *previous > 2 || *previous == melee_overlap) return;
+        member.melee_capsule = capsule;
+        member.melee_response = *previous;
+        collision.set(capsule, melee_overlap);
+    }
+
+    void sync_melee_capsules(ResidentDeathScope& scope, bool active)
+    {
+        const bool peers = std::ranges::any_of(scope.guests, [](const auto& guest) { return !guest.name.empty(); });
+        sync_melee_capsule(scope.host, active && peers);
+        for (auto& guest : scope.guests) sync_melee_capsule(guest, active && !guest.name.empty());
+    }
+
     [[nodiscard]] ResidentMember* next_resident_pending(Unreal::UWorld* world)
     {
         auto& scope = resident_death_scope;
@@ -1293,7 +1364,8 @@ namespace
 
     void intercept_death(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* callee)
     {
-        if (context && callee && callee == resident_death_scope.die && !iteration.OriginalFunctionCallPrevented())
+        if (context && callee && callee == resident_death_scope.die && resident_death_scope.intercept_fatal &&
+            !iteration.OriginalFunctionCallPrevented())
         {
             auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get());
             auto* member = resident_target(world, context);
@@ -1422,31 +1494,44 @@ namespace
         return read_object(object_field(object, name), object);
     }
 
+    [[nodiscard]] bool qualified_client_damage(const ClientDamageScope& scope);
+
     void filter_jump_camera_shake(Unreal::UnrealScriptFunctionCallableContext& call, void*)
     {
-        if (!Unreal::IsInGameThreadRaw() || (bridge_generation.load(std::memory_order_acquire) & 1) == 0)
-            return;
+        if (!Unreal::IsInGameThreadRaw()) return;
         auto& frame = call.TheStack;
         auto* caller = frame.PreviousFrame();
         auto* source = caller ? caller->Object() : nullptr;
+        static const Unreal::FName jump{STR("Resolve_Jump")}, damage{STR("Damage_Effects")};
         if (!live_object(source) || !caller->Node() ||
-            caller->Node()->GetFullName() != STR("Function /Game/Classes/Player/Player_FP.Player_FP_C:Resolve_Jump") ||
+            (caller->Node()->GetFName() != jump && caller->Node()->GetFName() != damage) ||
             caller->Node()->GetOuterPrivate() != source->GetClassPrivate() || !frame.Locals()) return;
+        const bool landing = caller->Node()->GetFName() == jump;
+        const auto expected = landing ? STR("Function /Game/Classes/Player/Player_FP.Player_FP_C:Resolve_Jump") :
+            STR("Function /Game/Classes/Player/Player_FP.Player_FP_C:Damage_Effects");
+        if (caller->Node()->GetFullName() != expected) return;
+        auto* world = static_cast<Unreal::AActor*>(source)->GetWorld();
+        if (!live_object(world) || !live_object(object_value(world, STR("NetDriver")))) return;
+        const bool legacy = (bridge_generation.load(std::memory_order_acquire) & 1) != 0;
+        const bool resident_host = resident_death_scope.host.controller.controller.Get() == call.Context &&
+            resident_visit_current(world);
+        const bool resident_guest = client_damage_scope.ordinary &&
+            client_damage_scope.owner.controller.Get() == call.Context && client_damage_scope.world.Get() == world &&
+            qualified_client_damage(client_damage_scope);
+        if (!(resident_host || resident_guest || (legacy && landing))) return;
         auto* function = frame.Node();
         auto* shake = function ? Unreal::CastField<Unreal::FClassProperty>(
             function->GetPropertyByNameInChain(STR("Shake"))) : nullptr;
         if (!shake || !shake->HasAnyPropertyFlags(Unreal::CPF_Parm)) return;
         auto* argument = shake->ContainerPtrToValuePtr<void>(frame.Locals());
         auto* type = shake->GetObjectPropertyValue(argument);
-        if (!live_object(type) || type->GetPathName() != STR("/Game/Classes/Player/CS_Jumping.CS_Jumping_C"))
+        if (!live_object(type) || type->GetPathName() != (landing ? STR("/Game/Classes/Player/CS_Jumping.CS_Jumping_C")
+            : STR("/Game/Classes/Player/CS_Sprinting.CS_Sprinting_C")))
             return;
-        auto* world = static_cast<Unreal::AActor*>(source)->GetWorld();
-        if (!live_object(world) || !live_object(object_value(world, STR("NetDriver")))) return;
-        // Resolve_Jump asks controller zero to play this first-person camera effect.
-        // The receiving controller must possess the pawn that originated it.
+        // These stock effects ask controller zero, which can possess a different pawn.
         const bool remote = object_value(call.Context, STR("Pawn")) != source;
         if (remote) shake->SetObjectPropertyValue(argument, nullptr);
-        if (environment_equals("SILVERFISH_COOP_NATIVE_FIXTURES", "1"))
+        if (landing && environment_equals("SILVERFISH_COOP_NATIVE_FIXTURES", "1"))
             RC::Output::send<RC::LogLevel::Verbose>(STR("[SilverfishCoopNative] Jump camera shake remote={}\n"), remote);
     }
 
@@ -1716,19 +1801,19 @@ namespace
         return true;
     }
 
-    void intercept_friendly_fire(Iteration& iteration, Unreal::UObject* context, void* parameters, Unreal::FFrame* frame)
+    void intercept_friendly_fire(Iteration& iteration, Unreal::UObject* context, void* parameters, Unreal::FFrame* frame,
+                                 bool resident)
     {
         const auto generation = bridge_generation.load(std::memory_order_acquire);
-        if (death_scope.allow_friendly_fire || !context || !death_scope.local.address ||
-            death_scope.generation != generation || !ready() || Clock::now() >= death_scope.expires ||
-            iteration.OriginalFunctionCallPrevented())
+        if (!context || iteration.OriginalFunctionCallPrevented()) return;
+        auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get());
+        if (resident)
         {
-            return;
+            if (resident_death_scope.allow_friendly_fire || !resident_target(world, context)) return;
         }
-        if (!includes_pawn(death_scope, context))
-        {
-            return;
-        }
+        else if (!ready() || death_scope.allow_friendly_fire || !death_scope.local.address || death_scope.generation != generation ||
+            Clock::now() >= death_scope.expires || !includes_pawn(death_scope, context)) return;
+
         if (frame)
         {
             parameters = frame->Object() == context ? frame->Locals() : nullptr;
@@ -1739,12 +1824,11 @@ namespace
             return;
         }
 
-        const auto& schema = death_scope.friendly_fire;
+        const auto& schema = resident ? resident_death_scope.friendly_fire : death_scope.friendly_fire;
         auto* attacker = schema.instigator->GetObjectPropertyValue(schema.instigator->ContainerPtrToValuePtr<void>(parameters));
-        if (attacker == context || !includes_pawn(death_scope, attacker) || !qualified_roster(death_scope))
-        {
+        if (attacker == context) return;
+        if (resident ? !resident_target(world, attacker) : !includes_pawn(death_scope, attacker) || !qualified_roster(death_scope))
             return;
-        }
 
         const auto outputs = damage_outputs(schema, parameters, frame);
         if (!outputs.total || !outputs.lethal || outputs.total == outputs.lethal ||
@@ -1776,9 +1860,13 @@ namespace
             return;
         }
         if (intercept_client_damage(iteration, context, callee, parameters, frame)) return;
-        if (callee && callee == death_scope.friendly_fire.damage)
+        if (callee && callee == resident_death_scope.friendly_fire.damage)
         {
-            intercept_friendly_fire(iteration, context, parameters, frame);
+            intercept_friendly_fire(iteration, context, parameters, frame, true);
+        }
+        else if (callee && callee == death_scope.friendly_fire.damage)
+        {
+            intercept_friendly_fire(iteration, context, parameters, frame, false);
         }
         else
         {
@@ -1795,7 +1883,8 @@ namespace
         auto* callee = frame.Node();
         if (context && callee && (callee == probe.die || callee == death_scope.die || callee == resident_death_scope.die ||
                                   callee == client_damage_scope.offhand ||
-                                  callee == death_scope.friendly_fire.damage || client_damage_scope.accepts(callee)))
+                                  callee == death_scope.friendly_fire.damage ||
+                                  callee == resident_death_scope.friendly_fire.damage || client_damage_scope.accepts(callee)))
         {
             // ProcessLocalScriptFunction receives the prepared callee frame on
             // UE 5.4. The caller has already consumed the argument expressions.
@@ -2147,7 +2236,7 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
         host.save_scope.find_first_not_of("0123456789abcdef") != std::string_view::npos ||
         silverfish::native_save_scope::selected_id() != host.save_scope)
     {
-        scope = {};
+        retire_resident_host();
         return {};
     }
 
@@ -2161,7 +2250,7 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
                     earlier.pawn == guest.pawn || earlier.detached == guest.detached || earlier.character == guest.character;
             }))
         {
-            scope = {};
+            retire_resident_host();
             return {};
         }
     }
@@ -2170,10 +2259,11 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
         scope.host.controller.controller.Get() != host.controller || scope.host.pawn.object.Get() != host.pawn ||
         scope.listener.stock_save.Get() != host.canonical || scope.save_scope != host.save_scope)
     {
-        scope = {};
+        retire_resident_host();
         if (next_resident_visit == resident_serial_limit) return {};
         ResidentDeathScope next;
         next.die = find_player_script(die_path, die_full_name);
+        next.friendly_fire = find_friendly_fire();
         auto member = bind_resident_member(host.world, next.die, host.pawn, host.controller, nullptr, host.canonical, "host");
         if (!member) return {};
         next.host = std::move(*member);
@@ -2186,7 +2276,7 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
     }
     else if (!resident_host_current(scope, host.world))
     {
-        scope = {};
+        retire_resident_host();
         return {};
     }
 
@@ -2196,7 +2286,10 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
     {
         if (!member.name.empty() && (!resident_guest_current(scope, member, host.world) ||
             std::ranges::none_of(guests, [&](const ResidentGuest& guest) { return same_resident_guest(member, guest); })))
+        {
+            restore_melee_capsule(member);
             member = {};
+        }
     }
     for (const auto& guest : guests)
     {
@@ -2208,13 +2301,36 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
         auto entry = std::ranges::find_if(scope.guests, [](const ResidentMember& row) { return row.name.empty(); });
         if (entry != scope.guests.end()) *entry = std::move(*member);
     }
+    scope.intercept_fatal = host.intercept_fatal;
+    scope.allow_friendly_fire = host.friendly_fire && scope.friendly_fire.damage;
     scope.expires = Clock::now() + scope_timeout;
+    sync_melee_capsules(scope, scope.allow_friendly_fire);
     return scope.visit;
+}
+
+bool silverfish::native_death::set_resident_friendly_fire(Unreal::UWorld* world, std::string_view save_scope, bool allowed)
+{
+    if (!Unreal::IsInGameThreadRaw() || !resident_visit_current(world) || !resident_death_scope.friendly_fire.damage ||
+        resident_death_scope.save_scope != save_scope) return false;
+    resident_death_scope.allow_friendly_fire = allowed;
+    sync_melee_capsules(resident_death_scope, allowed);
+    return true;
 }
 
 void silverfish::native_death::retire_resident_host()
 {
-    if (Unreal::IsInGameThreadRaw()) resident_death_scope = {};
+    if (!Unreal::IsInGameThreadRaw()) return;
+    sync_melee_capsules(resident_death_scope, false);
+    resident_death_scope = {};
+}
+
+std::optional<silverfish::native_death::ResidentHurtTarget> silverfish::native_death::resident_hurt_target(
+    Unreal::UWorld* world, Unreal::UObject* pawn)
+{
+    if (!Unreal::IsInGameThreadRaw() || !pawn || pawn == resident_death_scope.host.pawn.object.Get()) return {};
+    const auto* member = resident_target(world, pawn);
+    if (!member) return {};
+    return ResidentHurtTarget{member->ownership.save.Get(), resident_death_scope.visit, member->name};
 }
 
 std::optional<silverfish::native_death::ResidentHit> silverfish::native_death::pending_resident_hit(Unreal::UWorld* world)
@@ -2310,8 +2426,10 @@ void silverfish::native_guest_health::retire_ordinary_damage()
 
 bool silverfish::native_death::friendly_fire_pair(RC::Unreal::UObject* attacker, RC::Unreal::UObject* target)
 {
-    return Unreal::IsInGameThreadRaw() && ready() && attacker != target && death_scope.allow_friendly_fire &&
-        death_scope.generation == bridge_generation.load(std::memory_order_acquire) &&
+    if (!Unreal::IsInGameThreadRaw() || !attacker || !target || attacker == target) return false;
+    if (auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get()); world)
+        return resident_death_scope.allow_friendly_fire && resident_target(world, attacker) && resident_target(world, target);
+    return ready() && death_scope.allow_friendly_fire && death_scope.generation == bridge_generation.load(std::memory_order_acquire) &&
         Clock::now() < death_scope.expires && includes_pawn(death_scope, attacker) &&
         includes_pawn(death_scope, target) && qualified_roster(death_scope);
 }

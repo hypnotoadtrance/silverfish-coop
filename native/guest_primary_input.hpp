@@ -11,6 +11,8 @@ namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_guest_primary_input
 {
+    void observe_weapon_cues(RC::Unreal::AActor* local_pawn, std::string_view map);
+
     struct ResidentShot
     {
         std::uint64_t sequence;

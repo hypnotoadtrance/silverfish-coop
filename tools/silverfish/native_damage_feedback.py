@@ -1,9 +1,12 @@
 """Deliver stock hit feedback only to the guest who took authoritative damage."""
 
 from .native_guest_drop_record import valid_id
+from .local_bridge import LocalCommandNotSubmitted
 
 KEY = "native_guest_hurt"
 COMMAND = "native-guest-hurt-play"
+RESIDENT = "native-resident-guest-hurt"
+REPLY = "native-resident-hurt-reply"
 LIMIT = 12
 STATUS_LIMIT = 4 * LIMIT
 PSYCHE = 16
@@ -34,7 +37,16 @@ def frame(game, epoch, pawn):
     if game.get("state") != "hosting" or not valid_id(epoch):
         return None
     cues = [cue for victim, cue in game.get(KEY, ()) if victim == pawn and valid_cue(cue)]
-    return {"map": game["map"], "epoch": epoch, "cues": cues[-LIMIT:]} if cues else None
+    return {"map": game["map"], "epoch": epoch, "pawn": pawn, "cues": cues[-LIMIT:]} if cues else None
+
+
+def parse_reply(raw, request):
+    row = raw[:-1].split("\t") if len(raw) <= 1024 and raw.endswith("\n") and "\n" not in raw[:-1] else []
+    if len(request) != 14 or len(row) != 6 or row[:4] != [REPLY, "1", request[0], request[7]]:
+        raise RuntimeError("The native hurt reply did not match the victim cue")
+    if row[4] != "accepted" or row[5] not in ("guest hurt feedback played", "guest hurt feedback already played"):
+        raise RuntimeError(row[5] or "The game refused the victim cue")
+    return {"ack": {"id": row[2], "message": row[5]}}
 
 
 class Playback:
@@ -42,17 +54,24 @@ class Playback:
         self.scope = None
         self.last = {}
 
-    async def sync(self, bridge, control, game, incoming, epoch):
+    async def sync(self, bridge, control, game, incoming, epoch, *, resident_visit=None):
         if game.get("state") != "connected" or not valid_id(epoch) or not isinstance(incoming, dict):
             return game
         area = game.get("map")
         identity = game.get("pawns", {}).get("local", {}).get("name")
-        if not identity or (incoming.get("map"), incoming.get("epoch")) != (area, epoch):
+        if (not identity or (incoming.get("map"), incoming.get("epoch")) != (area, epoch)
+                or incoming.get("pawn", identity) != identity):
             return game
+        if resident_visit:
+            session, visit, selected_area, pawn = resident_visit
+            selected = game.get("save_scope")
+            if (not valid_id(session) or not valid_id(selected) or (visit, selected_area, pawn) != (epoch, area, identity)
+                    or bridge.local_bridge is None or incoming.get("pawn") != identity):
+                return game
         cues = incoming.get("cues")
         if not isinstance(cues, list) or len(cues) > LIMIT:
             return game
-        scope = area, epoch, identity
+        scope = resident_visit or (area, epoch, identity)
         if self.scope != scope:
             self.scope, self.last = scope, {}
         latest = {}
@@ -62,7 +81,7 @@ class Playback:
             if not valid_cue(cue):
                 continue
             kind = cue[-1] if cue[-1] >= PSYCHE else 0
-            if cue[0] <= self.last.get(kind, 0):
+            if (resident_visit and kind) or cue[0] <= self.last.get(kind, 0):
                 continue
             if not kind:
                 physical_mask |= cue[-1]
@@ -74,13 +93,19 @@ class Playback:
             if not kind:
                 mask = physical_mask
             play_voice = int(not kind and hurt_voice)
+            parameters = tuple(map(str, (serial, amount, x, y, z, mask, play_voice)))
             try:
-                game = await bridge.command(COMMAND, area, epoch, identity,
-                                            *map(str, (serial, amount, x, y, z, mask, play_voice)), timeout=1.5)
+                if resident_visit:
+                    reply = await bridge.command(RESIDENT, session, epoch, area, selected, identity, *parameters,
+                                                 timeout=1, update_status=False, skip_if_busy=True)
+                else:
+                    game = reply = await bridge.command(COMMAND, area, epoch, identity, *parameters, timeout=1.5)
+            except LocalCommandNotSubmitted:
+                return game
             except (OSError, RuntimeError) as error:
                 control.event("native_guest_hurt_unavailable", reason=str(error))
                 continue
-            message = game.get("ack", {}).get("message")
+            message = reply.get("ack", {}).get("message")
             if message in {"guest hurt feedback played", "guest hurt feedback already played",
                            "guest flashbang feedback played"}:
                 self.last[kind] = serial

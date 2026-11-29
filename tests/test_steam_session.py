@@ -420,6 +420,35 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(offer.exists())
         self.assertIsNone(host_api.presence)
 
+    async def test_native_pause_invites_friends_without_lua_files(self):
+        api, session, mailbox = await self.start(HOST, native_title=True)
+        token = "a" * 32
+        presses = {"b" * 32}
+        panel = Mock()
+
+        def take_press(current):
+            if current not in presses:
+                return False
+            presses.remove(current)
+            return True
+
+        panel.take_pause_steam_invite.side_effect = take_press
+        async with session.playing(role="host"), session.host_panel(
+            mailbox, "127.0.0.1", 32123, "fixture certificate", Mock(), access="invite",
+            pause_token=lambda: token, native_invite=panel,
+        ):
+            await self.ready(lambda: panel.take_pause_steam_invite.called)
+            panel.offer_pause_steam_invite.assert_called_once_with(token, "ready")
+            self.assertIsNone(api.invited)
+            self.assertIsNone(api.presence)
+            presses.add(token)
+            await self.ready(lambda: api.invited == LOBBY)
+            panel.offer_pause_steam_invite.assert_any_call(token, "opening")
+            self.assertEqual(presses, {"b" * 32})
+            self.assertFalse((mailbox / steam_session.HOST_OFFER).exists())
+            self.assertFalse((mailbox / steam_session.HOST_INVITE).exists())
+        panel.offer_pause_steam_invite.assert_called_with(None, "ready")
+
     async def test_invite_only_character_admission_reaches_resident_ready_and_resumes_on_same_route(self):
         self.enterContext(patch.object(link, "_IDLE_TIMEOUT", 1.5))
         host_api, host, host_mailbox = await self.start(HOST)

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from bootstrap import install_stage, install_stock, release_bundle, release_setup, resident_boot_config, resident_drop
-from tools.silverfish import runtime
+from tools.silverfish import runtime, service, steam_session
 
 
 class ResidentDropTests(unittest.TestCase):
@@ -27,7 +27,8 @@ class ResidentDropTests(unittest.TestCase):
         gameplay[64:70] = b"PE\0\0\x64\x86"
         gameplay[87] = 0x20
         gameplay[88:90] = b"\x0b\x02"
-        gameplay.extend(b"\0".join(name.encode("ascii") for name in resident_drop._REQUIRED_GAMEPLAY_BINDINGS) + b"\0")
+        symbols = resident_drop._REQUIRED_GAMEPLAY_BINDINGS + resident_drop._FOREGROUND_BINDINGS
+        gameplay.extend(b"\0".join(name.encode("ascii") for name in symbols) + b"\0")
         self.gameplay = self.write(self.root / "native.dll", gameplay)
 
         self.ue4ss = self.root / "UE4SS"
@@ -119,7 +120,7 @@ class ResidentDropTests(unittest.TestCase):
         for name in ("HEADLESS", "NATIVE_SELECTABLE_ROLE", "NATIVE_TITLE_FORMS", "NATIVE_LOOT",
                      "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF"):
             self.assertEqual(configured["features"]["SILVERFISH_COOP_" + name], "1")
-        self.assertNotIn("SILVERFISH_COOP_NATIVE_EXPANDED_ZONES", configured["features"])
+        self.assertEqual(configured["features"]["SILVERFISH_COOP_NATIVE_EXPANDED_ZONES"], "1")
         self.assertNotIn("SILVERFISH_COOP_NATIVE_GUEST_PRIMARY_INPUT", configured["features"])
         self.assertTrue((work / "titles/local/game-user").is_dir())
         self.assertTrue((work / "titles/local/run/game-bridge").is_dir())
@@ -276,6 +277,76 @@ class ResidentDropTests(unittest.TestCase):
             self.assertEqual(archive.read(resident_drop.STEAM_DLL.as_posix()), redistributable)
             self.assertIn(b"Invite Steam Friend", archive.read("SilverFish/Silverfish-Coop-README.txt"))
             self.assertFalse(any(name.endswith("steam_appid.txt") for name in archive.namelist()))
+
+    def test_native_foreground_uses_pinned_portable_startup_without_lua_or_proof_flags(self):
+        steam_hash = sha256(self.gameplay.read_bytes()).hexdigest()
+        with (patch.object(resident_drop, "STEAM_DLL_SHA256", steam_hash),
+              patch.object(steam_session, "STEAM_DLL_SHA256", steam_hash)):
+            release = self.assemble("native-foreground.zip", include_loader=True,
+                                    native_foreground=True, steam_api=self.gameplay)
+            game, work = self.root / "steamapps/common/Silverfish", self.root / "foreground-work"
+            self.write(game / runtime.SHIPPING, self.shipping.read_bytes())
+            work.mkdir()
+            with ZipFile(release["file"]) as archive:
+                archive.extractall(game)
+                self.assertFalse(any(name.endswith(".lua") for name in archive.namelist()))
+                self.assertEqual(archive.read(steam_session.STEAM_DLL.as_posix()), self.gameplay.read_bytes())
+            mods = game / runtime.SHIPPING.parent / "ue4ss/Mods"
+            addon = mods / install_stage.MOD
+            descriptor = runtime.read_json(addon / runtime.FOREGROUND_NATIVE_DESCRIPTOR)
+            portable = runtime.read_json(addon / runtime.PORTABLE_NATIVE_DESCRIPTOR)
+            features = portable["features"]
+            self.assertEqual(descriptor["portable_sha256"],
+                             sha256((addon / runtime.PORTABLE_NATIVE_DESCRIPTOR).read_bytes()).hexdigest())
+            self.assertEqual(portable["isolated_features"], {})
+            self.assertFalse(any("FIXTURE" in key or key.endswith("_PROOF") or key.endswith("HEADLESS") for key in features))
+            self.assertFalse((addon / runtime.PRIVATE_NATIVE_DESCRIPTOR).exists())
+            self.assertFalse((addon / resident_boot_config.DESCRIPTOR).exists())
+            self.assertFalse((mods / "SilverfishCoop").exists())
+            self.assertIs(self.sources.call_args.kwargs["include_lua"], False)
+            self.assertEqual(features["SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE"], "1")
+            self.assertEqual(features["SILVERFISH_COOP_NATIVE_TITLE_FORMS"], "1")
+
+            # An unrelated mod or a disabled old co-op directory does not own the title.
+            self.write(mods / "Unrelated/Scripts/main.lua", b"return true")
+            self.write(mods / "Unrelated/enabled.txt", b"")
+            self.write(mods / "SilverfishCoop/Scripts/main.lua", b"return true")
+            activation = self.write(mods / "mods.txt", b"SilverfishCoop : 0\nUnrelated : 1\n")
+            arguments = (str(game / runtime.SHIPPING), "+connect_lobby", "1234567890")
+            with runtime.installed_content(work, game), patch.dict(os.environ, features, clear=True):
+                self.assertTrue(runtime.foreground_native_stage(work))
+                self.assertFalse(runtime.private_native_stage(work))
+                runtime.verify_installed_lua(work, argv=arguments)
+                options = service.unified_title_options(work)
+                self.assertTrue(options["native_loot_input"])
+                self.assertTrue(options["native_shop_view"])
+                self.assertTrue(service.guest_engine_options(work, {
+                    "native_zones": True, "native_wire_board": True, "native_loot_input": True,
+                })["guest_reload_input"])
+                self.assertRegex(runtime.staged_build(work), r"^[0-9a-f]{64}$")
+                with self.assertRaisesRegex(ValueError, "normal foreground"):
+                    runtime.verify_installed_lua(work, argv=(*arguments, "-SilverfishCoopIsolated", "-RenderOffScreen", "-NoSteam"))
+                activation.write_text("SilverfishCoop : 1\n", encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "enabled co-op Lua"):
+                    runtime.verify_installed_lua(work, argv=arguments)
+                activation.write_text("SilverfishCoop : 0\n", encoding="ascii")
+                with patch.dict(os.environ, {"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF": "1"}):
+                    with self.assertRaisesRegex(ValueError, "different feature flags"):
+                        runtime.verify_installed_lua(work, argv=arguments)
+                (game / steam_session.STEAM_DLL).write_bytes(b"changed Valve dll")
+                with self.assertRaisesRegex(ValueError, "does not match its pin for steam_api64.dll"):
+                    runtime.verify_installed_lua(work, argv=arguments)
+
+    def test_native_foreground_requires_steam_and_uses_no_private_proof_options(self):
+        with self.assertRaisesRegex(ValueError, "pinned Steamworks"):
+            self.assemble("no-steam.zip", native_foreground=True)
+        with self.assertRaisesRegex(ValueError, "either private native proof or foreground"):
+            self.assemble("mixed.zip", native_foreground=True, native_only=True)
+        with self.assertRaisesRegex(ValueError, "private package without the Steam"):
+            self.assemble("private-steam.zip", native_only=True, steam_api=self.gameplay)
+        with self.assertRaisesRegex(ValueError, "private package without the Steam"):
+            self.assemble("foreground-proof.zip", native_foreground=True, steam_api=self.gameplay,
+                          native_proof=("SELECTABLE_ROLE",))
 
     def test_overwrite_preserves_previous_runtime_and_local_configuration(self):
         installed = self.root / "previous install"

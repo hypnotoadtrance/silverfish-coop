@@ -91,10 +91,14 @@ def input_record(raw: bytes):
     return sequence, area, pawn, guid, kind, edge, stroke, duration, *mode
 
 
+def player_identity(value: str) -> bool:
+    return re.fullmatch(r"player:(?:0|[1-9][0-9]{0,9})", value) is not None and int(value[7:]) <= 2_147_483_647
+
+
 def contact_identity(value):
     if re.fullmatch(r"npc:[1-9][0-9]{0,4}", value) and int(value[4:]) <= 65535:
         return True
-    if re.fullmatch(r"player:(?:0|[1-9][0-9]{0,9})", value) and int(value[7:]) <= 2147483647:
+    if player_identity(value):
         return True
     # A streamed actor can belong to a different level package in the same
     # visit. Native resolution verifies the actor's live world and level.

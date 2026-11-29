@@ -944,23 +944,7 @@ namespace
     U::UObject* reported_melee_target(std::string_view identity, U::UWorld* world)
     {
         if (identity.starts_with(player_identity_prefix))
-        {
-            identity.remove_prefix(player_identity_prefix.size());
-            int id{};
-            const auto parsed = std::from_chars(identity.data(), identity.data() + identity.size(), id);
-            if (parsed.ec != std::errc{} || parsed.ptr != identity.data() + identity.size() || id < 0) return nullptr;
-            namespace session = silverfish::session_observation;
-            const auto roster = session::observe_host_roster(world, session::world_package(world));
-            if (!roster.roster) return nullptr;
-            U::UObject* match = player_contact_id(roster.roster->pawn) == id ? roster.roster->pawn : nullptr;
-            for (const auto& member : roster.roster->guests)
-            {
-                if (member.state != session::RosterMemberState::ready || player_contact_id(member.pawn) != id) continue;
-                if (match) return nullptr;
-                match = member.pawn;
-            }
-            return match;
-        }
+            return melee::player_contact_target(identity, world);
         if (auto* target = silverfish::native_guest_item::shared_npc_target(identity, world)) return target;
         if (!identity.starts_with("/Game/") || !identity.contains(":PersistentLevel.")) return nullptr;
         const auto path = RC::to_generic_string(identity);
@@ -1571,8 +1555,8 @@ namespace
         if (selected)
         {
             auto* receiver = selected->first->GetOuterPrivate();
-            if (const auto id = player_contact_id(receiver)) identity = std::format("player:{}", *id);
-            else identity = silverfish::native_guest_item::shared_contact_identity(receiver);
+            identity = melee::player_contact_identity(receiver);
+            if (identity.empty()) identity = silverfish::native_guest_item::shared_contact_identity(receiver);
             if (identity.empty()) status = "contact_identity_unavailable";
             if (local && !identity.empty())
                 contact = guest_stock_damage(pawn, weapon, frame, *selected, identity);
@@ -2593,6 +2577,32 @@ bool silverfish::native_guest_melee::ordinary_world(RC::Unreal::UWorld* world)
 {
     return live(world) && world->GetClassPrivate() == find<U::UClass>(STR("/Script/Engine.World")) &&
         world->GetPathName().starts_with(STR("/Game/Classes/Maps/"));
+}
+
+std::string silverfish::native_guest_melee::player_contact_identity(U::UObject* pawn)
+{
+    const auto id = player_contact_id(pawn);
+    return id ? std::format("{}{}", player_identity_prefix, *id) : std::string{};
+}
+
+U::UObject* silverfish::native_guest_melee::player_contact_target(std::string_view identity, U::UWorld* world)
+{
+    if (!identity.starts_with(player_identity_prefix)) return nullptr;
+    identity.remove_prefix(player_identity_prefix.size());
+    int id{};
+    const auto parsed = std::from_chars(identity.data(), identity.data() + identity.size(), id);
+    if (parsed.ec != std::errc{} || parsed.ptr != identity.data() + identity.size() || id < 0) return nullptr;
+    namespace session = silverfish::session_observation;
+    const auto roster = session::observe_host_roster(world, session::world_package(world));
+    if (!roster.roster) return nullptr;
+    U::UObject* match = player_contact_id(roster.roster->pawn) == id ? roster.roster->pawn : nullptr;
+    for (const auto& member : roster.roster->guests)
+    {
+        if (member.state != session::RosterMemberState::ready || player_contact_id(member.pawn) != id) continue;
+        if (match) return nullptr;
+        match = member.pawn;
+    }
+    return match;
 }
 
 bool silverfish::native_guest_melee::ordinary_weapon(RC::Unreal::UObject* weapon)

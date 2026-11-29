@@ -75,7 +75,7 @@ from . import native_dead_drop, native_savlo_locker, native_subway_valve
 from .travel import (AUTHORED_EXITS, AUTHORED_MAPS, BLACK_OCEAN, BOROUGH, CISTERN, CROSSROADS, DEAD_BRIDGE, GOLD_NEXUS,
                      NOTHING, OBSERVATORY, PLAYTEST_MAPS, SLATE, travel_decision)
 from .runtime import (Bridge, MAP, MENU, NATIVE_RESIDENT_GUEST_STATUS, NATIVE_RESIDENT_HOST_STATUS, WORLD_WEATHER_FIELDS, game_environment, launch, native_death_backend, qualified_authored_routes, read_json, spare_udp_port, staged_build,
-                      private_native_stage, split_crate_input_outcomes, staged_guest_controls,
+                      lua_free_native_stage, split_crate_input_outcomes, staged_guest_controls,
                       staged_script, stop_game, verify_loopback_socket, write_json, write_text)
 from .udp_ownership import owns_udp_port
 
@@ -5097,6 +5097,8 @@ class Host:
                 transport.set_prop_pose_handler(self.receive_prop_pose)
                 transport.set_drop_pose_handler(self.receive_drop_pose)
             world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
+            weapon_cues = (asyncio.create_task(native_weapon_fire_view.relay_resident_host(self, bridge, transport))
+                           if pose_link else None)
             try:
                 await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
             finally:
@@ -5105,10 +5107,13 @@ class Host:
                     transport.set_prop_pose_handler(None)
                     transport.set_drop_pose_handler(None)
                 self.stock_doors.close()
-                if world_updates is not None:
-                    world_updates.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await world_updates
+                for task in (world_updates, weapon_cues):
+                    if task is not None:
+                        task.cancel()
+                for task in (world_updates, weapon_cues):
+                    if task is not None:
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
                 if pause_exit is not None:
                     pause_exit.close()
             return
@@ -5812,7 +5817,7 @@ async def _stop_session_game(transport, process, embedded: EmbeddedEngine | None
 
 def _host_stage_options(work: Path, native_guest: bool, native_zones: bool) -> dict:
     scoped = native_guest and native_zones
-    return dict(native_loot_input=scoped and (private_native_stage(work) or staged_script(work, "native_loot_crate_input.lua")),
+    return dict(native_loot_input=scoped and (lua_free_native_stage(work) or staged_script(work, "native_loot_crate_input.lua")),
                 native_wipe_view=scoped and staged_script(work, "native_wipe_view.lua"),
                 host_camera_input=scoped and staged_script(work, "native_host_camera.lua"))
 
@@ -5916,8 +5921,6 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                     stock_creator: bool = False, resume_existing: bool = False,
                     steam_session=None, steam_access: str | None = None, friendly_fire: bool = False) -> None:
     configure_friendly_fire = native_events and staged_script(work, "native_death.lua", "native-friendly-fire-rule")
-    if friendly_fire and not configure_friendly_fire:
-        raise ValueError("Friendly fire requires the current native co-op damage hooks")
     if steam_session is not None and (bind != "127.0.0.1" or steam_access not in ("invite", "friends", "public")):
         raise ValueError("Steam hosting requires a local listener and a Steam lobby access mode")
     if resume_existing and (resident_engine is None or stock_creator or start_preset):
@@ -5928,7 +5931,9 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             raise ValueError("The resident title does not own this campaign profile")
         embedded_port = resident_engine.internal_port
     resident_native = bool(resident_engine is not None and resident_engine.bridge.resident_host_native_status)
-    if resident_native and (start_preset or extraction is not None or friendly_fire):
+    if friendly_fire and not (resident_native or configure_friendly_fire):
+        raise ValueError("Friendly fire requires the current native co-op damage hooks")
+    if resident_native and (start_preset or extraction is not None):
         raise ValueError("The native Host worker uses the rules from the stock character creator or saved campaign")
     if stock_creator and (resident_engine is None or start_preset or start_zone or extraction is not None
                           or not resident_native and not staged_script(work, "native_stock_creator.lua")):
@@ -5954,7 +5959,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
     broker_input = native_guest and native_zones and staged_script(work, "native_broker_input.lua")
     wipe_view_enabled = stage_options["native_wipe_view"]
     wire_board_enabled = native_guest and native_zones and (
-        private_native_stage(work) or staged_script(work, "native_wire_board.lua"))
+        lua_free_native_stage(work) or staged_script(work, "native_wire_board.lua"))
     dialogue_enabled = native_guest and native_zones and staged_script(work, "native_dialogue.lua")
     mosby_dialogue_enabled = dialogue_enabled and staged_script(work, "native_dialogue_mosby.lua")
     shopkeep_dialogue_enabled = dialogue_enabled and staged_script(work, "native_dialogue_shopkeep.lua", "ShopKeep_Shop")
@@ -6154,7 +6159,9 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             else:
                 await bridge.command("host", entry_map, *arguments)
                 initial_game = await bridge.wait_for(lambda state: state["state"] == "hosting")
-            if configure_friendly_fire and not resident_native:
+            if resident_native:
+                await bridge.command("native-resident-host-friendly-fire", save_scope.id, "1" if friendly_fire else "0")
+            elif configure_friendly_fire:
                 await bridge.command("native-friendly-fire-rule", "1" if friendly_fire else "0")
             if extraction_rules:
                 initial_game = await bridge.wait_for(
@@ -6298,9 +6305,12 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                               if embedded and controller.native_zones and bridge.local_bridge is not None
                               and bridge.local_bridge.has_pause_exit else None)
                 if steam_session is not None:
+                    native_invite = (bridge.local_bridge if resident_native and pause_exit is not None
+                                     and bridge.local_bridge.has_pause_steam_invite else None)
                     await scope.enter_async_context(steam_session.host_panel(
                         bridge.directory, bind, controller.port, identity.certificate_pem, control, access=steam_access,
-                        pause_token=pause_exit.active_token if pause_exit is not None else lambda: None))
+                        pause_token=pause_exit.active_token if pause_exit is not None else lambda: None,
+                        native_invite=native_invite))
                 await controller.run(bridge, transport, pause_exit=pause_exit)
         except (Exception, asyncio.CancelledError) as error:
             result = "stopped" if isinstance(error, asyncio.CancelledError) else "failed"
@@ -9122,9 +9132,11 @@ class Client:
         while not self.stopping:
             await self.transport.wait_weapon_shots()
             shots = self.transport.take_weapon_shots()
-            if shots and self.stock_interaction_scope() is not None:
+            visit = self.stock_interaction_scope()
+            if shots and visit is not None:
                 await self.weapon_shot_playback.sync(
-                    self.bridge, self.control, self.last_game, shots, self.zone_epoch)
+                    self.bridge, self.control, self.last_game, shots, visit[1],
+                    resident_session=visit[0] if self.bridge.resident_guest_native_status else None)
 
     async def run_stock_combat_inputs(self) -> None:
         game, scope, pending_reload = self.last_game, None, None
@@ -9204,6 +9216,9 @@ class Client:
         combat = (asyncio.create_task(self.run_stock_combat_inputs())
                   if resident and (self.guest_primary_input or self.bridge.resident_guest_native_status is True) else None)
         cues = asyncio.create_task(self.run_weapon_cues()) if resident else None
+        cue_capture = (asyncio.create_task(native_weapon_fire_view.relay_resident_guest(self))
+                       if self.bridge.resident_guest_native_status and isinstance(self.transport, link.ClientLink)
+                       else None)
         world_loot = asyncio.create_task(self.run_world_loot()) if resident else None
         prop_poses = (asyncio.create_task(self.prop_carry.stream_local_poses())
                       if self.prop_carry.has_local_pose_stream else None)
@@ -9216,7 +9231,7 @@ class Client:
             if isinstance(self.transport, link.ClientLink):
                 self.transport.set_gameplay_change_handler(None)
                 self.transport.set_drop_pose_handler(None)
-            input_tasks = (interact, crates, crate_lids, cues, combat, world_loot)
+            input_tasks = (interact, crates, crate_lids, cues, cue_capture, combat, world_loot)
             for task in input_tasks:
                 if task is not None:
                     task.cancel()
@@ -9297,8 +9312,12 @@ class Client:
                     and self.guest_personal_actions.can_project_health(self.gameplay.get(native_guest_ui.HEALTH))):
                 await self.guest_ui.sync_health(self, active)
             if active and self.last_game.get("map") == self.expected_zone and time.monotonic() - self.gameplay_seen < 2:
-                self.last_game = await self.hurt_playback.sync(
-                    self.bridge, self.control, self.last_game, self.gameplay.get(native_damage_feedback.KEY), self.zone_epoch)
+                resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                victim_visit = self.stock_interaction_scope() if resident else None
+                if victim_visit or not resident:
+                    self.last_game = await self.hurt_playback.sync(
+                        self.bridge, self.control, self.last_game, self.gameplay.get(native_damage_feedback.KEY),
+                        self.zone_epoch, resident_visit=victim_visit)
             if self.bridge.local_bridge is None:
                 shots = self.transport.take_weapon_shots()
                 if active and shots and self.last_game.get("map") == self.expected_zone:
@@ -9446,8 +9465,8 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
     """Resolve the staged guest's startup options from the exact authenticated invitation."""
     native_zones = native_zones or invite.get("native_zones", False)
     native_zone_walls = native_zone_walls or invite.get("native_zone_walls", False)
-    private_native = private_native_stage(work)
-    if private_native and native_zones:
+    lua_free = lua_free_native_stage(work)
+    if lua_free and native_zones:
         guest_reload_input = guest_inventory_view = True
     if invite.get("native_guest_controls"):
         if not staged_guest_controls(work):
@@ -9463,7 +9482,7 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
         raise ValueError("Restage the native client for stock wipe item selection")
     if broker_input and not staged_script(work, "native_broker_input.lua"):
         raise ValueError("Restage the native client for stock Broker station interaction")
-    if invite.get("native_wire_board") and not (private_native or staged_script(work, "native_wire_board.lua")):
+    if invite.get("native_wire_board") and not (lua_free or staged_script(work, "native_wire_board.lua")):
         raise ValueError("Restage the native client for stock bounty board interactions")
     if mosby_station_enabled and not staged_script(work, "native_mosby_station_view.lua"):
         raise ValueError("Restage the native client for stock Stone Maze station interaction")
@@ -9478,14 +9497,14 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
         raise ValueError("Restage the native client for the Sewer Thing's stock dialogue")
     if invite.get("native_guest_mre") and not staged_script(work, "native_guest_mre.lua", "SilverfishUseNativeGuestMeal"):
         raise ValueError("Restage the native client for stock guest MRE use")
-    if native_loot_input and not (private_native or staged_script(work, "native_loot_crate_input.lua")):
+    if native_loot_input and not (lua_free or staged_script(work, "native_loot_crate_input.lua")):
         raise ValueError("Restage the native client for stock crate interaction")
     if guest_primary_input and not staged_script(work, "native_guest_primary_input.lua"):
         raise ValueError("Restage the native client to route stock primary attack input")
     guest_held_fire = invite.get("native_guest_held_fire", False)
     if guest_held_fire and not staged_script(work, "native_guest_primary_input.lua", "native-guest-held-fire-intent"):
         raise ValueError("Restage the current native client for stock held fire")
-    if expanded_zones and not (native_zones and (private_native or staged_script(work, "authored_zone_maps.lua")
+    if expanded_zones and not (native_zones and (lua_free or staged_script(work, "authored_zone_maps.lua")
                                and (not native_zone_walls or staged_script(work, "authored_wall_routes.lua")))):
         raise ValueError("Restage the current mod to join the host's expanded stock routes")
     return dict(native_zones=native_zones, native_zone_walls=native_zone_walls, expanded_zones=expanded_zones,
@@ -9499,7 +9518,7 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
 
 def unified_host_options(work: Path) -> dict:
     """Select qualified features for a campaign opened from the in-game title."""
-    if private_native_stage(work):
+    if lua_free_native_stage(work):
         return MENU_HOST_OPTIONS | dict(native_shop_view=True, guest_regen=False,
                                         guest_sickness=False, guest_mre=False, guest_held_fire=False)
     return MENU_HOST_OPTIONS | {

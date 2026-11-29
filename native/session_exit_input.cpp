@@ -1,5 +1,6 @@
 #include "session_exit_input.hpp"
 #include "interaction_input.hpp"
+#include "title_surface.hpp"
 #include "world_path.hpp"
 
 #include <array>
@@ -30,6 +31,7 @@ namespace
     namespace U = RC::Unreal;
     namespace Hooks = U::Hook;
     namespace ExitInput = silverfish::native_session_exit_input;
+    namespace surface = silverfish::native_title_surface;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hooks::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
@@ -51,6 +53,7 @@ namespace
 
     enum class Role : unsigned { host = 1, client = 2 };
     enum class Intent : int { quit_to_menu = 1, save_and_quit = 2 };
+    enum class SteamInvite : unsigned { hidden, ready, opening, retry, friends, overlay };
 
     struct Lease
     {
@@ -94,6 +97,14 @@ namespace
 
     std::mutex offer_mutex;
     Offer offer;
+    struct SteamOffer
+    {
+        std::string token;
+        SteamInvite state{};
+        bool pressed{};
+        Clock::time_point next_press{};
+    };
+    SteamOffer steam_offer;
     std::atomic<bool> installed{};
     // The scene binds on the game thread. A role token cannot move to a different world or pawn.
     std::optional<Lease> binding;
@@ -102,6 +113,12 @@ namespace
     bool active_offer()
     {
         return !offer.token.empty() && Clock::now() < offer.expires;
+    }
+
+    // Caller holds offer_mutex. The existing host Pause lease owns this action.
+    bool active_steam_offer(std::string_view token)
+    {
+        return active_offer() && offer.role == Role::host && offer.token == token && !offer.press;
     }
 
     std::optional<ExitInput::PauseOffer> bind_offer(Lease lease)
@@ -394,6 +411,85 @@ namespace
             widget->GetOuterPrivate() == seat.instance.Get() && widget_player(widget) == seat.controller.Get();
     }
 
+    U::UObject* top_host_pause(const NativeScene& scene)
+    {
+        if (scene.identity.role != Role::host || !scene.seat.current(scene.identity)) return nullptr;
+        ObjectArray stack(scene.seat.controller.Get(), STR("MenuStack"));
+        auto* menu = stack.size() == 1 ? stack.at(0) : nullptr;
+        return exact(menu, pause_path) && pause_belongs(menu, scene.seat) && mounted(menu) &&
+            object_field(menu, STR("As Game Instance FP")) == scene.seat.instance.Get() ? menu : nullptr;
+    }
+
+    struct SteamButton
+    {
+        U::FWeakObjectPtr menu, anchor, widget;
+        std::string token;
+        SteamInvite state{};
+    };
+    SteamButton steam_button;
+
+    void clear_steam_button()
+    {
+        if (steam_button.token.empty()) return;
+        surface::remove_stock_button(steam_button.widget.Get(), steam_button.anchor.Get());
+        steam_button = {};
+    }
+
+    void sync_steam_button(const NativeScene& scene, const std::optional<ExitInput::PauseOffer>& pause)
+    {
+        SteamInvite state{};
+        if (pause && !pause->press)
+        {
+            std::lock_guard lock(offer_mutex);
+            if (steam_offer.token == pause->token && active_steam_offer(pause->token))
+                state = steam_offer.state;
+        }
+        auto* menu = state == SteamInvite::hidden ? nullptr : top_host_pause(scene);
+        auto* anchor = object_field(menu, STR("Button_SaveAndQuit"));
+        if (!menu || !live(anchor)) { clear_steam_button(); return; }
+        if (steam_button.menu.Get() != menu || steam_button.anchor.Get() != anchor ||
+            steam_button.token != pause->token)
+        {
+            clear_steam_button();
+            steam_button.menu = menu;
+            steam_button.anchor = anchor;
+            steam_button.token = pause->token;
+        }
+        if (steam_button.state == state) return;
+
+        constexpr std::array<std::string_view, 6> labels{
+            "", "Invite Steam Friends", "Opening Steam...", "Retry Steam Lobby",
+            "Steam Friends Can Join", "Steam Invites Unavailable"};
+        const auto label = labels[static_cast<std::size_t>(state)];
+        steam_button.state = state;
+        auto* widget = steam_button.widget.Get();
+        if (!widget)
+        {
+            widget = surface::append_stock_button(scene.seat.controller.Get(), anchor, label);
+            steam_button.widget = widget;
+        }
+        if (widget && !surface::update_stock_button(widget, label, state != SteamInvite::opening))
+        {
+            surface::remove_stock_button(widget, anchor);
+            steam_button.widget.Reset();
+        }
+    }
+
+    void observe_steam_press(U::UObject* widget, U::UFunction* function)
+    {
+        auto* menu = steam_button.menu.Get();
+        if (!menu || !native_scene || menu != top_host_pause(*native_scene) ||
+            !surface::is_stock_button_press(widget, function, native_scene->seat.controller.Get(), steam_button.anchor.Get()))
+            return;
+        std::lock_guard lock(offer_mutex);
+        const auto now = Clock::now();
+        if (!active_steam_offer(steam_button.token) || steam_offer.token != steam_button.token ||
+            steam_offer.state == SteamInvite::hidden || steam_offer.state == SteamInvite::opening ||
+            now < steam_offer.next_press) return;
+        steam_offer.pressed = true;
+        steam_offer.next_press = now + std::chrono::milliseconds(225);
+    }
+
     bool confirmation_context(U::UObject* dialog, const Seat& seat)
     {
         if (dialog->GetWorld() != seat.world.Get()) return false;
@@ -495,6 +591,7 @@ namespace
     {
         if (!U::IsInGameThreadRaw() || !native_scene || native_scene->identity.role != role) return;
         const auto scene = native_scene->identity.native_scene;
+        if (role == Role::host) clear_steam_button();
         native_scene.reset();
         // Retain the binding as a tombstone and invalidate its pending receipt.
         if (binding && binding->native_scene == scene)
@@ -502,6 +599,7 @@ namespace
             bound = false;
             std::lock_guard lock(offer_mutex);
             if (offer.role == role && offer.token == binding->token) offer = {};
+            if (role == Role::host && steam_offer.token == binding->token) steam_offer = {};
         }
         if (pending && pending->lease.native_scene == scene) pending.reset();
         if (published && published->lease.native_scene == scene) published.reset();
@@ -527,13 +625,21 @@ namespace
             if (!seat.bind(world, identity) || seat.driver.Get() != driver || seat.connection.Get() != server) return {};
             native_scene.emplace(NativeScene{std::move(identity), std::move(seat)});
         }
-        return bind_offer(native_scene->identity);
+        const auto pause = bind_offer(native_scene->identity);
+        if (role == Role::host) sync_steam_button(*native_scene, pause);
+        return pause;
     }
 
     void intercept(Iteration& call, U::UObject* widget, U::UFunction* function)
     {
         if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw() ||
             !function || call.OriginalFunctionCallPrevented()) return;
+        if (widget && steam_button.state != SteamInvite::hidden && widget == steam_button.widget.Get())
+        {
+            // The stock callback still owns its sound, focus, and button presentation.
+            observe_steam_press(widget, function);
+            return;
+        }
         const auto name = function->GetFName();
         if (name != quit_event && name != save_event) return;
         auto lease = read_lease();
@@ -637,13 +743,18 @@ extern "C" __declspec(dllexport) int SilverfishPauseOfferV1(const char* token, u
     if (!role)
     {
         offer = {};
+        steam_offer = {};
         return 1;
     }
     if (!installed.load(std::memory_order_acquire) ||
         (role != static_cast<unsigned>(Role::host) && role != static_cast<unsigned>(Role::client)) ||
         !token || strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32})) return 0;
     const auto seat = static_cast<Role>(role);
-    if (offer.token != token || offer.role != seat) offer = Offer{token, seat};
+    if (offer.token != token || offer.role != seat)
+    {
+        offer = Offer{token, seat};
+        steam_offer = {};
+    }
     offer.expires = Clock::now() + lease_limit;
     return 1;
 }
@@ -657,6 +768,26 @@ extern "C" __declspec(dllexport) int SilverfishPauseTakeV1(const char* token, un
     offer.taken = true;
     *press = offer.press;
     return static_cast<int>(offer.intent);
+}
+
+extern "C" __declspec(dllexport) int SilverfishPauseSteamOfferV1(const char* token, unsigned status)
+{
+    std::lock_guard lock(offer_mutex);
+    if (!status) { steam_offer = {}; return 1; }
+    if (!installed.load(std::memory_order_acquire) || status > static_cast<unsigned>(SteamInvite::overlay) ||
+        !token || strnlen_s(token, 33) != 32 || !active_steam_offer(std::string_view{token, 32})) return 0;
+    if (steam_offer.token != token) steam_offer = SteamOffer{token};
+    steam_offer.state = static_cast<SteamInvite>(status);
+    if (steam_offer.state == SteamInvite::opening) steam_offer.pressed = false;
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int SilverfishPauseSteamTakeV1(const char* token)
+{
+    std::lock_guard lock(offer_mutex);
+    if (!token || strnlen_s(token, 33) != 32 || steam_offer.token != token ||
+        !active_steam_offer(std::string_view{token, 32}) || steam_offer.state == SteamInvite::opening) return 0;
+    return std::exchange(steam_offer.pressed, false) ? 1 : 0;
 }
 
 namespace silverfish::native_session_exit_input
@@ -743,5 +874,6 @@ namespace silverfish::native_session_exit_input
         }
         std::lock_guard lock(offer_mutex);
         offer = {};
+        steam_offer = {};
     }
 }

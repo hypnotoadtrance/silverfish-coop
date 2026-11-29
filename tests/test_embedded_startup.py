@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 import uuid
 
-from tools.silverfish import embedded_engine, embedded_startup as startup, runtime, service
+from tools.silverfish import embedded_engine, embedded_startup as startup, runtime, service, steam_session
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.travel import OBSERVATORY
 
@@ -199,6 +200,50 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.boot.return_value = replace(boot, argv=(*argv, "-NoSteam"))
         await startup._run()
         self.assertIs(self.host_game.await_args.args[4], True)
+
+    async def test_foreground_native_title_hands_off_steam_invites_and_host_transport(self):
+        seat = self.work / "titles/local"
+        mailbox = self.path(seat)
+        saved = seat / "game-user/Saved"
+        mailbox.mkdir(parents=True)
+        saved.mkdir(parents=True)
+        runtime.write_json(mailbox / startup.UNIFIED_FILE, {
+            "schema": 1, "campaign": "Coop", "bind": "0.0.0.0", "port": PUBLIC_PORT,
+        })
+        runtime.write_json(self.work / "stage" / runtime.STAGE_MANIFEST, {
+            "schema": 1, "game_build": "a" * 64, "native_foreground": True, "lua_files": {},
+        })
+        features = {
+            startup.INSTALLED_ENV: "1", startup.SELECTABLE_ROLE_ENV: "1", startup.DIRECT_JOIN_ENV: "1",
+            startup.STARTUP_ENV: BRIDGE_ID, "SILVERFISH_COOP_NATIVE_TITLE_FORMS": "1",
+        }
+        self.boot.return_value = embedded_engine._Startup(
+            os.getpid(), self.shipping, (str(self.shipping), "+connect_lobby", "1234567890"), features)
+        steam = SimpleNamespace(title_join=object(), profile_avatars=object())
+        openings = []
+
+        @asynccontextmanager
+        async def open_steam(work, bridge, argv, *, enabled, native_title):
+            openings.append((work, bridge, argv, enabled, native_title))
+            yield steam
+
+        settings = SimpleNamespace(close=AsyncMock())
+        host_plan, guest_plan = object(), object()
+        with (patch.dict(os.environ, features, clear=True),
+              patch.object(service, "_embedded_features", return_value=features),
+              patch.object(steam_session, "installed_steam", side_effect=open_steam),
+              patch.object(startup, "_resident_host_plan", return_value=host_plan) as host,
+              patch.object(startup, "_resident_direct_join_plan", return_value=(guest_plan, settings)) as guest,
+              patch.object(startup, "_resident_title", new_callable=AsyncMock) as title):
+            await startup._resident_unified(self.work, seat, mailbox, saved, False)
+        self.assertEqual(openings, [(self.work, mailbox, self.boot.return_value.argv, True, True)])
+        self.assertIs(host.call_args.kwargs["steam"], steam)
+        self.assertIs(guest.call_args.kwargs["steam"], steam)
+        self.assertTrue(guest.call_args.kwargs["native_title"])
+        self.assertEqual(title.await_args.args[3], {"host": host_plan, "join": guest_plan})
+        self.assertIs(title.await_args.kwargs["steam_title"], steam.title_join)
+        self.assertIs(title.await_args.kwargs["profile_avatars"], steam.profile_avatars)
+        settings.close.assert_awaited_once()
 
     async def test_join_pins_private_invitation_and_forwards_exact_choice(self):
         request = self.join_request()

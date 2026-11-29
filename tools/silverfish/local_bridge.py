@@ -243,6 +243,11 @@ class LocalBridge(LocalStatus):
             self._pause_offer.argtypes, self._pause_offer.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
             self._pause_take.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint64)]
             self._pause_take.restype = ctypes.c_int
+        self._steam_pause_offer = getattr(library, "SilverfishPauseSteamOfferV1", None)
+        self._steam_pause_take = getattr(library, "SilverfishPauseSteamTakeV1", None)
+        if self._steam_pause_offer is not None and self._steam_pause_take is not None:
+            self._steam_pause_offer.argtypes, self._steam_pause_offer.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+            self._steam_pause_take.argtypes, self._steam_pause_take.restype = [ctypes.c_char_p], ctypes.c_int
         self._prop_poses = getattr(library, "SilverfishBridgePublishPropPosesV1", None)
         if self._prop_poses is not None:
             self._prop_poses.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
@@ -373,6 +378,21 @@ class LocalBridge(LocalStatus):
         press = ctypes.c_uint64()
         reason = {1: "quit_to_menu", 2: "save_and_quit"}.get(self._pause_take(token, role, ctypes.byref(press)))
         return (press.value, reason) if reason and press.value else None
+
+    @property
+    def has_pause_steam_invite(self) -> bool:
+        return self._steam_pause_offer is not None and self._steam_pause_take is not None
+
+    def offer_pause_steam_invite(self, token: str | None, state: str) -> bool:
+        if not self.has_pause_steam_invite:
+            return False
+        if token is None:
+            return bool(self._steam_pause_offer(None, 0))
+        states = {"ready": 1, "opening": 2, "retry": 3, "friends": 4, "overlay": 5}
+        return bool(self._steam_pause_offer(token.encode("ascii"), states[state]))
+
+    def take_pause_steam_invite(self, token: str) -> bool:
+        return bool(self.has_pause_steam_invite and self._steam_pause_take(token.encode("ascii")))
 
     async def command(self, payload: bytes, timeout: float, *, skip_if_busy: bool = False, timing=None) -> str:
         if timing is not None:

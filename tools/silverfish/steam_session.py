@@ -339,23 +339,29 @@ class SteamSession:
 
     @asynccontextmanager
     async def host_panel(self, bridge: Path, bind: str, port: int, certificate: str, control, *, access: str,
-                         pause_token):
+                         pause_token, native_invite=None):
         address = ip_address(bind)
         if address != ip_address("127.0.0.1") or self.pump.done():
             _status(bridge, "unavailable", reason="loopback_required" if not address.is_loopback else "steam_offline")
             yield
             return
         fingerprint = sha256(certificate.encode("utf-8")).hexdigest()
-        panel = asyncio.create_task(self._host_panel(bridge, str(address), port, fingerprint, control, access, pause_token))
+        panel = asyncio.create_task(self._host_panel(
+            bridge, str(address), port, fingerprint, control, access, pause_token, native_invite=native_invite))
         try:
             yield
         finally:
             panel.cancel()
-            with suppress(asyncio.CancelledError):
-                await panel
-            _remove(bridge, HOST_OFFER, HOST_INVITE)
+            try:
+                with suppress(asyncio.CancelledError):
+                    await panel
+            finally:
+                if native_invite is not None:
+                    native_invite.offer_pause_steam_invite(None, "ready")
+                else:
+                    _remove(bridge, HOST_OFFER, HOST_INVITE)
 
-    async def _host_panel(self, bridge, address, port, fingerprint, control, access, pause_token):
+    async def _host_panel(self, bridge, address, port, fingerprint, control, access, pause_token, *, native_invite=None):
         async def open_lobby():
             try:
                 await self.transport.host(port, address=address, fingerprint=fingerprint, access=access)
@@ -367,7 +373,21 @@ class SteamSession:
                 control.event("steam_lobby_open", access=access)
             return "ready"
 
-        offer_path = bridge / HOST_OFFER
+        def publish_offer(token, state):
+            if native_invite is not None:
+                native_invite.offer_pause_steam_invite(token, state)
+            elif token is None:
+                _remove(bridge, HOST_OFFER, HOST_INVITE)
+            else:
+                with suppress(OSError):
+                    runtime.write_text(bridge / HOST_OFFER, f"1\t{token}\t{state}\n", newline="\n")
+
+        def take_invite(token):
+            if native_invite is not None:
+                return token is not None and native_invite.take_pause_steam_invite(token)
+            request = _read(bridge, HOST_INVITE, take=True)
+            return token is not None and request == f"1\t{token}\tinvite\n".encode("ascii")
+
         last_token = None
         _status(bridge, "opening_lobby", access=access)
         offer_state = await open_lobby()
@@ -375,17 +395,12 @@ class SteamSession:
             token = pause_token()
             if token != last_token:
                 last_token = token
-                if token is None:
-                    _remove(bridge, HOST_OFFER, HOST_INVITE)
-                else:
-                    with suppress(OSError):
-                        runtime.write_text(offer_path, f"1\t{token}\t{offer_state}\n", newline="\n")
-            request = _read(bridge, HOST_INVITE, take=True)
-            if token is not None and request == f"1\t{token}\tinvite\n".encode("ascii"):
+                publish_offer(token, offer_state)
+            if take_invite(token):
                 try:
-                    runtime.write_text(offer_path, f"1\t{token}\topening\n", newline="\n")
+                    publish_offer(token, "opening")
                     offer_state = await open_lobby() if self.transport.lobby is None else "ready"
-                    if offer_state == "ready":
+                    if offer_state == "ready" and (native_invite is None or pause_token() == token):
                         overlay = self.transport.show_invites()
                         offer_state = "ready" if overlay else "friends"
                         _status(bridge, "lobby_open", access=access, overlay=overlay)
@@ -395,10 +410,9 @@ class SteamSession:
                     with suppress(OSError):
                         control.event("steam_invite_unavailable")
                 finally:
-                    with suppress(OSError):
-                        runtime.write_text(offer_path, f"1\t{token}\t{offer_state}\n", newline="\n")
+                    publish_offer(token, offer_state)
             await asyncio.sleep(.15)
-        _remove(bridge, HOST_OFFER, HOST_INVITE)
+        publish_offer(None, offer_state)
         _status(bridge, "unavailable", reason="steam_offline")
 
 

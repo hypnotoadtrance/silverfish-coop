@@ -21,6 +21,8 @@ namespace silverfish::native_guest_melee
     void uninstall_hooks();
     bool ordinary_world(RC::Unreal::UWorld* world);
     bool ordinary_weapon(RC::Unreal::UObject* weapon);
+    std::string player_contact_identity(RC::Unreal::UObject* pawn);
+    RC::Unreal::UObject* player_contact_target(std::string_view identity, RC::Unreal::UWorld* world);
     bool present_local_input(RC::Unreal::UObject* pawn, RC::Unreal::UObject* weapon, bool down,
                              std::string_view guid = {});
 

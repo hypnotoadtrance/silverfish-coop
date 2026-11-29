@@ -15,6 +15,7 @@ OWNER = "77777777-7777-4777-8777-777777777777"
 GUID = "ABCDEF0123456789" * 2
 SHOT = f"{GUID}|8|7"
 CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
+PLAYER_CONTACT = CONTACT.replace(TARGET, "player:42")
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
@@ -29,6 +30,10 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         contact = combat.parse_input(wire(combat.CONTACT, 2, CONTACT))
         self.assertEqual(shot.target, f"{SESSION}@{EPOCH}@1@{SHOT}")
         self.assertEqual(contact.target, f"{SESSION}@{EPOCH}@2@{CONTACT}")
+        player_hit = combat.parse_input(wire(combat.CONTACT, 2, PLAYER_CONTACT))
+        self.assertEqual(player_hit.target, f"{SESSION}@{EPOCH}@2@{PLAYER_CONTACT}")
+        for invalid_id in ("player:-1", "player:0042", "player:2147483648"):
+            self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, invalid_id))))
         melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
         self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
         self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(";750;0;", ";nan;0;"))))
@@ -66,7 +71,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
             patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
                 combat.ShotReceiptError("verify again"), {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
-                {**receipt, "effect": "hit"}, {**receipt, "effect": "-"},
+                {**receipt, "effect": "hit"}, {**receipt, "effect": "-"}, {**receipt, "effect": "damaged"},
             )) as dispatch,
         ):
             shot = f"{SESSION}@{EPOCH}@1@{SHOT}"
@@ -97,4 +102,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):
                 foreign = contact.replace("Tut_Dock_P", "CrossRoads_P")
                 await state.apply(host, bridge, "peer", OWNER, next_op, foreign, combat.CONTACT)
+            player_hit = f"{SESSION}@{EPOCH}@3@{PLAYER_CONTACT}"
+            result = await state.apply(host, bridge, "peer", OWNER, "8" * 32, player_hit, combat.CONTACT)
+            self.assertEqual(result[combat.ContactInput.result_key]["effect"], "damaged")
+            self.assertEqual(dispatch.await_args.args[1][-1], PLAYER_CONTACT)
         self.assertFalse(host.stopping)

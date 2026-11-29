@@ -30,6 +30,14 @@ namespace silverfish::native_title_surface
         std::span<const Field> fields{};
     };
 
+    // Reuse the stock button in a stock menu's vertical panel. The caller owns the menu scope.
+    RC::Unreal::UObject* append_stock_button(RC::Unreal::UObject* controller, RC::Unreal::UObject* anchor,
+        std::string_view label);
+    bool update_stock_button(RC::Unreal::UObject* widget, std::string_view label, bool enabled);
+    bool is_stock_button_press(RC::Unreal::UObject* widget, RC::Unreal::UFunction* function,
+        RC::Unreal::UObject* controller, RC::Unreal::UObject* anchor);
+    void remove_stock_button(RC::Unreal::UObject* widget, RC::Unreal::UObject* anchor);
+
     // Operations and destruction of the mounted view belong to the game thread.
     // The caller owns navigation and dispatches the key after the event unwinds.
     class Surface

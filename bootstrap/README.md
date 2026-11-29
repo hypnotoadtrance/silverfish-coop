@@ -28,6 +28,12 @@ python -m bootstrap.resident_boot_config --native-only --isolated --bind 127.0.0
 
 Use `-SilverfishCoopIsolated -RenderOffScreen -NoSteam` and the exact private `-userdir` under `$workspace/titles/local/game-user` unless you configure another seat. Both seats use loopback and need the private package. The configurator verifies the stock game files, C++ modules, and embedded runtime. It rejects old co-op modules, enabled UE4SS Lua modules, and existing portable startup. Optional test flags are selected when building the archive with `--native-proof`.
 
+### Foreground Steam development package
+
+Use `--native-foreground --steam-api <pinned steam_api64.dll>` with `python -m bootstrap.resident_drop` to build the Lua-free foreground variant. The ZIP uses the portable C++ title startup and the existing Steam worker. It checks the exact executable, native add-ons, startup descriptors, and Steam DLL before starting the co-op title. Both seats need the same foreground package.
+
+Disable the older `SilverfishCoop` and `SilverfishCoopBootstrap` UE4SS modules before launching, including any `enabled.txt` markers in those directories. Move any previous `resident-install.json` or `resident-native-only.json` out of `SilverfishCoopEmbeddedRuntime`. Launch through Steam as usual. This variant is for foreground development. Host can choose **Invite Steam Friends** from the in-game Pause menu. Pause invitations and joining through Friends Only or Public still need verification with two Steam accounts.
+
 ## Historical F7 coordinator fixtures
 
 Use the following tools when reproducing a staged coordinator or F7 handoff test. This opt-in UE4SS Lua mod presents **Open Co-op** on the stock Project Silverfish title. It needs the exact standalone title with its normal menu mounted and in front. On a packaged coordinator offer, a fresh F7 press submits a one-use request. The title shows **Coordinator unavailable** until a compatible coordinator supplies a valid offer.

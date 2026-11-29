@@ -129,6 +129,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-return", "native-resident-guest-release",
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
+    "native-resident-host-friendly-fire",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
     "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
     "native-resident-host-scripted-travel", "native-resident-host-dream-travel", MATRIX_TRAVEL,
@@ -340,6 +341,8 @@ def content_root(work: Path) -> Path:
 
 
 PRIVATE_NATIVE_DESCRIPTOR = "resident-native-only.json"
+FOREGROUND_NATIVE_DESCRIPTOR = "resident-native-foreground.json"
+PORTABLE_NATIVE_DESCRIPTOR = "resident-portable.json"
 PRIVATE_NATIVE_MOD = "SilverfishCoopEmbeddedRuntime"
 PRIVATE_NATIVE_TITLE_FLAGS = {
     "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE": "1",
@@ -465,18 +468,31 @@ def _code_fingerprint(directory: Path, extension: str, inventory: dict | None = 
     return digest.hexdigest()
 
 
-def private_native_stage(work: Path, metadata: dict | None = None) -> bool:
+def _lua_free_stage_mode(work: Path, metadata: dict | None) -> str | None:
     if metadata is None:
         try:
             metadata = read_json(stage_manifest(content_root(work)))
         except FileNotFoundError:
-            return False
-    if "private_native" not in metadata:
-        return False
-    if (metadata["private_native"] is not True or type(metadata.get("schema")) is not int
+            return None
+    markers = tuple(name for name in ("private_native", "native_foreground") if name in metadata)
+    if not markers:
+        return None
+    if (len(markers) != 1 or metadata[markers[0]] is not True or type(metadata.get("schema")) is not int
             or metadata["schema"] != 1 or metadata.get("lua_files") != {}):
-        raise ValueError("The private native-only stage manifest is invalid")
-    return True
+        raise ValueError("The Lua-free native stage manifest is invalid")
+    return markers[0]
+
+
+def private_native_stage(work: Path, metadata: dict | None = None) -> bool:
+    return _lua_free_stage_mode(work, metadata) == "private_native"
+
+
+def foreground_native_stage(work: Path, metadata: dict | None = None) -> bool:
+    return _lua_free_stage_mode(work, metadata) == "native_foreground"
+
+
+def lua_free_native_stage(work: Path, metadata: dict | None = None) -> bool:
+    return _lua_free_stage_mode(work, metadata) is not None
 
 
 def _ordinary_private_path(path: Path, *, directory: bool = False) -> None:
@@ -487,7 +503,7 @@ def _ordinary_private_path(path: Path, *, directory: bool = False) -> None:
         raise ValueError(f"The private native runtime requires an ordinary local path at {path}")
 
 
-def _verify_native_only_modules(mods: Path) -> None:
+def _verify_native_only_modules(mods: Path, *, foreground: bool = False) -> None:
     _ordinary_private_path(mods, directory=True)
     activation = mods / "mods.txt"
     entries: dict[str, list[str]] = {}
@@ -510,7 +526,14 @@ def _verify_native_only_modules(mods: Path) -> None:
     for path in mods.iterdir():
         name = path.name.casefold()
         if name in _PRIVATE_NATIVE_LUA_MODULES:
-            raise ValueError("The private native runtime requires a clean installation without old co-op Lua modules")
+            if not foreground:
+                raise ValueError("The private native runtime requires a clean installation without old co-op Lua modules")
+            _ordinary_private_path(path, directory=True)
+            if os.path.lexists(path / "enabled.txt"):
+                raise ValueError("The foreground native runtime refuses enabled co-op Lua modules")
+            continue
+        if foreground:
+            continue
         if not path.is_dir():
             continue
         _ordinary_private_path(path, directory=True)
@@ -541,7 +564,7 @@ def private_native_boot(work: Path, metadata: dict | None = None) -> dict:
     mods = (game / SHIPPING).parent / "ue4ss" / "Mods"
     _verify_native_only_modules(mods)
     embedded = mods / PRIVATE_NATIVE_MOD
-    if os.path.lexists(embedded / "resident-portable.json"):
+    if os.path.lexists(embedded / PORTABLE_NATIVE_DESCRIPTOR):
         raise ValueError("Remove the existing portable bootstrap before configuring the private native package")
     descriptor = embedded / PRIVATE_NATIVE_DESCRIPTOR
     _ordinary_private_path(descriptor)
@@ -569,6 +592,70 @@ def private_native_boot(work: Path, metadata: dict | None = None) -> dict:
     return boot
 
 
+def foreground_native_boot(work: Path, metadata: dict) -> dict:
+    """Qualify the opt-in foreground package before the title starts Steam."""
+    from .steam_session import STEAM_DLL, STEAM_DLL_SHA256
+
+    game = content_root(work)
+    if (not foreground_native_stage(work, metadata) or release_version(metadata) is None
+            or game.is_relative_to(work) or work.is_relative_to(game)):
+        raise ValueError("Expected a qualified foreground native installation")
+    for root in (game, work):
+        _ordinary_private_path(root, directory=True)
+    mods = (game / SHIPPING).parent / "ue4ss" / "Mods"
+    _verify_native_only_modules(mods, foreground=True)
+    embedded = mods / PRIVATE_NATIVE_MOD
+    if any(os.path.lexists(embedded / name) for name in ("resident-install.json", PRIVATE_NATIVE_DESCRIPTOR)):
+        raise ValueError("The foreground native package requires its automatic portable startup")
+    descriptor = embedded / FOREGROUND_NATIVE_DESCRIPTOR
+    _ordinary_private_path(descriptor)
+    boot = read_json(descriptor, limit=8192)
+    manifest_pin = boot.get("runtime_manifest_sha256")
+    if not isinstance(manifest_pin, str) or not re.fullmatch(r"[a-f0-9]{64}", manifest_pin):
+        raise ValueError("The foreground native runtime descriptor is invalid")
+    portable_descriptor = embedded / PORTABLE_NATIVE_DESCRIPTOR
+    pins = {
+        "shipping_sha256": game / SHIPPING,
+        "stage_sha256": game / PORTABLE_STAGE_MANIFEST,
+        "runtime_manifest_sha256": embedded / f"runtime-{manifest_pin[:16]}" / "runtime-manifest.json",
+        "embedded_addon_sha256": embedded / "dlls" / "main.dll",
+        "portable_sha256": portable_descriptor,
+        "steam_api_sha256": game / STEAM_DLL,
+    }
+    if (boot.keys() != {"schema", *pins} or type(boot.get("schema")) is not int or boot["schema"] != 1
+            or boot["steam_api_sha256"] != STEAM_DLL_SHA256
+            or any(not isinstance(boot[key], str) or not re.fullmatch(r"[a-f0-9]{64}", boot[key]) for key in pins)):
+        raise ValueError("The foreground native runtime descriptor is invalid")
+    for key, path in pins.items():
+        _ordinary_private_path(path)
+        if _file_sha256(path) != boot[key]:
+            raise ValueError(f"The foreground native runtime does not match its pin for {path.name}")
+    portable = read_json(portable_descriptor, limit=8192)
+    features = portable.get("features")
+    if (portable.keys() != {"schema", "shipping_sha256", "features", "isolated_features"}
+            or type(portable.get("schema")) is not int or portable["schema"] != 1
+            or portable["shipping_sha256"] != boot["shipping_sha256"] or portable["isolated_features"] != {}
+            or not isinstance(features, dict) or not 1 <= len(features) <= 64
+            or any(features.get(key) != value for key, value in PRIVATE_NATIVE_TITLE_FLAGS.items())
+            or any(not re.fullmatch(r"SILVERFISH_COOP_[A-Z0-9_]{1,81}", key)
+                   or value not in ("1", "cpp", "notdeer") or key.endswith(("_FIXTURE", "_FIXTURES", "_PROOF"))
+                   or key in {"SILVERFISH_COOP_HEADLESS", "SILVERFISH_COOP_NATIVE_HOST_STATUS",
+                              "SILVERFISH_COOP_NATIVE_GUEST_STATUS"}
+                   for key, value in features.items())):
+        raise ValueError("The foreground native startup feature set is invalid")
+    for relative in (CPP_RUNTIME_DLL, CPP_ADDON_DLL):
+        _ordinary_private_path((game / SHIPPING).parent / relative)
+    if native_death_backend(work, metadata) != "cpp":
+        raise ValueError("The foreground native runtime requires qualified C++ gameplay")
+    return features
+
+
+def _installed_feature_flags() -> dict:
+    automatic = {"SILVERFISH_COOP_BRIDGE", "SILVERFISH_COOP_EMBEDDED_STARTUP", "SILVERFISH_COOP_INSTALLED_TITLE"}
+    return {key: value for key, value in os.environ.items()
+            if key.startswith("SILVERFISH_COOP_") and key not in automatic}
+
+
 def verify_installed_lua(work: Path, *, argv: tuple[str, ...] = ()) -> None:
     stage = content_root(work)
     metadata = read_json(stage_manifest(stage))
@@ -576,11 +663,15 @@ def verify_installed_lua(work: Path, *, argv: tuple[str, ...] = ()) -> None:
         if not PRIVATE_NATIVE_LAUNCH_FLAGS <= {argument.casefold() for argument in argv[1:]}:
             raise ValueError("The private native runtime requires the isolated offline launch")
         boot = private_native_boot(work, metadata)
-        automatic = {"SILVERFISH_COOP_BRIDGE", "SILVERFISH_COOP_EMBEDDED_STARTUP", "SILVERFISH_COOP_INSTALLED_TITLE"}
-        features = {key: value for key, value in os.environ.items()
-                    if key.startswith("SILVERFISH_COOP_") and key not in automatic}
-        if features != boot["features"]:
+        if _installed_feature_flags() != boot["features"]:
             raise ValueError("The private native runtime was started with different feature flags")
+        return
+    if foreground_native_stage(work, metadata):
+        if any(argument.partition("=")[0].casefold() in
+               {"-silverfishcoopisolated", "-renderoffscreen", "-nullrhi", "-userdir"} for argument in argv[1:]):
+            raise ValueError("The foreground native runtime requires the normal foreground launch")
+        if _installed_feature_flags() != foreground_native_boot(work, metadata):
+            raise ValueError("The foreground native runtime was started with different feature flags")
         return
     if "lua_files" in metadata:
         if not isinstance(metadata["lua_files"], dict):
@@ -610,6 +701,8 @@ def staged_build(work: Path) -> str:
         if os.path.lexists(scripts.parent):
             raise ValueError("The private native runtime requires a clean installation without co-op Lua")
         parts = ["silverfish-coop-private-native-v1", game_build, _code_fingerprint(REPO / "tools/silverfish", ".py")]
+    elif foreground_native_stage(work, metadata):
+        parts = ["silverfish-coop-foreground-native-v1", game_build, _code_fingerprint(REPO / "tools/silverfish", ".py")]
     else:
         if not (scripts / "main.lua").is_file():
             raise ValueError("Stage is missing the Silverfish co-op scripts")
@@ -4726,7 +4819,9 @@ class Bridge:
                 or rows[0][:4] != ["native-spatial-cue-reply", "1", *fields[:2]]):
             raise RuntimeError("The spatial cue receipt did not match the request")
         _, _, nonce, _, phase, area, pawn, epoch, status, message = rows[0]
-        expected_phase = {"hosting", "connected"} if fields[1] == native_voice.COMMAND else {"connected"}
+        expected_phase = ({"hosting", "connected"}
+                          if fields[1] in {native_voice.COMMAND, native_weapon_fire_view.RESIDENT_PLAY}
+                          else {"connected"})
         if (phase not in expected_phase or not valid_campaign_package(area) or not 0 < len(pawn) <= 512
                 or not pawn.startswith("Player_FP_C ") or not native_guest_drop_record.valid_id(epoch)
                 or (epoch != fields[2] if lightning else (area, epoch) != fields[2:4])):
@@ -4822,12 +4917,16 @@ class Bridge:
         elif catalog_body is not None and not barter_view and action not in native_resident_bags.BODY_COMMANDS and action != MATRIX_STOCK:
             raise ValueError("This command does not accept a catalog body")
         if self.local_bridge is None:
+            if action == native_weapon_fire_view.RESIDENT_PLAY:
+                raise RuntimeError("Native weapon cues require the in-memory bridge")
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
             if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED):
                 raise RuntimeError("Resident world rosters require the in-memory bridge")
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
+            if action == native_damage_feedback.RESIDENT:
+                raise RuntimeError("Native hurt feedback requires the resident in-memory bridge")
             if action in native_resident_bags.COMMANDS:
                 raise RuntimeError("Native bone bags require the resident in-memory bridge")
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
@@ -4905,7 +5004,8 @@ class Bridge:
                 return _parse_crate_outcome(raw, fields)
             if action in {"travel", "travel-party"} and raw.startswith("native-travel-reply\t"):
                 return self._local_travel_reply(raw, fields)
-            if action in {native_voice.COMMAND, native_anomaly_effects.PLAY_CUES, native_weather_view.LIGHTNING_PLAY}:
+            if action in {native_voice.COMMAND, native_anomaly_effects.PLAY_CUES, native_weather_view.LIGHTNING_PLAY,
+                          native_weapon_fire_view.RESIDENT_PLAY}:
                 if raw.startswith("native-spatial-cue-reply\t"):
                     return self._local_spatial_cue_reply(raw, fields)
             if action == native_stash.RENDER_MEMORY and _GUEST_UI_REPLY in raw:
@@ -4974,6 +5074,8 @@ class Bridge:
                 return self._local_world_view_reply(raw, fields)
             if action == GUEST_HEALTH_PROJECT and raw.startswith(GUEST_HEALTH_REPLY + "\t"):
                 return self._local_guest_health_reply(raw, fields)
+            if action == native_damage_feedback.RESIDENT:
+                return native_damage_feedback.parse_reply(raw, fields)
             if action == native_guest_weapon.RELOAD_PROJECT:
                 return native_guest_weapon.parse_reload_projection(raw, fields)
             if action == native_destructibles.RESIDENT_COMMAND:

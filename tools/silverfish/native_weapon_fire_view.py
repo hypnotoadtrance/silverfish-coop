@@ -5,13 +5,18 @@ import json
 import math
 import re
 import time
+from collections import deque
 
+from .link import network_ticks
+from .local_bridge import LocalCommandDeferred, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_stock_door import matches_area as door_matches_area
 from .content_paths import item_class_name
 
 
 LIMIT = 36
+RESIDENT_PLAY = "native-resident-weapon-cues-play"
+_RESIDENT_LIMIT = 12
 _MAILBOX = "native-weapon-shots"
 _MAX_MAILBOX = 16384
 _MAX_AGE = .25
@@ -44,13 +49,14 @@ def valid_cycle(cue):
             and stock_weapon_class(cue[3]) and stock_cycle_clip(cue[4]))
 
 
-def valid_shot(cue):
-    if type(cue) is not list or len(cue) not in (11, 12, 19, 22):
+def valid_shot(cue, *, resident=False):
+    sizes = (11,) if resident else (11, 12, 19, 22)
+    if type(cue) is not list or len(cue) not in sizes:
         return False
     serial, path = cue[:2]
     pose = cue[2:11]
     return (type(serial) is int and 0 < serial < 10**15
-            and stock_shot_class(path, recoil=len(cue) > 11)
+            and (item_class_name(path, 160) if resident else stock_shot_class(path, recoil=len(cue) > 11))
             and valid_position(pose[:3])
             and all(type(angle) in (int, float) and -180 <= angle <= 180 for angle in pose[3:6])
             and all(type(value) in (int, float) and low <= value <= high
@@ -120,6 +126,8 @@ def valid_dry_fire(cue):
     return (type(cue) is list and len(cue) == 5 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "dry" and valid_position(cue[2:]))
 
+def valid_resident_cue(cue):
+    return valid_dry_fire(cue) or valid_shot(cue, resident=True)
 
 def valid_bolt_flight(cue):
     return (type(cue) is list and len(cue) == 11 and type(cue[0]) is int and 0 < cue[0] < 10**15
@@ -128,7 +136,7 @@ def valid_bolt_flight(cue):
             and all(type(value) in (int, float) and -180 <= value <= 180 for value in cue[8:]))
 
 
-def _captured(data):
+def _captured(data, *, resident=False):
     lines = data.splitlines()
     if not data.endswith("\n") or not 1 < len(lines) <= LIMIT + 1:
         return None, []
@@ -195,7 +203,7 @@ def _captured(data):
                 cue.extend([int(fields[11]), *map(float, fields[12:])])
         except ValueError:
             continue
-        if valid_shot(cue) or valid_bolt_flight(cue):
+        if valid_shot(cue, resident=resident) or valid_bolt_flight(cue):
             cues.append(cue)
     return area, cues
 
@@ -263,12 +271,105 @@ async def relay(host, bridge, transport, *, footsteps=None):
         transport.send_weapon_shots(frames, allowed)
 
 
+def _resident_capture(bridge):
+    mailbox = bridge.local_bridge
+    if mailbox is not None and mailbox.local_weapon_cues_available:
+        try:
+            frame = mailbox.take_local_weapon_cues()
+            if frame:
+                return _captured(frame.decode("ascii"), resident=True)
+        except (OSError, UnicodeError):
+            pass
+    return None, ()
+
+
+def _resident_decode(packet, scope):
+    try:
+        decoded = json.loads(packet)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if type(decoded) is list and len(decoded) == 3 and decoded[:2] == scope and valid_resident_cue(decoded[2]):
+        return decoded[2]
+    return None
+
+
+def _resident_packet(area, epoch, cue):
+    return json.dumps([area, epoch, cue], separators=(",", ":")).encode("ascii")
+
+
+async def relay_resident_host(host, bridge, transport):
+    pending = deque(maxlen=LIMIT)
+    playback = Playback()
+    scope, emitted, last_remote = None, 0, {}
+    loop = asyncio.get_running_loop()
+
+    def receive(sender, data):
+        if not host.transitioning and host.authenticated_guest(sender) is not None:
+            pending.append((loop.time(), sender, data))
+
+    transport.set_weapon_shot_handler(receive)
+    try:
+        async for _ in network_ticks():
+            if host.stopping:
+                return
+            now, game, epoch = loop.time(), host.last_game, host.zone_epoch
+            area = game.get("map")
+            current_scope = [area, epoch]
+            if current_scope != scope or host.transitioning:
+                scope, emitted, last_remote = current_scope, 0, {}
+            captured_area, captures = _resident_capture(bridge)
+            arrivals = tuple(pending)
+            pending.clear()
+            if host.transitioning or game.get("state") != "hosting" or not valid_id(epoch):
+                continue
+            last_remote = {sender: serial for sender, serial in last_remote.items()
+                           if host.authenticated_guest(sender) is not None}
+            local_frames, peer_frames, sources = [], [], set()
+            if captured_area == area:
+                for cue in captures:
+                    if valid_resident_cue(cue):
+                        emitted += 1
+                        local_frames.append(_resident_packet(area, epoch, [emitted, *cue[1:]]))
+            for received, sender, data in arrivals:
+                if now - received > _MAX_AGE or host.authenticated_guest(sender) is None:
+                    continue
+                cue = _resident_decode(data, scope)
+                if cue is None or cue[0] <= last_remote.get(sender, 0):
+                    continue
+                last_remote[sender] = cue[0]
+                emitted += 1
+                peer_frames.append((sender, _resident_packet(area, epoch, [emitted, *cue[1:]])))
+                sources.add(sender)
+            if local_frames:
+                transport.send_weapon_shots(local_frames, lambda guest: host.authenticated_guest(guest) is not None)
+            for sender in sources:
+                transport.send_weapon_shots([frame for source, frame in peer_frames if source == sender],
+                                            lambda guest: guest != sender and host.authenticated_guest(guest) is not None)
+            if peer_frames:
+                await playback.sync(bridge, host.control, game, [frame for _, frame in peer_frames], epoch,
+                                    resident_session=epoch)
+    finally:
+        transport.set_weapon_shot_handler(None)
+
+
+async def relay_resident_guest(client):
+    async for _ in network_ticks():
+        if client.stopping:
+            return
+        area, cues = _resident_capture(client.bridge)
+        visit = client.stock_interaction_scope()
+        if visit and visit[2] == area:
+            for cue in cues:
+                if valid_resident_cue(cue):
+                    client.transport.send_weapon_shot(_resident_packet(area, visit[1], cue))
+
+
 class Playback:
     def __init__(self):
         self.scope = None
         self.last_played = 0
 
-    async def sync(self, bridge, control, game, packets, epoch):
+    async def sync(self, bridge, control, game, packets, epoch, *, resident_session=None):
         if not valid_id(epoch) or not packets:
             return game
         if epoch != self.scope:
@@ -283,21 +384,43 @@ class Playback:
                 continue
             if type(decoded) is list and len(decoded) == 3 and decoded[:2] == scope:
                 cue = decoded[2]
-                if (valid_cycle(cue) or valid_melee(cue) or valid_npc_melee(cue) or valid_impact(cue)
+                playable = (valid_resident_cue(cue) if resident_session is not None else
+                            (valid_cycle(cue) or valid_melee(cue) or valid_npc_melee(cue) or valid_impact(cue)
                         or valid_use(cue) or valid_dry_fire(cue) or valid_bolt_flight(cue)
-                        or valid_bullet_decal(cue) or valid_door_motion(cue, scope[0]) or valid_shot(cue)) and cue[0] > self.last_played:
+                        or valid_bullet_decal(cue) or valid_door_motion(cue, scope[0]) or valid_shot(cue)))
+                if playable and cue[0] > self.last_played:
                     selected[cue[0]] = cue[1:]
         if not selected:
             return game
         arguments = []
-        for serial, (path, *parameters) in sorted(selected.items())[-LIMIT:]:
+        limit = _RESIDENT_LIMIT if resident_session is not None else LIMIT
+        for serial, (path, *parameters) in sorted(selected.items())[-limit:]:
             values = (map(str, parameters) if path in ("melee", "npc-melee", "npc-impact", "melee-impact",
                                                        "bullet-decal", "cycle", "consume", "door-motion")
                       else (f"{value:.2f}" for value in parameters))
             arguments.append("|".join((str(serial), path, *values)))
         try:
-            result = await bridge.command("native-weapon-play-shots", game["map"], epoch, *arguments,
-                                          timeout=1.5, update_status=False)
+            if resident_session is not None:
+                pawn = game.get("pawns", {}).get("local", {}).get("name")
+                save = game.get("save_scope")
+                if not pawn or "@" in pawn or not valid_id(save) or not valid_id(resident_session):
+                    return game
+                identity = "@".join((resident_session, save, pawn))
+                for attempt in range(3):
+                    try:
+                        result = await bridge.command(RESIDENT_PLAY, game["map"], epoch, identity, *arguments,
+                                                      timeout=.15, update_status=False, skip_if_busy=True)
+                        break
+                    except LocalCommandDeferred:
+                        if attempt < 2:
+                            await asyncio.sleep(.015)
+                else:
+                    return game
+                if not spatial_cue_matches(game, result):
+                    return game
+            else:
+                result = await bridge.command("native-weapon-play-shots", game["map"], epoch, *arguments,
+                                              timeout=1.5, update_status=False)
         except (OSError, RuntimeError, TimeoutError) as error:
             control.event("native_weapon_shots_unavailable", reason=str(error))
             return game
@@ -344,7 +467,9 @@ class Playback:
                 control.event("native_avatar_melee_played", serial=int(hit[1]), player_id=source[1], clip=hit[2])
                 continue
             match = re.fullmatch(r"([0-9]{1,15}):([01]):([01]):([01]):([01])", receipt)
-            if match and (serial := int(match[1])) in selected and stock_shot_class(selected[serial][0]):
+            if (match and (serial := int(match[1])) in selected
+                    and (item_class_name(selected[serial][0], 160) if resident_session is not None
+                         else stock_shot_class(selected[serial][0]))):
                 control.event("native_weapon_shot_played", serial=serial, weapon=selected[serial][0],
                               muzzle_flash=match[2] == "1", audio_component=match[3] == "1", stock_sound=match[4] == "1",
                               recoil=match[5] == "1")

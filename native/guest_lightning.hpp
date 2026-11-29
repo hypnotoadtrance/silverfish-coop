@@ -6,7 +6,16 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UWorld; }
+namespace RC::Unreal { class AActor; class UWorld; }
+
+namespace silverfish::native_weapon_cues
+{
+    enum Effect : unsigned { particles = 1, audio = 2, sound = 4 };
+
+    unsigned play(RC::Unreal::AActor* pawn, std::string_view weapon,
+        const std::array<double, 3>& point, const std::array<double, 3>& rotation,
+        double scale, double volume, double pitch_shift);
+}
 
 namespace silverfish::native_guest_lightning
 {

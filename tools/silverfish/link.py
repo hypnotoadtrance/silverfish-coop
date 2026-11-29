@@ -1040,6 +1040,9 @@ class _HostProtocol(_LinkProtocol):
             if event.data.startswith(_FOOTSTEP_HEADER):
                 self.host._receive_footstep(self, event.data[_FRAGMENT_HEADER.size:])
                 return
+            if event.data.startswith(_WEAPON_SHOT_HEADER):
+                self.host._receive_weapon_shot(self, event.data[_FRAGMENT_HEADER.size:])
+                return
             packet = self._game_payload(event)
             if packet is not None:
                 self.host._to_game(self, packet)
@@ -1152,6 +1155,7 @@ class HostLink:
         self._drop_pose_handler: OnPropPose | None = None
         self._avatar_pose_handler: OnAvatarPose | None = None
         self._footstep_handler: Callable[[str, bytes], None] | None = None
+        self._weapon_shot_handler: Callable[[str, bytes], None] | None = None
         self._enroll = enroll
         self._guest_routes: dict[str, _GameRoute] = {}
         self._protocols: dict[str, _HostProtocol] = {}
@@ -1533,6 +1537,14 @@ class HostLink:
 
     def send_weapon_shots(self, cues: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
         self._send_presentation(_WEAPON_SHOT_HEADER, cues, allowed)
+
+    def set_weapon_shot_handler(self, handler: Callable[[str, bytes], None] | None) -> None:
+        self._weapon_shot_handler = handler
+
+    def _receive_weapon_shot(self, protocol: _HostProtocol, data: bytes) -> None:
+        handler = self._weapon_shot_handler
+        if handler is not None and (guest_id := self._pose_source(protocol, data)) is not None:
+            handler(guest_id, data)
 
     def send_loot_motion(self, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
         for guest_id, protocol in self._protocols.items():
@@ -2056,6 +2068,9 @@ class ClientLink:
 
     def send_footstep(self, data: bytes) -> bool:
         return isinstance(data, bytes) and 0 < len(data) <= _FOOTSTEP_MAX_SIZE and self._send_pose(_FOOTSTEP_HEADER, data)
+
+    def send_weapon_shot(self, data: bytes) -> bool:
+        return self._send_pose(_WEAPON_SHOT_HEADER, data)
 
     def take_footsteps(self) -> list[bytes]:
         now = asyncio.get_running_loop().time()
