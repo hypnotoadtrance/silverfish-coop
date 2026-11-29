@@ -1,4 +1,4 @@
-// Included after the private stock board and melee fixtures.
+// Included after the private stock merchant and melee fixtures.
 #include "guest_melee.hpp"
 #include "weather_reflection.hpp"
 
@@ -145,23 +145,73 @@ namespace
             object_field(pawn, STR("HeldObject")))
             return "stock_host_prop_fixture_stock_grab_unavailable";
         HostPropWitness trial{world, pawn, actor, handle, pawn->K2_GetActorLocation(), pawn->K2_GetActorRotation(), *original, {}};
+        std::string attempts;
         std::size_t next = 0;
-        for (int attempt = 0; attempt < 4; ++attempt)
+        for (int attempt = 0; attempt < 8; ++attempt)
         {
-            const auto approach = stock_board_approach(seat, request, actor, *center, "stock-host-prop-approach", &next);
-            if (!approach.starts_with("stock-host-prop-approach\t")) break;
+            if (!stock_merchant_approach(seat, pawn, actor, *center, attempt > 0, next))
+            {
+                attempts += " no_floor";
+                break;
+            }
             const auto eye = zone_fixture_vector(camera, host_prop_location);
-            if (!eye) break;
+            if (!eye)
+            {
+                attempts += " no_eye";
+                break;
+            }
             const double x = (*center)[0] - (*eye)[0], y = (*center)[1] - (*eye)[1], z = (*center)[2] - (*eye)[2];
             const double horizontal = std::hypot(x, y);
-            if (horizontal < 40. || std::hypot(horizontal, z) > 210.) continue;
-            constexpr double degrees = 180. / std::numbers::pi;
-            const FixtureVector aim{std::atan2(z, horizontal) * degrees, std::atan2(y, x) * degrees, 0.};
-            if (!melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{aim, {}},
-                trial.camera_pose)) break;
-            if (!stock_melee_focus(pawn, actor))
+            const double reach = std::hypot(horizontal, z);
+            if (horizontal < 40. || reach > 210.)
             {
-                (void)melee_fixture::restore_stock_camera_pose(camera, trial.camera_pose);
+                attempts += std::format(" reach={:.1f}", reach);
+                continue;
+            }
+            constexpr double degrees = 180. / std::numbers::pi;
+            const double yaw = std::atan2(y, x) * degrees;
+            auto facing = trial.facing;
+            facing.SetPitch(0.);
+            facing.SetYaw(yaw);
+            facing.SetRoll(0.);
+            if (!pawn->K2_SetActorRotation(facing, false))
+            {
+                attempts += " pawn_yaw";
+                continue;
+            }
+            bool focused = false;
+            FixtureVector aim{};
+            for (const double height : {15., 0.})
+            {
+                // The mesh pivot can sit flush with the table. Try the visible housing first.
+                const auto actual_eye = zone_fixture_vector(camera, host_prop_location);
+                if (!actual_eye) break;
+                const double dx = (*center)[0] - (*actual_eye)[0], dy = (*center)[1] - (*actual_eye)[1];
+                const double dz = (*center)[2] + height - (*actual_eye)[2];
+                aim = {std::atan2(dz, std::hypot(dx, dy)) * degrees, std::atan2(dy, dx) * degrees, 0.};
+                // The previously verified stock fixture aligns both rotation sources before LookTrace.
+                if (!stock_melee_control(controller, aim) ||
+                    !melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{aim, {}},
+                        trial.camera_pose))
+                {
+                    attempts += " view";
+                    break;
+                }
+                if (stock_melee_focus(pawn, actor))
+                {
+                    focused = true;
+                    break;
+                }
+                auto* hit = object_field(pawn, STR("ActorBeingLookedAt"));
+                const auto name = live(hit) ? RC::to_utf8_string(hit->GetFName().ToString()) : std::string{"none"};
+                attempts += std::format(" {:.0f}/{:.0f}={}", reach, height, name.substr(0, 36));
+                if (!melee_fixture::restore_stock_camera_pose(camera, trial.camera_pose))
+                    return "stock_host_prop_fixture_failed_focus_view_restore";
+            }
+            if (!focused)
+            {
+                if (!stock_melee_control(controller, trial.control) || !pawn->K2_SetActorRotation(trial.facing, false))
+                    return "stock_host_prop_fixture_failed_focus_facing_restore";
                 continue;
             }
             if (!stock_host_prop_grab(pawn, false) || object_field(pawn, STR("HeldObject")) != actor ||
@@ -191,6 +241,6 @@ namespace
         }
         if (pawn->K2_TeleportTo(trial.location, trial.facing))
             melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
-        return "stock_host_prop_fixture_exact_focus_unavailable";
+        return "stock_host_prop_fixture_exact_focus_unavailable" + attempts;
     }
 }
