@@ -15,7 +15,7 @@ SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
 OTHER = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_9"
 CLASS = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
 GUID, TEXT = "A" * 32, "(Ammo=7)"
-ITEM = {"status": "claimed", "guid": GUID, "text": TEXT}
+ITEM = {"status": "claimed", "guid": GUID, "mode": 0, "text": TEXT}
 
 
 def pawn(index):
@@ -30,12 +30,13 @@ class ProtocolTests(unittest.TestCase):
     def test_compact_host_and_guest_receipts_require_ticket_verb_and_exact_merge_math(self):
         request = ("1", pickup.ACTION, SAVE, OBSERVATORY, OWNER, pawn(1), OPERATION, SOURCE, CLASS)
         header = f"{pickup.REPLY}\t1\t1\t{pickup.ACTION}\t"
-        row = f"item\t{GUID}\t{TEXT}\n"
+        row = f"item\t{GUID}\t0\t{TEXT}\n"
         self.assertEqual(pickup.parse_reply(header + "claimed\t-\n" + row, request), ITEM)
         merge = ("merged\t-\n" + row + "merge\t4\t3\t7\n")
         self.assertEqual(pickup.parse_reply(header + merge, request)["merge"], {"amount": 4, "before": 3, "after": 7})
         for invalid in (header + merge[:-2] + "8\n", header.replace("\t1\t1\t", "\t1\t2\t") + merge,
-                        header + "claimed\t-\n" + row + row, header + "merged\t-\n" + row):
+                        header + "claimed\t-\n" + row + row, header + "merged\t-\n" + row,
+                        header + "claimed\t-\n" + row.replace("\t0\t", "\t1\t")):
             with self.subTest(invalid=invalid), self.assertRaises(pickup.PickupReplyError):
                 pickup.parse_reply(invalid, request)
         with self.assertRaisesRegex(pickup.PickupRefused, "source_unavailable"):
@@ -99,6 +100,20 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.command.assert_awaited_once()
         self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
         self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_persistent_pickup_marks_host_dirty_and_retires_source_on_revisit(self):
+        self.bridge.command.return_value = {**ITEM, "mode": 2}
+        outcome = await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
+        self.assertEqual(outcome[native_loose_pickup.PROOF]["mode"], 2)
+        self.assertTrue(self.host.pending_host_save)
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.checkpoint_native.assert_not_awaited()
+
+        self.host.zone_epoch = NEXT_EPOCH
+        self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS})
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, pickup.target(NEXT_EPOCH, SOURCE, CLASS), OTHER_OP)
+        self.bridge.command.assert_awaited_once()
 
     async def test_lost_native_reply_reconciles_exact_operation_before_unblocking_competing_claim(self):
         async def dispatch(*_args, **_kwargs):

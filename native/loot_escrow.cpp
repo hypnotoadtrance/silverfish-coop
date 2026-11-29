@@ -1306,10 +1306,10 @@ namespace silverfish::loot_escrow
     }
 
     ClaimResult claim_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn,
-        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, RetirePlacedSource retire)
+        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source)
     {
         if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(pawn) || !live(save) ||
-            !live(canonical) || !live(actor) || !retire)
+            !live(canonical) || !live(actor) || !source.apply || !source.settled || !source.restore)
             return {false, "native_placed_pickup_owner_unavailable"};
         const Unreal::FWeakObjectPtr saved_world{world}, saved_pawn{pawn}, saved_save{save},
             saved_canonical{canonical}, saved_actor{actor};
@@ -1399,21 +1399,52 @@ namespace silverfish::loot_escrow
             receipt.inventory->guid != receipt.inventory_guid)
             return {false, "native_placed_pickup_export_unverified"};
 
+        bool refresh_attempted = false;
         const auto rollback = [&]() -> ClaimResult {
-            if (saved_save.Get() == save && backpack->Identical(proposed.get(), target))
-                backpack->CopyCompleteValue(target, before.get());
-            return saved_save.Get() == save && backpack->Identical(before.get(), target)
+            bool inventory_restored = false;
+            bool source_restored = false;
+            try
+            {
+                if (saved_save.Get() == save && backpack->Identical(proposed.get(), target))
+                    backpack->CopyCompleteValue(target, before.get());
+                inventory_restored = saved_save.Get() == save && backpack->Identical(before.get(), target);
+            }
+            catch (const std::exception&) {}
+            try { source_restored = source.restore(); }
+            catch (const std::exception&) {}
+            if (refresh_attempted && inventory_restored)
+            {
+                try
+                {
+                    if (current_owner(owner) && canonical_game_instance(owner) == instance)
+                    {
+                        instance->ProcessEvent(refresh, nullptr);
+                        inventory_restored = current_owner(owner) && backpack->Identical(before.get(), target);
+                    }
+                    else inventory_restored = false;
+                }
+                catch (const std::exception&) { inventory_restored = false; }
+            }
+            return inventory_restored && source_restored
                 ? ClaimResult{false, "native_placed_pickup_not_committed"}
                 : ClaimResult{false, "mutation_unverified_native_placed_pickup"};
         };
-        backpack->CopyCompleteValue(target, proposed.get());
-        if (!backpack->Identical(proposed.get(), target) || !current_owner(owner) || saved_actor.Get() != actor ||
-            !retire(world, actor)) return rollback();
-        if (refresh && current_owner(owner) && canonical_game_instance(owner) == instance)
-            instance->ProcessEvent(refresh, nullptr);
-        if (!current_owner(owner) || !backpack->Identical(proposed.get(), target))
-            return {false, "mutation_unverified_native_placed_pickup"};
-        return receipt;
+        try
+        {
+            backpack->CopyCompleteValue(target, proposed.get());
+            if (backpack->Identical(proposed.get(), target) && current_owner(owner) && saved_actor.Get() == actor &&
+                source.apply() && current_owner(owner) && (!refresh || canonical_game_instance(owner) == instance))
+            {
+                if (refresh)
+                {
+                    refresh_attempted = true;
+                    instance->ProcessEvent(refresh, nullptr);
+                }
+                if (current_owner(owner) && backpack->Identical(proposed.get(), target) && source.settled()) return receipt;
+            }
+        }
+        catch (const std::exception&) {}
+        return rollback();
     }
 
     template <typename Receive>

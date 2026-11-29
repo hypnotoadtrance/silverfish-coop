@@ -9,6 +9,7 @@
 #include "mindcore.hpp"
 #include "stock_cash.hpp"
 #include "quest_rewards.hpp"
+#include "resident_wallet.hpp"
 #include "stock_wallet.hpp"
 #include "zone_exit.hpp"
 
@@ -1216,6 +1217,14 @@ namespace
         });
     }
 
+    int resident_respawn_mode(U::UObject* item)
+    {
+        auto* mode = loose_respawn_mode(item);
+        return mode ? mode->GetPropertyValueInContainer(item) : -1;
+    }
+
+    bool authored_scripted_path(std::basic_string_view<U::TCHAR> path);
+
     bool resident_placement(U::UWorld* world, U::UObject* item)
     {
         auto* base = find<U::UClass>(base_class);
@@ -1224,15 +1233,15 @@ namespace
             !boolean(item, STR("bNetLoadOnClient"), true) || !source_box(item) ||
             item->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
             static_cast<U::AActor*>(item)->GetWorld() != world ||
-            authored_path(item->GetPathName()) || generic_payload_fault(item, false) ||
+            authored_scripted_path(item->GetPathName()) || generic_payload_fault(item, false) ||
             silverfish::stock_cash::is_family(item->GetClassPrivate())) return false;
-        auto* mode = loose_respawn_mode(item);
+        const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if (!mode || mode->GetPropertyValueInContainer(item) != 0 || !type ||
+        if ((mode != 0 && mode != 2) || !type ||
             (quest && !quest->GetPropertyValueInContainer(item).IsNone())) return false;
         const auto category = type->GetPropertyValueInContainer(item);
-        // Stock categories 2–5 can take the auto-equip branch. This path
+        // Stock categories 2 to 5 can take the auto-equip branch. This path
         // handles the stock categories that always enter the backpack.
         return category <= 1 || (category >= 6 && category <= 11);
     }
@@ -1432,6 +1441,14 @@ namespace
             STR("/Game/Classes/Maps/Maps_SafeZones/Shop_ScavBar_P.Shop_ScavBar_P:PersistentLevel.Dialogue_Controler_BP_C_1"),
             STR("/Game/Classes/ScriptingActors/Dialogue_Controler_BP.Dialogue_Controler_BP_C"), true},
     };
+
+    bool authored_scripted_path(std::basic_string_view<U::TCHAR> path)
+    {
+        return std::ranges::any_of(profiles, [path](const Profile& profile) {
+            return path == profile.actor && (profile.dead_drop || !profile.quest_id.empty() ||
+                std::ranges::find(pickup_listeners, profile.source, &PickupListener::source) != pickup_listeners.end());
+        });
+    }
 
     struct PickupBroadcast
     {
@@ -3452,7 +3469,7 @@ namespace
         return result(lua, cleared, cleared ? "cleared" : "mutation_unverified_dead_drop_projection_reset");
     }
 
-    std::string cash_flag(U::UObject* actor, U::UObject* world)
+    std::string stock_actor_save_flag(U::UObject* actor, U::UObject* world)
     {
         auto* library = find<U::UObject>(code_library);
         auto* function = find<U::UFunction>(stock_actor_id);
@@ -3477,6 +3494,14 @@ namespace
         return RC::to_utf8_string(expected);
     }
 
+    U::UFunction* stock_resolve_save_mode()
+    {
+        auto* mark = find<U::UFunction>(resolve_save_mode);
+        return mark && mark->GetOuterPrivate() == find<U::UClass>(base_class) && mark->GetNumParms() == 0 &&
+            mark->GetParmsSize() == 0 && !mark->GetReturnProperty() &&
+            !mark->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ? mark : nullptr;
+    }
+
     int claim_cash(const Lua& lua)
     {
         if (!ready() || lua.get_stack_size() != 3 || !lua.is_integer(1) || !lua.is_integer(2))
@@ -3492,14 +3517,13 @@ namespace
         auto* actor = scope->actor.Get();
         auto* instance = object(scope->world.Get(), STR("OwningGameInstance"));
         auto* canonical = object(instance, STR("SaveSlot_Ref"));
-        auto* mark = find<U::UFunction>(resolve_save_mode);
+        auto* mark = stock_resolve_save_mode();
         silverfish::stock_wallet::Wallet wallet;
         const auto amount = loose_cash_value(actor);
         const bool streamed = scope->profile->source.contains('|');
-        const auto flag = streamed ? std::string{"-"} : cash_flag(actor, scope->world.Get());
-        if (!amount || flag.empty() || !wallet.bind(instance) || object(pawn, STR("As Game Instance FP")) != instance ||
-            !mark || mark->GetOuterPrivate() != find<U::UClass>(base_class) || mark->GetNumParms() != 0 ||
-            mark->GetParmsSize() != 0 || mark->GetReturnProperty() || mark->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+        const auto flag = streamed ? std::string{"-"} : stock_actor_save_flag(actor, scope->world.Get());
+        if (!amount || flag.empty() || !wallet.bind(instance) ||
+            object(pawn, STR("As Game Instance FP")) != instance || !mark)
             return result(lua, false, "authored_cash_stock_schema_unqualified");
         const auto key = RC::to_wstring(flag);
         const auto before = wallet.amount(instance);
@@ -3701,15 +3725,89 @@ namespace silverfish::native_authored_pickup
     }
 
     loot_escrow::ClaimResult claim_resident(U::UWorld* world, U::UObject* pawn, U::UObject* save,
-        U::UObject* canonical, std::string_view source, std::string_view class_path)
+        U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode)
     {
+        respawn_mode = -1;
         const auto binding = lookup_resident(world, source, class_path);
         if (!binding || !exact(pawn, pawn_path) || static_cast<U::AActor*>(pawn)->GetWorld() != world ||
             role(binding->actor) != 3)
             return {false, "native_placed_pickup_source_unavailable"};
-        if (!resident_visible(binding->actor) && preview_for(world, binding->actor) == resident_previews.end())
+
+        auto* actor = binding->actor;
+        const auto mode = resident_respawn_mode(actor);
+        const auto preview = preview_for(world, actor);
+        const bool previewed = preview != resident_previews.end();
+        if (!(previewed ? resident_retired(actor) : resident_visible(actor)))
             return {false, "native_placed_pickup_already_claimed"};
-        return loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, binding->actor, retire_resident_actor);
+
+        auto* instance = object(world, STR("OwningGameInstance"));
+        if (!exact(instance, instance_path) || !exact(canonical, save_path) ||
+            object(instance, STR("SaveSlot_Ref")) != canonical)
+            return {false, "native_placed_pickup_owner_unavailable"};
+        const U::FWeakObjectPtr saved_world{world}, saved_actor{actor}, saved_instance{instance},
+            saved_canonical{canonical};
+        const auto same_save = [&] {
+            return saved_world.Get() == world && saved_instance.Get() == instance &&
+                saved_canonical.Get() == canonical && object(world, STR("OwningGameInstance")) == instance &&
+                object(instance, STR("SaveSlot_Ref")) == canonical;
+        };
+
+        resident_wallet::detail::Flags flags;
+        U::UFunction* mark{};
+        U::FName key;
+        if (mode == 2)
+        {
+            mark = stock_resolve_save_mode();
+            const auto name = stock_actor_save_flag(actor, world);
+            if (!mark || name.empty() || saved_actor.Get() != actor || !same_save() || !flags.bind(canonical))
+                return {false, "native_placed_pickup_save_flag_schema"};
+            key = U::FName{RC::to_wstring(name).c_str()};
+            if (key.IsNone()) return {false, "native_placed_pickup_save_flag_schema"};
+            if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
+        }
+
+        bool attempted_flag = false;
+        bool attempted_hide = false;
+        ResidentPreview hidden;
+        const loot_escrow::PlacedSourceChange change{
+            .apply = [&] {
+                if (!same_save() || saved_actor.Get() != actor || resident_respawn_mode(actor) != mode ||
+                    !(previewed ? resident_retired(actor) : resident_visible(actor))) return false;
+                if (mark)
+                {
+                    if (flags.read(key)) return false;
+                    // The stock mode-2 helper changes only SaveSlot_Ref.Flags in memory.
+                    attempted_flag = true;
+                    actor->ProcessEvent(mark, nullptr);
+                    if (!same_save() || flags.read(key) != 1 || saved_actor.Get() != actor) return false;
+                }
+                if (previewed) return true;
+                attempted_hide = true;
+                return hide_resident_actor(world, actor, hidden);
+            },
+            .settled = [&] {
+                return same_save() && saved_actor.Get() == actor && resident_respawn_mode(actor) == mode &&
+                    resident_retired(actor) && (!mark || flags.read(key) == 1);
+            },
+            .restore = [&] {
+                bool flag_restored = !attempted_flag;
+                if (attempted_flag && same_save())
+                {
+                    const auto observed = flags.read(key);
+                    flag_restored = !observed || (observed == 1 && flags.write(key, std::nullopt));
+                }
+                const bool view_restored = !attempted_hide || (saved_actor.Get() == actor &&
+                    ((resident_visible(actor) && !hidden.visibility.restore_simulation) || restore_resident_visibility(hidden)));
+                return flag_restored && view_restored;
+            },
+        };
+        auto receipt = loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, actor, change);
+        if (receipt.accepted)
+        {
+            respawn_mode = mode;
+            if (previewed) preview->reset();
+        }
+        return receipt;
     }
 
     bool preview_resident(U::UWorld* world, std::string_view source, std::string_view class_path)

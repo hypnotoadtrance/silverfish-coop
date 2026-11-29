@@ -172,9 +172,8 @@ async def prove_host_placed_pickup(shared, fixture, engine, host, identity, char
             return claims[0] if claims else None
 
         receipt = await wait_for(settlement, f"the single native placed pickup {method} receipt", timeout=15)
-        assert (receipt["map"], receipt["class_path"], receipt["owner"], receipt["mode"]) == (
-            OBSERVATORY, class_path, character, 0,
-        ), receipt
+        assert (receipt["map"], receipt["class_path"], receipt["owner"]) == (OBSERVATORY, class_path, character), receipt
+        assert receipt["mode"] in (0, 2), receipt
         fields = host.party[native_loose_pickup.STATE][source]
         assert all(fields[key] == receipt[key] for key in ("actor", "class_path", "map", "epoch", "owner", "mode", "guid")), (
             fields, receipt,

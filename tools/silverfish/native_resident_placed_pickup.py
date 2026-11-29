@@ -116,10 +116,10 @@ def parse_reply(raw, request):
     if action != ACTION or len(rows) != (3 if status == "merged" else 2):
         raise PickupReplyError("Incomplete native placed pickup outcome")
     item = rows[1]
-    if len(item) != 3 or item[0] != "item" or not valid_guid(item[1]):
+    if len(item) != 4 or item[0] != "item" or not valid_guid(item[1]) or item[2] not in ("0", "2"):
         raise PickupReplyError("Invalid native placed pickup row")
-    _item(item[1], request[8], item[2])
-    result = {"status": status, "guid": item[1], "text": item[2]}
+    _item(item[1], request[8], item[3])
+    result = {"status": status, "guid": item[1], "mode": int(item[2]), "text": item[3]}
     if status == "merged":
         result["merge"] = _merge(rows[2])
     return result
@@ -178,7 +178,8 @@ class HostClaims:
         if self._publication and self._publication[0] == visit and self._publication[1] is ledger:
             return self._publication[2]
         items = {source: row["class_path"] for source, row in ledger.items()
-                 if (row["map"], row["epoch"], row["mode"]) == (area, epoch, 0)
+                 if row["map"] == area
+                 and (row["mode"] == 0 and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident"))
                  and _source(source, row["class_path"]) == area}
         frame = {"session": session, "epoch": epoch, "map": area, "items": items}
         self._publication = visit, ledger, frame
@@ -267,7 +268,7 @@ class HostClaims:
 
         owner = claim.owner
         record = {"actor": claim.source, "class_path": claim.class_path, "map": area, "epoch": epoch,
-                  "owner": owner, "mode": 0, "guid": row["guid"]}
+                  "owner": owner, "mode": row["mode"], "guid": row["guid"], "resident": True}
         proof = record.copy()
         if row["status"] == "merged":
             # The game reply uses the existing stack's GUID. Legacy ledger merge
@@ -282,9 +283,9 @@ class HostClaims:
         result = native_inventory_grant.with_pickup_row(
             host, {native_inventory_grant.PICKUP: {"guid": row["guid"], "text": row["text"]}},
             result, owner, area, row["guid"])
-        if owner == "host":
+        if owner == "host" or row["mode"] == 2:
             host.pending_host_save = True
-        else:
+        if owner != "host":
             host.queue_guest_save(owner, claim.pawn, game=claim.game)
         host.party = candidate
         self._replays[claim.key] = claim.owner_source, result
@@ -299,7 +300,8 @@ class HostClaims:
 
     @staticmethod
     def _read_receipt(row, class_path):
-        if not isinstance(row, dict) or row.get("status") not in ("claimed", "merged") or not valid_guid(row.get("guid")):
+        if (not isinstance(row, dict) or row.get("status") not in ("claimed", "merged")
+                or not valid_guid(row.get("guid")) or type(row.get("mode")) is not int or row["mode"] not in (0, 2)):
             raise PickupReplyError("Invalid native placed pickup receipt")
         _item(row["guid"], class_path, row.get("text"))
         merged = row.get("merge")

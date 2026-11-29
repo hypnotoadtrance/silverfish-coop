@@ -178,8 +178,12 @@ async def _wipe_screen(fixture, *, selected="-", enabled=True):
     try:
         async with asyncio.timeout(12):
             while True:
-                raw = await _action(fixture, 106, "local")
-                if raw == ["stock_party_wipe_waiting_screen"]:
+                try:
+                    answer = await fixture.action(106, "local")
+                except AssertionError as error:
+                    raise AssertionError(f"{error}. Last fixture reply {raw!r}.") from error
+                raw = answer.decode("utf-8").split("\t")
+                if raw in (["stock_party_wipe_waiting_screen"], ["zone_fixture_pause_lease_unavailable"]):
                     await asyncio.sleep(.1)
                     continue
                 assert len(raw) == 6 and raw[0] == "stock-party-wipe-screen", raw
@@ -189,7 +193,9 @@ async def _wipe_screen(fixture, *, selected="-", enabled=True):
                     return {"widget": widget, "selected": choice, "enabled": enabled}
                 await asyncio.sleep(.1)
     except TimeoutError as error:
-        raise AssertionError(f"The stock chooser did not settle to {selected=}, {enabled=}: {raw!r}") from error
+        raise AssertionError(
+            f"The stock chooser did not settle to {selected=}, {enabled=}. Last fixture reply {raw!r}."
+        ) from error
 
 
 async def _wipe_state(fixture, pawn):
@@ -398,6 +404,26 @@ async def prove_guest_wipe_travel(shared, fixture, client, identity):
     _write(shared, "a-stock-wipe-travel-seeded", identity, before=before)
 
     await _read(shared, "b-stock-wipe-travel-host-screen", identity, timeout=18)
+    guest_wipe = client.resident_wipe
+
+    def mounted():
+        offer = guest_wipe.frame(client)
+        if offer is None or not guest_wipe.shown or guest_wipe.key != offer[0]:
+            return None
+        session, visit, area, pawn, scope, wipe = guest_wipe.key
+        if (session, visit, area, pawn, scope) == (
+                identity["session"], identity["visit"], CROSSROADS, identity["pawn"], identity["scope"]):
+            return wipe
+        return None
+
+    try:
+        offered_wipe = await wait_for(mounted, "the guest worker's scoped stock chooser receipt", timeout=3)
+    except AssertionError as error:
+        raise AssertionError(
+            f"{error}. Captured={guest_wipe.captured}, shown={guest_wipe.shown}, "
+            f"scope={guest_wipe.key!r}, last native refusal={guest_wipe.last_error!r}"
+        ) from error
+    _write(shared, "a-stock-wipe-travel-guest-projected", identity, wipe=offered_wipe)
     initial = await _wipe_screen(fixture)
     assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
 
@@ -405,7 +431,8 @@ async def prove_guest_wipe_travel(shared, fixture, client, identity):
         frame = client.gameplay.get(native_resident_wipe.FRAME, {})
         if ((frame.get("session"), frame.get("epoch"), frame.get("map")) ==
                 (identity["session"], identity["visit"], CROSSROADS)
-                and frame.get("confirmed") == [] and frame.get("limit") is None and frame.get("awaiting") == 1):
+                and frame.get("id") == offered_wipe and frame.get("confirmed") == []
+                and frame.get("limit") is None and frame.get("awaiting") == 1):
             return frame
         return None
 

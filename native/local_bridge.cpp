@@ -5748,11 +5748,13 @@ namespace
         RC::Unreal::FWeakObjectPtr world, stock;
         std::string scope, owner, pawn, operation, source, class_path;
         escrow::ClaimResult result;
+        int respawn_mode{};
     };
 
     thread_local std::deque<PlacedPickupReceipt> placed_pickup_receipts;
 
-    escrow::ClaimResult settle_placed_pickup(RC::Unreal::UWorld* world, std::span<const std::string_view> fields)
+    escrow::ClaimResult settle_placed_pickup(RC::Unreal::UWorld* world, std::span<const std::string_view> fields,
+                                            int& respawn_mode)
     {
         namespace host = silverfish::native_host_resume;
         namespace guests = silverfish::native_host_guest_save;
@@ -5772,7 +5774,11 @@ namespace
                 return receipt.owner == owner && receipt.operation == operation;
             }); prior != placed_pickup_receipts.end())
         {
-            if (prior->source == source && prior->class_path == class_path && prior->pawn == pawn) return prior->result;
+            if (prior->source == source && prior->class_path == class_path && prior->pawn == pawn)
+            {
+                respawn_mode = prior->respawn_mode;
+                return prior->result;
+            }
             return {false, "native_placed_pickup_operation_conflict"};
         }
         auto* claimant = local.actor;
@@ -5795,7 +5801,7 @@ namespace
         auto& receipt = placed_pickup_receipts.emplace_back(PlacedPickupReceipt{world, local.save,
             std::string{scope}, std::string{owner}, std::string{pawn}, std::string{operation},
             std::string{source}, std::string{class_path}, {}});
-        auto claimed = placed_pickup::claim_resident(world, claimant, save, local.save, source, class_path);
+        auto claimed = placed_pickup::claim_resident(world, claimant, save, local.save, source, class_path, respawn_mode);
         if (!claimed.accepted && !claimed.status.starts_with("mutation_unverified_"))
         {
             placed_pickup_receipts.pop_back();
@@ -5803,6 +5809,7 @@ namespace
             return claimed;
         }
         receipt.result = std::move(claimed);
+        receipt.respawn_mode = respawn_mode;
         return receipt.result;
     }
 
@@ -5849,10 +5856,11 @@ namespace
         std::string output;
         std::string_view error, status = "error";
         escrow::ClaimResult result{};
+        int respawn_mode{};
         if (!world) error = "native_placed_pickup_scope_changed";
         else if (claiming)
         {
-            result = settle_placed_pickup(world, fields);
+            result = settle_placed_pickup(world, fields, respawn_mode);
             if (result.accepted && result.inventory)
                 status = result.amount ? "merged" : "claimed";
             else error = result.status;
@@ -5862,7 +5870,7 @@ namespace
             status, status == "error" ? error : "-"});
         if (claiming && status != "error")
         {
-            append_loot_columns(output, {"item", result.inventory->guid, result.inventory->text});
+            append_loot_columns(output, {"item", result.inventory->guid, std::to_string(respawn_mode), result.inventory->text});
             if (status == "merged")
                 append_loot_columns(output, {"merge", std::to_string(result.amount), std::to_string(result.before),
                     std::to_string(result.after)});
