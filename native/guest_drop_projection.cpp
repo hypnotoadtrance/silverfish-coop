@@ -522,6 +522,26 @@ namespace
         enqueue_pickup(lease);
     }
 
+    void intercept_projection_call(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* args,
+                                   U::FFrame* frame)
+    {
+        if (!ready() || !active_projection_slots || !receiver || !function || call.OriginalFunctionCallPrevented()) return;
+        static const U::FName convert{STR("ItemActorToStruct")};
+        static const U::FName add{STR("AddItemToInventory")};
+        const auto name = function->GetFName();
+        if (name != convert && name != add)
+        {
+            // A projection may inherit or override any Blueprint function from the stock item family.
+            if (function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
+            static const U::FName item_base{STR("Item_Master_BP_C")};
+            auto* owner = U::Cast<U::UClass>(function->GetOuterPrivate());
+            while (owner && owner->GetFName() != item_base) owner = owner->GetSuperClass();
+            if (!owner) return;
+        }
+        for (auto& entry : std::span{projections}.first(active_projection_slots))
+            intercept(entry, call, receiver, function, args, frame);
+    }
+
     bool object_parameter(U::UFunction* call, const U::TCHAR* name, int offset, U::UClass* type, bool result = false)
     {
         auto* property = parameter<U::FObjectProperty>(call, name, offset, 8, result);
@@ -1700,15 +1720,11 @@ namespace silverfish::native_guest_drop_projection
         constexpr auto owner = STR("SilverfishCoopNative");
         callbacks[0] = Hooks::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* actor, U::UFunction* function, void* args) {
-                if (!ready()) return;
-                for (auto& entry : std::span{projections}.first(active_projection_slots))
-                    intercept(entry, call, actor, function, args, nullptr);
+                intercept_projection_call(call, actor, function, args, nullptr);
             }, {false, false, owner, STR("Guard one native guest drop projection")});
         callbacks[1] = Hooks::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* actor, U::FFrame& frame, void*) {
-                if (!ready()) return;
-                for (auto& entry : std::span{projections}.first(active_projection_slots))
-                    intercept(entry, call, actor, frame.Node(), frame.Locals(), &frame);
+                intercept_projection_call(call, actor, frame.Node(), frame.Locals(), &frame);
             }, {false, false, owner, STR("Guard Blueprint interaction with one native guest drop projection")});
         callbacks[2] = Hooks::RegisterEngineTickPreCallback(
             [](Iteration&, U::UEngine*, float, bool) { tick(); },
