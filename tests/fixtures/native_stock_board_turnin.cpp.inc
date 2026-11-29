@@ -1,6 +1,7 @@
 // Included after the stock board fixture in the isolated stock zone translation unit.
 #include "host_guest_save.hpp"
 #include "save_scope.hpp"
+#include "stock_wallet.hpp"
 
 namespace
 {
@@ -106,14 +107,14 @@ namespace
         return std::format("stock-board-objective-ready\t{}\t1\t2\t{}\t1", quest.id, quest.cash);
     }
 
-    std::optional<int> stock_board_turnin_xp(U::UObject* save)
+    std::optional<int> stock_board_turnin_flag(U::UObject* save, const U::TCHAR* name)
     {
         if (!exact(save, turnin_save_type)) return {};
         TurninMap flags;
         auto* value = flags.bind<U::FIntProperty>(save, STR("Flags"));
-        const U::FName xp{STR("Player_Xp"), U::FNAME_Find};
-        if (!value || value->GetSize() != sizeof(std::int32_t) || xp.IsNone()) return {};
-        const auto* entries = flags.row(xp);
+        const U::FName key{name, U::FNAME_Find};
+        if (!value || value->GetSize() != sizeof(std::int32_t) || key.IsNone()) return {};
+        const auto* entries = flags.row(key);
         const auto balance = entries ? value->GetPropertyValue(entries) : 0;
         return balance >= 0 ? std::optional{balance} : std::nullopt;
     }
@@ -134,9 +135,11 @@ namespace
         auto* detached = silverfish::native_host_guest_save::find_live(*observed.roster, canonical,
             silverfish::native_save_scope::selected_id(), character, pawn);
         if (detached == canonical) return "stock_board_turnin_exact_guest_required";
-        const auto host = stock_board_turnin_xp(canonical), guest = stock_board_turnin_xp(detached);
-        if (!host || !guest) return "stock_board_turnin_xp_schema_unavailable";
-        return std::format("stock-board-xp\t{}\t{}", *host, *guest);
+        const auto host = stock_board_turnin_flag(canonical, STR("Player_Xp"));
+        const auto guest = stock_board_turnin_flag(detached, STR("Player_Xp"));
+        const auto wallet = stock_board_turnin_flag(canonical, STR("Player_Cash"));
+        if (!host || !guest || !wallet) return "stock_board_turnin_balances_unavailable";
+        return std::format("stock-board-balances\t{}\t{}\t{}", *host, *guest, *wallet);
     }
 
     std::string stock_board_turnin_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -148,6 +151,25 @@ namespace
             object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "stock_board_turnin_fixture_scope_unavailable";
         if (request.action == 72 && role == Role::host) return stock_board_turnin_xp_read(seat, canonical, request.pawn);
+        if (request.action == 74 && role == Role::client)
+        {
+            const auto cash = stock_board_turnin_flag(canonical, STR("Player_Cash"));
+            const auto debt = stock_board_turnin_flag(canonical, STR("Player_Debt"));
+            if (!cash || !debt) return "stock_board_turnin_guest_wallet_unavailable";
+            if (request.pawn.empty()) return std::format("stock-board-guest-wallet\t{}\t{}", *cash, *debt);
+            const bool credit = request.pawn == "credit";
+            if ((!credit && request.pawn != "debit") || *cash < 7 || *cash > std::numeric_limits<int>::max() - 7)
+                return "stock_board_turnin_guest_wallet_edit_unavailable";
+            silverfish::stock_wallet::Wallet wallet;
+            auto* instance = seat.instance.Get();
+            if (!wallet.bind(instance) || wallet.amount(instance) != *cash)
+                return "stock_board_turnin_guest_wallet_unavailable";
+            wallet.change(instance, 7, !credit);
+            const auto after = stock_board_turnin_flag(canonical, STR("Player_Cash"));
+            if (!after || *after != *cash + (credit ? 7 : -7))
+                return "stock_board_turnin_guest_wallet_edit_unverified";
+            return std::format("stock-board-guest-wallet-edit\t{}\t{}", *cash, *after);
+        }
         const auto quest = std::ranges::find(turnin_quests, request.pawn, &TurninQuest::id);
         if (quest == turnin_quests.end()) return "stock_board_turnin_fixture_quest_unavailable";
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);

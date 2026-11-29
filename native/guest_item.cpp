@@ -1658,25 +1658,12 @@ namespace
     {
         if (!Unreal::IsInGameThreadRaw()) return 0;
         if (lua.get_stack_size() == 0)
+            silverfish::native_guest_item::clear_stock_npc_contact_references();
+        else if (lua.is_string())
         {
-            contact_references.clear();
-            return 0;
+            const auto path = RC::to_generic_string(lua.get_string());
+            silverfish::native_guest_item::bind_stock_npc_contact_reference(find<Unreal::UObject>(path.c_str()));
         }
-        if (!lua.is_string()) return 0;
-        const auto path = RC::to_generic_string(lua.get_string());
-        auto* candidate = find<Unreal::UObject>(path.c_str());
-        if (!live(candidate) || candidate->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.TargetPoint")))
-            return 0;
-        auto* marker = static_cast<Unreal::AActor*>(candidate);
-        auto* target = object(marker, STR("Owner"));
-        if (!available_projectile_target(target, marker->GetWorld()) || !silverfish::campaign_npc::is_spawned_stock_npc(target))
-            return 0;
-        const auto point = actor_aim_vector(marker, STR("/Script/Engine.Actor:K2_GetActorLocation"));
-        if (!point) return 0;
-        const auto height = (*point)[2] - 262144; // replicated_actor_reference.lua
-        const auto id = std::round(height);
-        if (id >= 1 && id <= 65535 && std::abs(height - id) < .25)
-            contact_references.insert_or_assign(target, ContactReference{Unreal::FWeakObjectPtr(marker), static_cast<unsigned>(id)});
         return 0;
     }
 
@@ -6823,6 +6810,28 @@ std::string silverfish::native_guest_item::local_equipped_identity(Unreal::UObje
     if (inventory.row_class(row) != receiver->GetClassPrivate()) return {};
     const auto guid = inventory.identity(row);
     return guid != Guid{} ? std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]) : std::string{};
+}
+
+bool silverfish::native_guest_item::bind_stock_npc_contact_reference(Unreal::UObject* candidate)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(candidate) ||
+        candidate->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.TargetPoint"))) return false;
+    auto* marker = static_cast<Unreal::AActor*>(candidate);
+    auto* target = object(marker, STR("Owner"));
+    if (!available_projectile_target(target, marker->GetWorld()) || !campaign_npc::is_spawned_stock_npc(target))
+        return false;
+    const auto point = actor_aim_vector(marker, STR("/Script/Engine.Actor:K2_GetActorLocation"));
+    if (!point) return false;
+    const auto height = (*point)[2] - 262144; // Base height of the stock NPC reference markers.
+    const auto id = std::round(height);
+    if (!(id >= 1 && id <= 65535 && std::abs(height - id) < .25)) return false;
+    contact_references.insert_or_assign(target, ContactReference{Unreal::FWeakObjectPtr(marker), static_cast<unsigned>(id)});
+    return true;
+}
+
+void silverfish::native_guest_item::clear_stock_npc_contact_references()
+{
+    if (Unreal::IsInGameThreadRaw()) contact_references.clear();
 }
 
 Unreal::UObject* silverfish::native_guest_item::shared_npc_target(std::string_view identity, Unreal::UWorld* world)

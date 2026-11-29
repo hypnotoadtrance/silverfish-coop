@@ -74,9 +74,11 @@ class StockZoneFixture:
                 return self.pause_exit.active_token()
             return None
 
-        token = await wait_for(offered, f"the current {self.role} fixture scene", timeout=12)
-        serial = self.submit(token.encode("ascii"), action, pawn.encode("ascii"))
-        assert serial, (action, pawn)
+        def submit():
+            token = offered()
+            return self.submit(token.encode("ascii"), action, pawn.encode("ascii")) if token else None
+
+        serial = await wait_for(submit, f"the {self.role} fixture to accept action {action}", timeout=12)
         buffer = ctypes.create_string_buffer(16_384)
 
         def read():
@@ -1089,6 +1091,14 @@ async def prove_guest_board(shared, fixture, client, identity):
     done = await message(shared / "b-stock-board-completed.json",
                          lambda row: quick_slot_match(identity, row) and row.get("quest") == quest, timeout=14)
     journal = await verify_guest_quest_row(client, quest, done["journal_row"])
+    async with asyncio.timeout(8):
+        while True:
+            raw_wallet = (await fixture.action(74)).decode("utf-8")
+            tag, cash, debt = raw_wallet.split("\t")
+            assert tag == "stock-board-guest-wallet", raw_wallet
+            if int(cash) == done["wallet"][1] and int(debt) == client.gameplay.get("shared_debt"):
+                break
+            await asyncio.sleep(.1)
 
     def completed():
         return next((event for event in worker_events(client.control)[start:]
@@ -1100,8 +1110,18 @@ async def prove_guest_board(shared, fixture, client, identity):
     replay = await client.gameplay_action("native-quest-turnin", ack["operation_id"], target)
     assert (replay.get("quest_id"), replay.get("step")) == (quest, native_board_contract.COMPLETE), replay
     evidence["completion"] = {"selection": turned_in, "journal_row": journal,
-                              "guest_xp": done["guest_xp"], "replay": True}
-    runtime.write_json(shared / "a-stock-board-proof.json", evidence)
+                              "guest_xp": done["guest_xp"], "guest_wallet": int(cash), "guest_debt": int(debt), "replay": True}
+    runtime.write_json(shared / "a-stock-board-replayed.json", evidence)
+    await message(shared / "b-stock-board-replay-verified.json", lambda row: quick_slot_match(identity, row), timeout=10)
+    for operation, delta in (("credit", 7), ("debit", -7)):
+        expected = done["wallet"][1] + (7 if delta < 0 else 0)
+        edited = (await fixture.action(74, operation)).decode("utf-8")
+        assert edited == f"stock-board-guest-wallet-edit\t{expected}\t{expected + delta}", edited
+        await message(shared / f"b-stock-board-wallet-{operation}.json", lambda row: quick_slot_match(identity, row), timeout=10)
+        await wait_for(lambda: client.gameplay.get("shared_wallet") == expected + delta,
+                       f"the shared balance after the stock guest {operation}", timeout=8)
+    assert client.last_game.get("native_wallet") == done["wallet"][1], client.last_game.get("native_wallet")
+    runtime.write_json(shared / "a-stock-board-proof.json", {**evidence, "guest_wallet_reported": True})
 
 
 async def prove_host_board(shared, fixture, host, identity, character, pawn, checkpoint, engine):
@@ -1131,15 +1151,13 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
     runtime.write_json(shared / "b-stock-board-accepted.json", receipt)
     await message(shared / "a-stock-board-selection.json", lambda row: quick_slot_match(identity, row), timeout=14)
 
-    async def stock_xp():
+    async def stock_balances():
         receipt = (await fixture.action(72, f"{pawn}|{character}")).decode("utf-8")
         tag, *values = receipt.split("\t")
-        assert tag == "stock-board-xp" and len(values) == 2, receipt
+        assert tag == "stock-board-balances" and len(values) == 3, receipt
         return tuple(map(int, values))
 
-    xp_before = await stock_xp()
-    wallet_before = host.last_game.get("native_wallet")
-    assert type(wallet_before) is int, wallet_before
+    host_before, guest_before, wallet_before = await stock_balances()
     start = len(worker_events(host.control))
     objective = (await fixture.action(70, quest)).decode("utf-8")
     tag, identifier, before, expected, raw_cash, raw_xp = objective.split("\t")
@@ -1159,26 +1177,35 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
                      and row.get("character_id") == character), None)
 
     award = await wait_for(guest_reward, "the exact detached guest stock XP receipt", timeout=8)
-    xp_after = await stock_xp()
-    assert xp_after == tuple(value + xp for value in xp_before), (xp_before, xp_after, award)
-    assert (award["before"], award["after"]) == (xp_before[1], xp_after[1]), award
+    balances_after = await stock_balances()
+    host_after, guest_after, wallet_after = balances_after
+    assert balances_after == (host_before + xp, guest_before + xp, wallet_before + cash), (balances_after, award)
+    assert (award["before"], award["after"]) == (guest_before, guest_after), award
     assert baseline == checkpoint(engine)["revision"], "The co-op quest checkpoint changed outside a save boundary"
     runtime.write_json(shared / "b-stock-board-completed.json", {
         **identity, "verified": True, "quest": quest, "journal_row": f"{quest}|{complete}|{final}",
-        "checkpoint_unchanged": True, "cash": cash, "xp": xp, "guest_xp": [xp_before[1], xp_after[1]],
-        "host_xp": [xp_before[0], xp_after[0]], "wallet": [wallet_before, settled["wallet"]],
+        "checkpoint_unchanged": True, "cash": cash, "xp": xp, "guest_xp": [guest_before, guest_after],
+        "host_xp": [host_before, host_after], "wallet": [wallet_before, wallet_after],
     })
-    await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
-    assert await stock_xp() == xp_after, "The stock XP changed on a duplicate turn-in"
+    await message(shared / "a-stock-board-replayed.json", lambda row: quick_slot_match(identity, row), timeout=14)
+    assert await stock_balances() == balances_after, "Stock balances changed on a duplicate turn-in"
     assert host.party["economy"]["wallet"] == settled["wallet"], "The shared wallet changed on a duplicate turn-in"
     assert sum(row.get("event") == "native_board_contract_applied" and row.get("quest_id") == quest
                and row.get("step") == native_board_contract.COMPLETE
                for row in worker_events(host.control)[start:]) == 1
+    runtime.write_json(shared / "b-stock-board-replay-verified.json", identity)
+    for operation, expected in (("credit", wallet_after + 7), ("debit", wallet_after)):
+        await wait_for(lambda: host.party["economy"]["wallet"] == expected,
+                       f"the host receiving the stock guest {operation}", timeout=10)
+        assert await stock_balances() == (host_after, guest_after, expected)
+        assert baseline == checkpoint(engine)["revision"]
+        runtime.write_json(shared / f"b-stock-board-wallet-{operation}.json", identity)
+    await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
 
 
 async def prove_guest_simmi(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
-    await message(shared, "b-stock-simmi-ready.json", match, timeout=12)
+    await message(shared / "b-stock-simmi-ready.json", match, timeout=12)
     interaction = b""
     try:
         async with asyncio.timeout(8):
@@ -1200,7 +1227,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         assert "stock-simmi-jobs-pressed" in responses, responses
         selected = (await fixture.action(69)).decode("utf-8")
         assert selected.startswith(f"stock-board-accept-pressed\t{SIMMI_QUEST}\t{opened}\t"), selected
-        settled = await message(shared, "b-stock-simmi-accepted.json", match, timeout=12)
+        settled = await message(shared / "b-stock-simmi-accepted.json", match, timeout=12)
         entry = await verify_guest_quest_row(client, SIMMI_QUEST, settled["journal_row"])
         runtime.write_json(shared / "a-stock-simmi-proof.json", {
             **identity, "verified": True, "board": board, "responses": responses, "selection": selected, "journal_row": entry,
@@ -1237,7 +1264,7 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     evidence = {**identity, "verified": True, "quest": SIMMI_QUEST, "board": SIMMI_BOARD,
                 "journal_row": f"{SIMMI_QUEST}|{step}|{final}", "checkpoint_unchanged": True}
     runtime.write_json(shared / "b-stock-simmi-accepted.json", evidence)
-    await message(shared, "a-stock-simmi-proof.json", match, timeout=14)
+    await message(shared / "a-stock-simmi-proof.json", match, timeout=14)
 
 
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):

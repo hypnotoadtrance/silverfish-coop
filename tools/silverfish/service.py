@@ -2513,7 +2513,7 @@ class Host:
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
-            native_inventory.TAKE_AMMO,
+            native_inventory.TAKE_AMMO, native_wallet.REPORT,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if self.resident_native_host and action in ("native-quest-start", "native-quest-turnin"):

@@ -11,6 +11,9 @@ from . import party
 
 REPORT = "wallet-guest-report"
 SYNC = "wallet-guest-sync"
+RESIDENT_SYNC = "native-resident-wallet-project"
+RESIDENT_REPORT = "native-resident-wallet-report"
+RESIDENT_REPLY = "native-resident-wallet-reply"
 CHANGE = "wallet_guest_change"
 ACK = "wallet_guest_ack"
 DEBT = "shared_debt"
@@ -36,6 +39,26 @@ def parse_change(fields):
     return session, stream, *parse_sequence(sequence, total)
 
 
+def parse_resident_reply(raw, fields):
+    row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
+    command = fields[1]
+    scope = fields[2:8] if command == RESIDENT_SYNC else fields[2:7]
+    identity = (RESIDENT_REPLY, "1", fields[0], command, *scope)
+    expected = len(identity) + (2 if command == RESIDENT_SYNC else 5)
+    if len(row) != expected or tuple(row[:len(identity)]) != identity:
+        raise RuntimeError("The native wallet receipt did not identify its scope")
+    status, reason, *values = row[len(identity):]
+    if status != "accepted":
+        raise RuntimeError(reason or "The native wallet did not verify the update")
+    if command == RESIDENT_SYNC:
+        return None
+    sequence, total = parse_sequence(*values[:2])
+    balance = int(values[2])
+    if str(balance) != values[2] or not MIN_CASH <= balance <= MAX_CASH:
+        raise RuntimeError("The native wallet receipt did not identify the shared balance")
+    return sequence, total, balance
+
+
 async def settle(host, bridge, character, target, operation):
     try:
         session, stream, sequence, total = parse_change((REPORT, *target.split("@")))
@@ -49,18 +72,29 @@ async def settle(host, bridge, character, target, operation):
             or host.last_game.get("state") != "hosting"):
         raise party.RuleError("guest_wallet_unavailable")
 
-    snapshot = await bridge.command(REPORT, session, owner, stream, str(sequence), str(total), timeout=3)
-    message = snapshot.get("ack", {}).get("message")
-    counters = message.split(" ") if isinstance(message, str) else ()
-    if len(counters) != 2:
-        raise RuntimeError("The stock wallet receipt did not include its counters")
-    accepted, applied = parse_sequence(*counters)
-    balance = snapshot.get("native_wallet")
-    if ((snapshot.get("state"), snapshot.get("map")) != ("hosting", host.last_game.get("map"))
-            or type(balance) is not int or not MIN_CASH <= balance <= MAX_CASH
+    if getattr(host, "resident_native_host", False):
+        area = host.last_game.get("map")
+        member = host.native_recipients().get(character)
+        if not area or not member or not member.get("connected") or not member.get("pawn"):
+            raise party.RuleError("guest_wallet_unavailable")
+        accepted, applied, balance = await bridge.command(RESIDENT_REPORT, area, member["pawn"], character,
+                                                           session, stream, str(sequence), str(total), timeout=3)
+        if area != host.last_game.get("map") or session != host.control.generation:
+            raise RuntimeError("The native wallet report no longer belongs to the current host")
+    else:
+        snapshot = await bridge.command(REPORT, session, owner, stream, str(sequence), str(total), timeout=3)
+        message = snapshot.get("ack", {}).get("message")
+        counters = message.split(" ") if isinstance(message, str) else ()
+        if len(counters) != 2:
+            raise RuntimeError("The stock wallet receipt did not include its counters")
+        accepted, applied = parse_sequence(*counters)
+        balance = snapshot.get("native_wallet")
+        if (snapshot.get("state"), snapshot.get("map")) != ("hosting", host.last_game.get("map")):
+            raise RuntimeError("The stock wallet did not verify its guest report")
+        host.last_game, host.last_seen = snapshot, time.monotonic()
+    if (type(balance) is not int or not MIN_CASH <= balance <= MAX_CASH
             or accepted < sequence or accepted == sequence and applied != total):
         raise RuntimeError("The stock wallet did not verify its guest report")
-    host.last_game, host.last_seen = snapshot, time.monotonic()
     host.party["economy"].update(wallet=balance, native_wallet_active=True)
     receipt = [stream, accepted, applied]
     if host.guest_wallet_receipts.get(character) != receipt:
@@ -121,8 +155,16 @@ class GuestWallet:
         if projection != self.projection:
             amounts = (balance, sequence, total) if debt is None else (balance, sequence, total, debt)
             try:
-                await client.bridge.command(SYNC, session, self.stream, *map(str, amounts),
-                                            timeout=2, update_status=False)
+                game = client.last_game
+                if game.get("native_resident_guest_status") is True:
+                    save = game.get("save_scope")
+                    if not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save):
+                        return
+                    await client.bridge.command(RESIDENT_SYNC, *scope, save, self.stream, *map(str, amounts),
+                                                timeout=2, update_status=False)
+                else:
+                    await client.bridge.command(SYNC, session, self.stream, *map(str, amounts),
+                                                timeout=2, update_status=False)
             except (OSError, RuntimeError, ValueError) as error:
                 client.control.event("native_guest_wallet_projection_deferred", reason=str(error))
                 return

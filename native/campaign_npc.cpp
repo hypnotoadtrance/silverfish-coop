@@ -1,21 +1,26 @@
 #include "campaign_npc.hpp"
+#include "guest_item.hpp"
 #include "guest_sickness.hpp"
 #include "guest_regen.hpp"
+#include "session_observation.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <Helpers/String.hpp>
@@ -883,6 +888,314 @@ namespace
                 Replication{}.apply(std::array{actor});
             else if (active.seat == Seat::Inactive && Clock::now() < pending.expires)
                 pending_dynamic_npcs.push_back(pending);
+        }
+    }
+
+    constexpr auto identity_marker_class = STR("/Script/Engine.TargetPoint");
+    constexpr std::string_view identity_prefix = "5346434F4F504241525445520000";
+    constexpr double identity_height = 262144.0;
+    constexpr unsigned identity_id_limit = 65535;
+    constexpr std::size_t identity_capacity = 512;
+    constexpr auto identity_retry = std::chrono::milliseconds{200};
+    constexpr auto identity_lifetime = std::chrono::seconds{30};
+
+    struct IdentityCandidate
+    {
+        U::FWeakObjectPtr actor;
+        Clock::time_point due, expires;
+    };
+
+    struct IdentityBinding
+    {
+        U::FWeakObjectPtr npc, marker;
+        unsigned number{};
+    };
+
+    struct IdentityScope
+    {
+        U::FWeakObjectPtr world, driver, connection;
+        Seat seat{Seat::Inactive};
+        std::string visit;
+        std::size_t next_census{};
+        std::deque<IdentityCandidate> pending;
+        std::deque<U::FWeakObjectPtr> retired_markers;
+        std::unordered_map<U::UObject*, IdentityBinding> actors;
+        std::unordered_map<unsigned, U::UObject*> numbers;
+    } identities;
+
+    U::FWeakObjectPtr identity_serial_world;
+    unsigned identity_serial{};
+    std::array identity_hooks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
+
+    bool identity_marker(U::UObject* actor)
+    {
+        static const U::FName name{STR("TargetPoint")};
+        return live(actor) && !actor->HasAnyFlags(U::RF_WasLoaded) &&
+            actor->GetClassPrivate()->GetFName() == name && actor->GetClassPrivate()->GetPathName() == identity_marker_class;
+    }
+
+    bool identity_current(U::UWorld* world)
+    {
+        auto* driver = identities.driver.Get();
+        auto* connection = identities.connection.Get();
+        return live(world) && identities.world.Get() == world && live(driver) &&
+            object(world, STR("NetDriver")) == driver && object(driver, STR("World")) == world &&
+            field<U::FObjectProperty>(driver, STR("ServerConnection")) &&
+            object(driver, STR("ServerConnection")) == connection &&
+            (identities.seat == Seat::Host ? !connection : identities.seat == Seat::Client && server_connection(connection, driver));
+    }
+
+    bool exact_runtime_npc(U::UObject* npc, U::UWorld* world, Seat seat)
+    {
+        return silverfish::campaign_npc::is_spawned_stock_npc(npc) &&
+            byte_field(npc, STR("Role")) == (seat == Seat::Host ? 3 : 1) && in_level(npc, world, true);
+    }
+
+    void enqueue_identity(U::AActor* actor)
+    {
+        if (!U::IsInGameThreadRaw() || identities.seat == Seat::Inactive || !live(actor)) return;
+        const bool marker = identities.seat == Seat::Client && identity_marker(actor);
+        if (marker && byte_field(actor, STR("Role")) == 3) return;
+        if (!marker && (byte_field(actor, STR("Role")) != 3 || !silverfish::campaign_npc::is_spawned_stock_npc(actor)))
+            return;
+        auto* world = U::Cast<U::UWorld>(identities.world.Get());
+        if (!in_level(actor, world, !marker)) return;
+        const auto now = Clock::now();
+        const auto same = std::ranges::find_if(identities.pending,
+            [actor](const auto& entry) { return entry.actor.Get() == actor; });
+        if (same != identities.pending.end()) same->due = now;
+        else if (identities.pending.size() < identity_capacity)
+            identities.pending.push_back({actor, now, now + identity_lifetime});
+    }
+
+    unsigned marker_number(U::AActor* marker)
+    {
+        const auto offset = marker->K2_GetActorLocation().Z() - identity_height;
+        if (!std::isfinite(offset)) return 0;
+        const auto rounded = std::round(offset);
+        return rounded >= 1 && rounded <= identity_id_limit && std::abs(offset - rounded) < .25
+            ? static_cast<unsigned>(rounded) : 0;
+    }
+
+    bool binding_live(const IdentityBinding& binding, U::UWorld* world)
+    {
+        auto* marker = binding.marker.Get();
+        auto* npc = binding.npc.Get();
+        return live(marker) && in_level(marker, world) && object(marker, STR("Owner")) == npc &&
+            exact_runtime_npc(npc, world, identities.seat);
+    }
+
+    void forget_identity(U::UObject* owner, bool retire_marker)
+    {
+        const auto found = identities.actors.find(owner);
+        if (found == identities.actors.end()) return;
+        const auto& entry = found->second;
+        if (retire_marker && identities.seat == Seat::Host && entry.marker.Get() &&
+            identities.retired_markers.size() < identity_capacity)
+            identities.retired_markers.push_back(entry.marker);
+        identities.numbers.erase(entry.number);
+        identities.actors.erase(found);
+    }
+
+    void ending_identity(U::AActor* actor, U::EEndPlayReason reason)
+    {
+        if (!U::IsInGameThreadRaw() || identities.seat == Seat::Inactive || !actor) return;
+        if (identities.actors.contains(actor)) forget_identity(actor, reason == U::EEndPlayReason::Destroyed);
+        else if (identity_marker(actor))
+        {
+            auto* npc = object(actor, STR("Owner"));
+            const auto found = identities.actors.find(npc);
+            if (found != identities.actors.end() && found->second.marker.GetEvenIfUnreachable() == actor)
+                forget_identity(npc, false);
+        }
+    }
+
+    bool bind_identity(U::AActor* npc, U::AActor* marker, unsigned number, U::UWorld* world)
+    {
+        auto bound = identities.actors.find(npc);
+        if (bound != identities.actors.end())
+        {
+            if (binding_live(bound->second, world))
+                return bound->second.marker.Get() == marker && bound->second.number == number;
+            forget_identity(npc, true);
+        }
+        if (const auto previous = identities.numbers.find(number); previous != identities.numbers.end())
+        {
+            const auto binding = identities.actors.find(previous->second);
+            if (binding == identities.actors.end() || binding_live(binding->second, world)) return false;
+            forget_identity(previous->second, true);
+        }
+        if (identities.actors.size() >= identity_capacity ||
+            !silverfish::native_guest_item::bind_stock_npc_contact_reference(marker)) return false;
+        identities.actors.emplace(npc, IdentityBinding{npc, marker, number});
+        identities.numbers.emplace(number, npc);
+        return true;
+    }
+
+    U::AActor* spawn_identity_marker(U::AActor* npc, U::UWorld* world, unsigned number)
+    {
+        auto* target = find<U::UClass>(identity_marker_class);
+        auto* actor = find<U::UClass>(STR("/Script/Engine.Actor"));
+        auto* setter = find<U::UFunction>(STR("/Script/Engine.Actor:SetOwner"));
+        auto* owner = field<U::FObjectProperty>(setter, STR("NewOwner"));
+        auto* always = field<U::FBoolProperty>(target, STR("bAlwaysRelevant"));
+        auto* owner_relevancy = field<U::FBoolProperty>(target, STR("bNetUseOwnerRelevancy"));
+        auto* frequency = field<U::FFloatProperty>(target, STR("NetUpdateFrequency"));
+        if (!target || !actor || !target->IsChildOf(actor) || !setter || setter->GetOuterPrivate() != actor ||
+            !setter->HasAnyFunctionFlags(U::FUNC_Native) || setter->GetNumParms() != 1 ||
+            setter->GetParmsSize() != sizeof(void*) || setter->GetReturnProperty() || !owner ||
+            owner->GetOffset_Internal() != 0 || owner->GetPropertyClass().Get() != actor ||
+            !owner->HasAnyPropertyFlags(U::CPF_Parm) || owner->HasAnyPropertyFlags(U::CPF_OutParm) ||
+            !always || !owner_relevancy || !frequency) return nullptr;
+        const auto point = npc->K2_GetActorLocation();
+        if (!std::isfinite(point.X()) || !std::isfinite(point.Y())) return nullptr;
+        const U::FVector location{point.X(), point.Y(), identity_height + number};
+        const U::FRotator rotation{};
+        auto* marker = world->SpawnActor(target, &location, &rotation);
+        if (!live(marker)) return nullptr;
+        if (marker->GetClassPrivate() == target && byte_field(marker, STR("Role")) == 3 &&
+            in_level(marker, world) && marker_number(marker) == number)
+        {
+            U::UObject* source = npc;
+            marker->ProcessEvent(setter, &source);
+            always->SetPropertyValueInContainer(marker, false);
+            owner_relevancy->SetPropertyValueInContainer(marker, true);
+            frequency->SetPropertyValueInContainer(marker, 2.f);
+            if (object(marker, STR("Owner")) == npc)
+            {
+                // Replication can expose this number even if a later check fails.
+                identity_serial = number;
+                if (Replication{}.apply(std::array<U::UObject*, 1>{marker})) return marker;
+            }
+        }
+        marker->K2_DestroyActor();
+        return nullptr;
+    }
+
+    bool publish_identity(U::AActor* npc, U::UWorld* world)
+    {
+        if (!exact_runtime_npc(npc, world, Seat::Host) || !bool_field(npc, STR("Alive"), true)) return true;
+        if (const auto found = identities.actors.find(npc); found != identities.actors.end())
+        {
+            if (binding_live(found->second, world)) return true;
+            forget_identity(npc, true);
+        }
+        if (identity_serial == identity_id_limit || identities.actors.size() >= identity_capacity) return true;
+        if ((!bool_field(npc, STR("bReplicates"), true) || !bool_field(npc, STR("bReplicateMovement"), true) ||
+             byte_field(npc, STR("RemoteRole")) != 1) && !Replication{}.apply(std::array<U::UObject*, 1>{npc}))
+            return false;
+        const auto number = identity_serial + 1;
+        auto* marker = spawn_identity_marker(npc, world, number);
+        if (!marker) return false;
+        if (bind_identity(npc, marker, number, world)) return true;
+        marker->K2_DestroyActor();
+        return false;
+    }
+
+    bool receive_identity(U::AActor* marker, U::UWorld* world)
+    {
+        if (!identity_marker(marker) || !in_level(marker, world)) return true;
+        auto* npc = U::Cast<U::AActor>(object(marker, STR("Owner")));
+        const auto number = marker_number(marker);
+        if (!number && !silverfish::campaign_npc::is_spawned_stock_npc(npc)) return true;
+        if (byte_field(marker, STR("Role")) != 1 || !number || !exact_runtime_npc(npc, world, Seat::Client)) return false;
+        // The actor's initial state can trail the marker's owner reference.
+        if (!bool_field(npc, STR("Alive"), true)) return false;
+        return bind_identity(npc, marker, number, world);
+    }
+
+    void census_identities(U::UWorld* world)
+    {
+        constexpr std::array classes{npc_base, drone_base, turret_base, identity_marker_class};
+        const auto count = identities.seat == Seat::Host ? classes.size() - 1 : classes.size();
+        if (identities.next_census >= count) return;
+        const auto family = classes[identities.next_census++];
+        auto* type = find<U::UClass>(family);
+        if (!type) return;
+        std::vector<U::AActor*> actors;
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+        for (auto* candidate : actors)
+        {
+            if (identities.pending.size() >= identity_capacity) break;
+            enqueue_identity(candidate);
+        }
+    }
+
+    void destroy_identity_marker(U::AActor* marker, U::UWorld* world)
+    {
+        if (identity_marker(marker) && in_level(marker, world) && byte_field(marker, STR("Role")) == 3)
+            marker->K2_DestroyActor();
+    }
+
+    void work_identities(const Network& active)
+    {
+        const auto start = Clock::now(), deadline = start + std::chrono::milliseconds{1};
+        const auto cleanup = std::min(npc_work_per_tick, identities.retired_markers.size());
+        for (std::size_t index = 0; index < cleanup && (index == 0 || Clock::now() < deadline); ++index)
+        {
+            auto* marker = U::Cast<U::AActor>(identities.retired_markers.front().Get());
+            identities.retired_markers.pop_front();
+            destroy_identity_marker(marker, active.world);
+        }
+        if (active.seat == Seat::Client) finish_retiring_weapons(deadline);
+        const auto count = std::min(npc_work_per_tick, identities.pending.size());
+        for (std::size_t index = 0; index < count && (index == 0 || Clock::now() < deadline); ++index)
+        {
+            auto entry = identities.pending.front();
+            identities.pending.pop_front();
+            auto* actor = U::Cast<U::AActor>(entry.actor.Get());
+            if (!live(actor) || entry.expires <= start) continue;
+            if (entry.due <= start)
+            {
+                if (active.seat == Seat::Host)
+                {
+                    if (publish_identity(actor, active.world)) continue;
+                }
+                else if (identity_marker(actor))
+                {
+                    if (receive_identity(actor, active.world)) continue;
+                }
+                else
+                {
+                    if (dynamic_stock_npc(actor) && in_level(actor, active.world, true))
+                    {
+                        queue_retiring_weapon(actor, active);
+                        actor->K2_DestroyActor();
+                    }
+                    continue;
+                }
+                entry.due = start + identity_retry;
+            }
+            identities.pending.push_back(entry);
+        }
+        census_identities(active.world);
+    }
+
+    void install_resident_identity_hooks()
+    {
+        if (!env("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") && !env("SILVERFISH_COOP_NATIVE_HOST_STATUS") &&
+            !env("SILVERFISH_COOP_NATIVE_GUEST_STATUS")) return;
+        if (identity_hooks.front() != Hook::ERROR_ID) return;
+        constexpr auto owner = STR("SilverfishCoopNative");
+        identity_hooks[0] = Hook::RegisterBeginPlayPostCallback(
+            [](Iteration&, U::AActor* actor) { enqueue_identity(actor); },
+            {false, false, owner, STR("Queue scoped native NPC identities after stock BeginPlay")});
+        identity_hooks[1] = Hook::RegisterProcessEventPreCallback(
+            [](Iteration&, U::UObject* receiver, U::UFunction* function, void*) {
+                if (!U::IsInGameThreadRaw() || identities.seat != Seat::Client || !function || !receiver) return;
+                static const U::FName owner_notice{STR("OnRep_Owner")};
+                if (function->GetFName() == owner_notice && identity_marker(receiver) &&
+                    function->GetPathName() == STR("/Script/Engine.Actor:OnRep_Owner"))
+                    enqueue_identity(static_cast<U::AActor*>(receiver));
+            }, {false, false, owner, STR("Retry a native NPC identity when its owner reference arrives")});
+        identity_hooks[2] = Hook::RegisterEndPlayPreCallback(
+            [](Iteration&, U::AActor* actor, U::EEndPlayReason reason) { ending_identity(actor, reason); },
+            {false, false, owner, STR("Retire native NPC identities with their stock actors")});
+        if (std::ranges::find(identity_hooks, Hook::ERROR_ID) == identity_hooks.end()) return;
+        for (auto& hook : identity_hooks)
+        {
+            if (hook != Hook::ERROR_ID) Hook::UnregisterCallback(hook);
+            hook = Hook::ERROR_ID;
         }
     }
 
@@ -2797,10 +3110,99 @@ namespace
 
 namespace silverfish::campaign_npc
 {
+    void observe_resident_identities(const session_observation::Snapshot& snapshot, session_observation::Seat seat,
+        std::string_view visit)
+    {
+        if (!U::IsInGameThreadRaw() || identity_hooks.front() == Hook::ERROR_ID) return;
+        const auto expected = seat == session_observation::Seat::host ? Seat::Host : Seat::Client;
+        if (snapshot.pawns.empty() || snapshot.pawns.front().guest_slot != 0 ||
+            snapshot.pawns.front().controller != snapshot.controller)
+        {
+            clear_resident_identities(snapshot.world);
+            return;
+        }
+        if (identities.seat == expected && identities.visit == visit &&
+            identities.driver.Get() == snapshot.driver && identities.connection.Get() == snapshot.server_connection &&
+            identity_current(snapshot.world))
+        {
+            work_identities({snapshot.world, snapshot.driver, nullptr, expected});
+            return;
+        }
+        const auto active = network(snapshot.world, false, true);
+        auto* server = object(active.driver, STR("ServerConnection"));
+        if (active.seat != expected || active.driver != snapshot.driver || snapshot.server_connection != server ||
+            visit.size() != 32 || visit == "00000000000000000000000000000000" ||
+            !std::ranges::all_of(visit, [](const char digit) {
+                return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+            }))
+        {
+            clear_resident_identities(snapshot.world);
+            return;
+        }
+        clear_resident_identities();
+        if (expected == Seat::Host && identity_serial_world.Get() != active.world)
+        {
+            identity_serial_world = active.world;
+            identity_serial = 0;
+        }
+        identities.world = active.world;
+        identities.driver = active.driver;
+        identities.connection = server;
+        identities.seat = expected;
+        identities.visit = visit;
+        work_identities(active);
+    }
+
+    void clear_resident_identities(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || identities.seat == Seat::Inactive ||
+            (world && identities.world.Get() != world)) return;
+        auto* prior_world = U::Cast<U::UWorld>(identities.world.Get());
+        const bool remove_owned_markers = identities.seat == Seat::Host && identity_current(prior_world);
+        auto retired = std::move(identities);
+        identities = {};
+        silverfish::native_guest_item::clear_stock_npc_contact_references();
+        if (prior_world)
+            std::erase_if(retiring_weapons, [prior_world](const auto& row) { return row.world.Get() == prior_world; });
+        if (!remove_owned_markers) return;
+        for (const auto& [owner, entry] : retired.actors)
+            destroy_identity_marker(U::Cast<U::AActor>(entry.marker.Get()), prior_world);
+        for (const auto& marker : retired.retired_markers)
+            destroy_identity_marker(U::Cast<U::AActor>(marker.Get()), prior_world);
+    }
+
+    std::string resident_npc_key(U::UWorld* world, U::UObject* npc)
+    {
+        if (!U::IsInGameThreadRaw() || !identity_current(world)) return {};
+        const auto binding = identities.actors.find(npc);
+        if (binding == identities.actors.end() || !binding_live(binding->second, world) ||
+            !bool_field(npc, STR("Alive"), true)) return {};
+        return std::format("{}{:04X}", identity_prefix, binding->second.number);
+    }
+
+    U::AActor* resolve_resident_npc(U::UWorld* world, std::string_view key)
+    {
+        if (!U::IsInGameThreadRaw() || !identity_current(world) || !key.starts_with(identity_prefix) ||
+            key.size() != identity_prefix.size() + 4) return nullptr;
+        key.remove_prefix(identity_prefix.size());
+        unsigned number{};
+        const auto parsed = std::from_chars(key.data(), key.data() + key.size(), number, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size() || !number ||
+            !std::ranges::all_of(key, [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'); }))
+            return nullptr;
+        const auto owner = identities.numbers.find(number);
+        if (owner == identities.numbers.end()) return nullptr;
+        const auto binding = identities.actors.find(owner->second);
+        if (binding == identities.actors.end() || !binding_live(binding->second, world) ||
+            !bool_field(owner->second, STR("Alive"), true)) return nullptr;
+        return static_cast<U::AActor*>(owner->second);
+    }
+
     void install_hooks()
     {
-        if (!env("SILVERFISH_COOP_NATIVE_ZONE") || !env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC") ||
-            installed.load(std::memory_order_acquire)) return;
+        if (!env("SILVERFISH_COOP_NATIVE_ZONE")) return;
+        install_resident_identity_hooks();
+        if (!env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC") || installed.load(std::memory_order_acquire)) return;
         operate = env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC_REPLICATE");
         production_roster = env("SILVERFISH_COOP_NATIVE_CROSSROADS_ROSTER");
         publish_flayers = production_roster || env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC_FLAYER_PUBLISH");
@@ -2923,6 +3325,11 @@ namespace silverfish::campaign_npc
             if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);
             callback = Hook::ERROR_ID;
         }
+        for (auto& hook : identity_hooks)
+        {
+            if (hook != Hook::ERROR_ID) Hook::UnregisterCallback(hook);
+            hook = Hook::ERROR_ID;
+        }
     }
 
     void register_lua(Lua& lua)
@@ -2952,6 +3359,7 @@ namespace silverfish::campaign_npc
     {
         if (U::IsInGameThreadRaw())
         {
+            clear_resident_identities();
             scope = {};
             attempt = {};
             antfarm_load = {};

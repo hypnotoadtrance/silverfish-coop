@@ -152,6 +152,8 @@ namespace silverfish::native_guest_item
     std::string_view project_ordinary_reload(RC::Unreal::UWorld* world, const ReloadProjection& projection);
     RC::Unreal::UObject* active_loki_barrel(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     std::string shared_contact_identity(RC::Unreal::UObject* target);
+    bool bind_stock_npc_contact_reference(RC::Unreal::UObject* marker);
+    void clear_stock_npc_contact_references();
     RC::Unreal::UObject* shared_npc_target(std::string_view identity, RC::Unreal::UWorld* world);
     std::string local_equipped_identity(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
     ShotView capture_shot_view(RC::Unreal::UObject* pawn, RC::Unreal::UObject* held, RC::Unreal::UObject* barrel = nullptr);

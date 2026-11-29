@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <string_view>
+
 namespace RC::LuaMadeSimple
 {
     class Lua;
@@ -12,10 +15,20 @@ namespace RC::Unreal
     class UWorld;
 }
 
+namespace silverfish::session_observation
+{
+    enum class Seat;
+    struct Snapshot;
+}
+
 namespace silverfish::campaign_npc
 {
     bool is_spawned_stock_npc(RC::Unreal::UObject* actor);
     bool is_actor_in_visible_world(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
+    void observe_resident_identities(const session_observation::Snapshot&, session_observation::Seat, std::string_view visit);
+    void clear_resident_identities(RC::Unreal::UWorld* world = nullptr);
+    std::string resident_npc_key(RC::Unreal::UWorld*, RC::Unreal::UObject* npc);
+    RC::Unreal::AActor* resolve_resident_npc(RC::Unreal::UWorld*, std::string_view key);
     void install_hooks();
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);

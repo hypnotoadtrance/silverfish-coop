@@ -4727,6 +4727,8 @@ class Bridge:
                 return native_finite_shop.parse_resident_reply(raw, fields)
             if action == native_rewards.RESIDENT:
                 return native_rewards.parse_resident_reply(raw, fields)
+            if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):
+                return native_wallet.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:
                 return native_guest_consumable.parse_cooked_meal_reply(raw, fields)
             if action in (native_stock_quest_journal.CAPTURE, native_stock_quest_journal.PROJECT):
