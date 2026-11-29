@@ -9,7 +9,10 @@ import uuid
 
 from . import native_inventory
 from .content_paths import item_class_name
-from .native_finite_shop import CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, merchant_in_map, stock_merchant, valid_stock_revision
+from .native_finite_shop import (
+    CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, merchant_in_map, parse_purchased_row, stock_merchant,
+    valid_stock_revision,
+)
 from .native_gold import valid_guid
 
 
@@ -18,6 +21,8 @@ RENDER_STOCK = "native-shop-view-render-stock"
 REFRESH_STOCK = "native-shop-view-refresh-stock"
 UNAVAILABLE = "native-shop-view-unavailable"
 FINISH_UNLOAD = "native-shop-view-finish-unload"
+PROJECT_ITEM = "native-resident-shop-item-project"
+ITEM_REPLY = "native-resident-shop-item-reply"
 COMPACT_ACTIONS = (RENDER_STOCK, REFRESH_STOCK, UNAVAILABLE, FINISH_UNLOAD)
 REPLY = "native-shop-view-reply"
 CATALOG_BODY_MAX_BYTES = 90_000
@@ -80,6 +85,16 @@ def parse_request_row(row):
     _, sequence, area, pawn, actor, pending, rendered = row
     return dict(sequence=int(sequence), map=area, pawn=pawn, actor=actor,
                 pending_event=int(pending), render_event=int(rendered))
+
+
+def parse_item_reply(raw, fields):
+    row = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 2048 else []
+    identity = (ITEM_REPLY, "1", fields[0], *fields[2:9])
+    if len(row) != 12 or tuple(row[:10]) != identity:
+        raise RuntimeError("The stock merchant item receipt did not match the visit and item")
+    if row[10:] != ["accepted", "-"]:
+        raise RuntimeError(row[11] or "The native stock merchant item update failed")
+    return {"guid": fields[8]}
 
 
 def parse_resident_reply(raw, fields):
@@ -237,8 +252,8 @@ class ShopView:
                         raise
                     client.control.event("native_shop_view_trade_refused", operation_id=operation, reason=str(error))
                 else:
-                    if resident and not await client.guest_inventory_bootstrap.refresh(client):
-                        raise RuntimeError("The stock shop transfer could not refresh the private backpack")
+                    if resident:
+                        await self._project_transfer(client, scope, kind, guid, result)
                     client.control.event("native_shop_view_sold" if kind == "sell" else "native_shop_view_purchased",
                                          operation_id=operation, **result)
             await self._render(client, scope, operation, event)
@@ -270,11 +285,48 @@ class ShopView:
                 or kind == "buy" and (guid not in quotes or not slash and quotes[guid] != amount)):
             raise ValueError("The stock merchant selection did not match the displayed quote")
 
+    async def _project_transfer(self, client, scope, kind, selected_guid, result):
+        _, _, _, area, _, actor = scope
+        sale = kind == "sell"
+        report = result["native_finite_sale" if sale else "native_finite_purchase"]
+        offers = report["offers"]
+        if ((report["state"], report["map"], report["actor"]) != ("sold" if sale else "purchased", area, actor)
+                or len(offers) != 1):
+            raise ValueError("The stock merchant transfer receipt did not match the counter")
+        offer = offers[0]
+        guid, item_class = offer["guid"], offer["class_path"]
+        quantity, ammo = offer["quantity"], offer["ammo"]
+        if (report.get("offer_guid", guid) != selected_guid or not valid_guid(guid) or not item_class_name(item_class, 512)
+                or type(quantity) is not int or not 0 < quantity <= MAX_PRICE
+                or type(ammo) is not int or not -2**31 <= ammo <= MAX_PRICE):
+            raise ValueError("The stock merchant transfer receipt did not match the item")
+        tail = ()
+        if not sale:
+            row = report["inventory_row"]
+            item = parse_purchased_row(("", row["guid"], row["class_path"], row["text"]))
+            if (item["guid"], item["class_path"]) != (guid, item_class):
+                raise ValueError("The stock merchant purchase did not carry the exact typed item")
+            tail = (item["text"],)
+        await self._project_item(client, scope, "remove" if sale else "receive",
+                                 guid, item_class, quantity, str(ammo), *tail)
+
+    async def _project_item(self, client, scope, kind, guid, item_class, quantity, *details):
+        session, visit, _, area, pawn, _ = scope
+        expected = (session, visit, area, pawn)
+        private_save = client.last_game.get("save_scope")
+        if not private_save or client.stock_interaction_scope() != expected:
+            raise ValueError("The stock merchant item belongs to another visit")
+        await client.bridge.command(PROJECT_ITEM, session, visit, area, private_save, pawn,
+                                    kind, guid, item_class, str(quantity), *details, timeout=3)
+        if client.stock_interaction_scope() != expected:
+            raise ValueError("The stock merchant item belongs to another visit")
+
     async def _settle_unload(self, client, scope, operation, event, guid, rounds):
         session, visit, sequence, area, pawn, actor = scope
         expected_scope = (session, visit, area, pawn)
         target = f"{guid}|{rounds}"
         resident = client.last_game.get("native_resident_guest_status") is True
+        display_finished = False
         if resident:
             private_save = client.last_game.get("save_scope")
             if not private_save or client.stock_interaction_scope() != expected_scope:
@@ -286,6 +338,7 @@ class ShopView:
             target = f"{visit}@{target}|{local['new_guid']}|{local['weapon_class']}|{local['class_path']}"
             try:
                 await self._finish_unload(client, scope, event, local["new_guid"])
+                display_finished = True
             except (OSError, RuntimeError, ValueError) as error:
                 client.control.event("native_shop_view_unload_display_unverified", operation_id=operation, reason=str(error))
         try:
@@ -310,9 +363,15 @@ class ShopView:
         if client.stock_interaction_scope() != expected_scope:
             raise ValueError("The merchant Take Ammo action belongs to another visit")
         if resident:
-            if result is None and not await client.guest_inventory_bootstrap.refresh(client):
-                raise RuntimeError("The stock Take Ammo result could not reconcile the private backpack")
-            if result is not None:
+            if result is None:
+                await self._project_item(client, scope, "restore-ammo", guid, local["weapon_class"], rounds,
+                                         local["new_guid"], local["class_path"])
+                if not display_finished:
+                    raise RuntimeError("The stock shop needs to reopen after restoring the unloaded rounds")
+                self.stock_refresh_needed = True
+            else:
+                if not display_finished:
+                    await self._finish_unload(client, scope, event, ammo)
                 client.control.event("native_shop_view_unloaded", operation_id=operation, **result)
             return
         await client.guest_ui.refresh(client)

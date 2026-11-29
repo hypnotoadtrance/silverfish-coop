@@ -32,6 +32,8 @@ MERCHANTS = {
 ACTIONS = ("native-finite-shop-list", "native-finite-shop-buy", "native-finite-shop-sale-quote", "native-finite-shop-sell")
 COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity")
 REPLY = "native-finite-shop-reply"
+PURCHASED_ROW = "native-finite-shop-purchased-row"
+MAX_PURCHASED_ITEM_BYTES = 8192
 MAX_PRICE = (1 << 31) - 1
 STOCK_REVISION = "native_finite_shop_stock_revision"
 STOCK_SOURCES = frozenset({"shelf", "limited", "buyback"})
@@ -86,6 +88,16 @@ def parse_item(fields: list[str]) -> dict:
     return item
 
 
+def parse_purchased_row(fields: list[str]) -> dict:
+    _, guid, class_path, text = fields
+    if (not valid_guid(guid) or not item_class_name(class_path, 512)
+            or not isinstance(text, str) or not text.startswith("(") or not text.endswith(")")
+            or len(text.encode("utf-8")) > MAX_PURCHASED_ITEM_BYTES
+            or any(ord(character) < 32 or ord(character) == 127 for character in text)):
+        raise ValueError("Invalid native purchased inventory row")
+    return {"guid": guid, "class_path": class_path, "text": text}
+
+
 def parse_resident_reply(raw, fields):
     rows = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 96_000 else []
     if not rows or len(rows[0]) != 7 or rows[0][:4] != [REPLY, "1", fields[0], "hosting"]:
@@ -98,11 +110,14 @@ def parse_resident_reply(raw, fields):
     try:
         report = parse_summary(rows[1])
         revisions = {}
+        purchased = None
         if not 0 <= report["count"] <= 128 or not stock_merchant(area, report["actor"]):
             raise ValueError("Invalid merchant catalog identity")
         for row in rows[2:]:
             if row[0] == "native-finite-shop-item" and len(row) in (11, 12):
                 report["offers"].append(parse_item(row))
+            elif row[0] == PURCHASED_ROW and len(row) == 4 and purchased is None:
+                purchased = parse_purchased_row(row)
             elif row[0] == "native-finite-shop-stock-revision" and len(row) == 4:
                 rev = parse_stock_revision(row, phase, area, resident=True)
                 revisions[rev["actor"]] = rev["revision"]
@@ -110,6 +125,16 @@ def parse_resident_reply(raw, fields):
                 raise ValueError("Unexpected stock merchant row")
         if len(report["offers"]) != report["count"] or (report["map"], report["pawn"]) != (area, fields[2]):
             raise ValueError("Invalid merchant catalog scope")
+        buying = fields[1] in {"native-finite-shop-buy", "native-finite-shop-buy-quantity"}
+        if buying:
+            if report["state"] != "purchased" or purchased is None or len(report["offers"]) != 1:
+                raise ValueError("Missing native purchased inventory row")
+            offer = report["offers"][0]
+            if (purchased["guid"], purchased["class_path"]) != (offer["guid"], offer["class_path"]):
+                raise ValueError("The purchased inventory row did not match the verified transfer")
+            report["inventory_row"] = purchased
+        elif purchased is not None:
+            raise ValueError("Unexpected native purchased inventory row")
     except ValueError as error:
         raise RuntimeError("The native merchant receipt did not verify its stock rows") from error
     return {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
@@ -275,6 +300,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                 raise party.RuleError(str(error)) from error
             raise
         proof = matching_report(snapshot, area, pawn, "sold" if sale else "purchased", guest=guest, merchant=merchant)
+        if resident and not sale and (not snapshot.get(REPLY) or "inventory_row" not in proof):
+            raise RuntimeError("The resident purchase omitted the verified inventory row")
         reported = proof["offers"]
         reusable = offer["source"] == "shelf"
         finite_split = selected_quantity is not None and not reusable and quantity < offer["quantity"]

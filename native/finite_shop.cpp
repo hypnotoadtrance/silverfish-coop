@@ -130,6 +130,7 @@ namespace
     constexpr int max_items = 4096;
     constexpr int max_clients = 4;
     constexpr int max_money = std::numeric_limits<std::int32_t>::max();
+    constexpr std::size_t max_purchased_item_text = 8192;
 
     bool flag(const char* name)
     {
@@ -927,6 +928,32 @@ namespace
                            row.source, row.ammo, row.weight, row.never_drop, row.stackable, row.markup);
     }
 
+    std::string encode_purchased_row(const Context& context, const Layout& layout, const Offer& offer,
+                                     const void* transferred)
+    {
+        if (layout.identity(transferred) != offer.guid || layout.item_type(transferred) != offer.klass ||
+            layout.ammo->GetPropertyValueInContainer(transferred) != offer.ammo)
+            return {};
+        auto* property = Unreal::CastField<Unreal::FStructProperty>(layout.backpack->GetInner());
+        Unreal::FString exported;
+        property->ExportTextItem_Direct(exported, transferred, nullptr, context.guest, Unreal::PPF_Delimited);
+        if (exported.Len() < 2 || static_cast<std::size_t>(exported.Len()) > max_purchased_item_text) return {};
+        const std::wstring_view text{*exported, static_cast<std::size_t>(exported.Len())};
+        if (!text.starts_with(L'(') || !text.ends_with(L')')) return {};
+        const auto utf8 = RC::to_utf8_string(text);
+        if (utf8.size() > max_purchased_item_text || std::ranges::any_of(utf8, [](unsigned char byte) {
+                return byte < 32 || byte == 127;
+            })) return {};
+
+        // Check that the guest can import this row into its own stock Backpack schema before charging.
+        const auto decoded = copy(property, nullptr);
+        if (!decoded || property->ImportText_Direct(text.data(), decoded.get(), context.guest, Unreal::PPF_Delimited,
+                                                   nullptr) != text.data() + text.size() ||
+            !layout.ident(transferred, decoded.get())) return {};
+        return std::format("native-finite-shop-purchased-row\t{:08X}{:08X}{:08X}{:08X}\t{}\t{}\n",
+                           offer.guid[0], offer.guid[1], offer.guid[2], offer.guid[3], offer.path, utf8);
+    }
+
     Guid parse_guid(std::string_view text)
     {
         Guid result{};
@@ -947,12 +974,13 @@ namespace
         std::string_view state;
         std::string items;
         int wallet_before{-1}, wallet_after{-1}, cash_before{-1}, cash_after{-1};
+        std::string purchased_row;
     };
 
     Outcome outcome(bool accepted, std::string_view state, std::string items = {},
                     int wallet_before = -1, int wallet_after = -1, int cash_before = -1, int cash_after = -1)
     {
-        return {accepted, state, std::move(items), wallet_before, wallet_after, cash_before, cash_after};
+        return {accepted, state, std::move(items), wallet_before, wallet_after, cash_before, cash_after, {}};
     }
 
     int response(const Lua& lua, const Outcome& result)
@@ -1171,6 +1199,20 @@ namespace
             rows = encode(selected);
         }
 
+        std::string purchased_row;
+        if (context.ordinary_purchase)
+        {
+            try
+            {
+                purchased_row = encode_purchased_row(context, layout, selected, transferred.get());
+            }
+            catch (const std::exception&)
+            {
+                return outcome(false, "shop_purchase_row_unavailable");
+            }
+            if (purchased_row.empty()) return outcome(false, "shop_purchase_row_unavailable");
+        }
+
         const StockMutation mutation;
         try
         {
@@ -1202,6 +1244,7 @@ namespace
                 if (verified)
                 {
                     auto receipt = outcome(true, "purchased", std::move(rows), money, money - selected.price, cash, cash + selected.price);
+                    receipt.purchased_row = std::move(purchased_row);
                     mark_stock_changed(context.shop);
                     return receipt;
                 }
@@ -1758,6 +1801,7 @@ namespace silverfish::finite_shop
             rows.append("native-finite-shop-item\t").append(items.substr(0, newline + 1));
             items.remove_prefix(newline + 1);
         }
+        rows.append(result.purchased_row);
         return {true, "exact stock finite merchant verified", std::move(rows)};
     }
 

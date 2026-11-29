@@ -942,7 +942,7 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     assert client.shop_view is not None, "The host did not advertise the native stock merchant view"
     seed = await message(shared / "b-stock-merchant-staged.json", lambda row: quick_slot_match(identity, row), timeout=14)
     guid = seed["guid"]
-    assert await client.guest_inventory_bootstrap.refresh(client), "The seeded stock inventory did not arrive"
+    assert await fixture.action(64, guid) == f"stock-shop-local-seed\t{guid}".encode("ascii")
     retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_guest_input_not_ready",
              b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
     async with asyncio.timeout(8):
@@ -980,9 +980,22 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     sold = await merchant_guest_screen(fixture, client, guid)
     assert (sold["menu"], sold["rifles"], sold["reserve"], sold["cash"]) == (
         before["menu"], 0, before["reserve"] + 4, before["cash"] + price), sold
+    runtime.write_json(shared / "a-stock-merchant-sold.json", {**identity, "guid": guid, "price": price})
+    await message(shared / "b-stock-merchant-sold.json", lambda row: quick_slot_match(identity, row), timeout=10)
+
+    press = await fixture.action(65, guid)
+    assert press == f"stock-shop-buyback-pressed\t{guid}".encode("ascii"), press
+    purchase = await wait_for(lambda: outcome("native_shop_view_purchased"), "the same exact rifle buying back", timeout=12)
+    receipt = purchase["native_finite_purchase"]
+    paid = receipt["wallet_before"] - receipt["wallet_after"]
+    assert paid > 0 and receipt["inventory_row"]["guid"] == guid, receipt
+    replaced = await merchant_guest_screen(fixture, client, guid)
+    assert (replaced["menu"], replaced["rifles"], replaced["rounds"], replaced["reserve"], replaced["cash"]) == (
+        before["menu"], 1, 0, before["reserve"] + 4, sold["cash"] - paid), replaced
     assert await fixture.action(63) == b"stock-shop-closed"
     runtime.write_json(shared / "a-stock-merchant-proof.json", {
         **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied, "sold": sold, "price": price,
+        "bought_back": replaced, "paid": paid,
     })
 
 
@@ -1004,14 +1017,19 @@ async def prove_host_merchant(shared, fixture, host, identity, character, pawn, 
                for row in body.splitlines() if row.startswith(b"item\tbackpack\t")), unload
     runtime.write_json(shared / "b-stock-merchant-unloaded.json", {**identity, "guid": guid})
 
-    guest = await message(shared / "a-stock-merchant-proof.json", lambda row: quick_slot_match(identity, row), timeout=22)
+    sale = await message(shared / "a-stock-merchant-sold.json", lambda row: quick_slot_match(identity, row), timeout=22)
     sold = merchant_sample(await fixture.action(62, guid), host=True)
     assert (sold["rifles"], sold["reserve"], sold["buyback"], sold["buyback_rounds"], sold["cash"], sold["host_rifles"]) == (
-        0, before["reserve"] + 4, 1, 0, before["cash"] + guest["price"], 0), sold
+        0, before["reserve"] + 4, 1, 0, before["cash"] + sale["price"], 0), sold
+    runtime.write_json(shared / "b-stock-merchant-sold.json", {**identity, "guid": guid})
+    guest = await message(shared / "a-stock-merchant-proof.json", lambda row: quick_slot_match(identity, row), timeout=22)
+    replaced = merchant_sample(await fixture.action(62, guid), host=True)
+    assert (replaced["rifles"], replaced["rounds"], replaced["reserve"], replaced["buyback"], replaced["cash"],
+            replaced["host_rifles"]) == (1, 0, before["reserve"] + 4, 0, sold["cash"] - guest["paid"], 0), replaced
     assert checkpoint(engine)["revision"] == revision
     runtime.write_json(shared / "b-stock-merchant-proof.json", {
         **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied,
-        "sold": sold, "checkpoint_unchanged": True,
+        "sold": sold, "bought_back": replaced, "checkpoint_unchanged": True,
     })
 
 

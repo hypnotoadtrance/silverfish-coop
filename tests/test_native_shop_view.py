@@ -35,6 +35,35 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "could not verify the screen"):
             native_shop_view.parse_resident_reply(reply, (*fields[:3], "3", *fields[4:]))
 
+    async def test_resident_sale_removes_only_the_confirmed_backpack_row(self):
+        session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn, guid = "stock guest", "D" * 32
+        visit = (session, epoch, area, pawn)
+        scope = (session, epoch, 1, area, pawn, actor)
+        command = AsyncMock()
+        client = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
+                                 stock_interaction_scope=Mock(return_value=visit))
+        equipment = {"guid": guid, "class_path": BALL_AMMO, "quantity": 4, "ammo": 4}
+        proof = {"state": "sold", "map": area, "actor": actor, "offers": [equipment]}
+        view = ShopView()
+        await view._project_transfer(client, scope, "sell", guid, {"native_finite_sale": proof})
+        command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save, pawn,
+                                         "remove", guid, BALL_AMMO, "4", "4", timeout=3)
+        with self.assertRaisesRegex(ValueError, "did not match the item"):
+            await view._project_transfer(client, scope, "sell", "E" * 32, {"native_finite_sale": proof})
+        self.assertEqual(command.await_count, 1)
+
+    def test_resident_item_reply_is_bound_to_visit_and_guid(self):
+        fields = ("a" * 32, native_shop_view.PROJECT_ITEM, "b" * 32, "c" * 32, GUNSMITH,
+                  "d" * 32, "stock guest", "remove", "E" * 32, BALL_AMMO, "4", "4")
+        row = (native_shop_view.ITEM_REPLY, "1", fields[0], *fields[2:9], "accepted", "-")
+        self.assertEqual(native_shop_view.parse_item_reply("\t".join(row) + "\n", fields), {"guid": fields[8]})
+        for index, value in ((4, "f" * 32), (9, "F" * 32)):
+            wrong = (*row[:index], value, *row[index + 1:])
+            with self.assertRaisesRegex(RuntimeError, "did not match the visit and item"):
+                native_shop_view.parse_item_reply("\t".join(wrong) + "\n", fields)
+
     async def test_stock_catalog_uses_one_bounded_bridge_command(self):
         bridge = runtime.Bridge(Path("unused"), None)
         actor = MERCHANTS[GUNSMITH]

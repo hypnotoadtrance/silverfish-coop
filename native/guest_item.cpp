@@ -5258,7 +5258,7 @@ namespace
         void* left() { return remainder->ContainerPtrToValuePtr<void>(buffer.data()); }
     };
 
-    bool ordinary_take_ammo_current(const Context& context, const silverfish::native_guest_item::InventoryBootstrapVisit& visit)
+    bool ordinary_inventory_current(const Context& context, const silverfish::native_guest_item::InventoryBootstrapVisit& visit)
     {
         if (!silverfish::native_guest_join::ordinary_visit_matches(context.world, visit.session, visit.visit, visit.map, visit.scope) ||
             !live(context.pawn) || !live(context.save) || !live(context.controller) || !live(context.instance) || !live(context.connection))
@@ -5271,6 +5271,53 @@ namespace
             object(context.pawn, STR("Save")) == context.save && object(context.world, STR("OwningGameInstance")) == context.instance &&
             object(context.instance, STR("SaveSlot_Ref")) == context.save;
     }
+
+    struct TakeAmmoBeforeImage
+    {
+        Unreal::FWeakObjectPtr pawn, save, weapon, ammo, held;
+        std::string session, visit, scope;
+        Guid source{}, reserve{};
+        int rounds{};
+        double loaded_weight{}, empty_weight{}, held_weight{};
+    };
+
+    std::array<TakeAmmoBeforeImage, 64> recent_take_ammo;
+    std::size_t next_take_ammo_before_image{};
+
+    struct TakeAmmoHeld
+    {
+        Unreal::UObject* actor{};
+        Unreal::FIntProperty* rounds{};
+        Unreal::FDoubleProperty* weight{};
+        Unreal::UFunction* update{};
+
+        bool bind(const Context& context, const Inventory& inventory,
+            const profiles::Profile* profile, const BoltProfile* bolt, int expected)
+        {
+            if (inventory.equipment_index < 0 ||
+                inventory.equipment_index != inventory.selected->GetPropertyValueInContainer(context.save)) return true;
+            actor = object(context.pawn, STR("EquipedItem"));
+            if (!actor) return true;
+            rounds = field<Unreal::FIntProperty>(actor, STR("Ammo"));
+            weight = field<Unreal::FDoubleProperty>(actor, STR("Weight"));
+            update = find<Unreal::UFunction>(update_mag_path);
+            return actor == equipped(context, inventory) && rounds && weight && update &&
+                actor->GetFunctionByNameInChain(Unreal::FName(STR("Update_Mag"))) == update &&
+                !update->GetNumParms() && !update->GetParmsSize() && !update->GetReturnProperty() &&
+                rounds->GetPropertyValueInContainer(actor) == expected && boolean(actor, STR("Reloading"), false) &&
+                boolean(actor, STR("IsCycling"), false) && boolean(actor, STR("Holding_Primary"), false) &&
+                (bolt ? stock_bolt_shape(actor, *bolt) && mounted_payload_matches(actor, inventory)
+                      : ordinary_magazine_payload(profile, context, inventory, actor));
+        }
+
+        void set(int count, double mass) const
+        {
+            if (!actor) return;
+            rounds->SetPropertyValueInContainer(actor, count);
+            weight->SetPropertyValueInContainer(actor, mass);
+            actor->ProcessEvent(update, nullptr);
+        }
+    };
 
     template <bool local>
     silverfish::native_guest_item::TakeAmmoResult take_ammo_transaction(Context& context, StackSplit selection,
@@ -5301,20 +5348,10 @@ namespace
 
         context.weapon = weapon;
         const bool stored = inventory.equipment_index >= 0;
-        auto* held = stored && inventory.equipment_index == inventory.selected->GetPropertyValueInContainer(context.save)
-            ? object(context.pawn, STR("EquipedItem")) : nullptr;
-        auto* rounds = field<Unreal::FIntProperty>(held, STR("Ammo"));
-        auto* held_weight = field<Unreal::FDoubleProperty>(held, STR("Weight"));
-        auto* update = held ? find<Unreal::UFunction>(update_mag_path) : nullptr;
-        if (held && (held != equipped(context, inventory) || !rounds || !held_weight || !update ||
-                held->GetFunctionByNameInChain(Unreal::FName(STR("Update_Mag"))) != update ||
-                update->GetNumParms() != 0 || update->GetParmsSize() != 0 || update->GetReturnProperty() ||
-                rounds->GetPropertyValueInContainer(held) != selection.expected ||
-                !boolean(held, STR("Reloading"), false) || !boolean(held, STR("IsCycling"), false) ||
-                !boolean(held, STR("Holding_Primary"), false) ||
-                (bolt ? !stock_bolt_shape(held, *bolt) || !mounted_payload_matches(held, inventory)
-                      : !ordinary_magazine_payload(profile, context, inventory, held))))
+        TakeAmmoHeld equipped_weapon;
+        if (!equipped_weapon.bind(context, inventory, profile, bolt, selection.expected))
             return refuse("native_inventory_take_ammo_refused_held_weapon");
+        auto* held = equipped_weapon.actor;
 
         auto* property = inventory.backpack;
         auto* live_array = property->ContainerPtrToValuePtr<void>(context.save);
@@ -5349,7 +5386,7 @@ namespace
             return static_cast<void*>(loadout.GetRawPtr(inventory.equipment_index));
         };
         const auto scope_unchanged = [&] {
-            if constexpr (local) return ordinary ? ordinary_take_ammo_current(context, *ordinary) : local_inventory_current(context);
+            if constexpr (local) return ordinary ? ordinary_inventory_current(context, *ordinary) : local_inventory_current(context);
             return ownership_current(context) && property->Identical(host_before.get(), host_array) &&
                 flags->Identical(flags_before.get(), host_flags);
         };
@@ -5393,6 +5430,20 @@ namespace
         silverfish::native_guest_item::TakeAmmoResult receipt{true, "unloaded", selection.expected, 0, selection.expected,
             inventory.equipment_index, std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]),
             std::move(ammo_path), std::move(weapon_class)};
+        std::optional<TakeAmmoBeforeImage> rollback;
+        if constexpr (local)
+        {
+            if (ordinary)
+            {
+                const auto loaded_weight = weight->GetPropertyValueInContainer(inventory.item);
+                const auto held_weight = held ? equipped_weapon.weight->GetPropertyValueInContainer(held) : loaded_weight;
+                if (!std::isfinite(loaded_weight) || loaded_weight < 0 || !std::isfinite(held_weight) || held_weight < 0)
+                    return refuse("native_inventory_take_ammo_refused_weapon_weight");
+                rollback.emplace(TakeAmmoBeforeImage{context.pawn, context.save, weapon, ammo_class, held,
+                    std::string(ordinary->session), std::string(ordinary->visit), std::string(ordinary->scope),
+                    context.guid, selection.created, selection.expected, loaded_weight, empty_weight, held_weight});
+            }
+        }
 
         Unreal::FScriptArrayHelper staged(property, proposed.get());
         const auto inserted = staged.AddValue();
@@ -5418,17 +5469,18 @@ namespace
             return refuse("mutation_unverified_native_inventory_take_ammo_commit");
         }
         const Unreal::FWeakObjectPtr held_actor{held};
-        if (held)
-        {
-            rounds->SetPropertyValueInContainer(held, 0);
-            held_weight->SetPropertyValueInContainer(held, empty_weight);
-            held->ProcessEvent(update, nullptr);
-        }
+        equipped_weapon.set(0, empty_weight);
         if (!scope_unchanged() || !property->Identical(proposed.get(), live_array) ||
             (stored && (!stored_row() || !inventory.type->Identical(expected_weapon.get(), stored_row()))) ||
             (held && (held_actor.Get() != held || object(context.pawn, STR("EquipedItem")) != held ||
-                       rounds->GetPropertyValueInContainer(held) != 0 || held_weight->GetPropertyValueInContainer(held) != empty_weight)))
+                       equipped_weapon.rounds->GetPropertyValueInContainer(held) != 0 ||
+                       equipped_weapon.weight->GetPropertyValueInContainer(held) != empty_weight)))
             return refuse("mutation_unverified_native_inventory_take_ammo_commit");
+        if (rollback)
+        {
+            recent_take_ammo[next_take_ammo_before_image] = std::move(*rollback);
+            next_take_ammo_before_image = (next_take_ammo_before_image + 1) % recent_take_ammo.size();
+        }
         return receipt;
     }
 
@@ -5712,6 +5764,32 @@ bool silverfish::native_guest_item::inventory_bootstrap_ready(const Unreal::UObj
     return Unreal::IsInGameThreadRaw() && save && bootstrapped_inventory.save.Get() == save;
 }
 
+namespace
+{
+    struct StockCarryWeight
+    {
+        Unreal::UFunction* recalculate{};
+        Unreal::FDoubleProperty* weight{};
+
+        bool bind(const Context& context)
+        {
+            constexpr auto name = STR("Calc_CarryWeight");
+            recalculate = find<Unreal::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
+            weight = field<Unreal::FDoubleProperty>(context.pawn, STR("Inventory_CarryWeight"));
+            return weight && recalculate && context.instance->GetFunctionByNameInChain(Unreal::FName{name}) == recalculate &&
+                recalculate->GetOuterPrivate() == context.instance->GetClassPrivate() && !recalculate->GetNumParms() &&
+                !recalculate->GetParmsSize() && !recalculate->GetReturnProperty() &&
+                !recalculate->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net);
+        }
+
+        bool valid(const Context& context) const
+        {
+            const auto total = weight->GetPropertyValueInContainer(context.pawn);
+            return std::isfinite(total) && total >= 0;
+        }
+    };
+}
+
 std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
     Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view guid,
     std::string_view item_class, std::string_view text, std::optional<int> previous)
@@ -5744,21 +5822,91 @@ std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
             object(context.pawn, STR("Save")) == context.save && object(context.instance, STR("SaveSlot_Ref")) == context.save;
     };
     if (!owner_current()) return owner_error;
-    constexpr auto function_name = STR("Calc_CarryWeight");
-    auto* update = find<Unreal::UFunction>(
-        STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
-    auto* weight = field<Unreal::FDoubleProperty>(context.pawn, STR("Inventory_CarryWeight"));
-    if (!weight || !update || context.instance->GetFunctionByNameInChain(Unreal::FName{function_name}) != update ||
-        update->GetOuterPrivate() != context.instance->GetClassPrivate() || update->GetNumParms() ||
-        update->GetParmsSize() || update->GetReturnProperty() ||
-        update->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
-        return "guest_pickup_stock_carry_schema_unavailable";
+    StockCarryWeight carried;
+    if (!carried.bind(context)) return "guest_pickup_stock_carry_schema_unavailable";
     const auto result = apply_inventory_addition(context, item_class, text, previous, owner_current);
     if (!inventory_addition_succeeded(result)) return result;
-    context.instance->ProcessEvent(update, nullptr);
+    context.instance->ProcessEvent(carried.recalculate, nullptr);
     if (!owner_current()) return "mutation_unverified_guest_pickup_owner_changed";
-    const auto mass = weight->GetPropertyValueInContainer(context.pawn);
-    return std::isfinite(mass) && mass >= 0 ? result : "mutation_unverified_guest_pickup_carry_readback";
+    return carried.valid(context) ? result : "mutation_unverified_guest_pickup_carry_readback";
+}
+
+std::string_view silverfish::native_guest_item::apply_ordinary_shop_transfer(
+    Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view guid,
+    std::string_view item_class, int quantity, std::optional<int> expected_ammo)
+{
+    constexpr auto wrong_owner = "native_shop_transfer_refused_owner";
+    constexpr auto wrong_row = "native_shop_transfer_refused_backpack_row";
+    if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope)) return wrong_owner;
+    const auto seat = native_guest_join::clock_seat(world, visit.visit, visit.map);
+    if (!seat || !inventory_bootstrap_ready(seat->save) || RC::to_utf8_string(seat->pawn->GetFullName()) != visit.pawn)
+        return wrong_owner;
+    Context context;
+    context.world = world;
+    context.pawn = seat->pawn;
+    context.save = seat->save;
+    context.controller = seat->controller;
+    context.connection = seat->connection;
+    context.instance = object(world, STR("OwningGameInstance"));
+    const auto current = [&] {
+        return inventory_bootstrap_ready(context.save) && ordinary_inventory_current(context, visit);
+    };
+    if (!current()) return wrong_owner;
+    if (!parse_guid(guid, context.guid) || !content_paths::item_class(item_class, 512) || quantity < 1)
+        return "native_shop_transfer_refused_arguments";
+
+    Inventory inventory;
+    if (!locate(context, inventory).empty()) return wrong_row;
+    if (!inventory.item) return {};
+    if (inventory.backpack_index < 0) return wrong_row;
+    auto* type = Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item));
+    auto* base = inventory.item_class->GetMetaClass().Get();
+    if (!live(type) || !base || type == base || !type->IsChildOf(base) || RC::to_utf8_string(type->GetPathName()) != item_class)
+        return wrong_row;
+    auto* defaults = type->GetClassDefaultObject().Get();
+    auto* stacks = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
+    const int raw = inventory.ammo->GetPropertyValueInContainer(inventory.item);
+    if (!defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+        !stacks || (stacks->GetPropertyValueInContainer(defaults) ? raw : 1) != quantity ||
+        (expected_ammo && raw != *expected_ammo)) return wrong_row;
+
+    StockCarryWeight carried;
+    if (!carried.bind(context)) return "native_shop_transfer_refused_stock_carry_schema";
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    auto* property = inventory.backpack;
+    auto* backpack = property->ContainerPtrToValuePtr<void>(context.save);
+    Value before(property->AllocateAndInitializeValue(), {property});
+    Value after(property->AllocateAndInitializeValue(), {property});
+    if (!before || !after) return "native_shop_transfer_refused_staging";
+    property->CopyCompleteValue(before.get(), backpack);
+    property->CopyCompleteValue(after.get(), backpack);
+    Unreal::FScriptArrayHelper staged(property, after.get());
+    staged.RemoveValues(inventory.backpack_index, 1);
+    if (!current() || !property->Identical(before.get(), backpack)) return wrong_row;
+
+    const auto refresh = [&] {
+        context.instance->ProcessEvent(carried.recalculate, nullptr);
+        return current() && carried.valid(context);
+    };
+    try
+    {
+        property->CopyCompleteValue(backpack, after.get());
+        if (current() && property->Identical(after.get(), backpack) && refresh() && property->Identical(after.get(), backpack))
+            return {};
+    }
+    catch (const std::exception&) { /* The verified before-image is restored below. */ }
+
+    if (current())
+    {
+        try
+        {
+            property->CopyCompleteValue(backpack, before.get());
+            if (property->Identical(before.get(), backpack) && refresh() && property->Identical(before.get(), backpack))
+                return "native_shop_transfer_refused_rolled_back";
+        }
+        catch (const std::exception&) {}
+    }
+    return "mutation_unverified_guest_shop_transfer";
 }
 
 std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
@@ -6753,9 +6901,154 @@ silverfish::native_guest_item::TakeAmmoResult silverfish::native_guest_item::tak
     if (!Unreal::IsInGameThreadRaw() || expected < 1 || !parse_guid(source, context.guid) ||
         !native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope) ||
         !bind_hydrated_inventory_owner(context, pawn, save) || context.world != world ||
-        RC::to_utf8_string(pawn->GetFullName()) != visit.pawn || !ordinary_take_ammo_current(context, visit))
+        RC::to_utf8_string(pawn->GetFullName()) != visit.pawn || !ordinary_inventory_current(context, visit))
         return {false, invalid};
     return take_ammo_transaction<true>(context, StackSplit{{}, expected, expected}, &visit);
+}
+
+std::string_view silverfish::native_guest_item::rollback_take_ammo_ordinary(
+    Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view source_guid,
+    std::string_view weapon_class, int rounds, std::string_view ammo_guid, std::string_view ammo_class)
+{
+    constexpr auto wrong_owner = "native_inventory_take_ammo_rollback_refused_owner";
+    constexpr auto changed = "native_inventory_take_ammo_rollback_refused_changed";
+    if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope)) return wrong_owner;
+    const auto seat = native_guest_join::clock_seat(world, visit.visit, visit.map);
+    if (!seat || !inventory_bootstrap_ready(seat->save) || RC::to_utf8_string(seat->pawn->GetFullName()) != visit.pawn)
+        return wrong_owner;
+    Context context;
+    context.world = world;
+    context.pawn = seat->pawn;
+    context.save = seat->save;
+    context.controller = seat->controller;
+    context.connection = seat->connection;
+    context.instance = object(world, STR("OwningGameInstance"));
+    const auto current = [&] { return inventory_bootstrap_ready(context.save) && ordinary_inventory_current(context, visit); };
+    Guid reserve;
+    if (!current()) return wrong_owner;
+    if (rounds < 1 || !parse_guid(source_guid, context.guid) || !parse_guid(ammo_guid, reserve) || reserve == context.guid ||
+        !content_paths::item_class(weapon_class, 512) || !content_paths::item_class(ammo_class, 512))
+        return "native_inventory_take_ammo_rollback_refused_arguments";
+    const auto receipt = std::ranges::find_if(recent_take_ammo, [&](const TakeAmmoBeforeImage& row) {
+        return row.pawn.Get() == context.pawn && row.save.Get() == context.save && row.session == visit.session &&
+            row.visit == visit.visit && row.scope == visit.scope && row.source == context.guid && row.reserve == reserve && row.rounds == rounds;
+    });
+    if (receipt == recent_take_ammo.end()) return "native_inventory_take_ammo_rollback_refused_receipt";
+    auto* expected_weapon = Unreal::Cast<Unreal::UClass>(receipt->weapon.Get());
+    auto* expected_ammo = Unreal::Cast<Unreal::UClass>(receipt->ammo.Get());
+    if (!live(expected_weapon) || !live(expected_ammo) || RC::to_utf8_string(expected_weapon->GetPathName()) != weapon_class ||
+        RC::to_utf8_string(expected_ammo->GetPathName()) != ammo_class || !take_ammo_supported(expected_weapon, rounds) ||
+        !ready_pawn(context) || std::ranges::any_of(smg_holds, [&](const SmgHold& hold) {
+            return hold.fenced && hold.pawn.Get() == context.pawn;
+        })) return changed;
+
+    Inventory weapon, ammo;
+    auto ammo_context = context;
+    ammo_context.guid = reserve;
+    context.weapon = expected_weapon;
+    if (!locate(context, weapon).empty() || !weapon.item || !locate(ammo_context, ammo, expected_ammo).empty()) return changed;
+    auto* weight = field<Unreal::FDoubleProperty>(weapon.type->GetStruct().Get(), weight_name);
+    const auto* profile = stock_magazine(expected_weapon);
+    const auto* bolt = stock_bolt(expected_weapon);
+    const auto* round = unloaded_ammo(profile, bolt, expected_ammo);
+    constexpr profiles::Profile bolt_profile{{}, nullptr, false, 0, 0, 0.0, false, &profiles::thirty_06_fmj, false};
+    const auto* saved_round = profile ? saved_magazine_round(*profile, expected_weapon, weapon) :
+        bolt ? saved_magazine_round(bolt_profile, expected_weapon, weapon) : nullptr;
+    if (!weight || !round || (saved_round ? saved_round != round : !bolt))
+        return changed;
+    const int count = weapon.ammo->GetPropertyValueInContainer(weapon.item);
+    const double mass = weight->GetPropertyValueInContainer(weapon.item);
+    TakeAmmoHeld held;
+    if (!held.bind(context, weapon, profile, bolt, count) || (held.actor && mounted_ammo(held.actor) != expected_ammo)) return changed;
+    const Unreal::FWeakObjectPtr held_identity{held.actor};
+    const auto held_in_place = [&] {
+        return !held.actor || (held_identity.Get() == held.actor && object(context.pawn, STR("EquipedItem")) == held.actor);
+    };
+    const double loaded_held = held.actor && held.actor == receipt->held.Get() ? receipt->held_weight : receipt->loaded_weight;
+    const auto held_matches = [&](int expected, double expected_weight) {
+        return held_in_place() && (!held.actor || (held.rounds->GetPropertyValueInContainer(held.actor) == expected &&
+            held.weight->GetPropertyValueInContainer(held.actor) == expected_weight));
+    };
+    if (!ammo.item && count == rounds && mass == receipt->loaded_weight && held_matches(rounds, loaded_held)) return {};
+    AmmoStackSchema stack;
+    if (!ammo.item || ammo.backpack_index < 0 || ammo.ammo->GetPropertyValueInContainer(ammo.item) != rounds ||
+        count != 0 || mass != receipt->empty_weight || !held_matches(0, receipt->empty_weight) ||
+        !ammo_item_row_matches(expected_ammo, *round) || !stack.read(expected_ammo, ammo) || !stack.qualifies(rounds) ||
+        !stack.totals_match(ammo.item, rounds)) return changed;
+
+    StockCarryWeight carried;
+    if (!carried.bind(context)) return "native_inventory_take_ammo_rollback_refused_carry_schema";
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    auto* property = weapon.backpack;
+    auto* bag = property->ContainerPtrToValuePtr<void>(context.save);
+    const bool stored = weapon.equipment_index >= 0;
+    Value before(property->AllocateAndInitializeValue(), {property});
+    Value after(property->AllocateAndInitializeValue(), {property});
+    Value empty_weapon(stored ? weapon.type->AllocateAndInitializeValue() : nullptr, {weapon.type});
+    Value loaded_weapon(stored ? weapon.type->AllocateAndInitializeValue() : nullptr, {weapon.type});
+    if (!before || !after || (stored && (!empty_weapon || !loaded_weapon)))
+        return "native_inventory_take_ammo_rollback_refused_storage";
+    property->CopyCompleteValue(before.get(), bag);
+    property->CopyCompleteValue(after.get(), bag);
+    Unreal::FScriptArrayHelper staged(property, after.get());
+    auto* restored = stored ? loaded_weapon.get() : staged.GetRawPtr(weapon.backpack_index);
+    if (stored)
+    {
+        weapon.type->CopyCompleteValue(empty_weapon.get(), weapon.item);
+        weapon.type->CopyCompleteValue(loaded_weapon.get(), weapon.item);
+    }
+    weapon.ammo->SetPropertyValueInContainer(restored, rounds);
+    weight->SetPropertyValueInContainer(restored, receipt->loaded_weight);
+    staged.RemoveValues(ammo.backpack_index, 1);
+
+    const auto equipment_row = [&]() -> void* {
+        if (!stored) return nullptr;
+        Unreal::FScriptArrayHelper rows(weapon.equipment, weapon.equipment->ContainerPtrToValuePtr<void>(context.save));
+        if (weapon.equipment_index >= rows.Num()) return nullptr;
+        auto* row = rows.GetRawPtr(weapon.equipment_index);
+        return weapon.identity(row) == context.guid ? row : nullptr;
+    };
+    const auto matches = [&](const Value& backpack, const Value& saved_weapon) {
+        if (!current() || !property->Identical(backpack.get(), bag)) return false;
+        const auto* equipped = equipment_row();
+        return !stored || (equipped && weapon.type->Identical(saved_weapon.get(), equipped));
+    };
+    const auto refresh = [&] {
+        context.instance->ProcessEvent(carried.recalculate, nullptr);
+        return current() && carried.valid(context);
+    };
+    if (!matches(before, empty_weapon)) return changed;
+    try
+    {
+        property->CopyCompleteValue(bag, after.get());
+        if (auto* row = equipment_row(); current() && held_in_place() && (!stored || row))
+        {
+            if (stored) weapon.type->CopyCompleteValue(row, loaded_weapon.get());
+            held.set(rounds, loaded_held);
+            if (matches(after, loaded_weapon) && held_matches(rounds, loaded_held) &&
+                refresh() && matches(after, loaded_weapon) && held_matches(rounds, loaded_held)) return {};
+        }
+    }
+    catch (const std::exception&) { /* Restore the staged before-image while the seat remains current. */ }
+    if (current() && (held_matches(0, receipt->empty_weight) || held_matches(rounds, loaded_held)) &&
+        (property->Identical(before.get(), bag) || property->Identical(after.get(), bag)))
+    {
+        try
+        {
+            auto* row = equipment_row();
+            if (!stored || (row && (weapon.type->Identical(empty_weapon.get(), row) || weapon.type->Identical(loaded_weapon.get(), row))))
+            {
+                property->CopyCompleteValue(bag, before.get());
+                if (stored) weapon.type->CopyCompleteValue(row, empty_weapon.get());
+                held.set(0, receipt->empty_weight);
+                if (matches(before, empty_weapon) && held_matches(0, receipt->empty_weight) &&
+                    refresh() && matches(before, empty_weapon) && held_matches(0, receipt->empty_weight))
+                    return "native_inventory_take_ammo_rollback_refused_rolled_back";
+            }
+        }
+        catch (const std::exception&) {}
+    }
+    return "mutation_unverified_native_inventory_take_ammo_rollback";
 }
 
 silverfish::native_guest_item::TakeAmmoResult silverfish::native_guest_item::take_ammo_detached(
@@ -6954,6 +7247,8 @@ void silverfish::native_guest_item::shutdown()
     bootstrapped_inventory = {};
     local_inventory_layout = {};
     projected_reload = {};
+    recent_take_ammo = {};
+    next_take_ammo_before_image = 0;
     for (auto& callback : flare_hooks)
     {
         if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);

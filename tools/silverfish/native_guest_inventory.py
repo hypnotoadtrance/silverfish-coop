@@ -267,12 +267,6 @@ class GuestBootstrap:
         if time.monotonic() >= self.next_attempt:
             self.running = visit, asyncio.create_task(self._hydrate(client, visit, self.attempt[1]))
 
-    async def refresh(self, client):
-        visit = self.visit(client)
-        if visit is None or self.hydrated != visit.retained or self.running is not None:
-            return False
-        return await self._hydrate(client, visit, uuid.uuid4().hex)
-
     async def _hydrate(self, client, visit, operation):
         try:
             incoming = Incoming(visit, operation)

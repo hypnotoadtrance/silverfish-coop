@@ -139,7 +139,8 @@ namespace
         }
     };
 
-    std::optional<MerchantGuid> stock_merchant_seed_rifle(U::UObject* save, U::AActor* pawn, const MerchantItems& items)
+    std::optional<MerchantGuid> stock_merchant_seed_rifle(U::UObject* save, U::AActor* pawn,
+        const MerchantItems& items, std::optional<MerchantGuid> identity = {})
     {
         auto* type = load_fixture_item_class(stock_merchant_obrez, stock_merchant_obrez_asset);
         auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
@@ -180,6 +181,8 @@ namespace
         items.rounds->SetPropertyValueInContainer(result, stock_merchant_rounds);
         items.payload->CopyCompleteValue(items.payload->ContainerPtrToValuePtr<void>(result),
             defaults_payload->ContainerPtrToValuePtr<void>(defaults));
+        if (identity)
+            std::memcpy(items.guid->ContainerPtrToValuePtr<void>(result), identity->data(), sizeof(*identity));
         const auto id = items.identity(result);
         const auto before = items.scan(save, STR("PlayerBackpack"), id);
         if (id == MerchantGuid{} || !before || before->count != 0) return {};
@@ -283,9 +286,11 @@ namespace
                 object_field(panel, STR("Target")) == shop;
         }
 
-        U::UObject* card(const MerchantItems& items, const MerchantGuid& wanted, int expected_rounds) const
+        U::UObject* card(const MerchantItems& items, const MerchantGuid& wanted, int expected_rounds,
+            bool buyback = false) const
         {
-            ObjectArray cards(backpack, STR("Cards"));
+            auto* source = buyback ? panel : backpack;
+            ObjectArray cards(source, buyback ? STR("Cards_BuyBack") : STR("Cards"));
             if (cards.size() < 1 || cards.size() > stock_merchant_row_limit) return nullptr;
             U::UObject* found{};
             for (int index = 0; index < cards.size(); ++index)
@@ -293,7 +298,7 @@ namespace
                 auto* card = cards.at(index);
                 auto* row = field<U::FStructProperty>(card, STR("Item"));
                 if (!exact(card, stock_merchant_card) || !row || row->GetStruct().Get() != items.row ||
-                    object_field(card, STR("InventoryWidget")) != backpack || object_field(card, STR("ItemManager")) != manager)
+                    object_field(card, STR("InventoryWidget")) != source || object_field(card, STR("ItemManager")) != manager)
                     return nullptr;
                 const auto* item = row->ContainerPtrToValuePtr<void>(card);
                 if (items.identity(item) != wanted) continue;
@@ -348,7 +353,7 @@ namespace
     }
 
     bool stock_merchant_drag(const MerchantMenu& menu, U::UObject* card, const MerchantItems& items,
-        const MerchantGuid& wanted)
+        const MerchantGuid& wanted, U::UObject* target)
     {
         auto* hover = stock_merchant_method(menu.manager, STR("StartHoverCard"), 1, 8);
         auto* unhover = stock_merchant_method(menu.manager, STR("EndHoverCard"), 1, 8);
@@ -365,7 +370,7 @@ namespace
         auto* index = field<U::FIntProperty>(insert, STR("Index"));
         auto* held = field<U::FStructProperty>(menu.manager, STR("HeldItem"));
         if (!card_in(hover) || !card_in(unhover) || !begin || !finish || !insert ||
-            !destination || !destination->GetPropertyClass().Get() || !menu.panel->IsA(destination->GetPropertyClass().Get()) ||
+            !destination || !destination->GetPropertyClass().Get() || !target->IsA(destination->GetPropertyClass().Get()) ||
             destination->GetOffset_Internal() != 0 || !destination->HasAnyPropertyFlags(U::CPF_Parm) ||
             !index || index->GetOffset_Internal() != sizeof(void*) || !index->HasAnyPropertyFlags(U::CPF_Parm) ||
             !held || held->GetStruct().Get() != items.row || !bool_field(menu.manager, STR("HoldingItem"), false)) return false;
@@ -376,7 +381,7 @@ namespace
         menu.manager->ProcessEvent(unhover, &card);
         if (!bool_field(menu.manager, STR("HoldingItem"), true) ||
             items.identity(held->ContainerPtrToValuePtr<void>(menu.manager)) != wanted) return false;
-        struct { U::UObject* panel; std::int32_t index; } parameters{menu.panel, -1};
+        struct { U::UObject* panel; std::int32_t index; } parameters{target, -1};
         menu.manager->ProcessEvent(insert, &parameters);
         return bool_field(menu.manager, STR("HoldingItem"), false);
     }
@@ -466,6 +471,13 @@ namespace
         }
         if (role != Role::client || !silverfish::native_guest_item::inventory_bootstrap_ready(save))
             return "stock_shop_fixture_exact_guest_required";
+        if (request.action == 64)
+        {
+            const auto guid = stock_merchant_identity(request.pawn);
+            if (!guid || stock_merchant_seed_rifle(save, pawn, items, guid) != guid)
+                return "stock_shop_fixture_local_rifle_seed_unverified";
+            return std::format("stock-shop-local-seed\t{}", stock_merchant_identity(*guid));
+        }
         MerchantMenu menu;
         const auto projection = silverfish::native_shop_view::rows(world);
         const auto state = stock_merchant_state(projection, "ready");
@@ -497,12 +509,22 @@ namespace
             return std::format("stock-shop-ready\t{}\t{}\t{}\t{}\t{}\t{}", (*state)[2], (*state)[6],
                 *shown, before->count, before->rounds, before->reserve);
         }
+        if (request.action == 65)
+        {
+            auto* card = before->count == 0 ? menu.card(items, *rifle, 0, true) : nullptr;
+            if (!card || !stock_merchant_drag(menu, card, items, *rifle, menu.backpack))
+                return "stock_shop_fixture_buyback_drag_unverified";
+            const auto after = items.scan(save, STR("PlayerBackpack"), *rifle);
+            if (!after || after->count != 0 || after->reserve != before->reserve)
+                return "stock_shop_fixture_guest_mutated_before_settlement";
+            return std::format("stock-shop-buyback-pressed\t{}", request.pawn);
+        }
         if (request.action != 60 && request.action != 61) return "stock_shop_fixture_action_unavailable";
         const auto rounds = request.action == 60 ? stock_merchant_rounds : 0;
         auto* card = before->count == 1 && before->rounds == rounds ? menu.card(items, *rifle, rounds) : nullptr;
         if (!card) return "stock_shop_fixture_exact_rifle_card_unavailable";
         if (request.action == 60 && !stock_merchant_take(menu, card)) return "stock_shop_fixture_take_ammo_button_unverified";
-        if (request.action == 61 && !stock_merchant_drag(menu, card, items, *rifle)) return "stock_shop_fixture_sell_drag_unverified";
+        if (request.action == 61 && !stock_merchant_drag(menu, card, items, *rifle, menu.panel)) return "stock_shop_fixture_sell_drag_unverified";
         const auto after = items.scan(save, STR("PlayerBackpack"), *rifle);
         if (!after || after->count != 1 || after->rounds != rounds || after->reserve != before->reserve)
             return "stock_shop_fixture_guest_mutated_before_settlement";

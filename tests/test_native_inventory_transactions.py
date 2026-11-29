@@ -175,6 +175,73 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["native_finite_purchase"]["wallet_after"], 875)
         self.assertEqual(host.checkpoint_native.await_args.kwargs.get("require_guest_frames", frozenset()), frozenset())
 
+    async def test_resident_purchase_retains_the_minted_typed_item_without_an_inventory_refresh(self):
+        host = self.host_without_fresh_guest_frame(OBSERVATORY)
+        host.resident_native_host = True
+        host.last_game["native_guest_save_retention"] = True
+        host.pending_guest_saves = {GUEST: (PAWN,)}
+        cached_game = host.last_game
+        action = "native-finite-shop-buy"
+        actor = native_finite_shop.MERCHANTS[OBSERVATORY]
+        minted = "C" * 32
+        weapon = "/Game/Classes/Weapons/Wep_Revolver_9mm.Wep_Revolver_9mm_C"
+        item = {"guid": minted, "class_path": weapon, "text": '(Ammo=4,Example="É")'}
+
+        def compact_report(nonce, state, guid, wallet, cash):
+            return (
+                f"{native_finite_shop.REPLY}\t1\t{nonce}\thosting\t{OBSERVATORY}\taccepted\tverified\n"
+                f"native-finite-shop\t{state}\t{OBSERVATORY}\t{PAWN}\t{actor}\t1000\t{wallet}\t500\t{cash}\t1\n"
+                f"native-finite-shop-item\t{guid}\t{weapon}\t1\t125\t125\tshelf\t4\t1\t0\t0\n"
+            )
+
+        async def game(command, *arguments, timeout):
+            nonce = "1" * 32
+            if command.endswith("-list"):
+                raw = compact_report(nonce, "listed", GUID, 1000, 500)
+            else:
+                raw = compact_report(nonce, "purchased", minted, 875, 625)
+                raw += f"{native_finite_shop.PURCHASED_ROW}\t{minted}\t{weapon}\t{item['text']}\n"
+            return native_finite_shop.parse_resident_reply(raw, (nonce, command, *arguments))
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=game))
+        arguments = (host, bridge, GUEST, action, f"{GUID}@125", OPERATION_ID)
+        result = await native_finite_shop.perform(*arguments, merchant=actor)
+        self.assertEqual(result["native_finite_purchase"]["inventory_row"], item)
+        self.assertEqual(host.party["receipts"][GUEST][0]["result"], result)
+        self.assertEqual(await native_finite_shop.perform(*arguments, merchant=actor), result)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertIs(host.last_game, cached_game)
+        host.checkpoint_native.assert_not_awaited()
+
+    def test_resident_purchase_refuses_missing_duplicate_mismatched_or_truncated_typed_item(self):
+        actor = native_finite_shop.MERCHANTS[OBSERVATORY]
+        weapon = "/Game/Classes/Weapons/Wep_Revolver_9mm.Wep_Revolver_9mm_C"
+        nonce = "1" * 32
+        actions = ("native-finite-shop-buy", "native-finite-shop-buy-quantity")
+        base = (
+            f"{native_finite_shop.REPLY}\t1\t{nonce}\thosting\t{OBSERVATORY}\taccepted\tverified\n"
+            f"native-finite-shop\tpurchased\t{OBSERVATORY}\t{PAWN}\t{actor}\t1000\t875\t500\t625\t1\n"
+            f"native-finite-shop-item\t{GUID}\t{weapon}\t1\t125\t125\tlimited\t4\t1\t0\t0\n"
+        )
+        prefix = f"{native_finite_shop.PURCHASED_ROW}\t{GUID}\t{weapon}\t"
+        row = prefix + "(Ammo=4)\n"
+        invalid = {
+            "missing": "",
+            "duplicate": row + row,
+            "guid": row.replace(GUID, "D" * 32),
+            "class": row.replace(weapon, BLANK_CLASS),
+            "delimiter": prefix + "(Ammo\t=4)\n",
+            "truncated": prefix + "(Ammo=4\n",
+            "oversized_utf8": prefix + "(" + "É" * 4096 + ")\n",
+        }
+        for action in actions:
+            for case, suffix in invalid.items():
+                with self.subTest(action=action, case=case), self.assertRaisesRegex(RuntimeError, "verify its stock rows"):
+                    native_finite_shop.parse_resident_reply(base + suffix, (nonce, action, PAWN))
+        with self.assertRaisesRegex(RuntimeError, "verify its stock rows"):
+            native_finite_shop.parse_resident_reply(base.replace("\tpurchased\t", "\tlisted\t") + row,
+                                                    (nonce, "native-finite-shop-list", PAWN))
+
     async def test_scientist_guest_blank_reuses_stock_quote_and_commits_minted_guid(self):
         host = self.host_without_fresh_guest_frame(SCIENTIST_SHOP)
         host.checkpoint_native = AsyncMock(side_effect=[10, 11])

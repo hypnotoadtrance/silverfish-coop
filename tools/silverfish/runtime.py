@@ -4568,6 +4568,7 @@ class Bridge:
                        (10 if self.resident_guest_native_status and action == native_world_loot.PRESENT_CLAIM else 9,)
                        if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)
                        and self.local_bridge is not None else
+                       (12,) if action == native_shop_view.PROJECT_ITEM and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
         if any(len(value) > (8192 if index in long_fields else 1024)
                or "\t" in value or "\r" in value or "\n" in value for index, value in enumerate(fields)):
@@ -4593,7 +4594,8 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
-            if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, *native_resident_combat.ACTIONS):
+            if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
+                          native_shop_view.PROJECT_ITEM, *native_resident_combat.ACTIONS):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
@@ -4717,6 +4719,8 @@ class Bridge:
                 return self._local_board_menu_reply(raw, fields)
             if action == native_inventory.TAKE_AMMO_LOCAL:
                 return native_inventory.parse_local_take_ammo(raw, fields)
+            if action == native_shop_view.PROJECT_ITEM:
+                return native_shop_view.parse_item_reply(raw, fields)
             if action in native_shop_view.COMPACT_ACTIONS and raw.startswith(native_shop_view.REPLY + "\t"):
                 return native_shop_view.parse_resident_reply(raw, fields)
             if action in native_finite_shop.COMPACT_ACTIONS and raw.startswith(native_finite_shop.REPLY + "\t"):

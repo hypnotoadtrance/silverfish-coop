@@ -99,6 +99,9 @@ namespace silverfish::native_guest_item
     // Apply one authenticated typed pickup to the exact current stock backpack.
     std::string_view apply_ordinary_pickup(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::string_view guid, std::string_view item_class, std::string_view text, std::optional<int> previous = {});
+    // Remove one settled merchant sale from the current private backpack. Empty means applied or already absent.
+    std::string_view apply_ordinary_shop_transfer(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
+        std::string_view guid, std::string_view item_class, int quantity, std::optional<int> expected_ammo = {});
     bool inventory_bootstrap_ready(const RC::Unreal::UObject* save);
     // Restore the selected stock item only for an already hydrated local save.
     std::string_view restore_inventory_selection(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
@@ -164,6 +167,10 @@ namespace silverfish::native_guest_item
     // Unload the admitted local guest's weapon immediately and return the exact stock ammo identity it created.
     TakeAmmoResult take_ammo_ordinary(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view source, int expected);
+    // The caller has verified an explicit host refusal for this exact local unload receipt.
+    std::string_view rollback_take_ammo_ordinary(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
+        std::string_view source_guid, std::string_view weapon_class, int rounds,
+        std::string_view ammo_guid, std::string_view ammo_class);
     // Replay the same stock transaction on the authenticated detached save using the local ammo identity.
     TakeAmmoResult take_ammo_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::string_view source, std::string_view created_guid, int expected,

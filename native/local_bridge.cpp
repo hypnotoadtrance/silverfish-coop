@@ -133,6 +133,7 @@ namespace
     constexpr std::string_view shop_refresh_action = "native-shop-view-refresh-stock";
     constexpr std::string_view shop_unavailable_action = "native-shop-view-unavailable";
     constexpr std::string_view shop_unload_finished_action = "native-shop-view-finish-unload";
+    constexpr std::string_view shop_item_action = "native-resident-shop-item-project";
     constexpr std::string_view merchant_list_action = "native-finite-shop-list";
     constexpr std::string_view merchant_quote_action = "native-finite-shop-sale-quote";
     constexpr std::string_view merchant_sell_action = "native-finite-shop-sell";
@@ -165,7 +166,7 @@ namespace
         resident_power_report, resident_power_project, resident_power_release,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project,
-        resident_shop_view, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
+        resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
@@ -369,6 +370,12 @@ namespace
         return action == shop_unload_finished_action && count == 6;
     }
 
+    bool shop_item_field_count(std::span<const std::string_view> fields)
+    {
+        return (fields.size() == 12 && fields[7] == "remove") ||
+            (fields.size() == 13 && (fields[7] == "receive" || fields[7] == "restore-ammo"));
+    }
+
     bool merchant_field_count(std::string_view action, std::size_t count)
     {
         if (action == merchant_list_action) return count == 3 || count == 4;
@@ -410,6 +417,7 @@ namespace
             {
                 if (action == quest_project_action) return NativeCommand::resident_quest_project;
                 if (action == take_ammo_guest_action) return NativeCommand::resident_take_ammo_guest;
+                if (action == shop_item_action) return NativeCommand::resident_shop_item;
                 if (action == shop_render_action || action == shop_refresh_action || action == shop_unavailable_action ||
                     action == shop_unload_finished_action) return NativeCommand::resident_shop_view;
                 for (const auto& [name, command] : resident_guest_loot_actions)
@@ -4855,6 +4863,40 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
 
+    void dispatch_resident_shop_item(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
+    {
+        namespace items = silverfish::native_guest_item;
+        if (!claim_native_command(ticket, action, shop_item_field_count(fields))) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const items::InventoryBootstrapVisit visit{fields[2], fields[3], fields[4], fields[5], fields[6]};
+        const auto kind = fields[7];
+        const auto guid = fields[8];
+        const auto item_class = fields[9];
+        const auto quantity = title_number<int>(fields[10]);
+        std::string_view status = "native_shop_item_refused_arguments";
+        if (world && quantity && *quantity > 0)
+        {
+            if (kind == "restore-ammo")
+                status = items::rollback_take_ammo_ordinary(world, visit, guid, item_class, *quantity, fields[11], fields[12]);
+            else if (const auto ammo = title_number<int>(fields[11]); ammo)
+            {
+                if (kind == "remove")
+                    status = items::apply_ordinary_shop_transfer(world, visit, guid, item_class, *quantity, *ammo);
+                else
+                {
+                    const auto result = items::apply_ordinary_pickup(world, visit, guid, item_class, fields[12], {});
+                    status = result == "added" || result == "present" ? std::string_view{} : result;
+                }
+            }
+        }
+        std::string reply;
+        append_loot_columns(reply, {"native-resident-shop-item-reply", "1", fields[0], visit.session, visit.visit,
+            visit.map, visit.scope, visit.pawn, kind, guid, status.empty() ? "accepted" : "error",
+            status.empty() ? "-" : status});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
     void dispatch_resident_shop(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine,
         const std::shared_ptr<const std::string>& catalog)
@@ -4966,6 +5008,8 @@ namespace
             dispatch_resident_quest(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_take_ammo_guest || action == NativeCommand::resident_take_ammo_host)
             dispatch_resident_take_ammo(ticket, action, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_shop_item)
+            dispatch_resident_shop_item(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_shop_view || action == NativeCommand::resident_merchant)
             dispatch_resident_shop(ticket, action, fields, engine, typed_body);
         else if (action == NativeCommand::resident_weapon_reload)
@@ -5756,6 +5800,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_weather = resident_weather_command(native_action);
     const bool resident_quest = resident_quest_command(native_action);
     const bool resident_shop_view = native_action == NativeCommand::resident_shop_view;
+    const bool resident_shop_item = native_action == NativeCommand::resident_shop_item;
     const bool resident_merchant = native_action == NativeCommand::resident_merchant;
     const bool resident_ammo_host = native_action == NativeCommand::resident_take_ammo_host;
     const bool resident_ammo_guest = native_action == NativeCommand::resident_take_ammo_guest;
@@ -5765,7 +5810,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (inventory_ticket != inventory_apply) return 0;
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot
-                          && !power_project && !power_release && !resident_weather && !resident_quest && !resident_shop_view && !resident_ammo_guest) ||
+                          && !power_project && !power_release && !resident_weather && !resident_quest && !resident_shop_view &&
+                          !resident_shop_item && !resident_ammo_guest) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
             !resident_reload && !resident_layout && !resident_consumable && !resident_fire && !power_report &&
@@ -5789,6 +5835,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_weather && !resident_weather_field_count(native_action, parsed->count)) ||
             (resident_quest && !resident_quest_field_count(native_action, parsed->count)) ||
             (resident_shop_view && !shop_view_field_count(parsed->values[1], parsed->count)) ||
+            (resident_shop_item && !shop_item_field_count({parsed->values.data(), parsed->count})) ||
             (resident_merchant && !merchant_field_count(parsed->values[1], parsed->count)) ||
             ((resident_ammo_host || resident_ammo_guest) && parsed->count != 9) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
