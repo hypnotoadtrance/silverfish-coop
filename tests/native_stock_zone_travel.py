@@ -1433,7 +1433,7 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
         async with asyncio.timeout(33):
             staged = await await_npc_fixture(fixture, 79, key, "stock_npc_barter_waiting_stock_link")
             _, source, cash, x, y, z, old_rep, staged_rep = staged
-            assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 1200, staged
+            assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 6000, staged
             assert npc_barter_reputation(staged_rep) == 1100, staged
             staging = {
                 **identity, "key": key, "source": source, "wallet": int(cash), "approach": [float(x), float(y), float(z)],

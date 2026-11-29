@@ -15,6 +15,8 @@ namespace
     constexpr auto stock_npc_barter_asset = STR("/Game/Classes/Items/Item_Jewely.Item_Jewely");
     constexpr auto stock_npc_barter_popup = STR("/Game/Classes/GUI/New/Components/SplitStackPopup.SplitStackPopup_C");
     constexpr int barter_source_units = 8, barter_wanted_units = 3, barter_remainder = 5;
+    // The stock 350-per-unit jewelry split can cost over 5,000 at a Loner trader's cash rate.
+    constexpr int stock_barter_wallet_budget = 6000;
     constexpr std::uint8_t stock_barter_loner_faction = 7;
     constexpr int stock_barter_approved_reputation = 1100;
     const U::FName& stock_barter_loner_rep()
@@ -140,7 +142,8 @@ namespace
         const auto target = minimum->GetPropertyValueInContainer(screen) + .02;
         const auto factor = cash_factor->GetPropertyValueInContainer(data);
         const auto price = std::ceil(value->GetPropertyValueInContainer(args.data.data()) * target / ((1. - target) * factor));
-        return target > 0 && target < .9 && factor > 0 && std::isfinite(price) && price >= 1 && price <= 1200
+        return target > 0 && target < .9 && factor > 0 && std::isfinite(price) && price >= 1 &&
+            price <= stock_barter_wallet_budget
             ? std::optional{static_cast<int>(price)} : std::nullopt;
     }
 
@@ -497,9 +500,9 @@ namespace
             const auto guid = stock_barter_seed(trader, item, items);
             if (!guid) return "stock_npc_barter_seed_item_unverified";
             const int before = wallet.amount(instance);
-            if (before < 1200) wallet.change(instance, 1200 - before, false);
+            if (before < stock_barter_wallet_budget) wallet.change(instance, stock_barter_wallet_budget - before, false);
             const int cash = wallet.amount(instance);
-            if (cash != std::max(1200, before)) return "stock_npc_barter_seed_cash_unverified";
+            if (cash != std::max(stock_barter_wallet_budget, before)) return "stock_npc_barter_seed_cash_unverified";
             witness.reputation_save = save;
             witness.reputation_before = flags.read(stock_barter_loner_rep());
             witness.reputation_staged = true;
