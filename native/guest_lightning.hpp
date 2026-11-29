@@ -23,6 +23,7 @@ namespace silverfish::native_guest_lightning
     const char* play_siren_ordinary(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map,
         std::uint64_t serial, std::string_view source, int cue, double remaining);
     std::string rows_ordinary(RC::Unreal::UWorld* world);
+    // A null scope clears presentations from every tracked guest world.
     void clear_ordinary(RC::Unreal::UWorld* world);
 
     void install_hooks();

@@ -2,6 +2,7 @@
 
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
+#include "storm_ambience_stock.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -209,6 +210,28 @@ namespace
         return read_result(read, material);
     }
 
+    std::optional<Color> material_color(U::UObject* material, const U::TCHAR* name)
+    {
+        return material_parameter<Color>(material, STR("K2_GetVectorParameterValue"), name,
+            [](NativeRead& read, U::UObject* target) -> std::optional<Color> {
+                auto* result = read.result<U::FStructProperty>();
+                if (!result) return {};
+                read.invoke(target);
+                return struct_value<float, U::FFloatProperty>(result, read.arguments.data(), color_path, color_axes);
+            });
+    }
+
+    std::optional<double> material_scalar(U::UObject* material, const U::TCHAR* name, double maximum)
+    {
+        return material_parameter<double>(material, STR("K2_GetScalarParameterValue"), name,
+            [maximum](NativeRead& read, U::UObject* target) -> std::optional<double> {
+                auto* result = read.result<U::FFloatProperty>();
+                if (!result) return {};
+                read.invoke(target);
+                return bounded(result->GetPropertyValueInContainer(read.arguments.data()), 0, maximum);
+            });
+    }
+
     std::optional<std::string_view> profile_string(lua_State* stack, const char* key)
     {
         lua_pushstring(stack, key);
@@ -327,13 +350,7 @@ namespace
 
     std::optional<Color> read_sky(U::UObject* material)
     {
-        const auto color = material_parameter<Color>(material, STR("K2_GetVectorParameterValue"), STR("Light direction"),
-            [](NativeRead& read, U::UObject* target) -> std::optional<Color> {
-                auto* result = read.result<U::FStructProperty>();
-                if (!result) return {};
-                read.invoke(target);
-                return struct_value<float, U::FFloatProperty>(result, read.arguments.data(), color_path, color_axes);
-            });
+        const auto color = material_color(material, STR("Light direction"));
         return color && std::all_of(color->begin(), color->begin() + 3,
             [](float axis) { return bounded(axis, -1.01, 1.01).has_value(); }) ? color : std::nullopt;
     }
@@ -370,13 +387,7 @@ namespace
         const auto falloff = scalar(height, STR("FogHeightFalloff"), 0, 2);
         const auto bottom = scalar(volume, STR("LayerBottomAltitude"), 1, 10);
         const auto depth = scalar(volume, STR("LayerHeight"), 3, 20);
-        const auto offset = material_parameter<double>(material, STR("K2_GetScalarParameterValue"), STR("DensityOffset"),
-            [](NativeRead& read, U::UObject* target) -> std::optional<double> {
-                auto* result = read.result<U::FFloatProperty>();
-                if (!result) return {};
-                read.invoke(target);
-                return bounded(result->GetPropertyValueInContainer(read.arguments.data()), 0, 1);
-            });
+        const auto offset = material_scalar(material, STR("DensityOffset"), 1);
         if (!density || !falloff || !bottom || !depth || !offset) return {};
         return std::array{*density, *falloff, *bottom, *depth, *offset};
     }
@@ -591,6 +602,115 @@ namespace
     {
         auto* role = field<U::FByteProperty>(actor, STR("Role"));
         return role && role->GetPropertyValueInContainer(actor) == 3;
+    }
+
+    bool bound_fog_material(U::UObject* post, U::UObject* material)
+    {
+        auto* settings = field<U::FStructProperty>(post, STR("Settings"));
+        auto* settings_type = settings ? settings->GetStruct().Get() : nullptr;
+        if (!settings_type || settings_type != find<U::UScriptStruct>(STR("/Script/Engine.PostProcessSettings"))) return false;
+
+        auto* blendables = field<U::FStructProperty>(settings_type, STR("WeightedBlendables"));
+        auto* blendables_type = blendables ? blendables->GetStruct().Get() : nullptr;
+        if (!blendables_type || blendables_type != find<U::UScriptStruct>(STR("/Script/Engine.WeightedBlendables"))) return false;
+
+        auto* array = field<U::FArrayProperty>(blendables_type, STR("Array"));
+        auto* element = array ? U::CastField<U::FStructProperty>(array->GetInner()) : nullptr;
+        auto* element_type = element ? element->GetStruct().Get() : nullptr;
+        if (!element_type || element_type != find<U::UScriptStruct>(STR("/Script/Engine.WeightedBlendable"))) return false;
+
+        auto* weight = field<U::FFloatProperty>(element_type, STR("Weight"));
+        auto* object = field<U::FObjectProperty>(element_type, STR("Object"));
+        if (!weight || !object) return false;
+        auto* data = blendables->ContainerPtrToValuePtr<void>(settings->ContainerPtrToValuePtr<void>(post));
+        U::FScriptArrayHelper slots(array, array->ContainerPtrToValuePtr<void>(data));
+        if (slots.Num() != 1) return false;
+        const auto* slot = slots.GetRawPtr();
+        return weight->GetPropertyValueInContainer(slot) == 1 &&
+            object->GetObjectPropertyValue(object->ContainerPtrToValuePtr<void>(slot)) == material;
+    }
+
+    void append_storm_fog(std::string& frame, U::UObject* storm, const silverfish::storm_ambience_stock::Profile& profile,
+        std::string_view variant)
+    {
+        if (!profile.fog) return;
+        auto* post = object_field(storm, STR("PostProcess"));
+        auto* material = object_field(storm, STR("CustomFogMat"));
+        auto* authored = object_field(storm, STR("CustomFogMaterial"));
+        if (!owned(post, storm, STR("/Script/Engine.PostProcessComponent")) ||
+            boolean(post, STR("bEnabled")) != true || boolean(post, STR("bUnbound")) != true ||
+            !exact(material, mid_class) || !live(authored) || authored != find<U::UObject>(profile.fog) ||
+            object_field(material, STR("Parent")) != authored || !bound_fog_material(post, material)) return;
+
+        const auto density = material_scalar(material, STR("Density"), 1);
+        const auto distance = material_scalar(material, STR("StartDistance"), 100000);
+        const auto color = material_color(material, STR("Color"));
+        if (!density || !distance || !color ||
+            !std::ranges::all_of(*color, [](float axis) { return bounded(axis, 0, 1).has_value(); })) return;
+        frame.append(std::format("native-weather-ambience-fog\t{}\t{}\t{:.9g}\t{:.9g}\t{:.9g}\t{:.9g}\t{:.9g}\t{:.9g}\n",
+            variant, RC::to_string(std::wstring_view{profile.fog}), *density, *distance,
+            (*color)[0], (*color)[1], (*color)[2], (*color)[3]));
+    }
+
+    void append_storm_ambience(std::string& frame, U::UWorld* world, U::UObject* day)
+    {
+        constexpr auto idle = "native-weather-ambience\tidle\n";
+        auto* storm = object_field(day, STR("LocalStorm"));
+        auto* type = live(storm) ? storm->GetClassPrivate() : nullptr;
+        if (!type)
+        {
+            frame.append(idle);
+            return;
+        }
+        const auto path = type->GetPathName();
+        const auto& profiles = silverfish::storm_ambience_stock::profiles;
+        const auto profile = std::ranges::find_if(profiles, [&path](const auto& entry) { return path == entry.variant; });
+        if (profile == profiles.end() || !live_actor(storm, world) || !authority(storm))
+        {
+            frame.append(idle);
+            return;
+        }
+
+        auto* storm_level = field<U::FByteProperty>(storm, STR("StormLevel"));
+        const auto level = storm_level ? storm_level->GetPropertyValueInContainer(storm) : 255;
+        const auto blend = scalar(storm, STR("BlendAlpha"), 0, 1);
+        const auto fade = scalar(storm, STR("Fade in Duration"), 0, 60);
+        const auto fading = boolean(storm, STR("Fading"));
+        const auto first = boolean(storm, STR("FirstActivation"));
+        if (level > 3 || !blend || !fade || !fading || !first)
+        {
+            frame.append(idle);
+            return;
+        }
+
+        std::string particle = "-", sound = "-";
+        double volume = 0;
+        if (profile->particle && !*fading && level != 2)
+        {
+            auto* emitter = object_field(storm, STR("Ambiant_PFX"));
+            if (owned(emitter, storm, STR("/Script/Niagara.NiagaraComponent")))
+                if (auto* asset = object_field(emitter, STR("Asset")); live(asset) && asset == find<U::UObject>(profile->particle))
+                    particle = RC::to_string(std::wstring_view{profile->particle});
+        }
+        if (profile->sound)
+        {
+            auto* source = object_field(storm, STR("Ambiant_SFX"));
+            if (owned(source, storm, STR("/Script/Engine.AudioComponent")))
+            {
+                auto* asset = object_field(source, STR("Sound"));
+                if (const auto multiplier = scalar(source, STR("VolumeMultiplier"), 0, 2);
+                    multiplier && live(asset) && asset == find<U::UObject>(profile->sound))
+                {
+                    sound = RC::to_string(std::wstring_view{profile->sound});
+                    volume = *multiplier * (*first && level == 2 ? .5 : 1);
+                }
+            }
+        }
+        const auto variant = RC::to_string(std::wstring_view{profile->variant});
+        frame.append(std::format("native-weather-ambience\t{}\t{}\t{}\t{:.9g}\t{:.9g}\t{}\t{}\t{:.9g}\n",
+            *fading ? "fading" : "active", variant, level, *blend, *fading || *first ? *fade : .3,
+            particle, sound, volume));
+        append_storm_fog(frame, storm, *profile, variant);
     }
 
     bool current_host(U::UWorld* world, U::UObject* driver, U::UObject* controller, U::AActor* pawn, U::UObject* save)
@@ -872,7 +992,10 @@ void weather::append_resident(std::string& frame, const session_observation::Sna
         if (targets && sample_serial < max_serial)
         {
             if (const auto observed = read_view(host.world, local.save, selected, *targets))
+            {
                 resident.sample = sample_row(selected, *observed, ++sample_serial);
+                append_storm_ambience(resident.sample, host.world, targets->day);
+            }
         }
     }
     frame.append(resident.sample);

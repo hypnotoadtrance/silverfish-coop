@@ -1,5 +1,6 @@
 #include "anomaly_fields.hpp"
 
+#include "guest_join.hpp"
 #include "guest_regen.hpp"
 #include "stock_enemy_drops.hpp"
 #include "world_path.hpp"
@@ -28,6 +29,7 @@
 #include <Unreal/Transform.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -41,6 +43,7 @@ namespace
     constexpr auto owner = STR("SilverfishCoopNative");
     constexpr auto field_class = STR("/Game/Classes/Actors/AnomalyField_BP.AnomalyField_BP_C");
     constexpr auto day_cycle_class = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
+    constexpr auto rain_class = STR("/Game/Classes/Actors/Rain_BP.Rain_BP_C");
     constexpr auto mushroom_patch = STR("/Game/Assets/PCG_Brushes/MushroomPatch_BP.MushroomPatch_BP_C");
     constexpr auto trap_overlap = STR("BndEvt__Starburst_BP_Sphere_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature");
     constexpr auto glass_web_class = STR("/Game/Classes/Anomalies/GlassWeb_BP.GlassWeb_BP_C");
@@ -91,7 +94,7 @@ namespace
         spinning_class,
     };
     std::array<H::GlobalCallbackId, 5> hooks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
-    U::FName spawn_field, overlap, electrode, roaming_teleport, fixed_prop_name, update_storm_track;
+    U::FName spawn_field, overlap, electrode, roaming_teleport, fixed_prop_name, update_storm_track, rain_lightning_strike;
     U::FName gravity, gravity_graph, gravity_add_actors;
     U::FName radiation_source, radiation_graph, radiation_damage;
     U::FName glass_web, glass_thread, glass_generate, glass_overlap, glass_break;
@@ -933,15 +936,73 @@ namespace
         return driver && connection && object(connection, STR("Driver")) == driver;
     }
 
-    bool guest_world(U::UWorld* world)
+    bool guest_network_world(U::UWorld* world)
     {
-        if (!guest_session || !world) return false;
+        if (!world) return false;
         auto* driver = object(world, STR("NetDriver"));
         if (object(driver, STR("World")) == world && server_connection(driver, object(driver, STR("ServerConnection"))))
             return true;
         // A guest can enter stock BeginPlay before the new world's driver has been published.
         auto* pending = loading.driver.Get();
         return loading.context && (!driver || driver == pending) && server_connection(pending, loading.connection.Get());
+    }
+
+    bool guest_world(U::UWorld* world)
+    {
+        return guest_session && guest_network_world(world);
+    }
+
+    bool placed_day_controller(U::UObject* actor, U::UWorld* world)
+    {
+        constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        auto* instance = object(world, STR("OwningGameInstance"));
+        return instance && actor && actor->HasAnyFlags(U::RF_WasLoaded) && !actor->HasAnyFlags(destroyed) &&
+            !actor->IsUnreachable() && actor->GetOuterPrivate() == object(world, STR("PersistentLevel")) &&
+            object(actor, STR("Game Instance")) == instance;
+    }
+
+    bool linked_stock_rain(U::UObject* rain, U::UWorld* world)
+    {
+        auto* replicates = property<U::FBoolProperty>(rain, STR("bReplicates"));
+        if (rain->HasAnyFlags(U::RF_WasLoaded) || rain->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
+            !replicates || replicates->GetPropertyValueInContainer(rain) ||
+            !U::UnrealInitializer::ShouldUseHashTables()) return false;
+        auto* day_type = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, day_cycle_class);
+        if (!day_type) return false;
+        // UpdateWeather spawns Rain_BP with no Actor Owner and stores it on the placed day controller.
+        bool linked = false;
+        U::FUObjectHashTables::Get().ForEachObjectOfClass(day_type, [&](U::UObjectBase* candidate) {
+            auto* day = static_cast<U::UObject*>(candidate);
+            linked = linked || (placed_day_controller(day, world) && object(day, STR("RainController")) == rain);
+        });
+        return linked;
+    }
+
+    void suppress_guest_weather(Iteration& call, U::UObject* actor, U::UFunction* function, const U::FName& name)
+    {
+        if (!U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented() || function->GetNumParms() ||
+            function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
+        constexpr auto unusable = static_cast<U::EObjectFlags>(
+            U::RF_BeginDestroyed | U::RF_FinishDestroyed | U::RF_ClassDefaultObject | U::RF_ArchetypeObject);
+        const bool strike = name == rain_lightning_strike;
+        auto* type = actor->GetClassPrivate();
+        if (!type || function->GetOuterPrivate() != type || actor->IsUnreachable() || actor->HasAnyFlags(unusable) ||
+            type->GetPathName() != (strike ? rain_class : day_cycle_class)) return;
+        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        if (!guest_network_world(world) || !(strike ? linked_stock_rain(actor, world) : placed_day_controller(actor, world)))
+            return;
+        // Native guest joins can run the stock latent weather graph before the first host weather frame.
+        call.PreventOriginalFunctionCall();
+        if (!strike && call.OriginalFunctionCallPrevented())
+        {
+            if (storm_world.Get() != world)
+            {
+                storm_world = world;
+                blocked_storm_updates = 0;
+            }
+            ++blocked_storm_updates;
+        }
     }
 
     bool spinning_radiation(U::UObject* actor, U::UClass* type)
@@ -1506,8 +1567,15 @@ namespace
 
     void intercept(Iteration& call, U::UObject* actor, U::UFunction* function)
     {
-        if (!guest_session || !actor || !function) return;
+        if (!actor || !function || (!guest_session &&
+            (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active()))) return;
         const auto name = function->GetFName();
+        if (name == update_storm_track || name == rain_lightning_strike)
+        {
+            suppress_guest_weather(call, actor, function, name);
+            return;
+        }
+        if (!guest_session) return;
         if (name == user_construction_script)
         {
             auto* type = actor->GetClassPrivate();
@@ -1531,30 +1599,6 @@ namespace
         {
             suppress_acid_pool(call, actor, function, name);
             if (call.OriginalFunctionCallPrevented()) return;
-        }
-        if (name == update_storm_track)
-        {
-            auto* day = actor->GetClassPrivate();
-            if (!U::IsInGameThreadRaw() || !day || day != function->GetOuterPrivate() || day->GetPathName() != day_cycle_class ||
-                !actor->HasAnyFlags(U::RF_WasLoaded) || actor->IsUnreachable() || function->GetNumParms() != 0 ||
-                function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
-                call.OriginalFunctionCallPrevented()) return;
-            auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-            if (!guest_world(world) || actor->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
-                object(actor, STR("Game Instance")) != object(world, STR("OwningGameInstance"))) return;
-            // The pending guest driver already scopes map startup even before
-            // the world publishes NetDriver or the host's first weather frame.
-            call.PreventOriginalFunctionCall();
-            if (call.OriginalFunctionCallPrevented())
-            {
-                if (storm_world.Get() != world)
-                {
-                    storm_world = world;
-                    blocked_storm_updates = 0;
-                }
-                ++blocked_storm_updates;
-            }
-            return;
         }
         if (name == glass_generate || name == glass_overlap || name == glass_break)
         {
@@ -1765,6 +1809,7 @@ namespace silverfish::native_anomaly_fields
         if (installed()) return;
         spawn_field = U::FName{STR("SpawnField"), U::FNAME_Add};
         update_storm_track = U::FName{STR("UpdateStormTrack"), U::FNAME_Add};
+        rain_lightning_strike = U::FName{STR("Lightning Strike"), U::FNAME_Add};
         glass_web = U::FName{STR("GlassWeb_BP_C"), U::FNAME_Add};
         glass_thread = U::FName{STR("GlassThread_BP_C"), U::FNAME_Add};
         glass_generate = U::FName{STR("GenerateWeb"), U::FNAME_Add};
@@ -1942,8 +1987,9 @@ namespace silverfish::native_anomaly_fields
         hooks[3] = H::RegisterLoadMapPreCallback(
             [](H::TCallbackIterationData<bool>&, U::UEngine*, U::FWorldContext& context,
                U::FURL url, U::UPendingNetGame* pending, U::FString&) {
-                if (!guest_session) return;
+                if (!U::IsInGameThreadRaw()) return;
                 loading = {};
+                if (!guest_session && !silverfish::native_guest_join::ordinary_active()) return;
                 if (!pending || url.Map.IsEmpty() || !std::wstring_view{*url.Map}.starts_with(STR("/Game/Classes/Maps/"))) return;
                 auto* object_pending = reinterpret_cast<U::UObject*>(pending);
                 if (object_pending->GetClassPrivate()->GetPathName() != STR("/Script/Engine.PendingNetGame")) return;

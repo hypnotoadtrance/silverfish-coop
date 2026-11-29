@@ -905,22 +905,23 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
         client.guest_inventory_bootstrap = SimpleNamespace(ready=lambda _: True)
         client.weather_lightning = SimpleNamespace(sync=AsyncMock(return_value=game))
         client.weather_sirens = SimpleNamespace(sync=AsyncMock(return_value=game))
-        client.storm_ambience = SimpleNamespace(sync=AsyncMock())
+        client.storm_ambience = SimpleNamespace(sync=AsyncMock(return_value=game))
         client.project_world_view = AsyncMock()
         with patch.object(service, "project_players", AsyncMock(side_effect=RuntimeError("legacy command unavailable"))):
             await client.project_gameplay()
         client.project_world_view.assert_awaited_once()
         client.weather_lightning.sync.assert_awaited_once()
         client.weather_sirens.sync.assert_awaited_once()
-        client.storm_ambience.sync.assert_not_awaited()
+        client.storm_ambience.sync.assert_awaited_once()
 
         async def travel_during_projection():
             client.zone_epoch = uuid.uuid4().hex
 
         client.project_world_view.side_effect = travel_during_projection
-        await client.project_weather(client.gameplay["host_world"], resident=True)
+        await client.project_weather(client.gameplay["host_world"])
         client.weather_lightning.sync.assert_awaited_once()
         client.weather_sirens.sync.assert_awaited_once()
+        client.storm_ambience.sync.assert_awaited_once()
 
     async def test_the_fog_density_survives_the_snapshot_and_guest_bridge(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

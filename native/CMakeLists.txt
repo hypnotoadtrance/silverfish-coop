@@ -15,6 +15,7 @@ add_library(SilverfishCoopNative SHARED
     guest_armor.cpp guest_clock.cpp guest_consumable.cpp guest_health.cpp guest_item.cpp guest_join.cpp guest_lightning.cpp guest_melee.cpp guest_movement.cpp guest_npc.cpp guest_primary_input.cpp guest_regen.cpp guest_reload_input.cpp guest_reload_view.cpp guest_sickness.cpp guest_world_view.cpp
     interaction_input.cpp critter_view.cpp inventory_census.cpp inventory_wipe.cpp local_bridge.cpp loot_catalog.cpp session_observation.cpp
     guest_stack_drop.cpp guest_drop_projection.cpp
+    guest_storm_ambience.cpp
     inventory_view.cpp item_roundtrip.cpp kill_volume.cpp electronic_locker.cpp loot_crate_input.cpp loot_escrow.cpp mindcore_input.cpp mosby_station_input.cpp
     mindcore.cpp mindcore_carry.cpp datasilo_lift.cpp datasilo_door.cpp nothing_return.cpp pickup.cpp save_copy.cpp save_scope.cpp shared_loot.cpp shop_view.cpp
     host_landmine.cpp host_dig.cpp host_invitation_clipboard.cpp host_weather.cpp host_travel.cpp host_resume.cpp host_guest_save.cpp session_exit_input.cpp listener_bind.cpp

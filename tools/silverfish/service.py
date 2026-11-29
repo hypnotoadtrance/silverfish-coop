@@ -7262,7 +7262,7 @@ class Client:
             if (host_world.get("native_world_view") and visit is not None and self.stock_interaction_scope() == visit
                     and now >= self.next_resident_weather_projection):
                 try:
-                    await self.project_weather(host_world, resident=True)
+                    await self.project_weather(host_world)
                 except (OSError, RuntimeError, ValueError) as error:
                     if self.stock_interaction_scope() == visit:
                         self.next_resident_weather_projection = time.monotonic() + 0.5
@@ -7340,7 +7340,7 @@ class Client:
                         self.last_game = await native_loot.project_power_boxes(
                             self.bridge, self.last_game, self.gameplay.get(native_loot.POWER_BOX_STATES))
                 if not resident:
-                    await self.project_weather(self.gameplay.get("host_world", {}), resident=False)
+                    await self.project_weather(self.gameplay.get("host_world", {}))
                 if self.guest_clock:
                     await self.guest_clock.sync(self)
             except (OSError, RuntimeError) as error:
@@ -7349,7 +7349,7 @@ class Client:
         if self.bridge.local_bridge is None and self.invite.get("native_loot_input"):
             await self.crate_lids.sync(self)
 
-    async def project_weather(self, world, *, resident: bool) -> None:
+    async def project_weather(self, world) -> None:
         scope = self.stock_interaction_scope()
         if scope is None:
             return
@@ -7363,14 +7363,13 @@ class Client:
         if self.stock_interaction_scope() != scope:
             return
         self.last_game = lightning
-        if not resident:
-            ambience = await self.storm_ambience.sync(
-                self.bridge, self.control, self.last_game, world.get(native_storm_ambience.KEY), self.zone_epoch,
-                time.monotonic() - self.gameplay_seen,
-            )
-            if self.stock_interaction_scope() != scope:
-                return
-            self.last_game = ambience
+        ambience = await self.storm_ambience.sync(
+            self.bridge, self.control, self.last_game, world.get(native_storm_ambience.KEY), self.zone_epoch,
+            time.monotonic() - self.gameplay_seen,
+        )
+        if self.stock_interaction_scope() != scope:
+            return
+        self.last_game = ambience
         sirens = await self.weather_sirens.sync(
             self.bridge, self.control, self.last_game, world.get(native_weather_view.KEY), self.zone_epoch,
             snapshot_age=time.monotonic() - self.gameplay_seen,

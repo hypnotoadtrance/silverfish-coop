@@ -9,6 +9,7 @@
 #include "guest_primary_input.hpp"
 #include "guest_reload_input.hpp"
 #include "guest_reload_view.hpp"
+#include "guest_storm_ambience.hpp"
 #include "guest_world_view.hpp"
 #include "host_guest_save.hpp"
 #include "interaction_input.hpp"
@@ -115,6 +116,7 @@ namespace
     constexpr std::string_view guest_world_view_action = "native-world-view-apply-local";
     constexpr std::string_view guest_lightning_action = "native-weather-lightning-play";
     constexpr std::string_view guest_siren_action = "native-weather-siren-play";
+    constexpr std::string_view guest_storm_action = "native-weather-ambience-apply";
     constexpr std::string_view guest_inventory_capture_action = "native-guest-inventory-bootstrap-capture";
     constexpr std::string_view guest_inventory_apply_action = "native-guest-inventory-bootstrap-apply";
     constexpr std::string_view host_capture_action = "native-host-save-capture";
@@ -138,7 +140,7 @@ namespace
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_weapon_shot, resident_weapon_contact,
         resident_power_report, resident_power_project, resident_power_release,
-        resident_world_view, resident_lightning, resident_siren,
+        resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
@@ -311,12 +313,13 @@ namespace
     bool resident_weather_command(NativeCommand action)
     {
         return action == NativeCommand::resident_world_view || action == NativeCommand::resident_lightning ||
-            action == NativeCommand::resident_siren;
+            action == NativeCommand::resident_siren || action == NativeCommand::resident_storm;
     }
 
     std::size_t native_field_limit(NativeCommand action)
     {
         if (resident_loot_command(action)) return 69;
+        if (action == NativeCommand::resident_storm) return 18;
         return action == NativeCommand::resident_world_view ? 27 : 17;
     }
 
@@ -324,6 +327,7 @@ namespace
     {
         if (action == NativeCommand::resident_siren) return count == 7;
         if (action == NativeCommand::resident_lightning) return count == 10;
+        if (action == NativeCommand::resident_storm) return count == 4 || count == 11 || count == 18;
         return count == 18 || count == 23 || count == 27;
     }
 
@@ -377,6 +381,7 @@ namespace
             if (action == guest_world_view_action) return NativeCommand::resident_world_view;
             if (action == guest_lightning_action) return NativeCommand::resident_lightning;
             if (action == guest_siren_action) return NativeCommand::resident_siren;
+            if (action == guest_storm_action) return NativeCommand::resident_storm;
         }
         if (owner != ResidentOwner::guest && action == guest_inventory_capture_action) return NativeCommand::inventory_capture;
         if (owner == ResidentOwner::guest && action == guest_inventory_apply_action) return NativeCommand::inventory_apply;
@@ -2215,6 +2220,7 @@ namespace
             frame.append("native-world-view-apply-local\t1\n");
             frame.append(silverfish::native_guest_world_view::rows(world));
             frame.append(silverfish::native_guest_lightning::rows_ordinary(world));
+            frame.append(silverfish::native_guest_storm_ambience::rows(world));
         }
         else
         {
@@ -4464,6 +4470,12 @@ namespace
         if (action == NativeCommand::resident_world_view)
         {
             auto reply = silverfish::native_guest_world_view::apply_ordinary(world, fields, sequence);
+            publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+            return;
+        }
+        if (action == NativeCommand::resident_storm)
+        {
+            auto reply = silverfish::native_guest_storm_ambience::apply_ordinary(world, fields, sequence);
             publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
             return;
         }

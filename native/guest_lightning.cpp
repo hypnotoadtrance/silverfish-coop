@@ -315,6 +315,22 @@ namespace
             no_arg(indicator, STR("/Script/Engine.ActorComponent:Deactivate"));
     }
 
+    void clear_sirens(U::UWorld* world)
+    {
+        auto* tracked_world = static_cast<U::UWorld*>(sirens.world.Get());
+        if (world && tracked_world != world) return;
+        if (!live(tracked_world))
+        {
+            sirens = {};
+            return;
+        }
+        for (auto& entry : sirens.sources)
+        {
+            try { stop_siren(entry, tracked_world); }
+            catch (const std::exception&) {}
+        }
+    }
+
     bool extinguish(Entry& entry, U::UWorld* world)
     {
         auto* component = entry.flash.Get();
@@ -345,27 +361,40 @@ namespace
         for (auto& reference : entry.particles)
         {
             auto* particle = reference.Get();
+            if (exact(particle, niagara_class))
+            {
+                no_arg(particle, STR("/Script/Engine.ActorComponent:Deactivate"));
+                if (auto* actor = live(particle) ? owner(particle) : nullptr; pawn_live(actor, world))
+                    destroy(particle, actor);
+            }
             reference = U::FWeakObjectPtr{};
-            if (!exact(particle, niagara_class)) continue;
-            no_arg(particle, STR("/Script/Engine.ActorComponent:Deactivate"));
-            if (auto* actor = live(particle) ? owner(particle) : nullptr; pawn_live(actor, world))
-                destroy(particle, actor);
         }
         auto* sound = entry.audio.Get();
-        entry.audio = U::FWeakObjectPtr{};
         if (exact(sound, audio_class)) no_arg(sound, STR("/Script/Engine.AudioComponent:Stop"));
+        entry.audio = U::FWeakObjectPtr{};
         return dark;
+    }
+
+    bool retire(Entry& entry)
+    {
+        auto* world = static_cast<U::UWorld*>(entry.world.Get());
+        if (live(world))
+        {
+            entry.expires = {};
+            try
+            {
+                if (!finish(entry, world)) return false;
+            }
+            catch (const std::exception&) { return false; }
+        }
+        entry = {};
+        return true;
     }
 
     void clear_flashes(U::UWorld* world)
     {
-        if (!live(world)) return;
         for (auto& entry : entries)
-        {
-            if (entry.world.Get() != world) continue;
-            entry.expires = {};
-            if (finish(entry, world)) entry = {};
-        }
+            if (!world || entry.world.Get() == world) retire(entry);
     }
 
     U::UObject* asset(const U::TCHAR* path, const U::TCHAR* type)
@@ -525,7 +554,7 @@ namespace
     {
         if (receipt.world.Get() != world || receipt.visit != visit)
         {
-            clear_flashes(world);
+            clear_flashes(nullptr);
             receipt = {world, std::string{visit}, 0};
         }
         if (serial <= receipt.serial) return {"duplicate"};
@@ -543,26 +572,24 @@ namespace
             (!native_map.empty() && !silverfish::native_guest_world_view::has_lease(world, visit, native_map)))
             return {"guest_weather_lightning_scope_unavailable"};
 
-        // Consume the serial before presenting any effect. A partial effect never replays the cue.
-        receipt.serial = serial;
-        light::Playback result{"played", {}, true};
         const auto now = Clock::now();
         auto slot = std::ranges::find_if(entries, [](const auto& entry) { return !entry.world.Get(); });
         if (slot == entries.end())
         {
             auto oldest = std::ranges::min_element(entries, {}, &Entry::expires);
-            if (oldest->world.Get() != world || finish(*oldest, world)) slot = oldest;
+            if (!retire(*oldest)) return {"guest_weather_lightning_playback_capacity"};
+            slot = oldest;
         }
-        if (slot != entries.end())
+        // Consume the serial before presenting any effect. A partial effect never replays the cue.
+        receipt.serial = serial;
+        light::Playback result{"played", {}, true};
+        *slot = {world, pawn, {}, {}, {}, now + flash_lifetime, now + cue_lifetime};
+        try { result.flags[0] = add_flash(*slot, pawn, position, rotation, type); }
+        catch (const std::exception&) {}
+        if (!result.flags[0])
         {
-            *slot = {world, pawn, {}, {}, {}, now + flash_lifetime, now + cue_lifetime};
-            try { result.flags[0] = add_flash(*slot, pawn, position, rotation, type); }
+            try { extinguish(*slot, world); }
             catch (const std::exception&) {}
-            if (!result.flags[0])
-            {
-                try { extinguish(*slot, world); }
-                catch (const std::exception&) {}
-            }
         }
         for (const auto& [index, effect] : std::array{std::pair{0, strike}, std::pair{1, blast}})
         {
@@ -571,7 +598,7 @@ namespace
                 if (auto* particle = add_effect(pawn, effect, position))
                 {
                     result.flags[index + 1] = true;
-                    if (slot != entries.end()) slot->particles[index] = particle;
+                    slot->particles[index] = particle;
                 }
             }
             catch (const std::exception&) {}
@@ -581,7 +608,7 @@ namespace
             if (auto* audio = add_sound(pawn, thunder, position))
             {
                 result.flags[3] = true;
-                if (slot != entries.end()) slot->audio = audio;
+                slot->audio = audio;
                 set_distance(audio, pawn, position);
             }
         }
@@ -636,8 +663,7 @@ namespace
     {
         if (sirens.world.Get() != world || sirens.visit != visit)
         {
-            if (sirens.world.Get() == world)
-                for (auto& entry : sirens.sources) stop_siren(entry, world);
+            clear_sirens(nullptr);
             sirens = {world, std::string{visit}, {}};
         }
         const auto path = RC::to_wstring(source);
@@ -681,23 +707,18 @@ namespace
         if (std::ranges::none_of(entries, [](const auto& entry) { return entry.world.Get(); })) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         if (!world && source_cli()) world = source_viewport_world(engine);
-        if (!world) return;
         const auto now = Clock::now();
         for (auto& entry : entries)
         {
-            if (entry.world.Get() != world) entry = {};
-            else
+            auto* tracked_world = static_cast<U::UWorld*>(entry.world.Get());
+            if (!tracked_world) continue;
+            if (!live(tracked_world) || (world && world != tracked_world) || now >= entry.expires || !entry.pawn.Get())
             {
-                try
-                {
-                    if (now >= entry.expires || !entry.pawn.Get())
-                    {
-                        if (finish(entry, world)) entry = {};
-                    }
-                    else if (entry.flash.Get() && now >= entry.flash_until) extinguish(entry, world);
-                }
-                catch (const std::exception&) {} // Keep the lease so the next tick can retry cleanup.
+                retire(entry);
+                continue;
             }
+            try { if (entry.flash.Get() && now >= entry.flash_until) extinguish(entry, tracked_world); }
+            catch (const std::exception&) {} // Keep the lease so the next tick can retry cleanup.
         }
     }
 
@@ -809,15 +830,9 @@ const char* light::play_siren_ordinary(U::UWorld* world, std::string_view visit,
 
 void light::clear_ordinary(U::UWorld* world)
 {
-    if (!U::IsInGameThreadRaw() || !live(world)) return;
-    try { clear_flashes(world); }
-    catch (const std::exception&) {}
-    if (sirens.world.Get() == world)
-        for (auto& entry : sirens.sources)
-        {
-            try { stop_siren(entry, world); }
-            catch (const std::exception&) {}
-        }
+    if (!U::IsInGameThreadRaw()) return;
+    clear_flashes(world);
+    clear_sirens(world);
 }
 
 std::string light::rows_ordinary(U::UWorld* world)
@@ -865,6 +880,7 @@ void light::install_hooks()
 
 void light::uninstall_hooks()
 {
+    clear_ordinary(nullptr);
     if (tick_hook != H::ERROR_ID) H::UnregisterCallback(tick_hook);
     if (travel_hook != H::ERROR_ID) H::UnregisterCallback(travel_hook);
     tick_hook = travel_hook = H::ERROR_ID;

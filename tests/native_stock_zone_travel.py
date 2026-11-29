@@ -8,7 +8,8 @@ import re
 import uuid
 
 from tools.silverfish import (
-    native_host_save, native_resident_combat, native_resident_consumable, native_stock_switch, native_weather_view, runtime,
+    native_host_save, native_resident_combat, native_resident_consumable, native_stock_switch, native_storm_ambience,
+    native_weather_view, runtime,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.embedded_engine import _current_startup
@@ -31,6 +32,12 @@ STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
 STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
+STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
+STORM_ROOT = "/Game/Classes/Weather/Storms/"
+STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
+STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
+STORM_PHASES = (("lightning", "active", STORM_LIGHTNING, 44), ("pestilence", "active", STORM_PESTILENCE, 45),
+                ("fading", "fading", STORM_PESTILENCE, 46), ("idle", "idle", None, None))
 QUICK_SLOT_RECEIPT = "b-stock-quick-slot-proof.json"
 QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
@@ -765,6 +772,73 @@ async def prove_host_weather_cue(shared, fixture, engine, host, identity, checkp
     })
 
 
+async def prove_guest_storm(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    match = lambda row: quick_slot_match(identity, row)
+    runtime.write_json(shared / "a-stock-storm-ready.json", identity)
+    for name, phase, variant, _ in STORM_PHASES:
+        expected = (await message(shared / f"b-stock-storm-{name}.json", match, timeout=20))["storm"]
+
+        def current():
+            report = client.last_game.get(native_storm_ambience.GUEST, {})
+            if (client.zone_epoch != identity["visit"]
+                    or (report.get("epoch"), report.get("phase"), report.get("variant")) != (
+                        identity["visit"], phase, variant)):
+                return None
+            if phase != "idle" and any(report.get(key) != expected.get(key)
+                                       for key in ("level", "particle", "sound", "volume")):
+                return None
+            if name == "lightning" and report.get("particle_registered") is not True:
+                return None
+            if name == "pestilence" and (not report.get("fog_registered") or not report.get("fog")):
+                return None
+            return report
+
+        observed = await wait_for(current, f"the stock storm projection for {name}", timeout=9)
+        assert await fixture.action(47) == b"stock-storm-guest-clear"
+        if name == "pestilence":
+            assert observed["fog"]["material"] == expected["fog"]["material"]
+            assert abs(observed["fog"]["density"] - expected["fog"]["density"]) < .03, (expected, observed)
+        assert fingerprint(client.bridge.process.profile) == before, name
+        runtime.write_json(shared / f"a-stock-storm-{name}-applied.json", {**identity, "storm": observed})
+
+
+async def prove_host_storm(shared, fixture, engine, host, identity, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    match = lambda row: quick_slot_match(identity, row)
+    await message(shared / "a-stock-storm-ready.json", match)
+    steps = []
+    try:
+        for name, phase, variant, action in STORM_PHASES:
+            if action in (44, 45):
+                assert await fixture.action(action) == b"stock-storm-active\t" + variant.encode("ascii")
+            elif action == 46:
+                assert await fixture.action(action) == b"stock-storm-fading"
+
+            def observed():
+                report = host.last_game.get(native_storm_ambience.KEY, {})
+                if (report.get("phase"), report.get("variant")) != (phase, variant):
+                    return None
+                if phase == "active" and (report.get("level") != 1 or (report.get("blend") or 0) <= 0):
+                    return None
+                if name == "pestilence" and (report.get("fog", {}).get("density") or 0) <= 0:
+                    return None
+                return report
+
+            authority = await wait_for(observed, f"the host stock storm phase for {name}", timeout=16)
+            runtime.write_json(shared / f"b-stock-storm-{name}.json", {**identity, "storm": authority})
+            guest = await message(shared / f"a-stock-storm-{name}-applied.json", match, timeout=18)
+            steps.append({"host": authority, "guest": guest["storm"]})
+    finally:
+        restored = await fixture.action(48)
+    assert restored == b"stock-storm-host-restored", restored
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    runtime.write_json(shared / "b-stock-storm-proof.json", {
+        **identity, "verified": True, "steps": steps, "checkpoint_unchanged": True,
+    })
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -832,6 +906,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             for kind in ("siren", "lightning"):
                 await run_optional(shared, identity, "a", prove_guest_weather_cue(shared, client, identity, kind),
                                    name=kind)
+        if index == 1 and os.environ.get(STOCK_STORM_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_storm(shared, fixture, client, identity),
+                               name="storm")
         if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
             from . import _native_stock_door_live_fixture as doors
 
@@ -964,6 +1043,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             for kind in ("siren", "lightning"):
                 await run_optional(shared, guest, "b",
                                    prove_host_weather_cue(shared, fixture, engine, host, guest, checkpoint, kind), name=kind)
+        if index == 1 and os.environ.get(STOCK_STORM_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_storm(shared, fixture, engine, host, guest, checkpoint),
+                               name="storm")
         if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
             from . import _native_stock_door_live_fixture as doors
 

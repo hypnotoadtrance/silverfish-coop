@@ -2,7 +2,10 @@
 
 #include "guest_join.hpp"
 #include "guest_lightning.hpp"
+#include "guest_storm_ambience.hpp"
 #include "host_weather.hpp"
+
+#include "weather_reflection.hpp"
 
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
@@ -33,6 +36,7 @@
 namespace
 {
     namespace U = RC::Unreal;
+    using namespace silverfish::weather_reflection;
     namespace host = silverfish::native_host_weather;
     namespace join = silverfish::native_guest_join;
     using Clock = std::chrono::steady_clock;
@@ -109,68 +113,6 @@ namespace
     std::optional<Lease> lease;
     Receipt receipt;
 
-    template <typename T = U::UObject>
-    T* find(const U::TCHAR* path)
-    {
-        return U::Cast<T>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
-    }
-
-    bool valid(U::UObject* value)
-    {
-        constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
-        return value && !value->IsUnreachable() && !value->HasAnyFlags(destroyed);
-    }
-
-    bool live(U::UObject* value)
-    {
-        return valid(value) && !value->HasAnyFlags(static_cast<U::EObjectFlags>(U::RF_ClassDefaultObject | U::RF_ArchetypeObject));
-    }
-
-    bool exact(U::UObject* value, const U::TCHAR* path)
-    {
-        return live(value) && value->GetClassPrivate() == find<U::UClass>(path);
-    }
-
-    template <typename T>
-    T* field(U::UStruct* type, const U::TCHAR* name)
-    {
-        auto* property = type ? U::CastField<T>(type->GetPropertyByNameInChain(name)) : nullptr;
-        return property && property->GetArrayDim() == 1 ? property : nullptr;
-    }
-
-    template <typename T>
-    T* member(U::UObject* object, const U::TCHAR* name)
-    {
-        return live(object) ? field<T>(object->GetClassPrivate(), name) : nullptr;
-    }
-
-    U::UObject* object_field(U::UObject* object, const U::TCHAR* name)
-    {
-        auto* property = member<U::FObjectProperty>(object, name);
-        return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(object)) : nullptr;
-    }
-
-    std::optional<bool> flag(U::UObject* object, const U::TCHAR* name)
-    {
-        auto* property = member<U::FBoolProperty>(object, name);
-        return property ? std::optional{property->GetPropertyValueInContainer(object)} : std::nullopt;
-    }
-
-    bool write_flag(U::UObject* object, const U::TCHAR* name, bool value)
-    {
-        auto* property = member<U::FBoolProperty>(object, name);
-        if (!property) return false;
-        property->SetPropertyValueInContainer(object, value);
-        return property->GetPropertyValueInContainer(object) == value;
-    }
-
-    bool live_actor(U::UObject* value, U::UWorld* world)
-    {
-        auto* type = find<U::UClass>(actor);
-        return live(value) && type && value->IsA(type) && flag(value, STR("bActorIsBeingDestroyed")) == false &&
-            static_cast<U::AActor*>(value)->GetWorld() == world;
-    }
-
     std::optional<std::int64_t> game_ticks(U::UObject* save)
     {
         auto* property = member<U::FStructProperty>(save, STR("GameTime"));
@@ -181,116 +123,10 @@ namespace
         return ticks >= 0 ? std::optional{ticks} : std::nullopt;
     }
 
-    struct Call
-    {
-        U::UFunction* target{};
-        alignas(16) std::array<std::byte, 0x120> data{};
-
-        Call(U::UObject* receiver, const U::TCHAR* path, int count, std::size_t bytes, bool static_function = false)
-        {
-            if (!valid(receiver) || receiver->HasAnyFlags(U::RF_ClassDefaultObject) != static_function) return;
-            auto* function = find<U::UFunction>(path);
-            auto* owner = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
-            if (live(function) && owner && receiver->IsA(owner) && function->HasAnyFunctionFlags(U::FUNC_Native) &&
-                !function->HasAnyFunctionFlags(U::FUNC_Net) && function->HasAnyFunctionFlags(U::FUNC_Static) == static_function &&
-                function->GetNumParms() == count && function->GetParmsSize() == bytes && bytes <= data.size())
-                target = function;
-        }
-
-        template <typename T>
-        T* param(const U::TCHAR* name, std::size_t offset, std::size_t size, bool result = false) const
-        {
-            auto* property = field<T>(target, name);
-            if (!property || property->GetOffset_Internal() != offset || property->GetSize() != size ||
-                !property->HasAnyPropertyFlags(U::CPF_Parm) || property->HasAnyPropertyFlags(U::CPF_ReturnParm) != result ||
-                (result && property != target->GetReturnProperty())) return nullptr;
-            return property;
-        }
-
-        bool object(const U::TCHAR* name, std::size_t offset, const U::TCHAR* expected, bool result = false) const
-        {
-            auto* property = param<U::FObjectProperty>(name, offset, sizeof(void*), result);
-            return property && property->GetPropertyClass().Get() == find<U::UClass>(expected);
-        }
-
-        U::FStructProperty* structure(const U::TCHAR* name, std::size_t offset, std::size_t size,
-            const U::TCHAR* type) const
-        {
-            auto* property = param<U::FStructProperty>(name, offset, size);
-            return property && property->GetStruct().Get() == find<U::UScriptStruct>(type) ? property : nullptr;
-        }
-
-        void invoke(U::UObject* receiver) { receiver->ProcessEvent(target, data.data()); }
-
-        template <typename T>
-        void copy_at(std::size_t offset, const T& value)
-        {
-            std::memcpy(data.data() + offset, &value, sizeof(value));
-        }
-
-        U::UObject* output(std::size_t offset) const
-        {
-            U::UObject* value{};
-            std::memcpy(&value, data.data() + offset, sizeof(value));
-            return value;
-        }
-
-        bool set_bool(const U::TCHAR* field, std::size_t offset, bool value)
-        {
-            auto* property = param<U::FBoolProperty>(field, offset, 1);
-            if (!property) return false;
-            property->SetPropertyValueInContainer(data.data(), value);
-            return true;
-        }
-    };
-
-    bool invoke_empty(U::UObject* object, const U::TCHAR* function)
-    {
-        Call call{object, function, 0, 0};
-        if (!call.target || call.target->GetReturnProperty()) return false;
-        call.invoke(object);
-        return true;
-    }
-
-    std::optional<bool> read_bool(U::UObject* target, const U::TCHAR* path)
-    {
-        Call call{target, path, 1, 1};
-        auto* value = call.param<U::FBoolProperty>(STR("ReturnValue"), 0, 1, true);
-        if (!value) return {};
-        call.invoke(target);
-        return value->GetPropertyValueInContainer(call.data.data());
-    }
-
     bool write_bool(U::UObject* target, const U::TCHAR* path, const U::TCHAR* parameter, bool value)
     {
         Call call{target, path, 1, 1};
         if (!call.set_bool(parameter, 0, value)) return false;
-        call.invoke(target);
-        return true;
-    }
-
-    U::UObject* owner(U::UObject* component)
-    {
-        if (!live(component)) return nullptr;
-        Call call{component, STR("/Script/Engine.ActorComponent:GetOwner"), 1, sizeof(void*)};
-        if (!call.object(STR("ReturnValue"), 0, actor, true)) return nullptr;
-        call.invoke(component);
-        return call.output(0);
-    }
-
-    bool set_visible(U::UObject* target, bool value)
-    {
-        Call call{target, STR("/Script/Engine.SceneComponent:SetVisibility"), 2, 2};
-        if (!call.set_bool(STR("bNewVisibility"), 0, value) || !call.set_bool(STR("bPropagateToChildren"), 1, false)) return false;
-        call.invoke(target);
-        return true;
-    }
-
-    bool set_float(U::UObject* target, const U::TCHAR* path, const U::TCHAR* parameter, double value)
-    {
-        Call call{target, path, 1, sizeof(float)};
-        if (!call.param<U::FFloatProperty>(parameter, 0, sizeof(float))) return false;
-        call.copy_at(0, static_cast<float>(value));
         call.invoke(target);
         return true;
     }
@@ -827,7 +663,13 @@ namespace
         if (!lease) return true;
         auto previous = std::move(*lease);
         lease.reset();
-        return restore(std::move(previous));
+        bool storm_restored = true;
+        try
+        {
+            silverfish::native_guest_storm_ambience::clear(static_cast<U::UWorld*>(previous.world.Get()));
+        }
+        catch (const std::exception&) { storm_restored = false; }
+        return restore(std::move(previous)) && storm_restored;
     }
 
     std::string status_row(const Lease& current, const host::Sample& observed, bool sky_verified, bool weather_verified)
@@ -1021,6 +863,11 @@ namespace silverfish::native_guest_world_view
         if (!U::IsInGameThreadRaw() || !lease || lease->visit != visit || lease->profile->map != map) return false;
         try { return current_lease(world); }
         catch (const std::exception&) { release(); return false; }
+    }
+
+    U::UObject* storm_day(U::UWorld* world, std::string_view visit, std::string_view map)
+    {
+        return has_lease(world, visit, map) ? weak_targets(*lease).day : nullptr;
     }
 
     void clear(U::UWorld* world)

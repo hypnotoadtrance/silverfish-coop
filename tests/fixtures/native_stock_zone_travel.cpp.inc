@@ -1168,6 +1168,105 @@ namespace
         return change(rain, .55) ? "stock-weather-rain-wet" : "stock_weather_rain_fixture_wet_failed";
     }
 
+    bool stock_storm_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF");
+    }
+
+    struct StockStormFixture
+    {
+        U::FWeakObjectPtr world, day, actor;
+        bool realtime{};
+    };
+    StockStormFixture stock_storm;
+
+    std::string stock_storm_fixture_run(const Seat& seat, unsigned action, Role role)
+    {
+        namespace weather = silverfish::native_host_weather;
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        const auto area = session::world_package(world);
+        const auto* profile = weather::profile(area);
+        if (!profile || area != "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P")
+            return "stock_storm_fixture_crossroads_required";
+        const auto scene = weather::resolve_targets(world, seat.instance.Get(), *profile);
+        if (!scene) return "stock_storm_fixture_day_cycle_unavailable";
+        auto* day = scene->day;
+        auto* controller = field<U::FObjectProperty>(day, STR("LocalStorm"));
+        auto* realtime = field<U::FBoolProperty>(day, STR("UpdateInRealTime"));
+        if (!controller || !realtime) return "stock_storm_fixture_fields_unavailable";
+        auto* previous = object_field(day, STR("LocalStorm"));
+        if (role == Role::client)
+        {
+            if (action != 47) return "stock_storm_fixture_host_required";
+            return live(previous) ? "stock_storm_fixture_guest_spawned_actor" : "stock-storm-guest-clear";
+        }
+        const auto roster = stock_weather_probe_roster(seat);
+        if (!roster) return "stock_storm_fixture_host_required";
+        const bool current = stock_storm.world.Get() == world && stock_storm.day.Get() == day;
+        const bool owned = current && live(previous) && stock_storm.actor.Get() == previous &&
+            object_field(previous, STR("DayControler_Ref")) == day;
+        const auto set_actor = [controller, day](U::UObject* actor) {
+            controller->SetObjectPropertyValue(controller->ContainerPtrToValuePtr<void>(day), actor);
+        };
+        if (action == 48)
+        {
+            if (!current || (live(previous) && !owned)) return "stock_storm_fixture_restore_scope_unavailable";
+            if (owned) static_cast<U::AActor*>(previous)->K2_DestroyActor();
+            set_actor(nullptr);
+            realtime->SetPropertyValueInContainer(day, stock_storm.realtime);
+            stock_storm = {};
+            return "stock-storm-host-restored";
+        }
+        if (action == 46)
+        {
+            auto* fading = field<U::FBoolProperty>(previous, STR("Fading"));
+            auto* call = owned ? previous->GetClassPrivate()->GetFunctionByNameInChain(
+                U::FName{STR("Start_Stop"), U::FNAME_Find}) : nullptr;
+            auto* start = field<U::FBoolProperty>(call, STR("Start"));
+            if (!call || !fading || !start || start->GetOffset_Internal() || call->GetNumParms() != 1 ||
+                call->GetParmsSize() != 1 || call->GetReturnProperty() ||
+                call->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native))
+                return "stock_storm_fixture_stop_unavailable";
+            std::uint8_t args{};
+            start->SetPropertyValueInContainer(&args, false);
+            previous->ProcessEvent(call, &args);
+            return owned && stock_storm.actor.Get() == previous && fading->GetPropertyValueInContainer(previous)
+                ? "stock-storm-fading" : "stock_storm_fixture_stop_unverified";
+        }
+        if (action != 44 && action != 45) return "stock_storm_fixture_action_unavailable";
+        if (live(previous) && !owned) return "stock_storm_fixture_active_stock_actor";
+        constexpr auto lightning = STR("/Game/Classes/Weather/Storms/LightningStorm_BP.LightningStorm_BP");
+        constexpr auto pestilence = STR("/Game/Classes/Weather/Storms/PestilenceStorm_BP.PestilenceStorm_BP");
+        auto* type = action == 44 ? load_fixture_item_class(
+            STR("/Game/Classes/Weather/Storms/LightningStorm_BP.LightningStorm_BP_C"), lightning)
+            : load_fixture_item_class(
+                STR("/Game/Classes/Weather/Storms/PestilenceStorm_BP.PestilenceStorm_BP_C"), pestilence);
+        auto* base = controller->GetPropertyClass().Get();
+        if (!type || !base || !type->IsChildOf(base) || !stock_weather_probe_roster(seat))
+            return "stock_storm_fixture_variant_unavailable";
+        if (!current) stock_storm = {world, day, {}, realtime->GetPropertyValueInContainer(day)};
+        if (owned) static_cast<U::AActor*>(previous)->K2_DestroyActor();
+        set_actor(nullptr);
+        realtime->SetPropertyValueInContainer(day, false);
+        auto* spawned = stock_weather_spawn(world, roster->pawn, type, U::FVector{0, 0, 0}, 1, [](U::AActor* actor) {
+            auto* first = field<U::FBoolProperty>(actor, STR("FirstActivation"));
+            auto* level = field<U::FByteProperty>(actor, STR("StormLevel"));
+            if (!first || !level) return false;
+            level->SetPropertyValueInContainer(actor, 1);
+            // Stock level 1 runs the inherited atmospheric effects without spawning danger.
+            first->SetPropertyValueInContainer(actor, false);
+            return true;
+        });
+        if (!spawned || object_field(spawned, STR("DayControler_Ref")) != day)
+        {
+            if (spawned) spawned->K2_DestroyActor();
+            return "stock_storm_fixture_spawn_unverified";
+        }
+        set_actor(spawned);
+        stock_storm.actor = spawned;
+        return std::format("stock-storm-active\t{}", RC::to_utf8_string(type->GetPathName()));
+    }
+
     std::string stock_weather_fixture_run(const Seat& seat, unsigned action, Role role)
     {
         namespace weather = silverfish::native_host_weather;
@@ -1241,6 +1340,8 @@ namespace
                 result = stock_primary_fixture_target_state(native_scene->seat);
             else if (request->action >= 36 && request->action <= 43 && stock_weather_fixture_enabled())
                 result = stock_weather_fixture_run(native_scene->seat, request->action, lease->role);
+            else if (request->action >= 44 && request->action <= 48 && stock_storm_fixture_enabled())
+                result = stock_storm_fixture_run(native_scene->seat, request->action, lease->role);
             else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                 ((request->action == 24 || request->action == 31 || request->action == 33) &&
                     stock_personal_use_fixture_enabled()))
@@ -1295,6 +1396,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action == 30 || action == 31) && stock_personal_use_fixture_enabled();
     action_enabled |= (action == 32 || action == 33) && stock_personal_use_fixture_enabled();
     action_enabled |= (action >= 36 && action <= 43) && stock_weather_fixture_enabled();
+    action_enabled |= (action >= 44 && action <= 48) && stock_storm_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
