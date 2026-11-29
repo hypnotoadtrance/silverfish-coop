@@ -360,6 +360,7 @@ class Host:
             self.holders.pop(character, None)
             self.poses.pop(lease, None)
         self.service.control.event("native_prop_carry_action", **proof, filter_confirmed=FILTER in result,
+                                   release_pose_reported=edge != "grab" and bool(args),
                                    bridge_reply_bytes=snapshot.get(REPLY_BYTES))
         return result
 

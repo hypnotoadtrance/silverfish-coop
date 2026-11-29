@@ -375,11 +375,15 @@ namespace
 
     struct BodyWriter
     {
+        static constexpr std::size_t bone_offset = 0x1c;
+        static constexpr std::size_t velocity_parameter_size = bone_offset + sizeof(U::FName);
         U::UObject* body;
         U::UFunction* move = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_SetWorldLocationAndRotation"));
         U::FStructProperty* hit = engine::field<U::FStructProperty>(move, STR("SweepHitResult"));
-        engine::Call velocity{body, STR("/Script/Engine.PrimitiveComponent:SetPhysicsLinearVelocity"), 3, 0x28};
-        engine::Call spin{body, STR("/Script/Engine.PrimitiveComponent:SetPhysicsAngularVelocityInDegrees"), 3, 0x28};
+        engine::Call velocity{body, STR("/Script/Engine.PrimitiveComponent:SetPhysicsLinearVelocity"),
+            3, velocity_parameter_size};
+        engine::Call spin{body, STR("/Script/Engine.PrimitiveComponent:SetPhysicsAngularVelocityInDegrees"),
+            3, velocity_parameter_size};
 
         bool qualified()
         {
@@ -405,8 +409,8 @@ namespace
                 velocity.structure(STR("NewVel"), 0, sizeof(Vector), vector_type) &&
                 spin.structure(STR("NewAngVel"), 0, sizeof(Vector), vector_type) &&
                 velocity.set_bool(STR("bAddToCurrent"), 0x18, false) && spin.set_bool(STR("bAddToCurrent"), 0x18, false) &&
-                velocity.param<U::FNameProperty>(STR("BoneName"), 0x20, sizeof(U::FName)) &&
-                spin.param<U::FNameProperty>(STR("BoneName"), 0x20, sizeof(U::FName));
+                velocity.param<U::FNameProperty>(STR("BoneName"), bone_offset, sizeof(U::FName)) &&
+                spin.param<U::FNameProperty>(STR("BoneName"), bone_offset, sizeof(U::FName));
         }
 
         bool apply(const carry::BodyPose& pose)
@@ -422,9 +426,9 @@ namespace
             body->ProcessEvent(move, arguments.data());
             if (lifetime.Get() != body) return false;
             velocity.copy_at(0, pose.velocity);
-            velocity.copy_at(0x20, U::FName{});
+            velocity.copy_at(bone_offset, U::FName{});
             spin.copy_at(0, pose.spin);
-            spin.copy_at(0x20, U::FName{});
+            spin.copy_at(bone_offset, U::FName{});
             velocity.invoke(body);
             if (lifetime.Get() != body) return false;
             spin.invoke(body);

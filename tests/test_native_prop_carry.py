@@ -129,6 +129,7 @@ class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(host.aim(bridge, character, f"{epoch}@{lease}@1@40@2@3@0@0@0"), {"ok": True})
             end = await host.operate(bridge, character, f"{epoch}@{lease}@throw@2@0@0" + "@0" * 12)
             self.assertTrue(end[carry.PROOF]["release_pose_applied"])
+            self.assertTrue(service.control.event.call_args.kwargs["release_pose_reported"])
             self.assertFalse(host.holders)
             self.assertFalse(host.poses)
 
