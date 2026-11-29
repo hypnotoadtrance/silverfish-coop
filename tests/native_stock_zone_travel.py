@@ -1634,10 +1634,32 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
 
 async def _stock_melee_fixture(fixture, action, argument, tag, columns):
-    raw = await fixture.action(action, argument)
-    row = raw.decode("ascii").split("\t")
-    assert len(row) == columns and row[0] == tag, (action, raw)
+    latest = b""
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                latest = await fixture.action(action, argument)
+                waiting = (latest == b"zone_fixture_pause_lease_unavailable"
+                           or action == 89 and latest == b"stock_melee_waiting_guest_equipped"
+                           or action == 90 and latest.startswith(b"stock_melee_waiting_guest_approach"))
+                if not waiting:
+                    break
+                await asyncio.sleep(.12)
+    except TimeoutError as error:
+        raise TimeoutError(f"Stock melee action {action} stalled with {latest!r}") from error
+    row = latest.decode("ascii").split("\t")
+    assert len(row) == columns and row[0] == tag, (action, latest)
     return row[1:]
+
+
+async def _stock_melee_cleanup(fixture, owner, guid, original):
+    try:
+        result = await _stock_melee_fixture(fixture, 92, owner, "stock-melee-clean", 2)
+        assert result == [guid], result
+    except Exception as error:
+        if original is None:
+            raise
+        original.add_note(f"Stock melee cleanup also reported {error}")
 
 
 async def prove_guest_melee_contact(shared, fixture, client, identity):
@@ -1645,6 +1667,7 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
     initial = fingerprint(client.bridge.process.profile)
     prepared = await message(shared / "b-stock-melee-staged.json", match, timeout=10)
     guid, target = prepared["guid"], prepared["target"]
+    failure = None
     try:
         staged = await _stock_melee_fixture(fixture, 89, "local", "stock-melee-guest-staged", 3)
         assert staged == [guid, target], staged
@@ -1664,10 +1687,12 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
         assert replay[native_resident_combat.MeleeContactInput.result_key] == proof, replay
         assert fingerprint(client.bridge.process.profile) == initial
         runtime.write_json(shared / "a-stock-melee-replayed.json", {**identity, "verified": True, "contact": proof})
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        clean = await _stock_melee_fixture(fixture, 92, "local", "stock-melee-clean", 2)
-        assert clean == [guid], clean
-        runtime.write_json(shared / "a-stock-melee-cleaned.json", {**identity, "guid": guid})
+        await _stock_melee_cleanup(fixture, "local", guid, failure)
+    runtime.write_json(shared / "a-stock-melee-cleaned.json", {**identity, "guid": guid})
 
 
 async def prove_host_melee_contact(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -1694,6 +1719,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
                 return proof
         return None
 
+    failure = None
     try:
         assert before > 0
         runtime.write_json(shared / "b-stock-melee-staged.json",
@@ -1719,9 +1745,11 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
             **identity, "verified": True, "target": target, "guid": guid, "before": before, "after": after,
             "displacement_cm": displacement, "speed_cm_s": speed, "contact": contact,
         })
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        clean = await _stock_melee_fixture(fixture, 92, owner, "stock-melee-clean", 2)
-        assert clean == [guid], clean
+        await _stock_melee_cleanup(fixture, owner, guid, failure)
 
 
 async def travel_host(shared, engine, host, pause_exit, identity, character, pawn, name, checkpoint, bound):
