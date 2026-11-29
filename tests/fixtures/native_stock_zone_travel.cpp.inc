@@ -1318,6 +1318,8 @@ namespace
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
     bool stock_board_fixture_enabled();
     std::string stock_board_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_cooked_meal_fixture_enabled();
+    std::string stock_cooked_meal_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
 #endif
 
     void zone_fixture_tick()
@@ -1349,6 +1351,8 @@ namespace
                 result = stock_storm_fixture_run(native_scene->seat, request->action, lease->role);
             else if (request->action >= 49 && request->action <= 53 && stock_board_fixture_enabled())
                 result = stock_board_fixture_run(native_scene->seat, *request, lease->role);
+            else if (request->action >= 54 && request->action <= 56 && stock_cooked_meal_fixture_enabled())
+                result = stock_cooked_meal_fixture_run(native_scene->seat, *request, lease->role);
             else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                 ((request->action == 24 || request->action == 31 || request->action == 33) &&
                     stock_personal_use_fixture_enabled()))
@@ -1405,6 +1409,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 36 && action <= 43) && stock_weather_fixture_enabled();
     action_enabled |= (action >= 44 && action <= 48) && stock_storm_fixture_enabled();
     action_enabled |= (action >= 49 && action <= 53) && stock_board_fixture_enabled();
+    action_enabled |= (action >= 54 && action <= 56) && stock_cooked_meal_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

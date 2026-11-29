@@ -35,6 +35,7 @@ STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
 STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
 STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
 STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
+STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
@@ -862,6 +863,63 @@ async def prove_host_storm(shared, fixture, engine, host, identity, checkpoint):
     })
 
 
+def cook_state(raw):
+    tag, own, detached, ready = raw.decode("ascii").split("\t")
+    assert tag == "stock-cook-state", raw
+    return tuple(map(float, own.split(","))), None if detached == "-" else tuple(map(float, detached.split(","))), float(ready)
+
+
+async def prove_guest_cooked_meal(shared, fixture, client, identity):
+    await message(shared / "b-stock-cooked-meal-staged.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    async with asyncio.timeout(8):
+        while abs(cook_state(await fixture.action(56))[0][0] - 55) > .6:
+            await asyncio.sleep(.1)
+    baseline = len(worker_events(client.control))
+    retry = {b"stock_cook_approach_not_arrived", b"zone_fixture_pause_lease_unavailable"}
+    async with asyncio.timeout(8):
+        while (ate := await fixture.action(55)) in retry:
+            await asyncio.sleep(.1)
+    assert ate.startswith(b"stock-cook-eat\t"), ate
+    _, before, after, remaining = ate.decode("ascii").split("\t")
+    current = tuple(map(float, after.split(",")))
+    assert current[0] - float(before.split(",")[0]) > 1 and float(remaining) == 0, ate
+
+    def outcomes():
+        return [row for row in worker_events(client.control)[baseline:]
+                if row.get("event", "").startswith("native_guest_cooked_meal")]
+
+    settled = await wait_for(lambda: (rows := outcomes()) and rows[0],
+                             "the native guest cooking pot receipt", timeout=10)
+    assert settled["event"] == "native_guest_cooked_meal", settled
+    assert abs(settled["cooked_meal"]["food"] - current[0]) < .6, settled
+    _, empty_before, empty_after, remaining = (await fixture.action(55, "empty")).decode("ascii").split("\t")
+    assert empty_before == empty_after and float(remaining) == 0, (empty_before, empty_after, remaining)
+    await asyncio.sleep(.45)
+    assert outcomes() == [settled]
+    runtime.write_json(shared / "a-stock-cooked-meal-proof.json", {
+        **identity, "verified": True, "before": before, "after": after, "local_pot_ready": float(remaining),
+        "receipt": settled["cooked_meal"], "empty_noop": True,
+    })
+
+
+async def prove_host_cooked_meal(shared, fixture, host, identity, pawn, checkpoint, engine):
+    revision = checkpoint(engine)["revision"]
+    assert await fixture.action(54, pawn) == b"stock-cook-staged"
+    initial, detached, ready = cook_state(await fixture.action(56, pawn))
+    assert abs(detached[0] - 55) < .6 and ready == 0, (detached, ready)
+    runtime.write_json(shared / "b-stock-cooked-meal-staged.json", identity)
+    guest = await message(shared / "a-stock-cooked-meal-proof.json", lambda row: quick_slot_match(identity, row), timeout=23)
+    current, remote, ready = cook_state(await fixture.action(56, pawn))
+    assert abs(current[0] - initial[0]) < .6 and current[1:] == initial[1:] and ready == 0, (initial, current, ready)
+    expected = guest["receipt"]
+    assert abs(remote[0] - expected["food"]) < .6 and remote[1:] == (expected["fatigue"], expected["intox"]), (remote, expected)
+    assert checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-cooked-meal-proof.json", {
+        **identity, "verified": True, "host_before": initial, "host_after": current,
+        "detached_after": remote, "checkpoint_unchanged": True,
+    })
+
+
 async def open_stock_board(fixture, client, identity, *, after=0):
     retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_guest_input_not_ready",
              b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
@@ -995,6 +1053,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_power(shared, fixture, client, identity),
                            name="power", area=OBSERVATORY)
+    if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_cooked_meal(shared, fixture, client, identity),
+                           name="cooked-meal", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -1099,6 +1162,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b", prove_host_power(shared, fixture, engine, host, guest, checkpoint),
                            name="power", area=OBSERVATORY)
+    if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_cooked_meal(shared, fixture, host, guest, pawn,
+                                                                      checkpoint, engine),
+                           name="cooked-meal", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 

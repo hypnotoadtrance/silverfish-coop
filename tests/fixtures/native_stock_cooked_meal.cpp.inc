@@ -1,0 +1,282 @@
+// Included only in the isolated stock zone verification translation unit.
+#include "weather_reflection.hpp"
+
+namespace
+{
+    namespace cook_calls = silverfish::weather_reflection;
+    constexpr std::string_view stock_cook_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+    constexpr auto stock_cook_fire = STR("/Game/Classes/Maps/Maps_OverWorld/"
+        "Observitory_P.Observitory_P:PersistentLevel.CampFire_02_BP_C_1");
+    constexpr auto stock_cook_base = STR("/Game/Classes/Actors/CampFire_BP.CampFire_BP_C");
+    constexpr auto stock_cook_widget = STR("/Game/Classes/GUI/Menu_Cook_Widget.Menu_Cook_Widget_C");
+    constexpr auto stock_cook_button = STR("/Game/Classes/GUI/Menu_Cook_Widget.Menu_Cook_Widget_C:"
+        "BndEvt__Menu_Cook_Widget_Button_Eat_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature");
+    constexpr auto stock_cook_save = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto stock_cook_user_widget = STR("/Script/UMG.UserWidget");
+    constexpr auto stock_cook_food = 55.0;
+    constexpr auto stock_cook_fatigue = 50;
+
+    bool stock_cooked_meal_fixture_enabled()
+    {
+        static const bool allowed = zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF");
+        return allowed;
+    }
+
+    U::AActor* stock_cook_pot(U::UWorld* world)
+    {
+        auto* fire = find<U::UObject>(stock_cook_fire);
+        auto* fire_type = find<U::UClass>(stock_cook_base);
+        if (session::world_package(world) != stock_cook_map || !fire_type || !live(fire) || !fire->IsA(fire_type) ||
+            !fire->HasAnyFlags(U::RF_WasLoaded) || fire->GetPathName() != stock_cook_fire ||
+            !cook_calls::live_actor(fire, world)) return nullptr;
+        return static_cast<U::AActor*>(fire);
+    }
+
+    struct StockCookStats
+    {
+        U::UObject* save{};
+        U::FDoubleProperty* food{};
+        U::FNameProperty* key{};
+        U::FIntProperty* value{};
+        U::FScriptMap* flags{};
+        U::FScriptMapLayout layout{};
+
+        static const U::FName& fatigue()
+        {
+            static const U::FName name{STR("Player_Fatigue"), U::FNAME_Find};
+            return name;
+        }
+
+        bool bind(U::UObject* candidate)
+        {
+            if (!exact(candidate, stock_cook_save)) return false;
+            save = candidate;
+            food = field<U::FDoubleProperty>(save, STR("PlayerFood"));
+            auto* map = field<U::FMapProperty>(save, STR("Flags"));
+            key = map ? U::CastField<U::FNameProperty>(map->GetKeyProp()) : nullptr;
+            value = map ? U::CastField<U::FIntProperty>(map->GetValueProp()) : nullptr;
+            if (!food || !key || !value || key->GetArrayDim() != 1 || value->GetArrayDim() != 1 ||
+                key->GetOffset_Internal() != 0 || key->GetSize() != sizeof(U::FName) || value->GetSize() != sizeof(int) ||
+                !key->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash) || fatigue().IsNone()) return false;
+            layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+                value->GetSize(), value->GetMinAlignment());
+            flags = map->ContainerPtrToValuePtr<U::FScriptMap>(save);
+            return value->GetOffset_Internal() == layout.ValueOffset && flags && flags->Num() >= 0 &&
+                flags->Num() <= flags->GetMaxIndex() && flags->GetMaxIndex() < 16384 &&
+                std::isfinite(food->GetPropertyValueInContainer(save));
+        }
+
+        auto hash() const { return [this](const void* raw) { return key->GetValueTypeHash(raw); }; }
+        auto equal() const { return [this](const void* a, const void* b) { return key->Identical(a, b); }; }
+
+        int flag(const U::FName& name) const
+        {
+            const auto* slot = flags->FindValue(&name, layout, hash(), equal());
+            return slot ? value->GetPropertyValue(slot) : 0;
+        }
+
+        bool seed()
+        {
+            const auto& name = fatigue();
+            auto* slot = flags->FindOrAdd(&name, layout, hash(), equal(), [&](void* raw_key, void* raw_value) {
+                key->InitializeValue(raw_key);
+                key->SetPropertyValue(raw_key, name);
+                value->InitializeValue(raw_value);
+            });
+            if (!slot) return false;
+            value->SetPropertyValue(slot, stock_cook_fatigue);
+            food->SetPropertyValueInContainer(save, stock_cook_food);
+            return flag(name) == stock_cook_fatigue && food->GetPropertyValueInContainer(save) == stock_cook_food;
+        }
+
+        std::string read() const
+        {
+            static const U::FName intox{STR("Player_Intox"), U::FNAME_Find};
+            return std::format("{:.6f},{},{}", food->GetPropertyValueInContainer(save), flag(fatigue()), flag(intox));
+        }
+    };
+
+    U::AActor* stock_cook_remote(const Seat& seat, std::string_view name)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* local = static_cast<U::AActor*>(seat.pawn.Get());
+        const auto observed = session::observe_host_roster(world, stock_cook_map, seat.controller.Get(), local, 1);
+        if (!observed.roster || observed.roster->guests.size() != 1) return nullptr;
+        const auto& guest = observed.roster->guests.front();
+        return guest.state == session::RosterMemberState::ready && guest.pawn_name == name &&
+            bool_field(guest.pawn, STR("Dead"), false) ? guest.pawn : nullptr;
+    }
+
+    bool stock_cook_approach(const Seat& seat, U::AActor* fire, U::AActor* guest)
+    {
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+        auto* capsule = object_field(guest, STR("CapsuleComponent"));
+        cook_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
+        auto* result = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
+        CrateFixtureFloor floor;
+        if (!guest || !exact(capsule, STR("/Script/Engine.CapsuleComponent")) ||
+            capsule->GetOuterPrivate() != guest || !result || !floor.qualified()) return false;
+        height.invoke(capsule);
+        const auto half_height = result->GetPropertyValueInContainer(height.data.data());
+        if (!std::isfinite(half_height) || half_height < 20 || half_height > 150) return false;
+
+        const auto point = fire->K2_GetActorLocation();
+        constexpr std::array offsets{std::array{0., -145.}, std::array{-145., 0.}, std::array{0., 145.}, std::array{145., 0.}};
+        for (const auto& offset : offsets)
+        {
+            const double x = point.X() + offset[0], y = point.Y() + offset[1];
+            const auto ground = floor.ground(guest, seat.pawn.Get(), fire, x, y, point.Z() + 250, point.Z() - 380);
+            if (!ground) continue;
+            const double z = *ground + half_height + 2;
+            if (std::hypot(145., z - point.Z()) > 220. ||
+                !guest->K2_TeleportTo(U::FVector{x, y, z}, guest->K2_GetActorRotation())) continue;
+            cook_calls::invoke_empty(guest, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            return true;
+        }
+#endif
+        return false;
+    }
+
+    U::UFunction* stock_cook_script(U::UObject* receiver, const U::TCHAR* name, int count, int size)
+    {
+        auto* function = receiver ? receiver->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find}) : nullptr;
+        if (!function || function->GetOuterPrivate() != receiver->GetClassPrivate() ||
+            function->GetNumParms() != count || function->GetParmsSize() != size ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return nullptr;
+        return function;
+    }
+
+    U::FProperty* stock_cook_add_input(U::AActor* fire, U::UFunction*& add)
+    {
+        add = fire->GetFunctionByNameInChain(U::FName{STR("AddFood"), U::FNAME_Find});
+        auto* base = find<U::UClass>(stock_cook_base);
+        if (!base || !add || add->GetOuterPrivate() != base || add->GetNumParms() != 1 ||
+            add->GetReturnProperty() || add->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return nullptr;
+        for (auto* property : U::TFieldRange<U::FProperty>(add, U::EFieldIterationFlags::None))
+            if (property->HasAnyPropertyFlags(U::CPF_Parm) && !property->HasAnyPropertyFlags(U::CPF_OutParm) &&
+                property->GetOffset_Internal() == 0 && property->GetArrayDim() == 1 &&
+                property->GetSize() == add->GetParmsSize() &&
+                (U::CastField<U::FDoubleProperty>(property) || U::CastField<U::FFloatProperty>(property) ||
+                    U::CastField<U::FIntProperty>(property))) return property;
+        return nullptr;
+    }
+
+    std::string stock_cook_eat(const Seat& seat, U::AActor* fire, U::FDoubleProperty* ready,
+                              const StockCookStats& stats, bool empty)
+    {
+        auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
+        auto* controller = seat.controller.Get();
+        const auto point = pawn->K2_GetActorLocation(), pot = fire->K2_GetActorLocation();
+        if (std::hypot(point.X() - pot.X(), point.Y() - pot.Y(), point.Z() - pot.Z()) > 230.)
+            return "stock_cook_approach_not_arrived";
+        ObjectArray menus(controller, STR("MenuStack"));
+        if (menus.size() != 0 || ready->GetPropertyValueInContainer(fire) != 0.)
+            return "stock_cook_guest_menu_or_pot_busy";
+
+        auto* library = find<U::UObject>(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
+        auto* menu_type = find<U::UClass>(stock_cook_widget);
+        auto* user_widget = find<U::UClass>(stock_cook_user_widget);
+        cook_calls::Call create{library, STR("/Script/UMG.WidgetBlueprintLibrary:Create"), 4, 32, true};
+        auto* type = create.param<U::FClassProperty>(STR("WidgetType"), 8, 8);
+        auto* add_menu = stock_cook_script(controller, STR("AddMenu"), 1, 8);
+        auto* add_parameter = field<U::FObjectProperty>(add_menu, STR("Menu"));
+        auto* close_menu = stock_cook_script(controller, STR("CloseMenu"), 1, 1);
+        auto* closed = field<U::FBoolProperty>(close_menu, STR("Success"));
+        U::UFunction* add_food{};
+        auto* add_input = empty ? nullptr : stock_cook_add_input(fire, add_food);
+        if (!menu_type || !user_widget || !menu_type->IsChildOf(user_widget) || !type || type->GetMetaClass().Get() != user_widget ||
+            !create.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !create.object(STR("OwningPlayer"), 16, STR("/Script/Engine.PlayerController")) ||
+            !create.object(STR("ReturnValue"), 24, stock_cook_user_widget, true) ||
+            !add_parameter || add_parameter->GetPropertyClass().Get() != user_widget ||
+            add_parameter->GetOffset_Internal() != 0 || !add_parameter->HasAnyPropertyFlags(U::CPF_Parm) ||
+            add_parameter->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
+            !closed || closed->GetOffset_Internal() != 0 || !closed->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !closed->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || (!empty && !add_input))
+            return "stock_cook_widget_schema_unavailable";
+        create.copy_at(0, controller);
+        create.copy_at(8, menu_type);
+        create.copy_at(16, controller);
+        create.invoke(library);
+        auto* menu = create.output(24);
+        auto* fire_ref = field<U::FObjectProperty>(menu, STR("FireRef"));
+        auto* reference_class = fire_ref ? fire_ref->GetPropertyClass().Get() : nullptr;
+        auto* press = find<U::UFunction>(stock_cook_button);
+        cook_calls::Call owner{menu, STR("/Script/UMG.Widget:GetOwningPlayer"), 1, 8};
+        if (!exact(menu, stock_cook_widget) || menu->GetWorld() != seat.world.Get() || !reference_class ||
+            !fire->IsA(reference_class) || !press || press->GetOuterPrivate() != menu_type ||
+            press->GetNumParms() || press->GetParmsSize() || press->GetReturnProperty() ||
+            press->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            !owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.PlayerController"), true))
+            return "stock_cook_widget_unavailable";
+        owner.invoke(menu);
+        if (owner.output(0) != controller) return "stock_cook_widget_owner_unavailable";
+
+        if (add_input)
+        {
+            alignas(double) std::array<std::byte, sizeof(double)> arguments{};
+            if (auto* convert = U::CastField<U::FDoubleProperty>(add_input)) convert->SetPropertyValueInContainer(arguments.data(), 40.);
+            else if (auto* convert = U::CastField<U::FFloatProperty>(add_input)) convert->SetPropertyValueInContainer(arguments.data(), 40.f);
+            else U::CastField<U::FIntProperty>(add_input)->SetPropertyValueInContainer(arguments.data(), 40);
+            fire->ProcessEvent(add_food, arguments.data());
+            if (!cook_calls::live_actor(fire, static_cast<U::UWorld*>(seat.world.Get())))
+                return "stock_cook_widget_pot_retired";
+            // Make one already cooked portion available without waiting out the stock cooking timer.
+            ready->SetPropertyValueInContainer(fire, 20.);
+        }
+        fire_ref->SetObjectPropertyValue(fire_ref->ContainerPtrToValuePtr<void>(menu), fire);
+        controller->ProcessEvent(add_menu, &menu);
+        if (menus.size() != 1 || menus.at(0) != menu || object_field(menu, STR("FireRef")) != fire)
+        {
+            if (add_input) ready->SetPropertyValueInContainer(fire, 0.);
+            return "stock_cook_widget_not_mounted";
+        }
+
+        const auto before = stats.read();
+        menu->ProcessEvent(press, nullptr);
+        if (!live(stats.save) || object_field(pawn, STR("Save")) != stats.save ||
+            !cook_calls::live_actor(fire, static_cast<U::UWorld*>(seat.world.Get())))
+            return "stock_cook_eat_scope_changed";
+        const auto after = stats.read();
+        const auto remaining = ready->GetPropertyValueInContainer(fire);
+        if (menus.size() == 1 && menus.at(0) == menu)
+        {
+            std::uint8_t result{};
+            controller->ProcessEvent(close_menu, &result);
+        }
+        if (menus.size() != 0) return "stock_cook_widget_left_open";
+        return std::format("stock-cook-eat\t{}\t{}\t{:.6f}", before, after, remaining);
+    }
+
+    std::string stock_cooked_meal_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pot = stock_cook_pot(world);
+        auto* ready = field<U::FDoubleProperty>(pot, STR("Food_AmmountReady"));
+        auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
+        StockCookStats local;
+        if (!stock_cooked_meal_fixture_enabled() || !ready || !bool_field(seat.pawn.Get(), STR("Dead"), false) ||
+            !local.bind(canonical) || object_field(seat.pawn.Get(), STR("Save")) != canonical)
+            return "stock_cook_fixture_scope_unavailable";
+        const auto remaining = ready->GetPropertyValueInContainer(pot);
+        if (!std::isfinite(remaining) || remaining < 0.) return "stock_cook_fixture_portions_unavailable";
+
+        if (role == Role::client)
+        {
+            if (request.action == 55) return stock_cook_eat(seat, pot, ready, local, request.pawn == "empty");
+            if (request.action == 56) return std::format("stock-cook-state\t{}\t-\t{:.6f}", local.read(), remaining);
+            return "stock_cook_guest_action_unavailable";
+        }
+
+        auto* guest = stock_cook_remote(seat, request.pawn);
+        auto* detached = object_field(guest, STR("Save"));
+        StockCookStats remote;
+        if (detached == canonical || !remote.bind(detached)) return "stock_cook_fixture_detached_save_unavailable";
+        if (request.action == 56)
+            return std::format("stock-cook-state\t{}\t{}\t{:.6f}", local.read(), remote.read(), remaining);
+        if (request.action != 54 || remaining != 0.) return "stock_cook_host_action_unavailable";
+        if (!stock_cook_approach(seat, pot, guest)) return "stock_cook_fixture_floor_unavailable";
+        if (!remote.seed()) return "stock_cook_fixture_seed_unverified";
+        return "stock-cook-staged";
+    }
+}
