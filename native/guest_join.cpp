@@ -564,13 +564,17 @@ static save::TitleResult begin_ordinary_guest(const title::Input& current, std::
     std::optional<WorldStart> clock;
     if (start) clock = WorldStart{start->seed, start->milliseconds, start->static_seed};
     std::optional<RecoveryArrival> recovery;
-    // Retain the confirmed wipe only along its authorized rejoin, including
-    // a retry before any placement was attempted. The new world owns its pawn.
-    if (rejoining && guest->recovery && !guest->recovery->receipt &&
-        guest->recovery->destination_visit == visit && guest->recovery->route.destination == map &&
-        guest->recovery->save.Get() == staged.save &&
+    // A returning guest may lose its connection after placement but before
+    // the worker acknowledges arrival. Preserve authorization for the exact
+    // destination and private save, and require a new receipt for the new pawn.
+    if (rejoining && guest->recovery && guest->recovery->destination_visit == visit &&
+        guest->recovery->route.destination == map && guest->recovery->save.Get() == staged.save &&
         (guest->recovery->source_visit == guest->visit || guest->recovery->destination_visit == guest->visit))
-        recovery = guest->recovery;
+    {
+        const auto& held = *guest->recovery;
+        recovery = RecoveryArrival{held.source_visit, held.destination_visit, held.wipe, held.character,
+            held.route, held.source, held.save, {}};
+    }
     auto previous = rejoining ? std::make_unique<Guest>(std::move(*guest)) : nullptr;
     guest.emplace(Guest{std::string{id}, std::string{session}, std::string{visit}, std::string{map},
         {map.begin(), map.end()}, std::move(clock), port, U::FWeakObjectPtr{current.world}, U::FWeakObjectPtr{staged.save}});

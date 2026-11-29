@@ -79,6 +79,14 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         return wipe_chooser::KeepPolicy::selectable;
     }
 
+    std::string wipe_decimal(double value)
+    {
+        std::array<char, 32> digits{};
+        const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value,
+            std::chars_format::general, std::numeric_limits<double>::max_digits10);
+        return error == std::errc{} ? std::string(digits.data(), end) : "-";
+    }
+
     struct WipeReply
     {
         std::string_view outcome, reason;
@@ -124,8 +132,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto& pos = rest.position;
         const auto& rot = rest.rotation;
         append_loot_columns(rows, {"rest", rest.actor, rest.placement, rest.bed.empty() ? "-" : rest.bed,
-            std::to_string(pos[0]), std::to_string(pos[1]), std::to_string(pos[2]),
-            std::to_string(rot[0]), std::to_string(rot[1]), std::to_string(rot[2]),
+            wipe_decimal(pos[0]), wipe_decimal(pos[1]), wipe_decimal(pos[2]),
+            wipe_decimal(rot[0]), wipe_decimal(rot[1]), wipe_decimal(rot[2]),
             rest.rules.extraction ? "1" : "0", rest.rules.drop_bone_pile ? "1" : "0",
             rest.rules.lose_slot_per_death ? "1" : "0", std::to_string(rest.rules.keep_slots)});
     }
@@ -145,8 +153,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         append_wipe_anchor(rows, *wipe.rest);
         for (const auto& placement : wipe.placements)
             append_loot_columns(rows, {"member", placement.character, placement.pawn,
-                std::to_string(placement.position[0]), std::to_string(placement.position[1]),
-                std::to_string(placement.position[2]), std::to_string(placement.health)});
+                wipe_decimal(placement.position[0]), wipe_decimal(placement.position[1]),
+                wipe_decimal(placement.position[2]), wipe_decimal(placement.health)});
         return rows;
     }
 
@@ -278,7 +286,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto append_vitals = [&] {
             std::string body;
             for (const auto& [character, health] : wipe.departure_vitals)
-                append_loot_columns(body, {character, std::to_string(health)});
+                append_loot_columns(body, {character, wipe_decimal(health)});
             return WipeReply{"prepared", "-", std::move(body)};
         };
         if (!wipe.departure_vitals.empty())
@@ -355,6 +363,19 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             wipe.route->destination != value[4] || wipe.identifier != value[5] ||
             wipe.departure_vitals.size() != (fields.count - 7) / 2 + 1 || !stock_generation(value[6]))
             return refusal("native_wipe_travel_source_changed");
+        const auto visit = unsigned_field(wipe.visit);
+        if (!visit || !*visit || std::ranges::any_of(wipe.seats, [&](const ResidentWipeSeat& seat) {
+            auto* pawn = static_cast<RC::Unreal::AActor*>(seat.pawn.Get());
+            if (!pawn) return true;
+            const auto target = resident_party_host_target(world, wipe.map, wipe.scope, wipe.visit,
+                seat.owner, RC::to_utf8_string(pawn->GetFullName()));
+            if (!target || target->pawn != pawn || target->save != seat.save.Get() || !party_view::downed(*target))
+                return true;
+            const auto posture = std::ranges::find_if(resident_party_projections,
+                [&](const PartyProjection& entry) { return entry.matches(*target); });
+            return posture == resident_party_projections.end() || posture->state != party_view::State::downed ||
+                !death::resident_hit_matches(world, pawn, target->save, *visit, posture->sequence);
+        })) return refusal("native_wipe_travel_source_changed");
         std::array<guests::TravelSave, 3> saves;
         const auto count = (fields.count - 7) / 2;
         for (std::size_t index = 0; index < count; ++index)
@@ -407,8 +428,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             return wipe_error(result.reason);
         const auto& placed = result.placements.front();
         std::string row;
-        append_loot_columns(row, {std::to_string(placed.position[0]), std::to_string(placed.position[1]),
-            std::to_string(placed.position[2]), std::to_string(placed.health)});
+        append_loot_columns(row, {wipe_decimal(placed.position[0]), wipe_decimal(placed.position[1]),
+            wipe_decimal(placed.position[2]), wipe_decimal(placed.health)});
         return {"placed", "-", std::move(row)};
     }
 

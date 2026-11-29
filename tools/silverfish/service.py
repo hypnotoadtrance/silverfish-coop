@@ -1370,6 +1370,9 @@ class Host:
                 source_revision = await self.checkpoint_native(bridge, require_guest_frames=required)
             elif wipe_travel.source_revision is not None:
                 source_revision = wipe_travel.source_revision
+                if self.store.revision != source_revision:
+                    wipe_travel.invalidate_checkpoint()
+                    return {"ok": False, "error": "wipe_recovery_checkpoint_changed"}
             else:
                 source_party = self.resident_wipe.checkpoint_party(self, wipe_travel)
                 source_revision = await self.checkpoint_native(bridge, source_party, require_guest_frames=required)
@@ -1405,6 +1408,9 @@ class Host:
                         and (observed_roster.get("state"), observed_roster.get("driver"))
                         != ("qualified", expected_roster.get("driver")))):
                 return {"ok": False, "error": "travel_source_changed"}
+            if wipe_travel and (snapshot.get("save_scope"), snapshot.get(native_resident_party.VISIT_ROW)) != (
+                    self.resident_wipe.draft.visit[1:]):
+                return {"ok": False, "error": "native_wipe_travel_source_changed"}
             live_roles = self.roles()
             if (exit_crossing is not None or wipe_travel) and live_roles != roles:
                 return {"ok": False, "error": "travel_source_changed"}
@@ -1429,7 +1435,13 @@ class Host:
         if resident_travel:
             if not departure_proof or not self.native_profile:
                 return {"ok": False, "error": "native_roster_unavailable"}
-            host_slot, committed_guests = self.committed_travel_departure(source_revision, current, characters)
+            try:
+                host_slot, committed_guests = self.committed_travel_departure(source_revision, current, characters)
+            except RuntimeError:
+                if not wipe_travel:
+                    raise
+                wipe_travel.invalidate_checkpoint()
+                return {"ok": False, "error": "wipe_recovery_checkpoint_changed"}
             source_guest_pawns = dict(zip(characters, exact_guests[3::4], strict=True))
             if wipe_travel:
                 wipe_travel.generations = committed_guests
@@ -1485,6 +1497,8 @@ class Host:
                     try:
                         departure = await bridge.command(command, *departure_args)
                     except (OSError, RuntimeError, ValueError) as error:
+                        if wipe_travel and str(error) == "wipe_recovery_checkpoint_changed":
+                            wipe_travel.invalidate_checkpoint()
                         if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable"}
                                                 or wipe_travel and str(error).startswith(("native_wipe_", "party_recovery_",
                                                                                         "wipe_recovery_"))):

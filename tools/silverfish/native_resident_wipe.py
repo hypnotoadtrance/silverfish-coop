@@ -202,6 +202,10 @@ class WipeTravel:
     source_revision: int | None = None
     generations: dict[str, dict] = field(default_factory=dict)
 
+    def invalidate_checkpoint(self):
+        self.source_revision = None
+        self.generations.clear()
+
     def position(self, actors, actor):
         index = sorted(actors - {"host"}).index(actor)
         radius = 135
