@@ -144,15 +144,31 @@ namespace
         if (request.action != 93 || witness.world.Get() == world || !original || *held_flag || *gripped ||
             object_field(pawn, STR("HeldObject")))
             return "stock_host_prop_fixture_stock_grab_unavailable";
+        auto* range_field = field<U::FDoubleProperty>(pawn, STR("InteractionRange"));
+        auto* distance_field = field<U::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
+        const auto stock_reach = range_field ? range_field->GetPropertyValueInContainer(pawn) : 0.;
+        if (!distance_field || !std::isfinite(stock_reach) || stock_reach <= 0. || stock_reach > 1000.)
+            return "stock_host_prop_fixture_stock_reach_unavailable";
         HostPropWitness trial{world, pawn, actor, handle, pawn->K2_GetActorLocation(), pawn->K2_GetActorRotation(), *original, {}};
-        std::string attempts;
+        std::string attempts = std::format(" stock_reach={:.1f}", stock_reach);
+        auto floor_hint = *center;
+        // Prefer the floor near the typewriter. The shared probe starts 300 cm
+        // above the hint and can otherwise choose the roof above the placed prop.
+        floor_hint[2] -= 250.;
         std::size_t next = 0;
         for (int attempt = 0; attempt < 8; ++attempt)
         {
-            if (!stock_merchant_approach(seat, pawn, actor, *center, attempt > 0, next))
+            if (attempt == 4)
             {
-                attempts += " no_floor";
-                break;
+                floor_hint = *center;
+                next = 0;
+            }
+            if (!stock_merchant_approach(seat, pawn, actor, floor_hint, attempt % 4 != 0, next))
+            {
+                attempts += attempt < 4 ? " no_near_floor" : " no_floor";
+                if (attempt >= 4) break;
+                attempt = 3;
+                continue;
             }
             const auto eye = zone_fixture_vector(camera, host_prop_location);
             if (!eye)
@@ -163,9 +179,9 @@ namespace
             const double x = (*center)[0] - (*eye)[0], y = (*center)[1] - (*eye)[1], z = (*center)[2] - (*eye)[2];
             const double horizontal = std::hypot(x, y);
             const double reach = std::hypot(horizontal, z);
-            if (horizontal < 40. || reach > 210.)
+            if (horizontal < 1.)
             {
-                attempts += std::format(" reach={:.1f}", reach);
+                attempts += " no_bearing";
                 continue;
             }
             constexpr double degrees = 180. / std::numbers::pi;
@@ -197,14 +213,19 @@ namespace
                     attempts += " view";
                     break;
                 }
-                if (stock_melee_focus(pawn, actor))
+                const bool exact_focus = stock_melee_focus(pawn, actor);
+                const auto hit_distance = distance_field->GetPropertyValueInContainer(pawn);
+                // Match the strict stock Grab_Release_Object range check using
+                // the hit distance. The mesh origin can be farther than the surface.
+                if (exact_focus && std::isfinite(hit_distance) && hit_distance > 0. && hit_distance < stock_reach)
                 {
                     focused = true;
                     break;
                 }
                 auto* hit = object_field(pawn, STR("ActorBeingLookedAt"));
                 const auto name = live(hit) ? RC::to_utf8_string(hit->GetFName().ToString()) : std::string{"none"};
-                attempts += std::format(" {:.0f}/{:.0f}={}", reach, height, name.substr(0, 36));
+                attempts += std::format(" {:.0f}/{:+.0f}/{:.0f}={}:{:.0f}", reach, z, height,
+                    name.substr(0, 24), hit_distance);
                 if (!melee_fixture::restore_stock_camera_pose(camera, trial.camera_pose))
                     return "stock_host_prop_fixture_failed_focus_view_restore";
             }
