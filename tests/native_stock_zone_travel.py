@@ -3419,10 +3419,11 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
                                           and row.get("player_id") == player
                                           and row.get("time_unix", 0) >= since), None),
                              "the guest's stock swing on the host avatar", timeout=4)
-        assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+        mirror = assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
         runtime.write_json(shared / "b-stock-melee-proof.json", {
             **identity, "verified": True, "target": target, "guid": guid, "before": before, "after": after,
             "displacement_cm": displacement, "speed_cm_s": speed, "contact": contact, "avatar_clip": cue["clip"],
+            "prior_checkpoint_mirror": mirror,
         })
     except BaseException as error:
         failure = error
