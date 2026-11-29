@@ -199,6 +199,7 @@ namespace
     constexpr std::string_view prop_action = "native-prop-carry";
     constexpr std::string_view prop_arm_action = "native-prop-carry-arm-filter";
     constexpr std::string_view prop_refuse_action = "native-prop-carry-refuse";
+    constexpr std::size_t prop_handoff_fields = 24;
     namespace guest_prop = silverfish::native_stock_guest_prop_carry;
     namespace host_prop = silverfish::native_stock_host_guest_prop;
 
@@ -430,8 +431,15 @@ namespace
     {
         if (resident_loot_command(action)) return 69;
         if (action == NativeCommand::resident_storm) return 18;
-        if (action == NativeCommand::resident_prop_host) return 24;
+        if (action == NativeCommand::resident_prop_host) return prop_handoff_fields;
         return action == NativeCommand::resident_world_view ? 27 : 17;
+    }
+
+    bool resident_prop_host_fields(std::span<const std::string_view> fields)
+    {
+        if (fields.size() == 17) return fields[4] == "grab";
+        return (fields.size() == 12 || fields.size() == prop_handoff_fields) &&
+            (fields[4] == "drop" || fields[4] == "throw");
     }
 
     bool resident_weather_field_count(NativeCommand action, std::size_t count)
@@ -4240,9 +4248,8 @@ namespace
     void dispatch_resident_prop_host(std::int64_t ticket, std::span<const std::string_view> fields,
         std::string_view status, RC::Unreal::UEngine* engine)
     {
-        const bool grabbing = fields.size() > 4 && fields[4] == "grab";
-        if (!claim_native_command(ticket, NativeCommand::resident_prop_host, grabbing ? fields.size() == 17 :
-            (fields.size() == 12 || fields.size() == 24) && (fields[4] == "drop" || fields[4] == "throw"))) return;
+        if (!claim_native_command(ticket, NativeCommand::resident_prop_host, resident_prop_host_fields(fields))) return;
+        const bool grabbing = fields[4] == "grab";
         namespace host = silverfish::native_host_resume;
         namespace guests = silverfish::native_host_guest_save;
         auto* world = silverfish::native_title_startup::command_world(engine);
@@ -4280,7 +4287,7 @@ namespace
         else
         {
             std::optional<host_prop::BodyPose> solved;
-            if (fields.size() == 24)
+            if (fields.size() == prop_handoff_fields)
             {
                 const auto location = parse_prop_axes(fields.subspan(8, 3).first<3>(), 1.0e7);
                 const auto rotation = parse_prop_axes(fields.subspan(11, 3).first<3>(), 360);
@@ -6648,7 +6655,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             ((resident_layout || resident_consumable) && parsed->count != 6) ||
             (resident_combat && parsed->count != 8) ||
             (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||
-            (host_carry && parsed->count != 11 && parsed->count != 16 && parsed->count != 23) ||
+            (host_carry && !resident_prop_host_fields({parsed->values.data(), parsed->count})) ||
             (guest_carry_arm && parsed->count != 6) || (guest_carry_refuse && parsed->count != 3) ||
             (power_project && (parsed->count < 6 || parsed->count > 5 + resident_power_project_limit)) ||
             (resident_weather && !resident_weather_field_count(native_action, parsed->count)) ||
