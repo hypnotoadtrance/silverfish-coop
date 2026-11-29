@@ -131,7 +131,7 @@ namespace
         std::string identity;
         std::uint64_t sequence{};
         Clock::time_point expires{};
-        bool hidden{}, enabled{}, announced{}, ready{}, retiring{};
+        bool stock_saving{}, hidden{}, enabled{}, announced{}, ready{}, retiring{};
         float opacity{};
         std::optional<RenderBackup> backup;
         StockFrame player_baseline, stock_baseline;
@@ -193,11 +193,7 @@ namespace
         engine::Call owner{widget, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, sizeof(void*)};
         if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return false;
         owner.invoke(widget);
-        const auto* stock_owner = owner.output(0);
-        // Stock barter can mount without an OwningPlayer. Check its controller stack and bound
-        // PlayerFP and GameInstanceFP before the caller admits that widget.
-        return (!stock_owner || stock_owner == pawn) &&
-            engine::read_bool(widget, STR("/Script/UMG.Widget:IsInViewport")) == true;
+        return owner.output(0) == pawn && engine::read_bool(widget, STR("/Script/UMG.Widget:IsInViewport")) == true;
     }
 
     bool linked_menu(const Screen& current, U::UWorld* world)
@@ -206,7 +202,8 @@ namespace
         auto* trader = current.trader.Get();
         auto* npc = current.npc.Get();
         return same_widget(current) && object_field(widget, STR("Trader")) == trader &&
-            flag(trader, STR("Save")) == !current.backup.has_value() && npc && barter::linked_npc(trader, world) == npc &&
+            flag(trader, STR("Save")) == (!current.backup && current.stock_saving) && npc &&
+            barter::linked_npc(trader, world) == npc &&
             silverfish::campaign_npc::is_actor_in_visible_world(static_cast<U::AActor*>(npc), world);
     }
 
@@ -683,7 +680,7 @@ namespace
         accepts->SetPropertyValueInContainer(trader, backup.accepts_cash);
         seed->SetPropertyValueInContainer(trader, backup.seed);
         minimum->SetPropertyValueInContainer(trader, backup.minimum);
-        save_enabled->SetPropertyValueInContainer(trader, true);
+        save_enabled->SetPropertyValueInContainer(trader, current.stock_saving);
 
         if (same_widget(current) && menus(current.room.controller.Get(), current.widget.Get()).present)
         {
@@ -695,7 +692,8 @@ namespace
                 current.widget.Get()->ProcessEvent(widget->balance, nullptr);
             }
         }
-        return inventory->Identical(items, before) && old_tastes && preferences.property->Identical(actual_tastes, old_tastes.get());
+        return save_enabled->GetPropertyValueInContainer(trader) == current.stock_saving &&
+            inventory->Identical(items, before) && old_tastes && preferences.property->Identical(actual_tastes, old_tastes.get());
     }
 
     std::string_view paint_catalog(Screen& current, const catalog_api::NpcBarterCatalog& catalog)
@@ -1153,13 +1151,15 @@ namespace
         auto* trader = object_field(widget, STR("Trader"));
         auto* npc = barter::linked_npc(trader, snapshot.world);
         auto* pawn = snapshot.pawns.front().actor;
-        if (!npc || flag(trader, STR("Save")) != true ||
+        const auto stock_saving = flag(trader, STR("Save"));
+        // Replicated NPCs use stock non-saving barter. Preserve that policy through repaint and close.
+        if (!npc || !stock_saving ||
             !silverfish::campaign_npc::is_actor_in_visible_world(static_cast<U::AActor*>(npc), snapshot.world) ||
             !owned_menu(widget, pawn)) return;
         Room room{snapshot.world, snapshot.controller, pawn, snapshot.server_connection, admitted->save,
             object_field(snapshot.world, STR("OwningGameInstance")), std::string{admitted->session}, std::string{admitted->visit},
             std::string{admitted->map}, std::string{admitted->scope}, snapshot.pawns.front().name};
-        screen.emplace(Screen{std::move(room), widget, trader, npc, {}, ++sequence, Clock::now() + wait_for_catalog});
+        screen.emplace(Screen{std::move(room), widget, trader, npc, {}, ++sequence, Clock::now() + wait_for_catalog, *stock_saving});
         if (!same_widget(*screen) || !freeze(*screen))
         {
             screen.reset();
