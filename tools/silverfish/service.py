@@ -130,7 +130,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         *native_finite_shop.ACTIONS, native_npc_barter.OPEN, native_npc_barter.EXCHANGE,
                         *native_resident_barter.ACTIONS,
                         native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_enemy_loot.CLAIM, native_stock_enemy_drops.CLAIM,
-                        native_resident_placed_pickup.ACTION, native_broker.RESIDENT_INTERACT,
+                        native_resident_placed_pickup.ACTION, native_broker.RESIDENT_INTERACT, native_broker.RESIDENT_ACCEPT,
                         native_mushrooms.CLAIM, native_critters.ACTION,
                         native_prop_carry.ACTION, native_flare.ACTION,
                         *native_guest_weapon.GUEST_ACTIONS, native_guest_weapon.SELECT_EQUIPMENT,
@@ -845,6 +845,8 @@ class Host:
             await self.resident_drops.reconcile(self, bridge)
             if self.resident_drops.pending:
                 raise party.RuleError(resident_drops.PENDING)
+        if self.last_game.get("native_buried_birth_pending"):
+            raise party.RuleError("host_save_capture_pending_buried_reward")
         if self.native_profile is None:
             if typed_inventory:
                 raise RuntimeError("The typed inventory requires a stock campaign checkpoint")
@@ -2858,7 +2860,8 @@ class Host:
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
-            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS, native_broker.RESIDENT_INTERACT,
+            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS,
+            native_broker.RESIDENT_INTERACT, native_broker.RESIDENT_ACCEPT,
             native_prop_carry.ACTION, native_prop_carry.AIM, native_resident_bags.RECOVER, native_resident_bags.PAGE,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
@@ -3112,6 +3115,8 @@ class Host:
                 result = await native_broker.interact(self, bridge, character, target)
             elif action == native_broker.RESIDENT_INTERACT and self.resident_native_host:
                 result = await native_broker.interact_resident(self, bridge, character, target)
+            elif action == native_broker.RESIDENT_ACCEPT and self.resident_native_host:
+                result = await native_broker.accept_resident(self, bridge, character, target)
             elif action in (native_dialogue.OPEN, native_dialogue.CHOOSE):
                 if not self.dialogue_sessions:
                     raise party.RuleError("native_dialogue_unavailable")
@@ -5372,11 +5377,13 @@ class Host:
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
             if not self.stopping and self.last_game.get(resident_drops.CAPABILITY):
                 await self.service_resident_inventory_drops(bridge)
+            buried_pending = self.last_game.get("native_buried_birth_pending")
             if not self.stopping and self.party.get(native_resident_bags.LEDGER):
                 await self.resident_bags.sync(self, bridge)
             if pause_exit is not None and not self.stopping:
                 pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 can_end = (not (self.transitioning or self.native_checkpoint_unsafe or self.party.get("wipe"))
+                           and not buried_pending
                            and not self.resident_placed_pickups.pending
                            and not self.resident_bags.pending
                            and not (self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending)
@@ -5398,16 +5405,17 @@ class Host:
                     await self.service_resident_broker_station(bridge)
             if not self.stopping:
                 await self.service_resident_placed_pickups(bridge)
-                if not self.resident_placed_pickups.pending:
+                if not self.resident_placed_pickups.pending and not buried_pending:
                     await self.service_native_rest_requests(bridge)
             if not self.stopping:
-                if not self.resident_placed_pickups.pending and not self.resident_drops.pending:
+                if not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending:
                     await self.service_resident_transport(bridge, transport)
                     if not self.stopping:
                         await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
                 if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
+                        and not buried_pending
                         and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
                     await self.resident_wipe.advance(self, bridge, transport)
                 if board and not self.stopping and not self.native_checkpoint_unsafe:
@@ -6490,6 +6498,7 @@ class Client:
         self.world_view_projected_at = 0.0
         self.anomaly_playback = native_anomaly_effects.Playback()
         self.acid_pool_playback = native_anomaly_effects.AcidPoolPlayback()
+        self.fixed_explosive_playback = native_anomaly_effects.FixedExplosivePlayback()
         self.destructible_playback = native_destructibles.Playback()
         self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
@@ -7911,6 +7920,8 @@ class Client:
                 await self.resident_placed_pickup_view.project(self, placed)
             if acid := self.gameplay.get(native_anomaly_effects.ACID_POOLS):
                 await self.acid_pool_playback.project_resident(self, acid, visit)
+            if fixed := self.gameplay.get(native_anomaly_effects.FIXED_EXPLOSIVES):
+                await self.fixed_explosive_playback.project_resident(self, fixed, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:
@@ -8612,6 +8623,10 @@ class Client:
                         if scope is not None and identity == (*scope[:2], self.last_game.get("save_scope"), *scope[2:]):
                             operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:broker:{sequence}").hex
                             inputs.append((operation, f"{scope[1]}|{station}"))
+                    for identity, sequence, speaker, quest in self.bridge.resident_broker_offers():
+                        if scope is not None and identity == (*scope[:2], self.last_game.get("save_scope"), *scope[2:]):
+                            operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:broker-offer:{sequence}").hex
+                            inputs.append((operation, native_board_contract.menu_target(scope[1], speaker, quest)))
                     if scope is not None:
                         selected = self.last_game.get("save_scope")
                         if len(drop_requests) < _LOCAL_STOCK_INPUT_BACKLOG:
@@ -8963,6 +8978,8 @@ class Client:
         return result
 
     async def apply_stock_interaction(self, scope, operation, target):
+        if isinstance(target, str) and target.startswith(f"{scope[1]}|{native_broker.BROKER}|"):
+            return await self.gameplay_action(native_broker.RESIDENT_ACCEPT, operation, target)
         if target == f"{scope[1]}|{native_broker.STATION}":
             result = await self.gameplay_action(native_broker.RESIDENT_INTERACT, operation, target)
             if self.stock_interaction_scope() == scope:

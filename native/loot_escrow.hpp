@@ -61,7 +61,7 @@ namespace silverfish::loot_escrow
         std::string_view guid, int quantity, int ammo);
     ClaimResult claim_dropped_stock_row(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
-        std::string_view guid);
+        std::string_view guid, std::string_view pickup_flag = {});
 
     struct PlacedSourceChange
     {

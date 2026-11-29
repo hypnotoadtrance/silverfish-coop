@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_host_dig as stock, native_host_dig_live as dig, native_world_loot, party
+from tools.silverfish.service import Host
 from tools.silverfish.travel import BLACK_MARKET, CROSSROADS
 
 
@@ -29,6 +30,21 @@ def custody(state):
     if state == "escrowed":
         row["escrow"] = dict(slot=SLOT, map=CROSSROADS, size=1536, sha256="d" * 64)
     return row
+
+
+class ResidentDigCheckpointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_permanent_excavation_defers_checkpoint_until_adoption(self):
+        host = SimpleNamespace(resident_bags=SimpleNamespace(pending={}),
+            resident_placed_pickups=SimpleNamespace(pending={}), native_profile=None,
+            last_game={"native_buried_birth_pending": True}, commit_checkpoint=AsyncMock(return_value=8))
+        bridge = SimpleNamespace(command=AsyncMock())
+        with self.assertRaisesRegex(party.RuleError, "host_save_capture_pending_buried_reward"):
+            await Host.checkpoint_native(host, bridge)
+        bridge.command.assert_not_awaited()
+        host.commit_checkpoint.assert_not_awaited()
+        host.last_game.clear()
+        self.assertEqual(await Host.checkpoint_native(host, bridge), 8)
+        host.commit_checkpoint.assert_awaited_once()
 
 
 class GuestDigTests(unittest.IsolatedAsyncioTestCase):

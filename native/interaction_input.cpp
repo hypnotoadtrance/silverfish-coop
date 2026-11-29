@@ -262,6 +262,7 @@ namespace
         Unreal::FWeakObjectPtr revive_peer{};
         bool placed_loose_pickup{};
         bool broker_station{};
+        std::string_view broker_offer;
     };
 
     struct ResidentInteraction
@@ -1371,12 +1372,14 @@ namespace
     void record_resident_ignition(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
     void intercept_resident_loose_pickup(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void intercept_resident_broker_station(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
+    void observe_resident_broker_response(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
 
     void route_interaction(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters,
         Unreal::FFrame* frame = nullptr)
     {
         intercept_resident_loose_pickup(iteration, actor, function, parameters, frame);
         intercept_resident_broker_station(iteration, actor, function, parameters, frame);
+        observe_resident_broker_response(iteration, actor, function, parameters);
         record_resident_ignition(iteration, actor, function, parameters);
         intercept_critter_pickup(iteration, actor, function, parameters);
         intercept_stock_switch(iteration, actor, function, parameters);
@@ -1575,7 +1578,7 @@ namespace
         {
             auto& pending = resident.receipts[(resident.first + offset) % pending_limit];
             if (pending.focus.Get() == component && !pending.desired_power && !pending.revive_peer.Get() &&
-                !pending.broker_station)
+                !pending.broker_station && pending.broker_offer.empty())
                 return &pending;
         }
         return nullptr;
@@ -1688,6 +1691,50 @@ namespace
             ++resident.count;
         }
         resident.event_press = {};
+    }
+
+    void observe_resident_broker_response(Iteration& iteration, Unreal::UObject* response, Unreal::UFunction* function,
+        const void* parameters)
+    {
+        if (!resident.binding.generation || resident.binding.host ||
+            resident.map != "/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01" ||
+            !function || iteration.OriginalFunctionCallPrevented()) return;
+        static const Unreal::FName click{STR("BndEvt__PlayerResponce_Widget_Button_0_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature")};
+        static const Unreal::FName graph{STR("ExecuteUbergraph_PlayerResponce_Widget")};
+        const auto name = function->GetFName();
+        if (name != click && name != graph) return;
+        if (!live(response) || function->GetOuterPrivate() != response->GetClassPrivate() ||
+            function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+        if (name == graph)
+        {
+            auto* entry = input<Unreal::FIntProperty>(function, STR("EntryPoint"), 0);
+            if (!parameters || !entry || function->GetParmsSize() != sizeof(std::int32_t) ||
+                entry->GetPropertyValueInContainer(parameters) != 423) return;
+        }
+        else if (function->GetNumParms() || function->GetParmsSize() || function->GetReturnProperty()) return;
+
+        auto* pawn = resident.binding.pawn.Get();
+        if (!silverfish::native_interaction_input::resident_loose_pickup_active(pawn)) return;
+        auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
+        auto* menu = top_menu_for(resident.binding.controller.Get());
+        namespace broker = silverfish::native_broker_input;
+        const auto* offer = broker::selected_offer(world, pawn, menu, response);
+        if (!offer) return;
+
+        const auto now = Clock::now();
+        prune_resident_presses(now);
+        if (resident.count == pending_limit || resident_sequence == max_sequence) return;
+        auto* speaker = broker::resident_speaker(world);
+        if (!speaker) return;
+        for (std::size_t offset = 0; offset < resident.count; ++offset)
+        {
+            const auto& receipt = resident.receipts[(resident.first + offset) % pending_limit];
+            if (receipt.focus.Get() == speaker && receipt.broker_offer == offer->id) return;
+        }
+        // The stock response still closes the dialogue and applies its local presentation.
+        resident.receipts[(resident.first + resident.count) % pending_limit] = {
+            ++resident_sequence, now + receipt_lifetime, speaker, {}, {}, false, false, offer->id};
+        ++resident.count;
     }
 
     void record_resident_ignition(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function,
@@ -3783,7 +3830,7 @@ namespace silverfish::native_interaction_input
         if (!resident.count) return {};
         const auto& press = resident.receipts[resident.first];
         return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
-            press.placed_loose_pickup, press.broker_station};
+            press.placed_loose_pickup, press.broker_station, press.broker_offer};
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)

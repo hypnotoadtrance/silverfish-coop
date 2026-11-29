@@ -4,7 +4,7 @@
 #include <optional>
 #include <string_view>
 
-namespace RC::Unreal { class FName; class UObject; class UWorld; }
+namespace RC::Unreal { class AActor; class FName; class UObject; class UWorld; }
 
 namespace silverfish::session_observation { struct Snapshot; }
 
@@ -27,6 +27,10 @@ namespace silverfish::native_stock_prop_motion
 
     // Use the admitted ordinary listen-host snapshot on the game thread.
     void observe_stock_loot_birth(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
+    unsigned guest_runtime_reference(RC::Unreal::UWorld* world, RC::Unreal::UObject* connection,
+        RC::Unreal::UObject* actor);
+    RC::Unreal::AActor* resolve_runtime_reference(RC::Unreal::UWorld* world, std::string_view scope, unsigned reference);
+    RC::Unreal::UObject* runtime_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope);
     void clear_ordinary_host();
 }

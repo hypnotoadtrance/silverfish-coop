@@ -43,21 +43,25 @@ class DropRefused(party.RuleError):
     """The stock game returned an exact, terminal refusal."""
 
 
-def encode_report(epoch, columns, area):
+def encode_report(epoch, columns, area, *, buried=False):
     actor, guid, item, quantity, ammo, *payload = columns
-    if len(payload) != 10 or not _INTEGER.fullmatch(quantity) or not _INTEGER.fullmatch(ammo):
+    if len(payload) not in ((10, 11) if buried else (10,)) or not _INTEGER.fullmatch(quantity) or not _INTEGER.fullmatch(ammo):
         raise ValueError("Invalid stock drop capture")
     pose = list(map(float, payload[:9]))
     report = {"epoch": epoch, "actor": actor, "guid": guid, "class_path": item, "quantity": int(quantity),
               "magazine": int(ammo), "transform": {"position": pose[:3], "rotation": pose[3:6], "scale": pose[6:]},
-              "typed": payload[-1]}
-    _validate_report(report, area, epoch)
+              "typed": payload[9]}
+    if len(payload) == 11:
+        report["pickup_flag"] = payload[10]
+    _validate_report(report, area, epoch, buried=buried)
     return json.dumps(report, separators=(",", ":"), ensure_ascii=False)
 
 
-def _validate_report(report, area, epoch):
-    if (type(report) is not dict or report.keys() != {
-            "epoch", "actor", "guid", "class_path", "quantity", "magazine", "transform", "typed"}
+def _validate_report(report, area, epoch, *, buried=False):
+    fields = {"epoch", "actor", "guid", "class_path", "quantity", "magazine", "transform", "typed"}
+    if type(report) is dict and "pickup_flag" in report and buried:
+        fields.add("pickup_flag")
+    if (type(report) is not dict or report.keys() != fields
             or report["epoch"] != epoch or not record.valid_id(epoch)
             or not isinstance(report["actor"], str) or "|" in report["actor"]
             or not record.valid_quantity(report["class_path"], report["quantity"])
@@ -69,6 +73,9 @@ def _validate_report(report, area, epoch):
             or native_inventory_grant.parse_item(
                 f'{report["guid"]}@{report["class_path"]}@{report["typed"]}')[3]):
         raise ValueError("Invalid stock drop outcome")
+    if "pickup_flag" in fields and not record.pickup_flag_matches(
+            area, report["class_path"], report["pickup_flag"], report["actor"]):
+        raise ValueError("Invalid stock buried pickup flag")
     return report
 
 
@@ -90,7 +97,8 @@ def parse_input(raw, area, *, host_epoch=None):
             visit = (session, epoch, area, pawn)
         if owner_map != area or not record.valid_id(scope) or not record.pawn_matches(area, pawn):
             return None
-        report = encode_report(visit[1] if visit else host_epoch, columns, area)
+        report = encode_report(visit[1] if visit else host_epoch, columns, area,
+                               buried=bool(host_epoch and raw.startswith(BURIED_INPUT)))
         return visit, scope, pawn, int(sequence), report
     except (UnicodeError, ValueError, IndexError, TypeError):
         return None
@@ -311,21 +319,33 @@ class HostDrops:
         reporting = kind == REPORT or stock_birth
         if reporting:
             try:
-                report = _validate_report(json.loads(target), area, epoch) if len(target.encode("utf-8")) <= MAX_REPORT_BYTES else None
+                report = (_validate_report(json.loads(target), area, epoch, buried=kind == BURIED_REPORT)
+                          if len(target.encode("utf-8")) <= MAX_REPORT_BYTES else None)
             except (ValueError, RecursionError, TypeError, OverflowError) as error:
                 raise DropRefused("native_drop_invalid_report") from error
             if report is None:
                 raise DropRefused("native_drop_invalid_report")
             drop_id, slot = operation, f"SFCoop_{operation}"
             guid, item = report["guid"], report["class_path"]
+            pickup_flag = report.get("pickup_flag")
+            protected = record.farmhouse_birth(area, item, pickup_flag)
             active = [row for row in drops.values() if row["claim_id"] is None]
-            if stock_birth:
-                capacity = sum(row.get("enemy") is True and row["map"] == area for row in active)
+            if protected:
+                capacity_reached = any(record.farmhouse_birth(row["map"], row["class_path"], row.get("pickup_flag"))
+                                       for row in active)
+            elif stock_birth:
+                capacity = sum(row.get("enemy") is True and row["map"] == area and not
+                               record.farmhouse_birth(row["map"], row["class_path"], row.get("pickup_flag"))
+                               for row in active)
                 capacity_reached = capacity >= record.MAX_ACTIVE_ENEMY_PER_MAP
             else:
                 capacity_reached = sum(not row.get("enemy") for row in active) >= record.MAX_ACTIVE
-            if (drop_id in drops or any(row["claim_id"] == operation for row in drops.values())
-                    or len(drops) >= record.MAX_DROPS or capacity_reached
+            ordinary_count = sum(not record.farmhouse_birth(row["map"], row["class_path"], row.get("pickup_flag"))
+                                 for row in drops.values())
+            if not protected and ordinary_count >= record.MAX_DROPS:
+                capacity_reached = True
+            if (drop_id in drops or any(row["claim_id"] == operation for row in drops.values()) or capacity_reached
+                    or (pickup_flag and any(row.get("pickup_flag") == pickup_flag for row in active))
                     or any(row["guid"] == guid for row in active)):
                 raise DropRefused("native_drop_capacity_or_identity")
             arguments = ("adopt", character, pawn, drop_id, slot, guid,
@@ -343,8 +363,11 @@ class HostDrops:
                    for pending in self.pending.values()):
                 raise party.RuleError(PENDING)
             guid, item = original["guid"], original["class_path"]
+            pickup_flag = original.get("pickup_flag")
             slot = original["escrow"]["slot"]
             arguments = ("claim", character, pawn, drop_id, slot, guid, operation)
+        if pickup_flag:
+            arguments += (pickup_flag,)
 
         was_pending = operation in self.pending
         self.pending[operation] = action
@@ -370,6 +393,8 @@ class HostDrops:
                    "claim_id": None, "escrow": {"slot": slot, "map": area, "pending": True}}
             if stock_birth:
                 row["enemy"] = True
+            if pickup_flag:
+                row["pickup_flag"] = pickup_flag
             candidate.setdefault(record.STATE, {})[drop_id] = row
             self.actors[drop_id] = (epoch, character, report["actor"])
             result = native_guest_drop._result(row, drop_id, native_guest_drop.DROP)

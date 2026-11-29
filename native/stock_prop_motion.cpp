@@ -5,6 +5,7 @@
 #include "host_resume.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
+#include "stock_actor_reference.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
@@ -15,10 +16,12 @@
 #include <Unreal/World.hpp>
 
 #include <cmath>
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace
 {
@@ -39,6 +42,11 @@ namespace
     constexpr auto prop_type = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
     constexpr auto core_type = STR("/Game/Classes/Actors/MindCore_BP.MindCore_BP_C");
     constexpr auto maximum_frequency = 15.0f;
+    constexpr auto marker_type = STR("/Script/Engine.TargetPoint");
+    constexpr double runtime_reference_height = 393216.;
+    constexpr unsigned reference_limit = 65535;
+    constexpr std::size_t runtime_capacity = 256;
+    using Clock = std::chrono::steady_clock;
 
     struct Grip
     {
@@ -58,6 +66,16 @@ namespace
     std::deque<U::FWeakObjectPtr> loot_births;
     constexpr std::size_t max_queued_loot = 64;
     constexpr std::size_t loot_per_observation = 4;
+    struct RuntimeReferences
+    {
+        struct Entry { U::FWeakObjectPtr actor, marker; };
+        U::FWeakObjectPtr world, driver;
+        std::string scope;
+        std::unordered_map<unsigned, Entry> entries;
+        Clock::time_point next_prune{};
+    } references;
+    U::FWeakObjectPtr reference_serial_world;
+    unsigned reference_serial{};
 
 #include "resident_corpse_motion.inc"
 
@@ -89,9 +107,11 @@ namespace
             object_field(local.actor, STR("Save")) == local.save && object_field(instance, STR("SaveSlot_Ref")) == local.save;
     }
 
-    U::UObject* prop_root(U::UObject* actor, U::UWorld* world)
+    U::UObject* prop_root(U::UObject* actor, U::UWorld* world, bool host = true)
     {
-        if (!live(actor) || !authority(actor) || flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
+        auto* role = member<U::FByteProperty>(actor, STR("Role"));
+        if (!live(actor) || !role || role->GetPropertyValueInContainer(actor) != (host ? 3 : 1) ||
+            flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
         auto* prop = find<U::UClass>(prop_type);
         auto* core = find<U::UClass>(core_type);
         auto* mesh = find<U::UClass>(STR("/Script/Engine.StaticMeshComponent"));
@@ -142,6 +162,59 @@ namespace
         return true;
     }
 
+    unsigned marker_reference(U::UObject* marker, const U::UClass* type, U::UWorld* world,
+                              U::UObject* owner, bool host)
+    {
+        if (!live(marker) || !type || marker->GetClassPrivate() != type || marker->HasAnyFlags(U::RF_WasLoaded) ||
+            !live(owner) || marker->GetWorld() != world || object_field(marker, STR("Owner")) != owner ||
+            (host && flag(marker, STR("bReplicates")) != true) ||
+            flag(marker, STR("bActorIsBeingDestroyed")) != false) return 0;
+        auto* role = member<U::FByteProperty>(marker, STR("Role"));
+        if (!role || role->GetPropertyValueInContainer(marker) != (host ? 3 : 1)) return 0;
+        const double offset = static_cast<U::AActor*>(marker)->K2_GetActorLocation().Z() - runtime_reference_height;
+        const auto rounded = std::round(offset);
+        return std::isfinite(offset) && rounded >= 1. && rounded <= reference_limit && std::abs(offset - rounded) < .25
+            ? static_cast<unsigned>(rounded) : 0;
+    }
+
+    bool reference_scope(U::UWorld* world)
+    {
+        auto* driver = references.driver.Get();
+        return live(world) && references.world.Get() == world && live(driver) &&
+            object_field(world, STR("NetDriver")) == driver && object_field(driver, STR("World")) == world &&
+            !object_field(driver, STR("ServerConnection"));
+    }
+
+    void retire_marker(U::UObject* marker, U::UWorld* world)
+    {
+        if (reference_scope(world) && exact(marker, marker_type) && authority(marker) &&
+            marker->GetWorld() == world && flag(marker, STR("bActorIsBeingDestroyed")) == false)
+            static_cast<U::AActor*>(marker)->K2_DestroyActor();
+    }
+
+    void clear_references()
+    {
+        auto* world = static_cast<U::UWorld*>(references.world.Get());
+        for (const auto& [number, entry] : references.entries) retire_marker(entry.marker.Get(), world);
+        references = {};
+    }
+
+    void publish_reference(U::UWorld* world, U::UObject* actor)
+    {
+        if (references.entries.size() >= runtime_capacity || reference_serial >= reference_limit ||
+            std::ranges::any_of(references.entries, [actor](const auto& item) { return item.second.actor.Get() == actor; }))
+            return;
+        const auto reference = ++reference_serial;
+        const U::FWeakObjectPtr source{actor};
+        auto* marker = silverfish::native_stock_actor_reference::spawn(
+            world, static_cast<U::AActor*>(actor), runtime_reference_height + reference);
+        if (!marker) return;
+        if (source.Get() == actor && silverfish::native_stock_actor_reference::publish(marker) &&
+            marker_reference(marker, find<U::UClass>(marker_type), world, actor, true) == reference)
+            references.entries.emplace(reference, RuntimeReferences::Entry{actor, marker});
+        else retire_marker(marker, world);
+    }
+
     void publish_release(const Grip& grip, U::UWorld* world)
     {
         if (!grip.published) return;
@@ -170,14 +243,61 @@ namespace
             loot_births.pop_front();
             auto* actor = retained.Get();
             if (!live(actor) || actor->HasAnyFlags(U::RF_WasLoaded) || !prop_root(actor, world)) continue;
-            if (flag(actor, STR("bReplicates")) != true || flag(actor, STR("bReplicateMovement")) != true)
-                publish_rigid_motion(actor);
+            if ((flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true) ||
+                publish_rigid_motion(actor))
+                publish_reference(world, actor);
         }
     }
 }
 
 namespace silverfish::native_stock_prop_motion
 {
+    U::UObject* runtime_body(U::UWorld* world, U::UObject* actor, bool host)
+    {
+        return U::IsInGameThreadRaw() && live(actor) && !actor->HasAnyFlags(U::RF_WasLoaded) &&
+            (!host || flag(actor, STR("bReplicates")) == true) && flag(actor, STR("bReplicateMovement")) == true
+            ? prop_root(actor, world, host) : nullptr;
+    }
+
+    unsigned guest_runtime_reference(U::UWorld* world, U::UObject* connection, U::UObject* actor)
+    {
+        auto* driver = object_field(world, STR("NetDriver"));
+        if (!runtime_body(world, actor, false) || !live(connection) || !live(driver) ||
+            object_field(driver, STR("ServerConnection")) != connection ||
+            object_field(connection, STR("Driver")) != driver) return 0;
+        auto* channels = member<U::FArrayProperty>(connection, STR("OpenChannels"));
+        auto* channel = channels ? U::CastField<U::FObjectProperty>(channels->GetInner()) : nullptr;
+        auto* channel_class = find<U::UClass>(STR("/Script/Engine.Channel"));
+        auto* actor_channel = find<U::UClass>(STR("/Script/Engine.ActorChannel"));
+        auto* type = find<U::UClass>(marker_type);
+        if (!type || !actor_channel || !channel_class || !channel || channel->GetArrayDim() != 1 ||
+            channel->GetPropertyClass().Get() != channel_class) return 0;
+        U::FScriptArrayHelper rows(channels, channels->ContainerPtrToValuePtr<void>(connection));
+        if (rows.Num() < 0 || rows.Num() > 8192) return 0;
+        unsigned reference{};
+        for (int index = 0; index < rows.Num(); ++index)
+        {
+            auto* entry = channel->GetObjectPropertyValue(rows.GetRawPtr(index));
+            if (!live(entry) || entry->GetClassPrivate() != actor_channel ||
+                object_field(entry, STR("Connection")) != connection) continue;
+            const auto matched = marker_reference(object_field(entry, STR("Actor")), type, world, actor, false);
+            if (matched && reference && reference != matched) return 0;
+            if (matched) reference = matched;
+        }
+        return reference;
+    }
+
+    U::AActor* resolve_runtime_reference(U::UWorld* world, std::string_view scope, unsigned reference)
+    {
+        if (!U::IsInGameThreadRaw() || !reference || references.scope != scope || !reference_scope(world)) return nullptr;
+        const auto found = references.entries.find(reference);
+        if (found == references.entries.end()) return nullptr;
+        auto* actor = found->second.actor.Get();
+        return runtime_body(world, actor, true) &&
+            marker_reference(found->second.marker.Get(), find<U::UClass>(marker_type), world, actor, true) == reference
+            ? static_cast<U::AActor*>(actor) : nullptr;
+    }
+
     U::UObject* corpse_mesh(U::UObject* actor, U::UWorld* world)
     {
         return flag(actor, STR("Alive")) == false ? skeletal_npc_mesh(actor, world) : nullptr;
@@ -276,13 +396,37 @@ namespace silverfish::native_stock_prop_motion
 
         const auto& local = snapshot.pawns.front();
         auto* actor = object_field(local.actor, STR("HeldObject"));
-        if (!actor && !held && loot_births.empty()) return;
+        const auto now = Clock::now();
+        const bool prune_due = !references.entries.empty() &&
+            (now >= references.next_prune || references.world.Get() != snapshot.world || references.scope != scope);
+        if (!actor && !held && loot_births.empty() && !prune_due) return;
         const bool same_seat = held && held->matches(snapshot, local, scope);
-        if (same_seat && actor && held->actor.Get() == actor && loot_births.empty()) return;
+        if (same_seat && actor && held->actor.Get() == actor && loot_births.empty() && !prune_due) return;
         if (!admitted_host(snapshot, local, scope))
         {
             held.reset();
             return;
+        }
+        if (!reference_scope(snapshot.world) || references.scope != scope)
+        {
+            clear_references();
+            references.world = snapshot.world;
+            references.driver = snapshot.driver;
+            references.scope = scope;
+        }
+        if (reference_serial_world.Get() != snapshot.world)
+        {
+            reference_serial_world = snapshot.world;
+            reference_serial = 0;
+        }
+        if (!references.entries.empty() && now >= references.next_prune)
+        {
+            references.next_prune = now + std::chrono::seconds{1};
+            std::erase_if(references.entries, [&](const auto& entry) {
+                if (live(entry.second.actor.Get()) && live(entry.second.marker.Get())) return false;
+                retire_marker(entry.second.marker.Get(), snapshot.world);
+                return true;
+            });
         }
         if (!loot_births.empty()) publish_stock_loot(snapshot.world);
         if (same_seat && actor && held->actor.Get() == actor) return;
@@ -305,5 +449,6 @@ namespace silverfish::native_stock_prop_motion
         held.reset();
         loot_births.clear();
         loot_world.Reset();
+        clear_references();
     }
 }

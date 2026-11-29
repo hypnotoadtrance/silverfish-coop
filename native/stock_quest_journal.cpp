@@ -422,6 +422,17 @@ namespace
     }
 }
 
+bool journal::inactive_or_at_step(U::UObject* canonical, std::string_view quest, int step)
+{
+    if (!U::IsInGameThreadRaw() || !valid_id(quest)) return false;
+    QuestMap rows;
+    if (!rows.bind(canonical)) return false;
+    const U::FName key{RC::to_wstring(quest).c_str(), U::FNAME_Find};
+    if (key.IsNone()) return true;
+    const auto* entry = rows.entries.find_value(rows.entries.data(canonical), key);
+    return !entry || rows.step->GetPropertyValueInContainer(entry) == step;
+}
+
 std::string journal::canonical_rows(const census::Snapshot& host)
 {
     if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables()) return {};

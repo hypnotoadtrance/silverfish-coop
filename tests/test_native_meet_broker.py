@@ -315,3 +315,51 @@ class MeetBrokerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_count, 2)
         self.assertEqual(host.party.get("native_quests", {}), {})
         host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_broker_dialogue_preserves_source_and_never_reissues(self):
+        host, board = self.host, native_board_contract
+        host.resident_native_host, host.zone_epoch = True, "a" * 32
+        pawn = self.members["scout"]["pawn"]
+        speaker, quest = native_broker.BROKER, native_broker.DRILL_ID
+        target = board.menu_target(host.zone_epoch, speaker, quest)
+        step = None
+        unlocked = False
+
+        async def command(action, verb, mode, actor, source, selected, *inspection, timeout):
+            nonlocal step
+            self.assertEqual((action, verb, actor, source, selected),
+                             (board.BROKER_OFFER_COMMAND, "start", pawn, speaker, quest))
+            if not unlocked:
+                raise RuntimeError("stock_board_contract_dialogue_predecessor_incomplete")
+            before = step
+            if mode == "apply":
+                self.assertIsNone(before)
+                self.assertEqual(inspection, ("-", "-", "-|1|0|0|-"))
+                step = 1
+            elif inspection:
+                self.fail("Inspection supplied mutation parameters")
+            state = "already" if before else "applied" if step else "qualified"
+            row = (board.COMMAND, verb, mode, BLACK_MARKET, pawn, speaker, quest, state,
+                   str(before or "-"), str(step or "-"), "-" if before else "1",
+                   "300", "300", "3", "3", "0", "0", "-", "-", "-", "-")
+            return {"state": "hosting", "map": BLACK_MARKET, board.MENU_REPLY: True, board.KEY: board.parse(row)}
+
+        self.bridge.command.side_effect = command
+        with self.assertRaisesRegex(party.RuleError, "dialogue_selection_invalid"):
+            await native_broker.accept_resident(host, self.bridge, "scout",
+                board.menu_target(host.zone_epoch, native_broker.STATION, quest))
+        with self.assertRaisesRegex(party.RuleError, "stale_visit"):
+            await native_broker.accept_resident(host, self.bridge, "scout", board.menu_target("b" * 32, speaker, quest))
+        self.bridge.command.assert_not_awaited()
+        with self.assertRaisesRegex(party.RuleError, "predecessor_incomplete"):
+            await native_broker.accept_resident(host, self.bridge, "scout", target)
+        self.assertFalse(host.stopping)
+        self.assertFalse(host.native_checkpoint_unsafe)
+
+        unlocked = True
+        result = await native_broker.accept_resident(host, self.bridge, "scout", target)
+        self.assertEqual(result, {"effect": "native_quest_changed", "quest_id": quest, "step": 1, "actor": "scout"})
+        replay = await native_broker.accept_resident(host, self.bridge, "scout", target)
+        self.assertEqual(replay, {"effect": "native_quest_present", "quest_id": quest, "step": 1})
+        self.assertEqual(self.bridge.command.await_count, 4)
+        host.checkpoint_native.assert_not_awaited()

@@ -1,6 +1,7 @@
 #include "stock_host_guest_prop.hpp"
 
 #include "campaign_npc.hpp"
+#include "content_paths.hpp"
 #include "stock_prop_motion.hpp"
 
 #include "guest_melee.hpp"
@@ -63,7 +64,7 @@ namespace
         double initial_pitch{}, initial_yaw{};
         Clock::time_point expires{}, next_pose{}, next_release{};
         std::optional<carry::Pose> pending;
-        unsigned release_attempts{}, corpse{};
+        unsigned release_attempts{}, corpse{}, runtime{};
         std::string bone;
         U::FName bone_name;
         Vector bone_position{};
@@ -601,7 +602,7 @@ namespace silverfish::native_stock_host_guest_prop
         if (!available() || !native_host_resume::ordinary_active() || !token(scope.session) || !token(scope.visit) ||
             !token(scope.lease) || !wire_text(scope.scope, 80) || !wire_text(scope.character, 80) ||
             !serial(request.sequence) || !angle(request.pitch, request.yaw) || !bounded(request.location, 1e7) ||
-            !path_text(request.item_class, 200) || !live(scope.world) ||
+            !content_paths::item_class(request.item_class, 200) || !live(scope.world) ||
             !exact(scope.pawn, pawn_type) || scope.pawn->GetWorld() != scope.world ||
             flag(scope.pawn, STR("Dead")) != false ||
             !native_guest_regen::qualifies_detached_guest(scope.pawn, scope.detached, scope.canonical) ||
@@ -611,9 +612,13 @@ namespace silverfish::native_stock_host_guest_prop
         const auto path = streamed ? request.actor.substr(7) : request.actor;
         if (request.corpse)
         {
-            if (!path.empty() || request.corpse > 65535 || request.bone.empty() || request.bone.size() > 64 ||
+            if (request.runtime || !path.empty() || request.corpse > 65535 || request.bone.empty() || request.bone.size() > 64 ||
                 request.bone.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_ .-")
                     != request.bone.npos) return {refused};
+        }
+        else if (request.runtime)
+        {
+            if (!path.empty() || !request.bone.empty() || request.runtime > 65535) return {refused};
         }
         else if (!request.bone.empty() || !path_text(path, 320) || !path.contains(":PersistentLevel.")) return {refused};
         const auto now = Clock::now();
@@ -623,23 +628,26 @@ namespace silverfish::native_stock_host_guest_prop
             if (grip.matches(scope) && grip.expires > now && !grip.release_attempts &&
                 request.sequence == grip.grab_sequence && request.actor == grip.placement &&
                 request.item_class == grip.item_class && request.location == grip.initial_location &&
-                request.corpse == grip.corpse && request.bone == grip.bone &&
+                request.corpse == grip.corpse && request.bone == grip.bone && request.runtime == grip.runtime &&
                 request.pitch == grip.initial_pitch && request.yaw == grip.initial_yaw && held(grip, scope.world))
                 return {"stock physics prop action verified", grip.actor_name, request.sequence, remaining(grip, now), true,
-                    false, grip.corpse, grip.bone};
+                    false, grip.corpse, grip.bone, grip.runtime};
             return {"native_prop_carry_wrong_holder"};
         }
         auto entry = std::ranges::find_if(grips, [](const auto& slot) { return !slot; });
         if (entry == grips.end()) return {"native_prop_carry_guest_hands_busy"};
         for (const auto& grip : grips)
             if (grip && (grip->pawn.Get() == scope.pawn ||
-                (request.corpse ? grip->corpse == request.corpse : grip->placement == request.actor)))
+                (request.corpse ? grip->corpse == request.corpse :
+                    request.runtime ? grip->runtime == request.runtime : grip->placement == request.actor)))
                 return {"native_prop_carry_guest_hands_busy"};
 
         const auto wide_path = RC::to_generic_string(path);
         auto* actor = request.corpse ? silverfish::campaign_npc::resolve_resident_corpse(scope.world, request.corpse)
+            : request.runtime ? corpses::resolve_runtime_reference(scope.world, scope.scope, request.runtime)
             : find<U::AActor>(wide_path.c_str());
-        auto* body = request.corpse ? corpses::corpse_mesh(actor, scope.world) : rigid_body(actor, scope.world);
+        auto* body = request.corpse ? corpses::corpse_mesh(actor, scope.world)
+            : request.runtime ? corpses::runtime_body(scope.world, actor, true) : rigid_body(actor, scope.world);
         const auto bone = request.corpse ? U::FName{RC::to_generic_string(request.bone).c_str(), U::FNAME_Find} : U::FName{};
         auto* handle = object_field(scope.pawn, STR("PhysicsHandle"));
         auto* camera = object_field(scope.pawn, STR("Camera"));
@@ -653,7 +661,7 @@ namespace silverfish::native_stock_host_guest_prop
             object_field(scope.local_pawn, STR("HeldObject")) == actor ||
             object_field(object_field(scope.local_pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == body))
             return {refused};
-        if (!body || !actor || (!request.corpse && actor->GetPathName() != wide_path) ||
+        if (!body || !actor || (!request.corpse && !request.runtime && actor->GetPathName() != wide_path) ||
             RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) != request.item_class ||
             (streamed && actor->GetLevel() == object_field(scope.world, STR("PersistentLevel"))) ||
             !exact(camera, camera_type) || camera->GetOuterPrivate() != scope.pawn ||
@@ -676,6 +684,7 @@ namespace silverfish::native_stock_host_guest_prop
             std::string{scope.lease}, std::move(area), pawn_name, full_name, std::string{request.actor}, std::string{request.item_class}};
         grip.grab_sequence = request.sequence;
         grip.corpse = request.corpse;
+        grip.runtime = request.runtime;
         grip.bone = request.bone;
         grip.bone_name = bone;
         grip.local_pawn = scope.local_pawn;
@@ -699,7 +708,7 @@ namespace silverfish::native_stock_host_guest_prop
         }
         entry->emplace(std::move(grip));
         return {"stock physics prop action verified", full_name, request.sequence, 1500, true, false,
-            request.corpse, std::string{request.bone}};
+            request.corpse, std::string{request.bone}, request.runtime};
     }
 
     Result release(const Scope& scope, const Release& request)
@@ -721,7 +730,7 @@ namespace silverfish::native_stock_host_guest_prop
             return {"native_prop_carry_stock_release_unverified"};
         }
         const Result result{"stock physics prop action verified", grip.actor_name, request.sequence, 0, true, handoff,
-            grip.corpse, grip.bone};
+            grip.corpse, grip.bone, grip.runtime};
         entry->reset();
         return result;
     }

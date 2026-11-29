@@ -1,6 +1,8 @@
 #include "broker_input.hpp"
 #include "interaction_input.hpp"
+#include "weather_reflection.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -11,6 +13,7 @@
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
@@ -29,6 +32,12 @@ namespace
 
     constexpr auto owner = STR("SilverfishCoopNative");
     constexpr auto world_path = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01");
+    constexpr auto speaker_path = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01:PersistentLevel.NPC_Broker_C_1");
+    constexpr auto speaker_class = STR("/Game/Classes/NPCs/NPC_Characters/NPC_Broker.NPC_Broker_C");
+    constexpr auto dialogue_class = STR("/Game/Classes/ScriptingActors/Dialogue_Controler_BP.Dialogue_Controler_BP_C");
+    constexpr auto dialogue_table = STR("/Game/Classes/Libraries/Tables_Dialogue/Dialogue_Broker_DT.Dialogue_Broker_DT");
+    constexpr auto quests_table = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
+    constexpr auto response_type = STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct");
     constexpr auto station_path = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01:PersistentLevel.ItemRequest_TradeStation_BP_C_1");
     constexpr auto station_class = STR("/Game/Classes/Actors/ItemRequest_TradeStation_BP.ItemRequest_TradeStation_BP_C");
     constexpr auto callback_path = STR("/Game/Classes/Actors/ItemRequest_TradeStation_BP.ItemRequest_TradeStation_BP_C:SendInteractionToActor");
@@ -39,6 +48,20 @@ namespace
     constexpr std::uint8_t broker_buyer = 1;
     constexpr auto lease = std::chrono::milliseconds(1500);
     constexpr auto max_sequence = (std::uint64_t{1} << 53) - 1;
+
+    using silverfish::native_broker_input::Quest;
+    constexpr std::wstring_view drill_flags[]{STR("Topic_EPC"), STR("Topic_DrillLab")};
+    constexpr Quest quests[]{
+        {"Clct_EManifest", STR("Clt_DrillHead_Brkr"),
+         STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01:PersistentLevel.Dialogue_Controler_BP_C_3"),
+         STR("Broker_Questline_02"), STR("/Game/Classes/Items/Books_Items/Item_EtrCartManifest.Item_EtrCartManifest_C"),
+         STR("BrokerQuest_03"), nullptr, 1, 10000, 0, {}},
+        {"Clt_DrillHead_Brkr", STR("Clct_ECart_Chem_01"),
+         STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01:PersistentLevel.Dialogue_Controler_BP_C_2"),
+         STR("Broker_Questline_01"), STR("/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C"),
+         STR("BrokerQuest_02"), STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_1Mil.Item_DebtVoucher_1Mil_C"),
+         2, 0, 1000000, drill_flags},
+    };
 
     struct Scope
     {
@@ -251,6 +274,129 @@ namespace
         scope.pending_expires = now + lease;
     }
 
+    bool row_pointer(const void* data, U::UScriptStruct* schema, U::UObject* table, U::FName row)
+    {
+        auto* data_table = field<U::FObjectProperty>(schema, STR("DataTable"));
+        auto* row_name = field<U::FNameProperty>(schema, STR("RowName"));
+        return data && data_table && row_name && !row.IsNone() &&
+            read(data_table, data) == table && row_name->GetPropertyValueInContainer(data) == row;
+    }
+
+    bool authored_flags(U::UScriptStruct* schema, const void* response, const Quest& profile)
+    {
+        auto* map = field<U::FMapProperty>(schema, STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"));
+        auto* key = map ? U::CastField<U::FNameProperty>(map->GetKeyProp()) : nullptr;
+        auto* value = map ? U::CastField<U::FIntProperty>(map->GetValueProp()) : nullptr;
+        if (!key || !value) return false;
+        const auto* flags = map->ContainerPtrToValuePtr<U::FScriptMap>(response);
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            value->GetSize(), value->GetMinAlignment());
+        if (key->GetOffset_Internal() != 0 || value->GetOffset_Internal() != layout.ValueOffset ||
+            flags->Num() != static_cast<int>(profile.issue_flags.size()) ||
+            flags->GetMaxIndex() < flags->Num() || flags->GetMaxIndex() > 16) return false;
+        for (const auto flag : profile.issue_flags)
+        {
+            const U::FName name{flag.data(), U::FNAME_Find};
+            if (name.IsNone()) return false;
+            bool found = false;
+            for (int index = 0; index < flags->GetMaxIndex(); ++index)
+            {
+                if (!flags->IsValidIndex(index)) continue;
+                auto* pair = flags->GetData(index, layout);
+                if (!pair || key->GetPropertyValueInContainer(pair) != name) continue;
+                if (found || value->GetPropertyValueInContainer(pair) != 1) return false;
+                found = true;
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    const void* cooked_offer(U::UWorld* world, const Quest& profile)
+    {
+        namespace broker = silverfish::native_broker_input;
+        if (!broker::resident_speaker(world)) return nullptr;
+        auto* conversation = find<U::UObject>(profile.conversation);
+        if (!exact(conversation, find<U::UClass>(dialogue_class)) || !conversation->HasAnyFlags(U::RF_WasLoaded) ||
+            !in_world(conversation, world) ||
+            static_cast<U::AActor*>(conversation)->GetLevel() != object(world, STR("PersistentLevel"))) return nullptr;
+        auto* table = find<U::UDataTable>(dialogue_table);
+        auto* journal = find<U::UDataTable>(quests_table);
+        auto* schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Conversation_Struct.Conversation_Struct"));
+        auto* response_schema = find<U::UScriptStruct>(response_type);
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* pointer = field<U::FStructProperty>(conversation, STR("ConversationPointer"));
+        auto* priority = field<U::FBoolProperty>(conversation, STR("Prioroty"));
+        const U::FName row{profile.row, U::FNAME_Find};
+        const auto quest_id = RC::to_wstring(profile.id);
+        const U::FName quest{quest_id.c_str(), U::FNAME_Find};
+        if (!table || !journal || !schema || !response_schema || !handle || table->GetRowStruct().Get() != schema ||
+            table->GetRowMap().Num() > 256 || row.IsNone() || quest.IsNone() ||
+            !priority || !priority->GetPropertyValueInContainer(conversation) ||
+            !pointer || pointer->GetStruct().Get() != handle ||
+            !row_pointer(pointer->ContainerPtrToValuePtr<void>(conversation), handle, table, row)) return nullptr;
+
+        const auto* line = table->FindRowUnchecked(row);
+        auto* responses = field<U::FArrayProperty>(schema, STR("PlayerResponces_6_DA452ED342AF8EEEC7BD299C134AF0F3"));
+        auto* response_row = responses ? U::CastField<U::FStructProperty>(responses->GetInner()) : nullptr;
+        if (!line || !response_row || response_row->GetStruct().Get() != response_schema) return nullptr;
+        U::FScriptArrayHelper choices(responses, responses->ContainerPtrToValuePtr<void>(line));
+        if (choices.Num() != profile.choices) return nullptr;
+        const auto* result = choices.GetRawPtr(0);
+        auto* terminal = field<U::FBoolProperty>(response_schema, STR("Terminate_Convo_5_BAA128604982D7FC877B498C6500026C"));
+        auto* activate = field<U::FArrayProperty>(response_schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
+        auto* activated = activate ? U::CastField<U::FStructProperty>(activate->GetInner()) : nullptr;
+        if (!terminal || !terminal->GetPropertyValueInContainer(result) || !activated || activated->GetStruct().Get() != handle)
+            return nullptr;
+        U::FScriptArrayHelper offers(activate, activate->ContainerPtrToValuePtr<void>(result));
+        if (offers.Num() != 1 || !row_pointer(offers.GetRawPtr(0), handle, journal, quest)) return nullptr;
+
+        for (const auto* name : {STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23"),
+                STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"), STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD")})
+        {
+            auto* array = field<U::FArrayProperty>(response_schema, name);
+            if (!array || U::FScriptArrayHelper(array, array->ContainerPtrToValuePtr<void>(result)).Num() != 0) return nullptr;
+        }
+        for (const auto* name : {STR("Flags_PreReq_26_50B864DB4BE3226CB3721BB63C4D74DE"),
+                STR("Flags_HideIfMet_28_6501CD9247D8EA6D695B5C9F5FD8C639"), STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F")})
+        {
+            auto* map = field<U::FMapProperty>(response_schema, name);
+            if (!map || map->ContainerPtrToValuePtr<U::FScriptMap>(result)->Num() != 0) return nullptr;
+        }
+        return authored_flags(response_schema, result, profile) ? result : nullptr;
+    }
+
+    // Validate the live stock menu and card before any authored response comparison.
+    bool selected_response(U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
+    {
+        namespace engine = silverfish::weather_reflection;
+        if (!live(pawn) || !exact(menu, find<U::UClass>(STR("/Game/Classes/GUI/Dialogue_Widget.Dialogue_Widget_C"))) ||
+            menu->GetWorld() != world ||
+            !exact(response, find<U::UClass>(STR("/Game/Classes/GUI/SubWidgets/PlayerResponce_Widget.PlayerResponce_Widget_C"))) ||
+            object(response, STR("ParentWidget_Ref")) != menu) return false;
+        engine::Call owner{menu, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, 8};
+        if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return false;
+        owner.invoke(menu);
+        if (owner.output(0) != pawn) return false;
+        auto* list = object(menu, STR("VerticalBox_PlayerResponces"));
+        if (!exact(list, find<U::UClass>(STR("/Script/UMG.VerticalBox")))) return false;
+        engine::Call count{list, STR("/Script/UMG.PanelWidget:GetChildrenCount"), 1, 4};
+        engine::Call child{list, STR("/Script/UMG.PanelWidget:GetChildAt"), 2, 16};
+        auto* length = count.param<U::FIntProperty>(STR("ReturnValue"), 0, 4, true);
+        if (!length || !child.param<U::FIntProperty>(STR("Index"), 0, 4) ||
+            !child.object(STR("ReturnValue"), 8, STR("/Script/UMG.Widget"), true)) return false;
+        count.invoke(list);
+        const int size = length->GetPropertyValueInContainer(count.data.data());
+        if (size < 1 || size > 16) return false;
+        for (int index = 0; index < size; ++index)
+        {
+            child.copy_at(0, index);
+            child.invoke(list);
+            if (child.output(8) == response) return true;
+        }
+        return false;
+    }
+
     int set_scope(const Lua& lua)
     {
         bool accepted = false;
@@ -287,6 +433,37 @@ namespace
 
 namespace silverfish::native_broker_input
 {
+    U::UObject* resident_speaker(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || world->GetPathName() != world_path) return nullptr;
+        auto* actor = find<U::UObject>(speaker_path);
+        return exact(actor, find<U::UClass>(speaker_class)) && actor->HasAnyFlags(U::RF_WasLoaded) && in_world(actor, world) &&
+            static_cast<U::AActor*>(actor)->GetLevel() == object(world, STR("PersistentLevel")) ? actor : nullptr;
+    }
+
+    const Quest* quest(std::string_view id)
+    {
+        const auto match = std::ranges::find(quests, id, &Quest::id);
+        return match != std::end(quests) ? match : nullptr;
+    }
+
+    bool authored_offer(U::UWorld* world, const Quest& profile)
+    {
+        return cooked_offer(world, profile) != nullptr;
+    }
+
+    const Quest* selected_offer(U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
+    {
+        auto* speaker = resident_speaker(world);
+        if (!speaker || !selected_response(world, pawn, menu, response) || object(menu, STR("Speaking_NPC")) != speaker) return nullptr;
+        auto* entry = field<U::FStructProperty>(response, STR("Entry"));
+        if (!entry || entry->GetStruct().Get() != find<U::UScriptStruct>(response_type)) return nullptr;
+        const auto* data = entry->ContainerPtrToValuePtr<void>(response);
+        for (const auto& offer : quests)
+            if (const auto* expected = cooked_offer(world, offer); expected && entry->Identical(data, expected)) return &offer;
+        return nullptr;
+    }
+
     U::UObject* resident_station(U::UWorld* world, U::UObject* component)
     {
         if (!U::IsInGameThreadRaw() || !live(world) || world->GetPathName() != world_path) return nullptr;

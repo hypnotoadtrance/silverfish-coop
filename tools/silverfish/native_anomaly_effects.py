@@ -22,6 +22,9 @@ ACID_POOLS = "native_acid_pools"
 ACID_POOL_VIEW = "native_acid_pool_view"
 RESIDENT_ACID = "native-resident-acid-pools-project"
 MAX_ACID_ROSTER_BYTES = 16 * 1024
+RESIDENT_FIXED = "native-resident-fixed-explosives-project"
+FIXED_EXPLOSIVE_VIEW = "native_fixed_explosive_view"
+MAX_FIXED_ROSTER_BYTES = 28 * 1024
 FIXED_CUES = ("powerbox", "fixedtank", "fixedfire")
 OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue", "observerpurple", "observergold")
 OTHER_PROP_BREAKS = ("ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips", "woodsplinters")
@@ -74,13 +77,50 @@ def valid_acid_pools(states):
     return True
 
 
-def acid_resident_reply(raw, fields):
+def _resident_roster_reply(raw, fields, tag, view):
     row = raw.removesuffix("\n").split("\t") if raw.endswith("\n") and "\n" not in raw[:-1] else []
-    if len(row) != 6 or row[:5] != ["native-resident-acid-pools-reply", "1", fields[0], fields[2], fields[4]]:
-        raise RuntimeError("The acid pool roster reply belongs to another visit")
+    if len(row) != 6 or row[:5] != [tag, "1", fields[0], fields[2], fields[4]]:
+        raise RuntimeError("The world roster reply belongs to another visit")
     if row[5] != "accepted":
-        raise RuntimeError("The resident acid pool roster could not be applied")
-    return {ACID_POOL_VIEW: {"map": row[3], "epoch": row[4]}}
+        raise RuntimeError("The resident world roster could not be applied")
+    return {view: {"map": row[3], "epoch": row[4]}}
+
+
+def acid_resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-acid-pools-reply", ACID_POOL_VIEW)
+
+
+def fixed_resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-fixed-explosives-reply", FIXED_EXPLOSIVE_VIEW)
+
+
+async def _project_resident_roster(playback, client, visit, action, view, states):
+    session, epoch, area, pawn = visit
+    save_scope = client.last_game.get("save_scope")
+    if not valid_id(save_scope):
+        return
+    fingerprint = visit, save_scope, tuple(states)
+    if playback.applied == fingerprint or (
+            playback.retry and playback.retry[0] == fingerprint and time.monotonic() < playback.retry[1]):
+        return
+    try:
+        updated = await client.bridge.command(action, area, session, epoch, save_scope,
+            pawn, "|".join(states) or "-", timeout=.35, update_status=False, skip_if_busy=True)
+    except (OSError, ValueError, RuntimeError):
+        updated = {}
+    if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
+        return
+    if updated.get(view) == {"map": area, "epoch": epoch}:
+        playback.applied = fingerprint
+        playback.retry = None
+    else:
+        playback.retry = (fingerprint, time.monotonic() + .25)
+
+
+def _current_roster(client, frame, visit):
+    return (visit is not None and visit == client.stock_interaction_scope() and isinstance(frame, dict)
+            and time.monotonic() - client.gameplay_seen < 3
+            and (frame.get("map"), frame.get("epoch")) == (visit[2], visit[1]))
 
 
 class AcidPoolPlayback:
@@ -89,29 +129,11 @@ class AcidPoolPlayback:
         self.retry = None
 
     async def project_resident(self, client, frame, visit):
-        if (visit is None or visit != client.stock_interaction_scope() or not isinstance(frame, dict)
-                or time.monotonic() - client.gameplay_seen >= 3):
+        if not _current_roster(client, frame, visit):
             return
-        session, epoch, area, pawn = visit
         states = frame.get("actors")
-        save_scope = client.last_game.get("save_scope")
-        if (frame.get("map"), frame.get("epoch")) != (area, epoch) or not valid_acid_pools(states) or not valid_id(save_scope):
-            return
-        fingerprint = visit, save_scope, tuple(states)
-        if self.applied == fingerprint or (self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]):
-            return
-        try:
-            updated = await client.bridge.command(RESIDENT_ACID, area, session, epoch, save_scope,
-                pawn, "|".join(states) or "-", timeout=.35, update_status=False, skip_if_busy=True)
-        except (OSError, ValueError, RuntimeError):
-            updated = {}
-        if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save_scope:
-            return
-        if updated.get(ACID_POOL_VIEW) == {"map": area, "epoch": epoch}:
-            self.applied = fingerprint
-            self.retry = None
-        else:
-            self.retry = (fingerprint, time.monotonic() + .25)
+        if valid_acid_pools(states):
+            await _project_resident_roster(self, client, visit, RESIDENT_ACID, ACID_POOL_VIEW, states)
 
     async def project(self, bridge, game, frame, epoch):
         area = game.get("map")
@@ -294,6 +316,36 @@ async def project_canisters(bridge, game, frame, epoch):
     if not arguments:
         return game
     return await bridge.command("native-canister-apply", area, epoch, *arguments, timeout=1.5)
+
+
+class FixedExplosivePlayback:
+    def __init__(self):
+        self.applied = None
+        self.retry = None
+
+    async def project_resident(self, client, frame, visit):
+        if not _current_roster(client, frame, visit):
+            return
+        props = frame.get("props")
+        burning = frame.get("burning", {})
+        if (type(props) is not dict or not 0 < len(props) <= MAX_SENSORS or type(burning) is not dict
+                or len(burning) > len(props)):
+            return
+        area = visit[2]
+        prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel."
+        states = []
+        for path, destroyed in props.items():
+            if type(path) is not str or not path.startswith(prefix) or type(destroyed) is not bool:
+                return
+            identity = path[len(prefix):]
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,96}", identity):
+                return
+            fire = burning.get(path)
+            if path in burning and (type(fire) is not bool or (destroyed and fire)):
+                return
+            state = "-" if fire is None else str(int(fire))
+            states.append(f"{identity}:{int(destroyed)}:{state}")
+        await _project_resident_roster(self, client, visit, RESIDENT_FIXED, FIXED_EXPLOSIVE_VIEW, sorted(states))
 
 
 async def project_fixed_explosives(bridge, game, frame, epoch):

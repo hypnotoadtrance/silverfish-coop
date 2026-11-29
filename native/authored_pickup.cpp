@@ -3743,6 +3743,11 @@ namespace
 
 namespace silverfish::native_authored_pickup
 {
+    std::string pickup_flag(U::UObject* actor, U::UWorld* world)
+    {
+        return U::IsInGameThreadRaw() && live(actor) && live(world) ? stock_actor_save_flag(actor, world) : std::string{};
+    }
+
     std::optional<StockRespawnFrame> resident_stock_respawns(U::UWorld* world, U::UObject* canonical,
         std::uint64_t known_revision)
     {

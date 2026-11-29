@@ -69,7 +69,7 @@ namespace
     {
         U::FWeakObjectPtr actor, root, handle;
         std::string name, placement, class_path, bone;
-        unsigned corpse{};
+        unsigned corpse{}, runtime{};
         std::uint64_t sequence{};
         std::optional<Pose> sample;
         Clock::time_point next_sample{};
@@ -89,6 +89,12 @@ namespace
 
     std::optional<Scope> scope;
     std::optional<Grip> grip;
+    struct DeferredRuntimeGrab
+    {
+        U::FWeakObjectPtr actor;
+        Clock::time_point retry, expires;
+    };
+    std::optional<DeferredRuntimeGrab> delayed_grab;
     std::optional<StockCall> input;
     std::deque<std::string> edges;
     std::uint64_t sequence{};
@@ -144,7 +150,8 @@ namespace
 
     U::UObject* rigid_root(U::UObject* actor, U::UWorld* world)
     {
-        if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bNetLoadOnClient")) != true ||
+        if (live(actor) && !actor->HasAnyFlags(U::RF_WasLoaded)) return corpses::runtime_body(world, actor, false);
+        if (!live(actor) || flag(actor, STR("bNetLoadOnClient")) != true ||
             flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
         const auto current_role = role(actor);
         // The stock level instance can exist locally before the host starts replicating it.
@@ -284,6 +291,7 @@ namespace
         if (action == "grab")
         {
             if (current.corpse) row.append(std::format("\t{}\t{}", current.corpse, current.bone));
+            else if (current.runtime) row.append(std::format("\truntime:{}", current.runtime));
             else row.append("\t").append(current.placement);
         }
         if (released)
@@ -317,7 +325,7 @@ namespace
         emit(pawn, throwing ? "throw" : "drop", old, position(pawn), released);
     }
 
-    void capture_grab(U::UObject* pawn)
+    void capture_grab(U::UObject* pawn, bool allow_retry = true)
     {
         // Reserve the other reliable slot for this grab's release.
         if (grip || edges.size() + 2 > edge_limit || sequence + 1 >= sequence_limit) return;
@@ -350,13 +358,36 @@ namespace
         }
         else
         {
-            auto path = placement_path(static_cast<U::AActor*>(actor), world);
-            if (!path || flag(actor, STR("BeingHeld")) != true ||
+            if (flag(actor, STR("BeingHeld")) != true ||
                 object_field(actor, STR("Holding Actor")) != pawn || !simulating(root)) return;
-            candidate.placement = std::move(*path);
+            if (actor->HasAnyFlags(U::RF_WasLoaded))
+            {
+                auto path = placement_path(static_cast<U::AActor*>(actor), world);
+                if (!path) return;
+                candidate.placement = std::move(*path);
+            }
+            else
+            {
+                candidate.runtime = corpses::guest_runtime_reference(world, scope->connection.Get(), actor);
+                if (!candidate.runtime)
+                {
+                    if (allow_retry)
+                    {
+                        const auto now = Clock::now();
+                        // The owner's actor channel can arrive before its reference marker.
+                        delayed_grab = DeferredRuntimeGrab{actor, now + sample_interval,
+                            now + std::chrono::milliseconds{650}};
+                    }
+                    return;
+                }
+            }
         }
         candidate.sequence = emit(pawn, "grab", candidate, observed);
-        if (candidate.sequence) grip.emplace(std::move(candidate));
+        if (candidate.sequence)
+        {
+            delayed_grab.reset();
+            grip.emplace(std::move(candidate));
+        }
     }
 
     void sample_grip(U::UObject* pawn)
@@ -513,13 +544,26 @@ namespace silverfish::native_stock_guest_prop_carry
                 local.actor, visit->save, std::string{visit->session}, std::string{visit->visit}, std::string{visit->map},
                 std::string{visit->scope}, local.name});
         }
-        if (!grip || input) return;
+        if ((!grip && !delayed_grab) || input) return;
         auto* pawn = scope->pawn.Get();
         if (!current_pawn(pawn))
         {
             clear_ordinary();
             return;
         }
+        if (delayed_grab)
+        {
+            const auto now = Clock::now();
+            if (!ready_pawn(pawn) || !delayed_grab->actor.Get() || now >= delayed_grab->expires ||
+                object_field(pawn, STR("HeldObject")) != delayed_grab->actor.Get())
+                delayed_grab.reset();
+            else if (now >= delayed_grab->retry)
+            {
+                delayed_grab->retry = now + sample_interval;
+                capture_grab(pawn, false);
+            }
+        }
+        if (!grip) return;
         if (!body_held(*grip, pawn)) finish_grip(pawn, false, {});
         else if (flag(pawn, STR("Dead")) == false) sample_grip(pawn);
     }
@@ -528,6 +572,7 @@ namespace silverfish::native_stock_guest_prop_carry
     {
         if (!U::IsInGameThreadRaw()) return;
         forget_grip();
+        delayed_grab.reset();
         scope.reset();
         input.reset();
         edges.clear();
@@ -549,7 +594,11 @@ namespace silverfish::native_stock_guest_prop_carry
         if (!same_visit(world) || !grip || !grip->sample || !body_held(*grip, scope->pawn.Get())) return {};
         if (grip->corpse)
             return std::format("native-prop-carry-target\t{}\t{}\t{}\n", scope->map, grip->sequence, pose_columns(*grip->sample));
-        const bool streamed = grip->placement.starts_with("stream:");
+        const bool streamed = grip->runtime ? static_cast<U::AActor*>(grip->actor.Get())->GetLevel() !=
+            object_field(world, STR("PersistentLevel")) : grip->placement.starts_with("stream:");
+        if (grip->runtime)
+            return std::format("native-prop-carry-target\t{}\t{}\t{}\t{}{}\truntime:{}\n", scope->map, grip->sequence,
+                pose_columns(*grip->sample), streamed ? "stream:" : "", grip->name, grip->runtime);
         return std::format("native-prop-carry-target\t{}\t{}\t{}\t{}{}\n", scope->map, grip->sequence,
             pose_columns(*grip->sample), streamed ? "stream:" : "", grip->name);
     }

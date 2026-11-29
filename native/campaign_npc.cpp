@@ -1,4 +1,5 @@
 #include "campaign_npc.hpp"
+#include "stock_actor_reference.hpp"
 #include "guest_item.hpp"
 #include "guest_drop_projection.hpp"
 #include "guest_sickness.hpp"
@@ -1058,7 +1059,7 @@ namespace
         return true;
     }
 
-    U::AActor* spawn_identity_marker(U::AActor* npc, U::UWorld* world, unsigned number)
+    U::AActor* spawn_owner_reference(U::AActor* source, U::UWorld* world, double encoded_height)
     {
         auto* target = find<U::UClass>(identity_marker_class);
         auto* actor = find<U::UClass>(STR("/Script/Engine.Actor"));
@@ -1073,26 +1074,38 @@ namespace
             owner->GetOffset_Internal() != 0 || owner->GetPropertyClass().Get() != actor ||
             !owner->HasAnyPropertyFlags(U::CPF_Parm) || owner->HasAnyPropertyFlags(U::CPF_OutParm) ||
             !always || !owner_relevancy || !frequency) return nullptr;
-        const auto point = npc->K2_GetActorLocation();
-        if (!std::isfinite(point.X()) || !std::isfinite(point.Y())) return nullptr;
-        const U::FVector location{point.X(), point.Y(), identity_height + number};
+        if (!live(source) || byte_field(source, STR("Role")) != 3 || !in_level(source, world, true)) return nullptr;
+        const auto point = source->K2_GetActorLocation();
+        if (!std::isfinite(point.X()) || !std::isfinite(point.Y()) || !std::isfinite(encoded_height)) return nullptr;
+        const U::FVector location{point.X(), point.Y(), encoded_height};
         const U::FRotator rotation{};
+        const U::FWeakObjectPtr owner_ref{source};
         auto* marker = world->SpawnActor(target, &location, &rotation);
         if (!live(marker)) return nullptr;
         if (marker->GetClassPrivate() == target && byte_field(marker, STR("Role")) == 3 &&
-            in_level(marker, world) && marker_number(marker) == number)
+            in_level(marker, world) && owner_ref.Get() == source &&
+            std::abs(marker->K2_GetActorLocation().Z() - encoded_height) < .25)
         {
-            U::UObject* source = npc;
-            marker->ProcessEvent(setter, &source);
+            U::UObject* owner_argument = source;
+            marker->ProcessEvent(setter, &owner_argument);
             always->SetPropertyValueInContainer(marker, false);
             owner_relevancy->SetPropertyValueInContainer(marker, true);
             frequency->SetPropertyValueInContainer(marker, 2.f);
-            if (object(marker, STR("Owner")) == npc)
-            {
-                // Replication can expose this number even if a later check fails.
-                identity_serial = number;
-                if (Replication{}.apply(std::array<U::UObject*, 1>{marker})) return marker;
-            }
+            if (object(marker, STR("Owner")) == source) return marker;
+        }
+        marker->K2_DestroyActor();
+        return nullptr;
+    }
+
+    U::AActor* spawn_identity_marker(U::AActor* npc, U::UWorld* world, unsigned number)
+    {
+        auto* marker = spawn_owner_reference(npc, world, identity_height + number);
+        if (!marker) return nullptr;
+        if (marker_number(marker) == number)
+        {
+            // Replication can expose this number even if a later check fails.
+            identity_serial = number;
+            if (silverfish::native_stock_actor_reference::publish(marker)) return marker;
         }
         marker->K2_DestroyActor();
         return nullptr;
@@ -3185,6 +3198,20 @@ namespace
     {
         silverfish::campaign_npc::clear_scope();
         return 0;
+    }
+}
+
+namespace silverfish::native_stock_actor_reference
+{
+    U::AActor* spawn(U::UWorld* world, U::AActor* owner, double encoded_height)
+    {
+        return U::IsInGameThreadRaw() ? spawn_owner_reference(owner, world, encoded_height) : nullptr;
+    }
+
+    bool publish(U::AActor* marker)
+    {
+        return U::IsInGameThreadRaw() && identity_marker(marker) && byte_field(marker, STR("Role")) == 3 &&
+            Replication{}.apply(std::array<U::UObject*, 1>{marker});
     }
 }
 

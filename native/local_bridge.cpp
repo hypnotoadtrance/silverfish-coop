@@ -157,6 +157,7 @@ namespace
     constexpr std::string_view board_catalog_action = "native-board-contract-catalog";
     constexpr std::string_view board_contract_action = "native-board-contract";
     constexpr std::string_view broker_station_action = "native-resident-broker-station";
+    constexpr std::string_view broker_offer_action = "native-resident-broker-offer";
     constexpr std::string_view board_open_action = "native-wire-board-stock-open";
     constexpr std::string_view board_result_action = "native-wire-board-stock-result";
     constexpr std::string_view quest_capture_action = "native-stock-quest-journal-capture";
@@ -206,14 +207,14 @@ namespace
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact, resident_melee_contact, resident_dig_contact,
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
-        resident_breakables_project, resident_acid_project,
+        resident_breakables_project, resident_acid_project, resident_fixed_project,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
         resident_party_host, resident_party_guest, resident_wipe_host, resident_wipe_guest,
         resident_bag_frame, resident_bag_claim, resident_bag_read, resident_bag_apply, resident_bag_receipt,
         resident_matrix_stock, resident_host_matrix_travel,
         campaign_map_package,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
-        resident_board_catalog, resident_board_contract, resident_broker_station, resident_board_view, resident_quest_capture,
+        resident_board_catalog, resident_board_contract, resident_broker_station, resident_broker_offer, resident_board_view, resident_quest_capture,
         resident_quest_project, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_wallet_sync, resident_wallet_report, resident_reputation_project, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
@@ -227,6 +228,7 @@ namespace
     };
     constexpr std::string_view breakables_action = "native-resident-breakables-project";
     constexpr std::string_view acid_action = "native-resident-acid-pools-project";
+    constexpr std::string_view fixed_props_action = "native-resident-fixed-explosives-project";
     constexpr std::string_view prop_action = "native-prop-carry";
     constexpr std::string_view prop_arm_action = "native-prop-carry-arm-filter";
     constexpr std::string_view prop_refuse_action = "native-prop-carry-refuse";
@@ -446,7 +448,7 @@ namespace
     bool resident_quest_command(NativeCommand action)
     {
         return action == NativeCommand::resident_board_catalog || action == NativeCommand::resident_board_contract ||
-            action == NativeCommand::resident_broker_station ||
+            action == NativeCommand::resident_broker_station || action == NativeCommand::resident_broker_offer ||
             action == NativeCommand::resident_board_view || action == NativeCommand::resident_quest_capture ||
             action == NativeCommand::resident_quest_project || action == NativeCommand::resident_quest_xp ||
             action == NativeCommand::resident_quest_xp_project;
@@ -458,7 +460,8 @@ namespace
         {
             case NativeCommand::resident_board_catalog: return count >= 4 && count <= 6;
             case NativeCommand::resident_board_contract: return count == 7 || count == 10 || count == 11;
-            case NativeCommand::resident_broker_station: return count == 7 || count == 10;
+            case NativeCommand::resident_broker_station:
+            case NativeCommand::resident_broker_offer: return count == 7 || count == 10;
             case NativeCommand::resident_board_view: return count == 7;
             case NativeCommand::resident_quest_capture: return count == 3;
             case NativeCommand::resident_quest_project: return count == 5;
@@ -543,6 +546,7 @@ namespace
                 if (action == wallet_sync_action) return NativeCommand::resident_wallet_sync;
                 if (action == breakables_action) return NativeCommand::resident_breakables_project;
                 if (action == acid_action) return NativeCommand::resident_acid_project;
+                if (action == fixed_props_action) return NativeCommand::resident_fixed_project;
                 if (action == reputation_project_action) return NativeCommand::resident_reputation_project;
                 if (action == party_guest_action) return NativeCommand::resident_party_guest;
                 if (action == wipe_guest_action) return NativeCommand::resident_wipe_guest;
@@ -567,6 +571,7 @@ namespace
                 if (action == "native-resident-ladder") return NativeCommand::resident_ladder_apply;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == broker_station_action) return NativeCommand::resident_broker_station;
+                if (action == broker_offer_action) return NativeCommand::resident_broker_offer;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == rest_inspect_action) return NativeCommand::resident_rest_inspect;
                 if (action == rest_apply_action) return NativeCommand::resident_rest_apply;
@@ -2289,6 +2294,7 @@ namespace
         power::clear_scope();
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
         silverfish::native_anomaly_fields::clear_ordinary_acid();
+        silverfish::native_anomaly_fields::clear_ordinary_fixed();
         resident_crate_rolls.clear();
         resident_ladder::clear_guest();
         silverfish::native_guest_item::retire_inventory_layout();
@@ -2619,6 +2625,20 @@ namespace
         {
             const auto press = door_input::peek_resident_interaction();
             if (!press || press->pawn != seat.pawn) return;
+            if (!press->broker_offer.empty())
+            {
+                auto* speaker = silverfish::native_broker_input::resident_speaker(seat.world);
+                if (speaker && speaker == press->component)
+                {
+                    auto row = resident_input_prefix("native-resident-broker-offer-input", visit, pawn);
+                    row.append(std::to_string(press->sequence)).push_back('\t');
+                    append_status_field(row, RC::to_utf8_string(speaker->GetFullName()));
+                    row.append("\t").append(press->broker_offer).push_back('\n');
+                    if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+                }
+                if (!door_input::consume_resident_interaction(press->sequence)) return;
+                continue;
+            }
             if (press->placed_loose_pickup)
             {
                 auto prefix = resident_input_prefix("native-resident-placed-pickup-guest", visit, pawn);
@@ -3521,6 +3541,8 @@ namespace
                 {
                     frame.append("native-resident-stock-inventory-drops\t1\n");
                     publish_resident_host_presses(*observation, party_visit);
+                    if (silverfish::stock_enemy_drops::pending_farmhouse_birth(connection.world))
+                        frame.append("native-buried-birth-pending\t1\n");
                     if (const auto balances = wallets::Wallet::read_balances(save))
                     {
                         frame.append("wallet\t").append(std::to_string(balances->cash)).push_back('\n');
@@ -3544,6 +3566,7 @@ namespace
                         frame.append("native-destructible-roster\t").append(observation->map).append("\t").append(*roster).push_back('\n');
                     if (const auto roster = silverfish::native_anomaly_fields::ordinary_acid_roster(connection.world))
                         frame.append("native-acid-pool-roster\t").append(observation->map).append("\t").append(*roster).push_back('\n');
+                    frame.append(silverfish::native_anomaly_fields::ordinary_fixed_rows(connection.world));
                 }
             }
             if (observation->roster)
@@ -4438,6 +4461,7 @@ namespace
         std::string scope, slot, crate, character, pawn;
         std::vector<escrow::StockRow> rows;
         bool adopted{}, flushed{}, drop{}, bag{};
+        std::string pickup_flag;
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
 
@@ -4446,6 +4470,7 @@ namespace
         RC::Unreal::FWeakObjectPtr world, stock;
         std::string scope, slot, drop, operation, character, guid;
         escrow::ClaimResult result;
+        std::string pickup_flag;
     };
     thread_local std::deque<ResidentDropClaim> resident_drop_claims;
 
@@ -4661,6 +4686,15 @@ namespace
             if (result->corpse)
                 append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
                     result->actor, std::to_string(result->corpse), result->bone});
+            else if (result->runtime)
+            {
+                const auto identity = std::format("runtime:{}", result->runtime);
+                if (result->release_pose_applied)
+                    append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
+                        result->actor, identity, "release-pose"});
+                else append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
+                    result->actor, identity});
+            }
             else if (result->release_pose_applied)
                 append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
                     result->actor, "release-pose"});
@@ -4716,6 +4750,12 @@ namespace
                 const auto corpse = title_number<unsigned>(fields[12]);
                 if (!corpse || !*corpse || fields[13].empty()) return reply("stock_prop_carry_corpse");
                 result = host_prop::grab(seat, {serial, {}, fields[8], *location, *pitch, *yaw, *corpse, fields[13]});
+            }
+            else if (fields[12].starts_with("runtime:"))
+            {
+                const auto identity = title_number<unsigned>(fields[12].substr(8));
+                if (!identity || !*identity || *identity > 65535) return reply("stock_prop_carry_runtime_reference");
+                result = host_prop::grab(seat, {serial, {}, fields[8], *location, *pitch, *yaw, 0, {}, *identity});
             }
             else result = host_prop::grab(seat, {serial, fields[12], fields[8], *location, *pitch, *yaw});
         }
@@ -5026,24 +5066,33 @@ namespace
     {
         namespace save = silverfish::native_save_scope;
         const auto character = fields[3], drop = fields[5], slot = fields[6];
+        const auto pickup_flag = fields.size() == 13 ? fields[12] : std::string_view{};
         const auto quantity = title_number<int>(fields[8]);
         const auto ammo = title_number<int>(fields[9]);
         if (!quantity || !ammo || fields[11].size() > 8192 || !silverfish::content_paths::item_class(fields[10]))
             return "native_drop_item_unavailable";
+        if (fields.size() == 13 && (character != "host" || pickup_flag.empty()))
+            return "native_buried_pickup_source_unqualified";
 
         if (const auto existing = find_resident_escrow(slot); existing != resident_escrows.end())
         {
             if (!existing->drop || !escrow_belongs_to(*existing, roster, stock, scope) ||
                 existing->crate != drop || existing->character != character || existing->pawn != fields[4] ||
                 existing->rows.size() != 1 || existing->rows.front().guid != fields[7] ||
-                existing->rows.front().class_path != fields[10] || existing->rows.front().text != fields[11])
+                existing->rows.front().class_path != fields[10] || existing->rows.front().text != fields[11] ||
+                existing->pickup_flag != pickup_flag)
                 return "native_drop_escrow_conflict";
             return existing->adopted ? "" : "mutation_unverified_native_drop_adoption";
         }
+        if (!pickup_flag.empty() &&
+            !silverfish::stock_enemy_drops::match_buried_pickup(roster.world, pawn, fields[7], fields[10], pickup_flag))
+            return "native_buried_pickup_source_unqualified";
 
         discard_resident_escrows(roster.world);
         auto* instance = resident_game_instance(roster.world);
-        if (!instance || resident_escrows.size() >= 128) return "native_drop_escrow_capacity";
+        const bool farmhouse = !pickup_flag.empty() && silverfish::stock_enemy_drops::pending_farmhouse_birth(roster.world) &&
+            fields[10] == "/Game/Classes/Items/Key_Items/Package_Item_FarmHouse.Package_Item_FarmHouse_C";
+        if (!instance || resident_escrows.size() >= (farmhouse ? 129 : 128)) return "native_drop_escrow_capacity";
         const auto prepared = save::prepare_detached_guest_generation(roster.world, roster.controller, roster.pawn,
             stock, scope, {});
         if (!prepared.save) return prepared.reason;
@@ -5051,6 +5100,7 @@ namespace
             std::string{drop}, std::string{character}, std::string{fields[4]},
             {{std::string{fields[7]}, std::string{fields[10]}, std::string{fields[11]}}}};
         entry.drop = true;
+        entry.pickup_flag = pickup_flag;
         resident_escrows.push_back(std::move(entry));
         if (!save::reference_detached_guest_save(instance, prepared.save, true))
         {
@@ -5060,7 +5110,11 @@ namespace
         auto error = escrow::import_stock_rows(prepared.save, 1, resident_escrows.back().rows);
         if (error.empty())
             error = escrow::adopt_stock_drop(roster.world, pawn, owner, stock, prepared.save, fields[7], *quantity, *ammo);
-        if (error.empty()) resident_escrows.back().adopted = true;
+        if (error.empty())
+        {
+            resident_escrows.back().adopted = true;
+            silverfish::stock_enemy_drops::confirm_buried_pickup(roster.world, fields[7], pickup_flag);
+        }
         else if (!error.starts_with("mutation_unverified_") &&
             save::reference_detached_guest_save(instance, prepared.save, false))
             resident_escrows.pop_back();
@@ -5073,12 +5127,14 @@ namespace
     {
         namespace save = silverfish::native_save_scope;
         const auto character = fields[3], drop = fields[5], slot = fields[6], guid = fields[7], operation = fields[8];
+        const auto pickup_flag = fields.size() == 10 ? fields[9] : std::string_view{};
         discard_resident_escrows(roster.world);
         for (const auto& cached : resident_drop_claims)
         {
             if (cached.world.Get() != roster.world || cached.stock.Get() != stock || cached.scope != scope ||
                 cached.slot != slot) continue;
-            if (cached.drop != drop || cached.operation != operation || cached.character != character || cached.guid != guid)
+            if (cached.drop != drop || cached.operation != operation || cached.character != character ||
+                cached.guid != guid || cached.pickup_flag != pickup_flag)
                 return {false, "native_drop_already_claimed"};
             return cached.result;
         }
@@ -5087,7 +5143,8 @@ namespace
         if (const auto entry = find_resident_escrow(slot); entry != resident_escrows.end())
         {
             if (!entry->drop || !entry->adopted || !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != drop ||
-                entry->rows.size() != 1 || entry->rows.front().guid != guid) return {false, "native_drop_escrow_scope"};
+                entry->rows.size() != 1 || entry->rows.front().guid != guid || entry->pickup_flag != pickup_flag)
+                return {false, "native_drop_escrow_scope"};
             scratch = entry->save.Get();
         }
         else
@@ -5101,8 +5158,8 @@ namespace
         if (resident_drop_claims.size() >= 128) resident_drop_claims.pop_front();
         auto& attempt = resident_drop_claims.emplace_back(ResidentDropClaim{roster.world, stock, std::string{scope},
             std::string{slot}, std::string{drop}, std::string{operation}, std::string{character},
-            std::string{guid}, {false, "mutation_unverified_native_drop_claim"}});
-        attempt.result = escrow::claim_dropped_stock_row(roster.world, pawn, owner, stock, scratch, guid);
+            std::string{guid}, {false, "mutation_unverified_native_drop_claim"}, std::string{pickup_flag}});
+        attempt.result = escrow::claim_dropped_stock_row(roster.world, pawn, owner, stock, scratch, guid, pickup_flag);
         auto result = attempt.result;
         if (!result.accepted && !result.status.starts_with("mutation_unverified_")) resident_drop_claims.pop_back();
         return result;
@@ -5115,8 +5172,8 @@ namespace
         namespace guests = silverfish::native_host_guest_save;
         namespace session = silverfish::session_observation;
         namespace save = silverfish::native_save_scope;
-        const bool adopt = fields.size() == 12 && fields[2] == "adopt";
-        const bool claim = fields.size() == 9 && fields[2] == "claim";
+        const bool adopt = (fields.size() == 12 || fields.size() == 13) && fields[2] == "adopt";
+        const bool claim = (fields.size() == 9 || (fields.size() == 10 && !fields[9].empty())) && fields[2] == "claim";
         if (!claim_native_command(ticket, NativeCommand::resident_drop_escrow, adopt || claim)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto scope = save::selected_id();
@@ -5134,7 +5191,12 @@ namespace
             auto* owner = local.save;
             if (fields[3] == "host")
             {
-                if (fields[4] != local.name) owner = nullptr;
+                if (fields[4] != local.name)
+                {
+                    const auto prior = adopt && fields.size() == 13 ? find_resident_escrow(fields[6]) : resident_escrows.end();
+                    if (prior == resident_escrows.end() || !prior->drop || !prior->adopted || prior->pickup_flag.empty() ||
+                        prior->pawn != fields[4] || !escrow_belongs_to(*prior, roster, local.save, scope)) owner = nullptr;
+                }
             }
             else
             {
@@ -6000,6 +6062,7 @@ namespace
         namespace joins = silverfish::native_guest_join;
         if (!claim_native_command(ticket, action, fields.size() == 8)) return;
         const bool acid = action == NativeCommand::resident_acid_project;
+        const bool fixed = action == NativeCommand::resident_fixed_project;
         auto* world = silverfish::native_title_startup::command_world(engine);
         bool accepted{};
         if (resident_status_sequence(status) && world && session::world_package(world) == fields[2])
@@ -6009,12 +6072,18 @@ namespace
             {
                 if (const auto visit = joins::ordinary_visit(*connection); visit && visit->session == fields[3] &&
                     visit->visit == fields[4] && visit->scope == fields[5] && connection->pawns.front().name == fields[6])
-                    accepted = acid ? silverfish::native_anomaly_fields::apply_ordinary_acid(world, fields[7])
-                                    : silverfish::native_anomaly_fields::apply_ordinary_breakables(world, fields[7]);
+                {
+                    namespace hazards = silverfish::native_anomaly_fields;
+                    if (acid) accepted = hazards::apply_ordinary_acid(world, fields[7]);
+                    else if (fixed) accepted = hazards::apply_ordinary_fixed(world, fields[7]);
+                    else accepted = hazards::apply_ordinary_breakables(world, fields[7]);
+                }
             }
         }
         std::string reply;
-        append_loot_columns(reply, {acid ? "native-resident-acid-pools-reply" : "native-resident-breakables-reply",
+        const auto tag = acid ? "native-resident-acid-pools-reply" : fixed ? "native-resident-fixed-explosives-reply"
+                                                                         : "native-resident-breakables-reply";
+        append_loot_columns(reply, {tag,
             "1", fields[0], fields[2], fields[4],
             accepted ? "accepted" : "error"});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
@@ -6236,8 +6305,12 @@ namespace
                 result = contract::catalog(*connection, fields[2], fields[3],
                     fields.size() >= 5 ? fields[4] : "-", fields.size() == 6 ? fields[5] : "-");
             else
-                result = contract::action(*connection, fields[4], fields[5], fields[6], fields[2], fields[3], fields.subspan(7),
-                    action == NativeCommand::resident_broker_station);
+            {
+                auto source = contract::Source::board;
+                if (action == NativeCommand::resident_broker_station) source = contract::Source::broker_station;
+                if (action == NativeCommand::resident_broker_offer) source = contract::Source::broker_dialogue;
+                result = contract::action(*connection, fields[4], fields[5], fields[6], fields[2], fields[3], fields.subspan(7), source);
+            }
         }
         std::string reply;
         append_loot_columns(reply, {"native-board-menu-reply", "1", fields[0], "hosting", area,
@@ -7049,7 +7122,8 @@ namespace
             dispatch_resident_power_report(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_power_project || action == NativeCommand::resident_power_release)
             dispatch_resident_power_project(ticket, action, fields, *snapshot, engine);
-        else if (action == NativeCommand::resident_breakables_project || action == NativeCommand::resident_acid_project)
+        else if (action == NativeCommand::resident_breakables_project || action == NativeCommand::resident_acid_project ||
+                 action == NativeCommand::resident_fixed_project)
             dispatch_resident_world_roster(ticket, action, fields, *snapshot, engine);
         else if (resident_weather_command(action))
             dispatch_resident_weather(ticket, action, fields, *snapshot, engine);
@@ -7908,7 +7982,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool power_project = native_action == NativeCommand::resident_power_project;
     const bool power_release = native_action == NativeCommand::resident_power_release;
     const bool world_roster_project = native_action == NativeCommand::resident_breakables_project ||
-        native_action == NativeCommand::resident_acid_project;
+        native_action == NativeCommand::resident_acid_project || native_action == NativeCommand::resident_fixed_project;
     const bool host_carry = native_action == NativeCommand::resident_prop_host;
     const bool ladder_apply = native_action == NativeCommand::resident_ladder_apply;
     const bool guest_carry_arm = native_action == NativeCommand::resident_prop_arm;

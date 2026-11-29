@@ -88,6 +88,55 @@ class CarrierPoseTests(unittest.TestCase):
 
 
 class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_grip_uses_the_owner_reference_with_different_actor_names(self):
+        epoch, session, scope = (digit * 32 for digit in "123")
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        kind = "/Game/Assets/Props/Prop_TypeWriter.Prop_TypeWriter_C"
+        host_actor = f"Prop_TypeWriter_C {area}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_47"
+        guest_actor = host_actor.replace("_47", "_2147481111")
+        pawn, character = "guest pawn", str(uuid.uuid4())
+        service = SimpleNamespace(zone_epoch=epoch, resident_native_host=True,
+                                  last_game={"state": "hosting", "map": area, "save_scope": scope},
+                                  control=Mock(generation=session))
+        host = carry.Host(service)
+        bridge = SimpleNamespace(local_bridge=Mock(), command=AsyncMock())
+        bridge.local_bridge.publish_prop_poses.return_value = True
+        guest_bridge = SimpleNamespace(local_bridge=Mock(), command=AsyncMock(), input_namespace=uuid.NAMESPACE_URL)
+
+        async def execute(action, lease, player, edge, serial, *fields, **_options):
+            self.assertEqual(fields[-4:], (session, epoch, scope, character))
+            proof = (action, area, lease, serial, edge, player, host_actor, "runtime:47")
+            self.assertEqual(fields[2:-4], (kind, "10.0", "20.0", "30.0", "runtime:47") if edge == "grab" else ("0.0",) * 12)
+            header = (carry.REPLY, "1", "ticket", action, "hosting", area, serial, "accepted", "-")
+            held = (carry.HELD_ROW, area, lease, serial, player, host_actor, "1200")
+            rows = (header, proof, held) if edge == "grab" else (header, (*proof, "release-pose"))
+            return carry.parse_local_reply("".join("\t".join(row) + "\n" for row in rows),
+                                           ("ticket", action, lease, player, edge, serial, *fields))
+
+        bridge.command.side_effect = execute
+
+        async def settle(_action, _operation, target):
+            return await host.operate(bridge, character, target)
+
+        target = ["native-prop-carry-target", area, "1", "0", "0", "0", "0", "0", "0", guest_actor, "runtime:47"]
+        guest_service = SimpleNamespace(bridge=guest_bridge, gameplay_action=settle, control=Mock(),
+                                       last_game={carry.FILTER_READY: True, carry.TARGET: carry.parse(target, "connected", area)},
+                                       gameplay={carry.RELEASE_POSE: True})
+        guest = carry.Guest(guest_service)
+        guest.filter_enabled = True
+        guest.epoch = epoch
+        with patch.object(host, "_pawn", return_value=pawn):
+            await guest._operate(dict(edge="grab", sequence=1, class_path=kind, runtime=47, pose=(10, 20, 30, 0, 0)))
+            await guest.filter_job
+            self.assertEqual(guest_bridge.command.await_args.args[:4], (carry.ARM_FILTER, guest.lease, "1", guest_actor))
+            self.assertEqual(host.holders[character]["identity"], {"runtime": 47})
+            self.assertEqual(host.aim(bridge, character, f"{epoch}@{guest.lease}@1@4@5@6@0@0@0"), {"ok": True})
+            bridge.local_bridge.publish_prop_poses.assert_called_once()
+            await guest._operate(dict(edge="throw", sequence=2, pose=(10, 20, 30, 0, 0), release_pose=(0,) * 12))
+        self.assertIsNone(guest.lease)
+        self.assertFalse(host.holders)
+        self.assertTrue(service.control.event.call_args.kwargs["release_pose_reported"])
+
     async def test_resident_placed_grab_and_throw_use_one_visit_and_memory_bridge(self):
         epoch, lease, session, character = "1" * 32, "2" * 32, "3" * 32, str(uuid.uuid4())
         scope = "4" * 32
@@ -184,6 +233,13 @@ class CorpseCarryPayloadTests(unittest.TestCase):
         self.edge[4] = "drop"
         with self.assertRaises(ValueError):
             carry.parse([*self.edge, "1", "pelvis"], "connected", self.area)
+
+    def test_runtime_prop_references_require_an_exact_bounded_id(self):
+        row = carry.parse([*self.edge, "runtime:65535"], "connected", self.area)
+        self.assertEqual(row["runtime"], 65535)
+        for reference in ("runtime:65536", "runtime:0", "runtime:01", "runtime:+7", "runtime:7@garbage"):
+            with self.subTest(reference=reference), self.assertRaises(ValueError):
+                carry.parse([*self.edge, reference], "connected", self.area)
 
     def test_authored_fuel_drums_accept_the_cooked_instance_name(self):
         actor = f"Prop_FuelDrum_C {self.area}.CrossRoads_P:PersistentLevel.Prop_FeulDrum_C_33"

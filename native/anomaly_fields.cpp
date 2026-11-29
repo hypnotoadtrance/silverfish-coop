@@ -5,6 +5,7 @@
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
 #include "stock_enemy_drops.hpp"
+#include "weather_reflection.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
 
@@ -33,6 +34,8 @@
 #include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Transform.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/UObjectHashTables.hpp>
@@ -1514,6 +1517,7 @@ namespace
     }
 
 #include "anomaly_acid.inc"
+#include "anomaly_fixed_props.inc"
 
     struct TravelSpawn
     {
@@ -1850,6 +1854,7 @@ namespace
             suppress_acid_pool(call, actor, function, name);
             if (call.OriginalFunctionCallPrevented()) return;
         }
+        if (!guest_session && suppress_resident_fixed(call, actor, function, name)) return;
         if (!guest_session) return;
         if (name == user_construction_script)
         {
@@ -2148,7 +2153,7 @@ namespace silverfish::native_anomaly_fields
 
     std::optional<std::string_view> ordinary_acid_roster(U::UWorld* world)
     {
-        if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_acid_host_world(world)) return {};
+        if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_listen_world(world)) return {};
         auto& view = resident_host_acid;
         acid_census(view, world, false);
         if (view.overflow) return {};
@@ -2270,6 +2275,82 @@ namespace silverfish::native_anomaly_fields
     {
         if (U::IsInGameThreadRaw()) release_resident_acid();
         resident_host_acid = {};
+    }
+
+    const std::string& ordinary_fixed_rows(U::UWorld* world)
+    {
+        static const std::string empty;
+        if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_listen_world(world)) return empty;
+        auto& view = host_fixed;
+        initialize_fixed(view, world, false);
+        if (view.overflow) return empty;
+        const auto now = Clock::now();
+        if (now < view.next_sample) return view.rows;
+        view.next_sample = now + std::chrono::milliseconds(200);
+        view.rows.clear();
+        for (const auto& entry : view.actors)
+        {
+            auto* actor = entry.actor.Get();
+            auto* mesh = entry.mesh.Get();
+            if (!breakable_alive(actor, entry.destroying) || !mesh || object(actor, STR("RootComponent")) != mesh) continue;
+            auto* current = fixed_mesh(mesh);
+            if (!current) continue;
+            const bool destroyed = entry.destroyed->GetPropertyValueInContainer(actor);
+            const bool damaged = entry.standing ? current->GetPathName() == fixed_wreck : current == entry.wreck.Get();
+            auto* stored = entry.health->ContainerPtrToValuePtr<void>(actor);
+            const double health = entry.health->IsFloatingPoint() ? entry.health->GetFloatingPointPropertyValue(stored)
+                : static_cast<double>(entry.health->GetSignedIntPropertyValue(stored));
+            if (!std::isfinite(health)) continue;
+            view.rows.append("native-resident-fixed-explosive\t@").append(entry.id);
+            view.rows.append(destroyed ? "\t1" : "\t0").append(damaged ? "\t1\t" : "\t0\t");
+            view.rows.append(RC::to_utf8_string(current->GetPathName())).push_back('\t');
+            view.rows.append(std::to_string(health)).push_back('\t');
+            view.rows.push_back(!entry.burning ? '-' : !destroyed && entry.burning->GetPropertyValueInContainer(actor) ? '1' : '0');
+            view.rows.push_back('\n');
+        }
+        return view.rows;
+    }
+
+    bool apply_ordinary_fixed(U::UWorld* world, std::string_view roster)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world) ||
+            roster.empty() || roster.size() > fixed_roster_bytes) return false;
+        struct Update { std::string_view id; bool destroyed; char fire; };
+        std::vector<Update> updates;
+        while (!roster.empty())
+        {
+            const auto pipe = roster.find('|');
+            const auto row = roster.substr(0, pipe);
+            const auto colon = row.find(':');
+            if (colon == row.npos || colon > 96 || row.size() != colon + 4 || row[colon + 2] != ':' ||
+                !breakable_token(row.substr(0, colon)) || updates.size() == fixed_roster_limit) return false;
+            const auto id = row.substr(0, colon);
+            const char state = row[colon + 1], fire = row.back();
+            if ((state != '0' && state != '1') || (fire != '-' && fire != '0' && fire != '1') ||
+                (state == '1' && fire == '1') || (!updates.empty() && updates.back().id >= id)) return false;
+            updates.push_back({id, state == '1', fire});
+            if (pipe == roster.npos) break;
+            if (pipe + 1 == roster.size()) return false;
+            roster.remove_prefix(pipe + 1);
+        }
+        auto& view = guest_fixed;
+        initialize_fixed(view, world, true);
+        if (view.overflow) return false;
+        bool accepted = true;
+        for (const auto& update : updates)
+        {
+            const auto entry = std::ranges::find(view.actors, update.id, &FixedEntry::id);
+            if (entry != view.actors.end()) accepted = update_fixed(*entry, world, update.destroyed, update.fire) && accepted;
+            else if (update.destroyed || update.fire == '1') accepted = false;
+        }
+        return accepted;
+    }
+
+    void clear_ordinary_fixed()
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        host_fixed = {};
+        guest_fixed = {};
     }
 
     bool exact_observer_gaze(U::UObject* actor, U::UObject* pawn)
@@ -2505,6 +2586,7 @@ namespace silverfish::native_anomaly_fields
                 capture_drum_fire(call, actor);
                 capture_acid_instigator(call, actor);
                 capture_resident_acid(call, actor);
+                capture_resident_fixed(actor);
                 if (observer_enabled) capture_observer_reward(call, actor);
             }, {false, false, owner, STR("Track actual stock anomaly and prop child actors")});
         if (!installed()) uninstall_hooks();
@@ -2513,6 +2595,7 @@ namespace silverfish::native_anomaly_fields
     void uninstall_hooks()
     {
         clear_ordinary_acid();
+        clear_ordinary_fixed();
         anomaly_samples.clear();
         electrode_sample = {};
         travel_spawn = {};

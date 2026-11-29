@@ -5,9 +5,12 @@
 #include "session_observation.hpp"
 #include "guest_melee.hpp"
 #include "guest_regen.hpp"
+#include "host_resume.hpp"
 #include "interaction_input.hpp"
 #include "loot_escrow.hpp"
 #include "quest_rewards.hpp"
+#include "stock_enemy_drops.hpp"
+#include "stock_quest_journal.hpp"
 #include "stock_wallet.hpp"
 
 #include <algorithm>
@@ -893,25 +896,27 @@ namespace
             !exact(source, source_class) || source->GetPathName() != source_path) return;
         auto* function = find<U::UFunction>(dig_function);
         if (!function || frame.Node() != function || function->GetOuterPrivate() != source->GetClassPrivate()) return;
-        const auto ctx = bound_live();
-        if (!ctx.world || source != live_dig.source.Get() || now >= live_dig.lease)
+        const bool resident = silverfish::native_host_resume::ordinary_active();
+        auto* world = static_cast<U::AActor*>(source)->GetWorld();
+        auto* instance = object(world, STR("OwningGameInstance"));
+        const auto local = address(object(instance, STR("As Player FP")));
+        const auto ctx = resident ? qualify(address(world), local, false, false) : bound_live();
+        if (!ctx.world || (!resident && (source != live_dig.source.Get() || now >= live_dig.lease)))
         {
             // An exact listen-host source can receive a stock hit before the
             // coordinator leases it. Preserve the undug checkpoint until it can.
-            auto* world = static_cast<U::AActor*>(source)->GetWorld();
-            auto* instance = object(world, STR("OwningGameInstance"));
-            const auto host = qualify(address(world), address(object(instance, STR("As Player FP"))), false, false);
+            const auto host = qualify(address(world), local, false, false);
             if (host.world && qualified_source(host, source)) call.PreventOriginalFunctionCall();
             return;
         }
         if (!qualified_source(ctx, source)) return;
         auto* caller = frame.PreviousFrame();
-        if (live_dig.state != LiveState::Arming || !caller || !guest_dig_graph(caller->Object(), *caller))
+        if ((!resident && live_dig.state != LiveState::Arming) || !caller || !guest_dig_graph(caller->Object(), *caller))
         {
             call.PreventOriginalFunctionCall();
             return;
         }
-        const auto standing = bound_live(true, true);
+        const auto standing = resident ? qualify(address(world), local) : bound_live(true, true);
         const bool host_contact = standing.world && standing.spade == caller->Object();
         auto* dig_save = ctx.save;
         std::string expected_spade;
@@ -959,14 +964,26 @@ namespace
             call.PreventOriginalFunctionCall();
             return;
         }
-        live_dig.material = material_from_stock_frame(*caller);
-        live_dig.impact = hit;
-        if (live_dig.material.empty())
+        auto material = material_from_stock_frame(*caller);
+        if (material.empty())
         {
             live_dig.issue = "stock_contact_proof_unavailable";
             call.PreventOriginalFunctionCall();
             return;
         }
+        if (resident)
+        {
+            auto* product = find<U::UClass>(package_class);
+            auto* defaults = product ? product->GetClassDefaultObject().Get() : nullptr;
+            auto* mode = field<U::FByteProperty>(defaults, STR("Item_RespawnMode"));
+            if (!mode || mode->GetPropertyValueInContainer(defaults) != 2 ||
+                !silverfish::native_stock_quest_journal::inactive_or_at_step(ctx.save, "Note_Farmhouse", 1) ||
+                !silverfish::stock_enemy_drops::reserve_farmhouse_birth(world, source, ctx.save))
+                call.PreventOriginalFunctionCall();
+            return;
+        }
+        live_dig.material = std::move(material);
+        live_dig.impact = hit;
         live_dig.serial = ++live_serial;
         live_dig.spade_guid = std::move(now_spade);
         live_dig.issue = {};
@@ -1885,7 +1902,7 @@ namespace silverfish::native_host_dig
             auto* instance = object(world, STR("OwningGameInstance"));
             const auto host = qualify(address(world), address(object(instance, STR("As Player FP"))), false, false);
             if (host.world && qualified_source(host, find<U::AActor>(source_path)) &&
-                (!live_context(host) || live_dig.state != LiveState::Arming || Clock::now() >= live_dig.lease))
+                !silverfish::native_stock_quest_journal::inactive_or_at_step(host.save, "Note_Farmhouse", 1))
                 return {false, "stock_guest_dig_package_custody_unavailable"};
         }
         return start_guest_dig_stock(static_cast<U::AActor*>(pawn), save, guid, verified, {});

@@ -21,6 +21,7 @@ STOCK_ACTION_ROW = "native-inventory-stock-action"
 STOCK_ACTION_KEY = "native_inventory_stock_action"
 ITEM = NINE_MM_BALL.item_path
 LIGHT_PISTOL = "/Game/Classes/Weapons/Wep_LightPistol.Wep_LightPistol_C"
+FARMHOUSE_PACKAGE = "/Game/Classes/Items/Key_Items/Package_Item_FarmHouse.Package_Item_FarmHouse_C"
 STACKABLE = {
     **dict.fromkeys((ammo.item_path for ammo in STOCK_AMMO), True),
     **dict.fromkeys((food.class_path for food in MEALS.values()), True),
@@ -124,6 +125,20 @@ def actor_matches(area, name, class_path=None) -> bool:
     return bool(actor and supported_map(area) and named_actor(area, name, actor))
 
 
+def pickup_flag_matches(area, class_path, key, actor=None) -> bool:
+    actor_class = item_class_name(class_path)
+    if not actor_class or not isinstance(key, str) or len(key) > 384 or not supported_map(area):
+        return False
+    world = area.rsplit("/", 1)[-1]
+    if actor is not None:
+        return actor_matches(area, actor, class_path) and key == f"{actor.rsplit('.', 1)[-1]}-{world}-"
+    return re.fullmatch(rf"{re.escape(actor_class)}_[0-9]{{1,10}}-{re.escape(world)}-", key) is not None
+
+
+def farmhouse_birth(area, class_path, flag) -> bool:
+    return bool(flag and area == CROSSROADS and class_path == FARMHOUSE_PACKAGE)
+
+
 def valid_class(path) -> bool:
     return item_class_name(path) is not None
 
@@ -143,12 +158,14 @@ def claimed_by(row: dict) -> str | None:
 def active_frames(data: dict, members) -> list[dict]:
     """Return only unclaimed escrow generations and validate durable operation identities."""
     drops = data.get(STATE, {})
-    if type(drops) is not dict or len(drops) > MAX_DROPS:
+    if type(drops) is not dict or len(drops) > MAX_DROPS + 1:
         raise ValueError("Invalid stock stack drop ledger")
     slots, operations, active_guids = set(), set(), set()
     frames = []
     player_active = 0
     enemy_active = {}
+    pickup_flags = set()
+    farmhouse = False
     for drop_id, row in drops.items():
         if (not valid_id(drop_id) or type(row) is not dict or not isinstance(row.get("owner"), str)
                 or (row["owner"] != "host" and row["owner"] not in members)):
@@ -160,6 +177,15 @@ def active_frames(data: dict, members) -> list[dict]:
             if row["enemy"] is not True or owner != "host" or claim_id is not None:
                 raise ValueError("Invalid stock enemy drop owner or state")
             fields.add("enemy")
+        flag = row.get("pickup_flag")
+        protected = farmhouse_birth(row.get("map"), row.get("class_path"), flag)
+        if "pickup_flag" in row:
+            if (not enemy or not pickup_flag_matches(row.get("map"), row.get("class_path"), flag)
+                    or flag in pickup_flags or (protected and farmhouse)):
+                raise ValueError("Invalid stock buried pickup flag")
+            fields.add("pickup_flag")
+            pickup_flags.add(flag)
+            farmhouse |= protected
         if "transform" in row:
             if not valid_item_transform(row["transform"]):
                 raise ValueError("Invalid stock stack drop settled transform")
@@ -196,7 +222,9 @@ def active_frames(data: dict, members) -> list[dict]:
             operations.add((claimant, claim_id))
             continue
         frame = row["escrow"]
-        if enemy:
+        if protected:
+            within_capacity = True
+        elif enemy:
             enemy_count = enemy_active[row["map"]] = enemy_active.get(row["map"], 0) + 1
             within_capacity = enemy_count <= MAX_ACTIVE_ENEMY_PER_MAP
         else:
@@ -209,6 +237,8 @@ def active_frames(data: dict, members) -> list[dict]:
         slots.add(frame["slot"])
         active_guids.add(row["guid"])
         frames.append(frame)
+    if len(drops) > MAX_DROPS and not farmhouse:
+        raise ValueError("Invalid stock stack drop ledger capacity")
     return frames
 
 

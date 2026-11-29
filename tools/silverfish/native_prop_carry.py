@@ -42,6 +42,7 @@ _LOCAL_INSTANCE = re.compile(r"[A-Za-z0-9_-]{1,200}\Z")
 _STREAM_PATH = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel\.([A-Za-z0-9_-]+)")
 _STREAM_PREFIX = "stream:"
 _BONE = re.compile(r"[A-Za-z0-9_ .-]{1,64}\Z")
+_RUNTIME_REFERENCE = re.compile(r"runtime:([1-9][0-9]{0,4})\Z")
 _EDGES = {"grab", "drop", "throw"}
 _ORDER_LIMIT = 2**53
 _POSE_LIMITS = (1e7, 1e7, 1e7, 360, 360, 360)
@@ -119,6 +120,8 @@ def _identity(fields, area):
     path = fields[0]
     if path.startswith("loot:") and _token(path[5:]):
         return {"loot_id": path[5:]}
+    if (match := _RUNTIME_REFERENCE.fullmatch(path)) and (identifier := int(match[1])) <= 65535:
+        return {"runtime": identifier}
     streamed = path.startswith(_STREAM_PREFIX)
     path = path.removeprefix(_STREAM_PREFIX)
     if not _placement(path, area, streamed):
@@ -132,8 +135,12 @@ def parse(fields, phase, area):
     if fields[0] == ACTION:
         if len(fields) not in (7, 8, 9) or phase != "hosting" or not _token(fields[2]) or fields[4] not in _EDGES:
             raise ValueError("Invalid physics carry receipt")
-        releases_with_pose = len(fields) == 8 and fields[4] in ("drop", "throw") and fields[7] == "release-pose"
-        identity = {"release_pose_applied": True} if releases_with_pose else _identity(fields[7:], area)
+        releases_with_pose = len(fields) >= 8 and fields[4] in ("drop", "throw") and fields[-1] == "release-pose"
+        identity = _identity(fields[7:-1] if releases_with_pose else fields[7:], area)
+        if releases_with_pose:
+            if identity and "runtime" not in identity:
+                raise ValueError("Unexpected physics release pose target")
+            identity["release_pose_applied"] = True
         if "placement" in identity:
             raise ValueError("Unexpected placed item in physics carry receipt")
         return dict(lease=fields[2], sequence=_serial(fields[3]), edge=fields[4], pawn=fields[5], actor=fields[6],
@@ -201,14 +208,19 @@ def parse(fields, phase, area):
             raise ValueError("Invalid stock physics carry input")
         return dict(sequence=_serial(fields[2]), pawn=fields[3], edge=fields[4], class_path=fields[5],
                     pose=_numbers(fields[6:11], (1e7, 1e7, 1e7, 89.9, 180)), **details)
-    if len(fields) not in (9, 10):
+    if len(fields) not in (9, 10, 11):
         raise ValueError("Invalid stock physics grip")
     grip = dict(grab=_serial(fields[2]), pose=_numbers(fields[3:9], _POSE_LIMITS))
-    if len(fields) == 10:
+    if len(fields) >= 10:
         actor = _actor_reference(fields[9], area, _LOCAL_INSTANCE)
         if not actor:
             raise ValueError("Invalid local stock physics grip actor")
         grip["actor"] = actor
+    if len(fields) == 11:
+        reference = _identity(fields[10:], area)
+        if "runtime" not in reference:
+            raise ValueError("Invalid runtime stock grip reference")
+        grip.update(reference)
     return grip
 
 
@@ -325,7 +337,7 @@ class Host:
         area = self.service.last_game["map"]
         command = (ACTION, lease, pawn, edge, str(number), str(pitch), str(yaw), *args)
         if getattr(self.service, "resident_native_host", False):
-            if ("placement" not in identity and "corpse" not in identity) or bridge.local_bridge is None:
+            if not any(key in identity for key in ("placement", "corpse", "runtime")) or bridge.local_bridge is None:
                 raise party.RuleError("native_prop_carry_unavailable_target")
             scope = self.service.last_game.get("save_scope")
             if not _token(scope):
@@ -336,13 +348,16 @@ class Host:
             if (self.service.zone_epoch != epoch or self.service.last_game.get("save_scope") != scope
                     or self._pawn(character) != pawn):
                 raise party.RuleError("native_prop_carry_guest_scope_changed")
+        elif "runtime" in identity:
+            raise party.RuleError("native_prop_carry_unavailable_target")
         else:
             snapshot = await bridge.command(*command, timeout=4)
         proof = snapshot.get(PROOF, {})
         actor = proof.get("actor")
         if (tuple(proof.get(key) for key in ("lease", "sequence", "edge", "pawn")) != (lease, number, edge, pawn)
                 or not isinstance(actor, str) or not actor
-                or any(proof.get(key) != identity.get(key) for key in ("corpse", "bone", "loot_id"))
+                or any(proof.get(key) != identity.get(key) for key in ("corpse", "bone", "loot_id", "runtime"))
+                or (edge == "grab" and "runtime" in identity and actor.partition(" ")[0] != item_class_name(payload[2], 200))
                 or (REPLY_BYTES in snapshot and snapshot["map"] != area)
                 or (proof.get("release_pose_applied") and (edge == "grab" or not args))
                 or ("placement" in identity and actor.partition(" ")[2] != identity["placement"])):
@@ -419,6 +434,7 @@ class Guest:
         self.filter_file_fixture = filter_setting == "1"
         self.filter_actor = self.filter_job = None
         self.filter_placed = False
+        self.filter_runtime = None
         self.filter_version = 0
 
     async def _operate(self, row):
@@ -436,6 +452,8 @@ class Guest:
             suffix += (scope + row["placement"],)
         elif edge == "grab" and "loot_id" in row:
             suffix += ("loot:" + row["loot_id"],)
+        elif edge == "grab" and "runtime" in row:
+            suffix += (f'runtime:{row["runtime"]}',)
         elif edge != "grab" and service.gameplay.get(RELEASE_POSE) is True and "release_pose" in row:
             suffix = tuple(str(value) for value in row["release_pose"])
         target = "@".join((self.epoch, lease, edge, str(number), str(pitch), str(yaw), *suffix))
@@ -443,7 +461,7 @@ class Guest:
             requested = time.monotonic()
             returned = await service.gameplay_action(ACTION, operation, target)
             proof = returned.get(PROOF, {})
-            if proof.get("sequence") != number:
+            if proof.get("sequence") != number or edge == "grab" and proof.get("runtime") != row.get("runtime"):
                 raise ValueError("The host action did not match the stock carry")
             self.lease, self.grab = (lease, number) if edge == "grab" else (None, None)
             if self.lease:
@@ -452,6 +470,7 @@ class Guest:
                 self.local_pose_ready.clear()
             self.filter_actor = None
             self.filter_placed = False
+            self.filter_runtime = None
             self.filter_version = 0
             if self.filter_enabled and edge == "grab" and "corpse" not in row and "loot_id" not in row:
                 actor = proof.get("actor", "")
@@ -461,6 +480,7 @@ class Guest:
                         and kind == row["class_path"].rsplit(".", 1)[-1] and (not placement or path == placement)):
                     self.filter_actor = actor
                     self.filter_placed = bool(placement)
+                    self.filter_runtime = row.get("runtime")
                     if confirmation := returned.get(FILTER):
                         # The request time bounds the age of the host's initial lease.
                         # For an authored prop the local command can verify the exact
@@ -516,6 +536,7 @@ class Guest:
                 or not self.lease or grip.get("grab") != self.grab or not local_actor
                 or local_actor.partition(" ")[0] != self.filter_actor.partition(" ")[0]
                 or self.filter_placed and local_actor != self.filter_actor
+                or self.filter_runtime is not None and grip.get("runtime") != self.filter_runtime
                 or self.filter_job is not None and not self.filter_job.done()):
             return
         if confirmation is None:
@@ -631,6 +652,7 @@ class Guest:
         self.local_pose_ready.clear()
         self.filter_actor = self.filter_job = None
         self.filter_placed = False
+        self.filter_runtime = None
         self.filter_version = 0
         self.last_local_sample = None
         self.next_pose = 0

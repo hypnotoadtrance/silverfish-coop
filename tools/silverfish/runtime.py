@@ -1155,7 +1155,7 @@ class Bridge:
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
                                    (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view",
                                     native_resident_barter_guest.EVENT_ROW.encode(), native_resident_barter_guest.CONFIRM_ROW.encode(),
-                                    native_broker.GUEST_INPUT, native_broker.HOST_INPUT,
+                                    native_broker.GUEST_INPUT, native_broker.HOST_INPUT, native_broker.OFFER_INPUT,
                                     native_rest.SELECTION.encode())}
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
@@ -1495,6 +1495,19 @@ class Bridge:
             if ((serial := _held_input_sequence(sequence)) and station == native_broker.STATION
                     and identity[-2] == native_broker.BLACK_MARKET):
                 yield tuple(identity), serial, station
+
+    def resident_broker_offers(self):
+        for raw in self._take_local_inputs(self._local_menu_inputs[native_broker.OFFER_INPUT]):
+            try:
+                fields = tuple(raw.decode("ascii").split("\t"))
+            except UnicodeError:
+                continue
+            if len(fields) != 9:
+                continue
+            _, session, visit, scope, area, pawn, sequence, speaker, quest = fields
+            if ((serial := _held_input_sequence(sequence)) and area == native_broker.BLACK_MARKET
+                    and speaker == native_broker.BROKER and quest in native_broker.QUESTS):
+                yield (session, visit, scope, area, pawn), serial, speaker, quest
 
     def stock_interaction_ready(self, *, crates=False) -> bool:
         pending = ((self._local_crate_records, self._local_resident_crate_presses) if crates else
@@ -3467,6 +3480,8 @@ class Bridge:
                     data["native_loot"] = _parse_stock_loot_receipt(fields)
                 elif fields == ["native-resident-stock-inventory-drops", "1"] and data.get("state") in {"hosting", "connected"}:
                     data[native_resident_inventory_drop.CAPABILITY] = True
+                elif fields == ["native-buried-birth-pending", "1"] and data.get("state") == "hosting":
+                    data["native_buried_birth_pending"] = True
                 elif fields[0] == "native-world-loot-capability" and len(fields) == 2 and fields[1] in {"1", "2"}:
                     data[native_world_loot.CAPABILITY] = int(fields[1])
                 elif fields == ["native-world-loot-pickup-presentation", "1"] and data.get("state") in {"hosting", "connected"}:
@@ -3711,7 +3726,11 @@ class Bridge:
                     area, epoch = fields[1:]
                     if area == data.get("map") and (epoch == "-" or native_guest_drop_record.valid_id(epoch)):
                         data[native_anomaly_effects.ACID_POOL_VIEW] = {"map": area, "epoch": epoch}
-                elif fields[0] == "native-fixed-explosive" and len(fields) in {6, 7} and data.get("state") in {"hosting", "connected"}:
+                elif (fields[0] in ("native-fixed-explosive", "native-resident-fixed-explosive")
+                        and len(fields) in {6, 7} and data.get("state") in {"hosting", "connected"}):
+                    resident_fixed = fields[0] == "native-resident-fixed-explosive"
+                    if resident_fixed and (data.get("state") != "hosting" or not data.get(NATIVE_RESIDENT_HOST_STATUS)):
+                        continue
                     props = data.setdefault(native_anomaly_effects.FIXED_EXPLOSIVES, {})
                     area = data.get("map", "")
                     path, destroyed, damaged, mesh, health = fields[1:6]
@@ -3723,8 +3742,9 @@ class Bridge:
                             and len(props) < native_anomaly_effects.MAX_SENSORS
                             and all(bit in {"0", "1"} for bit in (destroyed, damaged))
                             and burning in {"-", "0", "1"} and (destroyed != "1" or burning != "1")
-                            and re.fullmatch(r"(Prop_Explosive_PowerBox|Explosive_Prop_Master_BP|Z_TestExplosiveObject|Prop_FuelTank|Prop_Standing_FuelTank)_C(?:_[0-9]+)?",
-                                             path[len(prefix):])
+                            and re.fullmatch(r"[A-Za-z0-9_]{1,96}" if resident_fixed else
+                                r"(Prop_Explosive_PowerBox|Explosive_Prop_Master_BP|Z_TestExplosiveObject|Prop_FuelTank|Prop_Standing_FuelTank)_C(?:_[0-9]+)?",
+                                path[len(prefix):])
                             and len(mesh) <= 512 and (mesh == "-" or mesh.startswith("/Game/"))):
                         props[path] = {"destroyed": destroyed == "1", "damaged_mesh": damaged == "1",
                                        "mesh": mesh, "health": _finite(health)}
@@ -4533,11 +4553,14 @@ class Bridge:
             raise RuntimeError("The stock board receipt did not verify the requested menu")
         row = rows[1]
         reply = {"state": phase, "map": area, tag: True, "ack": {"id": nonce, "result": result, "message": message}}
-        if fields[1] in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND) and len(fields) in (7, 10, 11):
+        if fields[1] in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
+                         native_board_contract.BROKER_OFFER_COMMAND) and len(fields) in (7, 10, 11):
             verb, mode, pawn, board, quest = fields[2:7]
             if (phase != "hosting" or not native_board_contract.board_matches_map(board, area)
                     or fields[1] == native_board_contract.BROKER_COMMAND and
                     (board != native_broker.STATION or verb != "turnin" or quest not in native_broker.QUESTS)
+                    or fields[1] == native_board_contract.BROKER_OFFER_COMMAND and
+                    (board != native_broker.BROKER or verb != "start" or quest not in native_broker.QUESTS)
                     or row[:7] != [native_board_contract.COMMAND, verb, mode, area, pawn, board, quest]):
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
@@ -4746,6 +4769,8 @@ class Bridge:
                 return native_destructibles.MAX_ROSTER_BYTES
             if index == 7 and action == native_anomaly_effects.RESIDENT_ACID:
                 return native_anomaly_effects.MAX_ACID_ROSTER_BYTES
+            if index == 7 and action == native_anomaly_effects.RESIDENT_FIXED:
+                return native_anomaly_effects.MAX_FIXED_ROSTER_BYTES
             return 8192 if index in long_fields else 1024
 
         if any(len(value) > field_limit(index) or "\t" in value or "\r" in value or "\n" in value
@@ -4799,8 +4824,8 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
-            if action == native_anomaly_effects.RESIDENT_ACID:
-                raise RuntimeError("Resident acid pools require the in-memory bridge")
+            if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED):
+                raise RuntimeError("Resident world rosters require the in-memory bridge")
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action in native_resident_bags.COMMANDS:
@@ -4955,6 +4980,8 @@ class Bridge:
                 return native_destructibles.resident_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_ACID:
                 return native_anomaly_effects.acid_resident_reply(raw, fields)
+            if action == native_anomaly_effects.RESIDENT_FIXED:
+                return native_anomaly_effects.fixed_resident_reply(raw, fields)
             if action == native_player_avatar.PROJECT and raw.startswith(native_player_avatar.REPLY + "\t"):
                 return self._local_avatar_outfit_reply(raw, fields)
             if (action in (native_player_avatar.HOST_AIM, native_player_avatar.GUEST_SPRINTS)
@@ -4970,7 +4997,7 @@ class Bridge:
                     and raw.startswith("native-stock-interaction-reply\t")):
                 return self._local_stock_interaction_reply(raw, fields)
             if (action in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
-                           native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
+                           native_board_contract.BROKER_OFFER_COMMAND, native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
                            native_board_contract.MENU_RESULT)
                     and raw.startswith(native_board_contract.MENU_REPLY + "\t")):
                 return self._local_board_menu_reply(raw, fields)

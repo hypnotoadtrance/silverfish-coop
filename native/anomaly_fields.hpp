@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
@@ -18,6 +19,10 @@ namespace silverfish::native_anomaly_fields
     bool apply_ordinary_acid(RC::Unreal::UWorld* world, std::string_view roster);
     void maintain_ordinary_acid(RC::Unreal::UWorld* world);
     void clear_ordinary_acid();
+
+    const std::string& ordinary_fixed_rows(RC::Unreal::UWorld* world);
+    bool apply_ordinary_fixed(RC::Unreal::UWorld* world, std::string_view roster);
+    void clear_ordinary_fixed();
 
     void install_hooks();
     void uninstall_hooks();

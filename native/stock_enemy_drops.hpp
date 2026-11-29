@@ -26,5 +26,10 @@ namespace silverfish::stock_enemy_drops
     bool release_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, std::string_view name);
     bool has_ordinary_drops();
     bool waiting_for_ordinary_adoption(RC::Unreal::UObject*);
+    bool reserve_farmhouse_birth(RC::Unreal::UWorld*, RC::Unreal::UObject* source, RC::Unreal::UObject* canonical);
+    bool pending_farmhouse_birth(RC::Unreal::UWorld*);
+    bool match_buried_pickup(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        std::string_view guid, std::string_view class_path, std::string_view pickup_flag);
+    void confirm_buried_pickup(RC::Unreal::UWorld*, std::string_view guid, std::string_view pickup_flag);
     void clear_ordinary_drops();
 }

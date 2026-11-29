@@ -2,6 +2,7 @@
 #include "content_paths.hpp"
 #include "stock_enemy_drops.hpp"
 #include "enemy_loot.hpp"
+#include "resident_wallet.hpp"
 #include "shared_loot.hpp"
 #include "stock_cash.hpp"
 #include "stock_wallet.hpp"
@@ -1003,9 +1004,19 @@ namespace
             !refresh->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ? refresh : nullptr;
     }
 
+    bool valid_drop_pickup_flag(Unreal::UWorld* world, Unreal::UClass* type, std::string_view flag)
+    {
+        if (!world || !type || flag.empty() || flag.size() > 384) return false;
+        const auto prefix = RC::to_utf8_string(type->GetName()) + "_";
+        const auto suffix = "-" + RC::to_utf8_string(world->GetName()) + "-";
+        if (!flag.starts_with(prefix) || !flag.ends_with(suffix) || flag.size() <= prefix.size() + suffix.size()) return false;
+        const auto index = flag.substr(prefix.size(), flag.size() - prefix.size() - suffix.size());
+        return index.size() <= 10 && std::ranges::all_of(index, [](char ch) { return ch >= '0' && ch <= '9'; });
+    }
+
     template <bool enemy, bool merge_only, typename Qualify>
     silverfish::loot_escrow::ClaimResult claim_row(const Qualify& qualify, Address scratch, Address container,
-                                                 const Guid& guid, bool include_row)
+                                                 const Guid& guid, bool include_row, std::string_view pickup_flag = {})
     {
         using silverfish::loot_escrow::ClaimResult;
         const auto refuse = [](std::string_view status) -> ClaimResult {
@@ -1054,6 +1065,24 @@ namespace
         if (!inspect_owner(inventory, owner.save, guid, recipient) || recipient.count > 1 ||
             (recipient.row && !inventory.identical(item, recipient.row)))
             return refuse("native_loot_claimant_guid_conflict");
+        silverfish::resident_wallet::detail::Flags flags;
+        Unreal::FName pickup_key{};
+        if (!pickup_flag.empty())
+        {
+            if (cash || !valid_drop_pickup_flag(owner.world, item_type, pickup_flag) || !flags.bind(owner.stock))
+                return refuse("native_buried_pickup_flag_unqualified");
+            pickup_key = Unreal::FName{RC::to_wstring(pickup_flag).c_str()};
+            if (pickup_key.IsNone()) return refuse("native_buried_pickup_flag_unqualified");
+            if (recipient.row ? flags.read(pickup_key) != 1 : flags.read(pickup_key).has_value())
+                return refuse("native_buried_pickup_flag_conflict");
+        }
+        const auto mark_pickup = [&]() -> std::string_view {
+            if (pickup_key.IsNone()) return {};
+            if (flags.read(pickup_key)) return "native_buried_pickup_flag_conflict";
+            if (flags.write(pickup_key, 1)) return {};
+            return flags.write(pickup_key, std::nullopt) ? "native_buried_pickup_flag_rolled_back"
+                                                        : "mutation_unverified_native_buried_pickup_flag";
+        };
         auto* backpack = inventory.backpack;
         auto* target = backpack->ContainerPtrToValuePtr<void>(owner.save);
         Unreal::FScriptArrayHelper destination(backpack, target);
@@ -1170,6 +1199,12 @@ namespace
                     if (same_owner_and_escrow()) backpack->CopyCompleteValue(target, before.get());
                     return refuse("mutation_unverified_native_loot_stack_readback");
                 }
+                if (const auto failure = mark_pickup(); !failure.empty())
+                {
+                    backpack->CopyCompleteValue(target, before.get());
+                    return refuse(backpack->Identical(before.get(), target) ? failure
+                        : "mutation_unverified_native_buried_pickup_backpack");
+                }
                 return receipt;
             }
         }
@@ -1194,6 +1229,7 @@ namespace
         }
         if (!protected_inventories_unchanged())
             return refuse("native_loot_other_owner_backpack_changed");
+        if (const auto failure = mark_pickup(); !failure.empty()) return refuse(failure);
         append.committed = true;
         return receipt;
     }
@@ -1381,7 +1417,8 @@ namespace silverfish::loot_escrow
     }
 
     ClaimResult claim_dropped_stock_row(Unreal::UWorld* world, Unreal::UObject* pawn,
-        Unreal::UObject* save, Unreal::UObject* stock, Unreal::UObject* scratch, std::string_view identity)
+        Unreal::UObject* save, Unreal::UObject* stock, Unreal::UObject* scratch, std::string_view identity,
+        std::string_view pickup_flag)
     {
         if (!Unreal::IsInGameThreadRaw() || !world || !pawn || !save || !stock || !scratch)
             return {false, "native_drop_claim_unavailable"};
@@ -1399,7 +1436,7 @@ namespace silverfish::loot_escrow
             auto* refresh = save == stock ? stock_carry_refresh(instance) : nullptr;
             if (save == stock && !refresh) return {false, "native_drop_stock_carry_schema"};
 
-            auto result = claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch), 0, guid, true);
+            auto result = claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch), 0, guid, true, pickup_flag);
             if (!refresh || !result.accepted || result.status == "already_claimed") return result;
             if (!qualify(owner) || canonical_game_instance(owner) != instance)
                 return {false, "mutation_unverified_native_drop_carry_scope"};

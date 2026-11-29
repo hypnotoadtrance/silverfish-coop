@@ -11,6 +11,7 @@ from .travel import PLAYTEST_MAPS
 
 COMMAND = "native-board-contract"
 BROKER_COMMAND = "native-resident-broker-station"
+BROKER_OFFER_COMMAND = "native-resident-broker-offer"
 KEY = "native_board_contract"
 CATALOG = "native-board-contract-catalog"
 CATALOG_KEY = "native_board_contract_catalog"

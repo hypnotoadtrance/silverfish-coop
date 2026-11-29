@@ -31,6 +31,7 @@ namespace silverfish::native_stock_host_guest_prop
         double pitch{}, yaw{};
         unsigned corpse{};
         std::string_view bone;
+        unsigned runtime{};
     };
 
     struct Pose
@@ -61,6 +62,7 @@ namespace silverfish::native_stock_host_guest_prop
         bool accepted{}, release_pose_applied{};
         unsigned corpse{};
         std::string bone;
+        unsigned runtime{};
     };
 
     // Game thread only. The wire worker owns reliable action deduplication.

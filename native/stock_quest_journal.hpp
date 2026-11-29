@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace RC::Unreal { class UWorld; }
+namespace RC::Unreal { class UWorld; class UObject; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_stock_quest_journal
@@ -20,6 +20,7 @@ namespace silverfish::native_stock_quest_journal
 
     // The caller supplies the authenticated local snapshot on Unreal's game thread.
     std::string canonical_rows(const session_observation::Snapshot& host);
+    bool inactive_or_at_step(RC::Unreal::UObject* canonical, std::string_view quest, int step);
 
     // Each row is id|current step|final step, taken from the current host visit.
     Projection project(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map,

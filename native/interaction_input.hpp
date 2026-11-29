@@ -29,6 +29,7 @@ namespace silverfish::native_interaction_input
         bool revive_candidate{};
         bool placed_loose_pickup{};
         bool broker_station{};
+        std::string_view broker_offer;
     };
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
     bool configure_resident_host_interaction(const session_observation::Snapshot& snapshot, std::string_view scope);

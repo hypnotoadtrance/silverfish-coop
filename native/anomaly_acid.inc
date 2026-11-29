@@ -32,7 +32,7 @@
     thread_local AcidView resident_host_acid, resident_guest_acid;
     thread_local U::FWeakObjectPtr spawning_acid;
 
-    bool resident_acid_host_world(U::UWorld* world)
+    bool resident_listen_world(U::UWorld* world)
     {
         auto* driver = object(world, STR("NetDriver"));
         return silverfish::native_host_resume::ordinary_active() && driver && property<U::FObjectProperty>(driver, STR("ServerConnection")) &&
@@ -162,7 +162,7 @@
         if (!world || !breakable_alive(actor, property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed")))) return;
         if (silverfish::native_guest_join::ordinary_active() && guest_network_world(world))
             track_resident_acid(resident_guest_acid, actor, world, true);
-        else if (resident_acid_host_world(world))
+        else if (resident_listen_world(world))
             track_resident_acid(resident_host_acid, actor, world, false);
     }
 

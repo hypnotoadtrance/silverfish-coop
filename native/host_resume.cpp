@@ -6,6 +6,7 @@
 #include "listener_bind.hpp"
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
+#include "stock_enemy_drops.hpp"
 #include "stock_rest.hpp"
 #include "transport_items.hpp"
 #include "zone_exit.hpp"
@@ -708,6 +709,9 @@ save::TitleResult resume::capture_ordinary(U::UWorld* world, std::string_view id
     if (ordinary->stage != OrdinaryStage::hosting) return refused("host_save_capture_pawn");
     const auto observed = observe_ordinary_host(world, expected_map);
     if (!observed) return refused("host_save_capture_pawn");
+    // A stock dig can retire its permanent source before the exact reward reaches the co-op escrow.
+    if (silverfish::stock_enemy_drops::pending_farmhouse_birth(world))
+        return refused("host_save_capture_pending_buried_reward");
     const auto& connection = observed->connection;
     if (connection.pawns.size() != static_cast<std::size_t>(connection.clients) + 1 ||
         std::ranges::any_of(connection.pawns, [](const auto& pawn) { return !pawn.save; }))

@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish.native_anomaly_effects import (
     ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
+    FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosivePlayback, fixed_resident_reply,
     ANGLER_COLORS, ANGLER_MAP, CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
     KEY, VORTEX_SENSORS,
     angler_frame, observer_frame, project_angler_colors, project_canisters, project_electrodes,
@@ -126,6 +127,35 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         for bad in (raw.replace("epoch", "expired"), raw.replace("accepted", "error"), raw + "\n"):
             with self.assertRaises(RuntimeError):
                 acid_resident_reply(bad, fields)
+
+    async def test_resident_fixed_explosives_scope_and_replay(self):
+        playback = FixedExplosivePlayback()
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area = ANGLER_MAP
+        visit = session, epoch, area, "Guest"
+        path = area + ".CrossRoads_P:PersistentLevel.Prop_Standing_FuelTank_C_3"
+        view = {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}}
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
+                      stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock(return_value=view)))
+        frame = {"map": area, "epoch": epoch, "props": {path: False}, "burning": {path: True}}
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=50):
+            await playback.project_resident(client, {**frame, "epoch": "expired"}, visit)
+            await playback.project_resident(client, {**frame, "props": {path: True}}, visit)
+            await playback.project_resident(client, {**frame, "props": {path + ":invalid": False}}, visit)
+            client.bridge.command.assert_not_awaited()
+            await playback.project_resident(client, frame, visit)
+            await playback.project_resident(client, frame, visit)
+            client.bridge.command.assert_awaited_once_with(RESIDENT_FIXED, area, session, epoch, save, "Guest",
+                "Prop_Standing_FuelTank_C_3:0:1", timeout=.35, update_status=False, skip_if_busy=True)
+            await playback.project_resident(client, {**frame, "props": {path: True}, "burning": {path: False}}, visit)
+            self.assertEqual(client.bridge.command.await_count, 2)
+            self.assertEqual(client.bridge.command.await_args.args[-1], "Prop_Standing_FuelTank_C_3:1:0")
+
+        fields = ["ticket", RESIDENT_FIXED, area, session, epoch, save]
+        raw = f"native-resident-fixed-explosives-reply\t1\tticket\t{area}\t{epoch}\taccepted\n"
+        self.assertEqual(fixed_resident_reply(raw, fields), view)
+        with self.assertRaises(RuntimeError):
+            fixed_resident_reply(raw.replace(epoch, "expired"), fields)
 
     async def test_observer_opacity_waits_for_a_unique_replica_and_updates_its_fade(self):
         epoch = "d" * 32
@@ -514,6 +544,16 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status("@" + actor)[FIXED_EXPLOSIVES], status(path)[FIXED_EXPLOSIVES])
         self.assertEqual(status("@" + actor)[FIXED_EXPLOSIVES][path]["destroyed"], True)
         self.assertEqual(status("@../" + actor)[FIXED_EXPLOSIVES], {})
+
+    def test_resident_stock_fixed_prop_accepts_qualified_child_name_from_host(self):
+        area = "/Game/Classes/Maps/Maps_Dungeons/DryDock_P"
+        actor = "Mod_Fixed_Explosive_C_19"
+        row = f"native-resident-fixed-explosive\t@{actor}\t1\t1\t/Game/Wreck.Wreck\t0\t-\n"
+        header = f"schema\t1\nsession\thost\thosting\t{area}\t1\t0\n"
+        bridge = Bridge(None, None)
+        self.assertNotIn(FIXED_EXPLOSIVES, bridge._parse_status(header + row))
+        observed = bridge._parse_status(header + "native-resident-host-status\t1\n" + row)
+        self.assertEqual(observed[FIXED_EXPLOSIVES][f"{area}.DryDock_P:PersistentLevel.{actor}"]["destroyed"], True)
 
     async def test_fixed_tank_projects_flames_and_wreck_without_changing_other_props(self):
         epoch = "a" * 32

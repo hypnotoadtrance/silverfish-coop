@@ -39,6 +39,8 @@ namespace
     using silverfish::session_observation::Snapshot;
     using silverfish::content_paths::quest_id;
     using Guid = rewards::BoardObjectiveGuid;
+    using Source = board_contract::Source;
+    namespace broker_input = silverfish::native_broker_input;
 
     constexpr auto board_path = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C");
     constexpr auto turn_in_enum_path = STR("/Game/Classes/Libraries/Enums_Lib/QuestTurnIns_Enum.QuestTurnIns_Enum");
@@ -155,23 +157,6 @@ namespace
         bool here{}, global{}, authored_turn_in{};
     };
 
-    struct BrokerRecipe
-    {
-        const U::TCHAR *objective{}, *ping{}, *reward{};
-        int cash{}, debt{};
-    };
-
-    std::optional<BrokerRecipe> broker_recipe(std::string_view quest)
-    {
-        if (quest == "Clct_EManifest")
-            return BrokerRecipe{STR("/Game/Classes/Items/Books_Items/Item_EtrCartManifest.Item_EtrCartManifest_C"),
-                STR("BrokerQuest_03"), nullptr, 10000, 0};
-        if (quest == "Clt_DrillHead_Brkr")
-            return BrokerRecipe{STR("/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C"),
-                STR("BrokerQuest_02"), STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_1Mil.Item_DebtVoucher_1Mil_C"), 0, 1000000};
-        return {};
-    }
-
     std::optional<Board> certify_board(U::AActor* actor, U::UWorld* world, U::UClass* base)
     {
         if (!base || !active_actor(actor, world) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
@@ -254,7 +239,8 @@ namespace
             exact(seat.save, save_path) && object(seat.actor, STR("Save")) == seat.save;
     }
 
-    std::optional<Context> context(const Snapshot& host, std::string_view pawn, std::string_view name, bool broker_station = false)
+    std::optional<Context> context(const Snapshot& host, std::string_view pawn, std::string_view name,
+        Source source = Source::board)
     {
         auto* world = host.world;
         auto* driver = host.driver;
@@ -286,13 +272,14 @@ namespace
                 if (object_value(member, rows.GetRawPtr(index)) == connection) ++matches;
             if (matches != 1 || std::ranges::count(host.pawns, seat->save, &silverfish::session_observation::Pawn::save) != 1) return {};
         }
-        if (broker_station)
+        if (source != Source::board)
         {
-            auto* station = U::Cast<U::AActor>(silverfish::native_broker_input::resident_station(world));
+            auto* actor = U::Cast<U::AActor>(source == Source::broker_station
+                ? broker_input::resident_station(world) : broker_input::resident_speaker(world));
             auto* redemption = find<U::UEnum>(turn_in_enum_path);
-            if (!station || !redemption || !authority(station) || RC::to_utf8_string(station->GetFullName()) != name) return {};
+            if (!actor || !redemption || !authority(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return {};
             return Context{world, driver, instance, local.actor, local.save, seat->actor, seat->save,
-                Board{station, station->GetClassPrivate(), redemption, nullptr, nullptr, 1}};
+                Board{actor, actor->GetClassPrivate(), redemption, nullptr, nullptr, 1}};
         }
         const auto board = resolve(world, name);
         if (!board || !authority(board->actor)) return {};
@@ -300,9 +287,9 @@ namespace
     }
 
     bool unchanged(const Context& before, const Snapshot& host, std::string_view pawn, std::string_view name,
-        bool broker_station = false)
+        Source source = Source::board)
     {
-        const auto after = context(host, pawn, name, broker_station);
+        const auto after = context(host, pawn, name, source);
         return after && before.world == after->world && before.driver == after->driver &&
             before.instance == after->instance && before.host == after->host && before.save == after->save &&
             before.participant == after->participant && before.receiving == after->receiving && before.board.actor == after->board.actor;
@@ -516,7 +503,7 @@ namespace
     };
 
     std::optional<Recipe> recipe(const QuestFields& fields, const Map& active, const Map& flags, U::FName key, void* row,
-        const BrokerRecipe* broker = nullptr)
+        const broker_input::Quest* broker = nullptr)
     {
         const auto final = fields.final->GetPropertyValueInContainer(row);
         const auto cash = fields.cash->GetPropertyValueInContainer(row);
@@ -537,9 +524,11 @@ namespace
         if (broker)
         {
             auto* objective = find<U::UClass>(broker->objective);
+            auto* prerequisites = field<U::FArrayProperty>(fields.schema, STR("PreReq_Flags_105_3FA9C82A48BE1675F41E15A54570DBAD"));
             if (final != 2 || cash != broker->cash || xp != 1 || signal != broker->ping || !objective ||
                 objectives->size() != 1 || objectives->front().type != objective ||
-                items->size() != (broker->reward ? 1u : 0u)) return {};
+                items->size() != (broker->reward ? 1u : 0u) || !prerequisites ||
+                U::FScriptArrayHelper(prerequisites, prerequisites->ContainerPtrToValuePtr<void>(row)).Num() != 0) return {};
             if (broker->reward)
             {
                 auto* reward = find<U::UClass>(broker->reward);
@@ -814,14 +803,34 @@ namespace
         return result;
     }
 
-    bool apply_start(const Context& context, const QuestFields& fields, const Map& active, U::FName name, const void* offer)
+    bool apply_start(const Context& context, const QuestFields& fields, const Map& active, U::FName name,
+        const void* offer, std::span<const Effect> issue_flags)
     {
         auto* templates = quest_table(fields.schema);
-        if (!templates || !templates->FindRowUnchecked(name)) return active.add(name, offer);
+        if (!templates || !templates->FindRowUnchecked(name)) return issue_flags.empty() && active.add(name, offer);
         Call add(context.instance->GetClassPrivate(), STR("AddQuest_ByName"), 1);
         auto* id = add.param<U::FNameProperty>(STR("Quest_ID"));
         if (!id || add.function->GetReturnProperty() || add.function->GetOuterPrivate() != context.instance->GetClassPrivate())
             return false;
+        if (!issue_flags.empty())
+        {
+            // Stock response cards apply authored flags before creating the journal entry.
+            Call set(context.instance->GetClassPrivate(), STR("Add_PointTo_SaveFlag"), 4);
+            auto* flag = set.param<U::FNameProperty>(STR("KeyID"));
+            auto* value = set.param<U::FIntProperty>(STR("Value"));
+            auto* overwrite = set.param<U::FBoolProperty>(STR("Overwrite"));
+            auto* decrease = set.param<U::FBoolProperty>(STR("Force_Decrease"));
+            if (!flag || !value || !overwrite || !decrease || set.function->GetReturnProperty() ||
+                set.function->GetOuterPrivate() != context.instance->GetClassPrivate()) return false;
+            overwrite->SetPropertyValueInContainer(set.data.data(), true);
+            decrease->SetPropertyValueInContainer(set.data.data(), false);
+            for (const auto& effect : issue_flags)
+            {
+                flag->SetPropertyValueInContainer(set.data.data(), effect.key);
+                value->SetPropertyValueInContainer(set.data.data(), effect.amount);
+                set.invoke(context.instance);
+            }
+        }
         id->SetPropertyValueInContainer(add.data.data(), name);
         add.invoke(context.instance);
         return true;
@@ -1068,15 +1077,15 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
 
 board_contract::Result board_contract::action(const Snapshot& host, std::string_view pawn, std::string_view board,
     std::string_view quest, std::string_view verb, std::string_view mode, std::span<const std::string_view> inspected,
-    bool broker_station)
+    Source source)
 {
     const bool start = verb == "start", applying = mode == "apply";
-    const auto broker = broker_station ? broker_recipe(quest) : std::nullopt;
+    const auto* broker = source == Source::board ? nullptr : broker_input::quest(quest);
     if ((!start && verb != "turnin") || (!applying && mode != "inspect") || !quest_id(quest) ||
-        (broker_station && (start || !broker)) ||
+        (source != Source::board && (!broker || start != (source == Source::broker_dialogue))) ||
         !args_text(pawn) || !args_text(board) || (applying ? inspected.size() < 3 || inspected.size() > 4 : !inspected.empty()))
         return refusal("arguments");
-    const auto room = context(host, pawn, board, broker_station);
+    const auto room = context(host, pawn, board, source);
     const auto key = quest_name(quest);
     if (!room || !key) return refusal("interaction_unqualified");
     QuestFields fields;
@@ -1103,10 +1112,33 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     Inventory inventory;
     if (start)
     {
-        if (!configure(room->board)) return refusal("interaction_unqualified");
-        Map offers;
-        if (!quest_map(offers, room->board.actor, STR("Contracts"), max_menu, fields.schema)) return refusal("catalog_extent");
-        offer = offers.get(*key);
+        if (broker)
+        {
+            auto* templates = quest_table(fields.schema);
+            auto* stock = templates ? templates->FindRowUnchecked(*key) : nullptr;
+            if (!broker_input::authored_offer(room->world, *broker) || !stock ||
+                fields.start(stock) != 1 ||
+                fields.redeem->GetPropertyValueInContainer(stock) != room->board.turn_in ||
+                !recipe(fields, active, flags, *key, stock, broker)) return refusal("dialogue_offer_unqualified");
+            const U::FName predecessor{broker->predecessor, U::FNAME_Find};
+            const auto* parent = predecessor.IsNone() ? nullptr : active.get(predecessor);
+            if (!parent || fields.step->GetPropertyValueInContainer(parent) != complete)
+                return refusal("dialogue_predecessor_incomplete");
+            for (const auto flag : broker->issue_flags)
+            {
+                const U::FName name{flag.data(), U::FNAME_Find};
+                if (name.IsNone()) return refusal("dialogue_effect_unqualified");
+                expected_effects.push_back({name, std::max(1, flag_value(flags, name).value_or(0))});
+            }
+            offer = stock;
+        }
+        else
+        {
+            if (!configure(room->board)) return refusal("interaction_unqualified");
+            Map offers;
+            if (!quest_map(offers, room->board.actor, STR("Contracts"), max_menu, fields.schema)) return refusal("catalog_extent");
+            offer = offers.get(*key);
+        }
         if (!offer) return refusal("not_offered");
         proof.expected = fields.start(offer);
         if (!proof.expected) return refusal("offer_step_unqualified");
@@ -1118,7 +1150,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             (broker ? fields.redeem->GetPropertyValueInContainer(quest_row) != room->board.turn_in
                     : !accepts(room->board, fields, *key, quest_row)))
             return refusal("wrong_turnin");
-        qualifying = recipe(fields, active, flags, *key, quest_row, broker ? &*broker : nullptr);
+        qualifying = recipe(fields, active, flags, *key, quest_row, broker);
         if (!qualifying) return refusal("specialized_recipe");
         if (qualifying->step <= 0) return refusal("objective_not_complete");
         if ((!qualifying->objectives.empty() || !qualifying->rewards.empty()) && !inventory.bind(room->receiving))
@@ -1172,13 +1204,14 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         inspected[1] != (first ? number(first->item.units) : "-")) return refusal("objective_changed");
     if (inspected[2] != proof.inspection() || (inspected.size() == 4 ? inspected[3] : "-") != proof.rewards)
         return refusal("inspection_changed");
-    if (!unchanged(*room, host, pawn, board, broker_station)) return refusal("interaction_unqualified");
+    if (!unchanged(*room, host, pawn, board, source)) return refusal("interaction_unqualified");
 
     try
     {
         if (start)
         {
-            if (!apply_start(*room, fields, active, *key, offer) || !configure(room->board)) return unverified();
+            if (!apply_start(*room, fields, active, *key, offer, expected_effects) ||
+                (!broker && !configure(room->board))) return unverified();
         }
         else
         {
@@ -1202,8 +1235,6 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 const auto actual = inventory.objectives(room->receiving, qualifying->objectives);
                 if (!actual || *actual != owned) return unverified();
             }
-            for (const auto& effect : expected_effects)
-                if (flag_value(flags, effect.key) != effect.amount) return unverified();
             for (const auto& next : qualifying->followups)
             {
                 const auto* row = active.get(next.key);
@@ -1211,7 +1242,9 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                     return unverified();
             }
         }
-        if (!unchanged(*room, host, pawn, board, broker_station)) return unverified();
+        if (!unchanged(*room, host, pawn, board, source)) return unverified();
+        for (const auto& effect : expected_effects)
+            if (flag_value(flags, effect.key) != effect.amount) return unverified();
         const auto* row = active.get(*key);
         proof.after = row ? std::optional{fields.step->GetPropertyValueInContainer(row)} : std::nullopt;
         proof.cash_after = flag_value(flags, cash_key()).value_or(0);

@@ -19,8 +19,25 @@ STATION = "ItemRequest_TradeStation_BP_C " + LEVEL + "ItemRequest_TradeStation_B
 STEPS = {"missing": None, "active": 1, "ready": 2, "completed": -10}
 INTERACT = "native-quest-interact"
 RESIDENT_INTERACT = "native-resident-broker-interact"
+RESIDENT_ACCEPT = "native-resident-broker-accept"
 HOST_INPUT = b"native-resident-broker-host"
 GUEST_INPUT = b"native-resident-broker-guest"
+OFFER_INPUT = b"native-resident-broker-offer-input"
+
+
+def offer_selection(target):
+    visit, speaker, quest = native_board_contract.menu_selection(target)
+    if speaker != BROKER or quest not in QUESTS:
+        raise party.RuleError("stock_broker_dialogue_selection_invalid")
+    return visit, speaker, quest
+
+
+async def accept_resident(host, bridge, character, target):
+    if not host.resident_native_host:
+        raise party.RuleError("stock_broker_unavailable")
+    visit, speaker, quest = offer_selection(target)
+    return await native_board_contract.perform(
+        host, bridge, character, "start", quest, board=speaker, visit=visit, command=native_board_contract.BROKER_OFFER_COMMAND)
 
 
 async def interact_resident(host, bridge, character, target):

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
@@ -6,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 from tools.silverfish import native_guest_drop_record as records, native_inventory_grant, party
 from tools.silverfish import native_resident_inventory_drop as drops, native_world_loot
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
-from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
 EPOCH = "e" * 32
@@ -224,3 +225,43 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.scope.view(self.host, CHARACTER), {})
         self.assertEqual(self.bridge.command.await_count, 2)
         self.host.queue_guest_save.assert_called_once_with(CHARACTER, GUEST)
+
+    async def test_farmhouse_flag_follows_the_exact_escrow_across_worker_restart(self):
+        farmhouse = records.FARMHOUSE_PACKAGE
+        level = f"{CROSSROADS}.CrossRoads_P:PersistentLevel"
+        host_pawn = f"Player_FP_C {level}.Player_FP_C_0"
+        guest_pawn = f"Player_FP_C {level}.Player_FP_C_1"
+        actor = f"Package_Item_FarmHouse_C {level}.Package_Item_FarmHouse_C_3"
+        flag = "Package_Item_FarmHouse_C_3-CrossRoads_P-"
+        typed = "(Ammo=1,Weight=1.000000,Value=50)"
+        columns = [actor, GUID, farmhouse, "1", "1", *COLUMNS[5:14], typed, flag]
+        body = "\t".join([SCOPE, CROSSROADS, host_pawn, "12", *columns]).encode()
+        _, _, _, _, target = drops.parse_host_input(drops.BURIED_INPUT + body, CROSSROADS, EPOCH)
+        self.assertIsNone(drops.parse_host_input(drops.ENEMY_INPUT + body, CROSSROADS, EPOCH))
+        self.assertIsNone(drops.parse_host_input(drops.BURIED_INPUT + body.replace(flag.encode(), b"OtherFlag"),
+                                                CROSSROADS, EPOCH))
+
+        self.host.last_game = {"state": "hosting", "map": CROSSROADS, "pawns": {"local": {"name": host_pawn}}}
+        self.host.native_recipients = lambda: {CHARACTER: {"connected": True, "pawn": guest_pawn}}
+        self.bridge.command.return_value = {"map": CROSSROADS, "status": "adopted"}
+        await self.scope.perform(self.host, self.bridge, "host", drops.BURIED_REPORT, target, OPERATION)
+        self.bridge.command.assert_awaited_once_with(
+            drops.COMMAND, "adopt", "host", host_pawn, OPERATION, f"SFCoop_{OPERATION}", GUID, "1", "1",
+            farmhouse, typed, flag, timeout=2, update_status=False,
+        )
+        self.host.party = json.loads(json.dumps(self.host.party))
+        self.assertEqual(self.host.party[records.STATE][OPERATION]["pickup_flag"], flag)
+        self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), 1)
+        reloaded = drops.HostDrops()
+        self.bridge.command.reset_mock()
+        self.bridge.command.return_value = {"map": CROSSROADS, "status": "claimed",
+                                           native_inventory_grant.PICKUP: {"guid": GUID, "text": typed}}
+        target = f"{EPOCH}@{OPERATION}"
+        reply = await reloaded.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM)
+        self.assertEqual(reply[native_inventory_grant.PICKUP]["guid"], GUID)
+        self.assertEqual(await reloaded.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM), reply)
+        self.bridge.command.assert_awaited_once_with(
+            drops.COMMAND, "claim", CHARACTER, guest_pawn, OPERATION, f"SFCoop_{OPERATION}", GUID,
+            CLAIM, flag, timeout=2, update_status=False,
+        )
+        self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])

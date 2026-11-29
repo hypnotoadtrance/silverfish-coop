@@ -1,4 +1,5 @@
 #include "stock_enemy_drops.hpp"
+#include "authored_pickup.hpp"
 #include "content_paths.hpp"
 #include "enemy_loot.hpp"
 #include "guest_drop_projection.hpp"
@@ -6,6 +7,7 @@
 #include "host_dig.hpp"
 #include "interaction_input.hpp"
 #include "loot_escrow.hpp"
+#include "resident_wallet.hpp"
 #include "shared_loot.hpp"
 #include "stock_cash.hpp"
 #include "stock_prop_motion.hpp"
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +29,7 @@
 #include <vector>
 
 #include <Helpers/String.hpp>
+#include <DynamicOutput/DynamicOutput.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
@@ -44,6 +48,7 @@ namespace
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = H::TCallbackIterationData<void>;
     using Address = std::uintptr_t;
+    using Clock = std::chrono::steady_clock;
 
     constexpr auto owner = STR("SilverfishCoopNative");
     constexpr auto npc_path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C");
@@ -64,6 +69,7 @@ namespace
     constexpr auto buried_path = STR("/Game/Classes/Actors/BurriedItem_BP.BurriedItem_BP_C");
     constexpr auto buried_graph = STR("/Game/Classes/Actors/BurriedItem_BP.BurriedItem_BP_C:ExecuteUbergraph_BurriedItem_BP");
     constexpr auto buried_dig = STR("/Game/Classes/Actors/BurriedItem_BP.BurriedItem_BP_C:DigForItem");
+    constexpr auto farmhouse_source_flag = STR("BurriedItem_BP_C_1-CrossRoads_P-");
     constexpr auto bolt_path = STR("/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C");
     constexpr auto bolt_projectile = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/Bolt_Projectile_BP.Bolt_Projectile_BP_C");
     constexpr auto bolt_graph = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/Bolt_Projectile_BP.Bolt_Projectile_BP_C:ExecuteUbergraph_Bolt_Projectile_BP");
@@ -98,7 +104,7 @@ namespace
         U::FFrame* frame{};
         U::FWeakObjectPtr world, product_class;
         std::string source;
-        bool managed{};
+        bool managed{}, farmhouse{};
     } buried;
     struct DeferredSpawnObservation
     {
@@ -108,13 +114,22 @@ namespace
     } bolt_observing, mail_contents;
     U::FWeakObjectPtr reported_world;
     std::deque<Drop> recent;
+    struct PendingDrop { std::uint64_t sequence; OrdinaryOrigin origin; std::string body; };
+    struct FarmhouseBirth
+    {
+        U::FWeakObjectPtr world, source, save;
+        std::optional<Drop> candidate;
+        std::optional<PendingDrop> report;
+        std::string guid, pickup_flag;
+        Clock::time_point diagnose_after, retry_after;
+        bool queued{}, warned{}, adopted{};
+    } farmhouse;
     struct OrdinaryScope
     {
-        struct Actor { U::FWeakObjectPtr object; std::string name; };
-        struct Pending { std::uint64_t sequence; OrdinaryOrigin origin; std::string body; };
+        struct Actor { U::FWeakObjectPtr object; std::string name, guid, class_path, pickup_flag; };
         U::FWeakObjectPtr world, pawn, save;
         std::unordered_map<U::UObject*, Actor> actors;
-        std::optional<Pending> pending;
+        std::optional<PendingDrop> pending;
     } ordinary;
     std::uint64_t sequence{}, roll{};
     std::atomic<bool> installed{};
@@ -380,17 +395,34 @@ namespace
         auto* type = reward ? reward->GetObjectPropertyValue(reward->ContainerPtrToValuePtr<void>(source)) : nullptr;
         if (!live(type) || !world) return;
         buried = {&frame, world, type, RC::to_utf8_string(source->GetFullName()),
-            silverfish::native_host_dig::manages_buried_source(receiver)};
+            silverfish::native_host_dig::manages_buried_source(receiver),
+            farmhouse.world.Get() == world && farmhouse.source.Get() == receiver};
     }
 
     void record_buried_spawn(Iteration& call, U::FFrame& frame)
     {
         if (buried.frame != &frame) return;
         auto scope = std::exchange(buried, {});
-        if (call.OriginalFunctionCallPrevented()) return;
         auto* world = static_cast<U::UWorld*>(scope.world.Get());
-        auto* actor = finished_stock_spawn(frame);
-        if (!actor || actor->GetClassPrivate() != scope.product_class.Get() || !listen_instance(world)) return;
+        auto* actor = call.OriginalFunctionCallPrevented() ? nullptr : finished_stock_spawn(frame);
+        auto* instance = listen_instance(world);
+        if (scope.farmhouse)
+        {
+            auto* save = farmhouse.save.Get();
+            silverfish::resident_wallet::detail::Flags flags;
+            if (object(instance, STR("SaveSlot_Ref")) != save || !flags.bind(save)) return;
+            const auto source_flag = flags.read(U::FName{farmhouse_source_flag});
+            const bool product_matches = actor && actor->GetClassPrivate() == scope.product_class.Get() &&
+                item_in_world(actor, world);
+            if (!product_matches && !source_flag &&
+                authority_in_level(static_cast<U::AActor*>(farmhouse.source.Get()), world)) farmhouse = {};
+            if (!product_matches || source_flag != 1 || !begin_roll(world)) return;
+            farmhouse.candidate.emplace(Drop{actor, ++sequence, roll, scope.source, {},
+                RC::to_utf8_string(actor->GetFullName()), RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()),
+                false, OrdinaryOrigin::buried});
+            return;
+        }
+        if (!actor || actor->GetClassPrivate() != scope.product_class.Get() || !instance) return;
         if (scope.managed)
         {
             silverfish::native_host_dig::record_buried_product(actor);
@@ -632,25 +664,47 @@ namespace silverfish::stock_enemy_drops
         auto* instance = listen_instance(world);
         if (object(instance, STR("As Player FP")) != pawn || object(instance, STR("SaveSlot_Ref")) != canonical ||
             object(pawn, STR("Save")) != canonical) return {};
+        if (farmhouse.world.Get() != world || farmhouse.save.Get() != canonical ||
+            (farmhouse.adopted && (!farmhouse.candidate || !live(farmhouse.candidate->actor.Get())))) farmhouse = {};
         if (ordinary.world.Get() != world || ordinary.pawn.Get() != pawn || ordinary.save.Get() != canonical)
         {
             ordinary = {};
             ordinary.world = world;
             ordinary.pawn = pawn;
             ordinary.save = canonical;
+            farmhouse.queued = false;
+        }
+        if (farmhouse.candidate && (farmhouse.report || farmhouse.adopted) && !farmhouse.queued)
+        {
+            const auto& drop = *farmhouse.candidate;
+            if (auto* actor = drop.actor.Get(); item_in_world(actor, world))
+            {
+                ordinary.actors.try_emplace(actor, OrdinaryScope::Actor{actor, drop.actor_name,
+                    farmhouse.guid, drop.class_path, farmhouse.pickup_flag});
+                if (farmhouse.report)
+                    return OrdinaryDrop{farmhouse.report->sequence, farmhouse.report->origin, farmhouse.report->body};
+                farmhouse.queued = true;
+            }
         }
         if (ordinary.pending) return OrdinaryDrop{ordinary.pending->sequence, ordinary.pending->origin, ordinary.pending->body};
         if (reported_world.Get() != world) return {};
+        const auto now = Clock::now();
+        const bool protected_birth = farmhouse.candidate && !farmhouse.report && !farmhouse.adopted &&
+            now >= farmhouse.retry_after;
         auto found = std::ranges::find_if(recent, [](const auto& row) { return row.ordinary.has_value(); });
-        if (found == recent.end()) return {};
-        auto& drop = *found;
-        const auto origin = *std::exchange(drop.ordinary, std::nullopt);
+        if (!protected_birth && found == recent.end()) return {};
+        auto& drop = protected_birth ? *farmhouse.candidate : *found;
+        const auto origin = *drop.ordinary;
+        if (protected_birth) farmhouse.retry_after = now + std::chrono::milliseconds(250);
+        else drop.ordinary.reset();
         auto* actor = drop.actor.Get();
         auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
         auto* stacks = field<U::FBoolProperty>(actor, STR("Stacks"));
+        const auto respawn = mode ? mode->GetPropertyValueInContainer(actor) : -1;
+        const bool marks_pickup = origin == OrdinaryOrigin::buried && respawn == 2;
         if (!item_in_world(actor, world) ||
             !native_guest_drop_projection::qualifies_resident_original(static_cast<U::AActor*>(actor), world) ||
-            !mode || mode->GetPropertyValueInContainer(actor) != 0 ||
+            (protected_birth ? !marks_pickup : respawn != 0 && !marks_pickup) ||
             !stacks ||
             stock_cash::is_family(actor->GetClassPrivate())) return {};
         const std::string_view class_path{drop.class_path};
@@ -665,7 +719,8 @@ namespace silverfish::stock_enemy_drops
             !std::ranges::all_of(instance_number, [](char digit) { return digit >= '0' && digit <= '9'; })) return {};
         const bool stackable = stacks->GetPropertyValueInContainer(actor);
         std::erase_if(ordinary.actors, [](const auto& entry) { return !live(entry.second.object.Get()); });
-        if (ordinary.actors.size() >= max_recent_drops || ordinary.actors.contains(actor)) return {};
+        if (ordinary.actors.size() >= max_recent_drops + (protected_birth ? 1 : 0) || ordinary.actors.contains(actor))
+            return {};
         const auto captured_sequence = drop.sequence;
         const auto actor_ref = drop.actor;
         const auto actor_name = drop.actor_name;
@@ -674,6 +729,8 @@ namespace silverfish::stock_enemy_drops
         if (!row || actor_ref.Get() != actor || row->actor_name != actor_name || row->row.class_path != item_class ||
             ordinary.world.Get() != world || ordinary.pawn.Get() != pawn || ordinary.save.Get() != canonical)
             return {};
+        const auto pickup_flag = marks_pickup ? native_authored_pickup::pickup_flag(actor, world) : std::string{};
+        if (marks_pickup && (pickup_flag.empty() || actor_ref.Get() != actor)) return {};
         const int count = stackable ? row->ammo : 1;
         if (count < 1 || count > 200) return {};
         constexpr std::array limits{1e7, 1e7, 1e7, 360., 360., 360., 100., 100., 100.};
@@ -683,14 +740,24 @@ namespace silverfish::stock_enemy_drops
         auto body = std::format("{}\t{}\t{}\t{}\t{}", row->actor_name, row->row.guid, row->row.class_path, count, row->ammo);
         for (const auto value : row->transform) body.append(std::format("\t{:.17g}", value));
         body.append("\t").append(row->row.text);
-        ordinary.actors.emplace(actor, OrdinaryScope::Actor{actor, row->actor_name});
-        ordinary.pending = OrdinaryScope::Pending{captured_sequence, origin, std::move(body)};
+        if (!pickup_flag.empty()) body.append("\t").append(pickup_flag);
+        ordinary.actors.emplace(actor, OrdinaryScope::Actor{actor, row->actor_name, row->row.guid, item_class, pickup_flag});
+        if (protected_birth)
+        {
+            farmhouse.guid = row->row.guid;
+            farmhouse.pickup_flag = pickup_flag;
+            farmhouse.report.emplace(PendingDrop{captured_sequence, origin, std::move(body)});
+            return OrdinaryDrop{captured_sequence, origin, farmhouse.report->body};
+        }
+        ordinary.pending = PendingDrop{captured_sequence, origin, std::move(body)};
         return OrdinaryDrop{captured_sequence, origin, ordinary.pending->body};
     }
 
     void consume_ordinary_drop(std::uint64_t sequence)
     {
-        if (available() && ordinary.pending && ordinary.pending->sequence == sequence)
+        if (!available()) return;
+        if (farmhouse.report && farmhouse.report->sequence == sequence) farmhouse.queued = true;
+        else if (ordinary.pending && ordinary.pending->sequence == sequence)
             ordinary.pending.reset();
     }
 
@@ -705,15 +772,23 @@ namespace silverfish::stock_enemy_drops
     bool release_ordinary_drop(U::UWorld* world, U::UObject* pawn, std::string_view name)
     {
         if (!available() || !world || !pawn || ordinary.world.Get() != world || ordinary.pawn.Get() != pawn) return false;
+        if (pending_farmhouse_birth(world) && !farmhouse.guid.empty() &&
+            std::ranges::any_of(ordinary.actors, [&](const auto& entry) {
+                return entry.second.name == name && entry.second.guid == farmhouse.guid;
+            })) return false;
         std::erase_if(ordinary.actors, [&](const auto& entry) { return entry.second.name == name; });
         return true;
     }
 
-    bool has_ordinary_drops() { return available() && ordinary.world.Get() && (!ordinary.actors.empty() || !recent.empty()); }
+    bool has_ordinary_drops()
+    {
+        return available() && (farmhouse.world.Get() || (ordinary.world.Get() && (!ordinary.actors.empty() || !recent.empty())));
+    }
 
     bool waiting_for_ordinary_adoption(U::UObject* actor)
     {
         if (!has_ordinary_drops() || !actor) return false;
+        if (farmhouse.candidate && farmhouse.candidate->actor.Get() == actor) return true;
         if (const auto found = ordinary.actors.find(actor); found != ordinary.actors.end())
             return found->second.object.Get() == actor;
         return ordinary.world.Get() == reported_world.Get() && std::ranges::any_of(recent, [actor](const auto& row) {
@@ -721,7 +796,60 @@ namespace silverfish::stock_enemy_drops
         });
     }
 
-    void clear_ordinary_drops() { ordinary = {}; }
+    bool reserve_farmhouse_birth(U::UWorld* world, U::UObject* source, U::UObject* canonical)
+    {
+        if (!available() || !world || !source || !canonical || pending_farmhouse_birth(world) ||
+            ordinary.world.Get() != world || ordinary.save.Get() != canonical ||
+            object(listen_instance(world), STR("SaveSlot_Ref")) != canonical) return false;
+        farmhouse = {world, source, canonical};
+        farmhouse.diagnose_after = Clock::now() + std::chrono::seconds(2);
+        return true;
+    }
+
+    bool pending_farmhouse_birth(U::UWorld* world)
+    {
+        if (!available() || !world || farmhouse.world.Get() != world || farmhouse.adopted) return false;
+        auto* saved = farmhouse.save.Get();
+        if (!saved || object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != saved) return false;
+        if (!farmhouse.warned && Clock::now() >= farmhouse.diagnose_after)
+        {
+            farmhouse.warned = true;
+            if (!farmhouse.candidate || !live(farmhouse.candidate->actor.Get()))
+                RC::Output::send<RC::LogLevel::Warning>(STR("[SilverfishCoopNative] The farmhouse dig has no verified stock package. Checkpoint deferred.\n"));
+            else if (!farmhouse.report)
+                RC::Output::send<RC::LogLevel::Warning>(STR("[SilverfishCoopNative] The farmhouse package could not be captured as a typed drop. Checkpoint deferred.\n"));
+            else
+                RC::Output::send<RC::LogLevel::Warning>(STR("[SilverfishCoopNative] The farmhouse package escrow has not been accepted. Checkpoint deferred.\n"));
+        }
+        return true;
+    }
+
+    bool match_buried_pickup(U::UWorld* world, U::UObject* pawn,
+        std::string_view guid, std::string_view class_path, std::string_view pickup_flag)
+    {
+        return available() && ordinary.world.Get() == world && ordinary.pawn.Get() == pawn && !pickup_flag.empty() &&
+            std::ranges::any_of(ordinary.actors, [&](const auto& entry) {
+                const auto& row = entry.second;
+                return row.object.Get() == entry.first && row.guid == guid && row.class_path == class_path &&
+                    row.pickup_flag == pickup_flag;
+            });
+    }
+
+    void confirm_buried_pickup(U::UWorld* world, std::string_view guid, std::string_view pickup_flag)
+    {
+        if (pending_farmhouse_birth(world) && !pickup_flag.empty() && farmhouse.guid == guid &&
+            farmhouse.pickup_flag == pickup_flag)
+        {
+            farmhouse.adopted = true;
+            farmhouse.report.reset();
+        }
+    }
+
+    void clear_ordinary_drops()
+    {
+        ordinary = {};
+        farmhouse.queued = false;
+    }
 
     bool track_observer_reward(U::UObject* observer, U::UObject* reward)
     {
@@ -773,6 +901,7 @@ namespace silverfish::stock_enemy_drops
         dig_fixture = {};
         recent.clear();
         clear_ordinary_drops();
+        farmhouse = {};
         reported_world = U::FWeakObjectPtr{};
         buried = {};
         mail_contents = {};

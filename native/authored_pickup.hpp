@@ -21,6 +21,7 @@ namespace silverfish::native_authored_pickup
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);
     void clear_scope();
+    std::string pickup_flag(RC::Unreal::UObject* actor, RC::Unreal::UWorld* world);
     struct ResidentSource
     {
         RC::Unreal::UObject *actor{}, *box{}; // Borrowed for the current game-thread call.
