@@ -1,11 +1,14 @@
-"""Settle a stock personal consumable already used by a resident guest."""
+"""Settle stock personal item use already completed by a resident guest."""
 
+from collections import OrderedDict
+from hashlib import sha256
 import re
 import time
 
 from . import native_guest_consumable, native_guest_inventory, native_inventory, native_inventory_layout, party
-from .content_paths import named_actor
-from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .content_paths import item_class_name, named_actor
+from .local_bridge import RESIDENT_ITEM_USE_INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .native_gold import valid_guid
 
 
 ACTION = "native-resident-personal-consumable"
@@ -13,8 +16,12 @@ INPUT = ACTION.encode("ascii") + b"\t"
 REPLY = ACTION + "-reply"
 RESULT = "native_resident_personal_consumable"
 MAX_BODY = 512
+MAX_CONTAINER_BODY = 8192
+_RECEIPTS_PER_VISIT = 64
 _STATUS_SEQUENCE = re.compile(r"0|[1-9][0-9]{0,15}")
-_REFUSAL = re.compile(r"(?:native_personal_consumable_|mutation_unverified_)[a-z0-9_]{1,72}")
+_REFUSAL = re.compile(r"(?:native_personal_consumable_|mutation_unverified_)[a-z0-9_]{1,96}")
+_QUANTITY = re.compile(r"-1|0|[1-9][0-9]{0,9}")
+_HEX_ROW = re.compile(r"(?:[0-9A-F]{2}){1,1800}")
 
 
 class ConsumableReceiptError(RuntimeError):
@@ -32,6 +39,55 @@ class ConsumableInput(native_inventory_layout.PersonalInput):
                 and type(proof.get("health_after")) is int and 0 < proof["health_after"] < 2**53)
 
 
+class ContainerInput(ConsumableInput):
+    affects_health = False
+
+    @property
+    def event(self) -> str:
+        return "native_container_item_use"
+
+    def verifies(self, proof, character, operation) -> bool:
+        return (isinstance(proof, dict) and proof.get("container_sha256") == _digest(self.body)
+                and native_inventory_layout.PersonalInput.verifies(
+                    self, {**proof, self.body_key: self.body}, character, operation))
+
+
+def _digest(body: str) -> str:
+    return sha256(body.encode("ascii")).hexdigest()
+
+
+def _quantity(text: str) -> int:
+    if not _QUANTITY.fullmatch(text) or not -1 <= int(text) < 2**31:
+        raise ValueError("Invalid stock container row quantity")
+    return int(text)
+
+
+def parse_container(body: str) -> tuple[str, str, int, tuple[str, ...]]:
+    if not isinstance(body, str) or not 0 < len(body) <= MAX_CONTAINER_BODY or not body.isascii():
+        raise ValueError("Invalid stock container use")
+    kind, source, item_class, previous, output = body.split("|")
+    rows = output.split(";")
+    if kind != "kit" or not valid_guid(source) or not item_class_name(item_class, 512) or not 1 <= len(rows) <= 8:
+        raise ValueError("Invalid stock container source")
+    before = _quantity(previous)
+    if before > 1:
+        raise ValueError("Invalid stock container source count")
+    seen = {source}
+    merged = []
+    for row in rows:
+        guid, result_class, previous, current, typed = row.split(",")
+        after = _quantity(current)
+        if (not valid_guid(guid) or guid in seen or not item_class_name(result_class, 512)
+                or not _HEX_ROW.fullmatch(typed)):
+            raise ValueError("Invalid stock container output")
+        if previous != "-":
+            if not 0 <= _quantity(previous) < after:
+                raise ValueError("Invalid stock container stack increase")
+            merged.append(guid)
+        seen.add(guid)
+    return source, item_class, before, tuple(merged)
+
+
 def parse_body(body: str) -> tuple[str, str, int]:
     if not isinstance(body, str) or not 0 < len(body) <= MAX_BODY or not body.isascii():
         raise ValueError("Invalid resident personal consumable")
@@ -45,8 +101,11 @@ def parse_body(body: str) -> tuple[str, str, int]:
 
 
 def parse_input(record: bytes) -> ConsumableInput | None:
-    if parts := native_inventory_layout.scoped_input(record, INPUT):
+    if parts := native_inventory_layout.scoped_input(record, INPUT, record_limit=RESIDENT_ITEM_USE_INPUT_LIMIT):
         try:
+            if parts[2].startswith("kit|"):
+                parse_container(parts[2])
+                return ContainerInput(*parts)
             parse_body(parts[2])
         except ValueError:
             return None
@@ -73,16 +132,22 @@ class HostConsumables:
 
     def __init__(self):
         self.completed = {}
+        self.quarantined = {}
 
     async def apply(self, host, bridge, guest_id: str, character: str, operation: str, target: str | None) -> dict:
         if not isinstance(operation, str) or not party.REQUEST_ID.fullmatch(operation) or operation == "0" * 32:
             raise party.RuleError("invalid_operation_id")
-        parts = native_inventory_layout.scoped_target(target, MAX_BODY)
+        parts = native_inventory_layout.scoped_target(target, MAX_CONTAINER_BODY)
         if parts is None:
             raise party.RuleError("native_personal_consumable_invalid_request")
         session, epoch, sequence, body = parts
+        container = body.startswith("kit|")
         try:
-            guid, item_class, before = parse_body(body)
+            if container:
+                guid, item_class, before, merged = parse_container(body)
+            else:
+                guid, item_class, before = parse_body(body)
+                merged = ()
         except ValueError as error:
             raise party.RuleError("native_personal_consumable_invalid_request") from error
 
@@ -91,12 +156,19 @@ class HostConsumables:
         if (not host.resident_native_host or bridge.local_bridge is None or visit is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
             raise party.RuleError("native_personal_consumable_host_unavailable")
-        if prior := self.completed.get(character):
-            prior_visit, prior_sequence, prior_operation, prior_body, result = prior
-            if prior_visit == visit and sequence <= prior_sequence:
-                if (sequence, operation, body) == (prior_sequence, prior_operation, prior_body):
-                    return result
-                raise party.RuleError("native_personal_consumable_sequence_conflict")
+        previous_visit, receipts = self.completed.get(character, (None, None))
+        if previous_visit != visit:
+            receipts = OrderedDict()
+            self.completed[character] = visit, receipts
+        if sequence in receipts:
+            fingerprint, result = receipts[sequence]
+            if fingerprint == (operation, body):
+                return result
+            raise party.RuleError("native_personal_consumable_sequence_conflict")
+        if receipts and sequence < next(reversed(receipts)):
+            raise party.RuleError("native_personal_consumable_sequence_expired")
+        if self.quarantined.get(character) == visit:
+            raise party.RuleError("native_personal_consumable_verification_required")
 
         player = host.party["players"].get(character)
         if not player or player.get("downed") or character in host.party["pending_spawns"]:
@@ -113,44 +185,46 @@ class HostConsumables:
                 raise ConsumableReceiptError("The native personal consumable receipt did not match the admitted guest")
             return receipt
 
-        host.native_checkpoint_unsafe = True
         try:
             try:
-                try:
-                    receipt = await read_settlement()
-                except ConsumableReceiptError as error:
-                    host.control.event("native_personal_consumable_receipt_retry", character_id=character,
-                                       operation_id=operation, reason=str(error))
-                    receipt = await read_settlement()
-            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
-                host.native_checkpoint_unsafe = False
-                raise party.RuleError("native_personal_consumable_reply_unavailable") from error
-            status = receipt.get("status")
-            if status not in native_inventory_layout.ACCEPTED:
-                if isinstance(status, str) and status.startswith("native_personal_consumable_"):
-                    host.native_checkpoint_unsafe = False
-                raise party.RuleError(status or "native_personal_consumable_reply_unavailable")
-            if before == 1:
-                player.get("native_inventory", {}).pop(guid, None)
-                host.native_pickup.forget_committed_row(character, guid)
-            host.native_checkpoint_unsafe = False
-        except (RuntimeError, ValueError) as error:
-            if host.native_checkpoint_unsafe:
-                host.control.event("native_personal_consumable_settlement_unverified", character_id=character,
-                                   operation_id=operation, reason=str(error)[:160])
-            raise
-        finally:
-            if host.native_checkpoint_unsafe:
-                host.stopping = True
+                receipt = await read_settlement()
+            except ConsumableReceiptError as error:
+                host.control.event("native_personal_consumable_receipt_retry", character_id=character,
+                                   operation_id=operation, reason=str(error))
+                receipt = await read_settlement()
+        except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            raise party.RuleError("native_personal_consumable_reply_unavailable") from error
+        except ConsumableReceiptError as error:
+            self.quarantine(host, visit, operation, str(error))
+            raise party.RuleError("native_personal_consumable_verification_required") from error
+        status = receipt.get("status")
+        if status not in native_inventory_layout.ACCEPTED:
+            if isinstance(status, str) and status.startswith("mutation_unverified_"):
+                self.quarantine(host, visit, operation, status)
+            raise party.RuleError(status or "native_personal_consumable_reply_unavailable")
+        settled_rows = (guid, *merged) if container or before == 1 else ()
+        for settled in settled_rows:
+            player.get("native_inventory", {}).pop(settled, None)
+            host.native_pickup.forget_committed_row(character, settled)
 
+        proof = {"container_sha256": _digest(body)} if container else {
+            "consumable": body, "health_after": receipt["health_after"],
+        }
         result = {RESULT: {
             "session": session, "visit": epoch, "map": visit.area, "character": character,
-            "sequence": sequence, "operation_id": operation, "consumable": body, "status": status,
-            "health_after": receipt["health_after"],
+            "sequence": sequence, "operation_id": operation, "status": status, **proof,
         }}
-        for departed in self.completed.keys() - host.guest_lease_ids().keys():
-            self.completed.pop(departed)
-        self.completed[character] = visit, sequence, operation, body, result
+        for departed in (self.completed.keys() | self.quarantined.keys()) - host.guest_lease_ids().keys():
+            self.completed.pop(departed, None)
+            self.quarantined.pop(departed, None)
+        receipts[sequence] = (operation, body), result
+        if len(receipts) > _RECEIPTS_PER_VISIT:
+            receipts.popitem(last=False)
         host.control.event("native_personal_consumable_accepted", character_id=character, operation_id=operation,
-                           item_class=item_class, guid=guid, quantity=before - 1)
+                           item_class=item_class, guid=guid, quantity=0 if container else before - 1)
         return result
+
+    def quarantine(self, host, visit, operation, reason):
+        self.quarantined[visit.character] = visit
+        host.control.event("native_personal_consumable_settlement_unverified", character_id=visit.character,
+                           operation_id=operation, reason=reason[:160])

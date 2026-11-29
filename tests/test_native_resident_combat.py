@@ -9,7 +9,7 @@ from tools.silverfish import native_guest_inventory, native_resident_combat as c
 AREA = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 LEVEL = AREA + ".Tut_Dock_P:PersistentLevel."
 PAWN = "Player_FP_C " + LEVEL + "Player_FP_C_1"
-TARGET = "NPC_Stock_C " + LEVEL + "NPC_Stock_C_2"
+TARGET = LEVEL + "NPC_Stock_C_2"
 SESSION, EPOCH, OP = "1" * 32, "2" * 32, "3" * 32
 OWNER = "77777777-7777-4777-8777-777777777777"
 GUID = "ABCDEF0123456789" * 2
@@ -30,6 +30,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(combat.parse_input(wire(combat.SHOT, 1, f"{GUID}|8|6")))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 1, CONTACT)))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace("4000.25", "nan"))))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, "NPC_Stock_C " + TARGET))))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(".Tut_Dock_P:", ".CrossRoads_P:"))))
 
     def test_local_contact_receipt_requires_effect_and_exact_visit(self):
         fields = OP, combat.CONTACT, PAWN, OWNER, EPOCH, "2", CONTACT, f"op:{OP}"

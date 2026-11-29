@@ -103,8 +103,8 @@ class LayoutInput(PersonalInput):
         return self.body
 
 
-def scoped_input(record: bytes, prefix: bytes) -> tuple | None:
-    if len(record) > INPUT_LIMIT or not record.startswith(prefix):
+def scoped_input(record: bytes, prefix: bytes, *, record_limit=INPUT_LIMIT) -> tuple | None:
+    if len(record) > record_limit or not record.startswith(prefix):
         return None
     try:
         fields = record.decode("ascii").split("\t")

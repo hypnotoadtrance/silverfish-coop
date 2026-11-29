@@ -2,6 +2,7 @@
 #include "campaign_npc.hpp"
 #include "drop_item_class.hpp"
 #include "guest_armor.hpp"
+#include "guest_consumable.hpp"
 #include "guest_join.hpp"
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
@@ -3655,11 +3656,11 @@ namespace
     }
 
     template <std::size_t count>
-    bool inventory_fields(std::string_view line, std::array<std::string_view, count>& fields)
+    bool inventory_fields(std::string_view line, std::array<std::string_view, count>& fields, char delimiter = '\t')
     {
         for (std::size_t index = 0; index < count; ++index)
         {
-            const auto separator = line.find('\t');
+            const auto separator = line.find(delimiter);
             if ((separator == line.npos) != (index == count - 1)) return false;
             fields[index] = line.substr(0, separator);
             if (fields[index].empty()) return false;
@@ -3673,6 +3674,78 @@ namespace
         const auto* end = text.data() + text.size();
         const auto parsed = std::from_chars(text.data(), end, value);
         return parsed.ec == std::errc{} && parsed.ptr == end;
+    }
+
+    constexpr std::size_t max_container_report = 8192;
+    constexpr std::size_t max_container_results = 8;
+    constexpr std::size_t max_container_row_text = 1800;
+
+    struct ContainerResultRow
+    {
+        Guid guid{};
+        std::string_view item_class;
+        std::optional<int> before;
+        int after{};
+        std::string text;
+    };
+
+    struct ContainerReport
+    {
+        Guid source{};
+        std::string_view source_class;
+        int source_before{};
+        std::vector<ContainerResultRow> results;
+    };
+
+    std::string decode_container_row(std::string_view encoded)
+    {
+        if (encoded.empty() || encoded.size() % 2 || encoded.size() > max_container_row_text * 2) return {};
+        std::string text;
+        text.reserve(encoded.size() / 2);
+        for (std::size_t index = 0; index < encoded.size(); index += 2)
+        {
+            const auto high = bootstrap_character_hex.find(encoded[index]);
+            const auto low = bootstrap_character_hex.find(encoded[index + 1]);
+            if (high == encoded.npos || low == encoded.npos) return {};
+            text.push_back(static_cast<char>((high << 4) | low));
+        }
+        return inventory_row_text(text) ? std::move(text) : std::string{};
+    }
+
+    std::optional<ContainerReport> parse_container_report(std::string_view body)
+    {
+        if (body.size() > max_container_report) return {};
+        std::array<std::string_view, 5> fields;
+        ContainerReport report;
+        if (!inventory_fields(body, fields, '|') || fields[0] != "kit" || !parse_guid(fields[1], report.source) ||
+            !silverfish::content_paths::item_class(fields[2], 512) ||
+            !inventory_integer(fields[3], report.source_before) || report.source_before < -1 || report.source_before > 1)
+            return {};
+        report.source_class = fields[2];
+        auto rows = fields[4];
+        for (;;)
+        {
+            const auto separator = rows.find(';');
+            std::array<std::string_view, 5> fields;
+            ContainerResultRow row;
+            if (report.results.size() == max_container_results || !inventory_fields(rows.substr(0, separator), fields, ',') ||
+                !parse_guid(fields[0], row.guid) || row.guid == report.source ||
+                std::ranges::find(report.results, row.guid, &ContainerResultRow::guid) != report.results.end() ||
+                !silverfish::content_paths::item_class(fields[1], 512) ||
+                !inventory_integer(fields[3], row.after) || row.after < -1) return {};
+            if (fields[2] != "-")
+            {
+                int before{};
+                if (!inventory_integer(fields[2], before) || before < 0 || before >= row.after) return {};
+                row.before = before;
+            }
+            row.item_class = fields[1];
+            row.text = decode_container_row(fields[4]);
+            if (row.text.empty()) return {};
+            report.results.push_back(std::move(row));
+            if (separator == rows.npos) return report;
+            rows.remove_prefix(separator + 1);
+        }
     }
 
     Unreal::UClass* load_inventory_class(std::string_view name, Unreal::UClass* base)
@@ -6161,6 +6234,125 @@ std::string_view silverfish::native_guest_item::apply_detached_inventory_layout(
         if (!matches_layout(true)) return "mutation_unverified_native_inventory_layout_held_item";
     }
     return "applied";
+}
+
+std::string_view silverfish::native_guest_item::apply_detached_container_use(Unreal::UObject* pawn,
+    Unreal::UObject* save, std::string_view body)
+{
+    constexpr std::string_view scope_error = "native_personal_consumable_container_scope";
+    constexpr std::string_view conflict = "native_personal_consumable_container_conflict";
+    constexpr std::string_view row_error = "native_personal_consumable_container_row";
+    if (!Unreal::IsInGameThreadRaw()) return scope_error;
+    const auto report = parse_container_report(body);
+    if (!report) return "native_personal_consumable_container_payload";
+
+    Context context;
+    Inventory inventory;
+    if (!bind_detached_owner(context, pawn, save).empty() || !bind_inventory(context, inventory).empty())
+        return scope_error;
+    auto* backpack = inventory.backpack;
+    auto* bag = backpack->ContainerPtrToValuePtr<void>(save);
+    Unreal::FScriptArrayHelper live_bag(backpack, bag);
+    std::map<Guid, int> locations;
+    locations.emplace(report->source, -1);
+    for (const auto& row : report->results)
+        locations.emplace(row.guid, -1);
+    if (live_bag.Num() < 1 || live_bag.Num() > max_inventory) return conflict;
+    for (int index = 0; index < live_bag.Num(); ++index)
+    {
+        auto found = locations.find(inventory.identity(live_bag.GetRawPtr(index)));
+        if (found != locations.end() && std::exchange(found->second, index) != -1) return conflict;
+    }
+    const auto conflicts_with_array = [&](Unreal::FArrayProperty* property, Unreal::UObject* owner, int limit) {
+        Unreal::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(owner));
+        if (rows.Num() < 0 || rows.Num() > limit) return true;
+        for (int index = 0; index < rows.Num(); ++index)
+            if (locations.contains(inventory.identity(rows.GetRawPtr(index)))) return true;
+        return false;
+    };
+    for (auto* owner : {save, context.stock})
+    {
+        if (locations.contains(inventory.identity(inventory.armor->ContainerPtrToValuePtr<void>(owner))) ||
+            locations.contains(inventory.identity(inventory.helmet->ContainerPtrToValuePtr<void>(owner))) ||
+            conflicts_with_array(inventory.equipment, owner, max_bootstrap_equipment)) return conflict;
+    }
+    if (conflicts_with_array(backpack, context.stock, max_inventory)) return conflict;
+    const auto source_index = locations.at(report->source);
+    if (source_index < 0) return conflict;
+    const auto* source_row = live_bag.GetRawPtr(source_index);
+    auto* source_type = Unreal::Cast<Unreal::UClass>(inventory.row_class(source_row));
+    auto* never_drop = field<Unreal::FBoolProperty>(inventory.type->GetStruct().Get(),
+        STR("NeverDrop_21_57B44A714ED0B2B1776A5DA7627B4A8D"));
+    if (!silverfish::native_guest_consumable::qualifies_stock_container(source_type) ||
+        source_type->GetPathName() != RC::to_wstring(report->source_class) || !never_drop ||
+        never_drop->GetPropertyValueInContainer(source_row) ||
+        inventory.ammo->GetPropertyValueInContainer(source_row) != report->source_before) return conflict;
+
+    // The stock inherited use declares the classes it can grant. Match those
+    // classes without executing the use or constructing another copy of its items.
+    auto* defaults = source_type->GetClassDefaultObject().Get();
+    auto* contents = field<Unreal::FArrayProperty>(source_type, STR("Contents"));
+    auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
+    if (!defaults || !entry) return row_error;
+    Unreal::FScriptArrayHelper choices(contents, contents->ContainerPtrToValuePtr<void>(defaults));
+    auto* base = inventory.item_class->GetMetaClass().Get();
+    std::vector<Unreal::UClass*> rewards;
+    for (int index = 0; index < choices.Num(); ++index)
+    {
+        auto* type = Unreal::Cast<Unreal::UClass>(entry->GetObjectPropertyValue(choices.GetRawPtr(index)));
+        if (live(type) && base && type != base && type->IsChildOf(base)) rewards.push_back(type);
+    }
+    if (report->results.size() > rewards.size()) return row_error;
+
+    const auto additions = std::ranges::count_if(report->results, [](const auto& row) { return !row.before; });
+    if (live_bag.Num() - 1 + additions > max_inventory) return "native_personal_consumable_container_capacity";
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    Value original(backpack->AllocateAndInitializeValue(), {backpack});
+    Value staged(backpack->AllocateAndInitializeValue(), {backpack});
+    if (!original || !staged) return "native_personal_consumable_container_storage";
+    backpack->CopyCompleteValue(original.get(), bag);
+    backpack->CopyCompleteValue(staged.get(), bag);
+    Unreal::FScriptArrayHelper previous_bag(backpack, original.get());
+    Unreal::FScriptArrayHelper next_bag(backpack, staged.get());
+    next_bag.RemoveValues(source_index, 1);
+    auto* value = field<Unreal::FIntProperty>(inventory.type->GetStruct().Get(), value_name);
+    if (!value) return row_error;
+
+    for (const auto& row : report->results)
+    {
+        const auto path = RC::to_wstring(row.item_class);
+        const auto authored = std::ranges::find_if(rewards, [&](auto* type) { return type && type->GetPathName() == path; });
+        if (authored == rewards.end()) return row_error;
+        auto* type = std::exchange(*authored, nullptr);
+        Value typed(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+        if (!typed || !import_bootstrap_row(context, inventory, typed.get(), row.guid, type, row.text) ||
+            inventory.ammo->GetPropertyValueInContainer(typed.get()) != row.after ||
+            value->GetPropertyValueInContainer(typed.get()) < 0) return row_error;
+        const int index = locations.at(row.guid);
+        if ((index >= 0) != row.before.has_value()) return conflict;
+        if (row.before)
+        {
+            const auto* previous = previous_bag.GetRawPtr(index);
+            if (inventory.row_class(previous) != type ||
+                inventory.ammo->GetPropertyValueInContainer(previous) != *row.before ||
+                never_drop->GetPropertyValueInContainer(previous) ||
+                !silverfish::drop_item_class::stacks(type).value_or(false) ||
+                !silverfish::loot_escrow::stock_stack_matches(pawn, inventory.type, previous, typed.get(), row.after - *row.before))
+                return conflict;
+        }
+        const int destination = index < 0 ? next_bag.AddValue() : index - (index > source_index ? 1 : 0);
+        inventory.type->CopyCompleteValue(next_bag.GetRawPtr(destination), typed.get());
+    }
+
+    if (!ownership_current(context) || !backpack->Identical(original.get(), bag)) return conflict;
+    backpack->CopyCompleteValue(bag, staged.get());
+    if (ownership_current(context))
+    {
+        if (backpack->Identical(staged.get(), bag)) return "applied";
+        backpack->CopyCompleteValue(bag, original.get());
+        if (backpack->Identical(original.get(), bag)) return "native_personal_consumable_container_rolled_back";
+    }
+    return "mutation_unverified_native_personal_consumable_container_commit";
 }
 
 std::string_view silverfish::native_guest_item::restore_inventory_selection(Unreal::UObject* pawn, Unreal::UObject* save)

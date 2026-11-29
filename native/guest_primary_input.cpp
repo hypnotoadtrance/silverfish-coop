@@ -18,6 +18,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1902,7 +1903,8 @@ namespace silverfish::native_guest_primary_input
         if (U::IsInGameThreadRaw() && !resident_shots.session.empty()) resident_shots = {};
     }
 
-    ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid)
+    ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid,
+                                               U::AActor* target)
     {
         if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") ||
             !U::IsInGameThreadRaw() || !resident_shot_hooks_ready || !pawn || !save ||
@@ -1959,28 +1961,98 @@ namespace silverfish::native_guest_primary_input
             !std::isfinite(range) || range < 100.0)
             return {false, "native_resident_shot_fixture_camera_unavailable", before};
 
+        auto* shooter = static_cast<U::AActor*>(pawn);
+        struct FixturePosition
+        {
+            U::FWeakObjectPtr pawn;
+            U::FVector position;
+            U::FRotator rotation;
+            bool moved{};
+
+            bool restore()
+            {
+                if (!moved) return true;
+                auto* actor = static_cast<U::AActor*>(pawn.Get());
+                if (!live(actor) || !actor->K2_TeleportTo(position, rotation)) return false;
+                moved = false;
+                return true;
+            }
+
+            ~FixturePosition() { restore(); }
+        };
+        FixturePosition position{shooter, shooter->K2_GetActorLocation(), shooter->K2_GetActorRotation()};
         FixtureCamera aim{U::FWeakObjectPtr(camera)};
         bool clear = false;
-        for (double yaw : {0.0, 90.0, 180.0, 270.0})
+        if (target)
         {
-            const camera_pose::StockCameraPose sky{{80.0, yaw, 0.0}, {}};
-            if (!camera_pose::apply_stock_camera_pose(camera, controller, sky, aim.previous))
-                return {false, "native_resident_shot_fixture_camera_unavailable", before};
-            aim.changed = true;
-            const auto view = native_guest_item::capture_shot_view(pawn, receiver);
-            if (view.eye && view.target && view.muzzle && !view.contact && view.direction[2] > 0.9)
+            auto* world = shooter->GetWorld();
+            auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
+            const auto actor = native_guest_item::shared_contact_identity(target);
+            if (!placed_enemy(target) || actor.empty() || !alive || !alive->GetPropertyValueInContainer(target) ||
+                !silverfish::campaign_npc::is_actor_in_visible_world(target, world))
+                return {false, "native_resident_shot_fixture_target_unavailable", before};
+            const auto center = target->K2_GetActorLocation();
+            if (!std::isfinite(center.X()) || !std::isfinite(center.Y()) || !std::isfinite(center.Z()))
+                return {false, "native_resident_shot_fixture_target_unavailable", before};
+            const auto try_local = [&] {
+                const auto view = native_guest_item::capture_shot_view(pawn, receiver);
+                if (!view.eye || !current_resident_shooter()) return false;
+                const auto& eye = *view.eye;
+                const double dx = center.X() - eye[0], dy = center.Y() - eye[1];
+                const double distance = std::hypot(dx, dy);
+                if (distance < 175.0 || distance > 1000.0) return false;
+                constexpr double degrees = 180.0 / std::numbers::pi;
+                for (const double height : {20.0, 45.0, -20.0})
+                {
+                    const double dz = center.Z() + height - eye[2];
+                    const camera_pose::StockCameraPose candidate{
+                        {std::atan2(dz, distance) * degrees, std::atan2(dy, dx) * degrees, 0.0}, {}};
+                    if (!camera_pose::apply_stock_camera_pose(camera, controller, candidate, aim.previous)) return false;
+                    aim.changed = true;
+                    const auto aimed = native_guest_item::capture_shot_view(pawn, receiver);
+                    if (aimed.contact && aimed.contact_actor == actor) return true;
+                    if (!aim.restore()) return false;
+                }
+                return false;
+            };
+            clear = try_local();
+            constexpr std::array<std::array<double, 2>, 8> approaches{{
+                {340., 0.}, {0., 340.}, {-340., 0.}, {0., -340.},
+                {240., 240.}, {-240., 240.}, {-240., -240.}, {240., -240.},
+            }};
+            for (const auto& offset : approaches)
             {
-                const auto& from = *view.eye;
-                const auto& to = *view.target;
-                const auto& direction = view.direction;
-                // No obstruction shortened the stock camera trace.
-                clear = std::hypot(to[0] - from[0] - range * direction[0],
-                    to[1] - from[1] - range * direction[1], to[2] - from[2] - range * direction[2]) < 1.0;
+                if (clear) break;
+                const U::FVector candidate{center.X() + offset[0], center.Y() + offset[1], center.Z() + 10.0};
+                if (!shooter->K2_TeleportTo(candidate, position.rotation)) continue;
+                position.moved = true;
+                clear = try_local();
             }
-            if (clear) break;
-            if (!aim.restore()) return {false, "native_resident_shot_fixture_camera_restore", before};
+            if (!clear) return {false, "native_resident_shot_fixture_target_lane_unavailable", before};
         }
-        if (!clear) return {false, "native_resident_shot_fixture_clear_sky_required", before};
+        else
+        {
+            for (double yaw : {0.0, 90.0, 180.0, 270.0})
+            {
+                const camera_pose::StockCameraPose sky{{80.0, yaw, 0.0}, {}};
+                if (!camera_pose::apply_stock_camera_pose(camera, controller, sky, aim.previous))
+                    return {false, "native_resident_shot_fixture_camera_unavailable", before};
+                aim.changed = true;
+                const auto view = native_guest_item::capture_shot_view(pawn, receiver);
+                if (view.eye && view.target && view.muzzle && !view.contact && view.direction[2] > 0.9)
+                {
+                    const auto& from = *view.eye;
+                    const auto& to = *view.target;
+                    const auto& direction = view.direction;
+                    // No obstruction shortened the stock camera trace.
+                    clear = std::hypot(to[0] - from[0] - range * direction[0],
+                        to[1] - from[1] - range * direction[1], to[2] - from[2] - range * direction[2]) < 1.0;
+                }
+                if (clear) break;
+                if (!aim.restore()) return {false, "native_resident_shot_fixture_camera_restore", before};
+            }
+            if (!clear) return {false, "native_resident_shot_fixture_clear_sky_required", before};
+        }
 
         const U::FWeakObjectPtr shot_receiver(receiver);
         const auto previous_sequence = resident_shot_sequence;
@@ -1988,19 +2060,19 @@ namespace silverfish::native_guest_primary_input
         if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())
             factory.dispatch(pawn, action, completed, false);
         const bool camera_restored = aim.restore();
-        if (resident_shots.seat.pawn.Get() != pawn || !current_resident_shooter() || !camera_restored)
+        const bool position_restored = position.restore();
+        if (resident_shots.seat.pawn.Get() != pawn || !current_resident_shooter() || !camera_restored || !position_restored)
             return {false, "native_resident_shot_fixture_scope_changed", before};
 
         auto* live_receiver = shot_receiver.Get();
         const auto updated = stock_local_magazine(live_receiver);
         const auto after = updated && updated->guid == expected ? ammo->GetPropertyValueInContainer(live_receiver) : -1;
-        if (updated && after == before - 1 && updated->ammo->GetPropertyValueInContainer(updated->row) == after &&
-            resident_shot_sequence == previous_sequence + 1 && !resident_shots.records.empty())
+        if (updated && after == before - 1 && updated->ammo->GetPropertyValueInContainer(updated->row) == after)
         {
-            const auto& receipt = resident_shots.records.back();
-            if (!receipt.contact && receipt.sequence == resident_shot_sequence &&
-                receipt.body == std::format("{}|{}|{}", guid, before, after))
-                return {true, "stock resident primary input fired", before, after, receipt.sequence};
+            const auto receipt = std::ranges::find(resident_shots.records, previous_sequence + 1, &ShotRecord::sequence);
+            if (receipt != resident_shots.records.end() && !receipt->contact &&
+                receipt->body == std::format("{}|{}|{}", guid, before, after))
+                return {true, "stock resident primary input fired", before, after, receipt->sequence};
         }
         return {false, "native_resident_shot_fixture_debit_unverified", before, after};
     }

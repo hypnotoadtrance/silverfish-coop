@@ -7,9 +7,10 @@ import os
 import re
 import uuid
 
-from tools.silverfish import native_host_save, native_resident_combat, native_stock_switch, runtime
+from tools.silverfish import native_host_save, native_resident_combat, native_resident_consumable, native_stock_switch, runtime
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.embedded_engine import _current_startup
+from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
 from tools.silverfish.local_bridge import _loaded_bridge_library
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -273,6 +274,84 @@ async def prove_host_shot(shared, engine, host, identity, character, pawn, check
     })
 
 
+async def stock_contact_health(fixture):
+    result = await fixture.action(35)
+    fields = result.decode("ascii").split("\t")
+    assert len(fields) == 4 and fields[0] == "stock-resident-shot-npc" and fields[3] in ("0", "1"), result
+    return fields[1], float(fields[2]), fields[3] == "1"
+
+
+async def prove_guest_shot_contact(shared, fixture, client, identity):
+    initial = fingerprint(client.bridge.process.profile)
+    match = lambda row: quick_slot_match(identity, row)
+    baseline = await message(shared / "b-stock-shot-contact-baseline.json", match, timeout=8)
+    guid = baseline["guid"]
+    start = len(worker_events(client.control))
+    stock = await fixture.action(34, guid)
+    actual = stock.split(b"\t")
+    assert actual[:4] == [b"stock-resident-shot", guid.encode("ascii"), b"7", b"6"] and len(actual) == 5, stock
+    sequence = int(actual[4])
+    runtime.write_json(shared / "a-stock-shot-contact-fired.json", {**identity, "shot_sequence": sequence})
+    contact = await wait_for(lambda: next((row for row in worker_events(client.control)[start:]
+                                           if row.get("event", "").startswith("native_weapon_contact_")), None),
+                             "the contact of the actual stock projectile", timeout=12)
+    assert contact["event"] == "native_weapon_contact_relayed", contact
+    outcome = await message(shared / "b-stock-shot-contact-applied.json", match, timeout=12)
+    proof = outcome["contact"]
+    firing, item, target, *_ = native_resident_combat.parse_body(native_resident_combat.CONTACT, proof["contact"],
+                                                                proof["sequence"])
+    assert (firing, item, target) == (sequence, guid, baseline["target"]), outcome
+    assert (proof["sequence"], proof["operation_id"]) == (contact["sequence"], contact["operation_id"]), contact
+    requested = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
+    replay = await client.gameplay_action(native_resident_combat.CONTACT, proof["operation_id"], requested)
+    assert replay[native_resident_combat.ContactInput.result_key] == proof, replay
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-shot-contact-replayed.json", {**identity, "contact": proof})
+
+
+async def prove_host_shot_contact(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    initial = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    match = lambda row: quick_slot_match(identity, row)
+    shot = await message(shared / "b-stock-shot-proof.json", match, timeout=5)
+    target, before, alive = await stock_contact_health(fixture)
+    assert alive and before > 0, (target, before, alive)
+    runtime.write_json(shared / "b-stock-shot-contact-baseline.json", {
+        **identity, "target": target, "guid": shot["guid"], "health": before,
+    })
+    guest = await message(shared / "a-stock-shot-contact-fired.json", match, timeout=18)
+    sequence = guest["shot_sequence"]
+
+    def outcome():
+        visit, receipts = host.resident_combat.completed.get(character, (None, {}))
+        if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+                identity["session"], identity["visit"], OBSERVATORY, pawn):
+            return None
+        for _, result in receipts.values():
+            proof = result.get(native_resident_combat.ContactInput.result_key)
+            if proof and proof["contact"].startswith(f"{sequence}|{shot['guid']}|{target}|"):
+                return proof
+        return None
+
+    contact = await wait_for(outcome, "the host's contact receipt for the exact stock shot", timeout=15)
+    actual, after, still_alive = await stock_contact_health(fixture)
+    assert actual == target and after < before and contact["effect"] == ("damaged" if still_alive else "defeated")
+    runtime.write_json(shared / "b-stock-shot-contact-applied.json", {**identity, "contact": contact})
+    replay = await message(shared / "a-stock-shot-contact-replayed.json", match, timeout=10)
+    assert replay["contact"] == contact and (await stock_contact_health(fixture)) == (target, after, still_alive)
+    body = await engine.bridge.capture_guest_inventory(
+        host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
+    weapon, = [parts for raw in body.splitlines()
+               if (parts := raw.split(b"\t", 5))[0] == b"item" and parts[3] == shot["guid"].encode("ascii")]
+    assert weapon[1:3] == [b"equipment", b"1"] and weapon[4] == QUICK_SLOT_PISTOL, weapon
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=6" in weapon[5], weapon
+    assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-shot-contact-proof.json", {
+        **replay, "verified": True, "checkpoint_unchanged": True, "target": target,
+        "health_before": before, "health_after": after, "rounds_after": 6,
+    })
+
+
 async def await_stock_power(fixture, name, desired, client=None):
     raw = None
     try:
@@ -393,6 +472,65 @@ async def prove_host_personal_use(shared, fixture, engine, host, identity, chara
     })
 
 
+async def prove_guest_ammo_kit(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    seed = await message(shared / "b-stock-ammo-kit-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    kit, ball = seed["kit"], seed["ball"]
+    assert await fixture.action(22, ball) == b"stock_reload_reserve_seeded"
+    assert await fixture.action(32, kit) == b"stock_ammo_kit_seeded"
+    menu = await fixture.action(20)
+    if menu == b"stock-inventory\tclosed\t0":
+        assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+    baseline = len(worker_events(client.control))
+    stock = await fixture.action(33, kit)
+    assert stock == b"stock-ammo-kit-use\t" + kit.encode("ascii"), stock
+    outcome = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+                                            if row.get("event", "").startswith("native_container_item_use_")), None),
+                             "native ammunition kit settlement", timeout=16)
+    assert outcome["event"] == "native_container_item_use_relayed", outcome
+    if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
+        assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-ammo-kit-applied.json", {**identity, "kit": kit, "ball": ball, "outcome": outcome})
+
+
+async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    kit, ball = uuid.uuid4().hex.upper(), uuid.uuid4().hex.upper()
+    assert await fixture.action(22, quick_slot_arguments(host, character, pawn, ball)) == b"stock_reload_reserve_seeded"
+    assert await fixture.action(32, quick_slot_arguments(host, character, pawn, kit)) == b"stock_ammo_kit_seeded"
+    runtime.write_json(shared / "b-stock-ammo-kit-seed.json", {**identity, "kit": kit, "ball": ball})
+    guest = await message(shared / "a-stock-ammo-kit-applied.json", lambda row: quick_slot_match(identity, row), timeout=24)
+    assert (guest["kit"], guest["ball"]) == (kit, ball)
+    sequence, operation = (guest["outcome"][key] for key in ("sequence", "operation_id"))
+    _, receipts = host.guest_personal_consumables.completed[character]
+    (recorded_operation, report), proof = receipts[sequence]
+    assert operation == recorded_operation
+    source, _, _, merged = native_resident_consumable.parse_container(report)
+    assert source == kit and ball in merged, report
+    read = engine.bridge.capture_guest_inventory
+    scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+    received = await read(*scope)
+    rows = {parts[3]: parts for line in received.splitlines()
+            if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]}
+    assert kit.encode("ascii") not in rows
+    ball_row = rows[ball.encode("ascii")]
+    ap, = [row for row in rows.values() if row[4] == NINE_MM_AP.item_path.encode("ascii")]
+    assert ball_row[4] == NINE_MM_BALL.item_path.encode("ascii")
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=63" in ball_row[5], ball_row
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=48" in ap[5], ap
+    target = f"{identity['session']}@{identity['visit']}@{sequence}@{report}"
+    replay = await host.guest_personal_consumables.apply(
+        host, engine.bridge, host.guest["guest_id"], character, operation, target)
+    assert replay == proof and await read(*scope) == received
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    runtime.write_json(shared / "b-stock-ammo-kit-proof.json", {
+        **guest, "verified": True, "checkpoint_unchanged": True, "ball_before": 9, "ball_after": 63,
+        "new_ap_guid": ap[3].decode("ascii"), "new_ap_rounds": 48, "replay_unchanged": True,
+    })
+
+
 async def prove_guest_quick_slot(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     expected = await message(shared / "b-stock-quick-slot-stage.json", lambda row: quick_slot_match(identity, row), timeout=12)
@@ -472,6 +610,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_personal_use(shared, fixture, client, identity),
                            name="use", area=OBSERVATORY)
+        await run_optional(shared, identity, "a", prove_guest_ammo_kit(shared, fixture, client, identity),
+                           name="ammo-kit", area=OBSERVATORY)
     if os.environ.get(STOCK_POWER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -521,6 +661,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         if os.environ.get(STOCK_FIRE_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_shot(shared, fixture, client, identity),
                                name="shot", area=OBSERVATORY)
+            await run_optional(shared, identity, "a", prove_guest_shot_contact(shared, fixture, client, identity),
+                               name="shot-contact", area=OBSERVATORY)
     return identity
 
 
@@ -552,6 +694,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_personal_use(shared, fixture, engine, host, guest,
                                                                         character, pawn, checkpoint),
                            name="use", area=OBSERVATORY)
+        await run_optional(shared, guest, "b", prove_host_ammo_kit(shared, fixture, engine, host, guest,
+                                                                  character, pawn, checkpoint),
+                           name="ammo-kit", area=OBSERVATORY)
     if os.environ.get(STOCK_POWER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -641,4 +786,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if os.environ.get(STOCK_FIRE_FLAG) == "1":
             await run_optional(shared, guest, "b", prove_host_shot(shared, engine, host, guest, character, pawn, checkpoint),
                                name="shot", area=OBSERVATORY)
+            await run_optional(shared, guest, "b",
+                               prove_host_shot_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                               name="shot-contact", area=OBSERVATORY)
     return pawn

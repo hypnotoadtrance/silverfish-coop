@@ -4565,6 +4565,7 @@ class Bridge:
                        if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
                        (5, 6) if action == native_board_contract.MENU_OPEN else
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
+                       (4,) if action == native_resident_consumable.ACTION and self.local_bridge is not None else
                        (16,) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
                        (10 if self.resident_guest_native_status and action == native_world_loot.PRESENT_CLAIM else 9,)
                        if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)

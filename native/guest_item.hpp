@@ -73,6 +73,10 @@ namespace silverfish::native_guest_item
     // Moves typed host-owned item rows between fixed slots and the backpack.
     std::string_view apply_detached_inventory_layout(RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, std::string_view body);
+    // Consume one exact stock container and adopt the guest's typed backpack results together.
+    // The caller owns the visit and operation receipt.
+    std::string_view apply_detached_container_use(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, std::string_view body);
 
     struct InventoryBootstrapCapture
     {

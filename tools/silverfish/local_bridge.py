@@ -20,6 +20,7 @@ STATUS_LIMIT = 2 * 1024 * 1024
 # Match the native FIFO and its largest accepted input record.
 INPUT_LIMIT = 1536
 CRATE_OUTCOME_INPUT_LIMIT = 4096
+RESIDENT_ITEM_USE_INPUT_LIMIT = 8960
 INPUT_CAPACITY = 64
 ZONE_ROSTER_LIMIT = 8192
 WEAPON_CUES_LIMIT = 16 * 1024
@@ -193,15 +194,21 @@ class LocalBridge(LocalStatus):
         self._input_ready.argtypes, self._input_ready.restype = [], ctypes.c_int
         self._read_input = library.SilverfishBridgeReadInputV1
         self._read_input.argtypes, self._read_input.restype = [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32
+        max_record = getattr(library, "SilverfishBridgeMaxInputRecordV1", None)
+        input_padding = 0
+        if max_record is not None:
+            max_record.argtypes, max_record.restype = [], ctypes.c_uint32
+            if max_record() == RESIDENT_ITEM_USE_INPUT_LIMIT:
+                input_padding = RESIDENT_ITEM_USE_INPUT_LIMIT - INPUT_LIMIT
         self._read_input_batch = getattr(library, "SilverfishBridgeReadInputBatchV1", None)
         if self._read_input_batch is not None:
             self._read_input_batch.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
                                                ctypes.POINTER(ctypes.c_uint16), ctypes.c_uint32]
             self._read_input_batch.restype = ctypes.c_uint32
-            self._input_buffer = ctypes.create_string_buffer(INPUT_LIMIT * INPUT_CAPACITY)
+            self._input_buffer = ctypes.create_string_buffer(INPUT_LIMIT * INPUT_CAPACITY + input_padding)
             self._input_lengths = (ctypes.c_uint16 * INPUT_CAPACITY)()
         else:
-            self._input_buffer = ctypes.create_string_buffer(INPUT_LIMIT)
+            self._input_buffer = ctypes.create_string_buffer(INPUT_LIMIT + input_padding)
         self._enable_crate_outcome_input = getattr(library, "SilverfishBridgeEnableCrateOutcomeInputV1", None)
         if self._enable_crate_outcome_input is not None:
             self._enable_crate_outcome_input.argtypes = [ctypes.c_uint32]
@@ -344,7 +351,7 @@ class LocalBridge(LocalStatus):
         if self._enable_crate_outcome_input is None:
             return
         slots = INPUT_CAPACITY if self._read_input_batch is not None else 1
-        buffer = ctypes.create_string_buffer(CRATE_OUTCOME_INPUT_LIMIT * slots)
+        buffer = ctypes.create_string_buffer(max(CRATE_OUTCOME_INPUT_LIMIT * slots, len(self._input_buffer)))
         if self._enable_crate_outcome_input(CRATE_OUTCOME_INPUT_LIMIT):
             self._input_buffer = buffer
 

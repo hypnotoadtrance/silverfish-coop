@@ -20,6 +20,10 @@ SCOPE = SESSION, VISIT, SAVE, AREA, PAWN
 NAMESPACE = uuid.UUID("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb")
 FOOD_CLASS = "/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches_C"
 MEAL = f"{FIRST}|{FOOD_CLASS}|2|12,1.5,0,0,-2,0,0"
+KIT_CLASS = "/Game/Classes/Items/AmmoKit_9mm.AmmoKit_9mm_C"
+AMMO_CLASS = "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"
+KIT_ROW = f"{SECOND},{AMMO_CLASS},9,63," + "2A" * 680
+KIT = f"kit|{FIRST}|{KIT_CLASS}|0|{KIT_ROW}"
 
 
 def record(sequence, delta=DELTA, scope=SCOPE):
@@ -59,13 +63,14 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         meal = "\t".join((consumable.ACTION, *SCOPE, "1", MEAL)).encode("ascii")
         bridge.local_bridge = SimpleNamespace(
             input_ready=Mock(side_effect=(True, False)),
-            read_input=Mock(return_value=(crate, record(11), meal, record(12, MOVE_BACK))),
+            read_input=Mock(return_value=(crate, record(11), meal, record(12, MOVE_BACK),
+                                         "\t".join((consumable.ACTION, *SCOPE, "2", KIT)).encode("ascii"))),
         )
         self.assertEqual(bridge.native_crate_inputs(), [crate])
         self.assertTrue(bridge.resident_personal_input_pending())
         self.assertEqual(bridge.resident_personal_inputs(), [
             layout.LayoutInput(SCOPE, 11, DELTA), consumable.ConsumableInput(SCOPE, 1, MEAL),
-            layout.LayoutInput(SCOPE, 12, MOVE_BACK),
+            layout.LayoutInput(SCOPE, 12, MOVE_BACK), consumable.ContainerInput(SCOPE, 2, KIT),
         ])
         self.assertFalse(bridge.resident_personal_input_pending())
 
@@ -81,6 +86,15 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(body=body):
                 with self.assertRaises(ValueError):
                     consumable.parse_body(body)
+
+    def test_container_report_rejects_duplicate_rows_and_unbounded_typed_text(self):
+        self.assertEqual(consumable.parse_container(KIT), (FIRST, KIT_CLASS, 0, (SECOND,)))
+        fresh = KIT.replace(",9,63,", ",-,0,")
+        self.assertEqual(consumable.parse_container(fresh), (FIRST, KIT_CLASS, 0, ()))
+        for malformed in (KIT + ";" + KIT_ROW, KIT.replace(SECOND, FIRST), KIT.replace("|0|", "|2|"),
+                          KIT.replace(",9,63,", ",9,9,"), KIT[:-1], KIT + "AB" * 1300, KIT + "\n"):
+            with self.subTest(size=len(malformed)), self.assertRaises(ValueError):
+                consumable.parse_container(malformed)
 
     async def test_host_dispatch_authenticates_deduplicates_and_retains_without_a_checkpoint(self):
         host = SimpleNamespace(
@@ -237,3 +251,49 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.assert_not_awaited()
         self.assertFalse(host.stopping)
         self.assertFalse(host.native_checkpoint_unsafe)
+
+    async def test_container_settlement_replays_exact_receipt_and_scopes_unverified_mutation(self):
+        host = SimpleNamespace(
+            resident_native_host=True, stopping=False, native_checkpoint_unsafe=False, transitioning=False,
+            last_seen=time.monotonic(), control=SimpleNamespace(generation=SESSION, event=Mock()), zone_epoch=VISIT,
+            guest_lease_ids=lambda: {OWNER: "lease"}, checkpoint_native=AsyncMock(),
+            native_recipients=lambda: {OWNER: {"connected": True, "pawn": PAWN}},
+            authenticated_guest=lambda key: ("guest", OWNER) if key == "peer" else None,
+            party={"players": {OWNER: {"native_inventory": {FIRST: {}, SECOND: {}}}},
+                   "wipe": None, "pending_spawns": {}},
+            last_game={"mode": "host", "state": "hosting", "map": AREA, "native_guest_save_retention": True},
+            native_pickup=SimpleNamespace(forget_committed_row=Mock()),
+        )
+        host.queue_guest_save = Mock()
+        bridge = runtime.Bridge(Path("."), None)
+        statuses = iter(("applied", "applied", "mutation_unverified_native_personal_consumable_container_test"))
+
+        async def command(payload, timeout):
+            nonce, action, pawn, owner, body, operation = payload.decode().rstrip("\n").split("\t")
+            self.assertEqual((action, pawn, owner), (consumable.ACTION, PAWN, OWNER))
+            self.assertGreater(len(body), 1024)
+            return f"{consumable.REPLY}\t1\t{nonce}\t{AREA}\t{pawn}\t{owner}\t{operation}\t{next(statuses)}\t24\n"
+
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        events = [consumable.ContainerInput(SCOPE, sequence, KIT) for sequence in range(1, 5)]
+        settler = consumable.HostConsumables()
+
+        async def deliver(event):
+            return await settler.apply(host, bridge, "peer", OWNER, event.operation(NAMESPACE), event.target)
+
+        with unittest.mock.patch.object(consumable.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            proof = (await deliver(events[0]))[consumable.RESULT]
+            self.assertTrue(events[0].verifies(proof, OWNER, events[0].operation(NAMESPACE)))
+            self.assertNotIn("consumable", proof)
+            self.assertNotIn("health_after", proof)
+            await deliver(events[1])
+            self.assertEqual((await deliver(events[0]))[consumable.RESULT], proof)
+            with self.assertRaisesRegex(ValueError, "mutation_unverified_"):
+                await deliver(events[2])
+            with self.assertRaisesRegex(ValueError, "verification_required"):
+                await deliver(events[3])
+        self.assertEqual(bridge.local_bridge.command.await_count, 3)
+        self.assertEqual(host.party["players"][OWNER]["native_inventory"], {})
+        host.checkpoint_native.assert_not_awaited()
+        self.assertFalse(host.native_checkpoint_unsafe)
+        self.assertFalse(host.stopping)

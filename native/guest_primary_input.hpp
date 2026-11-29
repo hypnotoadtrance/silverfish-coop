@@ -5,7 +5,7 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UObject; class UFunction; }
+namespace RC::Unreal { class AActor; class UObject; class UFunction; }
 
 namespace silverfish::session_observation { struct Snapshot; }
 
@@ -33,7 +33,7 @@ namespace silverfish::native_guest_primary_input
     };
 
     ResidentShotFixture press_ordinary_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
-        std::string_view guid);
+        std::string_view guid, RC::Unreal::AActor* target = nullptr);
 
     void install_hooks();
     void uninstall_hooks();

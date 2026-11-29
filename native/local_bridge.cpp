@@ -83,6 +83,10 @@ namespace
     // Match the ctypes reader buffer in tools/silverfish/local_bridge.py.
     constexpr std::uint32_t input_limit = 1536;
     constexpr std::uint32_t crate_outcome_input_limit = 4096;
+    constexpr std::uint32_t resident_item_use_limit = 8960;
+    constexpr std::size_t resident_container_body_limit = 8192;
+    constexpr std::string_view resident_personal_consumable_action = "native-resident-personal-consumable";
+    constexpr std::string_view resident_personal_consumable_input = "native-resident-personal-consumable\t";
     constexpr std::size_t input_capacity = 64;
     constexpr std::uint32_t prop_poses_limit = 4 * 257;
     constexpr std::uint32_t avatar_poses_limit = 512;
@@ -315,8 +319,12 @@ namespace
                     if (action == name) return command;
             }
             else
+            {
+                if (action == resident_personal_consumable_action && id_end + 1 + payload.size() <= resident_item_use_limit)
+                    return NativeCommand::resident_personal_consumable;
                 for (const auto& [name, command] : resident_host_loot_actions)
                     if (action == name) return command;
+            }
         }
         if (id_end + 1 + payload.size() > native_reload_command_limit) return NativeCommand::none;
         if (owner == ResidentOwner::guest && action == guest_reload_project_action) return NativeCommand::reload_project;
@@ -326,7 +334,6 @@ namespace
             if (action == "native-guest-weapon-select") return NativeCommand::resident_equipment_select;
             if (action == "native-guest-weapon-reload") return NativeCommand::resident_weapon_reload;
             if (action == "native-resident-inventory-layout") return NativeCommand::resident_inventory_layout;
-            if (action == "native-resident-personal-consumable") return NativeCommand::resident_personal_consumable;
             if (action == "native-resident-weapon-shot") return NativeCommand::resident_weapon_shot;
             if (action == "native-resident-weapon-contact") return NativeCommand::resident_weapon_contact;
             if (action == "native-resident-stock-switch-report") return NativeCommand::resident_power_report;
@@ -4091,8 +4098,9 @@ namespace
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = session::world_package(world);
         const auto operation = fields[5], body = fields[4];
+        const bool container = body.starts_with("kit|");
         std::string outcome = "native_personal_consumable_scope";
-        if (world && sequence && fields[2].size() <= 512 && body.size() <= 768 &&
+        if (world && sequence && fields[2].size() <= 512 && body.size() <= (container ? resident_container_body_limit : 768) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             const auto observed = host::observe_ordinary(world, std::nullopt);
@@ -4116,7 +4124,8 @@ namespace
                     }
                     else
                     {
-                        outcome = consumables::apply_detached_personal_use(member->pawn, save, stock, body);
+                        outcome = container ? silverfish::native_guest_item::apply_detached_container_use(member->pawn, save, body) :
+                            consumables::apply_detached_personal_use(member->pawn, save, stock, body);
                         if (outcome == "applied" || outcome.starts_with("mutation_unverified_"))
                         {
                             if (resident_consumable_receipts.size() >= 64) resident_consumable_receipts.pop_front();
@@ -4982,6 +4991,11 @@ extern "C" __declspec(dllexport) int SilverfishBridgeInputReadyV1()
     return !input.empty();
 }
 
+extern "C" __declspec(dllexport) std::uint32_t SilverfishBridgeMaxInputRecordV1()
+{
+    return resident_item_use_limit;
+}
+
 extern "C" __declspec(dllexport) int SilverfishBridgeEnableCrateOutcomeInputV1(std::uint32_t record_capacity)
 {
     std::lock_guard lock(mutex);
@@ -5520,7 +5534,11 @@ namespace silverfish::local_bridge
     bool queue_input(std::string record)
     {
         std::lock_guard lock(mutex);
-        const auto limit = crate_outcome_input_enabled && record.starts_with("loot-crate-open\t")
+        const bool resident_container = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
+            record.starts_with(resident_personal_consumable_input) &&
+            std::string_view(record).substr(record.rfind('\t') + 1).starts_with("kit|");
+        const auto limit = resident_container ? resident_item_use_limit :
+            crate_outcome_input_enabled && record.starts_with("loot-crate-open\t")
             ? crate_outcome_input_limit : input_limit;
         if (!attached || record.empty() || record.size() > limit || input.size() >= input_capacity) return false;
         input.emplace_back(std::move(record));
