@@ -5866,7 +5866,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         pending = pending_cube(saved_party)
         dream = native_dream.visit(saved_party)
         matrix = native_matrix.pending(saved_party)
-        if resident_native and ((pending and pending[0] != "blue") or dream or matrix):
+        if resident_native and ((pending and pending[0] not in resident_transport.SUPPORTED) or dream or matrix):
             raise ValueError("The native Host worker cannot yet resume a pending scripted transfer")
         matrix_supported = authored and staged_script(work, "native_matrix.lua") and staged_script(work, "native_matrix_eather.lua")
         if matrix and (pending or dream or not matrix_supported or not native_profile or not native_record
