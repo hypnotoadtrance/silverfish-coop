@@ -2,6 +2,7 @@
 #include "guest_join.hpp"
 #include "inventory_census.hpp"
 #include "session_observation.hpp"
+#include "stock_board_contract.hpp"
 #include "title_entry.hpp"
 #include "title_startup.hpp"
 #include "world_path.hpp"
@@ -2065,6 +2066,8 @@ scope::DetachedGuestCaptureResult scope::capture_detached_guest_generation(U::UW
         field<U::FStructProperty>(detached, STR("PlayerArmor")), field<U::FStructProperty>(detached, STR("PlayerHelmet")),
         field<U::FIntProperty>(detached, STR("PlayerEquipIndex"))};
     if (!backpack || std::ranges::find(fields, nullptr) != fields.end()) return {{}, "host_guest_save_capture_schema"};
+    const auto xp = silverfish::stock_board_contract::read_quest_xp(detached);
+    if (!xp) return {{}, "host_guest_save_capture_quest_xp_schema"};
     const auto hit_points = health->GetPropertyValueInContainer(detached);
     U::FScriptArrayHelper bag(backpack, backpack->ContainerPtrToValuePtr<void>(detached));
     U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(detached));
@@ -2101,6 +2104,9 @@ scope::DetachedGuestCaptureResult scope::capture_detached_guest_generation(U::UW
         std::ranges::any_of(fields, [&](auto* property) { return !property->Identical_InContainer(detached, loaded); }) ||
         !inventory_census::verify_stash_snapshot(detached, loaded))
         return {{}, "host_guest_save_capture_inventory_readback", true};
+    if (silverfish::stock_board_contract::read_quest_xp(detached) != xp ||
+        silverfish::stock_board_contract::read_quest_xp(loaded) != xp)
+        return {{}, "host_guest_save_capture_quest_xp_readback", true};
     return {summary, {}, true};
 }
 

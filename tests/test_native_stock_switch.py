@@ -108,7 +108,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "different guest"):
             switches.parse_resident_reply(reply.replace("Player_FP_C_1", "Player_FP_C_2"), command)
 
-    async def test_resident_power_projection_runs_when_legacy_projection_fails(self):
+    async def test_resident_power_projection_skips_the_legacy_projection(self):
         game = {"state": "connected", "native_resident_guest_status": True}
         frame = {"map": "/CommunityMaps/Shelter", "switches": {}}
         projected = {**game, switches.KEY: {}}
@@ -121,11 +121,12 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             bridge=SimpleNamespace(local_bridge=object()), control=SimpleNamespace(event=Mock()),
             needs_travel=False, server_transitioning=False, viewer_role="guest",
         )
-        with patch.object(service, "project_players", AsyncMock(side_effect=RuntimeError("unsupported command"))):
+        with patch.object(service, "project_players", new_callable=AsyncMock) as legacy:
             await service.Client.project_gameplay(client)
         projection.assert_awaited_once_with(client, frame)
         self.assertIs(client.last_game, projected)
-        client.control.event.assert_called_once_with("gameplay_projection_error", reason="unsupported command")
+        legacy.assert_not_awaited()
+        client.control.event.assert_not_called()
 
     def test_candle_variants_share_the_stock_switch_protocol(self):
         area = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"

@@ -605,6 +605,16 @@ namespace silverfish::native_stock_power
         if (!device) return {{}, "stock_switch_unavailable"};
         if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
         if (!set_power(*device, desired, true, false)) return {{}, "stock_switch_toggle_unverified"};
+        if (matches(seat, host))
+        {
+            const auto* level = device->actor->GetLevel();
+            const auto enrollment = std::ranges::find_if(host.entries, [&](const auto& entry) {
+                return entry.actor.Get() == device->actor && entry.level.Get() == level && entry.name == actor;
+            });
+            // The report can reach the bridge before the host observer samples it.
+            // Resample even if a later stock interaction restored the previous value.
+            if (enrollment != host.entries.end()) enrollment->published.reset();
+        }
         return {state(*device), {}};
     }
 

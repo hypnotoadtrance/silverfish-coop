@@ -4,7 +4,7 @@ import math
 import time
 
 from . import native_host_dig_live, party
-from .local_bridge import LocalCommandNotSubmitted
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_blue import BED_IDS
 from .travel import OBSERVATORY
 
@@ -90,7 +90,10 @@ async def checked(host, bridge, action: str, *arguments: str, selection: int | N
             try:
                 proof = await apply(1.5)
             except TimeoutError:
-                proof = await apply(4)
+                try:
+                    proof = await apply(4)
+                except (RestRefused, LocalCommandNotSubmitted) as error:
+                    raise LocalCommandReplyUnavailable("native_rest_selection_receipt_unavailable") from error
             except LocalCommandNotSubmitted:
                 try:
                     proof = await apply(4)
