@@ -147,6 +147,73 @@ class HostRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([entry for entry in self.host.party["receipts"]["host"]
                               if entry["result"]["effect"] == "revive"]), 1)
 
+    async def test_down_survives_replacement_pawn_and_uses_stock_revive(self):
+        self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        host_pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_20"
+        guest_pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_21"
+        self.host.last_game.update(map=area, pawns={"local": {"name": host_pawn}})
+        self.host.last_game[recovery.VISIT_ROW] = "42"
+        self.host.zone_epoch = "f" * 32
+        self.host.recipients[NEAR]["pawn"] = guest_pawn
+        for position in self.host.positions.values():
+            position["map"] = area
+        self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
+        self.bridge.command.return_value = "21"
+
+        await self.recovery.carry(self.host, self.bridge)
+        await self.recovery.carry(self.host, self.bridge)
+
+        self.bridge.command.assert_awaited_once_with(recovery.HOST_PROJECT, area, SAVE, "42", NEAR, guest_pawn,
+                                                    "0", "carry", "0", timeout=1, update_status=False)
+        self.assertEqual(self.host.act.call_count, 1)
+        self.assertEqual(self.recovery.frame(self.host)["rows"], [[NEAR, guest_pawn, 21, True, 0]])
+        self.recovery.host_presses(self.host, self.bridge, [press(host_pawn, "22", area=area, visit="42")])
+        self.bridge.command.return_value = True
+        await self.recovery.project(self.host, self.bridge)
+
+        self.bridge.command.assert_awaited_with(recovery.HOST_PROJECT, area, SAVE, "42", NEAR, guest_pawn,
+                                               "21", "standing", "10.0", timeout=1, update_status=False)
+        self.assertEqual(self.recovery.frame(self.host)["rows"], [[NEAR, guest_pawn, 21, False, 10]])
+        self.assertEqual([entry["result"]["effect"] for entry in self.host.party["receipts"]["host"]],
+                         ["downed", "revive"])
+
+    async def test_carry_uses_a_current_fatal_without_recording_another_down(self):
+        self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
+        self.host.last_game[recovery.VISIT_ROW] = "42"
+        self.host.recipients[NEAR]["pawn"] = LOCAL_GUEST_PAWN
+        current = fatal(NEAR, LOCAL_GUEST_PAWN, "21", visit="42")
+        self.recovery.capture(self.host, self.bridge, [current, current])
+        await self.recovery.carry(self.host, self.bridge)
+        self.bridge.command.assert_not_awaited()
+        await self.recovery.project(self.host, self.bridge)
+        self.bridge.command.assert_awaited_once_with(
+            recovery.HOST_PROJECT, AREA, SAVE, "42", NEAR, LOCAL_GUEST_PAWN, "21", "downed", "0",
+            timeout=1, update_status=False,
+        )
+        self.assertEqual(self.host.act.call_count, 1)
+
+    async def test_carry_waits_for_recovery_and_ignores_a_retired_reply(self):
+        self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
+        self.host.last_game[recovery.VISIT_ROW] = "42"
+        self.recovery.capture(self.host, self.bridge, [])
+        self.host.party["pending_spawns"][NEAR] = {}
+        await self.recovery.carry(self.host, self.bridge)
+        self.bridge.command.assert_not_awaited()
+        self.host.party["pending_spawns"].clear()
+
+        async def move_guest(*args, **kwargs):
+            self.host.recipients[NEAR]["pawn"] = LOCAL_GUEST_PAWN
+            return "21"
+
+        self.bridge.command.side_effect = move_guest
+        await self.recovery.carry(self.host, self.bridge)
+        self.assertEqual(self.recovery.frame(self.host)["rows"], [])
+        self.bridge.command.side_effect = None
+        self.bridge.command.return_value = "22"
+        await self.recovery.carry(self.host, self.bridge)
+        self.assertEqual(self.recovery.frame(self.host)["rows"], [[NEAR, LOCAL_GUEST_PAWN, 22, True, 0]])
+
 
 class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -213,3 +280,12 @@ class ProjectionReceiptTests(unittest.TestCase):
             recovery.parse_reply(prefix.replace(OPERATION, SESSION) + "applied\t-\n", request)
         with self.assertRaisesRegex(RuntimeError, "native_party_projection_superseded"):
             recovery.parse_reply(prefix + "error\tnative_party_projection_superseded\n", request)
+
+    def test_carry_requires_an_exact_decimal_host_receipt(self):
+        request = (OPERATION, recovery.HOST_PROJECT, AREA, SAVE, HOST_VISIT, NEAR, NEAR_PAWN, "0", "carry", "0")
+        prefix = f"{recovery.PROJECT_REPLY}\t1\t{OPERATION}\t{recovery.HOST_PROJECT}\tapplied\t"
+        self.assertEqual(recovery.parse_reply(prefix + "21\n", request), "21")
+        with self.assertRaisesRegex(RuntimeError, "did not identify the casualty"):
+            recovery.parse_reply(prefix + "021\n", request)
+        with self.assertRaisesRegex(RuntimeError, "unexpected result"):
+            recovery.parse_reply(prefix + "21\n", (*request[:7], "21", "downed", "0"))

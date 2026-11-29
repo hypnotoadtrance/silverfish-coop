@@ -61,6 +61,7 @@ STOCK_JAMMER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF"
 STOCK_GUEST_CLOCK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"
 CROSSROADS_TRANSPORT_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
 CROSSROADS_STATUS_MEMORY_TRIAL = False
+PARTY_RECOVERY_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
@@ -2963,6 +2964,13 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="lockpick", area=OBSERVATORY, timeout=95)
     for index, route in enumerate(ROUTES, 1):
         old = identity
+        downed_travel = index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1"
+        if downed_travel:
+            from ._native_stock_door_live_fixture import run_optional
+            from ._native_stock_party_proof_fixture import prove_guest_downed_travel_source
+
+            await run_optional(shared, old, "a", prove_guest_downed_travel_source(shared, fixture, client, old),
+                               name="downed-travel-source", area=OBSERVATORY, timeout=55)
         if index == 2 and os.environ.get(WIPE_TRAVEL_FLAG) == "1":
             from ._native_stock_party_proof_fixture import prove_guest_wipe_travel
 
@@ -2993,6 +3001,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             except (AssertionError, RuntimeError, TimeoutError) as error:
                 identity["quick_slot"] = {"error": repr(error)}
         runtime.write_json(shared / f"a-travel-{index}.json", identity)
+        if downed_travel:
+            from ._native_stock_party_proof_fixture import prove_guest_downed_travel_arrival
+
+            await run_optional(shared, identity, "a",
+                               prove_guest_downed_travel_arrival(shared, fixture, client, old, identity),
+                               name="downed-travel", timeout=75)
         if route.destination == OBSERVATORY and os.environ.get(STOCK_STASH_FLAG) == "1":
             if (stash_proof := shared / "b-stock-stash-proof.json").is_file():
                 prior = runtime.read_json(stash_proof)
@@ -3055,7 +3069,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="guest-prop")
             await run_optional(shared, identity, "a", prove_guest_stock_ladder(shared, fixture, client, identity),
                                name="ladder", timeout=55)
-        if index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
+        if index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_party_proof_fixture import prove_guest_crossroads_fall
 
@@ -3079,7 +3093,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="shot-contact", area=OBSERVATORY)
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
         identity = await scripted_stock_guest(shared, fixture, client, identity, name, role_frame)
-    if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_guest_party
 
@@ -3411,6 +3425,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         return matches[0] if matches else None
 
     for index, route in enumerate(ROUTES, 1):
+        source_guest = guest
+        downed_travel = index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1"
         start = host.last_game
         driver = start["native_roster"]["driver"]
         assert start["map"] == route.source and start["save_scope"] == identity["scope"]
@@ -3435,10 +3451,18 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             assert checkpoint(engine)["revision"] > revision
         else:
             assert prior_event(route) is None
-            for step, result in ((2, b"stock_approach_positioned"), (3, b"stock_approach_positioned"),
-                                 (4, b"stock_overlap_entered")):
+            for step, result in ((2, b"stock_approach_positioned"), (3, b"stock_approach_positioned")):
                 actual = await fixture.action(step, pawn)
                 assert actual == result, (route, step, actual)
+            if downed_travel:
+                from ._native_stock_door_live_fixture import run_optional
+                from ._native_stock_party_proof_fixture import prove_host_downed_travel_source
+
+                await run_optional(shared, guest, "b", prove_host_downed_travel_source(
+                    shared, fixture, engine, host, guest, pawn, checkpoint, identity["scope"]),
+                    name="downed-travel-source", area=OBSERVATORY, timeout=55)
+            actual = await fixture.action(4, pawn)
+            assert actual == b"stock_overlap_entered", (route, 4, actual)
             event = await wait_for(lambda: prior_event(route), f"the exact stock overlap result on leg {index}", timeout=42)
             assert event.get("kind") == "overlap" and type(event.get("exit_crossing")) is int and event["exit_crossing"] > 0
             result = event["result"]
@@ -3487,6 +3511,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
                 legs[-1]["quick_slot"] = {"verified": False, "error": repr(error)}
         pawn = target
+        if downed_travel:
+            from ._native_stock_party_proof_fixture import prove_host_downed_travel_arrival
+
+            await run_optional(shared, guest, "b", prove_host_downed_travel_arrival(
+                shared, fixture, engine, host, source_guest, guest, pawn, checkpoint, identity["scope"]),
+                name="downed-travel", timeout=75)
         if index == 1 and os.environ.get(CROSSROADS_TRANSPORT_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -3545,7 +3575,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="guest-prop")
             await run_optional(shared, guest, "b", prove_host_stock_ladder(shared, fixture, engine, guest, pawn, checkpoint),
                                name="ladder", timeout=55)
-        if index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
+        if index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_party_proof_fixture import prove_host_crossroads_fall
 
@@ -3575,7 +3605,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
         pawn, guest = await scripted_stock_host(shared, fixture, engine, host, identity, guest,
                                                 character, checkpoint, bound)
-    if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_host_party
 

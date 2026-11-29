@@ -75,8 +75,14 @@ def parse_reply(raw, request):
     fields = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 1024 else []
     if len(fields) != 6 or fields[:4] != [PROJECT_REPLY, "1", request[0], request[1]]:
         raise RuntimeError("The native party projection receipt did not identify its command")
-    if fields[4] != "applied" or fields[5] != "-":
+    if fields[4] != "applied":
         raise RuntimeError(fields[5] or "The native party projection did not verify the stock state")
+    if request[1] == HOST_PROJECT and tuple(request[7:10]) == ("0", "carry", "0"):
+        if serial(fields[5]):
+            return fields[5]
+        raise RuntimeError("The native carry receipt did not identify the casualty")
+    if fields[5] != "-":
+        raise RuntimeError("The native party projection receipt contained an unexpected result")
     return True
 
 
@@ -92,6 +98,7 @@ class HostRecovery:
     def __init__(self):
         self.visit = None
         self.casualties = {}
+        self.carry_retry = {}
 
     @staticmethod
     def current(host):
@@ -110,10 +117,15 @@ class HostRecovery:
     def _operation(bridge, visit, kind, sequence):
         return uuid.uuid5(bridge.input_namespace, ":".join((*visit, kind, sequence))).hex
 
+    @staticmethod
+    def _carry_allowed(host):
+        return not (host.party["wipe"] or host.party["pending_spawns"])
+
     def capture(self, host, bridge, rows):
         visit = self.current(host)
         if visit != self.visit:
             self.visit, self.casualties = visit, {}
+            self.carry_retry.clear()
         if not visit:
             return
         pawns = self.pawns(host)
@@ -126,12 +138,50 @@ class HostRecovery:
             prior = self.casualties.get(owner)
             if prior and prior.pawn == pawn and int(prior.serial) >= int(sequence):
                 continue
+            if host.party["players"].get(owner, {}).get("downed"):
+                if self._carry_allowed(host):
+                    self.casualties[owner] = Casualty(pawn, sequence)
+                continue
             try:
                 host.act("host", self._operation(bridge, visit, "down", sequence), "native-down", owner, 1000)
             except party.RuleError as error:
                 host.control.event("native_resident_party_fatal_refused", reason=str(error), character=owner)
                 continue
             self.casualties[owner] = Casualty(pawn, sequence)
+
+    async def carry(self, host, bridge):
+        visit = self.current(host)
+        if visit is None or visit != self.visit or not self._carry_allowed(host):
+            return
+        downed = [owner for owner, player in host.party["players"].items() if player["downed"]]
+        if not downed:
+            return
+        now = time.monotonic()
+        pawns = self.pawns(host)
+        for owner in sorted(downed, key=lambda owner: self.carry_retry.get(owner, (None, 0.0))[1]):
+            pawn = pawns.get(owner)
+            if not body(pawn):
+                continue
+            injury = self.casualties.get(owner)
+            previous, retry_at = self.carry_retry.get(owner, (None, 0.0))
+            if (injury and injury.pawn == pawn) or (previous == pawn and now < retry_at):
+                continue
+            self.carry_retry[owner] = pawn, now + RETRY_DELAY
+            try:
+                sequence = await bridge.command(HOST_PROJECT, *visit, owner, pawn, "0", "carry", "0",
+                                                timeout=1, update_status=False)
+                if not serial(sequence):
+                    raise RuntimeError("The native carry receipt did not identify the casualty")
+            except (OSError, RuntimeError, ValueError) as error:
+                host.control.event("native_resident_party_carry_deferred", character=owner, reason=str(error))
+                return
+            if (self.current(host) == visit and self._carry_allowed(host)
+                    and self.pawns(host).get(owner) == pawn and host.party["players"].get(owner, {}).get("downed")):
+                self.casualties[owner] = Casualty(pawn, sequence, applied="downed")
+                self.carry_retry.pop(owner, None)
+                host.control.event("native_resident_party_carried", character=owner, map=visit[0],
+                                   pawn=pawn, sequence=int(sequence))
+            return
 
     async def project(self, host, bridge):
         visit = self.current(host)

@@ -8113,29 +8113,45 @@ namespace
         return {};
     }
 
+    bool resident_wipe_blocks_casualty_carry(const party_view::Target& target);
+
     void dispatch_resident_party(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
     {
         if (!claim_native_command(ticket, action, fields.size() == party_projection_fields)) return;
-        const auto respond = [&](std::string_view error) {
+        const auto respond = [&](std::string_view error, std::uint64_t carried = 0) {
             std::string reply;
+            const auto value = carried ? std::to_string(carried) : std::string{"-"};
             append_loot_columns(reply, {"native-resident-party-reply", "1", fields[0], fields[1],
-                error.empty() ? "applied" : "error", error.empty() ? "-" : error});
+                error.empty() ? "applied" : "error", error.empty() ? std::string_view{value} : error});
             publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
         };
         const bool host = action == NativeCommand::resident_party_host;
         const auto sequence = unsigned_field(fields[7]);
         const auto visit = host ? unsigned_field(fields[4]) : std::optional<std::int64_t>{0};
         const auto health = title_number<double>(fields[9]);
-        const bool downed = fields[8] == "downed";
+        const bool carry = fields[8] == "carry";
+        const bool downed = carry || fields[8] == "downed";
         auto* world = silverfish::native_title_startup::command_world(engine);
-        if (!resident_party_enabled() || !world || !sequence || *sequence <= 0 || *sequence >= (1ll << 53) ||
+        if (!resident_party_enabled() || !world || !sequence ||
+            (carry ? (!host || fields[7] != "0" || fields[9] != "0") : (*sequence <= 0 || *sequence >= (1ll << 53))) ||
             !visit || (host && (*visit <= 0 || *visit >= (1ll << 53))) || (!downed && fields[8] != "standing") ||
             !health || !std::isfinite(*health) || *health < 0. || *health > 1.e6 || downed != (*health == 0.))
             return respond("native_party_projection_arguments");
         const auto target = host ? resident_party_host_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]) :
             resident_party_guest_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]);
         if (!target) return respond("native_party_projection_scope_unavailable");
+        if (carry)
+        {
+            if (resident_wipe_blocks_casualty_carry(*target)) return respond("native_party_carry_during_wipe");
+            const auto carried = death::carry_resident_casualty(world, target->pawn, target->save, *visit, fields[5]);
+            if (!carried) return respond("native_party_carry_scope_unavailable");
+            const auto error = apply_resident_party(*target, *visit, *carried, party_view::State::downed, *health);
+            if (!error.empty()) return respond(error);
+            if (!death::restore_carried_resident_health(world, target->pawn, target->save, *visit, *carried))
+                return respond("native_party_carry_health_unverified");
+            return respond({}, *carried);
+        }
         respond(apply_resident_party(*target, static_cast<std::uint64_t>(*visit), *sequence,
             downed ? party_view::State::downed : party_view::State::standing, *health));
     }
@@ -8162,6 +8178,12 @@ namespace
     }
 
 #include "resident_wipe_bridge.cpp.inc"
+
+    bool resident_wipe_blocks_casualty_carry(const party_view::Target& target)
+    {
+        return resident_wipe && resident_wipe->scope == target.scope;
+    }
+
 #include "resident_bag_bridge.cpp.inc"
 
     void dispatch_resident_wallet(std::int64_t ticket, NativeCommand action,

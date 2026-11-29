@@ -13,6 +13,7 @@ from ._native_resident_host_detached_save_fixture import character_state, finger
 
 WIPE_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF"
 WIPE_CASES = ("preserve", "extract")
+TRAVEL_SEAT_FIELDS = ("pid", "character", "session", "visit", "map", "scope", "pawn")
 
 
 def _matches(expected, row):
@@ -166,6 +167,147 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     _write(shared, "b-stock-party-proof", identity, verified=True, host_mirror=pawn, downed=downed,
            standing=standing, host_health_unchanged=True, campaign_unchanged=True)
+
+
+def _same_travel_seat(identity, row):
+    return all(key in identity and row.get(key) == identity[key] for key in TRAVEL_SEAT_FIELDS)
+
+
+async def _travel_read(shared, name, identity, *, timeout=14):
+    return await message(shared / f"{name}.json", lambda row: _same_travel_seat(identity, row), timeout=timeout)
+
+
+def _assert_travel_arrival(source, arrived):
+    assert all(source[key] == arrived[key] for key in ("pid", "character", "scope", "session"))
+    assert (source["map"], arrived["map"]) == (OBSERVATORY, CROSSROADS)
+    assert source["visit"] != arrived["visit"] and source["pawn"] != arrived["pawn"]
+
+
+def _assert_guest_travel_seat(client, identity):
+    assert client.bridge.process.pid == identity["pid"]
+    assert client.invite["character_id"] == identity["character"]
+    assert client.last_game.get("save_scope") == identity["scope"]
+    assert client.stock_interaction_scope() == tuple(identity[key] for key in ("session", "visit", "map", "pawn"))
+
+
+def _assert_host_travel_seat(host, identity, pawn, scope):
+    assert host.control.generation == identity["session"] and host.zone_epoch == identity["visit"]
+    assert (host.last_game.get("map"), host.last_game.get("save_scope")) == (identity["map"], scope)
+    peer = host.native_recipients().get(identity["character"], {})
+    assert peer.get("pawn") == pawn and peer.get("connected") is True, peer
+
+
+def _travel_party_receipts(host, character, prior, effect):
+    return [row for row in host.party["receipts"].get("host", []) if row["id"] not in prior
+            and (row["result"].get("target"), row["result"].get("effect")) == (character, effect)]
+
+
+async def prove_guest_downed_travel_source(shared, fixture, client, identity):
+    _assert_guest_travel_seat(client, identity)
+    before = fingerprint(client.bridge.process.profile)
+    baseline = await _posture(fixture, "local")
+    assert baseline["name"] == identity["pawn"] and not baseline["dead"] and not baseline["downed_gate"]
+    assert baseline["jump"] > 0 and baseline["health"] > 1, baseline
+    _write(shared, "a-stock-downed-travel-initial", identity, posture=baseline)
+    await _travel_read(shared, "b-stock-downed-travel-source-downed", identity)
+    downed = await _await_posture(fixture, "local", lambda row: _down(row, baseline))
+    _assert_guest_travel_seat(client, identity)
+    assert fingerprint(client.bridge.process.profile) == before
+    _write(shared, "a-stock-downed-travel-source-downed", identity, posture=downed)
+
+
+async def prove_host_downed_travel_source(shared, fixture, engine, host, identity, pawn, checkpoint, scope):
+    _assert_host_travel_seat(host, identity, pawn, scope)
+    revision = checkpoint(engine)["revision"]
+    baseline = await _posture(fixture, pawn)
+    local = await _posture(fixture, "local")
+    assert baseline["name"] == pawn and not baseline["dead"] and not baseline["downed_gate"], baseline
+    assert baseline["jump"] > 0 and baseline["health"] > 1 and not local["downed_gate"], (baseline, local)
+    await _travel_read(shared, "a-stock-downed-travel-initial", identity)
+    prior = [row["id"] for row in host.party["receipts"].get("host", [])]
+    # Record the baseline before the hit so the destination can still attempt a
+    # stock revive if the hit settled but one source posture receipt was lost.
+    _write(shared, "b-stock-downed-travel-attempt", identity, host_mirror=pawn, baseline=baseline, prior=prior)
+    fired = await _action(fixture, 101, pawn)
+    assert len(fired) == 5 and fired[:2] == ["stock-party-fatal-fired", pawn] and fired[4] == "0", fired
+    character = identity["character"]
+    fatal = await wait_for(lambda: _travel_party_receipts(host, character, prior, "downed"),
+                           "the exact stock fatal receipt before the ordinary exit", timeout=10)
+    assert len(fatal) == 1 and host.party["wipe"] is None, fatal
+    downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True))
+    _write(shared, "b-stock-downed-travel-source-downed", identity, posture=downed, fatal=fatal[0]["id"])
+    await _travel_read(shared, "a-stock-downed-travel-source-downed", identity)
+    _assert_host_travel_seat(host, identity, pawn, scope)
+    assert checkpoint(engine)["revision"] == revision
+
+
+async def prove_guest_downed_travel_arrival(shared, fixture, client, source, identity):
+    _assert_travel_arrival(source, identity)
+    _assert_guest_travel_seat(client, identity)
+    initial = await _travel_read(shared, "a-stock-downed-travel-initial", source, timeout=3)
+    baseline = {**initial["posture"], "name": identity["pawn"]}
+    stamp = await _travel_read(shared, "b-stock-downed-travel-arrival", identity, timeout=18)
+    before = fingerprint(client.bridge.process.profile)
+    try:
+        downed = await _await_posture(fixture, "local", lambda row: _down(row, baseline), action=176)
+    except (AssertionError, RuntimeError, TimeoutError):
+        # Let the host finish its stock revive even when the guest readback fails.
+        downed = None
+    _write(shared, "a-stock-downed-travel-arrival", identity, posture=downed)
+    standing = await _travel_read(shared, "b-stock-downed-travel-standing", identity)
+    after = await _await_posture(fixture, "local", lambda row: _standing(row, baseline, standing["health"]), action=176)
+    previous = await _travel_read(shared, "a-stock-downed-travel-source-downed", source, timeout=3)
+    _assert_guest_travel_seat(client, identity)
+    assert downed is not None and fingerprint(client.bridge.process.profile) == before, downed
+    _write(shared, "a-stock-downed-travel-proof", identity, verified=True, source_visit=source["visit"],
+           before=previous["posture"], downed=downed, standing=after, fatal=stamp["fatal"], guest_files_unchanged=True)
+
+
+async def prove_host_downed_travel_arrival(shared, fixture, engine, host, source, identity, pawn, checkpoint, scope):
+    _assert_travel_arrival(source, identity)
+    _assert_host_travel_seat(host, identity, pawn, scope)
+    attempt = await _travel_read(shared, "b-stock-downed-travel-attempt", source, timeout=3)
+    assert attempt["host_mirror"] != pawn
+    baseline = {**attempt["baseline"], "name": pawn}
+    prior, character = attempt["prior"], identity["character"]
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    fatal = _travel_party_receipts(host, character, prior, "downed")
+    assert fatal and host.party["players"][character]["downed"] is True, fatal
+    assert host.party["wipe"] is None
+    downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True), action=176)
+
+    def carry_receipt():
+        return next((row for row in worker_events(host.control)
+                     if (row.get("event"), row.get("character"), row.get("map"), row.get("pawn")) ==
+                     ("native_resident_party_carried", character, CROSSROADS, pawn)), None)
+
+    try:
+        carried = await wait_for(carry_receipt, "the production carry into the destination pawn", timeout=3)
+    except AssertionError:
+        carried = None
+    _write(shared, "b-stock-downed-travel-arrival", identity, posture=downed, carry=carried, fatal=fatal[0]["id"])
+    guest = await _travel_read(shared, "a-stock-downed-travel-arrival", identity, timeout=18)
+    peer = host.native_recipients()[character]
+    maximum = host.last_game["pawns"][peer["alias"]]["max_health"]
+    replied = await _action(fixture, 177, pawn)
+    assert replied == ["stock-party-revive-interact", pawn], replied
+    revived = await wait_for(lambda: _travel_party_receipts(host, character, prior, "revive"),
+                             "the stock teammate Interact after reattachment", timeout=10)
+    health = max(1., float(maximum) * .10)
+    assert len(revived) == 1 and math.isclose(revived[0]["result"]["health"], health), revived
+    standing = await _await_posture(fixture, pawn, lambda row: _standing(row, baseline, health, mirror=True), action=176)
+    _write(shared, "b-stock-downed-travel-standing", identity, posture=standing, health=health)
+    previous = await _travel_read(shared, "b-stock-downed-travel-source-downed", source, timeout=3)
+    witness = await _travel_read(shared, "a-stock-downed-travel-proof", identity)
+    _assert_host_travel_seat(host, identity, pawn, scope)
+    assert guest["posture"] is not None and witness["verified"] and witness["fatal"] == previous["fatal"] == fatal[0]["id"]
+    assert carried and len(fatal) == 1 and _travel_party_receipts(host, character, prior, "downed") == fatal, fatal
+    assert _travel_party_receipts(host, character, prior, "revive") == revived and host.party["wipe"] is None
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    _write(shared, "b-stock-downed-travel-proof", identity, verified=True, source_visit=source["visit"],
+           before=previous["posture"], downed=downed, standing=standing, carry=carried,
+           fatal=fatal[0]["id"], revive=revived[0]["id"], campaign_unchanged=True)
 
 
 async def prove_guest_crossroads_fall(shared, fixture, client, identity):

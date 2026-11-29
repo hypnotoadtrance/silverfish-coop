@@ -2361,6 +2361,40 @@ bool silverfish::native_death::resident_hit_matches(Unreal::UWorld* world, Unrea
         member->ownership.save.Get() == save;
 }
 
+std::optional<std::uint64_t> silverfish::native_death::carry_resident_casualty(Unreal::UWorld* world,
+    Unreal::UObject* pawn, Unreal::UObject* save, std::uint64_t visit, std::string_view character)
+{
+    if (!Unreal::IsInGameThreadRaw() || !resident_death_scope.intercept_fatal ||
+        visit != resident_death_scope.visit) return {};
+    auto* member = resident_target(world, pawn);
+    if (!member || member->character != character || member->ownership.save.Get() != save) return {};
+    // Preserve a genuine pending or published fatal, including its original delivery.
+    if (member->delivery != FatalDelivery::standing) return member->sequence;
+    // An already rearmed pawn can only be downed again by a real fatal.
+    if (member->sequence || next_resident_hit >= resident_serial_limit) return {};
+    member->sequence = ++next_resident_hit;
+    member->delivery = FatalDelivery::published;
+    return member->sequence;
+}
+
+bool silverfish::native_death::restore_carried_resident_health(Unreal::UWorld* world, Unreal::UObject* pawn,
+    Unreal::UObject* save, std::uint64_t visit, std::uint64_t sequence)
+{
+    if (!resident_hit_matches(world, pawn, save, visit, sequence)) return false;
+    auto* health = reflected_field<Unreal::FDoubleProperty>(save, STR("PlayerHealth"));
+    auto* maximum = reflected_field<Unreal::FDoubleProperty>(pawn, STR("MaxHealth"));
+    if (!health || !maximum) return false;
+    const double previous = health->GetPropertyValueInContainer(save);
+    const double cap = maximum->GetPropertyValueInContainer(pawn);
+    constexpr double downed_health = 1.;
+    if (!std::isfinite(previous) || !std::isfinite(cap) || cap < downed_health) return false;
+    if (previous == downed_health) return true;
+    health->SetPropertyValueInContainer(save, downed_health);
+    if (health->GetPropertyValueInContainer(save) == downed_health) return true;
+    health->SetPropertyValueInContainer(save, previous);
+    return false;
+}
+
 bool silverfish::native_death::resident_passive_fatal(Unreal::UWorld* world, Unreal::UObject* pawn,
     Unreal::UObject* save, bool commit)
 {

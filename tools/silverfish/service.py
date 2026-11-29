@@ -5511,6 +5511,8 @@ class Host:
                     self.guest_inventory_snapshots.expire()
                 if self.last_game.get(native_resident_party.VISIT_ROW) or self.resident_party.visit:
                     self.resident_party.capture(self, bridge, bridge.resident_party_fatals())
+                    if not self.resident_wipe.draft:
+                        await self.resident_party.carry(self, bridge)
                     self.resident_party.host_presses(self, bridge, bridge.resident_party_presses())
                     await self.resident_party.project(self, bridge)
                 await self.resident_quest_rewards.settle(self, bridge)

@@ -49,6 +49,11 @@ namespace silverfish::native_death
     bool publish_resident_hit(RC::Unreal::UWorld*, std::uint64_t visit, std::uint64_t sequence);
     bool resident_hit_matches(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::uint64_t visit, std::uint64_t sequence);
+    // Rebind a host ledger casualty to the current stock seat without publishing a new hit.
+    std::optional<std::uint64_t> carry_resident_casualty(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, std::uint64_t visit, std::string_view character);
+    bool restore_carried_resident_health(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::uint64_t visit, std::uint64_t sequence);
     // Admit a verified guest-local fatal outcome without replaying its stock presentation.
     bool resident_passive_fatal(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, bool commit);
 
