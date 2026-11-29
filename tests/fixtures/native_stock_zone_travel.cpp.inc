@@ -1340,6 +1340,8 @@ namespace
     std::string stock_party_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_placed_pickup_fixture_enabled();
     std::string stock_placed_pickup_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_inventory_drop_fixture_enabled();
+    std::string stock_inventory_drop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
 
     struct WipeFixtureLease
     {
@@ -1376,6 +1378,7 @@ namespace
     }
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
+    std::string stock_dialogue_shop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
 #endif
 
     void zone_fixture_tick()
@@ -1451,8 +1454,12 @@ namespace
                 }
                 else if (request->action >= 110 && request->action <= 113 && stock_placed_pickup_fixture_enabled())
                     result = stock_placed_pickup_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 114 && request->action <= 119 && stock_inventory_drop_fixture_enabled())
+                    result = stock_inventory_drop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
+                else if (request->action >= 120 && request->action <= 124 && stock_merchant_fixture_enabled())
+                    result = stock_dialogue_shop_fixture_run(native_scene->seat, *request, lease->role);
                 else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                     ((request->action == 24 || request->action == 31 || request->action == 33) &&
                         stock_personal_use_fixture_enabled()))
@@ -1518,7 +1525,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
         stock_board_fixture_enabled();
     action_enabled |= ((action >= 70 && action <= 72) || action == 74) && stock_board_turnin_fixture_enabled();
     action_enabled |= (action >= 54 && action <= 56) && stock_cooked_meal_fixture_enabled();
-    action_enabled |= (action >= 57 && action <= 65) && stock_merchant_fixture_enabled();
+    action_enabled |= ((action >= 57 && action <= 65) || (action >= 120 && action <= 124)) && stock_merchant_fixture_enabled();
     action_enabled |= (action >= 75 && action <= 78) && stock_npc_identity_fixture_enabled();
     action_enabled |= (action >= 79 && action <= 83) && stock_npc_barter_fixture_enabled();
     action_enabled |= (action >= 84 && action <= 87) && stock_rest_fixture_enabled();
@@ -1527,6 +1534,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);
     action_enabled |= (action >= 101 && action <= 109) && stock_party_fixture_enabled();
     action_enabled |= (action >= 110 && action <= 113) && stock_placed_pickup_fixture_enabled();
+    action_enabled |= (action >= 114 && action <= 119) && stock_inventory_drop_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

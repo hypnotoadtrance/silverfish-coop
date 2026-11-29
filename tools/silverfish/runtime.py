@@ -33,7 +33,7 @@ from . import native_dust_cabinet, native_savlo_locker
 from . import native_guest_weapon, native_inventory, native_inventory_layout, native_sewer_barter, native_stash
 from . import native_guest_drop_projection, native_guest_drop_record, native_guest_stack_drop
 from . import native_crate_outcome, native_loot, native_pickup_audio, native_world_loot
-from . import native_loose_pickup, native_resident_placed_pickup
+from . import native_loose_pickup, native_resident_inventory_drop, native_resident_placed_pickup
 from . import native_mushrooms, native_critters
 from . import native_prop_carry, native_resident_party, native_resident_wipe
 from . import native_flare
@@ -127,6 +127,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
     "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
+    "native-resident-host-scripted-travel",
 }
 _NATIVE_HOST_GUEST_SAVE_ACTIONS = {
     "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
@@ -346,7 +347,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
         "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
         "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "STOCK_PLACED_PICKUP", "PARTY_RECOVERY", "PARTY_WIPE", "PARTY_WIPE_TRAVEL",
         "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL", "STOCK_MERCHANT", "STOCK_NPC_IDENTITY",
-        "STOCK_NPC_BARTER", "STOCK_REST",
+        "STOCK_NPC_BARTER", "STOCK_REST", "STOCK_INVENTORY_DROP",
     )
 )
 PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
@@ -1156,10 +1157,15 @@ class Bridge:
         self._local_resident_crate_presses: deque[bytes] = deque()
         self._local_resident_loot_presses: deque[bytes] = deque()
         self._local_resident_placed_presses: deque[bytes] = deque()
+        self._local_resident_drop_inputs: deque[bytes] = deque()
+        self._local_resident_drop_motion: deque[bytes] = deque()
+        self._local_resident_transport_inputs: deque[bytes] = deque()
+        self._local_resident_host_drop_presses: deque[bytes] = deque()
         self._local_personal_inventory_records: deque[bytes] = deque()
         self._local_door_confirmations: deque[bytes] = deque()
         self._local_door_presses: deque[bytes] = deque()
         self._local_resident_power_presses: deque[bytes] = deque()
+        self._local_resident_ladder_records: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
         self._local_resident_party_fatals = deque()
         self._local_resident_party_presses = deque()
@@ -1250,8 +1256,11 @@ class Bridge:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
         room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
                         len(self._local_door_presses), len(self._local_resident_power_presses),
+                        len(self._local_resident_ladder_records),
                         len(self._local_resident_crate_presses),
                         len(self._local_resident_loot_presses), len(self._local_resident_placed_presses),
+                        len(self._local_resident_drop_inputs), len(self._local_resident_host_drop_presses),
+                        len(self._local_resident_drop_motion), len(self._local_resident_transport_inputs),
                         len(self._local_personal_inventory_records),
                         len(self._local_primary_records), len(self._local_reload_records), len(self._local_held_fire_records),
                         len(self._local_host_camera_records),
@@ -1267,10 +1276,21 @@ class Bridge:
                     self.wake_guest_update()
                 elif record.startswith((b"loot-crate-open\t", b"loot-lockpick\t")):
                     self._local_crate_records.append(record)
+                elif record.startswith(native_ladder.INPUT):
+                    self._local_resident_ladder_records.append(record)
                 elif record.startswith(b"native-resident-crate-press\t"):
                     self._local_resident_crate_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-press\t"):
                     self._local_resident_loot_presses.append(record)
+                elif record.startswith(b"native-resident-world-loot-host\t"):
+                    self._local_resident_host_drop_presses.append(record)
+                elif record.startswith((native_resident_inventory_drop.INPUT, native_resident_inventory_drop.HOST_INPUT)):
+                    self._local_resident_drop_inputs.append(record)
+                elif record.startswith((native_resident_inventory_drop.MOTION_INPUT,
+                                        native_resident_inventory_drop.HOST_MOTION_INPUT)):
+                    self._local_resident_drop_motion.append(record)
+                elif record.startswith(b"native-resident-transport-input\t"):
+                    self._local_resident_transport_inputs.append(record)
                 elif record.startswith((native_resident_placed_pickup.HOST_INPUT, native_resident_placed_pickup.GUEST_INPUT)):
                     self._local_resident_placed_presses.append(record)
                 elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT,
@@ -1384,6 +1404,9 @@ class Bridge:
             return None
         return fields
 
+    def resident_ladder_records(self) -> list[bytes]:
+        return self._take_local_inputs(self._local_resident_ladder_records)
+
     def resident_crate_presses(self) -> list[tuple[str, str, str, str, str, int, str]]:
         presses = []
         for raw in self._take_local_inputs(self._local_resident_crate_presses):
@@ -1402,6 +1425,35 @@ class Bridge:
                 _, session, visit, scope, area, pawn, projection, identity, sequence = row
                 if target := native_world_loot.target_parts(f"world-loot:{projection}:{identity}:{sequence}"):
                     presses.append((session, visit, scope, area, pawn, *target))
+        return presses
+
+    def resident_transport_requests(self, game):
+        from .native_resident_transport import parse_input
+
+        return [request for raw in self._take_local_inputs(self._local_resident_transport_inputs)
+                if (request := parse_input(raw + b"\n", game)) is not None]
+
+    def resident_drop_inputs(self, area, *, host_epoch=None):
+        prefix = native_resident_inventory_drop.HOST_INPUT if host_epoch else native_resident_inventory_drop.INPUT
+        return [outcome for raw in self._take_local_inputs(self._local_resident_drop_inputs)
+                if raw.startswith(prefix)
+                and (outcome := native_resident_inventory_drop.parse_input(raw, area, host_epoch=host_epoch)) is not None]
+
+    def resident_drop_motion(self, area, *, host_epoch=None):
+        prefix = native_resident_inventory_drop.HOST_MOTION_INPUT if host_epoch else native_resident_inventory_drop.MOTION_INPUT
+        return [pose for raw in self._take_local_inputs(self._local_resident_drop_motion)
+                if raw.startswith(prefix)
+                and (pose := native_resident_inventory_drop.parse_motion(raw, area, host_epoch=host_epoch)) is not None]
+
+    def resident_host_drop_presses(self):
+        presses = []
+        for raw in self._take_local_inputs(self._local_resident_host_drop_presses):
+            try:
+                _, scope, area, pawn, projection, identity, sequence = raw.decode("ascii").split("\t")
+            except (ValueError, UnicodeError):
+                continue
+            if target := native_world_loot.target_parts(f"world-loot:{projection}:{identity}:{sequence}"):
+                presses.append((scope, area, pawn, target))
         return presses
 
     def resident_placed_pickup_presses(self, *, host=False):
@@ -3385,6 +3437,8 @@ class Bridge:
                     data[native_loot.SPECIAL_MEMORY_CAPABILITY] = True
                 elif fields[0] == "native-loot" and len(fields) in (14, 15, 16, 17):
                     data["native_loot"] = _parse_stock_loot_receipt(fields)
+                elif fields == ["native-resident-stock-inventory-drops", "1"] and data.get("state") in {"hosting", "connected"}:
+                    data[native_resident_inventory_drop.CAPABILITY] = True
                 elif fields[0] == "native-world-loot-capability" and len(fields) == 2 and fields[1] in {"1", "2"}:
                     data[native_world_loot.CAPABILITY] = int(fields[1])
                 elif fields == ["native-world-loot-pickup-presentation", "1"] and data.get("state") in {"hosting", "connected"}:
@@ -4650,7 +4704,8 @@ class Bridge:
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
                        (4,) if action == native_resident_consumable.ACTION and self.local_bridge is not None else
                        (16,) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
-                       (11,) if action == native_resident_placed_pickup.VIEW and self.local_bridge is not None else
+                       (11,) if action in (native_resident_placed_pickup.VIEW, native_resident_inventory_drop.COMMAND)
+                       and self.local_bridge is not None else
                        (10 if self.resident_guest_native_status and action == native_world_loot.PRESENT_CLAIM else 9,)
                        if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)
                        and self.local_bridge is not None else
@@ -4696,6 +4751,8 @@ class Bridge:
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
+                          native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
+                          "native-resident-transport-stock", "native-resident-host-scripted-travel",
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
                           *native_resident_combat.ACTIONS,
                           *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS):
@@ -4714,12 +4771,20 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
             if action == native_inventory_layout.ACTION:
                 return native_inventory_layout.parse_reply(raw, fields)
+            if action == "native-resident-transport-stock":
+                from .native_resident_transport import parse_reply
+
+                return parse_reply(raw, fields)
+            if action == native_resident_inventory_drop.COMMAND:
+                return native_resident_inventory_drop.parse_reply(raw, fields)
             if action in (native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW):
                 return native_resident_placed_pickup.parse_reply(raw, fields)
             if action == native_resident_consumable.ACTION:
                 return native_resident_consumable.parse_reply(raw, fields)
             if action in native_resident_combat.ACTIONS:
                 return native_resident_combat.parse_reply(raw, fields)
+            if action == native_ladder.COMMAND:
+                return native_ladder.parse_reply(raw, fields)
             if action in native_stock_switch.RESIDENT_COMMANDS and raw.startswith("native-resident-stock-switch-reply\t"):
                 return native_stock_switch.parse_resident_reply(raw, fields)
             if (action in _NATIVE_RESIDENT_ACTIONS
@@ -4742,7 +4807,7 @@ class Bridge:
             if action == "native-weapon-play-shots":
                 receipt_tag = "weapon-cue-ack"
             elif action in (native_pickup_audio.COMMAND, native_world_loot.RETIRE, native_world_loot.PRESENT_CLAIM,
-                            native_loose_pickup.PRESENT_CLAIM):
+                            native_loose_pickup.PRESENT_CLAIM, native_resident_inventory_drop.RELEASE):
                 receipt_tag = "pickup-presentation-ack"
             if receipt_tag and raw.startswith(receipt_tag + "\t"):
                 receipt = raw[:-1].split("\t", 3) if raw.endswith("\n") and "\n" not in raw[:-1] else []

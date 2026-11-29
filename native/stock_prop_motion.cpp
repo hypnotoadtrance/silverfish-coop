@@ -1,5 +1,7 @@
 #include "stock_prop_motion.hpp"
 
+#include "campaign_npc.hpp"
+
 #include "host_resume.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
@@ -8,10 +10,12 @@
 
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/NameTypes.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
 #include <cmath>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -49,6 +53,8 @@ namespace
     };
 
     std::optional<Grip> held;
+
+#include "resident_corpse_motion.inc"
 
     bool authority(U::UObject* actor)
     {
@@ -141,6 +147,78 @@ namespace
 
 namespace silverfish::native_stock_prop_motion
 {
+    U::UObject* corpse_mesh(U::UObject* actor, U::UWorld* world)
+    {
+        return flag(actor, STR("Alive")) == false ? skeletal_npc_mesh(actor, world) : nullptr;
+    }
+
+    std::optional<Point> corpse_bone_location(U::UObject* mesh, const U::FName& bone)
+    {
+        using Ref = engine::Call;
+        if (bone.IsNone()) return {};
+        Ref query{mesh, STR("/Script/Engine.SceneComponent:IsSimulatingPhysics"), 2, sizeof(U::FName) + 1};
+        auto* result = query.param<U::FBoolProperty>(STR("ReturnValue"), sizeof(U::FName), 1, true);
+        if (!result || !query.param<U::FNameProperty>(STR("BoneName"), 0, sizeof(U::FName))) return {};
+        query.copy_at(0, bone);
+        query.invoke(mesh);
+        if (!result->GetPropertyValueInContainer(query.data.data())) return {};
+        Ref location{mesh, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2, sizeof(U::FName) + sizeof(Point)};
+        auto* value = location.param<U::FStructProperty>(STR("ReturnValue"), sizeof(U::FName), sizeof(Point), true);
+        if (!value || value->GetStruct().Get() != find<U::UScriptStruct>(vector_type) ||
+            !location.param<U::FNameProperty>(STR("InSocketName"), 0, sizeof(U::FName))) return {};
+        location.copy_at(0, bone);
+        location.invoke(mesh);
+        Point position{};
+        std::memcpy(position.data(), location.data.data() + sizeof(U::FName), sizeof(position));
+        return bounded(position) ? std::optional{position} : std::nullopt;
+    }
+
+    std::optional<CorpseAnchor> corpse_anchor(U::UObject* mesh, int preferred, int& scan)
+    {
+        const auto anchor = [mesh](int index) -> std::optional<CorpseAnchor> {
+            if (index < 0 || index >= anchor_limit) return {};
+            const auto name = corpse_bone_name(mesh, index);
+            const auto point = name ? corpse_bone_location(mesh, *name) : std::nullopt;
+            return point ? std::optional{CorpseAnchor{index, *point}} : std::nullopt;
+        };
+        if (auto sampled = anchor(preferred)) return sampled;
+        if (auto sampled = anchor(corpse_bone_index(mesh, U::FName{STR("pelvis"), U::FNAME_Find}))) return sampled;
+        engine::Call count{mesh, STR("/Script/Engine.SkinnedMeshComponent:GetNumBones"), 1, sizeof(int)};
+        auto* result = count.param<U::FIntProperty>(STR("ReturnValue"), 0, sizeof(int), true);
+        if (!result) return {};
+        count.invoke(mesh);
+        const auto bones = std::min(anchor_limit, result->GetPropertyValueInContainer(count.data.data()));
+        if (bones <= 0) return {};
+        const auto first = scan % bones;
+        const auto count_this_tick = std::min(bones, 12);
+        scan = (first + count_this_tick) % bones;
+        for (int index = 0; index < count_this_tick; ++index)
+            if (auto sampled = anchor((first + index) % bones)) return sampled;
+        return {};
+    }
+
+    bool present_corpse_anchor(U::UObject* actor, U::UWorld* world, U::UObject* viewer, const CorpseAnchor& anchor)
+    {
+        auto* mesh = skeletal_npc_mesh(actor, world);
+        auto* role = member<U::FByteProperty>(actor, STR("Role"));
+        if (!mesh || !role || role->GetPropertyValueInContainer(actor) != 1 || !bounded(anchor.position)) return false;
+        if ((flag(actor, STR("Alive")) != false || !any_simulating(mesh)) && !activate_corpse(actor, mesh))
+            return false;
+        if (object_field(viewer, STR("HeldObject")) == actor &&
+            object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == mesh) return true;
+        const auto name = corpse_bone_name(mesh, anchor.bone);
+        const auto current = name ? corpse_bone_location(mesh, *name) : std::nullopt;
+        if (!current) return false;
+        Point offset{};
+        for (std::size_t index = 0; index < offset.size(); ++index)
+            offset[index] = anchor.position[index] - (*current)[index];
+        if (std::hypot(offset[0], offset[1]) <= 15. && std::abs(offset[2]) <= 35.) return true;
+        const auto gap = std::hypot(offset[0], offset[1], offset[2]);
+        const auto factor = gap > 450. ? 1. : 0.55;
+        for (auto& axis : offset) axis *= factor;
+        return offset_corpse_mesh(mesh, offset);
+    }
+
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope)
     {
         if (!U::IsInGameThreadRaw()) return;

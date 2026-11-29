@@ -1,11 +1,30 @@
 #pragma once
 
+#include <array>
+#include <optional>
 #include <string_view>
+
+namespace RC::Unreal { class FName; class UObject; class UWorld; }
 
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_stock_prop_motion
 {
+    using Point = std::array<double, 3>;
+
+    struct CorpseAnchor
+    {
+        int bone{-1};
+        Point position{};
+    };
+
+    // Stock NPC body, exact grabbed bone, and replicated ragdoll presentation.
+    RC::Unreal::UObject* corpse_mesh(RC::Unreal::UObject* actor, RC::Unreal::UWorld* world);
+    std::optional<Point> corpse_bone_location(RC::Unreal::UObject* mesh, const RC::Unreal::FName& bone);
+    std::optional<CorpseAnchor> corpse_anchor(RC::Unreal::UObject* mesh, int preferred, int& scan);
+    bool present_corpse_anchor(RC::Unreal::UObject* actor, RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer,
+        const CorpseAnchor& anchor);
+
     // Use the admitted ordinary listen-host snapshot on the game thread.
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope);
     void clear_ordinary_host();

@@ -54,6 +54,15 @@ namespace silverfish::loot_escrow
                                 RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
                                 RC::Unreal::UObject* crate, std::string_view guid);
 
+    // A local stock drop already debited the source. Only update the host's
+    // detached copy of a guest backpack and verify the typed escrow row.
+    std::string_view adopt_stock_drop(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
+        std::string_view guid, int quantity, int ammo);
+    ClaimResult claim_dropped_stock_row(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
+        std::string_view guid);
+
     struct PlacedSourceChange
     {
         std::function<bool()> apply, settled, restore;
@@ -63,6 +72,12 @@ namespace silverfish::loot_escrow
     ClaimResult claim_placed_stock_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, RC::Unreal::UObject* actor,
         const PlacedSourceChange& source);
+    // Read from an exact stock InventoryItem_Struct. The actor form also verifies
+    // the fields copied by the stock SpawnItemActor call.
+    std::optional<StockRow> export_stock_inventory_row(RC::Unreal::UObject* save,
+        RC::Unreal::FStructProperty* schema, const void* value);
+    std::optional<RollRow> export_stock_drop(RC::Unreal::UObject* save, RC::Unreal::FStructProperty* schema,
+        const void* value, RC::Unreal::UObject* actor);
     bool convert_stock_item(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor, void* initialized_row);
     bool stock_stack_matches(RC::Unreal::UObject* pawn, RC::Unreal::FStructProperty* row,
                              const void* previous, const void* expected, int difference);

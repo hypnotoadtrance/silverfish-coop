@@ -1,4 +1,5 @@
 #include "interaction_input.hpp"
+#include "guest_drop_projection.hpp"
 #include "authored_pickup.hpp"
 #include "guest_item.hpp"
 #include "resident_party_view.hpp"
@@ -1676,7 +1677,14 @@ namespace
         if (silverfish::native_resident_party_view::downed(Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get()),
             Unreal::Cast<Unreal::AActor>(pawn))) return {};
         namespace power = silverfish::native_stock_power;
-        if (resident.binding.host) return {0, {}, {}, {}, resident_revive_peer(pawn)};
+        if (resident.binding.host)
+        {
+            auto focus = pressed_focus(pawn, false);
+            auto* component = focus.Get();
+            if (component && silverfish::native_guest_drop_projection::owns_actor(component->GetOuterPrivate()))
+                return {0, {}, focus};
+            return {0, {}, {}, {}, resident_revive_peer(pawn)};
+        }
         const auto seat = resident_power_seat(pawn);
         auto focus = pressed_focus(pawn, false);
         if (!focus.Get())
@@ -3740,6 +3748,12 @@ namespace silverfish::native_interaction_input
             resident_visit_matches() && !silverfish::native_resident_party_view::downed(world,
                 static_cast<Unreal::AActor*>(pawn)) &&
             (resident.binding.host || silverfish::native_guest_item::inventory_bootstrap_ready(resident.save.Get()));
+    }
+
+    bool resident_interaction_in_reach(Unreal::UObject* pawn, Unreal::UObject* actor, Unreal::UObject* component)
+    {
+        return resident_loose_pickup_active(pawn) && live(actor) && live(component) &&
+            interaction_in_reach(pawn, actor, component);
     }
 
     bool queue_resident_loose_pickup(Unreal::UObject* pawn, Unreal::UObject* component)

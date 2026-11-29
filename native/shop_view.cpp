@@ -933,7 +933,8 @@ namespace
             seat->controller == session.controller.Get() && seat->driver == session.driver.Get() &&
             seat->connection == session.connection.Get() && is_false(seat->controller, STR("Loading")) &&
             is_false(seat->pawn, STR("Dead")) &&
-            silverfish::finite_shop::supports_stock_counter(world, session.merchant.Get());
+            (session.screen.Get() ? silverfish::finite_shop::supports_mounted_shop(world, session.merchant.Get())
+                                  : silverfish::finite_shop::supports_stock_counter(world, session.merchant.Get()));
     }
 
     bool current_shop(World* world)
@@ -1262,7 +1263,8 @@ namespace
 
     bool initialize(ShopSession& session, World* world, UO* pawn, UO* merchant, std::string_view visit, UO* widget)
     {
-        if (!world || !live(pawn) || !silverfish::finite_shop::supports_stock_counter(world, merchant)) return false;
+        if (!world || !live(pawn) || !(widget ? silverfish::finite_shop::supports_mounted_shop(world, merchant)
+            : silverfish::finite_shop::supports_stock_counter(world, merchant))) return false;
         const auto map = observation::world_package(world);
         if (!text_field(map)) return false;
         const auto seat = guest::clock_seat(world, visit, map);

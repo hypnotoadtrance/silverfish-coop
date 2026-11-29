@@ -134,6 +134,35 @@ class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(host.poses)
 
 
+    async def test_resident_corpse_uses_the_same_bone_for_grab_and_release(self):
+        epoch, lease, session, scope, nonce = (digit * 32 for digit in "12345")
+        character = str(uuid.uuid4())
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        kind = "/Game/Classes/NPCs/NPC_WildBoar.NPC_WildBoar_C"
+        pawn, actor = "exact guest pawn", "exact host stock boar"
+        service = SimpleNamespace(zone_epoch=epoch, last_game={"state": "hosting", "map": area, "save_scope": scope},
+                                  resident_native_host=True, control=Mock(generation=session))
+        host = carry.Host(service)
+
+        async def execute(action, token, player, edge, serial, *fields, timeout, update_status):
+            self.assertEqual((action, token, player, timeout, update_status), (carry.ACTION, lease, pawn, 4, False))
+            self.assertEqual(fields[-4:], (session, epoch, scope, character))
+            self.assertEqual(fields[2:-4], (kind, "40.0", "1.0", "3.0", "513", "leg_f_R") if edge == "grab" else ())
+            request = (nonce, action, token, player, edge, serial, *fields)
+            sections = ((carry.REPLY, "1", nonce, action, "hosting", area, serial, "accepted", "-"),
+                        (action, area, token, serial, edge, player, actor, "513", "leg_f_R"))
+            return carry.parse_local_reply("".join("\t".join(row) + "\n" for row in sections), request)
+
+        bridge = SimpleNamespace(local_bridge=Mock(), command=AsyncMock(side_effect=execute))
+        with patch.object(host, "_pawn", return_value=pawn):
+            grab = await host.operate(bridge, character, f"{epoch}@{lease}@grab@1@0@0@{kind}@40@1@3@513@leg_f_R")
+            self.assertEqual(grab[carry.PROOF]["corpse"], 513)
+            release = await host.operate(bridge, character, f"{epoch}@{lease}@throw@2@0@0" + "@0" * 12)
+            self.assertEqual(release[carry.PROOF]["bone"], "leg_f_R")
+            self.assertFalse(host.holders)
+            self.assertFalse(host.poses)
+
+
 class CorpseCarryPayloadTests(unittest.TestCase):
     def setUp(self):
         self.area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

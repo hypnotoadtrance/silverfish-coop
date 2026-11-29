@@ -1,9 +1,12 @@
 #include "campaign_npc.hpp"
 #include "guest_item.hpp"
+#include "guest_drop_projection.hpp"
 #include "guest_sickness.hpp"
 #include "guest_regen.hpp"
 #include "session_observation.hpp"
+#include "stock_prop_motion.hpp"
 #include "world_path.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -909,14 +912,16 @@ namespace
     {
         U::FWeakObjectPtr npc, marker;
         unsigned number{};
+        int corpse_bone{-1}, corpse_bone_scan{};
     };
 
     struct IdentityScope
     {
-        U::FWeakObjectPtr world, driver, connection;
+        U::FWeakObjectPtr world, driver, connection, viewer;
         Seat seat{Seat::Inactive};
         std::string visit;
-        std::size_t next_census{};
+        std::size_t next_census{}, corpse_cursor{};
+        Clock::time_point next_corpse_sample{};
         std::deque<IdentityCandidate> pending;
         std::deque<U::FWeakObjectPtr> retired_markers;
         std::unordered_map<U::UObject*, IdentityBinding> actors;
@@ -968,8 +973,28 @@ namespace
             identities.pending.push_back({actor, now, now + identity_lifetime});
     }
 
+    constexpr double corpse_byte_angle = 360. / 256.;
+    constexpr unsigned corpse_anchor_limit = 120;
+
+    unsigned angle_byte(double angle)
+    {
+        if (!std::isfinite(angle)) return 0;
+        return static_cast<unsigned>(std::lround(angle / corpse_byte_angle)) & 255u;
+    }
+
+    int corpse_pitch_index(const U::FRotator& facing)
+    {
+        auto code = angle_byte(facing.GetPitch());
+        if (code > 60 && code < 196) return -1;
+        if (code >= 196) code -= 135;
+        return code > 0 && code <= corpse_anchor_limit ? static_cast<int>(code - 1) : -1;
+    }
+
     unsigned marker_number(U::AActor* marker)
     {
+        const auto facing = marker->K2_GetActorRotation();
+        if (corpse_pitch_index(facing) >= 0)
+            return angle_byte(facing.GetYaw()) | (angle_byte(facing.GetRoll()) << 8);
         const auto offset = marker->K2_GetActorLocation().Z() - identity_height;
         if (!std::isfinite(offset)) return 0;
         const auto rounded = std::round(offset);
@@ -1025,7 +1050,8 @@ namespace
             if (binding == identities.actors.end() || binding_live(binding->second, world)) return false;
             forget_identity(previous->second, true);
         }
-        if (identities.actors.size() >= identity_capacity ||
+        if (identities.actors.size() >= identity_capacity) return false;
+        if (corpse_pitch_index(marker->K2_GetActorRotation()) < 0 &&
             !silverfish::native_guest_item::bind_stock_npc_contact_reference(marker)) return false;
         identities.actors.emplace(npc, IdentityBinding{npc, marker, number});
         identities.numbers.emplace(number, npc);
@@ -1074,7 +1100,8 @@ namespace
 
     bool publish_identity(U::AActor* npc, U::UWorld* world)
     {
-        if (!exact_runtime_npc(npc, world, Seat::Host) || !bool_field(npc, STR("Alive"), true)) return true;
+        if (!exact_runtime_npc(npc, world, Seat::Host) ||
+            (!bool_field(npc, STR("Alive"), true) && !silverfish::native_stock_prop_motion::corpse_mesh(npc, world))) return true;
         if (const auto found = identities.actors.find(npc); found != identities.actors.end())
         {
             if (binding_live(found->second, world)) return true;
@@ -1099,8 +1126,8 @@ namespace
         const auto number = marker_number(marker);
         if (!number && !silverfish::campaign_npc::is_spawned_stock_npc(npc)) return true;
         if (byte_field(marker, STR("Role")) != 1 || !number || !exact_runtime_npc(npc, world, Seat::Client)) return false;
-        // The actor's initial state can trail the marker's owner reference.
-        if (!bool_field(npc, STR("Alive"), true)) return false;
+        // The marker may arrive before the replicated actor enters its local ragdoll.
+        if (!bool_field(npc, STR("Alive"), true) && corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
         return bind_identity(npc, marker, number, world);
     }
 
@@ -1125,6 +1152,58 @@ namespace
     {
         if (identity_marker(marker) && in_level(marker, world) && byte_field(marker, STR("Role")) == 3)
             marker->K2_DestroyActor();
+    }
+
+    void sample_corpse_markers(const Network& active, Clock::time_point now)
+    {
+        namespace corpses = silverfish::native_stock_prop_motion;
+        if (identities.actors.empty() || now < identities.next_corpse_sample) return;
+        identities.next_corpse_sample = now + std::chrono::milliseconds{50};
+        const auto size = identities.actors.size();
+        const auto first = identities.corpse_cursor % size;
+        const auto count = std::min<std::size_t>(size, 48);
+        const auto deadline = Clock::now() + std::chrono::microseconds{500};
+        auto item = std::next(identities.actors.begin(), first);
+        std::size_t visited{};
+        for (; visited < count && (visited == 0 || Clock::now() < deadline); ++visited)
+        {
+            if (item == identities.actors.end()) item = identities.actors.begin();
+            auto& binding = (item++)->second;
+            if (!binding_live(binding, active.world)) continue;
+            auto* marker = static_cast<U::AActor*>(binding.marker.Get());
+            auto* actor = binding.npc.Get();
+            if (active.seat == Seat::Host)
+            {
+                auto* mesh = corpses::corpse_mesh(actor, active.world);
+                const auto anchor = mesh ? corpses::corpse_anchor(mesh, binding.corpse_bone, binding.corpse_bone_scan)
+                                         : std::nullopt;
+                if (!anchor) continue;
+                auto point = marker->K2_GetActorLocation();
+                const auto& [x, y, z] = anchor->position;
+                if (binding.corpse_bone == anchor->bone &&
+                    std::hypot(x - point.X(), y - point.Y(), z - point.Z()) <= 3.) continue;
+                auto* frequency = field<U::FFloatProperty>(marker, STR("NetUpdateFrequency"));
+                if (!frequency) continue;
+                frequency->SetPropertyValueInContainer(marker, 20.f);
+                const auto code = anchor->bone + 1;
+                const U::FRotator facing{(code <= 60 ? code : code - 121) * corpse_byte_angle,
+                    (binding.number & 255u) * corpse_byte_angle, (binding.number >> 8) * corpse_byte_angle};
+                if (!silverfish::native_actor_pose::set_location_rotation(marker, anchor->position,
+                        {facing.GetPitch(), facing.GetYaw(), facing.GetRoll()})) continue;
+                binding.corpse_bone = anchor->bone;
+                silverfish::weather_reflection::invoke_empty(marker, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            }
+            else
+            {
+                const auto facing = marker->K2_GetActorRotation();
+                const auto bone = corpse_pitch_index(facing);
+                if (bone < 0 || marker_number(marker) != binding.number) continue;
+                auto point = marker->K2_GetActorLocation();
+                (void)corpses::present_corpse_anchor(actor, active.world, identities.viewer.Get(),
+                    {bone, {point.X(), point.Y(), point.Z()}});
+            }
+        }
+        identities.corpse_cursor = (first + visited) % size;
     }
 
     void work_identities(const Network& active)
@@ -1169,6 +1248,7 @@ namespace
             identities.pending.push_back(entry);
         }
         census_identities(active.world);
+        sample_corpse_markers(active, start);
     }
 
     void install_resident_identity_hooks()
@@ -3125,6 +3205,7 @@ namespace silverfish::campaign_npc
             identities.driver.Get() == snapshot.driver && identities.connection.Get() == snapshot.server_connection &&
             identity_current(snapshot.world))
         {
+            identities.viewer = snapshot.pawns.front().actor;
             work_identities({snapshot.world, snapshot.driver, nullptr, expected});
             return;
         }
@@ -3148,6 +3229,7 @@ namespace silverfish::campaign_npc
         identities.world = active.world;
         identities.driver = active.driver;
         identities.connection = server;
+        identities.viewer = snapshot.pawns.front().actor;
         identities.seat = expected;
         identities.visit = visit;
         work_identities(active);
@@ -3176,7 +3258,8 @@ namespace silverfish::campaign_npc
         if (!U::IsInGameThreadRaw() || !identity_current(world)) return {};
         const auto binding = identities.actors.find(npc);
         if (binding == identities.actors.end() || !binding_live(binding->second, world) ||
-            !bool_field(npc, STR("Alive"), true)) return {};
+            !bool_field(npc, STR("Alive"), true) ||
+            corpse_pitch_index(static_cast<U::AActor*>(binding->second.marker.Get())->K2_GetActorRotation()) >= 0) return {};
         return std::format("{}{:04X}", identity_prefix, binding->second.number);
     }
 
@@ -3194,8 +3277,26 @@ namespace silverfish::campaign_npc
         if (owner == identities.numbers.end()) return nullptr;
         const auto binding = identities.actors.find(owner->second);
         if (binding == identities.actors.end() || !binding_live(binding->second, world) ||
-            !bool_field(owner->second, STR("Alive"), true)) return nullptr;
+            !bool_field(owner->second, STR("Alive"), true) ||
+            corpse_pitch_index(static_cast<U::AActor*>(binding->second.marker.Get())->K2_GetActorRotation()) >= 0)
+            return nullptr;
         return static_cast<U::AActor*>(owner->second);
+    }
+
+    unsigned resident_corpse_number(U::UWorld* world, U::UObject* npc)
+    {
+        if (!U::IsInGameThreadRaw() || !identity_current(world) ||
+            !silverfish::native_stock_prop_motion::corpse_mesh(npc, world)) return 0;
+        const auto found = identities.actors.find(npc);
+        return found != identities.actors.end() && binding_live(found->second, world) ? found->second.number : 0;
+    }
+
+    U::AActor* resolve_resident_corpse(U::UWorld* world, unsigned number)
+    {
+        if (!U::IsInGameThreadRaw() || !identity_current(world) || !number) return nullptr;
+        const auto found = identities.numbers.find(number);
+        auto* actor = found == identities.numbers.end() ? nullptr : found->second;
+        return actor && resident_corpse_number(world, actor) == number ? static_cast<U::AActor*>(actor) : nullptr;
     }
 
     void install_hooks()

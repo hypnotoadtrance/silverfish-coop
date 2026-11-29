@@ -11,7 +11,7 @@ namespace RC::LuaMadeSimple
     class Lua;
 }
 
-namespace RC::Unreal { class UObject; }
+namespace RC::Unreal { class UObject; class UWorld; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_transport
@@ -27,6 +27,51 @@ namespace silverfish::native_transport
         RC::Unreal::UObject* save, RC::Unreal::UObject* inventory_screen);
     void consume_resident_personal_use(std::uint64_t sequence);
     void retire_resident_personal_use();
+
+    struct ResidentInventoryDrop
+    {
+        std::uint64_t sequence;
+        std::string_view body;
+    };
+
+    // Both seats capture the stock debit and real actor birth on the game thread.
+    // The record stays queued until accepted by the local bridge.
+    std::optional<ResidentInventoryDrop> observe_resident_inventory_drop(const session_observation::Snapshot& snapshot,
+        RC::Unreal::UObject* save, std::string_view host_scope = {});
+    void consume_resident_inventory_drop(std::uint64_t sequence);
+    void retire_resident_inventory_drops();
+    RC::Unreal::UObject* find_resident_dropped_actor(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        std::string_view full_name);
+    // Reenable stock interaction only for a final refusal from the current worker.
+    bool release_resident_dropped_actor(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        std::string_view full_name);
+    bool resident_drop_waiting_for_adoption(RC::Unreal::UObject* actor);
+
+    struct ResidentTransportIntent
+    {
+        std::uint64_t sequence;
+        std::string_view kind;
+        std::string guid;
+        std::string_view entry;
+    };
+
+    struct TransportResult
+    {
+        bool accepted{};
+        std::string_view status;
+        std::int32_t quantity{};
+        std::string_view payload;
+    };
+
+    // The bridge supplies the admitted stock seat. Only the host can commit or emit a trip.
+    bool configure_resident_transport(const session_observation::Snapshot&, RC::Unreal::UObject* save,
+        std::string_view host_scope = {});
+    std::optional<ResidentTransportIntent> peek_resident_transport();
+    bool consume_resident_transport(std::uint64_t sequence);
+    void retire_resident_transport();
+    TransportResult operate_resident_transport(const session_observation::Snapshot&, RC::Unreal::UObject* save,
+        std::string_view host_scope, std::string_view kind, std::string_view operation, std::string_view guid,
+        std::int32_t quantity = 0, std::string_view payload = {});
 
     struct ResidentShopMove
     {

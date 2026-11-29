@@ -3,7 +3,10 @@
 #include "guest_drop_items.hpp"
 #include "guest_drop_maps.hpp"
 #include "guest_join.hpp"
+#include "host_resume.hpp"
 #include "interaction_input.hpp"
+#include "transport_items.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -75,7 +78,7 @@ namespace
     {
         U::FWeakObjectPtr object, box, display_type, item_base;
         U::FWeakObjectPtr interaction, begin, converter, add_inventory;
-        bool begin_veto{};
+        bool begin_veto{}, stock_original{};
     };
 
     struct ResidentVisit
@@ -103,10 +106,13 @@ namespace
         int stack_count{};
         Clock::time_point expiry{};
         std::int64_t intent{}, last_press{};
+        std::uint64_t last_stock_press{};
         Clock::time_point intent_expiry{}, preview_until{};
         std::int64_t preview_press{};
-        bool visible{}, claimable{true}, simulating{}, preview_fall{};
+        bool visible{}, claimable{true}, simulating{}, preview_fall{}, follows_motion{};
         std::optional<Motion> motion;
+        std::optional<std::array<double, 9>> observed_pose;
+        Clock::time_point observed_change{};
     };
 
     struct Projection
@@ -217,6 +223,16 @@ namespace
             object(world, STR("NetDriver")) == driver && object(driver, STR("World")) == world;
     }
 
+    bool resident_visit_current(U::UWorld* world, U::UObject* save, bool host, std::string_view session,
+                                std::string_view visit, std::string_view map, std::string_view scope)
+    {
+        if (object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != save) return false;
+        if (host)
+            return silverfish::native_host_resume::ordinary_active() &&
+                silverfish::native_save_scope::selected_id() == scope;
+        return guest::ordinary_visit_matches(world, session, visit, map, scope);
+    }
+
     bool scope_current(const Lease& lease)
     {
         auto* pawn = lease.pawn.Get();
@@ -225,13 +241,21 @@ namespace
         const auto& visit = *lease.resident;
         auto* save = visit.save.Get();
         return live(save) && object(pawn, STR("Save")) == save &&
-            guest::ordinary_visit_matches(static_cast<U::UWorld*>(lease.world.Get()), visit.session, visit.visit,
-                visit.map, visit.scope);
+            resident_visit_current(static_cast<U::UWorld*>(lease.world.Get()), save, lease.host, visit.session,
+                                   visit.visit, visit.map, visit.scope);
     }
 
-    void clear(Projection& entry)
+    void restore_pickup_preview(Projection& entry);
+
+    void clear(Projection& entry, bool retire_original = false)
     {
         auto& [projection, lease] = entry;
+        if (projection.stock_original && !retire_original)
+        {
+            restore_pickup_preview(entry);
+            entry = {};
+            return;
+        }
         lease = {};
         auto* actor = static_cast<U::AActor*>(projection.object.Get());
         if (mutable_actor(actor))
@@ -265,10 +289,21 @@ namespace
         if (mutable_actor(actor)) actor->SetActorHiddenInGame(false);
     }
 
+    void preview_pickup(Projection& entry, std::int64_t press)
+    {
+        auto& lease = entry.lease;
+        auto* actor = static_cast<U::AActor*>(entry.actor.object.Get());
+        if (!lease.claimable || lease.simulating || lease.preview_press || !mutable_actor(actor) ||
+            !boolean(actor, STR("bHidden"), false)) return;
+        actor->SetActorHiddenInGame(true);
+        lease.preview_press = press;
+        lease.preview_until = Clock::now() + std::chrono::milliseconds(1500);
+    }
+
     void conceal(Projection& entry)
     {
         auto& [projection, lease] = entry;
-        if (!lease.visible) return;
+        if (!lease.visible || projection.stock_original) return;
         if (lease.simulating)
         {
             clear(entry);
@@ -429,6 +464,15 @@ namespace
         return true;
     }
 
+    bool managed_item(const Projection& entry, U::UObject* actor)
+    {
+        if (!entry.actor.stock_original) return inert(actor);
+        auto* owner = entry.lease.pawn.Get();
+        return mutable_actor(actor) && live(owner) && object(actor, STR("Owner")) == owner &&
+            object(actor, STR("Box")) == entry.actor.box.Get() && !actor->HasAnyFlags(U::RF_WasLoaded) &&
+            boolean(actor, STR("bReplicates"), false);
+    }
+
     void intercept(Projection& entry, Iteration& call, U::UObject* receiver, U::UFunction* function, const void* args, U::FFrame* frame)
     {
         auto& [projection, lease] = entry;
@@ -445,7 +489,7 @@ namespace
                 auto* caller = frame ? frame->PreviousFrame() : nullptr;
                 if (!caller || caller->Node() != find<U::UFunction>(floor_query_path) ||
                     object(caller->Object(), STR("PlayerFP")) != lease.pawn.Get() ||
-                    !lease.claimable || !lease.visible || !scope_current(lease) || !inert(actor))
+                    !lease.claimable || !lease.visible || !scope_current(lease) || !managed_item(entry, actor))
                     call.PreventOriginalFunctionCall();
             }
             else if (function == projection.add_inventory.Get() &&
@@ -458,10 +502,12 @@ namespace
         auto* item_base = U::Cast<U::UClass>(projection.item_base.Get());
         if (!owner || !item_base || !owner->IsChildOf(item_base) ||
             !actor->GetClassPrivate()->IsChildOf(owner) || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
+        if (projection.stock_original && function != projection.interaction.Get()) return;
         call.PreventOriginalFunctionCall();
         if (!call.OriginalFunctionCallPrevented()) return;
         if (function == projection.begin.Get()) projection.begin_veto = true;
-        if (function != projection.interaction.Get() || !lease.claimable || !lease.visible ||
+        // A resident F press is already recorded on the input lease and read separately.
+        if (lease.resident || function != projection.interaction.Get() || !lease.claimable || !lease.visible ||
             !scope_current(lease) || !inert(actor)) return;
         auto* pawn = read(field<U::FObjectProperty>(function, STR("Player")), args);
         auto* box = read(field<U::FObjectProperty>(function, STR("HitComponent")), args);
@@ -908,7 +954,8 @@ namespace
             if (lease.source != next.source || lease.rotation != next.rotation || lease.visual_z != next.visual_z ||
                 (next.claimable && !lease.claimable))
             {
-                if (!next.claimable && !lease.claimable && lease.visible)
+                if (((next.follows_motion && lease.follows_motion) || (!next.claimable && !lease.claimable)) &&
+                    lease.visible)
                 {
                     auto point = existing->K2_GetActorLocation();
                     auto facing = existing->K2_GetActorRotation();
@@ -928,6 +975,7 @@ namespace
             lease.expiry = next.expiry;
             lease.stack_count = next.stack_count;
             lease.resident = std::move(next.resident);
+            lease.follows_motion = next.follows_motion;
             const bool changed_mode = lease.claimable != next.claimable;
             lease.claimable = next.claimable;
             if (changed_mode)
@@ -1138,18 +1186,10 @@ namespace
         for (auto& entry : std::span{projections}.first(active_projection_slots))
         {
             auto& lease = entry.lease;
-            auto* actor = static_cast<U::AActor*>(entry.actor.object.Get());
-            if (!lease.intent || Clock::now() >= lease.intent_expiry ||
-                !lease.visible || pawn != lease.pawn.Get() || !scope_current(lease) || !mutable_actor(actor)) continue;
+            if (!lease.intent || Clock::now() >= lease.intent_expiry || !lease.visible || pawn != lease.pawn.Get() ||
+                !scope_current(lease) || !mutable_actor(entry.actor.object.Get())) continue;
             const auto press = std::exchange(lease.intent, 0);
-            if (&entry != &projections.front() && lease.claimable && !lease.simulating &&
-                !lease.preview_press && boolean(actor, STR("bHidden"), false))
-            {
-                // Keep the claim lease and query collision live while the world item is hidden locally.
-                actor->SetActorHiddenInGame(true);
-                lease.preview_press = press;
-                lease.preview_until = Clock::now() + std::chrono::milliseconds(1500);
-            }
+            if (&entry != &projections.front()) preview_pickup(entry, press);
             lua.set_string(lease.epoch);
             lua.set_string(lease.id);
             lua.set_integer(press);
@@ -1274,17 +1314,78 @@ namespace
     bool resident_seat_current(const projection::ResidentSeat& seat)
     {
         return ready() && live(seat.world) && live(seat.save) && mutable_actor(seat.pawn) &&
-            byte(seat.pawn, STR("Role"), 2) && object(seat.pawn, STR("Save")) == seat.save &&
-            object(object(seat.world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) == seat.save &&
-            guest::ordinary_visit_matches(seat.world, seat.session, seat.visit, seat.map, seat.scope);
+            byte(seat.pawn, STR("Role"), seat.host ? 3 : 2) && object(seat.pawn, STR("Save")) == seat.save &&
+            static_cast<U::AActor*>(seat.pawn)->GetWorld() == seat.world &&
+            resident_visit_current(seat.world, seat.save, seat.host, seat.session, seat.visit, seat.map, seat.scope);
     }
 
     bool resident_scope_matches(const Lease& lease, const projection::ResidentSeat& seat)
     {
         const auto& visit = lease.resident;
-        return visit && lease.world.Get() == seat.world && lease.pawn.Get() == seat.pawn &&
+        return visit && lease.host == seat.host && lease.world.Get() == seat.world && lease.pawn.Get() == seat.pawn &&
             visit->save.Get() == seat.save && visit->session == seat.session && visit->visit == seat.visit &&
             visit->map == seat.map && visit->scope == seat.scope;
+    }
+
+    bool rigid_awake(U::UObject* component)
+    {
+        using silverfish::weather_reflection::Call;
+        Call call{component, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"), 1, 1};
+        auto* result = call.param<U::FBoolProperty>(STR("ReturnValue"), 0, 1, true);
+        if (!result) return false;
+        call.invoke(component);
+        return result->GetPropertyValueInContainer(call.data.data());
+    }
+
+    bool pose_moved(const std::array<double, 9>& previous, const std::array<double, 9>& current)
+    {
+        for (std::size_t axis = 0; axis < 3; ++axis)
+        {
+            if (std::abs(previous[axis] - current[axis]) > 0.1 ||
+                std::abs(std::remainder(previous[axis + 3] - current[axis + 3], 360.0)) > 0.1 ||
+                std::abs(previous[axis + 6] - current[axis + 6]) > 0.001) return true;
+        }
+        return false;
+    }
+
+    const char* upsert_original(Projection& entry, Lease next, U::AActor* actor, U::UClass* type)
+    {
+        auto* box = object(actor, STR("Box"));
+        auto* box_type = find<U::UClass>(STR("/Script/Engine.BoxComponent"));
+        auto* claimed = projection_for(actor);
+        if (!mutable_actor(actor) || !owned_component(actor, box, box_type) ||
+            actor->GetClassPrivate() != type || actor->HasAnyFlags(U::RF_WasLoaded) ||
+            object(actor, STR("Owner")) != next.pawn.Get() || !boolean(actor, STR("bReplicates"), false) ||
+            !silverfish::native_guest_drop_maps::persistent_actor(actor, static_cast<U::UWorld*>(next.world.Get())) ||
+            (claimed && claimed != &entry)) return "stock_drop_projection_original_unqualified";
+
+        if (entry.actor.stock_original && (entry.actor.object.Get() != actor || entry.actor.box.Get() != box))
+            return "stock_drop_projection_original_changed";
+        if (entry.actor.stock_original)
+        {
+            auto& lease = entry.lease;
+            lease.expiry = next.expiry;
+            lease.source = next.source;
+            lease.visual_z = next.visual_z;
+            lease.stack_count = next.stack_count;
+            lease.claimable = next.claimable;
+            return nullptr;
+        }
+
+        Projection attached;
+        attached.lease = std::move(next);
+        if (!stock_schema(attached, type, find<U::UClass>(item_path)))
+            return "stock_drop_projection_original_schema_unavailable";
+        clear(entry);
+        if (mutable_actor(entry.actor.object.Get())) return "stock_drop_projection_retirement_pending";
+        attached.actor.object = actor;
+        attached.actor.box = box;
+        attached.actor.stock_original = true;
+        attached.lease.visible = true;
+        entry = std::move(attached);
+        active_projection_slots = std::max(active_projection_slots,
+            static_cast<std::size_t>(&entry - projections.data()) + 1);
+        return nullptr;
     }
 }
 
@@ -1295,13 +1396,43 @@ bool silverfish::native_actor_pose::set_location_rotation(U::AActor* actor, cons
 
 namespace silverfish::native_guest_drop_projection
 {
+    std::vector<ResidentOwnedMotion> resident_owned_motion(const ResidentSeat& seat)
+    {
+        if (!resident_seat_current(seat)) return {};
+        const auto now = Clock::now();
+        std::vector<ResidentOwnedMotion> rows;
+        for (auto& entry : std::span{projections}.first(active_projection_slots))
+        {
+            auto& lease = entry.lease;
+            auto* actor = static_cast<U::AActor*>(entry.actor.object.Get());
+            if (!entry.actor.stock_original || !resident_scope_matches(lease, seat) ||
+                !scope_current(lease) || !managed_item(entry, actor)) continue;
+            auto location = actor->K2_GetActorLocation();
+            const auto rotation = actor->K2_GetActorRotation();
+            auto scale = actor->GetActorScale3D();
+            const std::array<double, 9> pose{location.GetX(), location.GetY(), location.GetZ(),
+                rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll(), scale.GetX(), scale.GetY(), scale.GetZ()};
+            if (!std::ranges::all_of(pose, coordinate)) continue;
+            if (!lease.observed_pose || pose_moved(*lease.observed_pose, pose))
+            {
+                lease.observed_pose = pose;
+                lease.observed_change = now;
+            }
+            const bool awake = now - lease.observed_change < std::chrono::milliseconds(180) ||
+                rigid_awake(entry.actor.box.Get());
+            rows.push_back({lease.id, pose, awake});
+        }
+        return rows;
+    }
+
     ResidentFrame apply_resident_frame(const ResidentSeat& seat, std::string_view epoch,
                                        std::span<const ResidentItem> items)
     {
         constexpr auto bad_scope = "stock_drop_projection_scope_unqualified";
         auto slots = std::span{projections}.subspan(1);
         if (items.size() > slots.size() || !id_valid(epoch) || !resident_seat_current(seat) ||
-            !silverfish::native_guest_drop_maps::stock_map(seat.world, true)) return {bad_scope};
+            !silverfish::native_guest_drop_maps::stock_map(seat.world, true) ||
+            (seat.host && silverfish::session_observation::world_package(seat.world) != seat.map)) return {bad_scope};
         for (std::size_t index = 0; index < items.size(); ++index)
         {
             const auto& item = items[index];
@@ -1309,7 +1440,10 @@ namespace silverfish::native_guest_drop_projection
                 !std::ranges::all_of(item.position, coordinate) ||
                 !std::ranges::all_of(item.rotation, [](double angle) { return std::abs(angle) <= 360; }) ||
                 !std::ranges::all_of(item.scale, [](double scale) { return scale != 0 && std::abs(scale) <= 100; }) ||
-                std::ranges::find(items.first(index), item.id, &ResidentItem::id) != items.first(index).end())
+                item.local_actor.size() > 768 ||
+                std::ranges::find(items.first(index), item.id, &ResidentItem::id) != items.first(index).end() ||
+                (!item.local_actor.empty() && std::ranges::find(
+                    items.first(index), item.local_actor, &ResidentItem::local_actor) != items.first(index).end()))
                 return {"stock_drop_projection_transform_unqualified"};
         }
 
@@ -1318,6 +1452,7 @@ namespace silverfish::native_guest_drop_projection
         baseline.world = seat.world;
         baseline.driver = object(seat.world, STR("NetDriver"));
         baseline.connection = object(baseline.driver.Get(), STR("ServerConnection"));
+        baseline.host = seat.host;
         if (!same_scene(baseline)) return {bad_scope};
         baseline.epoch = epoch;
         baseline.expiry = Clock::now() + heartbeat;
@@ -1327,8 +1462,10 @@ namespace silverfish::native_guest_drop_projection
         for (auto& entry : slots)
         {
             const auto& lease = entry.lease;
-            if (lease.resident && (!resident_scope_matches(lease, seat) || lease.epoch != epoch ||
-                std::ranges::find(items, lease.id, &ResidentItem::id) == items.end())) clear(entry);
+            if (!lease.resident) continue;
+            const bool same_frame = resident_scope_matches(lease, seat) && lease.epoch == epoch;
+            if (!same_frame) clear(entry);
+            else if (std::ranges::find(items, lease.id, &ResidentItem::id) == items.end()) clear(entry, true);
         }
 
         ResidentFrame frame;
@@ -1361,7 +1498,17 @@ namespace silverfish::native_guest_drop_projection
             next.scale = item.scale;
             next.visual_z = item.position[2];
             next.stack_count = item.count;
-            if (const auto* failure = upsert(*slot, std::move(next))) result.error = failure;
+            next.follows_motion = item.moving;
+            const char* failure{};
+            if (item.local_actor.empty())
+                failure = slot->actor.stock_original ? "stock_drop_projection_original_missing"
+                                                     : upsert(*slot, std::move(next));
+            else
+            {
+                auto* actor = native_transport::find_resident_dropped_actor(seat.world, seat.pawn, item.local_actor);
+                failure = upsert_original(*slot, std::move(next), static_cast<U::AActor*>(actor), type);
+            }
+            if (failure) result.error = failure;
             else
             {
                 result.actor = RC::to_utf8_string(slot->actor.object.Get()->GetFullName());
@@ -1377,15 +1524,49 @@ namespace silverfish::native_guest_drop_projection
         auto* actor = press.component->GetOuterPrivate();
         auto* entry = projection_for(actor);
         if (!entry || !resident_scope_matches(entry->lease, seat) || !entry->lease.claimable || !entry->lease.visible ||
-            entry->lease.simulating || !scope_current(entry->lease) || !inert(actor) ||
+            entry->lease.simulating || !scope_current(entry->lease) || !managed_item(*entry, actor) ||
             entry->actor.box.Get() != press.component || object(actor, STR("Box")) != press.component ||
-            !near_source(entry->lease, seat.pawn) ||
-            !input::guest_interaction_in_reach(seat.pawn, actor, press.component)) return {};
+            !input::resident_interaction_in_reach(seat.pawn, actor, press.component)) return {};
         const auto current = input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
             current->pawn != seat.pawn) return {};
-        entry->lease.last_press = static_cast<std::int64_t>(press.sequence);
-        return ResidentPickup{entry->lease.epoch, entry->lease.id, press.sequence};
+        auto& lease = entry->lease;
+        if (lease.last_stock_press != press.sequence)
+        {
+            if (sequence >= maximum_sequence) return {};
+            lease.last_stock_press = press.sequence;
+            lease.last_press = ++sequence;
+            preview_pickup(*entry, lease.last_press);
+        }
+        return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.last_press)};
+    }
+
+    std::optional<ResidentPickup> resident_nearby_pickup(const ResidentSeat& seat)
+    {
+        if (!resident_seat_current(seat)) return {};
+        for (const auto& entry : std::span{projections}.first(active_projection_slots))
+        {
+            const auto& lease = entry.lease;
+            if (lease.intent && Clock::now() < lease.intent_expiry && lease.claimable && lease.visible &&
+                resident_scope_matches(lease, seat) && scope_current(lease) &&
+                managed_item(entry, entry.actor.object.Get()))
+                return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.intent)};
+        }
+        return {};
+    }
+
+    bool consume_resident_nearby_pickup(const ResidentSeat& seat, std::uint64_t requested)
+    {
+        if (!resident_seat_current(seat) || !requested) return false;
+        for (auto& entry : std::span{projections}.first(active_projection_slots))
+        {
+            auto& lease = entry.lease;
+            if (static_cast<std::uint64_t>(lease.intent) != requested || !resident_scope_matches(lease, seat)) continue;
+            preview_pickup(entry, lease.intent);
+            lease.intent = 0;
+            return true;
+        }
+        return false;
     }
 
     bool retire_resident_item(const ResidentSeat& seat, std::string_view epoch, std::string_view id)
@@ -1395,7 +1576,7 @@ namespace silverfish::native_guest_drop_projection
         {
             if (!resident_scope_matches(entry.lease, seat) || entry.lease.id != id) continue;
             if (entry.lease.epoch != epoch) return false;
-            clear(entry);
+            clear(entry, true);
             return !mutable_actor(entry.actor.object.Get());
         }
         return true;
@@ -1416,20 +1597,23 @@ namespace silverfish::native_guest_drop_projection
     std::vector<U::UObject*> visible_nearby_actors(U::UObject* pawn, std::span<U::UObject* const> shown)
     {
         if (!ready() || !live(pawn) || !active_projection_slots ||
-            input::current_local_pawn(reinterpret_cast<std::uintptr_t>(pawn)) != pawn) return {};
+            (input::current_local_pawn(reinterpret_cast<std::uintptr_t>(pawn)) != pawn &&
+             !input::resident_loose_pickup_active(pawn))) return {};
         auto* camera = object(pawn, STR("Camera"));
         if (!live(camera) || camera->GetOuterPrivate() != pawn) return {};
         const auto eye = scene_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!eye) return {};
         std::vector<U::UObject*> visible;
-        for (const auto& [projection, lease] : std::span{projections}.first(active_projection_slots))
+        for (const auto& entry : std::span{projections}.first(active_projection_slots))
         {
+            const auto& [projection, lease] = entry;
             auto* actor = projection.object.Get();
             auto* box = projection.box.Get();
             if (!lease.claimable || !lease.visible || lease.pawn.Get() != pawn ||
                 std::ranges::find(shown, actor) != shown.end() ||
-                !scope_current(lease) || !live(actor) || !inert(actor) ||
-                !near_source(lease, pawn) || !input::local_interaction_in_reach(pawn, actor, box)) continue;
+                !scope_current(lease) || !live(actor) || !managed_item(entry, actor) || lease.preview_press ||
+                !(lease.resident ? input::resident_interaction_in_reach(pawn, actor, box) :
+                    (near_source(lease, pawn) && input::local_interaction_in_reach(pawn, actor, box)))) continue;
             if (floor_box_visible(pawn, actor, box, *eye)) visible.push_back(actor);
         }
         return visible;
@@ -1439,7 +1623,7 @@ namespace silverfish::native_guest_drop_projection
     {
         auto* entry = projection_for(actor);
         if (!entry || !entry->lease.claimable || !entry->lease.stack_count || !entry->lease.visible ||
-            entry->lease.pawn.Get() != pawn || !scope_current(entry->lease) || !inert(actor)) return {};
+            entry->lease.pawn.Get() != pawn || !scope_current(entry->lease) || !managed_item(*entry, actor)) return {};
         auto* defaults = actor->GetClassPrivate()->GetClassDefaultObject().Get();
         return boolean(defaults, STR("Stacks"), true) ? std::optional{entry->lease.stack_count} : std::nullopt;
     }
@@ -1451,8 +1635,9 @@ namespace silverfish::native_guest_drop_projection
         auto& [projection, lease] = *entry;
         auto* box = projection.box.Get();
         if (!pawn || pawn != lease.pawn.Get() || !lease.claimable || !lease.visible || !scope_current(lease) ||
-            !inert(actor) || !near_source(lease, pawn) || sequence >= maximum_sequence ||
-            !input::local_interaction_in_reach(pawn, actor, box)) return false;
+            !managed_item(*entry, actor) || sequence >= maximum_sequence || lease.preview_press ||
+            !(lease.resident ? input::resident_interaction_in_reach(pawn, actor, box) :
+                (near_source(lease, pawn) && input::local_interaction_in_reach(pawn, actor, box)))) return false;
         enqueue_pickup(lease);
         return true;
     }

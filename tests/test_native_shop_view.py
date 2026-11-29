@@ -228,6 +228,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         report["state"] = "purchased"
         with self.assertRaisesRegex(RuntimeError, "exact qualified stock offer"):
             matching_report(snapshot, SCIENTIST_SHOP, pawn, "purchased", guest=True)
+        self.assertEqual(matching_report(snapshot, SCIENTIST_SHOP, pawn, "purchased", guest=True, resident=True), report)
 
     async def test_reusable_observatory_shelf_requires_fresh_exact_inventory_guid(self):
         area = native_finite_shop.OBSERVATORY

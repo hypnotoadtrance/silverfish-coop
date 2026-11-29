@@ -1,0 +1,147 @@
+import asyncio
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from tools.silverfish import native_guest_drop_record as records, native_inventory_grant, party
+from tools.silverfish import native_resident_inventory_drop as drops, native_world_loot
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
+from tools.silverfish.travel import OBSERVATORY
+
+
+EPOCH = "e" * 32
+SCOPE = "a" * 32
+SESSION = "b" * 32
+OPERATION = "1" * 32
+CLAIM = "2" * 32
+SECOND_CLAIM = "3" * 32
+CHARACTER = "c" * 32
+GUID = "A" * 32
+DESTINATION = "B" * 32
+AMMO = records.ITEM
+LEVEL = f"{OBSERVATORY}.Observitory_P:PersistentLevel"
+HOST = f"Player_FP_C {LEVEL}.Player_FP_C_0"
+GUEST = f"Player_FP_C {LEVEL}.Player_FP_C_1"
+ACTOR = f"Ammo_Pistol_BP_C {LEVEL}.Ammo_Pistol_BP_C_12"
+POSE = {"position": [100, 20, 50], "rotation": [0, 30, 0], "scale": [1, 1, 1]}
+TYPED = "(StockAmmo=9)"
+COLUMNS = [ACTOR, GUID, AMMO, "9", "9", "100", "20", "50", "0", "30", "0", "1", "1", "1", TYPED]
+
+
+class DropProtocolTests(unittest.TestCase):
+    def test_exact_stock_body_and_bounded_motion(self):
+        line = b"\t".join(value.encode() for value in [
+            drops.INPUT[:-1].decode(), SESSION, EPOCH, SCOPE, OBSERVATORY, GUEST, "12", *COLUMNS,
+        ])
+        visit, scope, pawn, sequence, report = drops.parse_input(line, OBSERVATORY)
+        self.assertEqual((visit, scope, pawn, sequence), ((SESSION, EPOCH, OBSERVATORY, GUEST), SCOPE, GUEST, 12))
+        self.assertEqual(report, drops.encode_report(EPOCH, COLUMNS, OBSERVATORY))
+        self.assertIsNone(drops.parse_input(line.replace(ACTOR.encode(), b"a fake drop"), OBSERVATORY))
+        data = drops.pack_pose(EPOCH, OPERATION, 17, False, POSE)
+        self.assertEqual(drops.decode_settled_pose(drops.encode_settled_pose(data)),
+                         (EPOCH, OPERATION, 17, False, POSE))
+        with self.assertRaises(ValueError):
+            drops.unpack_pose(data[:-1])
+
+    def test_current_pose_survives_a_delayed_snapshot_and_retires_with_the_drop(self):
+        view = drops.DropMotionView()
+        visit = SESSION, EPOCH, OBSERVATORY, GUEST
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        prior = dict(POSE, position=[100, 20, 115])
+        rows = {OPERATION: {"pose_sequence": 7, "moving": True, "transform": prior}}
+        pose = drops.pack_pose(EPOCH, identity, 8, False, POSE)
+        self.assertEqual(view.apply(rows, visit, [(1., pose)], 1.1)[OPERATION]["transform"], POSE)
+        self.assertEqual(view.apply(rows, visit, [], 1.8)[OPERATION]["transform"], POSE)
+        self.assertEqual(view.apply({}, visit, [], 1.9), {})
+        self.assertEqual(view.latest, {})
+
+    def test_merge_reply_preserves_stock_destination_guid(self):
+        slot = f"SFCoop_{OPERATION}"
+        command = (SCOPE, drops.COMMAND, "claim", CHARACTER, GUEST, OPERATION, slot, GUID, CLAIM)
+        raw = (
+            f"{drops.REPLY}\t1\t{SCOPE}\tclaim\t{OBSERVATORY}\t{OPERATION}\t{slot}\taccepted\tmerged\n"
+            f"{native_inventory_grant.PICKUP_TAG}\t{DESTINATION}\t{TYPED}\n"
+            f"native-loot-stack-merge\t{GUID}\t{DESTINATION}\t9\t8\t17\n"
+        )
+        reply = drops.parse_reply(raw, command)
+        self.assertEqual(reply["merge"]["after"], 17)
+        self.assertEqual(reply[native_inventory_grant.PICKUP]["guid"], DESTINATION)
+        with self.assertRaises(RuntimeError):
+            drops.parse_reply(raw.replace(slot, f"SFCoop_{CLAIM}"), command)
+
+
+class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.scope = drops.HostDrops()
+        self.host = SimpleNamespace(
+            party=party.new_party(), resident_native_host=True, stopping=False, transitioning=False,
+            zone_epoch=EPOCH, control=SimpleNamespace(event=Mock()), last_game={
+                "state": "hosting", "map": OBSERVATORY, "pawns": {"local": {"name": HOST}},
+            }, queue_guest_save=Mock(), native_recipients=lambda: {CHARACTER: {"connected": True, "pawn": GUEST}},
+        )
+        self.bridge = SimpleNamespace(command=AsyncMock(return_value={"map": OBSERVATORY, "status": "adopted"}))
+        self.report = drops.encode_report(EPOCH, COLUMNS, OBSERVATORY)
+
+    async def publish(self, owner="host"):
+        return await self.scope.perform(self.host, self.bridge, owner, drops.REPORT, self.report, OPERATION)
+
+    async def test_single_receipt_and_pending_escrow(self):
+        origin = await self.publish()
+        self.assertEqual(await self.publish(), origin)
+        self.bridge.command.assert_awaited_once()
+        row = self.host.party[records.STATE][OPERATION]
+        self.assertTrue(row["escrow"]["pending"])
+        self.assertEqual(row["quantity"], 9)
+        self.assertEqual(self.scope.view(self.host, "host")[OPERATION]["local_actor"], ACTOR)
+        self.assertNotIn("local_actor", self.scope.view(self.host, CHARACTER)[OPERATION])
+        self.assertTrue(self.host.pending_host_save)
+        self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), 1)
+
+    async def test_exactly_one_claim_while_command_is_in_flight(self):
+        await self.publish()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def claim_command(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return {"map": OBSERVATORY, "status": "merged",
+                    "merge": {"guid": GUID, "inventory_guid": DESTINATION, "amount": 9, "before": 8, "after": 17},
+                    native_inventory_grant.PICKUP: {"guid": DESTINATION, "text": TYPED}}
+
+        self.bridge.command.side_effect = claim_command
+        target = f"{EPOCH}@{OPERATION}"
+        task = asyncio.create_task(self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            with self.assertRaisesRegex(party.RuleError, drops.PENDING):
+                await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, SECOND_CLAIM)
+        finally:
+            release.set()
+        reply = await task
+        self.assertEqual(reply[native_inventory_grant.PICKUP]["guid"], DESTINATION)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, target, CLAIM), reply)
+        with self.assertRaisesRegex(party.RuleError, "native_drop_already_claimed"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, SECOND_CLAIM)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.scope.view(self.host, "host"), {})
+        self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])
+
+    async def test_lost_local_reply_keeps_exact_scope_and_retry(self):
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable("reply lost"), {"map": OBSERVATORY, "status": "adopted"}]
+        with self.assertRaisesRegex(party.RuleError, drops.PENDING):
+            await self.publish()
+        self.assertEqual(self.scope.view(self.host, "host"), {})
+        self.assertEqual(list(self.scope.pending), [OPERATION])
+        await self.scope.reconcile(self.host, self.bridge)
+        self.assertEqual(self.bridge.command.await_args_list[0], self.bridge.command.await_args_list[1])
+        self.assertFalse(self.host.stopping)
+        self.assertEqual(list(self.scope.view(self.host, "host")), [OPERATION])
+
+    async def test_motion_accepts_only_owner_newer_current_visit(self):
+        await self.publish(CHARACTER)
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        self.assertFalse(self.scope.move(self.host, "host", EPOCH, identity, 3, False, POSE))
+        self.assertFalse(self.scope.move(self.host, CHARACTER, SCOPE, identity, 3, False, POSE))
+        self.assertTrue(self.scope.move(self.host, CHARACTER, EPOCH, identity, 3, False, POSE))
+        self.assertFalse(self.scope.move(self.host, CHARACTER, EPOCH, identity, 2, True, POSE))
+        self.assertFalse(self.scope.view(self.host, "host")[OPERATION]["moving"])

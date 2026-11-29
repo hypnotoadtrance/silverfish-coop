@@ -1,0 +1,407 @@
+"""Settle whole stock inventory drops and reclaims in memory."""
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from hashlib import sha256
+import base64
+import json
+import re
+import struct
+
+from . import native_guest_drop_record as record, native_inventory_grant, native_loot, native_world_loot, party
+from .authored_loot import valid_item_transform
+from .local_bridge import LocalCommandNotSubmitted
+
+
+REPORT = "native-resident-inventory-drop"
+CLAIM = "native-resident-inventory-reclaim"
+RELEASE = "native-resident-inventory-drop-release"
+MOTION = "native-resident-inventory-drop-motion"
+COMMAND = "native-resident-drop-escrow"
+CAPABILITY = "native_resident_stock_inventory_drops"
+REPLY = COMMAND + "-reply"
+PENDING = "native_resident_inventory_drop_pending"
+INPUT = b"native-resident-inventory-drop-guest\t"
+HOST_INPUT = b"native-resident-inventory-drop-host\t"
+MOTION_INPUT = b"native-resident-drop-motion-guest\t"
+HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
+POSE_TAG = b"SFD1"
+_POSE = struct.Struct("!16s16sQ?9f")
+MAX_REPORT_BYTES = 16 * 1024
+ACTIONS = (REPORT, CLAIM)
+_INTEGER = re.compile(r"-?(?:0|[1-9][0-9]{0,9})")
+
+
+class DropRefused(party.RuleError):
+    """The stock game returned an exact, terminal refusal."""
+
+
+def encode_report(epoch, columns, area):
+    actor, guid, item, quantity, ammo, *payload = columns
+    if len(payload) != 10 or not _INTEGER.fullmatch(quantity) or not _INTEGER.fullmatch(ammo):
+        raise ValueError("Invalid stock drop capture")
+    pose = list(map(float, payload[:9]))
+    report = {"epoch": epoch, "actor": actor, "guid": guid, "class_path": item, "quantity": int(quantity),
+              "magazine": int(ammo), "transform": {"position": pose[:3], "rotation": pose[3:6], "scale": pose[6:]},
+              "typed": payload[-1]}
+    _validate_report(report, area, epoch)
+    return json.dumps(report, separators=(",", ":"), ensure_ascii=False)
+
+
+def _validate_report(report, area, epoch):
+    if (type(report) is not dict or report.keys() != {
+            "epoch", "actor", "guid", "class_path", "quantity", "magazine", "transform", "typed"}
+            or report["epoch"] != epoch or not record.valid_id(epoch)
+            or not isinstance(report["actor"], str) or "|" in report["actor"]
+            or not record.valid_quantity(report["class_path"], report["quantity"])
+            or not record.actor_matches(area, report["actor"], report["class_path"])
+            or report["class_path"] in native_loot.CASH_RANGES
+            or type(report["magazine"]) is not int or not -1 <= report["magazine"] < 2**31
+            or not valid_item_transform(report["transform"])
+            or not isinstance(report["typed"], str)
+            or native_inventory_grant.parse_item(
+                f'{report["guid"]}@{report["class_path"]}@{report["typed"]}')[3]):
+        raise ValueError("Invalid stock drop outcome")
+    return report
+
+
+def parse_input(raw, area, *, host_epoch=None):
+    try:
+        tokens = raw.decode("utf-8").removesuffix("\n").split("\t")
+        sequence = tokens[4 if host_epoch else 6]
+        if not sequence.isascii() or not sequence.isdecimal() or not 0 < int(sequence) < 2**53:
+            return None
+        if host_epoch:
+            _, scope, owner_map, pawn, _, *columns = tokens
+            visit = None
+        else:
+            _, session, epoch, scope, owner_map, pawn, _, *columns = tokens
+            if not record.valid_id(session) or not record.valid_id(epoch):
+                return None
+            visit = (session, epoch, area, pawn)
+        if owner_map != area or not record.valid_id(scope) or not record.pawn_matches(area, pawn):
+            return None
+        report = encode_report(visit[1] if visit else host_epoch, columns, area)
+        return visit, scope, pawn, int(sequence), report
+    except (UnicodeError, ValueError, IndexError, TypeError):
+        return None
+
+
+def parse_reply(raw, request):
+    rows = [line.split("\t") for line in raw[:-1].split("\n")] if (
+        len(raw) <= native_inventory_grant.MAX_ITEM_BYTES + 1024 and raw.endswith("\n")) else []
+    if not rows or len(rows[0]) != 9 or len(rows) > 3:
+        raise RuntimeError("The stock drop reply was malformed")
+    head = rows[0]
+    if (head[:4] != [REPLY, "1", request[0], request[2]] or head[5:7] != list(request[5:7])
+            or head[7] not in ("accepted", "error")):
+        raise RuntimeError("The stock drop reply did not match the request")
+    status = head[8]
+    if head[7] == "error":
+        if len(rows) != 1 or not status or status.startswith("mutation_unverified_"):
+            raise RuntimeError(status or "The stock drop result was unverified")
+        raise DropRefused(status)
+    result = {"map": head[4], "status": status}
+    if request[2] == "adopt" and status == "adopted" and len(rows) == 1:
+        return result
+    if (request[2] != "claim" or status not in ("claimed", "already_claimed", "merged") or len(rows) < 2
+            or len(rows[1]) != 3 or rows[1][0] != native_inventory_grant.PICKUP_TAG):
+        raise RuntimeError("The stock drop claim did not return its exact typed item")
+    result[native_inventory_grant.PICKUP] = {"guid": rows[1][1], "text": rows[1][2]}
+    if status == "merged" and len(rows) == 3:
+        if rows[2][0] != "native-loot-stack-merge":
+            raise RuntimeError("The stock drop claim did not verify its merge")
+        result["merge"] = native_loot.parse_stack_merge(rows[2][1:])
+    elif len(rows) != 2 or status == "merged":
+        raise RuntimeError("The stock drop claim did not verify its merge")
+    return result
+
+
+def parse_motion(raw, area, *, host_epoch=None):
+    try:
+        tokens = raw.decode("ascii").removesuffix("\n").split("\t")
+        if host_epoch:
+            _, scope, owner_map, pawn, identity, awake, *pose = tokens
+            visit, epoch = None, host_epoch
+        else:
+            _, session, epoch, scope, owner_map, pawn, identity, awake, *pose = tokens
+            if not record.valid_id(session):
+                return None
+            visit = (session, epoch, area, pawn)
+        if len(pose) != 9:
+            return None
+        transform = _transform(list(map(float, pose)))
+        if (owner_map == area and awake in ("0", "1") and record.valid_id(identity)
+                and record.valid_id(epoch) and record.valid_id(scope)
+                and record.pawn_matches(area, pawn) and valid_item_transform(transform)):
+            return visit, scope, pawn, identity, awake == "1", transform
+    except (UnicodeError, ValueError, IndexError, TypeError):
+        pass
+    return None
+
+
+def _transform(values):
+    return {"position": values[:3], "rotation": values[3:6], "scale": values[6:]}
+
+
+def pack_pose(epoch, identity, sequence, awake, transform):
+    fields = ("position", "rotation", "scale")
+    return POSE_TAG + _POSE.pack(bytes.fromhex(epoch), bytes.fromhex(identity), sequence, awake,
+                                 *(axis for group in fields for axis in transform[group]))
+
+
+def unpack_pose(data):
+    if len(data) != len(POSE_TAG) + _POSE.size or not data.startswith(POSE_TAG):
+        raise ValueError("Invalid stock drop motion")
+    epoch, identity, sequence, awake, *axes = _POSE.unpack(data[len(POSE_TAG):])
+    transform = _transform(axes)
+    if not sequence or not valid_item_transform(transform):
+        raise ValueError("Invalid stock drop motion")
+    return epoch.hex(), identity.hex(), sequence, awake, transform
+
+
+def encode_settled_pose(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def decode_settled_pose(value):
+    if not isinstance(value, str) or len(value) > 112:
+        raise ValueError("Invalid stock drop motion")
+    pose = unpack_pose(base64.b64decode(value, validate=True))
+    if pose[3]:
+        raise ValueError("Invalid stock drop settled state")
+    return pose
+
+
+class DropMotionView:
+    def __init__(self):
+        self.visit = None
+        self.latest = {}
+
+    def apply(self, drops, visit, packets, now):
+        if self.visit != visit:
+            self.visit = visit
+            self.latest.clear()
+        active = {native_world_loot.player_drop_identity(key): key for key, row in drops.items()
+                  if not row.get("local_actor")}
+        for identity, sample in tuple(self.latest.items()):
+            key = active.get(identity)
+            if key is None or sample[1] <= drops[key].get("pose_sequence", 0):
+                del self.latest[identity]
+        for received, data in packets:
+            try:
+                epoch, identity, sequence, awake, transform = unpack_pose(data)
+            except ValueError:
+                continue
+            if (epoch == visit[1] and identity in active and 0 <= now - received <= .5
+                    and sequence > self.latest.get(identity, (0, 0))[1]):
+                self.latest[identity] = received, sequence, awake, transform
+        rows = drops.copy()
+        for identity, (_, sequence, moving, transform) in self.latest.items():
+            key = active[identity]
+            row = rows[key]
+            if sequence > row.get("pose_sequence", 0):
+                rows[key] = dict(row, moving=moving, transform=transform)
+        return rows
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str
+    operation: str
+    character: str
+    target: str
+    epoch: str
+    area: str
+    pawn: str
+
+
+class HostDrops:
+    def __init__(self):
+        self.pending: dict[str, Action] = {}
+        self.replays = OrderedDict()
+        self.actors = {}
+        self.motion = {}
+        self.outgoing = {}
+        self.retired_slots = set()
+
+    def move(self, host, character, epoch, identity, sequence, awake, transform):
+        if host.zone_epoch != epoch or host.transitioning or host.last_game.get("state") != "hosting":
+            return False
+        for drop_id, (visit, owner, _) in self.actors.items():
+            if (visit, owner) != (epoch, character) or native_world_loot.player_drop_identity(drop_id) != identity:
+                continue
+            previous = self.motion.get(drop_id)
+            if previous and sequence <= previous[0]:
+                return previous == (sequence, awake, transform)
+            row = host.party.get(record.STATE, {}).get(drop_id)
+            if not row or row["claim_id"] is not None or row["map"] != host.last_game.get("map"):
+                return False
+            self.motion[drop_id] = (sequence, awake, transform)
+            self.outgoing[drop_id] = epoch, pack_pose(epoch, identity, sequence, awake, transform)
+            row["transform"] = transform
+            return True
+        return False
+
+    def take_motion(self, epoch):
+        packets = [packet for visit, packet in self.outgoing.values() if visit == epoch]
+        self.outgoing.clear()
+        return packets
+
+    def view(self, host, character):
+        from .native_guest_drop import visible_drops
+
+        rows = visible_drops(host.party, host.last_game.get("map"))
+        for drop_id, row in rows.items():
+            own = self.actors.get(drop_id)
+            if own and own[0] == host.zone_epoch:
+                if own[1] == character:
+                    row["local_actor"] = own[2]
+                row["pose_sequence"], row["moving"] = self.motion.get(drop_id, (0, True))[:2]
+        return rows
+
+    async def perform(self, host, bridge, character, kind, target, operation):
+        area, epoch = host.last_game.get("map"), host.zone_epoch
+        pawn = native_loot._scope(host, character)
+        if (kind not in ACTIONS or not record.valid_id(operation) or not isinstance(target, str)
+                or not pawn or not host.resident_native_host or host.stopping or host.transitioning
+                or host.last_game.get("state") != "hosting" or host.party["wipe"]):
+            raise party.RuleError("native_drop_scope_unavailable")
+        action = Action(kind, operation, character, target, epoch, area, pawn)
+        if operation in self.pending and self.pending[operation] != action:
+            raise party.RuleError("operation_id_conflict")
+        return await self._apply(host, bridge, action)
+
+    async def _apply(self, host, bridge, action):
+        from . import native_guest_drop
+
+        kind, operation, character, target, epoch, area, pawn = (
+            action.kind, action.operation, action.character, action.target, action.epoch, action.area, action.pawn,
+        )
+        if (epoch, area) != (host.zone_epoch, host.last_game.get("map")):
+            raise party.RuleError("native_drop_scope_changed")
+        action_key = [kind, sha256(target.encode("utf-8")).hexdigest(), None]
+        for receipt in host.party["receipts"].get(character, ()):
+            if receipt["id"] == operation:
+                if receipt["request"] != action_key:
+                    raise party.RuleError("operation_id_conflict")
+                return self.replays.get((epoch, character, operation), receipt["result"])
+
+        drops = host.party.get(record.STATE, {})
+        if kind == REPORT:
+            try:
+                report = _validate_report(json.loads(target), area, epoch) if len(target.encode("utf-8")) <= MAX_REPORT_BYTES else None
+            except (ValueError, RecursionError, TypeError, OverflowError) as error:
+                raise DropRefused("native_drop_invalid_report") from error
+            if report is None:
+                raise DropRefused("native_drop_invalid_report")
+            drop_id, slot = operation, f"SFCoop_{operation}"
+            guid, item = report["guid"], report["class_path"]
+            active = [row for row in drops.values() if row["claim_id"] is None]
+            if (drop_id in drops or any(row["claim_id"] == operation for row in drops.values())
+                    or len(drops) >= record.MAX_DROPS or len(active) >= record.MAX_ACTIVE
+                    or any(row["guid"] == guid for row in active)):
+                raise DropRefused("native_drop_capacity_or_identity")
+            arguments = ("adopt", character, pawn, drop_id, slot, guid,
+                         str(report["quantity"]), str(report["magazine"]), item, report["typed"])
+        else:
+            visit, _, drop_id = target.partition("@")
+            if visit != epoch or not record.valid_id(drop_id):
+                raise DropRefused("native_drop_scope_changed")
+            original = drops.get(drop_id)
+            if not original or original["map"] != area:
+                raise DropRefused("native_drop_unavailable")
+            if original["claim_id"] is not None:
+                raise DropRefused("native_drop_already_claimed")
+            if any(pending.kind == CLAIM and pending.target == target and pending.operation != operation
+                   for pending in self.pending.values()):
+                raise party.RuleError(PENDING)
+            guid, item = original["guid"], original["class_path"]
+            slot = original["escrow"]["slot"]
+            arguments = ("claim", character, pawn, drop_id, slot, guid, operation)
+
+        was_pending = operation in self.pending
+        self.pending[operation] = action
+        try:
+            proof = await bridge.command(COMMAND, *arguments, timeout=2, update_status=False)
+        except DropRefused:
+            self.pending.pop(operation, None)
+            raise
+        except LocalCommandNotSubmitted as error:
+            if not was_pending:
+                self.pending.pop(operation, None)
+            raise party.RuleError(PENDING) from error
+        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+            raise party.RuleError(PENDING) from error
+        if proof.get("map") != area or (host.zone_epoch, host.last_game.get("map")) != (epoch, area):
+            raise party.RuleError(PENDING)
+
+        candidate = native_loot.copy_pending_loot(host.party, record.STATE, character=character)
+        if kind == REPORT:
+            transform = report["transform"]
+            row = {"owner": character, "guid": guid, "class_path": item, "quantity": report["quantity"],
+                   "map": area, "location": list(transform["position"]), "transform": transform,
+                   "claim_id": None, "escrow": {"slot": slot, "map": area, "pending": True}}
+            candidate.setdefault(record.STATE, {})[drop_id] = row
+            self.actors[drop_id] = (epoch, character, report["actor"])
+            result = native_guest_drop._result(row, drop_id, native_guest_drop.DROP)
+            result[native_guest_drop.RESULT]["actor"] = report["actor"]
+            result[native_guest_drop.RESULT]["magazine"] = report["magazine"]
+            reply = result
+        else:
+            row = dict(original, claim_id=operation, claimed_by=character)
+            row.pop("escrow")
+            try:
+                if proof.get("status") == "merged":
+                    row.update(native_loot.verified_stack_merge(proof["merge"], guid, row["quantity"]))
+                inventory_guid = row.get("inventory_guid", guid)
+                picked = proof[native_inventory_grant.PICKUP]
+                if picked["guid"] != inventory_guid or native_inventory_grant.parse_item(
+                        f'{inventory_guid}@{item}@{picked["text"]}')[3]:
+                    raise ValueError("The exact native claim item was not returned")
+            except (KeyError, ValueError, RuntimeError) as error:
+                raise party.RuleError(PENDING) from error
+            candidate[record.STATE][drop_id] = row
+            result = native_guest_drop._result(row, drop_id, native_guest_drop.RECLAIM)
+            claimed = result[native_guest_drop.RESULT]
+            claimed.update(inventory_guid=inventory_guid, merged="stack_merge" in row)
+            reply = native_inventory_grant.with_pickup_row(host, proof, result, character, area, inventory_guid)
+            self.actors.pop(drop_id, None)
+            self.motion.pop(drop_id, None)
+            self.outgoing.pop(drop_id, None)
+            if original["escrow"].get("pending") is True:
+                self.retired_slots.add(slot)
+
+        receipts = candidate["receipts"][character]
+        receipts.append({"id": operation, "request": action_key, "result": result})
+        del receipts[:-party.RECENT_ACTIONS]
+        host.party = candidate
+        self.pending.pop(operation)
+        self.replays[epoch, character, operation] = reply
+        while len(self.replays) > 4 * party.RECENT_ACTIONS:
+            self.replays.popitem(last=False)
+        if character == "host":
+            host.pending_host_save = True
+        else:
+            host.queue_guest_save(character, pawn)
+        body = result[native_guest_drop.RESULT]
+        event = "native_resident_inventory_drop_" + ("published" if kind == REPORT else "claimed")
+        host.control.event(event, operation_id=operation, **body)
+        return reply
+
+    async def reconcile(self, host, bridge):
+        if self.pending:
+            action = next(iter(self.pending.values()))
+            try:
+                await self._apply(host, bridge, action)
+            except party.RuleError as error:
+                if str(error) != PENDING:
+                    self.pending.pop(action.operation, None)
+                    host.control.event("native_resident_inventory_drop_refused", operation_id=action.operation, reason=str(error))
+        elif self.retired_slots:
+            slots = sorted(self.retired_slots)[:8]
+            try:
+                await bridge.command("native-loot-release-escrows", *slots, timeout=2, update_status=False)
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                return
+            self.retired_slots.difference_update(slots)

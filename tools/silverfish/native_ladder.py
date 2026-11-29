@@ -2,11 +2,16 @@
 
 import re
 import time
+import uuid
 
 from . import party
+from .content_paths import named_actor
 
 
 ACTION = "native-ladder-state"
+COMMAND = "native-resident-ladder"
+REPLY = "native-resident-ladder-reply"
+INPUT = b"native-resident-ladder-input\t"
 _TARGET = re.compile(r"ladder:(mount|release):(-?[0-9]{1,8}),(-?[0-9]{1,8}),(-?[0-9]{1,8})")
 
 
@@ -15,6 +20,39 @@ def target_parts(target):
     if match and all(abs(int(value)) <= 10_000_000 for value in match.groups()[1:]):
         return match.groups()
     return None
+
+
+def resident_inputs(client, visit):
+    selected = client.last_game.get("save_scope")
+    for raw in client.bridge.resident_ladder_records():
+        try:
+            fields = raw.removesuffix(b"\n").decode("ascii").split("\t")
+        except UnicodeError:
+            continue
+        if len(fields) != 8 or fields[0] != INPUT[:-1].decode():
+            continue
+        _, session, epoch, scope, area, pawn, serial, target = fields
+        if ((session, epoch, area, pawn) != visit or scope != selected
+                or not all(party.REQUEST_ID.fullmatch(value) for value in (session, epoch, scope))
+                or not named_actor(area, pawn, "Player_FP_C")
+                or not 0 < len(serial) <= 16 or not serial.isdecimal()
+                or not 0 < int(serial) < 2**53 or not target_parts(target)):
+            continue
+        operation = uuid.uuid5(client.bridge.input_namespace, f"{session}:{epoch}:{scope}:ladder:{serial}")
+        yield operation.hex, target
+
+
+def parse_reply(raw, request):
+    row = raw[:-1].split("\t") if raw.endswith("\n") else []
+    if len(row) != 10 or row[:8] != [REPLY, "1", request[0], *request[2:7]]:
+        raise RuntimeError("The native ladder reply did not match the current visit and pawn")
+    state, message = row[8:]
+    expected = "mounted" if request[7] == "mount" else "released"
+    if state == "error" and message.startswith("ladder_"):
+        raise RuntimeError(message)
+    if state != "accepted" or message != expected:
+        raise RuntimeError("The native ladder command did not verify the stock outcome")
+    return {"ack": {"message": message}}
 
 
 async def apply(host, bridge, character, target):
@@ -28,8 +66,15 @@ async def apply(host, bridge, character, target):
             or host.last_game.get("state") != "hosting" or time.monotonic() - host.last_seen >= 2
             or not epoch or epoch != host.zone_epoch):
         raise party.RuleError("ladder_scope_unavailable")
+    action, arguments = ACTION, (owner["pawn"], *edge)
+    if getattr(host, "resident_native_host", False):
+        game = host.last_game
+        scope, area = game.get("save_scope"), game.get("map")
+        if not isinstance(scope, str) or not party.REQUEST_ID.fullmatch(scope) or not named_actor(area, owner["pawn"], "Player_FP_C"):
+            raise party.RuleError("ladder_scope_unavailable")
+        action, arguments = COMMAND, (scope, epoch, area, character, owner["pawn"], *edge)
     try:
-        snapshot = await bridge.command(ACTION, owner["pawn"], *edge, timeout=2, update_status=False)
+        snapshot = await bridge.command(action, *arguments, timeout=2, update_status=False)
     except (OSError, RuntimeError, TimeoutError) as error:
         raise party.RuleError(str(error)) from error
     expected = "mounted" if edge[0] == "mount" else "released"

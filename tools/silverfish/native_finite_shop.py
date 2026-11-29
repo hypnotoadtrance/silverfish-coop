@@ -140,7 +140,8 @@ def parse_resident_reply(raw, fields):
     return {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
 
 
-def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *, guest: bool, merchant=None) -> dict:
+def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *, guest: bool, merchant=None,
+                    resident=False) -> dict:
     report = snapshot.get("native_finite_shop", {})
     offers = report.get("offers")
     if (snapshot.get("state") != "hosting" or snapshot.get("map") != area
@@ -161,7 +162,7 @@ def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *
                 or source not in sources
                 or source == "buyback" and offer["price"] != offer["value"]):
             raise RuntimeError("The finite merchant returned an invalid stock offer")
-        if area == SCIENTIST_SHOP and expected_state != "listed":
+        if not resident and area == SCIENTIST_SHOP and expected_state != "listed":
             item = (path, offer["quantity"], offer["value"])
             if guest and item == (BLANK_CLASS, 1, 30) and offer["price"] <= 75 and not blank_seen:
                 blank_seen = True
@@ -201,7 +202,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     quote_only = action == "native-finite-shop-sale-quote"
     sale = quote_only or action == "native-finite-shop-sell"
     selected_quantity = None
-    if area == SCIENTIST_SHOP and sale:
+    if not resident and area == SCIENTIST_SHOP and sale:
         raise party.RuleError("native_scientist_camera_purchase_only")
     if listing_only:
         if target is not None:
@@ -243,7 +244,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if str(error).startswith("finite_shop_refused_"):
             raise party.RuleError(str(error)) from error
         raise
-    listing = matching_report(snapshot, area, pawn, "sale-quote" if sale else "listed", guest=guest, merchant=merchant)
+    listing = matching_report(snapshot, area, pawn, "sale-quote" if sale else "listed", guest=guest, merchant=merchant,
+                              resident=resident)
     if (listing["wallet_before"] != listing["wallet_after"] or listing["merchant_cash_before"] != listing["merchant_cash_after"]
             or sale and (len(listing["offers"]) != 1 or listing["offers"][0]["guid"] != guid
                          or listing["offers"][0]["price"] != listing["offers"][0]["value"])):
@@ -260,7 +262,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     offer = next((row for row in listing["offers"] if row["guid"] == guid), None)
     if not offer:
         raise party.RuleError("native_finite_shop_item_unavailable")
-    if area == SCIENTIST_SHOP and (offer["class_path"] not in ((CAMERA, BLANK_CLASS) if guest else (CAMERA,))
+    if not resident and area == SCIENTIST_SHOP and (offer["class_path"] not in ((CAMERA, BLANK_CLASS) if guest else (CAMERA,))
                                   or offer["source"] == "buyback"
                                   or offer["class_path"] == BLANK_CLASS and offer["source"] != "shelf"):
         raise party.RuleError("native_scientist_purchase_profile_unavailable")
@@ -299,7 +301,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                 host.native_checkpoint_unsafe = False
                 raise party.RuleError(str(error)) from error
             raise
-        proof = matching_report(snapshot, area, pawn, "sold" if sale else "purchased", guest=guest, merchant=merchant)
+        proof = matching_report(snapshot, area, pawn, "sold" if sale else "purchased", guest=guest, merchant=merchant,
+                                resident=resident)
         if resident and not sale and (not snapshot.get(REPLY) or "inventory_row" not in proof):
             raise RuntimeError("The resident purchase omitted the verified inventory row")
         reported = proof["offers"]

@@ -146,6 +146,9 @@ _PROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 3)
 _AVATAR_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 4)
 _FOOTSTEP_HEADER = _FRAGMENT_HEADER.pack(0, 0, 5)
 _GAMEPLAY_CHANGE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 6)
+_DROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 7)
+# The stock drop record begins with its version tag, visit and item identity.
+_DROP_POSE_KEY_SIZE = 36
 _GAMEPLAY_CHANGE_MAX_AGE = .25
 _FOOTSTEP_MAX_AGE = .20
 _FOOTSTEP_MAX_SIZE = 48
@@ -838,9 +841,10 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._expire_game_queue(now)
         pending = self._quic._datagrams_pending
         frame = header + data
-        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER):
+        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER, _DROP_POSE_HEADER):
+            key = frame[:len(header) + _DROP_POSE_KEY_SIZE] if header == _DROP_POSE_HEADER else header
             for index, queued in enumerate(pending):
-                if queued.startswith(header):
+                if queued.startswith(key):
                     # Preserve the channel's queue position while discarding the older pose.
                     pending[index] = frame
                     self._game_enqueued[index] = now
@@ -1024,6 +1028,9 @@ class _HostProtocol(_LinkProtocol):
                     action.deadline = None
                     self._actions.pop(event.stream_id)
         elif isinstance(event, events.DatagramFrameReceived):
+            if event.data.startswith(_DROP_POSE_HEADER):
+                self.host._receive_drop_pose(self, event.data[_FRAGMENT_HEADER.size:])
+                return
             if event.data.startswith(_PROP_POSE_HEADER):
                 self.host._receive_prop_pose(self, event.data[_FRAGMENT_HEADER.size:])
                 return
@@ -1142,6 +1149,7 @@ class HostLink:
         self._disconnect_callback = on_disconnect
         self._request_callback = on_request
         self._prop_pose_handler: OnPropPose | None = None
+        self._drop_pose_handler: OnPropPose | None = None
         self._avatar_pose_handler: OnAvatarPose | None = None
         self._footstep_handler: Callable[[str, bytes], None] | None = None
         self._enroll = enroll
@@ -1463,6 +1471,14 @@ class HostLink:
         if protocol is not None and self._native_route_permitted(guest_id):
             protocol.forward_game_packet(data)
 
+    def set_drop_pose_handler(self, handler: OnPropPose | None) -> None:
+        self._drop_pose_handler = handler
+
+    def _receive_drop_pose(self, protocol: _HostProtocol, data: bytes) -> None:
+        handler = self._drop_pose_handler
+        if handler is not None and (guest_id := self._pose_source(protocol, data)) is not None:
+            handler(guest_id, data)
+
     def set_prop_pose_handler(self, handler: OnPropPose | None) -> None:
         """Set the synchronous recipient of transient, admitted guest prop poses."""
         self._prop_pose_handler = handler
@@ -1491,6 +1507,10 @@ class HostLink:
         if handler is not None and (guest_id := self._pose_source(protocol, data)) is not None:
             self._stats.avatar_pose_datagrams_received += 1
             handler(guest_id, data)
+
+    def send_drop_poses(self, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
+        self._send_presentation(_DROP_POSE_HEADER, frames,
+                                lambda guest_id: guest_id in self._guest_routes and allowed(guest_id))
 
     def send_avatar_pose(self, data: bytes, allowed: Callable[[str], bool]) -> None:
         """Offer one replaceable pose frame to each eligible guest game link."""
@@ -1645,6 +1665,14 @@ class _ClientProtocol(_LinkProtocol):
                 if (self.client._protocol is self and self.authorized and self.game_access and not self.terminated
                         and self.session_end is None and 0 < len(payload) <= _FOOTSTEP_MAX_SIZE):
                     self.client._footsteps.append((self._loop.time(), payload))
+                return
+            if header == _DROP_POSE_HEADER:
+                payload = event.data[_FRAGMENT_HEADER.size:]
+                if (self.client._protocol is self and self.authorized and self.game_access and not self.terminated
+                        and self.session_end is None and _DROP_POSE_KEY_SIZE < len(payload) <= _FRAGMENT_SIZE):
+                    self.client._drop_poses.append((self._loop.time(), payload))
+                    if handler := self.client._drop_pose_handler:
+                        handler()
                 return
             if header == _GAMEPLAY_CHANGE_HEADER:
                 payload = event.data[_FRAGMENT_HEADER.size:]
@@ -1838,6 +1866,8 @@ class ClientLink:
         self._weapon_shots_received = asyncio.Event()
         self._footsteps: deque[tuple[float, bytes]] = deque(maxlen=16)
         self._loot_motion: deque[tuple[float, bytes]] = deque(maxlen=32)
+        self._drop_poses: deque[tuple[float, bytes]] = deque(maxlen=16)
+        self._drop_pose_handler: Callable[[], None] | None = None
         self._gameplay_change_handler: Callable[[], None] | None = None
         self.game_local_datagrams = 0
         self.game_packets_sent = 0
@@ -2033,6 +2063,9 @@ class ClientLink:
         self._footsteps.clear()
         return pending
 
+    def send_drop_pose(self, data: bytes) -> bool:
+        return self._send_pose(_DROP_POSE_HEADER, data)
+
     def send_prop_pose(self, data: bytes) -> bool:
         """Queue one transient prop pose on the current authenticated game link."""
         return self._send_pose(_PROP_POSE_HEADER, data)
@@ -2064,6 +2097,14 @@ class ClientLink:
         received, changed_epoch = protocol.gameplay_change
         return changed_epoch == epoch and protocol._loop.time() - received <= _GAMEPLAY_CHANGE_MAX_AGE
 
+    def set_drop_pose_handler(self, handler: Callable[[], None] | None) -> None:
+        self._drop_pose_handler = handler
+
+    def take_drop_poses(self) -> list[tuple[float, bytes]]:
+        frames = list(self._drop_poses)
+        self._drop_poses.clear()
+        return frames
+
     def set_gameplay_change_handler(self, handler: Callable[[], None] | None) -> None:
         self._gameplay_change_handler = handler
 
@@ -2084,6 +2125,7 @@ class ClientLink:
         self._weapon_shots_received.clear()
         self._footsteps.clear()
         self._loot_motion.clear()
+        self._drop_poses.clear()
         if self._keepalive is not None:
             self._keepalive.cancel()
             await asyncio.gather(self._keepalive, return_exceptions=True)

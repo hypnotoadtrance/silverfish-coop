@@ -125,7 +125,7 @@ def parse_frame_reply(raw: str, request: tuple[str, ...]) -> dict:
         requested = request[4:]
         if requested and "|" not in requested[0]:
             metadata = resident_scope(requested[0], area)
-            if phase != "connected" or not metadata or metadata[3] != pawn:
+            if not metadata or metadata[3] != pawn:
                 raise ValueError("Unexpected resident stock world loot seat")
             requested = requested[1:]
         expected = {identity: item_class for identity, item_class, _ in (value.split("|", 2) for value in requested)}
@@ -285,7 +285,7 @@ def _quest_package(frame, area, zone):
 
 
 def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drops=None, stock_enemy_drops=None,
-           mushroom_frame=None, enemy_motion=None, carried=None, quest_package=None, pinned=()):
+           mushroom_frame=None, enemy_motion=None, carried=None, quest_package=None, pinned=(), owned=()):
     area = game.get("map")
     pawn = game.get("pawns", {}).get("local", {})
     origin = pawn.get("location")
@@ -314,11 +314,13 @@ def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drop
         distance = math.dist(origin, position)
         if item.carryable and distance > _VISIBILITY_RADIUS and other_origins:
             distance = min(math.dist(other, position) for other in other_origins)
+        original = item.identity in owned
         held = item.identity in pinned
-        if not held and distance > _VISIBILITY_RADIUS:
+        if not original and not held and distance > _VISIBILITY_RADIUS:
             continue
         if item_class_name(item.class_path) and valid_item_transform(item.transform):
-            visible[item.identity] = (not held, distance, item)
+            priority = 0 if original else 1 if held else 2
+            visible[item.identity] = (priority, distance, item)
     ordered = sorted(visible.values(), key=lambda entry: (entry[0], entry[1], entry[2].identity))
     return {item.identity: item for _, _, item in ordered[:_MAX_VISIBLE]}
 
@@ -424,7 +426,8 @@ class Projection:
 
     async def sync(self, bridge, game, rolls, generation, zone, *, active, enemy_frame=None, enemy_rolls=None,
                    player_drops=None, stock_enemy_drops=None, mushroom_frame=None, enemy_motion=None, carried=None,
-                   quest_package=None, preview_visit=None, timing=None, resident=None):
+                   quest_package=None, preview_visit=None, timing=None, resident=None,
+                   resident_drop_motion=None, resident_drop_actors=None):
         phase = game.get("state")
         if phase not in {"hosting", "connected"} or not isinstance(zone, str):
             self.previous = None
@@ -439,15 +442,17 @@ class Projection:
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         if resident is not None:
             metadata = resident_scope(resident, area)
-            if phase != "connected" or not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
+            if not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
                 return game
+            if phase == "hosting":
+                rolls = {}
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
             self.retired.clear()
             self.presses.clear()
             self.moving.clear()
             self.settled.clear()
-        if phase != "hosting" or self._fall_scope != (area, zone):
+        if resident is not None or phase != "hosting" or self._fall_scope != (area, zone):
             self._falling.clear()
             self._fall_scope = None
         elif self._falling:
@@ -455,18 +460,32 @@ class Projection:
             self._falling = {identity: drop_id for identity, drop_id in self._falling.items()
                              if drop_id in drops and "transform" not in drops[drop_id]}
         now = time.monotonic()
-        player_drops, preview_ids = self._merge_drop_previews(preview_visit, player_drops, carried, now)
+        preview_ids = set()
+        owned = {}
+        if resident is None:
+            player_drops, preview_ids = self._merge_drop_previews(preview_visit, player_drops, carried, now)
+        else:
+            for drop_id, actor in (resident_drop_actors or {}).items():
+                row = (player_drops or {}).get(drop_id)
+                if row is None:
+                    continue
+                if not native_guest_drop_record.actor_matches(area, actor, row.get("class_path")):
+                    raise RuntimeError("The resident drop actor did not match the local drop")
+                owned[player_drop_identity(drop_id)] = actor
         self.items = nearby(game, rolls, zone, enemy_frame=enemy_frame, enemy_rolls=enemy_rolls,
                             player_drops=player_drops, stock_enemy_drops=stock_enemy_drops,
                             mushroom_frame=mushroom_frame, enemy_motion=enemy_motion, carried=carried,
                             quest_package=quest_package if phase == "connected" else None,
-                            pinned=self.moving_ids(area, zone)) if active else {}
+                            pinned=self.moving_ids(area, zone), owned=owned) if active else {}
         for identity in self.retired:
             self.items.pop(identity, None)
         for identity in preview_ids & self.items.keys():
             self.items[identity] = replace(self.items[identity], claim_action=None, claim_target=None)
         def encode(identity, item):
-            if identity in preview_ids:
+            if resident is not None and item.claim_action == native_guest_drop_record.PICKUP_ACTION:
+                awake = (resident_drop_motion or {}).get(item.claim_target) is True
+                mode = ("moving" if awake else "carry",)
+            elif identity in preview_ids:
                 mode = ("preview-fall",)
             elif item.claim_action is None:
                 mode = ("moving",)
@@ -477,7 +496,10 @@ class Projection:
             else:
                 mode = ("ground",) if item.ground_snap else ()
             pose = (str(axis) for field in ("position", "rotation", "scale") for axis in item.transform[field])
-            return "|".join((identity, item.class_path, *mode, *pose, str(item.stack_count)))
+            fields = (identity, item.class_path, *mode, *pose, str(item.stack_count))
+            if identity in owned:
+                fields += (owned[identity],)
+            return "|".join(fields)
 
         args = tuple(encode(identity, item) for identity, item in sorted(self.items.items()))
         seat = (phase, area, pawn)
@@ -496,7 +518,7 @@ class Projection:
             timing["worker_frame_ready_us"] = time.monotonic_ns() // 1000
             snapshot = await bridge.command(FRAME, *request, timeout=3, timing=timing)
         if resident is not None and FRAME_REPLY not in snapshot:
-            raise RuntimeError("The stock world loot reply did not verify the resident guest")
+            raise RuntimeError("The stock world loot reply did not verify the resident seat")
         if FRAME_REPLY in snapshot:
             if snapshot[FRAME_REPLY] != seat:
                 raise RuntimeError("The stock world loot reply belonged to a different game seat")

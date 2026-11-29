@@ -21,6 +21,7 @@ STATUS_LIMIT = 2 * 1024 * 1024
 INPUT_LIMIT = 1536
 CRATE_OUTCOME_INPUT_LIMIT = 4096
 RESIDENT_ITEM_USE_INPUT_LIMIT = 8960
+RESIDENT_DROP_INPUT_LIMIT = 10496
 INPUT_CAPACITY = 64
 ZONE_ROSTER_LIMIT = 8192
 WEAPON_CUES_LIMIT = 16 * 1024
@@ -198,8 +199,9 @@ class LocalBridge(LocalStatus):
         input_padding = 0
         if max_record is not None:
             max_record.argtypes, max_record.restype = [], ctypes.c_uint32
-            if max_record() == RESIDENT_ITEM_USE_INPUT_LIMIT:
-                input_padding = RESIDENT_ITEM_USE_INPUT_LIMIT - INPUT_LIMIT
+            record_limit = max_record()
+            if record_limit in (RESIDENT_ITEM_USE_INPUT_LIMIT, RESIDENT_DROP_INPUT_LIMIT):
+                input_padding = record_limit - INPUT_LIMIT
         self._read_input_batch = getattr(library, "SilverfishBridgeReadInputBatchV1", None)
         if self._read_input_batch is not None:
             self._read_input_batch.argtypes = [ctypes.c_void_p, ctypes.c_uint32,

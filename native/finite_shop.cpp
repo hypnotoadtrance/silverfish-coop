@@ -23,12 +23,15 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/NameTypes.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
@@ -473,7 +476,7 @@ namespace
         return read_bool(context.stock, STR("BarterOnly"), false) ? std::string_view{} : "shop_stock_cash_trade_unavailable";
     }
 
-    std::string_view qualified_participant(const Context& context)
+    std::string_view qualified_participant(const Context& context, bool require_counter_reach = true)
     {
         if (!qualified_connection(context))
             return context.host ? "shop_exact_host_connection_unavailable" : "shop_exact_guest_connection_unavailable";
@@ -481,7 +484,7 @@ namespace
         const auto hp = health ? health->GetPropertyValueInContainer(context.guest) : 0.0;
         if (!std::isfinite(hp) || hp <= 0.0)
             return context.host ? "shop_standing_host_health_unavailable" : "shop_standing_guest_health_unavailable";
-        if (!qualified_reach(context))
+        if (require_counter_reach && !qualified_reach(context))
             return context.host ? "shop_host_outside_stock_reach" : "shop_guest_outside_stock_reach";
         return {};
     }
@@ -1609,8 +1612,45 @@ namespace
         auto* data_property = field<Unreal::FObjectProperty>(actor, STR("MerchantData"));
         auto* data = read_object(actor, STR("MerchantData"));
         auto* box = read_object(actor, STR("Box"));
-        return data_property && exact(data, data_property->GetPropertyClass().Get()) && live(box) && box->GetOuterPrivate() == actor &&
-            stock_methods(actor) && cash_counter_open(actor);
+        return data_property && exact(data, data_property->GetPropertyClass().Get()) &&
+            exact(box, find<Unreal::UClass>(STR("/Script/Engine.BoxComponent"))) && box->GetOuterPrivate() == actor &&
+            stock_methods(actor);
+    }
+
+    bool assigned_stock_ping(Unreal::UObject* receiver)
+    {
+        if (auto* name = field<Unreal::FNameProperty>(receiver, STR("Ping_ID")))
+            return !name->GetPropertyValueInContainer(receiver).IsNone();
+        if (auto* text = field<Unreal::FStrProperty>(receiver, STR("Ping_ID")))
+            return text->GetPropertyValueInContainer(receiver).Len() > 0;
+        return false;
+    }
+
+    bool scripted_stock_counter(Unreal::UWorld* world, Unreal::UObject* shop)
+    {
+        // Stock conversation responses can open a shop through an authored global ping.
+        // Find the target through the map's links only when its interaction box cannot open it.
+        auto* type = find<Unreal::UClass>(STR("/Game/Classes/ScriptingActors/GlobalPing_ScriptingReciver_BP."
+            "GlobalPing_ScriptingReciver_BP_C"));
+        auto* actor_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        if (!type || !actor_type) return false;
+
+        std::vector<Unreal::AActor*> receivers;
+        Unreal::UGameplayStatics::GetAllActorsOfClass(world, type, receivers);
+        for (auto* receiver : receivers)
+        {
+            if (!live(receiver) || !receiver->HasAnyFlags(Unreal::RF_WasLoaded) || !authority(receiver, world) ||
+                !silverfish::native_zone::visible_actor_level(receiver, world) || !assigned_stock_ping(receiver))
+                continue;
+            auto* targets = field<Unreal::FArrayProperty>(receiver, STR("ActorsToPower"));
+            auto* actor = targets ? Unreal::CastField<Unreal::FObjectProperty>(targets->GetInner()) : nullptr;
+            if (!actor || actor->GetPropertyClass().Get() != actor_type) continue;
+            Unreal::FScriptArrayHelper links(targets, targets->ContainerPtrToValuePtr<void>(receiver));
+            if (links.Num() <= 0 || links.Num() > max_offers) continue;
+            for (int index = 0; index < links.Num(); ++index)
+                if (actor->GetObjectPropertyValue(links.GetRawPtr(index)) == shop) return true;
+        }
+        return false;
     }
 
     Unreal::UObject* resolve_stock_counter(Unreal::UWorld* world, std::string_view name)
@@ -1715,6 +1755,11 @@ namespace silverfish::finite_shop
 {
     bool supports_stock_counter(Unreal::UWorld* world, Unreal::UObject* actor)
     {
+        return supports_mounted_shop(world, actor) && cash_counter_open(actor);
+    }
+
+    bool supports_mounted_shop(Unreal::UWorld* world, Unreal::UObject* actor)
+    {
         return Unreal::IsInGameThreadRaw() && stock_counter(world, actor);
     }
 
@@ -1757,7 +1802,10 @@ namespace silverfish::finite_shop
             return stock_refusal("shop_exact_merchant_unavailable");
         if (const auto failure = bind_seat(context, actor->save, host.pawns.front().save, false); !failure.empty())
             return stock_refusal(failure);
-        if (const auto failure = qualified_participant(context); !failure.empty()) return stock_refusal(failure);
+        if (const auto failure = qualified_participant(context, false); !failure.empty()) return stock_refusal(failure);
+        if ((!cash_counter_open(context.shop) || !qualified_reach(context)) &&
+            !scripted_stock_counter(context.world, context.shop))
+            return stock_refusal("shop_guest_outside_stock_reach");
 
         Outcome result;
         try

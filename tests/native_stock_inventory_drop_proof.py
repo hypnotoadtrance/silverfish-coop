@@ -1,0 +1,331 @@
+"""Verify whole backpack drops and stock Nearby reclaim on the same native pair."""
+
+import asyncio
+from dataclasses import dataclass
+import math
+import uuid
+
+from tools.silverfish import native_world_loot, runtime
+from tools.silverfish.native_gold import valid_guid
+from tools.silverfish.travel import OBSERVATORY
+
+from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+from ._native_stock_door_live_fixture import run_optional
+
+
+@dataclass(frozen=True)
+class DropCase:
+    kind: str
+    owner: str
+    class_path: str
+    quantity: int
+    rounds: int
+
+    @property
+    def claimant(self):
+        return "a" if self.owner == "b" else "b"
+
+
+CASES = (
+    DropCase("rifle", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
+    DropCase("ammo", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9),
+)
+PUBLISHED = "native_resident_inventory_drop_published"
+CLAIMED = "native_resident_inventory_drop_claimed"
+
+
+def _write(shared, identity, case, stage, **fields):
+    runtime.write_json(shared / f"stock-inventory-drop-{case.kind}-{stage}.json", {**identity, **fields})
+
+
+async def _read(shared, identity, case, stage, timeout=14):
+    return await message(shared / f"stock-inventory-drop-{case.kind}-{stage}.json",
+                         lambda row: all(row.get(key) == identity[key] for key in
+                                         ("session", "visit", "map", "character", "scope", "pawn")),
+                         timeout=timeout)
+
+
+async def _action(fixture, number, argument, tag, *, timeout=7):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        raw = await fixture.action(number, argument)
+        fields = raw.decode("utf-8").split("\t")
+        if fields[0] == tag:
+            return fields[1:]
+        assert raw.startswith(b"stock_drop_waiting_") or raw == b"zone_fixture_pause_lease_unavailable", raw
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(f"Stock drop action {number} stalled at {raw!r}")
+        await asyncio.sleep(.075)
+
+
+async def _backpack(fixture, case, owner="local", *, seed=None):
+    raw = await _action(fixture, 115 if seed is None else 114,
+                        f"{case.kind}|{owner}" if seed is None else f"{case.kind}|{seed}|{owner}", "stock-drop-backpack")
+    assert len(raw) == 1, raw
+    rows = {}
+    if raw[0] != "-":
+        for item in raw[0].split(","):
+            guid, rounds = item.split(":")
+            assert valid_guid(guid) and guid not in rows and rounds.isdigit(), raw
+            rows[guid] = int(rounds)
+    return rows
+
+
+async def _menu(fixture, verb):
+    assert await _action(fixture, 116, verb, "stock-drop-menu") == [verb]
+
+
+def _position(fields):
+    assert len(fields) == 3, fields
+    result = list(map(float, fields))
+    assert all(math.isfinite(value) for value in result), fields
+    return result
+
+
+async def _world(fixture, actor):
+    view = await _action(fixture, 118, f"world|{actor}", "stock-drop-world")
+    if view == ["absent"]:
+        return None
+    assert view[0] == "visible", view
+    return _position(view[1:])
+
+
+async def _projected(worker, identity, case, drop_id):
+    expected = native_world_loot.player_drop_identity(drop_id)
+
+    def projection():
+        row = worker.last_game.get(native_world_loot.KEY, {}).get(expected)
+        if row and (row.get("epoch"), row.get("map"), row.get("class_path")) == (
+            identity["visit"], identity["map"], case.class_path,
+        ):
+            return row
+        return None
+
+    return await wait_for(projection, f"the {case.kind} drop projected through the resident world loot frame", timeout=8)
+
+
+async def _settled_world(fixture, actor, birth):
+    prior = None
+    try:
+        async with asyncio.timeout(7):
+            while True:
+                current = await _world(fixture, actor)
+                if current is not None and prior is not None and birth[2] - current[2] >= 3 and math.dist(prior, current) <= 1:
+                    return current
+                prior = current
+                await asyncio.sleep(.16)
+    except TimeoutError as error:
+        raise AssertionError(f"The stock drop did not fall and settle from {birth} to {prior}: {actor}") from error
+
+
+async def _retired(fixture, actor):
+    try:
+        async with asyncio.timeout(8):
+            while await _world(fixture, actor) is not None:
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"The claimed stock drop remained visible: {actor}") from error
+
+
+def _drop_delta(before, after, guid, rounds):
+    assert before.get(guid) == rounds, (before, guid, rounds)
+    assert after == {key: value for key, value in before.items() if key != guid}, (before, after, guid)
+
+
+def _pickup_delta(before, after, receipt, case):
+    guid = receipt["inventory_guid"]
+    assert valid_guid(guid), receipt
+    if receipt["merged"]:
+        assert case.kind == "ammo" and guid in before
+        expected = {**before, guid: before[guid] + case.rounds}
+    else:
+        assert guid == receipt["guid"] and guid not in before, receipt
+        expected = {**before, guid: case.rounds}
+    assert after == expected, (before, after, receipt)
+    return expected
+
+
+async def _receipt(worker, event, case, owner, guid):
+    def find():
+        rows = [row for row in worker_events(worker.control) if row["event"] == event and row.get("guid") == guid]
+        assert len(rows) <= 1, rows
+        return rows[0] if rows else None
+
+    proof = await wait_for(find, f"the single {event} receipt for {guid}", timeout=11)
+    assert (proof["owner"], proof["class_path"], proof["quantity"], proof["map"]) == (
+        owner, case.class_path, case.quantity, OBSERVATORY,
+    ), proof
+    if event == PUBLISHED:
+        assert proof["magazine"] == case.rounds, proof
+    return proof
+
+
+async def _origin(shared, identity, fixture, worker, case, seed, before):
+    await _menu(fixture, "open")
+    try:
+        guid, actor, *position = await _action(fixture, 117, f"{case.kind}|{seed}", "stock-drop-pressed")
+        assert guid == seed
+        birth = _position(position)
+        _drop_delta(before, await _backpack(fixture, case), seed, case.rounds)
+    finally:
+        await _menu(fixture, "close")
+    settled = await _settled_world(fixture, actor, birth)
+    _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled)
+    published = await _read(shared, identity, case, "published")
+    projection = await _projected(worker, identity, case, published["drop_id"])
+    assert projection["actor"] == actor, (actor, projection)
+    _write(shared, identity, case, "origin-adopted", drop_id=published["drop_id"], actor=actor)
+    await _read(shared, identity, case, "claim")
+    await _retired(fixture, actor)
+
+
+async def _claim(shared, identity, fixture, worker, case, before):
+    published = await _read(shared, identity, case, "published")
+    drop_id = published["drop_id"]
+    adopted = await _read(shared, identity, case, "origin-adopted")
+    assert adopted["drop_id"] == drop_id
+    projection = await _projected(worker, identity, case, drop_id)
+    actor = projection["actor"]
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                local_position = await _world(fixture, actor)
+                if local_position is not None and math.dist(local_position, published["settled"]) <= 25:
+                    break
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Drop {drop_id} projected at {local_position}, expected {published['settled']}") from error
+    _position(await _action(fixture, 119, f"local|{actor}", "stock-drop-positioned"))
+    await _menu(fixture, "open")
+    try:
+        guid, shown = await _action(fixture, 118, f"nearby|{actor}", "stock-drop-nearby")
+        assert valid_guid(guid) and (case.kind != "ammo" or int(shown) == case.quantity), (guid, shown)
+        assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
+        _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
+               nearby_rounds=int(shown), world_position=local_position)
+        claim = await _read(shared, identity, case, "claim")
+        assert claim["drop_id"] == drop_id
+        deadline = asyncio.get_running_loop().time() + 8
+        while True:
+            after = await _backpack(fixture, case)
+            if after != before:
+                _pickup_delta(before, after, claim, case)
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError(f"The stock {case.kind} pickup never reached {case.claimant}: {claim}")
+            await asyncio.sleep(.1)
+        await _retired(fixture, actor)
+        guid = claim["inventory_guid"]
+        assert await _action(fixture, 118, f"backpack|{case.kind}|{guid}", "stock-drop-backpack-card") == [
+            guid, str(after[guid]),
+        ]
+    finally:
+        await _menu(fixture, "close")
+    _write(shared, identity, case, "reclaimed", verified=True, backpack=after, claim=claim)
+
+
+async def _guest_case(shared, fixture, guest, identity, case):
+    before = fingerprint(guest.bridge.process.profile)
+    stage = await _read(shared, identity, case, "stage")
+    try:
+        async with asyncio.timeout(6):
+            while True:
+                position = _position(await _action(fixture, 119, "read", "stock-drop-positioned"))
+                if math.dist(position, stage["guest_position"]) <= 50:
+                    break
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Guest stock pose at {position} missed staging point {stage['guest_position']}") from error
+    if case.owner == "a":
+        seeded = await _backpack(fixture, case, seed=stage["guid"])
+        assert seeded == stage["owner_before"], (seeded, stage)
+        await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
+    else:
+        backpack = await _backpack(fixture, case)
+        assert backpack == stage["claimant_before"], (backpack, stage)
+        await _claim(shared, identity, fixture, guest, case, backpack)
+    assert fingerprint(guest.bridge.process.profile) == before, "Stock inventory drop changed the guest save files"
+    _write(shared, identity, case, "guest-proof", verified=True, guest_files_unchanged=True)
+
+
+async def _host_case(shared, fixture, engine, host, identity, character, pawn, checkpoint, no_save, case):
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    seed = uuid.uuid4().hex.upper()
+    origin = "local" if case.owner == "b" else pawn
+    owner = "host" if case.owner == "b" else character
+    claimant = character if case.owner == "b" else "host"
+    recipient = pawn if case.claimant == "a" else "local"
+    await _action(fixture, 119, "local|campfire", "stock-drop-positioned")
+    guest_position = _position(await _action(fixture, 119, f"{pawn}|campfire", "stock-drop-positioned"))
+    seeded = await _backpack(fixture, case, origin, seed=seed)
+    assert seeded.get(seed) == case.rounds, seeded
+    receiver = await _backpack(fixture, case, recipient)
+    _write(shared, identity, case, "stage", guid=seed, owner_before=seeded, claimant_before=receiver,
+           guest_position=guest_position)
+
+    origin_job = claim_job = None
+    try:
+        if case.owner == "b":
+            origin_job = asyncio.create_task(_origin(shared, identity, fixture, host, case, seed, seeded))
+        born = await _read(shared, identity, case, "born")
+        assert born["guid"] == seed, born
+        published = await _receipt(host, PUBLISHED, case, owner, seed)
+        assert published["actor"] == born["actor"] and math.dist(published["location"], born["birth"]) <= 8, (
+            published, born,
+        )
+        _drop_delta(seeded, await _backpack(fixture, case, origin), seed, case.rounds)
+        _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
+
+        if case.claimant == "b":
+            claim_job = asyncio.create_task(_claim(shared, identity, fixture, host, case, receiver))
+        pressed = await _read(shared, identity, case, "pressed")
+        claim = await _receipt(host, CLAIMED, case, owner, seed)
+        assert (claim["drop_id"], claim["claimed_by"]) == (published["drop_id"], claimant), claim
+        assert pressed["drop_id"] == claim["drop_id"], pressed
+        _write(shared, identity, case, "claim", **{key: value for key, value in claim.items() if key not in identity})
+        if origin_job is not None:
+            await origin_job
+        if claim_job is not None:
+            await claim_job
+        reclaimed = await _read(shared, identity, case, "reclaimed")
+        final = await _backpack(fixture, case, recipient)
+        _pickup_delta(receiver, final, claim, case)
+        assert reclaimed["verified"] and reclaimed["backpack"] == final, reclaimed
+        assert (await _read(shared, identity, case, "guest-proof"))["verified"]
+        no_save(engine, checkpoint, revision, before)
+        assert await _receipt(host, PUBLISHED, case, owner, seed) == published
+        assert await _receipt(host, CLAIMED, case, owner, seed) == claim
+        _write(shared, identity, case, "host-proof", verified=True, birth=born, published=published,
+               nearby=pressed, claim=claim, backpack=final, checkpoint_unchanged=True)
+    finally:
+        for job in (origin_job, claim_job):
+            if job is not None:
+                if not job.done():
+                    job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+
+
+async def _run(shared, identity, side, run):
+    outcomes = []
+    for case in CASES:
+        name = f"inventory-drop-{case.kind}"
+        await run_optional(shared, identity, side, run(case), name=name, area=OBSERVATORY, timeout=55)
+        outcome = await message(shared / f"{side}-stock-{name}-outcome.json",
+                                lambda row: row.get("visit") == identity["visit"])
+        outcomes.append(outcome)
+    verified = all(outcome["verified"] for outcome in outcomes)
+    runtime.write_json(shared / f"{side}-stock-inventory-drop-proof.json",
+                       {**identity, "verified": verified, "cases": outcomes})
+    assert verified, outcomes
+
+
+async def prove_guest_inventory_drop(shared, fixture, guest, identity):
+    assert identity["map"] == OBSERVATORY and guest.host_session == identity["session"]
+    await _run(shared, identity, "a", lambda case: _guest_case(shared, fixture, guest, identity, case))
+
+
+async def prove_host_inventory_drop(shared, fixture, engine, host, identity, character, pawn, checkpoint, no_save):
+    assert identity["map"] == OBSERVATORY and host.resident_native_host
+    await _run(shared, identity, "b",
+               lambda case: _host_case(shared, fixture, engine, host, identity, character, pawn, checkpoint, no_save, case))

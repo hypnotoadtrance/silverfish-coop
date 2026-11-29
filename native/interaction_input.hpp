@@ -35,6 +35,8 @@ namespace silverfish::native_interaction_input
     bool consume_resident_interaction(std::uint64_t sequence);
     void clear_resident_interaction();
     bool resident_loose_pickup_active(RC::Unreal::UObject* pawn);
+    bool resident_interaction_in_reach(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor,
+        RC::Unreal::UObject* component);
     bool queue_resident_loose_pickup(RC::Unreal::UObject* pawn, RC::Unreal::UObject* component);
     std::string_view arm_resident_prop_movement(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor,
         RC::Unreal::UObject* root, std::string_view lease, std::int64_t duration_ms);

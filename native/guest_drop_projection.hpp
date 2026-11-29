@@ -29,6 +29,7 @@ namespace silverfish::native_guest_drop_projection
         RC::Unreal::UWorld* world{};
         RC::Unreal::UObject *pawn{}, *save{};
         std::string_view session, visit, map, scope;
+        bool host{};
     };
 
     struct ResidentItem
@@ -36,6 +37,8 @@ namespace silverfish::native_guest_drop_projection
         std::string_view id, class_path;
         std::array<double, 3> position{}, rotation{}, scale{1, 1, 1};
         int count{};
+        bool moving{};
+        std::string_view local_actor;
     };
 
     struct ResidentProjection
@@ -59,9 +62,19 @@ namespace silverfish::native_guest_drop_projection
         std::uint64_t sequence{};
     };
 
+    struct ResidentOwnedMotion
+    {
+        std::string id;
+        std::array<double, 9> transform{};
+        bool awake{};
+    };
+
+    std::vector<ResidentOwnedMotion> resident_owned_motion(const ResidentSeat& seat);
     ResidentFrame apply_resident_frame(const ResidentSeat& seat, std::string_view epoch, std::span<const ResidentItem> items);
     std::optional<ResidentPickup> resident_pickup(const ResidentSeat& seat,
         const native_interaction_input::ResidentPress& press);
+    std::optional<ResidentPickup> resident_nearby_pickup(const ResidentSeat& seat);
+    bool consume_resident_nearby_pickup(const ResidentSeat& seat, std::uint64_t sequence);
     bool retire_resident_item(const ResidentSeat& seat, std::string_view epoch, std::string_view id);
     void clear_resident_scope();
 

@@ -344,6 +344,42 @@ namespace silverfish::native_inventory_view
         lua.register_function("SilverfishClearNativeInventoryViewScope", clear);
     }
 
+    void refresh_ordinary_pickup(const session_observation::Snapshot& snapshot, Unreal::UObject* save)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !snapshot.world || !live(snapshot.controller) ||
+            snapshot.pawns.empty() || !live(save)) return;
+        auto* pawn = snapshot.pawns.front().actor;
+        auto* instance = object_field(snapshot.world, STR("OwningGameInstance"));
+        if (!live(pawn) || !live(instance) || object_field(pawn, STR("Controller")) != snapshot.controller ||
+            object_field(snapshot.controller, STR("Pawn")) != pawn || object_field(pawn, STR("Save")) != save ||
+            object_field(instance, STR("SaveSlot_Ref")) != save) return;
+        const auto invoke_empty = [](Unreal::UObject* object, const Unreal::TCHAR* path, const Unreal::TCHAR* name) {
+            auto* function = object ? Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, path) : nullptr;
+            if (!function || function->GetOuterPrivate() != object->GetClassPrivate() ||
+                object->GetFunctionByNameInChain(Unreal::FName{name}) != function ||
+                function->GetNumParms() || function->GetParmsSize() || function->GetReturnProperty() ||
+                function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+            object->ProcessEvent(function, nullptr);
+        };
+        if (!snapshot.server_connection)
+            invoke_empty(instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"),
+                STR("Calc_CarryWeight"));
+        auto* screen = stock_inventory_screen(snapshot.controller);
+        if (!screen || screen->GetWorld() != snapshot.world || !inventory_widget_owned_by(screen, snapshot.controller))
+            return;
+        auto* panel = object_field(screen, STR("BackpackPanel"));
+        auto* manager = object_field(screen, STR("ItemManager"));
+        static Unreal::FWeakObjectPtr panel_type, manager_type;
+        if (!live(panel) || panel->GetClassPrivate() != loaded<Unreal::UClass>(panel_type, panel_path) ||
+            !live(manager) || manager->GetClassPrivate() != loaded<Unreal::UClass>(manager_type, manager_path) ||
+            object_field(panel, STR("Target")) != instance || object_field(panel, STR("ItemManager")) != manager ||
+            object_field(manager, STR("ParentScreen")) != screen) return;
+        auto* index = field<Unreal::FIntProperty>(panel, STR("InventoryIndex"));
+        if (index && index->GetPropertyValueInContainer(panel) == 0)
+            invoke_empty(panel, STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C:FullRefresh"),
+                STR("FullRefresh"));
+    }
+
     std::optional<OrdinaryView> observe_ordinary(const session_observation::Snapshot& snapshot)
     {
         if (!Unreal::IsInGameThreadRaw() || !snapshot.server_connection || !live(snapshot.controller)) return {};

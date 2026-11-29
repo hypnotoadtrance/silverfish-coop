@@ -5,6 +5,9 @@
 #include "guest_drop_maps.hpp"
 #include "guest_consumable.hpp"
 #include "guest_item.hpp"
+#include "guest_drop_projection.hpp"
+#include "host_resume.hpp"
+#include "loot_escrow.hpp"
 #include "guest_join.hpp"
 #include "guest_meal_profiles.hpp"
 #include "guest_weapon_registry.hpp"
@@ -251,6 +254,13 @@ namespace
         Unreal::FWeakObjectPtr equipped_actor{};
     };
 
+    struct ResidentTransportScope
+    {
+        std::string scope, session, visit, map;
+        Unreal::FWeakObjectPtr save;
+        std::optional<silverfish::native_transport::ResidentTransportIntent> intent;
+    };
+
     struct MatrixInput
     {
         std::uint64_t generation{};
@@ -353,6 +363,8 @@ namespace
     thread_local Scope scope;
     thread_local Receipt receipt;
     thread_local std::optional<TransportRequest> transport_request;
+    thread_local ResidentTransportScope resident_transport;
+    thread_local std::uint64_t resident_transport_sequence{};
     thread_local std::array<MatrixInput, 2> matrix_inputs;
     thread_local HostDropScope host_drop_scope;
     thread_local HostSplitDrag host_split_drag;
@@ -732,8 +744,12 @@ namespace
 
     [[nodiscard]] bool active_scope()
     {
-        return scope.generation == generation.load(std::memory_order_acquire) && Clock::now() < scope.expires &&
-               current_player(scope);
+        if (scope.generation != generation.load(std::memory_order_acquire) || Clock::now() >= scope.expires ||
+            !current_player(scope)) return false;
+        if (resident_transport.scope.empty()) return true;
+        return scope.host ? silverfish::native_host_resume::ordinary_active() :
+            silverfish::native_guest_join::ordinary_visit_matches(static_cast<Unreal::UWorld*>(scope.world.Get()),
+                resident_transport.session, resident_transport.visit, resident_transport.map, resident_transport.scope);
     }
 
     [[nodiscard]] Unreal::UObject* canonical_host_save()
@@ -792,19 +808,26 @@ namespace
         const GuidFields fields(match.item);
         match.item_class = field<Unreal::FClassProperty>(match.item, item_class_name);
         match.ammo = field<Unreal::FIntProperty>(match.item, item_ammo_name);
-        match.transport_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, transport_artifact(kind).class_path);
-        match.defaults = match.transport_class ? match.transport_class->GetClassDefaultObject().Get() : nullptr;
-        auto* stacks = field<Unreal::FBoolProperty>(match.defaults, STR("Stacks"));
-        auto* expected_ammo = field<Unreal::FIntProperty>(match.defaults, STR("Ammo"));
         auto* item_base = match.item_class ? match.item_class->GetMetaClass().Get() : nullptr;
         const bool stackable = stackable_transport(kind);
-        if (!fields.valid() || !item_base || !match.ammo || !stacks || !expected_ammo || !match.transport_class->IsChildOf(item_base) ||
-            stacks->GetPropertyValueInContainer(match.defaults) != stackable ||
-            expected_ammo->GetPropertyValueInContainer(match.defaults) != (stackable ? 1 : -1))
+        const auto missing_schema = stackable ?
+            stack_status(kind, "stock_stardust_stack_schema_unavailable", "stock_fruiting_stardust_stack_schema_unavailable") :
+            "stock_single_cube_schema_unavailable";
+        if (!fields.valid() || !item_base || !match.ammo) return missing_schema;
+
+        match.transport_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, transport_artifact(kind).class_path);
+        if (match.transport_class)
         {
-            return stackable ? stack_status(kind, "stock_stardust_stack_schema_unavailable", "stock_fruiting_stardust_stack_schema_unavailable") :
-                               "stock_single_cube_schema_unavailable";
+            match.defaults = match.transport_class->GetClassDefaultObject().Get();
+            auto* stacks = field<Unreal::FBoolProperty>(match.defaults, STR("Stacks"));
+            auto* expected_ammo = field<Unreal::FIntProperty>(match.defaults, STR("Ammo"));
+            if (!stacks || !expected_ammo || !match.transport_class->IsChildOf(item_base) ||
+                stacks->GetPropertyValueInContainer(match.defaults) != stackable ||
+                expected_ammo->GetPropertyValueInContainer(match.defaults) != (stackable ? 1 : -1))
+                return missing_schema;
         }
+        // A committed debit can leave the class unloaded on resume. Prove GUID
+        // absence from every stock store before accepting that newer save.
         Unreal::FScriptArrayHelper backpack(match.backpack, match.backpack->ContainerPtrToValuePtr<void>(save));
         Unreal::FScriptArrayHelper loadout(equipment, equipment->ContainerPtrToValuePtr<void>(save));
         if (backpack.Num() > inventory_limit || loadout.Num() > inventory_limit)
@@ -819,7 +842,8 @@ namespace
                 continue;
             }
             const auto ammo = match.ammo->GetPropertyValueInContainer(row);
-            if (match.record || object_value(match.item_class, row) != match.transport_class || (stackable ? ammo <= 0 : ammo != -1))
+            if (match.record || !match.transport_class || object_value(match.item_class, row) != match.transport_class ||
+                (stackable ? ammo <= 0 : ammo != -1))
             {
                 return "host_backpack_guid_conflict";
             }
@@ -1862,6 +1886,48 @@ namespace
         return submerged && dead && !submerged->GetPropertyValueInContainer(pawn) && !dead->GetPropertyValueInContainer(pawn);
     }
 
+    [[nodiscard]] std::string_view return_resident_transport_cursor(Unreal::UObject* manager, TransportKind kind,
+        const ItemView& candidate, const Guid& guid, TransportInventory& match)
+    {
+        auto* screen = object_field(manager, STR("ParentScreen"));
+        auto* panel = object_field(screen, STR("BackpackPanel"));
+        auto* holding = field<Unreal::FBoolProperty>(manager, STR("HoldingItem"));
+        auto* held = field<Unreal::FStructProperty>(manager, STR("HeldItem"));
+        if (!exact_class(screen, inventory_screen_path) || object_field(screen, STR("ItemManager")) != manager ||
+            !array_has_widget(scope.controller.Get(), STR("MenuStack"), screen, true) ||
+            !exact_backpack_panel(panel, manager) || object_field(manager, STR("ActiveReturnLocation")) != panel ||
+            !holding || !holding->GetPropertyValueInContainer(manager) || !item_struct(held, candidate.structure) ||
+            held->ContainerPtrToValuePtr<void>(manager) != candidate.value)
+            return "canonical_backpack_cursor_required";
+
+        auto* save = match.save;
+        const auto before = silverfish::loot_escrow::export_stock_inventory_row(save, held, candidate.value);
+        auto* finish = stock_no_args(manager, match.record ? entries->clear_held : entries->return_item);
+        if (!before || !finish || (match.record && !held->Identical(match.record, candidate.value)))
+            return "stock_transport_cursor_row_unavailable";
+        if (!match.record && stackable_transport(kind))
+        {
+            Unreal::FScriptArrayHelper rows(match.backpack, match.backpack->ContainerPtrToValuePtr<void>(save));
+            for (int index = 0; index < rows.Num(); ++index)
+                if (object_value(match.item_class, rows.GetRawPtr(index)) == match.transport_class)
+                    return "stock_transport_cursor_stack_conflict";
+        }
+
+        const Unreal::FWeakObjectPtr saved_manager{manager};
+        // A drag may temporarily remove the source row from the real backpack.
+        // Return the item through the stock inventory before requesting a trip.
+        manager->ProcessEvent(finish, nullptr);
+        if (saved_manager.Get() != manager || !active_scope() || canonical_host_save() != save ||
+            holding->GetPropertyValueInContainer(manager)) return "stock_transport_cursor_return_unverified";
+        match = {};
+        if (!locate_transport(save, kind, guid, match).empty() || !match.record)
+            return "stock_transport_cursor_return_unverified";
+        const auto restored = silverfish::loot_escrow::export_stock_inventory_row(save, held, match.record);
+        if (!restored || restored->guid != before->guid || restored->class_path != before->class_path ||
+            restored->text != before->text) return "stock_transport_cursor_return_unverified";
+        return {};
+    }
+
     [[nodiscard]] std::string_view queue_transport(TransportKind kind, const ItemView& candidate, std::string_view entry,
                                               Unreal::UObject* manager)
     {
@@ -1887,10 +1953,16 @@ namespace
         {
             return error;
         }
+        if (!resident_transport.scope.empty() && entry == "use_held_item")
+        {
+            if (const auto error = return_resident_transport_cursor(manager, kind, candidate, guid, match); !error.empty())
+                return error;
+        }
         if (!match.record || match.item != candidate.structure)
         {
             return owned_backpack_required(kind);
         }
+        if (!scope.host) return "host_activation_required";
         if (transport_request && request_current(*transport_request, save))
         {
             return transport_request->kind == kind && transport_request->guid == guid ?
@@ -1944,7 +2016,7 @@ namespace
         const std::string_view role = !qualified ? "unverified" : scope.host ? "host" : "guest";
         std::string_view reason = !qualified ? "current_local_owner_unverified" :
             !scope.host ? "host_activation_required" : "coordinated_route_required";
-        if (qualified && scope.host && widget)
+        if (qualified && widget && (scope.host || (!resident_transport.scope.empty() && entry == "use_held_item")))
         {
             const auto found = std::ranges::find(transport_artifacts, &item);
             if (found != transport_artifacts.end())
@@ -2946,110 +3018,115 @@ namespace
             }
         }
         if (intercept_stash(iteration, context, function, name, parameters)) return;
+        const bool resident = !resident_transport.scope.empty();
         const auto guarded_inventory = [&] {
+            if (resident) return false;
             if (!host_drop_scope.stock_inventory || !qualified_drop_seat(false) || !exact_class(context, manager_path) ||
                 function->GetOuterPrivate() != context->GetClassPrivate() ||
                 !host_drop_scope_matches(canonical_host_save())) return false;
             auto* screen = object_field(context, STR("ParentScreen"));
             return exact_drop_screen(context, screen, object_field(screen, STR("BackpackPanel")));
         };
-        if (name == entries->action_split && guarded_inventory())
+        if (!resident)
         {
-            auto* menu = object_field(context, STR("ItemContextMenu"));
-            const auto selected = card_item(object_field(menu, STR("Item Card")));
-            auto* item = object_value(field<Unreal::FClassProperty>(selected.structure, item_class_name), selected.value);
-            auto* ammo = field<Unreal::FIntProperty>(selected.structure, item_ammo_name);
-            if (selected.value && ammo && silverfish::native_guest_item::take_ammo_supported(
-                    item, ammo->GetPropertyValueInContainer(selected.value)))
+            if (name == entries->action_split && guarded_inventory())
             {
-                intercept_backpack_action(iteration, context, function, true, "take-ammo");
-                return;
-            }
-        }
-        if ((name == entries->return_item || name == entries->begin_take || name == entries->finish_take ||
-             name == entries->insert_item || name == entries->use_held || name == entries->confirm_use) &&
-            intercept_guest_use_cursor(iteration, context, function, parameters, name, guarded_inventory())) return;
-        const bool context_pickup = name == entries->action_pickup || name == entries->action_quick_move;
-        if ((context_pickup || name == entries->quick_move) && guarded_inventory())
-        {
-            auto* card = selected_floor_card(context, context_pickup);
-            if (context_pickup || card)
-            {
-                iteration.PreventOriginalFunctionCall();
-                if (!iteration.OriginalFunctionCallPrevented() || !card || Clock::now() >= host_drop_scope.expires ||
-                    function->GetNumParms() != 0 || function->GetReturnProperty() ||
-                    function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
-                const auto item = card_item(card);
-                const GuidFields fields(item.structure);
-                if (fields.valid() && silverfish::native_authored_pickup::queue_nearby_pickup(
-                        object_field(context, STR("ParentScreen")), scope.pawn.Get(), fields.read(item.value)) && context_pickup)
+                auto* menu = object_field(context, STR("ItemContextMenu"));
+                const auto selected = card_item(object_field(menu, STR("Item Card")));
+                auto* item = object_value(field<Unreal::FClassProperty>(selected.structure, item_class_name), selected.value);
+                auto* ammo = field<Unreal::FIntProperty>(selected.structure, item_ammo_name);
+                if (selected.value && ammo && silverfish::native_guest_item::take_ammo_supported(
+                        item, ammo->GetPropertyValueInContainer(selected.value)))
                 {
-                    if (auto* close = stock_no_args(context, Unreal::FName(STR("CloseContextMenu"))))
-                        context->ProcessEvent(close, nullptr);
-                }
-                return;
-            }
-        }
-        if (name == entries->equip_to_slot && guarded_inventory() && parameters)
-        {
-            auto* slot = field<Unreal::FIntProperty>(function, STR("Slot"));
-            if (slot && slot->GetOffset_Internal() == 0 && function->GetParmsSize() == sizeof(std::int32_t) &&
-                slot->HasAnyPropertyFlags(Unreal::CPF_Parm) && !slot->HasAnyPropertyFlags(Unreal::CPF_OutParm))
-            {
-                const auto index = slot->GetPropertyValueInContainer(parameters);
-                if (index >= 0 && index < 8)
-                {
-                    intercept_backpack_action(iteration, context, function, false, "equip", index);
+                    intercept_backpack_action(iteration, context, function, true, "take-ammo");
                     return;
                 }
             }
-        }
-        if (name == entries->action_unequip && guarded_inventory())
-        {
-            intercept_backpack_action(iteration, context, function, true, "unequip");
-            if (!iteration.OriginalFunctionCallPrevented()) iteration.PreventOriginalFunctionCall();
-            return;
-        }
-        if (host_drop_scope.stock_inventory &&
-            std::ranges::find(entries->guarded_inventory_actions, name) != entries->guarded_inventory_actions.end() &&
-            guarded_inventory())
-        {
-            iteration.PreventOriginalFunctionCall();
-            return;
-        }
-        if (name == entries->move_to_cursor && scope.host)
-        {
-            observe_host_split_cursor(context, function);
-            return;
-        }
-        if (name == entries->clear_held && host_split_drag.manager.Get() == context)
-            host_split_drag = {};
-        if (name == entries->clear_held && guest_use_cursor.manager.Get() == context)
-            guest_use_cursor = {};
-        if (name == entries->insert_item)
-        {
-            intercept_drag_drop(iteration, context, function, parameters);
-            return;
-        }
-        if (name == entries->drop_item || name == entries->action_drop)
-        {
-            intercept_backpack_action(iteration, context, function, name == entries->action_drop);
-            return;
-        }
-        if (name == entries->action_equip)
-        {
-            if (!scope.host) intercept_backpack_action(iteration, context, function, true, "equip");
-            return;
-        }
-        if (name == entries->sort_items)
-        {
-            intercept_backpack_sort(iteration, context, function);
-            return;
-        }
-        if (name == entries->final_split || name == entries->position_split)
-        {
-            intercept_backpack_split(iteration, context, function, parameters);
-            return;
+            if ((name == entries->return_item || name == entries->begin_take || name == entries->finish_take ||
+                 name == entries->insert_item || name == entries->use_held || name == entries->confirm_use) &&
+                intercept_guest_use_cursor(iteration, context, function, parameters, name, guarded_inventory())) return;
+            const bool context_pickup = name == entries->action_pickup || name == entries->action_quick_move;
+            if ((context_pickup || name == entries->quick_move) && guarded_inventory())
+            {
+                auto* card = selected_floor_card(context, context_pickup);
+                if (context_pickup || card)
+                {
+                    iteration.PreventOriginalFunctionCall();
+                    if (!iteration.OriginalFunctionCallPrevented() || !card || Clock::now() >= host_drop_scope.expires ||
+                        function->GetNumParms() != 0 || function->GetReturnProperty() ||
+                        function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+                    const auto item = card_item(card);
+                    const GuidFields fields(item.structure);
+                    if (fields.valid() && silverfish::native_authored_pickup::queue_nearby_pickup(
+                            object_field(context, STR("ParentScreen")), scope.pawn.Get(), fields.read(item.value)) && context_pickup)
+                    {
+                        if (auto* close = stock_no_args(context, Unreal::FName(STR("CloseContextMenu"))))
+                            context->ProcessEvent(close, nullptr);
+                    }
+                    return;
+                }
+            }
+            if (name == entries->equip_to_slot && guarded_inventory() && parameters)
+            {
+                auto* slot = field<Unreal::FIntProperty>(function, STR("Slot"));
+                if (slot && slot->GetOffset_Internal() == 0 && function->GetParmsSize() == sizeof(std::int32_t) &&
+                    slot->HasAnyPropertyFlags(Unreal::CPF_Parm) && !slot->HasAnyPropertyFlags(Unreal::CPF_OutParm))
+                {
+                    const auto index = slot->GetPropertyValueInContainer(parameters);
+                    if (index >= 0 && index < 8)
+                    {
+                        intercept_backpack_action(iteration, context, function, false, "equip", index);
+                        return;
+                    }
+                }
+            }
+            if (name == entries->action_unequip && guarded_inventory())
+            {
+                intercept_backpack_action(iteration, context, function, true, "unequip");
+                if (!iteration.OriginalFunctionCallPrevented()) iteration.PreventOriginalFunctionCall();
+                return;
+            }
+            if (host_drop_scope.stock_inventory &&
+                std::ranges::find(entries->guarded_inventory_actions, name) != entries->guarded_inventory_actions.end() &&
+                guarded_inventory())
+            {
+                iteration.PreventOriginalFunctionCall();
+                return;
+            }
+            if (name == entries->move_to_cursor && scope.host)
+            {
+                observe_host_split_cursor(context, function);
+                return;
+            }
+            if (name == entries->clear_held && host_split_drag.manager.Get() == context)
+                host_split_drag = {};
+            if (name == entries->clear_held && guest_use_cursor.manager.Get() == context)
+                guest_use_cursor = {};
+            if (name == entries->insert_item)
+            {
+                intercept_drag_drop(iteration, context, function, parameters);
+                return;
+            }
+            if (name == entries->drop_item || name == entries->action_drop)
+            {
+                intercept_backpack_action(iteration, context, function, name == entries->action_drop);
+                return;
+            }
+            if (name == entries->action_equip)
+            {
+                if (!scope.host) intercept_backpack_action(iteration, context, function, true, "equip");
+                return;
+            }
+            if (name == entries->sort_items)
+            {
+                intercept_backpack_sort(iteration, context, function);
+                return;
+            }
+            if (name == entries->final_split || name == entries->position_split)
+            {
+                intercept_backpack_split(iteration, context, function, parameters);
+                return;
+            }
         }
         const bool manager = name == entries->action_use || name == entries->quick_move ||
                              name == entries->use_held || name == entries->confirm_use;
@@ -3077,7 +3154,7 @@ namespace
             }
             candidate = manager_item(context, name);
             artifact = candidate.artifact;
-            if (!artifact && !scope.host && name == entries->action_use)
+            if (!resident && !artifact && !scope.host && name == entries->action_use)
             {
                 auto* item_class = object_value(field<Unreal::FClassProperty>(candidate.structure, item_class_name), candidate.value);
                 if (const auto use = stock_backpack_use(item_class); !use.empty())
@@ -3144,7 +3221,8 @@ namespace
             entry = primary ? "use_item_primary" : secondary ? "use_item_secondary" : teleport ? "teleport" :
                 matrix_script ? "matrix_stock_script" : "apply_item_effects";
         }
-        if (!artifact || !active_scope())
+        if (!artifact || !active_scope() ||
+            (resident && (manager ? !same_widget_player(context) : !same_actor_player(context))))
         {
             return;
         }
@@ -3604,6 +3682,7 @@ namespace
     {
         int pack_size;
         std::optional<int> ammo;
+        const void* value{}; // Borrowed until stock code changes the backpack.
     };
 
     std::optional<ResidentUseRow> resident_use_row(Unreal::UObject* save, Unreal::UScriptStruct* type,
@@ -3636,9 +3715,12 @@ namespace
             if (identity.read(row) != guid) continue;
             if (found.ammo || object_value(classes, row) != item) return {};
             found.ammo = ammo->GetPropertyValueInContainer(row);
+            found.value = row;
         }
         return found;
     }
+
+#include "resident_stock_drop.inc"
 
     bool resident_use_avatar_slot(Unreal::UObject* manager, Unreal::UFunction* function, const void* parameters)
     {
@@ -4468,30 +4550,32 @@ namespace
         return probe_result(lua, true, match.record ? "present" : "absent");
     }
 
+    silverfish::native_transport::TransportResult debit_transport_cube(TransportKind kind,
+        const Guid& guid, const TransportInventory& match)
+    {
+        if (!match.record) return {true, "absent"};
+        auto* instance = scope.instance.Get();
+        const Unreal::FName carry_name{STR("Calc_CarryWeight")};
+        auto* recalculate = stock_no_args(instance, carry_name);
+        if (!recalculate) return {false, "stock_carry_weight_function_unavailable"};
+        Unreal::FScriptArrayHelper backpack(match.backpack, match.backpack->ContainerPtrToValuePtr<void>(match.save));
+        backpack.RemoveValues(match.index, 1);
+        instance->ProcessEvent(recalculate, nullptr);
+        TransportInventory current;
+        if (canonical_host_save() != match.save || !locate_transport(match.save, kind, guid, current).empty() || current.record)
+            return {false, "mutation_unverified_cube_debit"};
+        return {true, "removed"};
+    }
+
     template <TransportKind kind>
     int lua_commit_cube(const Lua& lua)
     {
         Guid guid{};
         TransportInventory match;
         if (const auto error = transport_inventory_argument(lua, kind, guid, match); !error.empty())
-        {
             return probe_result(lua, false, error);
-        }
-        if (!match.record)
-        {
-            return probe_result(lua, true, "absent");
-        }
-        auto* instance = scope.instance.Get();
-        const Unreal::FName carry_name{STR("Calc_CarryWeight")};
-        auto* recalculate = stock_no_args(instance, carry_name);
-        if (!recalculate)
-        {
-            return probe_result(lua, false, "stock_carry_weight_function_unavailable");
-        }
-        Unreal::FScriptArrayHelper backpack(match.backpack, match.backpack->ContainerPtrToValuePtr<void>(match.save));
-        backpack.RemoveValues(match.index, 1);
-        instance->ProcessEvent(recalculate, nullptr);
-        return probe_result(lua, true, "removed");
+        const auto result = debit_transport_cube(kind, guid, match);
+        return probe_result(lua, result.accepted, result.status);
     }
 
     constexpr auto max_stack_quantity = std::numeric_limits<std::int32_t>::max();
@@ -4571,41 +4655,22 @@ namespace
         return static_cast<std::int32_t>(quantity);
     }
 
-    template <TransportKind kind>
-    int lua_commit_stack(const Lua& lua)
+    silverfish::native_transport::TransportResult debit_transport_stack(TransportKind kind,
+        const Guid& guid, const TransportInventory& match, std::int32_t before)
     {
-        const auto before = stack_quantity_argument(lua);
-        if (!before)
+        const auto remaining = before - 1;
+        if (match.quantity == remaining) return {true, "already_debited", remaining};
+        if (match.quantity != before)
         {
-            return stack_result(lua, false, quantity_required(kind));
-        }
-        Guid guid{};
-        TransportInventory match;
-        if (const auto error = transport_inventory_argument(lua, kind, guid, match); !error.empty())
-        {
-            return stack_result(lua, false, error);
-        }
-
-        const auto remaining = *before - 1;
-        if (match.quantity == remaining)
-        {
-            return stack_result(lua, true, "already_debited", remaining);
-        }
-        if (match.quantity != *before)
-        {
-            const auto error = match.record ?
+            const auto status = match.record ?
                 stack_status(kind, "stardust_stack_quantity_mismatch", "fruiting_stardust_stack_quantity_mismatch") :
                 stack_status(kind, "stardust_stack_missing", "fruiting_stardust_stack_missing");
-            return stack_result(lua, false, error, match.quantity);
+            return {false, status, match.quantity};
         }
-
         auto* instance = scope.instance.Get();
         const Unreal::FName carry_name{STR("Calc_CarryWeight")};
         auto* recalculate = stock_no_args(instance, carry_name);
-        if (!recalculate)
-        {
-            return stack_result(lua, false, "stock_carry_weight_function_unavailable", match.quantity);
-        }
+        if (!recalculate) return {false, "stock_carry_weight_function_unavailable", match.quantity};
         if (remaining == 0)
         {
             Unreal::FScriptArrayHelper backpack(match.backpack, match.backpack->ContainerPtrToValuePtr<void>(match.save));
@@ -4615,15 +4680,29 @@ namespace
         {
             StackTotals totals;
             if (!calculate_totals(match, remaining, totals))
-            {
-                return stack_result(lua, false, stack_status(kind, "stock_stardust_stack_totals_unavailable",
-                                                             "stock_fruiting_stardust_stack_totals_unavailable"), match.quantity);
-            }
+                return {false, stack_status(kind, "stock_stardust_stack_totals_unavailable",
+                    "stock_fruiting_stardust_stack_totals_unavailable"), match.quantity};
             match.ammo->SetPropertyValueInContainer(match.record, remaining);
             totals.write(match.record);
         }
         instance->ProcessEvent(recalculate, nullptr);
-        return stack_result(lua, true, remaining > 0 ? "decremented" : "removed", remaining);
+        TransportInventory current;
+        if (canonical_host_save() != match.save || !locate_transport(match.save, kind, guid, current).empty() ||
+            current.quantity != remaining) return {false, "mutation_unverified_stardust_debit"};
+        return {true, remaining > 0 ? "decremented" : "removed", remaining};
+    }
+
+    template <TransportKind kind>
+    int lua_commit_stack(const Lua& lua)
+    {
+        const auto before = stack_quantity_argument(lua);
+        if (!before) return stack_result(lua, false, quantity_required(kind));
+        Guid guid{};
+        TransportInventory match;
+        if (const auto error = transport_inventory_argument(lua, kind, guid, match); !error.empty())
+            return stack_result(lua, false, error);
+        const auto result = debit_transport_stack(kind, guid, match, *before);
+        return stack_result(lua, result.accepted, result.status, result.quantity);
     }
 
     struct StockItemMetadata
@@ -4977,6 +5056,24 @@ namespace
         return error.empty() ? stack_result(lua, true, "seeded", *quantity) : stack_result(lua, false, error);
     }
 
+    silverfish::native_transport::TransportResult restore_transport_stack(TransportKind kind,
+        const Guid& guid, const TransportInventory& match, std::int32_t quantity)
+    {
+        if (match.record)
+            return match.quantity == quantity && stock_stack(match)
+                ? silverfish::native_transport::TransportResult{true, "present", match.quantity}
+                : silverfish::native_transport::TransportResult{false,
+                    stack_status(kind, "stardust_recovery_item_conflict", "fruiting_stardust_recovery_item_conflict"),
+                    match.quantity};
+        const auto error = append_stock_transport(kind, match, guid, quantity);
+        if (!error.empty()) return {false, error};
+        TransportInventory current;
+        if (canonical_host_save() != match.save || !locate_transport(match.save, kind, guid, current).empty() ||
+            current.quantity != quantity || !stock_stack(current))
+            return {false, "mutation_unverified_stardust_restore"};
+        return {true, "restored", quantity};
+    }
+
     template <TransportKind kind>
     int lua_restore_stack(const Lua& lua)
     {
@@ -4997,16 +5094,8 @@ namespace
         {
             return stack_result(lua, false, error);
         }
-        if (match.record)
-        {
-            return match.quantity == *quantity && stock_stack(match) ? stack_result(lua, true, "present", match.quantity) :
-                stack_result(lua, false, stack_status(kind, "stardust_recovery_item_conflict", "fruiting_stardust_recovery_item_conflict"),
-                             match.quantity);
-        }
-
-        // The Lua bridge supplies this only for the persisted residual of a committed debit.
-        const auto error = append_stock_transport(kind, match, guid, *quantity);
-        return error.empty() ? stack_result(lua, true, "restored", *quantity) : stack_result(lua, false, error);
+        const auto result = restore_transport_stack(kind, guid, match, *quantity);
+        return stack_result(lua, result.accepted, result.status, result.quantity);
     }
 
     template <TransportKind kind>
@@ -5366,6 +5455,216 @@ void silverfish::native_transport::retire_resident_personal_use()
     if (Unreal::IsInGameThreadRaw() && !resident_use.session.empty()) resident_use = {};
 }
 
+std::optional<silverfish::native_transport::ResidentInventoryDrop>
+silverfish::native_transport::observe_resident_inventory_drop(const session_observation::Snapshot& snapshot,
+    Unreal::UObject* save, std::string_view host_scope)
+{
+    if (!Unreal::IsInGameThreadRaw() || !resident_use_hooks_ready) return {};
+    const auto guest = host_scope.empty() ? native_guest_join::ordinary_visit(snapshot) : std::nullopt;
+    const bool host = !host_scope.empty() && native_host_resume::ordinary_active() && !snapshot.server_connection;
+    if ((!host && (!guest || guest->save != save)) || !snapshot.world || !snapshot.driver || !snapshot.controller ||
+        !live(save) || snapshot.pawns.empty())
+    {
+        retire_resident_inventory_drops();
+        return {};
+    }
+
+    const auto& local = snapshot.pawns.front();
+    const auto scope_name = host ? host_scope : guest->scope;
+    const auto session = host ? std::string_view{} : guest->session;
+    const auto visit = host ? std::string_view{} : guest->visit;
+    auto& drop = resident_drop;
+    if (drop.world.Get() != snapshot.world || drop.driver.Get() != snapshot.driver ||
+        drop.pawn.Get() != local.actor || drop.controller.Get() != snapshot.controller ||
+        drop.save.Get() != save || drop.scope != scope_name || drop.session != session ||
+        drop.visit != visit || drop.map != snapshot.map)
+    {
+        drop = {};
+        drop.world = snapshot.world;
+        drop.driver = snapshot.driver;
+        drop.pawn = local.actor;
+        drop.controller = snapshot.controller;
+        drop.save = save;
+        drop.instance = object_field(snapshot.world, STR("OwningGameInstance"));
+        drop.scope = scope_name;
+        drop.session = session;
+        drop.visit = visit;
+        drop.map = snapshot.map;
+        drop.host = host;
+    }
+    if (!resident_drop_current())
+    {
+        retire_resident_inventory_drops();
+        return {};
+    }
+    if (drop.records.empty()) return {};
+    const auto& record = drop.records.front();
+    return ResidentInventoryDrop{record.sequence, record.body};
+}
+
+void silverfish::native_transport::consume_resident_inventory_drop(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && !resident_drop.records.empty() &&
+        resident_drop.records.front().sequence == sequence)
+        resident_drop.records.pop_front();
+}
+
+void silverfish::native_transport::retire_resident_inventory_drops()
+{
+    if (Unreal::IsInGameThreadRaw()) resident_drop = {};
+}
+
+Unreal::UObject* silverfish::native_transport::find_resident_dropped_actor(Unreal::UWorld* world,
+    Unreal::UObject* pawn, std::string_view full_name)
+{
+    if (!Unreal::IsInGameThreadRaw() || resident_drop.world.Get() != world || resident_drop.pawn.Get() != pawn ||
+        !resident_drop_current()) return nullptr;
+    const auto actor = std::ranges::find_if(resident_drop.actors, [&](const auto& entry) {
+        return entry.second.name == full_name && entry.second.actor.Get() == entry.first;
+    });
+    return actor != resident_drop.actors.end() && live(actor->first) ? actor->first : nullptr;
+}
+
+bool silverfish::native_transport::release_resident_dropped_actor(Unreal::UWorld* world,
+    Unreal::UObject* pawn, std::string_view full_name)
+{
+    if (!Unreal::IsInGameThreadRaw() || resident_drop.world.Get() != world || resident_drop.pawn.Get() != pawn ||
+        !resident_drop_current()) return false;
+    const auto found = std::ranges::find_if(resident_drop.actors, [&](const auto& entry) {
+        return entry.second.name == full_name;
+    });
+    if (found == resident_drop.actors.end()) return true;
+    if (auto* actor = found->second.actor.Get(); actor && native_guest_drop_projection::owns_actor(actor)) return false;
+    resident_drop.actors.erase(found);
+    return true;
+}
+
+bool silverfish::native_transport::resident_drop_waiting_for_adoption(Unreal::UObject* actor)
+{
+    if (!actor || !Unreal::IsInGameThreadRaw() || resident_drop.actors.empty()) return false;
+    const auto found = resident_drop.actors.find(actor);
+    return found != resident_drop.actors.end() && found->second.actor.Get() == actor &&
+        !native_guest_drop_projection::owns_actor(actor) && resident_drop_current();
+}
+
+bool silverfish::native_transport::configure_resident_transport(const session_observation::Snapshot& snapshot,
+    Unreal::UObject* save, std::string_view host_scope)
+{
+    if (!Unreal::IsInGameThreadRaw()) return false;
+    const auto guest = host_scope.empty() ? native_guest_join::ordinary_visit(snapshot) : std::nullopt;
+    const bool host = !host_scope.empty() && native_host_resume::ordinary_active() && !snapshot.server_connection;
+    if (!hooks_ready.load(std::memory_order_acquire) || (!host && (!guest || guest->save != save)) ||
+        !live(save) || snapshot.pawns.empty())
+    {
+        retire_resident_transport();
+        return false;
+    }
+    const auto name = host ? host_scope : guest->scope;
+    const auto session = host ? std::string_view{} : guest->session;
+    const auto visit = host ? std::string_view{} : guest->visit;
+    auto* pawn = snapshot.pawns.front().actor;
+    if (resident_transport.scope != name || resident_transport.session != session ||
+        resident_transport.visit != visit || resident_transport.map != snapshot.map || resident_transport.save.Get() != save ||
+        scope.pawn.Get() != pawn || scope.driver.Get() != snapshot.driver || scope.host != host)
+    {
+        retire_resident_transport();
+        resident_transport.scope = name;
+        resident_transport.session = session;
+        resident_transport.visit = visit;
+        resident_transport.map = snapshot.map;
+        resident_transport.save = save;
+    }
+    if (enroll_pawn(pawn, host) && scope.world.Get() == snapshot.world && scope.controller.Get() == snapshot.controller &&
+        scope.driver.Get() == snapshot.driver && scope.server.Get() == snapshot.server_connection && canonical_host_save() == save)
+        return true;
+    retire_resident_transport();
+    return false;
+}
+
+std::optional<silverfish::native_transport::ResidentTransportIntent> silverfish::native_transport::peek_resident_transport()
+{
+    if (!Unreal::IsInGameThreadRaw() || resident_transport.scope.empty() || !scope.host || !active_scope()) return {};
+    auto* save = canonical_host_save();
+    if (!save || save != resident_transport.save.Get()) return {};
+    if (resident_transport.intent) return resident_transport.intent;
+    if (!transport_request || !request_current(*transport_request, save) ||
+        !transport_use_eligible(scope.pawn.Get()) || resident_transport_sequence >= static_cast<std::uint64_t>(max_drop_sequence))
+        return {};
+    const auto& request = *transport_request;
+    if (Clock::now() < request.ready_after) return {};
+    auto kind = std::string_view{};
+    if (request.kind == TransportKind::Matrix)
+    {
+        Guid guid{};
+        if (!equipped_matrix_guid(save, request.equipped_actor.Get(), guid).empty() || guid != request.guid) return {};
+        kind = "matrix";
+    }
+    else
+    {
+        TransportInventory match;
+        if (!locate_transport(save, request.kind, request.guid, match).empty() || !match.record) return {};
+        kind = transport_artifact(request.kind).name;
+    }
+    const auto guid = format_guid(request.guid);
+    resident_transport.intent.emplace(ResidentTransportIntent{
+        ++resident_transport_sequence, kind, std::string{guid.data(), guid.size()}, request.entry});
+    return resident_transport.intent;
+}
+
+bool silverfish::native_transport::consume_resident_transport(std::uint64_t sequence)
+{
+    if (!Unreal::IsInGameThreadRaw() || !resident_transport.intent || resident_transport.intent->sequence != sequence)
+        return false;
+    resident_transport.intent.reset();
+    transport_request.reset();
+    return true;
+}
+
+void silverfish::native_transport::retire_resident_transport()
+{
+    if (!Unreal::IsInGameThreadRaw() || resident_transport.scope.empty()) return;
+    resident_transport = {};
+    transport_request.reset();
+    matrix_inputs = {};
+    if (!stash_screen.resident) scope = {};
+}
+
+silverfish::native_transport::TransportResult silverfish::native_transport::operate_resident_transport(
+    const session_observation::Snapshot& snapshot, Unreal::UObject* save, std::string_view host_scope,
+    std::string_view kind, std::string_view operation, std::string_view guid_text, std::int32_t quantity,
+    std::string_view payload)
+{
+    if (host_scope.empty() || !configure_resident_transport(snapshot, save, host_scope))
+        return {false, "current_transport_host_required"};
+    Guid guid{};
+    if (!parse_guid(guid_text, guid)) return {false, "invalid_transport_guid"};
+    if (kind == "matrix")
+    {
+        if (operation != "inspect" || quantity || !payload.empty()) return {false, "invalid_matrix_operation"};
+        MatrixInventory inventory;
+        if (const auto error = locate_matrix(save, guid, inventory); !error.empty()) return {false, error};
+        return inventory.row ? TransportResult{true, "present", 1} : TransportResult{false, "owned_matrix_guid_required"};
+    }
+
+    const auto artifact = std::ranges::find_if(transport_artifacts, [kind](const auto* row) { return row->name == kind; });
+    if (artifact == transport_artifacts.end()) return {false, "invalid_transport_kind"};
+    const auto transport = static_cast<TransportKind>(artifact - transport_artifacts.begin());
+    const bool stack = stackable_transport(transport);
+    TransportInventory match;
+    if (const auto error = locate_transport(save, transport, guid, match); !error.empty()) return {false, error};
+    if (operation == "inspect" && !quantity && payload.empty())
+        return {true, match.record ? "present" : "absent", match.quantity,
+            stack && stock_stack(match) ? stack_recovery_payload(transport) : std::string_view{}};
+    if (operation == "debit" && payload.empty())
+    {
+        if (!stack && !quantity) return debit_transport_cube(transport, guid, match);
+        if (stack && quantity > 0) return debit_transport_stack(transport, guid, match, quantity);
+    }
+    if (operation == "restore" && stack && quantity > 0 && payload == stack_recovery_payload(transport))
+        return restore_transport_stack(transport, guid, match, quantity);
+    return {false, "invalid_transport_operation"};
+}
+
 bool silverfish::native_transport::enroll_resident_shop(const session_observation::Snapshot& snapshot,
     Unreal::UObject* save, Unreal::UObject* screen, bool ready)
 {
@@ -5414,7 +5713,7 @@ void silverfish::native_transport::retire_resident_shop(Unreal::UObject* screen)
     if (!Unreal::IsInGameThreadRaw() || !stash_screen.resident ||
         (screen && screen != stash_screen.screen.Get())) return;
     clear_stash_screen();
-    if (!scope.host) scope = {};
+    if (!scope.host && resident_transport.scope.empty()) scope = {};
 }
 
 void silverfish::native_transport::install_hooks()
@@ -5430,6 +5729,8 @@ void silverfish::native_transport::install_hooks()
             {
                 intercept_resident_nearby(iteration, context, function, parameters);
                 intercept(iteration, context, function, parameters);
+                resident_drop_guard(iteration, context, function, parameters);
+                resident_drop_take_pre(iteration, context, function, parameters);
                 resident_use_pre(iteration, context, function, StockCall::event, parameters);
             }
         }, {false, false, mod_name, STR("Guard reflected transport use")});
@@ -5438,6 +5739,9 @@ void silverfish::native_transport::install_hooks()
         auto* function = frame.Node();
         intercept_resident_nearby(iteration, context, function, frame.Locals());
         intercept(iteration, context, function, frame.Locals());
+        resident_drop_guard(iteration, context, function, frame.Locals());
+        resident_drop_take_pre(iteration, context, function, frame.Locals());
+        resident_drop_floor_pre(iteration, context, call, frame);
         resident_use_pre(iteration, context, function, call, frame.Locals(), &frame);
     };
     hooks[1] = Hook::RegisterProcessInternalPreCallback(
@@ -5458,16 +5762,18 @@ void silverfish::native_transport::install_hooks()
         }, {false, false, mod_name, STR("Observe completed local stock item use")});
     resident_use_posts[1] = Hook::RegisterProcessInternalPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((!resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
+            if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::internal, frame);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::internal, &frame);
             if (stash_screen.resident) show_resident_shop_take_ammo(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed Blueprint item use")});
     resident_use_posts[2] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((!resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
+            if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::script, frame);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::script, &frame);
             if (stash_screen.resident) show_resident_shop_take_ammo(context, frame.Node());
@@ -5489,6 +5795,8 @@ void silverfish::native_transport::clear_scope()
     {
         scope = {};
         resident_loose_cursor = {};
+        retire_resident_inventory_drops();
+        retire_resident_transport();
         transport_request.reset();
         matrix_inputs = {};
         clear_host_drop();

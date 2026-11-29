@@ -1,5 +1,6 @@
 #include "local_bridge.hpp"
 #include "campaign_npc.hpp"
+#include "content_paths.hpp"
 #include "finite_shop.hpp"
 #include "guest_clock.hpp"
 #include "guest_consumable.hpp"
@@ -52,6 +53,7 @@
 #include "shared_loot.hpp"
 #include "world_path.hpp"
 #include "world_scene.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -70,6 +72,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -86,6 +89,7 @@
 #include <LuaType/LuaUWorld.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UObject.hpp>
@@ -108,6 +112,7 @@ namespace
     constexpr std::uint32_t input_limit = 1536;
     constexpr std::uint32_t crate_outcome_input_limit = 4096;
     constexpr std::uint32_t resident_item_use_limit = 8960;
+    constexpr std::uint32_t resident_drop_input_limit = 10496;
     constexpr std::size_t resident_container_body_limit = 8192;
     constexpr std::string_view resident_cooked_meal_action = "native-resident-cooked-meal";
     constexpr std::string_view resident_personal_consumable_action = "native-resident-personal-consumable";
@@ -187,10 +192,10 @@ namespace
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
-        resident_host_travel, resident_host_travel_release, resident_host_recovery_travel,
+        resident_host_travel, resident_host_travel_release, resident_host_recovery_travel, resident_host_scripted_travel,
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact, resident_melee_contact,
-        resident_power_report, resident_power_project, resident_power_release,
+        resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
         resident_party_host, resident_party_guest, resident_wipe_host, resident_wipe_guest,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
@@ -199,8 +204,8 @@ namespace
         resident_wallet_sync, resident_wallet_report, resident_reputation_project, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
         resident_rest_inspect, resident_rest_apply,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
-        resident_placed_claim, resident_placed_view,
-        resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
+        resident_placed_claim, resident_placed_view, resident_drop_escrow, resident_transport_stock,
+        resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim, resident_world_drop_release,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
     };
     constexpr std::string_view prop_action = "native-prop-carry";
@@ -232,6 +237,7 @@ namespace
         std::pair{"native-resident-host-creator-open", NativeCommand::resident_host_creator_open},
         std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture},
         std::pair{"native-resident-host-travel", NativeCommand::resident_host_travel},
+        std::pair{"native-resident-host-scripted-travel", NativeCommand::resident_host_scripted_travel},
         std::pair{"native-resident-host-recovery-travel", NativeCommand::resident_host_recovery_travel},
         std::pair{"native-resident-host-travel-release", NativeCommand::resident_host_travel_release}
     };
@@ -369,14 +375,20 @@ namespace
         std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
         std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
         std::pair{"native-world-loot-present-claim", NativeCommand::resident_world_loot_claim},
-        std::pair{"native-resident-placed-pickup-view", NativeCommand::resident_placed_view}
+        std::pair{"native-resident-placed-pickup-view", NativeCommand::resident_placed_view},
+        std::pair{"native-resident-inventory-drop-release", NativeCommand::resident_world_drop_release}
     };
     constexpr std::array resident_host_loot_actions{
         std::pair{"native-loot-adopt-outcome", NativeCommand::resident_crate_adopt},
         std::pair{"native-loot-claim", NativeCommand::resident_crate_claim},
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
         std::pair{"native-loot-release-escrows", NativeCommand::resident_crate_release},
-        std::pair{"native-resident-placed-pickup", NativeCommand::resident_placed_claim}
+        std::pair{"native-resident-placed-pickup", NativeCommand::resident_placed_claim},
+        std::pair{"native-resident-drop-escrow", NativeCommand::resident_drop_escrow},
+        std::pair{"native-resident-transport-stock", NativeCommand::resident_transport_stock},
+        std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
+        std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
+        std::pair{"native-resident-inventory-drop-release", NativeCommand::resident_world_drop_release}
     };
 
     bool resident_loot_command(NativeCommand action)
@@ -455,7 +467,7 @@ namespace
 
     bool resident_prop_host_fields(std::span<const std::string_view> fields)
     {
-        if (fields.size() == 17) return fields[4] == "grab";
+        if (fields.size() == 17 || fields.size() == 18) return fields[4] == "grab";
         return (fields.size() == 12 || fields.size() == prop_handoff_fields) &&
             (fields[4] == "drop" || fields[4] == "throw");
     }
@@ -508,6 +520,7 @@ namespace
                 if (action == party_host_action) return NativeCommand::resident_party_host;
                 if (action == wipe_host_action) return NativeCommand::resident_wipe_host;
                 if (action == prop_action) return NativeCommand::resident_prop_host;
+                if (action == "native-resident-ladder") return NativeCommand::resident_ladder_apply;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == rest_inspect_action) return NativeCommand::resident_rest_inspect;
@@ -2180,6 +2193,14 @@ namespace
         bool sent{}, delivered{};
     };
     thread_local std::deque<ResidentCrateRoll> resident_crate_rolls;
+    struct ResidentHostDropView
+    {
+        std::string session, visit, scope, map;
+    };
+    thread_local ResidentHostDropView resident_host_drop_view;
+    thread_local std::map<std::string, world_loot::ResidentOwnedMotion> resident_drop_motion;
+
+    namespace resident_ladder { void clear_guest(); }
 
     void clear_resident_stock_interactions()
     {
@@ -2187,8 +2208,13 @@ namespace
         resident_power.clear();
         power::clear_scope();
         resident_crate_rolls.clear();
+        resident_ladder::clear_guest();
         silverfish::native_guest_item::retire_inventory_layout();
         personal_use::retire_resident_personal_use();
+        personal_use::retire_resident_inventory_drops();
+        personal_use::retire_resident_transport();
+        resident_host_drop_view = {};
+        resident_drop_motion.clear();
         cooked_meal::retire_resident_cooked_meals();
         shop_view::clear_ordinary();
         weapon_input::retire_resident_shots();
@@ -2327,6 +2353,86 @@ namespace
         return row;
     }
 
+#include "resident_ladder_bridge.cpp.inc"
+
+    void publish_resident_inventory_drop(const silverfish::session_observation::Snapshot& connection,
+        RC::Unreal::UObject* save, std::string_view host_scope, std::string row)
+    {
+        for (int count = 0; count < 4; ++count)
+        {
+            const auto drop = personal_use::observe_resident_inventory_drop(connection, save, host_scope);
+            if (!drop) return;
+            auto record = row;
+            record.append(std::to_string(drop->sequence)).push_back('\t');
+            record.append(drop->body).push_back('\n');
+            if (!silverfish::local_bridge::queue_input(std::move(record))) return;
+            personal_use::consume_resident_inventory_drop(drop->sequence);
+        }
+    }
+
+    bool publish_resident_drop_pickup(const world_loot::ResidentPickup& pickup, std::string row)
+    {
+        row.append(pickup.epoch).append("\t").append(pickup.id).append("\t")
+            .append(std::to_string(pickup.sequence)).push_back('\n');
+        return silverfish::local_bridge::queue_input(std::move(row));
+    }
+
+    void publish_resident_drop_nearby(const world_loot::ResidentSeat& seat, std::string_view prefix)
+    {
+        for (int count = 0; count < 4; ++count)
+        {
+            const auto pickup = world_loot::resident_nearby_pickup(seat);
+            if (!pickup || !publish_resident_drop_pickup(*pickup, std::string{prefix}) ||
+                !world_loot::consume_resident_nearby_pickup(seat, pickup->sequence)) return;
+        }
+    }
+
+    void publish_resident_transport(const silverfish::session_observation::Snapshot& connection,
+        RC::Unreal::UObject* save, std::string_view scope, std::string_view prefix)
+    {
+        if (!personal_use::configure_resident_transport(connection, save, scope)) return;
+        const auto intent = personal_use::peek_resident_transport();
+        if (!intent) return;
+        std::string row{"native-resident-transport-input\t"};
+        row.append(prefix).append(std::to_string(intent->sequence)).append("\t").append(intent->kind).append("\t")
+            .append(intent->guid).append("\t").append(intent->entry);
+        const auto& pawn = connection.pawns.front();
+        for (const auto value : {pawn.x, pawn.y, pawn.z})
+        {
+            row.push_back('\t');
+            silverfish::local_bridge::append_status_number(row, value);
+        }
+        row.push_back('\n');
+        if (silverfish::local_bridge::queue_input(std::move(row)))
+            personal_use::consume_resident_transport(intent->sequence);
+    }
+
+    void publish_resident_drop_motion(const world_loot::ResidentSeat& seat, std::string_view prefix)
+    {
+        const auto samples = world_loot::resident_owned_motion(seat);
+        std::erase_if(resident_drop_motion, [&](const auto& previous) {
+            return std::ranges::find(samples, previous.first, &world_loot::ResidentOwnedMotion::id) == samples.end();
+        });
+        for (const auto& sample : samples)
+        {
+            const auto before = resident_drop_motion.find(sample.id);
+            if (before != resident_drop_motion.end() && sample.awake == before->second.awake &&
+                std::ranges::equal(sample.transform, before->second.transform, [](double a, double b) {
+                    return std::abs(a - b) < .05;
+                })) continue;
+            std::string row{prefix};
+            row.append(sample.id).append(sample.awake ? "\t1" : "\t0");
+            for (const auto value : sample.transform)
+            {
+                row.push_back('\t');
+                silverfish::local_bridge::append_status_number(row, value);
+            }
+            row.push_back('\n');
+            if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+            resident_drop_motion.insert_or_assign(sample.id, sample);
+        }
+    }
+
     namespace placed_pickup = silverfish::native_authored_pickup;
 
     bool publish_placed_pickup_press(RC::Unreal::UWorld* world, const door_input::ResidentPress& press,
@@ -2417,6 +2523,14 @@ namespace
         const bool inventory_ready = silverfish::native_guest_item::inventory_bootstrap_ready(seat.save);
         const world_loot::ResidentSeat projection{seat.world, seat.pawn, seat.save,
             visit.session, visit.visit, visit.map, visit.scope};
+        if (inventory_ready)
+        {
+            personal_use::configure_resident_transport(connection, seat.save);
+            publish_resident_inventory_drop(connection, seat.save, {},
+                resident_input_prefix("native-resident-inventory-drop-guest", visit, pawn));
+            publish_resident_drop_nearby(projection, resident_input_prefix("native-resident-world-loot-press", visit, pawn));
+            publish_resident_drop_motion(projection, resident_input_prefix("native-resident-drop-motion-guest", visit, pawn));
+        }
         for (int count = 0; count < 8; ++count)
         {
             const auto press = door_input::peek_resident_interaction();
@@ -2432,10 +2546,8 @@ namespace
             {
                 if (const auto pickup = world_loot::resident_pickup(projection, *press))
                 {
-                    auto row = resident_input_prefix("native-resident-world-loot-press", visit, pawn);
-                    row.append(pickup->epoch).append("\t").append(pickup->id).append("\t")
-                        .append(std::to_string(pickup->sequence)).push_back('\n');
-                    if (!silverfish::local_bridge::queue_input(std::move(row)) ||
+                    if (!publish_resident_drop_pickup(*pickup, resident_input_prefix(
+                            "native-resident-world-loot-press", visit, pawn)) ||
                         !door_input::consume_resident_interaction(press->sequence)) return;
                     continue;
                 }
@@ -2681,6 +2793,7 @@ namespace
                     }
                 }
                 std::string board_event, shop_event;
+                resident_ladder::observe_guest(connection, *visit);
                 publish_resident_stock_presses(seat, connection, *visit, board_event, shop_event);
                 if (stock_visit)
                 {
@@ -2732,6 +2845,8 @@ namespace
                         }
                     }
                 }
+                if (items::inventory_bootstrap_ready(visit->save))
+                    frame.append("native-resident-stock-inventory-drops\t1\n");
                 const auto view = silverfish::native_inventory_view::observe_ordinary(connection);
                 if (view)
                 {
@@ -3242,6 +3357,7 @@ namespace
         }
         append_ordinary_host_scene(frame, hosting ? &*observation : nullptr, now);
         publish_resident_rest_selection(hosting ? &*observation : nullptr);
+        resident_ladder::maintain_host(hosting ? &*observation : nullptr);
         if (hosting && !scope.empty() && scope == observation->scope)
         {
             silverfish::native_stock_prop_motion::observe_ordinary_host(*observation->connection, scope);
@@ -3292,6 +3408,7 @@ namespace
                 const auto seat = resident_door_seat(connection, save);
                 if (observation->roster && !scope.empty() && scope == observation->scope)
                 {
+                    frame.append("native-resident-stock-inventory-drops\t1\n");
                     publish_resident_host_presses(*observation, party_visit);
                     if (const auto balances = wallets::Wallet::read_balances(save))
                     {
@@ -3688,6 +3805,22 @@ namespace
         }
         if (action == NativeCommand::resident_host_recovery_travel)
             return run_wipe_travel(startup::command_world(engine), fields);
+        if (action == NativeCommand::resident_host_scripted_travel &&
+            fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
+        {
+            if (!stock_generation(value[8])) return reject("travel_source_changed");
+            std::array<guests::TravelSave, 3> saves;
+            const auto count = (fields.count - 9) / 2;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto index = 9 + 2 * i;
+                if (value[index].size() != 36 || !stock_generation(value[index + 1]))
+                    return reject("travel_source_changed");
+                saves[i] = {value[index], value[index + 1]};
+            }
+            return host::change_ordinary_scripted(startup::command_world(engine), scope, value[6], value[7],
+                value[3], value[4], value[5], value[8], std::span{saves}.first(count));
+        }
         if (action == NativeCommand::resident_host_travel &&
             fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
         {
@@ -4131,13 +4264,22 @@ namespace
         RC::Unreal::FWeakObjectPtr world, instance, stock, save;
         std::string scope, slot, crate, character, pawn;
         std::vector<escrow::StockRow> rows;
-        bool adopted{}, flushed{};
+        bool adopted{}, flushed{}, drop{};
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
+
+    struct ResidentDropClaim
+    {
+        RC::Unreal::FWeakObjectPtr world, stock;
+        std::string scope, slot, drop, operation, character, guid;
+        escrow::ClaimResult result;
+    };
+    thread_local std::deque<ResidentDropClaim> resident_drop_claims;
 
     void discard_resident_escrows(RC::Unreal::UWorld* world)
     {
         namespace save = silverfish::native_save_scope;
+        std::erase_if(resident_drop_claims, [world](const auto& claim) { return !world || claim.world.Get() != world; });
         std::erase_if(resident_escrows, [world](const auto& entry) {
             if (world && entry.world.Get() == world) return false;
             return save::reference_detached_guest_save(entry.instance.Get(), entry.save.Get(), false);
@@ -4343,7 +4485,10 @@ namespace
             sequence, error.empty() ? "accepted" : "error", error.empty() ? "-" : error});
         if (result && error.empty())
         {
-            if (result->release_pose_applied)
+            if (result->corpse)
+                append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
+                    result->actor, std::to_string(result->corpse), result->bone});
+            else if (result->release_pose_applied)
                 append_loot_columns(reply, {prop_action, area, fields[2], sequence, fields[4], fields[3],
                     result->actor, "release-pose"});
             else
@@ -4385,14 +4530,21 @@ namespace
         auto* detached = guests::find_live(roster, canonical, scope[2], scope[3], fields[3]);
         if (!detached || member == roster.guests.end() || member->state != observation::RosterMemberState::ready)
             return reply("stock_prop_carry_guest_scope");
-        const host_prop::Scope seat{world, member->pawn, detached, canonical, scope[0], scope[1], scope[2], scope[3], fields[2]};
+        const host_prop::Scope seat{world, member->pawn, detached, canonical, scope[0], scope[1], scope[2], scope[3], fields[2],
+            live->connection->pawns.front().actor};
         const auto serial = static_cast<std::uint64_t>(*sequence);
         host_prop::Result result;
         if (grabbing)
         {
             const auto location = parse_prop_axes(fields.subspan(9, 3).first<3>(), 1.0e7);
             if (!location) return reply("stock_prop_carry_position");
-            result = host_prop::grab(seat, {serial, fields[12], fields[8], *location, *pitch, *yaw});
+            if (fields.size() == 18)
+            {
+                const auto corpse = title_number<unsigned>(fields[12]);
+                if (!corpse || !*corpse || fields[13].empty()) return reply("stock_prop_carry_corpse");
+                result = host_prop::grab(seat, {serial, {}, fields[8], *location, *pitch, *yaw, *corpse, fields[13]});
+            }
+            else result = host_prop::grab(seat, {serial, fields[12], fields[8], *location, *pitch, *yaw});
         }
         else
         {
@@ -4547,19 +4699,204 @@ namespace
             delivered->delivered = true;
     }
 
+    void dispatch_resident_transport_stock(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view status, RC::Unreal::UEngine* engine)
+    {
+        if (!claim_native_command(ticket, NativeCommand::resident_transport_stock, fields.size() == 10)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto current = world && resident_status_sequence(status)
+            ? silverfish::native_host_resume::observe_ordinary(world, std::nullopt) : std::nullopt;
+        const auto quantity = title_number<std::int32_t>(fields[8]);
+        personal_use::TransportResult result{false, "current_transport_host_required"};
+        if (quantity && current && current->phase == observation::Phase::hosting && current->scope == fields[2] &&
+            current->map == fields[3] && current->roster && current->connection && !current->connection->pawns.empty())
+        {
+            const auto& pawn = current->connection->pawns.front();
+            if (pawn.name == fields[4])
+                result = personal_use::operate_resident_transport(*current->connection, pawn.save, current->scope,
+                    fields[5], fields[6], fields[7], *quantity, fields[9] == "-" ? std::string_view{} : fields[9]);
+        }
+        std::string reply;
+        append_loot_columns(reply, {"native-resident-transport-stock-reply", "1", fields[0], fields[2], fields[3], fields[4],
+            fields[5], fields[6], fields[7], result.accepted ? "accepted" : "error", result.status, std::to_string(result.quantity),
+            result.payload.empty() ? "-" : result.payload});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
+    std::string_view adopt_resident_drop(const silverfish::session_observation::HostRoster& roster,
+        RC::Unreal::UObject* stock, RC::Unreal::UObject* pawn, RC::Unreal::UObject* owner,
+        std::string_view scope, std::span<const std::string_view> fields)
+    {
+        namespace save = silverfish::native_save_scope;
+        const auto character = fields[3], drop = fields[5], slot = fields[6];
+        const auto quantity = title_number<int>(fields[8]);
+        const auto ammo = title_number<int>(fields[9]);
+        if (!quantity || !ammo || fields[11].size() > 8192 || !silverfish::content_paths::item_class(fields[10]))
+            return "native_drop_item_unavailable";
+
+        if (const auto existing = find_resident_escrow(slot); existing != resident_escrows.end())
+        {
+            if (!existing->drop || !escrow_belongs_to(*existing, roster, stock, scope) ||
+                existing->crate != drop || existing->character != character || existing->pawn != fields[4] ||
+                existing->rows.size() != 1 || existing->rows.front().guid != fields[7] ||
+                existing->rows.front().class_path != fields[10] || existing->rows.front().text != fields[11])
+                return "native_drop_escrow_conflict";
+            return existing->adopted ? "" : "mutation_unverified_native_drop_adoption";
+        }
+
+        discard_resident_escrows(roster.world);
+        auto* instance = resident_game_instance(roster.world);
+        if (!instance || resident_escrows.size() >= 128) return "native_drop_escrow_capacity";
+        const auto prepared = save::prepare_detached_guest_generation(roster.world, roster.controller, roster.pawn,
+            stock, scope, {});
+        if (!prepared.save) return prepared.reason;
+        ResidentEscrow entry{roster.world, instance, stock, prepared.save, std::string{scope}, std::string{slot},
+            std::string{drop}, std::string{character}, std::string{fields[4]},
+            {{std::string{fields[7]}, std::string{fields[10]}, std::string{fields[11]}}}};
+        entry.drop = true;
+        resident_escrows.push_back(std::move(entry));
+        if (!save::reference_detached_guest_save(instance, prepared.save, true))
+        {
+            resident_escrows.pop_back();
+            return "native_drop_escrow_reference";
+        }
+        auto error = escrow::import_stock_rows(prepared.save, 1, resident_escrows.back().rows);
+        if (error.empty())
+            error = escrow::adopt_stock_drop(roster.world, pawn, owner, stock, prepared.save, fields[7], *quantity, *ammo);
+        if (error.empty()) resident_escrows.back().adopted = true;
+        else if (!error.starts_with("mutation_unverified_") &&
+            save::reference_detached_guest_save(instance, prepared.save, false))
+            resident_escrows.pop_back();
+        return error;
+    }
+
+    escrow::ClaimResult claim_resident_drop(const silverfish::session_observation::HostRoster& roster,
+        RC::Unreal::UObject* stock, RC::Unreal::UObject* pawn, RC::Unreal::UObject* owner,
+        std::string_view scope, std::span<const std::string_view> fields)
+    {
+        namespace save = silverfish::native_save_scope;
+        const auto character = fields[3], drop = fields[5], slot = fields[6], guid = fields[7], operation = fields[8];
+        discard_resident_escrows(roster.world);
+        for (const auto& cached : resident_drop_claims)
+        {
+            if (cached.world.Get() != roster.world || cached.stock.Get() != stock || cached.scope != scope ||
+                cached.slot != slot) continue;
+            if (cached.drop != drop || cached.operation != operation || cached.character != character || cached.guid != guid)
+                return {false, "native_drop_already_claimed"};
+            return cached.result;
+        }
+
+        RC::Unreal::UObject* scratch{};
+        if (const auto entry = find_resident_escrow(slot); entry != resident_escrows.end())
+        {
+            if (!entry->drop || !entry->adopted || !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != drop ||
+                entry->rows.size() != 1 || entry->rows.front().guid != guid) return {false, "native_drop_escrow_scope"};
+            scratch = entry->save.Get();
+        }
+        else
+        {
+            const auto loaded = save::prepare_detached_guest_generation(roster.world, roster.controller, roster.pawn,
+                stock, scope, slot);
+            if (!loaded.save) return {false, loaded.reason};
+            scratch = loaded.save;
+        }
+
+        if (resident_drop_claims.size() >= 128) resident_drop_claims.pop_front();
+        auto& attempt = resident_drop_claims.emplace_back(ResidentDropClaim{roster.world, stock, std::string{scope},
+            std::string{slot}, std::string{drop}, std::string{operation}, std::string{character},
+            std::string{guid}, {false, "mutation_unverified_native_drop_claim"}});
+        attempt.result = escrow::claim_dropped_stock_row(roster.world, pawn, owner, stock, scratch, guid);
+        auto result = attempt.result;
+        if (!result.accepted && !result.status.starts_with("mutation_unverified_")) resident_drop_claims.pop_back();
+        return result;
+    }
+
+    void dispatch_resident_drop_escrow(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view status, RC::Unreal::UEngine* engine)
+    {
+        namespace host = silverfish::native_host_resume;
+        namespace guests = silverfish::native_host_guest_save;
+        namespace session = silverfish::session_observation;
+        namespace save = silverfish::native_save_scope;
+        const bool adopt = fields.size() == 12 && fields[2] == "adopt";
+        const bool claim = fields.size() == 9 && fields[2] == "claim";
+        if (!claim_native_command(ticket, NativeCommand::resident_drop_escrow, adopt || claim)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto scope = save::selected_id();
+        const auto game = world && resident_status_sequence(status) && native_scope_id(scope)
+            ? host::observe_ordinary(world, std::nullopt) : std::nullopt;
+        const auto area = session::world_package(world);
+        escrow::ClaimResult result{false, "native_drop_owner_unavailable"};
+        if (game && game->phase == session::Phase::hosting && game->roster && game->connection &&
+            !game->connection->pawns.empty() && game->scope == scope && native_scope_id(fields[5]) &&
+            stock_generation(fields[6]) && (adopt || native_scope_id(fields[8])))
+        {
+            const auto& roster = *game->roster;
+            const auto& local = game->connection->pawns.front();
+            auto* pawn = local.actor;
+            auto* owner = local.save;
+            if (fields[3] == "host")
+            {
+                if (fields[4] != local.name) owner = nullptr;
+            }
+            else
+            {
+                const auto guest = std::ranges::find(roster.guests, fields[4], &session::RosterMember::pawn_name);
+                pawn = guest == roster.guests.end() ? nullptr : guest->pawn;
+                owner = pawn ? guests::find_live(roster, local.save, scope, fields[3], fields[4]) : nullptr;
+                if (owner)
+                {
+                    const auto retained = guests::retain(roster, local.save, scope, fields[3], fields[4]);
+                    if (!retained.accepted) owner = nullptr;
+                }
+            }
+            if (owner && pawn)
+            {
+                if (adopt)
+                {
+                    const auto error = adopt_resident_drop(roster, local.save, pawn, owner, scope, fields);
+                    result = {error.empty(), error.empty() ? "adopted" : error};
+                }
+                else
+                {
+                    result = claim_resident_drop(roster, local.save, pawn, owner, scope, fields);
+                    if (result.accepted && owner == local.save)
+                        silverfish::native_inventory_view::refresh_ordinary_pickup(*game->connection, owner);
+                }
+            }
+        }
+
+        std::string reply;
+        append_loot_columns(reply, {"native-resident-drop-escrow-reply", "1", fields[0], fields[2], area,
+            fields[5], fields[6], result.accepted ? "accepted" : "error", result.status});
+        if (result.accepted && result.inventory)
+        {
+            append_loot_columns(reply, {"native-pickup-inventory-row", result.inventory->guid, result.inventory->text});
+            if (result.status == "merged")
+                append_loot_columns(reply, {"native-loot-stack-merge", fields[7], result.inventory_guid,
+                    std::to_string(result.amount), std::to_string(result.before), std::to_string(result.after)});
+        }
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
     std::optional<world_loot::ResidentItem> parse_resident_loot_item(std::string_view raw)
     {
-        const auto row = split_fixed_fields<13>(raw, '|');
-        if (!row || (*row)[2] != "carry") return {};
-        const auto count = title_number<int>(row->back());
-        if (!count || *count < 0) return {};
-        world_loot::ResidentItem item{(*row)[0], (*row)[1]};
+        auto owned = split_fixed_fields<14>(raw, '|');
+        const auto remote = owned ? std::nullopt : split_fixed_fields<13>(raw, '|');
+        const auto row = owned ? std::span<const std::string_view>{*owned}.first(13)
+            : remote ? std::span<const std::string_view>{*remote} : std::span<const std::string_view>{};
+        if (row.empty() || (row[2] != "carry" && row[2] != "moving")) return {};
+        const auto count = title_number<int>(row.back());
+        if (!count || *count < 0 || (owned && owned->back().empty())) return {};
+        world_loot::ResidentItem item{row[0], row[1]};
         item.count = *count;
+        item.moving = row[2] == "moving";
+        if (owned) item.local_actor = owned->back();
         std::size_t index = 3;
         for (auto* group : {&item.position, &item.rotation, &item.scale})
             for (auto& component : *group)
             {
-                const auto value = title_number<double>((*row)[index++]);
+                const auto value = title_number<double>(row[index++]);
                 if (!value || !std::isfinite(*value)) return {};
                 component = *value;
             }
@@ -4567,15 +4904,16 @@ namespace
     }
 
     void dispatch_resident_world_loot(std::int64_t ticket, NativeCommand action,
-        std::span<const std::string_view> fields, std::string_view status, RC::Unreal::UEngine* engine)
+        std::span<const std::string_view> fields, std::string_view status, RC::Unreal::UEngine* engine, bool host_seat)
     {
         namespace guest = silverfish::native_guest_join;
         namespace session = silverfish::session_observation;
         namespace items = silverfish::native_guest_item;
         const bool frame = action == NativeCommand::resident_world_loot_frame;
         const bool claim = action == NativeCommand::resident_world_loot_claim;
+        const bool release = action == NativeCommand::resident_world_drop_release;
         const bool valid = frame ? fields.size() >= 5 && fields.size() <= 69
-            : claim ? fields.size() == 12 : fields.size() == 6;
+            : claim ? !host_seat && fields.size() == 12 : fields.size() == 6;
         if (!claim_native_command(ticket, action, valid)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = fields[frame ? 2 : 4];
@@ -4584,21 +4922,28 @@ namespace
         std::string pawn_name, output, body;
         std::string_view error = "world_loot_frame_scope_unavailable";
         if (world && resident_status_sequence(status) > 0 && native_scope_id(epoch) && metadata &&
+            native_scope_id((*metadata)[0]) && native_scope_id((*metadata)[1]) && native_scope_id((*metadata)[2]) &&
             area == session::world_package(world))
         {
-            const auto observed = guest::observe_ordinary(world, std::nullopt);
-            if (observed && observed->phase == session::Phase::connected && observed->connection &&
-                !observed->connection->pawns.empty())
+            const auto host = host_seat ? silverfish::native_host_resume::observe_ordinary(world, std::nullopt) : std::nullopt;
+            const auto client = host_seat ? std::nullopt : guest::observe_ordinary(world, std::nullopt);
+            const auto* connection = host && host->phase == session::Phase::hosting && host->connection
+                ? &*host->connection : client && client->phase == session::Phase::connected && client->connection
+                ? &*client->connection : nullptr;
+            if (connection && !connection->pawns.empty())
             {
-                const auto& connection = *observed->connection;
-                const auto visit = guest::ordinary_visit(connection);
-                const auto& pawn = connection.pawns.front();
-                if (visit && items::inventory_bootstrap_ready(visit->save) &&
-                    *metadata == std::array{visit->session, visit->visit, visit->scope, std::string_view{pawn.name}})
+                const auto& pawn = connection->pawns.front();
+                const auto visit = host_seat ? std::nullopt : guest::ordinary_visit(*connection);
+                auto* save = host_seat ? pawn.save : visit ? visit->save : nullptr;
+                const auto pinned = host_seat
+                    ? host->roster && host->scope == (*metadata)[2] && pawn.name == (*metadata)[3]
+                    : visit && items::inventory_bootstrap_ready(visit->save) &&
+                        *metadata == std::array{visit->session, visit->visit, visit->scope, std::string_view{pawn.name}};
+                if (save && pinned)
                 {
                     pawn_name = pawn.name;
-                    const world_loot::ResidentSeat seat{world, pawn.actor, visit->save, visit->session, visit->visit,
-                        visit->map, visit->scope};
+                    const world_loot::ResidentSeat seat{world, pawn.actor, save, (*metadata)[0], (*metadata)[1],
+                        area, (*metadata)[2], host_seat};
                     if (frame)
                     {
                         std::vector<world_loot::ResidentItem> rows;
@@ -4610,6 +4955,10 @@ namespace
                             const auto result = world_loot::apply_resident_frame(seat, epoch, rows);
                             error = result.error;
                             if (error.empty())
+                            {
+                                if (host_seat)
+                                    resident_host_drop_view = {std::string{seat.session}, std::string{seat.visit},
+                                        std::string{seat.scope}, std::string{seat.map}};
                                 for (const auto& item : result.items)
                                 {
                                     if (item.error.empty())
@@ -4619,7 +4968,12 @@ namespace
                                         append_loot_columns(body, {"native-world-loot-projection-error", area, epoch,
                                             item.id, item.class_path, item.error});
                                 }
+                            }
                         }
+                    }
+                    else if (release)
+                    {
+                        if (personal_use::release_resident_dropped_actor(world, pawn.actor, fields[3])) error = {};
                     }
                     else if (native_scope_id(fields[3]))
                     {
@@ -4627,7 +4981,7 @@ namespace
                         {
                             if (world_loot::retire_resident_item(seat, epoch, fields[3])) error = {};
                         }
-                        else if (fields[5] == visit->visit && fields[7] == "-")
+                        else if (visit && fields[5] == visit->visit && fields[7] == "-")
                         {
                             const auto before = title_number<int>(fields[11]);
                             if (fields[11] == "-" || (before && *before > 0))
@@ -4639,6 +4993,7 @@ namespace
                                 {
                                     if (world_loot::retire_resident_item(seat, epoch, fields[3]))
                                     {
+                                        silverfish::native_inventory_view::refresh_ordinary_pickup(*connection, save);
                                         error = {};
                                         body = "retired||";
                                         body.append(result);
@@ -4654,14 +5009,14 @@ namespace
         }
         if (frame)
         {
-            append_loot_columns(output, {"native-world-loot-frame-reply", "1", fields[0], "connected", area,
+            append_loot_columns(output, {"native-world-loot-frame-reply", "1", fields[0], host_seat ? "hosting" : "connected", area,
                 pawn_name.empty() ? "-" : pawn_name, epoch, error.empty() ? "accepted" : "error",
                 error.empty() ? "stock world loot synchronized" : error});
             if (error.empty()) output.append(body);
         }
         else
             append_loot_columns(output, {"pickup-presentation-ack", fields[0], error.empty() ? "accepted" : "error",
-                error.empty() ? (claim ? std::string_view{body} : "stock world loot retired") : error});
+                error.empty() ? (claim ? std::string_view{body} : release ? "stock drop released" : "stock world loot retired") : error});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
@@ -5687,6 +6042,19 @@ namespace
         const auto& connection = *host.connection;
         if (!door_input::configure_resident_host_interaction(connection, host.scope)) return;
         const auto& local = connection.pawns.front();
+        std::string prefix{host.scope};
+        prefix.append("\t").append(host.map).append("\t").append(local.name).push_back('\t');
+        publish_resident_transport(connection, local.save, host.scope, prefix);
+        publish_resident_inventory_drop(connection, local.save, host.scope, "native-resident-inventory-drop-host\t" + prefix);
+        const bool projected = host.scope == resident_host_drop_view.scope && host.map == resident_host_drop_view.map;
+        const world_loot::ResidentSeat seat{connection.world, local.actor, local.save, resident_host_drop_view.session,
+            resident_host_drop_view.visit, host.map, host.scope, true};
+        const auto pickup_prefix = "native-resident-world-loot-host\t" + prefix;
+        if (projected)
+        {
+            publish_resident_drop_nearby(seat, pickup_prefix);
+            publish_resident_drop_motion(seat, "native-resident-drop-motion-host\t" + prefix);
+        }
         for (int count = 0; count < 8; ++count)
         {
             const auto press = door_input::peek_resident_interaction();
@@ -5696,6 +6064,11 @@ namespace
                 std::string row{"native-resident-placed-pickup-host\t"};
                 row.append(host.scope).append("\t").append(host.map).append("\t").append(local.name).push_back('\t');
                 if (!publish_placed_pickup_press(connection.world, *press, std::move(row))) break;
+            }
+            else if (projected && !press->revive_candidate)
+            {
+                if (const auto pickup = world_loot::resident_pickup(seat, *press))
+                    if (!publish_resident_drop_pickup(*pickup, pickup_prefix)) break;
             }
             else if (press->revive_candidate && !party_visit.empty())
             {
@@ -6215,6 +6588,8 @@ namespace
             dispatch_resident_melee(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_prop_host)
             dispatch_resident_prop_host(ticket, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_ladder_apply)
+            dispatch_resident_ladder(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_prop_arm || action == NativeCommand::resident_prop_refuse)
             dispatch_resident_prop_guest(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_power_report)
@@ -6266,8 +6641,12 @@ namespace
             if (action == NativeCommand::resident_placed_claim || action == NativeCommand::resident_placed_view)
                 dispatch_placed_pickup(ticket, action, fields, engine);
             else if (action == NativeCommand::resident_world_loot_frame || action == NativeCommand::resident_world_loot_claim ||
-                action == NativeCommand::resident_world_loot_retire)
-                dispatch_resident_world_loot(ticket, action, fields, *snapshot, engine);
+                action == NativeCommand::resident_world_loot_retire || action == NativeCommand::resident_world_drop_release)
+                dispatch_resident_world_loot(ticket, action, fields, *snapshot, engine, native_owner == ResidentOwner::host);
+            else if (action == NativeCommand::resident_transport_stock)
+                dispatch_resident_transport_stock(ticket, fields, *snapshot, engine);
+            else if (action == NativeCommand::resident_drop_escrow)
+                dispatch_resident_drop_escrow(ticket, fields, *snapshot, engine);
             else dispatch_resident_crate(ticket, action, fields, *snapshot, engine);
         }
         else if (resident_guest_command(action))
@@ -6803,7 +7182,7 @@ extern "C" __declspec(dllexport) int SilverfishBridgeInputReadyV1()
 
 extern "C" __declspec(dllexport) std::uint32_t SilverfishBridgeMaxInputRecordV1()
 {
-    return resident_item_use_limit;
+    return resident_drop_input_limit;
 }
 
 extern "C" __declspec(dllexport) int SilverfishBridgeEnableCrateOutcomeInputV1(std::uint32_t record_capacity)
@@ -7054,6 +7433,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool power_project = native_action == NativeCommand::resident_power_project;
     const bool power_release = native_action == NativeCommand::resident_power_release;
     const bool host_carry = native_action == NativeCommand::resident_prop_host;
+    const bool ladder_apply = native_action == NativeCommand::resident_ladder_apply;
     const bool guest_carry_arm = native_action == NativeCommand::resident_prop_arm;
     const bool guest_carry_refuse = native_action == NativeCommand::resident_prop_refuse;
     const bool resident_weather = resident_weather_command(native_action);
@@ -7092,7 +7472,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
             !resident_reload && !resident_layout && !resident_consumable && !resident_combat && !power_report &&
             !resident_quest && !resident_merchant && !resident_ammo_host && !resident_wallet_report &&
-            !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry && !party_host && !wipe_host)) return 0;
+            !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry && !ladder_apply && !party_host && !wipe_host)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
@@ -7110,6 +7490,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_combat && parsed->count != 8) ||
             (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||
             (host_carry && !resident_prop_host_fields({parsed->values.data(), parsed->count})) ||
+            (ladder_apply && parsed->count != 11) ||
             ((party_host || party_guest) && parsed->count != party_projection_fields) ||
             ((wipe_host || wipe_guest) && parsed->count != wipe_fields) ||
             (guest_carry_arm && parsed->count != 6) || (guest_carry_refuse && parsed->count != 3) ||
@@ -7421,7 +7802,10 @@ namespace silverfish::local_bridge
         const bool resident_container = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
             record.starts_with(resident_personal_consumable_input) &&
             std::string_view(record).substr(record.rfind('\t') + 1).starts_with("kit|");
-        const auto limit = resident_container ? resident_item_use_limit :
+        const bool resident_drop = !coop_lua_registered &&
+            ((native_resident_owner == ResidentOwner::guest && record.starts_with("native-resident-inventory-drop-guest\t")) ||
+             (native_resident_owner == ResidentOwner::host && record.starts_with("native-resident-inventory-drop-host\t")));
+        const auto limit = resident_drop ? resident_drop_input_limit : resident_container ? resident_item_use_limit :
             crate_outcome_input_enabled && record.starts_with("loot-crate-open\t")
             ? crate_outcome_input_limit : input_limit;
         if (!attached || record.empty() || record.size() > limit || input.size() >= input_capacity) return false;

@@ -20,6 +20,7 @@ namespace silverfish::native_stock_host_guest_prop
         RC::Unreal::UObject* detached{};
         RC::Unreal::UObject* canonical{};
         std::string_view session, visit, scope, character, lease;
+        RC::Unreal::UObject* local_pawn{};
     };
 
     struct Grab
@@ -28,6 +29,8 @@ namespace silverfish::native_stock_host_guest_prop
         std::string_view actor, item_class;
         Vector location{};
         double pitch{}, yaw{};
+        unsigned corpse{};
+        std::string_view bone;
     };
 
     struct Pose
@@ -56,6 +59,8 @@ namespace silverfish::native_stock_host_guest_prop
         std::uint64_t sequence{};
         int remaining_ms{};
         bool accepted{}, release_pose_applied{};
+        unsigned corpse{};
+        std::string bone;
     };
 
     // Game thread only. The wire worker owns reliable action deduplication.

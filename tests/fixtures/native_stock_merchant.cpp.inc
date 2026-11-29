@@ -570,3 +570,126 @@ namespace
             "stock-shop-sell-pressed", request.pawn);
     }
 }
+
+namespace
+{
+    constexpr auto dialogue_shop_npc = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:"
+        "PersistentLevel.NPC_Castaway_C_1");
+    constexpr auto dialogue_shop_target = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:"
+        "PersistentLevel.Shop_BP_C_3");
+
+    U::UObject* stock_trade_response(U::UObject* dialogue, std::wstring_view signal)
+    {
+        auto* panel = object_field(dialogue, STR("VerticalBox_PlayerResponces"));
+        if (!exact(panel, STR("/Script/UMG.VerticalBox"))) return nullptr;
+        merchant_calls::Call count{panel, STR("/Script/UMG.PanelWidget:GetChildrenCount"), 1, 4};
+        merchant_calls::Call child{panel, STR("/Script/UMG.PanelWidget:GetChildAt"), 2, 16};
+        auto* count_out = count.param<U::FIntProperty>(STR("ReturnValue"), 0, 4, true);
+        auto* type = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct"));
+        auto* pings = field<U::FArrayProperty>(type, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
+        auto* entry_text = pings ? U::CastField<U::FStrProperty>(pings->GetInner()) : nullptr;
+        if (!count_out || !child.param<U::FIntProperty>(STR("Index"), 0, 4) ||
+            !child.object(STR("ReturnValue"), 8, STR("/Script/UMG.Widget"), true) || !entry_text) return nullptr;
+        count.invoke(panel);
+        const auto length = count_out->GetPropertyValueInContainer(count.data.data());
+        if (length <= 0 || length > 16) return nullptr;
+
+        U::UObject* match{};
+        for (int index = 0; index < length; ++index)
+        {
+            child.copy_at(0, index);
+            child.invoke(panel);
+            auto* response = child.output(8);
+            auto* entry = field<U::FStructProperty>(response, STR("Entry"));
+            if (!exact(response, stock_dialogue_response) || object_field(response, STR("ParentWidget_Ref")) != dialogue ||
+                !entry || entry->GetStruct().Get() != type) continue;
+            U::FScriptArrayHelper callbacks(pings,
+                pings->ContainerPtrToValuePtr<void>(entry->ContainerPtrToValuePtr<void>(response)));
+            if (callbacks.Num() != 1) continue;
+            const auto& value = entry_text->GetPropertyValue(callbacks.GetRawPtr(0));
+            if (value.Len() != static_cast<int>(signal.size()) || std::wstring_view{*value, signal.size()} != signal)
+                continue;
+            if (match) return nullptr;
+            match = response;
+        }
+        return match;
+    }
+
+    std::string stock_dialogue_shop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = seat.pawn.Get();
+        auto* npc = find<U::AActor>(dialogue_shop_npc);
+        auto* merchant = find<U::AActor>(dialogue_shop_target);
+        auto* sphere = object_field(npc, STR("Sphere_Interact"));
+        if (!stock_merchant_fixture_enabled() || session::world_package(world) != stock_merchant_map ||
+            !exact(npc, STR("/Game/Classes/NPCs/NPC_Characters/NPC_Castaway.NPC_Castaway_C")) ||
+            npc->GetWorld() != world || !bool_field(npc, STR("Alive"), true) ||
+            !exact(sphere, STR("/Script/Engine.SphereComponent")) || sphere->GetOuterPrivate() != npc ||
+            !silverfish::finite_shop::supports_mounted_shop(world, merchant))
+            return "stock_dialogue_shop_fixture_scope_unavailable";
+        const auto point = zone_fixture_vector(sphere, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!point) return "stock_dialogue_shop_fixture_sphere_unavailable";
+
+        if (request.action == 120 && role == Role::host)
+        {
+            auto* remote = stock_merchant_remote(seat, request.pawn);
+            if (!remote) return "stock_dialogue_shop_fixture_guest_unavailable";
+            const auto positioned = stock_board_approach(seat, request, npc, *point, "stock-dialogue-shop-staged");
+            if (!positioned.starts_with("stock-dialogue-shop-staged\t")) return positioned;
+            const auto box = zone_fixture_vector(object_field(merchant, STR("Box")), STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            auto* range = field<U::FDoubleProperty>(remote, STR("InteractionRange"));
+            if (!box || !range) return "stock_dialogue_shop_fixture_direct_reach_unavailable";
+            const auto origin = remote->K2_GetActorLocation();
+            const auto reach = range->GetPropertyValueInContainer(remote);
+            const auto distance = std::hypot(origin.X() - (*box)[0], origin.Y() - (*box)[1], origin.Z() - (*box)[2]);
+            const bool direct = std::isfinite(reach) && distance < reach &&
+                silverfish::finite_shop::supports_stock_counter(world, merchant);
+            return std::format("{}\t{}\t{:.4f}\t{:.4f}", positioned, direct, distance, reach);
+        }
+        if (role != Role::client) return "stock_dialogue_shop_fixture_client_required";
+
+        ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        if (request.action == 121)
+        {
+            if (stack.size() != 0) return "stock_dialogue_shop_fixture_menu_busy";
+            const auto pressed = silverfish::stock_door_fixture::press(pawn, sphere, *point, stock_merchant_flag);
+            return pressed == "stock_interact_pressed" ? "stock-dialogue-shop-interact" : std::string(pressed);
+        }
+        auto* top = stack.at(stack.size() - 1);
+        const bool dialogue = exact(top, stock_dialogue_menu) && object_field(top, STR("Speaking_NPC")) == npc &&
+            stock_board_widget_owner(seat, top);
+        MerchantMenu menu;
+        if (request.action == 122)
+        {
+            if (!dialogue) return "stock_dialogue_shop_waiting_dialogue";
+            auto* response = stock_trade_response(top, STR("Trade_Cast"));
+            auto* pressed = stock_board_button(response, stock_dialogue_click);
+            if (!pressed) return "stock_dialogue_shop_waiting_response";
+            response->ProcessEvent(pressed, nullptr);
+            return "stock-dialogue-shop-choice";
+        }
+        if (request.action == 123)
+        {
+            if (stack.size() == 0) return "stock-dialogue-shop-closed";
+            if (!dialogue && !menu.bind(seat, merchant)) return "stock_dialogue_shop_fixture_other_menu";
+            auto* controller = seat.controller.Get();
+            auto* close = controller->GetClassPrivate()->GetFunctionByNameInChain(
+                U::FName{STR("CloseMenu"), U::FNAME_Find});
+            auto* result = field<U::FBoolProperty>(close, STR("Success"));
+            if (!result || close->GetOuterPrivate() != controller->GetClassPrivate() || close->GetNumParms() != 1 ||
+                close->GetParmsSize() != 1 || result->GetOffset_Internal() != 0 ||
+                !result->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm)) return "stock_dialogue_shop_fixture_close_unavailable";
+            bool success{};
+            controller->ProcessEvent(close, &success);
+            ObjectArray after(controller, STR("MenuStack"));
+            return after.size() == 0 ? "stock-dialogue-shop-closed" : "stock_dialogue_shop_waiting_close";
+        }
+        if (request.action != 124 || !menu.bind(seat, merchant)) return "stock_dialogue_shop_waiting_screen";
+        const auto view = stock_merchant_state(silverfish::native_shop_view::rows(world), "ready");
+        const auto cards = stock_merchant_catalog_cards(menu);
+        if (!view || (*view)[5] != RC::to_utf8_string(merchant->GetFullName()) || !cards || *cards < 1 ||
+            std::to_string(*cards) != (*view)[8]) return "stock_dialogue_shop_waiting_stock";
+        return std::format("stock-dialogue-shop-ready\t{}\t{}\t{}", (*view)[2], (*view)[6], *cards);
+    }
+}

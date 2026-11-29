@@ -29,6 +29,8 @@ namespace silverfish::campaign_npc
     void clear_resident_identities(RC::Unreal::UWorld* world = nullptr);
     std::string resident_npc_key(RC::Unreal::UWorld*, RC::Unreal::UObject* npc);
     RC::Unreal::AActor* resolve_resident_npc(RC::Unreal::UWorld*, std::string_view key);
+    unsigned resident_corpse_number(RC::Unreal::UWorld*, RC::Unreal::UObject* npc);
+    RC::Unreal::AActor* resolve_resident_corpse(RC::Unreal::UWorld*, unsigned number);
     void install_hooks();
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);

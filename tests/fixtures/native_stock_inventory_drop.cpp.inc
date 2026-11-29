@@ -1,0 +1,313 @@
+// Included after the private stock placed pickup fixture.
+#include <map>
+namespace
+{
+    constexpr auto stock_drop_screen_class = STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C");
+    constexpr auto stock_drop_ammo_class = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
+    constexpr auto stock_drop_ammo_asset = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP");
+    constexpr auto stock_drop_campfire = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:"
+        "PersistentLevel.SavePoint_BP_C_3");
+    constexpr int stock_drop_ammo_units = 9;
+
+    bool stock_inventory_drop_fixture_enabled()
+    {
+        return zone_fixture_enabled() && stock_inventory_fixture_enabled() && stock_crate_fixture_enabled() &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF");
+    }
+
+    struct StockDropKind
+    {
+        bool stack;
+        const U::TCHAR *klass, *asset;
+        int rounds;
+    };
+
+    std::optional<StockDropKind> stock_drop_kind(std::string_view name)
+    {
+        if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
+        if (name == "ammo") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
+        return {};
+    }
+
+    std::optional<std::string> stock_drop_backpack(U::UObject* save, const StockDropKind& kind, const MerchantItems& items)
+    {
+        auto* backpack = items.array(save, STR("PlayerBackpack"));
+        auto* type = load_fixture_item_class(kind.klass, kind.asset);
+        if (!backpack || !type) return {};
+        U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        if (rows.Num() < 0 || rows.Num() > stock_merchant_row_limit) return {};
+        std::map<std::string, int> matching;
+        for (int index = 0; index < rows.Num(); ++index)
+        {
+            const auto* row = rows.GetRawPtr(index);
+            if (items.type(row) != type) continue;
+            const auto guid = items.identity(row);
+            const auto rounds = items.rounds->GetPropertyValueInContainer(row);
+            if (guid == MerchantGuid{} || rounds < 0 || rounds > 1000000 ||
+                !matching.try_emplace(stock_merchant_identity(guid), rounds).second) return {};
+        }
+        std::string result;
+        for (const auto& [guid, rounds] : matching)
+        {
+            if (!result.empty()) result += ',';
+            result += std::format("{}:{}", guid, rounds);
+        }
+        return result.empty() ? "-" : result;
+    }
+
+    bool stock_drop_seed(U::UObject* save, U::AActor* pawn, const MerchantItems& items,
+        const StockDropKind& kind, const MerchantGuid& guid)
+    {
+        if (!kind.stack) return stock_merchant_seed_rifle(save, pawn, items, guid) == guid;
+        auto* backpack = items.array(save, STR("PlayerBackpack"));
+        auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
+        auto* type = load_fixture_item_class(kind.klass, kind.asset);
+        auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
+        if (!row || !live(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            !bool_field(defaults, STR("Stacks"), true)) return false;
+        U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        if (rows.Num() < 0 || rows.Num() >= stock_merchant_row_limit) return false;
+        for (int index = 0; index < rows.Num(); ++index)
+            if (items.identity(rows.GetRawPtr(index)) == guid) return false;
+        const auto destroy = [row](void* value) { row->DestroyAndFreeValue(value); };
+        const std::unique_ptr<void, decltype(destroy)> value(row->AllocateAndInitializeValue(), destroy);
+        if (!value || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()) ||
+            items.type(value.get()) != type || items.rounds->GetPropertyValueInContainer(value.get()) != kind.rounds)
+            return false;
+        std::memcpy(items.guid->ContainerPtrToValuePtr<void>(value.get()), guid.data(), sizeof(guid));
+        const int index = rows.AddValue();
+        row->CopyCompleteValue(rows.GetRawPtr(index), value.get());
+        if (row->Identical(rows.GetRawPtr(index), value.get())) return true;
+        rows.RemoveValues(index, 1);
+        return false;
+    }
+
+    bool stock_drop_menu(const Seat& seat, MerchantMenu& menu)
+    {
+        ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        menu.screen = stack.at(0);
+        if (stack.size() != 1 || !exact(menu.screen, stock_drop_screen_class) ||
+            menu.screen->GetWorld() != seat.world.Get() || !mounted(menu.screen)) return false;
+        merchant_calls::Call owner{menu.screen, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, 8};
+        if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return false;
+        owner.invoke(menu.screen);
+        if (owner.output(0) != seat.pawn.Get()) return false;
+        menu.manager = object_field(menu.screen, STR("ItemManager"));
+        menu.backpack = object_field(menu.screen, STR("BackpackPanel"));
+        menu.panel = object_field(menu.screen, STR("FloorPanel"));
+        return exact(menu.manager, stock_merchant_manager) && live(menu.backpack) && live(menu.panel) &&
+            object_field(menu.backpack, STR("Target")) == seat.instance.Get() &&
+            object_field(menu.manager, STR("ParentScreen")) == menu.screen &&
+            object_field(menu.backpack, STR("ItemManager")) == menu.manager &&
+            object_field(menu.panel, STR("ItemManager")) == menu.manager;
+    }
+
+    U::UObject* stock_drop_card(const MerchantMenu& menu, U::UObject* panel, const MerchantItems& items,
+        const MerchantGuid& guid, const U::UClass* type, int rounds)
+    {
+        ObjectArray cards(panel, STR("Cards"));
+        if (guid == MerchantGuid{} || !type || cards.size() < 1 || cards.size() > stock_merchant_row_limit) return nullptr;
+        U::UObject* found{};
+        for (int index = 0; index < cards.size(); ++index)
+        {
+            auto* card = cards.at(index);
+            if (!exact(card, stock_merchant_card) || object_field(card, STR("InventoryWidget")) != panel ||
+                object_field(card, STR("ItemManager")) != menu.manager) continue;
+            auto* item = field<U::FStructProperty>(card, STR("Item"));
+            if (!item || item->GetStruct().Get() != items.row) continue;
+            const auto* row = item->ContainerPtrToValuePtr<void>(card);
+            if (items.identity(row) != guid) continue;
+            if (found || items.type(row) != type ||
+                (rounds >= 0 && items.rounds->GetPropertyValueInContainer(row) != rounds)) return nullptr;
+            found = card;
+        }
+        return found;
+    }
+
+    bool stock_drop_context(const MerchantMenu& menu, U::UObject* card, const U::TCHAR* action)
+    {
+        auto* open = stock_merchant_method(menu.manager, STR("OpenContextMenu"), 1, sizeof(void*));
+        auto* input = field<U::FObjectProperty>(open, STR("ItemCard"));
+        auto* invoke = stock_merchant_method(menu.manager, action, 0, 0);
+        if (!card || !input || input->GetOffset_Internal() != 0 || !input->HasAnyPropertyFlags(U::CPF_Parm) ||
+            input->GetPropertyClass().Get() != find<U::UClass>(stock_merchant_card) || !invoke) return false;
+        menu.manager->ProcessEvent(open, &card);
+        auto* context = object_field(menu.manager, STR("ItemContextMenu"));
+        if (!exact(context, stock_merchant_context) || object_field(context, STR("Item Card")) != card ||
+            object_field(context, STR("ItemManager")) != menu.manager ||
+            merchant_calls::read_bool(context, STR("/Script/UMG.Widget:IsVisible")) != true) return false;
+        menu.manager->ProcessEvent(invoke, nullptr);
+        return true;
+    }
+
+    U::AActor* stock_drop_actor(U::UWorld* world, std::string_view name)
+    {
+        const auto space = name.find(' ');
+        if (space == name.npos) return nullptr;
+        auto* actor = stock_placed_actor(world, name.substr(space + 1));
+        return actor && RC::to_utf8_string(actor->GetFullName()) == name ? actor : nullptr;
+    }
+
+    std::string stock_drop_menu_state(const Seat& seat, std::string_view verb)
+    {
+        const ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        MerchantMenu menu;
+        const bool open = stock_drop_menu(seat, menu);
+        if ((verb == "open" && open) || (verb == "close" && stack.size() == 0))
+            return std::format("stock-drop-menu\t{}", verb);
+        if ((verb != "open" || stack.size() != 0) && (verb != "close" || !open))
+            return stack.size() == 1 && exact(menu.screen, stock_drop_screen_class)
+                ? "stock_drop_waiting_inventory_view" : "stock_drop_fixture_menu_unqualified";
+        if (silverfish::stock_door_fixture::press_stock_inventory_tab(seat.pawn.Get()) != "stock_inventory_tab_invoked")
+            return "stock_drop_waiting_inventory_input";
+        return "stock_drop_waiting_inventory_view";
+    }
+
+    std::string stock_drop_press(const MerchantMenu& menu, U::UObject* save, const MerchantItems& items,
+        const StockDropKind& kind, const MerchantGuid& guid)
+    {
+        auto* type = load_fixture_item_class(kind.klass, kind.asset);
+        auto* card = stock_drop_card(menu, menu.backpack, items, guid, type, kind.rounds);
+        ObjectArray original(menu.screen, STR("FloorActors"));
+        if (!card || original.size() < 0 || original.size() > stock_merchant_row_limit)
+            return "stock_drop_waiting_backpack_card";
+        std::vector<U::FWeakObjectPtr> before;
+        for (int index = 0; index < original.size(); ++index) before.emplace_back(original.at(index));
+        if (!stock_drop_context(menu, card, STR("ActionDrop"))) return "stock_drop_fixture_context_drop_unverified";
+        const auto inventory = stock_drop_backpack(save, kind, items);
+        if (!inventory || inventory->find(stock_merchant_identity(guid)) != inventory->npos)
+            return "stock_drop_fixture_debit_unverified";
+        ObjectArray after(menu.screen, STR("FloorActors"));
+        if (after.size() < 1 || after.size() > stock_merchant_row_limit) return "stock_drop_fixture_floor_unavailable";
+        U::UObject* born{};
+        for (int index = 0; index < after.size(); ++index)
+        {
+            auto* actor = after.at(index);
+            if (!live(actor) || actor->GetClassPrivate() != type ||
+                std::ranges::any_of(before, [actor](const auto& prior) { return prior.Get() == actor; })) continue;
+            if (born) return "stock_drop_fixture_ambiguous_birth";
+            born = actor;
+        }
+        if (!born) return "stock_drop_fixture_stock_birth_unavailable";
+        auto* ammo = field<U::FIntProperty>(born, STR("Ammo"));
+        if (!ammo || ammo->GetPropertyValueInContainer(born) != kind.rounds)
+            return "stock_drop_fixture_birth_ammo_mismatch";
+        const auto position = static_cast<U::AActor*>(born)->K2_GetActorLocation();
+        return std::format("stock-drop-pressed\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", stock_merchant_identity(guid),
+            RC::to_utf8_string(born->GetFullName()), position.X(), position.Y(), position.Z());
+    }
+
+    std::string stock_drop_observe(const Seat& seat, const MerchantItems& items, U::UWorld* world,
+        std::string_view verb, std::string_view name)
+    {
+        auto* actor = stock_drop_actor(world, name);
+        if (verb == "world")
+        {
+            if (!actor || bool_field(actor, STR("bHidden"), true) || !actor->GetActorEnableCollision())
+                return "stock-drop-world\tabsent";
+            const auto location = actor->K2_GetActorLocation();
+            return std::format("stock-drop-world\tvisible\t{:.4f}\t{:.4f}\t{:.4f}",
+                location.X(), location.Y(), location.Z());
+        }
+        MerchantMenu menu;
+        if (!stock_drop_menu(seat, menu)) return "stock_drop_waiting_nearby_view";
+        if (verb == "backpack")
+        {
+            const auto separator = name.find('|');
+            if (separator == name.npos) return "stock_drop_fixture_backpack_arguments";
+            const auto kind = stock_drop_kind(name.substr(0, separator));
+            const auto guid = stock_merchant_identity(name.substr(separator + 1));
+            if (!kind || !guid) return "stock_drop_fixture_backpack_arguments";
+            auto* card = stock_drop_card(menu, menu.backpack, items, *guid, find<U::UClass>(kind->klass), -1);
+            auto* item = field<U::FStructProperty>(card, STR("Item"));
+            return item ? std::format("stock-drop-backpack-card\t{}\t{}", stock_merchant_identity(*guid),
+                items.rounds->GetPropertyValueInContainer(item->ContainerPtrToValuePtr<void>(card)))
+                : "stock_drop_waiting_backpack_card";
+        }
+        if (!actor) return "stock_drop_waiting_nearby_view";
+        ObjectArray displayed(menu.screen, STR("FloorActors"));
+        auto* array = items.array(menu.screen, STR("FloorItems"));
+        if (!array || displayed.size() < 0 || displayed.size() > stock_merchant_row_limit)
+            return "stock_drop_fixture_floor_schema_unavailable";
+        U::FScriptArrayHelper rows(array, array->ContainerPtrToValuePtr<void>(menu.screen));
+        if (rows.Num() != displayed.size()) return "stock_drop_waiting_nearby_view";
+        for (int index = 0; index < rows.Num(); ++index)
+        {
+            if (displayed.at(index) != actor) continue;
+            const auto* row = rows.GetRawPtr(index);
+            const auto guid = items.identity(row);
+            const int rounds = items.rounds->GetPropertyValueInContainer(row);
+            auto* card = stock_drop_card(menu, menu.panel, items, guid, actor->GetClassPrivate(), rounds);
+            if (!card) return "stock_drop_waiting_nearby_card";
+            if (verb == "nearby")
+                return std::format("stock-drop-nearby\t{}\t{}", stock_merchant_identity(guid), rounds);
+            if (verb != "pickup" || !stock_drop_context(menu, card, STR("ActionPickup")))
+                return "stock_drop_fixture_context_pickup_unverified";
+            return "stock-drop-pickup-pressed";
+        }
+        return "stock_drop_waiting_nearby_card";
+    }
+
+    std::string stock_inventory_drop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* local = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* personal = object_field(local, STR("Save"));
+        const MerchantItems items;
+        if (!stock_inventory_drop_fixture_enabled() || session::world_package(world) != stock_merchant_map ||
+            !stock_actor(local, world, role == Role::host ? 3 : 2) || !bool_field(local, STR("Dead"), false) ||
+            !exact(personal, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != personal ||
+            !items.valid()) return "stock_drop_fixture_scope_unavailable";
+
+        const std::string_view input = request.pawn;
+        if (request.action == 116) return stock_drop_menu_state(seat, input);
+        if (request.action == 119 && input == "read")
+        {
+            const auto location = local->K2_GetActorLocation();
+            return std::format("stock-drop-positioned\t{:.4f}\t{:.4f}\t{:.4f}", location.X(), location.Y(), location.Z());
+        }
+        const auto separator = input.find('|');
+        if (separator == input.npos || !separator || separator + 1 == input.size())
+            return "stock_drop_fixture_arguments";
+        const auto first = input.substr(0, separator), rest = input.substr(separator + 1);
+        if (request.action == 118) return stock_drop_observe(seat, items, world, first, rest);
+        if (request.action == 119)
+        {
+            auto* target = rest == "campfire" ? U::Cast<U::AActor>(find<U::UObject>(stock_drop_campfire))
+                : stock_drop_actor(world, rest);
+            if ((!stock_actor(target, world, role == Role::host ? 3 : 2) && !stock_actor(target, world, 3)) ||
+                (first != "local" && role != Role::host)) return "stock_drop_waiting_position_target";
+            const auto location = target->K2_GetActorLocation();
+            ZoneFixtureRequest position{request.token, std::string{first}, request.action, request.serial};
+            std::size_t next = first == "local" ? 0 : 2;
+            return stock_board_approach(seat, position, target, {location.X(), location.Y(), location.Z()},
+                "stock-drop-positioned", &next);
+        }
+        const auto kind = stock_drop_kind(first);
+        if (!kind) return "stock_drop_fixture_item_kind";
+        auto* owner = local;
+        auto* save = personal;
+        if (request.action == 114 || request.action == 115)
+        {
+            const auto delimiter = rest.find('|');
+            const auto name = request.action == 114 ? rest.substr(delimiter == rest.npos ? rest.size() : delimiter + 1) : rest;
+            if (name != "local")
+            {
+                if (role != Role::host || !(save = stock_placed_guest_save(seat, name, owner)))
+                    return "stock_drop_waiting_detached_owner";
+            }
+            if (request.action == 114)
+            {
+                const auto guid = delimiter == rest.npos ? std::nullopt : stock_merchant_identity(rest.substr(0, delimiter));
+                if (!guid || !stock_drop_seed(save, owner, items, *kind, *guid)) return "stock_drop_fixture_seed_unverified";
+            }
+            const auto view = stock_drop_backpack(save, *kind, items);
+            return view ? std::format("stock-drop-backpack\t{}", *view) : "stock_drop_fixture_backpack_unavailable";
+        }
+        if (request.action != 117) return "stock_drop_fixture_action_unavailable";
+        const auto guid = stock_merchant_identity(rest);
+        MerchantMenu menu;
+        if (!guid || !stock_drop_menu(seat, menu)) return "stock_drop_waiting_inventory_view";
+        return stock_drop_press(menu, save, items, *kind, *guid);
+    }
+}

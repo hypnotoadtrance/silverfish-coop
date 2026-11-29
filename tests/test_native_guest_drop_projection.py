@@ -177,6 +177,41 @@ class DropProjectionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "different game seat"):
             await view.sync(bridge, snapshot, {}, "first", client.zone_epoch, active=False)
 
+    async def test_resident_drop_keeps_stock_actor_pinned_and_moving_view_claimable(self):
+        client = self.client()
+        zone, loot = client.zone_epoch, native_world_loot
+        scope = "2" * 32
+        seat = "@".join((OPERATION, zone, scope, PAWN))
+        identity = loot.player_drop_identity(ID)
+        rows = client.gameplay[record.STATE]
+        rows[ID]["location"] = [2600., 20., 40.]
+
+        for phase in ("hosting", "connected"):
+            with self.subTest(phase=phase):
+                game = dict(client.last_game, state=phase, save_scope=scope)
+
+                async def command(action, area, epoch, *args, timeout):
+                    header = (loot.FRAME_REPLY, "1", OPERATION, phase, area, PAWN, epoch, "accepted", "ready")
+                    readback = (loot.ROW, area, epoch, identity, PAWN, ACTOR, "0", record.ITEM)
+                    reply = "\t".join(header) + "\n" + "\t".join(readback) + "\n"
+                    return loot.parse_frame_reply(reply, (OPERATION, action, area, epoch, *args))
+
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+                view = loot.Projection()
+                snapshot = await view.sync(
+                    bridge, game, {}, "first", zone, active=True, player_drops=rows, resident=seat,
+                    resident_drop_actors={ID: ACTOR}, resident_drop_motion={ID: True},
+                )
+                fields = bridge.command.await_args.args[4].split("|")
+                self.assertEqual((fields[:3], fields[-2:]), ([identity, record.ITEM, "moving"], ["9", ACTOR]))
+                self.assertEqual(snapshot[loot.KEY][identity]["actor"], ACTOR)
+                self.assertEqual(view.claim_target(game, (view.epoch, identity, 8)), (drop.RECLAIM, ID))
+                with self.assertRaisesRegex(RuntimeError, "resident drop actor"):
+                    await view.sync(
+                        bridge, game, {}, "first", zone, active=True, player_drops=rows, resident=seat,
+                        resident_drop_actors={ID: ACTOR.replace("Ammo_Pistol_BP", "Other")},
+                    )
+
     def test_resident_drop_motion_uses_the_current_host_and_overrides_older_status(self):
         drops = native_stock_enemy_drops
         game = dict(self.client().last_game, state="hosting")

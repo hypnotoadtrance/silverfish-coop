@@ -38,6 +38,8 @@ namespace silverfish::finite_shop
     Result transact_stock(const session_observation::Snapshot& host, const Request& request);
     std::string stock_revision_rows(const session_observation::Snapshot& host);
     bool supports_stock_counter(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
+    // The caller must verify ownership of the stock ShopScreen before adopting it.
+    bool supports_mounted_shop(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
     void observe_stock_save(RC::Unreal::UObject* shop, RC::Unreal::UFunction* action);
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import math
 import os
 import re
@@ -60,6 +61,8 @@ from . import native_destructibles
 from . import native_drum_fire
 from . import native_weapon_fire_view
 from . import native_loose_pickup, native_resident_placed_pickup
+from . import native_resident_inventory_drop as resident_drops
+from . import native_resident_transport as resident_transport
 from . import native_mushrooms, native_critters
 from . import native_prop_carry
 from . import native_avatar_lean
@@ -90,7 +93,7 @@ NATIVE_RUNTIME_RETIREMENT_WAIT = 130.0
 NOTHING_VOLUME = f"KillVolume_BP_C {NOTHING}.Nothing_P:PersistentLevel.KillVolume_BP_C_0"
 _TIMED_INTERACTIONS = (frozenset({"native-loot-inspect", "native-loot-open", "native-loot-claim", native_crate_outcome.REPORT,
                                   native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_loot.LOCKPICK,
-                                  native_resident_placed_pickup.ACTION})
+                                  native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS})
                        if os.environ.get("SILVERFISH_COOP_TITLE_FIXTURES") == "1" else frozenset())
 _NATIVE_REQUESTS_PER_PASS = 3
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
@@ -121,7 +124,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         *native_loot.PRY_TOOL_ACTIONS.values(),
                         native_stock_door.ACTION, *native_stock_door.PRY_ACTIONS.values(), *native_stock_switch.ACTIONS,
                         native_ladder.ACTION,
-                        *native_guest_drop.ACTIONS,
+                        *native_guest_drop.ACTIONS, *resident_drops.ACTIONS,
                         "native-wipe-items", "native-wipe-recover",
                         *native_finite_shop.ACTIONS, native_npc_barter.OPEN, native_npc_barter.EXCHANGE,
                         *native_resident_barter.ACTIONS,
@@ -332,6 +335,8 @@ class Host:
         self.prop_carry_bridge = None
         self.loose_pickups = native_loose_pickup.Visibility()
         self.resident_placed_pickups = native_resident_placed_pickup.HostClaims()
+        self.resident_drops = resident_drops.HostDrops()
+        self.resident_drop_inputs = deque()
         self.resident_placed_inputs = deque(maxlen=_LOCAL_STOCK_INPUT_BACKLOG)
         self.processed_stock_enemy_drops = set()
         self.stock_drop_input = native_host_stack_drop.HostDropInput()
@@ -829,6 +834,10 @@ class Host:
             await self.resident_placed_pickups.reconcile(self, bridge)
             if self.resident_placed_pickups.pending:
                 raise party.RuleError(native_resident_placed_pickup.PENDING)
+        if self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending:
+            await self.resident_drops.reconcile(self, bridge)
+            if self.resident_drops.pending:
+                raise party.RuleError(resident_drops.PENDING)
         if self.native_profile is None:
             if typed_inventory:
                 raise RuntimeError("The typed inventory requires a stock campaign checkpoint")
@@ -1357,11 +1366,16 @@ class Host:
                           recheck_party: bool = False, exit_crossing: int | None = None,
                           wipe_travel: native_resident_wipe.WipeTravel | None = None) -> dict:
         resident_travel = self.resident_native_host
+        scripted = (resident_transport.committed_route(
+            self.party, self.last_game.get("map"), destination, entrance, gold_guid=gold_guid, random_plan=random_plan)
+            if resident_travel and (gold_guid or random_plan) else None)
+        if scripted:
+            recheck_party = True
         if wipe_travel and (not resident_travel or wipe_travel is not self.resident_wipe.travel
                             or not self.resident_wipe.draft or destination != wipe_travel.route.destination
                             or wipe_travel.vitals.keys() != set(roles.values()) or not recheck_party):
             return {"ok": False, "error": "native_wipe_travel_unavailable"}
-        if resident_travel and not wipe_travel and (authored_plan is None or authored_plan.kind != "overlap"
+        if resident_travel and not wipe_travel and not scripted and (authored_plan is None or authored_plan.kind != "overlap"
                                                    or exit_crossing is None or not recheck_party):
             return {"ok": False, "error": "exit_crossing_unavailable"}
         # Stardust departure settles the trigger before opening its debit and travel transaction.
@@ -1420,7 +1434,7 @@ class Host:
                     self.resident_wipe.draft.visit[1:]):
                 return {"ok": False, "error": "native_wipe_travel_source_changed"}
             live_roles = self.roles()
-            if (exit_crossing is not None or wipe_travel) and live_roles != roles:
+            if (exit_crossing is not None or wipe_travel or scripted) and live_roles != roles:
                 return {"ok": False, "error": "travel_source_changed"}
             roles = live_roles
             if refusal := self.travel_refusal(destination, roles, respawning=bool(wipe_travel), exit_crossing=exit_crossing):
@@ -1435,7 +1449,7 @@ class Host:
                 if exit_crossing is not None:
                     step = f"{step}:{exit_crossing}"
                 departure_proof = (current, step, driver, observed_host["name"], observed_host["controller"], *exact_guests)
-            if (exit_crossing is not None or wipe_travel) and not departure_proof:
+            if (exit_crossing is not None or wipe_travel or scripted) and not departure_proof:
                 return {"ok": False, "error": "exit_crossing_unavailable"}
         recovery_pending = bool(gold_guid or blue_plan or dream_plan or random_plan or matrix_plan or respawn_plan)
         stock_loading = (not resident_travel and departure_proof is not None and (authored_plan is not None or entrance is not None)
@@ -1455,6 +1469,8 @@ class Host:
                 wipe_travel.generations = committed_guests
 
         def defer_departure(reason: str) -> dict:
+            if scripted:
+                return {"ok": False, "error": reason, "pending": True}
             # Item travel and party respawns can already have a committed source checkpoint.
             if recovery_pending:
                 raise RuntimeError(reason)
@@ -1472,7 +1488,8 @@ class Host:
             if random_plan:
                 cube, itinerary = random_plan
                 authorization = (cube, itinerary["guid"])
-                native_zone_lease.renew(bridge)
+                if not scripted:
+                    native_zone_lease.renew(bridge)
             returning = dream_plan and dream_plan["phase"] == "returning"
             if dream_plan:
                 authorization = ("stardust-return",) if returning else (dream_plan["kind"], dream_plan["guid"])
@@ -1489,6 +1506,9 @@ class Host:
                 if wipe_travel:
                     command = native_resident_wipe.TRAVEL
                     departure_args = [self.native_profile.id, current, destination, self.resident_wipe.draft.identifier, host_slot]
+                elif scripted:
+                    command = resident_transport.TRAVEL
+                    departure_args = scripted.arguments(self.native_profile.id, host_slot)
                 else:
                     command = "native-resident-host-travel"
                     step = "-" if authored_plan.travel_time_step is None else str(authored_plan.travel_time_step)
@@ -1509,7 +1529,8 @@ class Host:
                             wipe_travel.invalidate_checkpoint()
                         if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable"}
                                                 or wipe_travel and str(error).startswith(("native_wipe_", "party_recovery_",
-                                                                                        "wipe_recovery_"))):
+                                                                                        "wipe_recovery_"))
+                                                or scripted and str(error).startswith("scripted_travel_")):
                             return defer_departure(str(error))
                         self.begin_zone_guests(transport)
                         raise
@@ -1554,6 +1575,8 @@ class Host:
             stage = "arrival"
             if wipe_travel:
                 self.resident_wipe.confirm_arrival(observed, wipe_travel)
+            elif scripted:
+                scripted.verify_arrival(observed)
             elif authored_plan:
                 observed = (self.verify_authored_arrival(observed, authored_plan) if resident_travel
                             else await self.authored_arrival(bridge, authored_plan))
@@ -1642,7 +1665,7 @@ class Host:
                 self.loading_zone = None
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     await bridge.command("native-zone-loading-clear", destination, timeout=2)
-        arrival = observed.get("native_authored_arrival") if authored_plan else None
+        arrival = observed.get("native_authored_arrival") if (authored_plan or scripted) else None
         self.control.event("zone_travel_ready", source=current, destination=destination,
                            entrance=entrance, epoch=self.zone_epoch, revision=revision,
                            **({"authored_arrival": arrival} if arrival else {}))
@@ -1784,6 +1807,8 @@ class Host:
         if (not native_gold.valid_guid(guid) or game.get("state") != "hosting" or not pawn
                 or area not in allowed or time.monotonic() - self.last_seen > POSITION_MAX_AGE):
             raise ValueError("Cube operations require a current host pawn and an exact item GUID")
+        if self.resident_native_host and cube in resident_transport.SUPPORTED:
+            return await resident_transport.operate(self, bridge, cube, operation, guid)
         native_zone_lease.renew(bridge)
         snapshot = await bridge.command(f"native-{cube}-{operation}", pawn, guid, timeout=4)
         row = snapshot.get(f"native_{cube}", {})
@@ -1812,6 +1837,8 @@ class Host:
         if refusal := self.travel_refusal(GOLD_NEXUS, self.roles()):
             return refusal
         self.transitioning = True
+        if self.resident_native_host:
+            self._resident_travel_source = self.zone_epoch, request.source
         try:
             snapshot, item = await self.checked_cube(bridge, "gold", "inspect", request.guid)
             if item["state"] != "present":
@@ -1825,6 +1852,8 @@ class Host:
             self.party = candidate
             return await self.resume_gold(bridge, transport, recovery=False)
         finally:
+            if self.resident_native_host:
+                self._resident_travel_source = None
             self.transitioning = False
 
     async def resume_gold(self, bridge: Bridge, transport, *, recovery: bool) -> dict:
@@ -1840,6 +1869,8 @@ class Host:
             self.last_seen = time.monotonic()
             result = await self.switch_zone(bridge, transport, pending["destination"], pending["entrance"],
                                             self.roles(), gold_guid=pending["guid"])
+            if self.resident_native_host and not result["ok"]:
+                return {**result, "pending": True}
         except (OSError, RuntimeError, ValueError):
             self.stopping = True
             raise
@@ -1980,6 +2011,8 @@ class Host:
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
         self.transitioning = True
+        if self.resident_native_host and cube in resident_transport.SUPPORTED:
+            self._resident_travel_source = self.zone_epoch, request.source
         try:
             snapshot, item = await self.checked_cube(bridge, cube, "inspect", request.guid)
             if item["state"] != "present":
@@ -2000,11 +2033,15 @@ class Host:
             if refusal := self.travel_refusal(request.source, self.roles(), staying=True):
                 return refusal
             destination = native_green.draw(eligible) if cube == "green" else module.draw()
+            if self.resident_native_host and cube == "red" and destination == request.source:
+                return {"ok": False, "error": "native_red_same_map_arrival_unavailable"}
             candidate = module.begin(self.party, request.guid, request.source, destination)
             await self.checkpoint_native(bridge, candidate)
             self.party = candidate
             return await self.resume_random_cube(bridge, transport, cube, recovery=False)
         finally:
+            if self.resident_native_host and cube in resident_transport.SUPPORTED:
+                self._resident_travel_source = None
             self.transitioning = False
 
     async def resume_red(self, bridge: Bridge, transport, *, recovery: bool) -> dict:
@@ -2030,6 +2067,8 @@ class Host:
             if destination != pending["source"]:
                 result = await self.switch_zone(bridge, transport, destination, module.ARRIVAL, roles,
                                                 random_plan=(cube, pending))
+                if self.resident_native_host and not result["ok"]:
+                    return {**result, "pending": True}
             else:
                 arrival = (await self.cube_bed_arrival(bridge, cube, destination, guid) if cube in ("green", "purple") else
                            await bridge.command("native-red-arrival", destination, guid, timeout=6))
@@ -2355,6 +2394,8 @@ class Host:
             gameplay[native_inventory.UNEQUIP_WORN_CAPABILITY] = 1
         roles = self.roles()
         character = roles.get(role, "")
+        if self.resident_native_host:
+            gameplay[native_guest_drop_record.STATE] = self.resident_drops.view(self, character)
         if self.last_game.get(native_resident_wipe.CAPABILITY) and (draft := self.resident_wipe.view(self, character)):
             gameplay[native_resident_wipe.FRAME] = draft
         if self.native_guest and self.native_profile and "shared_wallet" in gameplay:
@@ -2504,6 +2545,12 @@ class Host:
         with contextlib.suppress(OSError, RuntimeError, ValueError):
             self.prop_carry.apply_pose(bridge, identity[1], *native_prop_carry.unpack_pose(frame))
 
+    def receive_drop_pose(self, guest_id: str, frame: bytes) -> None:
+        identity = self.authenticated_guest(guest_id)
+        if self.resident_native_host and identity is not None and not self.guest_leave_pending(guest_id):
+            with contextlib.suppress(ValueError):
+                self.resident_drops.move(self, identity[1], *resident_drops.unpack_pose(frame))
+
     def guest_request(self, guest_id: str, request: dict):
         """Derive character identity from the authenticated link, never the payload."""
         if self.stopping:
@@ -2584,9 +2631,17 @@ class Host:
                 return {"ok": True, **self.resident_party.revive(self, character, request["operation_id"], request["target"])}
             except party.RuleError as error:
                 return {"ok": False, "error": str(error)}
+        if self.resident_native_host and action == resident_drops.MOTION:
+            if set(request) != {"action", "operation_id", "target"}:
+                return {"ok": False, "error": "native_drop_invalid_motion"}
+            try:
+                pose = resident_drops.decode_settled_pose(request["target"])
+            except ValueError:
+                return {"ok": False, "error": "native_drop_invalid_motion"}
+            return {"ok": self.resident_drops.move(self, character, *pose)}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
-            native_resident_placed_pickup.ACTION,
+            native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_guest_consumable.COOKED_MEAL,
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
@@ -2909,6 +2964,8 @@ class Host:
                 result = await native_npc_barter.perform(self, bridge, character, action, target, request["operation_id"])
             elif action == native_loose_pickup.CLAIM:
                 result = await native_loose_pickup.claim(self, bridge, character, target, request["operation_id"])
+            elif action in resident_drops.ACTIONS and self.resident_native_host:
+                result = await self.resident_drops.perform(self, bridge, character, action, target, request["operation_id"])
             elif action == native_resident_placed_pickup.ACTION and self.resident_native_host:
                 result = await self.resident_placed_pickups.claim(self, bridge, character, target, request["operation_id"])
             elif action == native_critters.ACTION:
@@ -4813,6 +4870,7 @@ class Host:
             pose_link = isinstance(transport, link.HostLink)
             if pose_link:
                 transport.set_prop_pose_handler(self.receive_prop_pose)
+                transport.set_drop_pose_handler(self.receive_drop_pose)
             world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
             try:
                 await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
@@ -4820,6 +4878,7 @@ class Host:
                 self.prop_carry_bridge = None
                 if pose_link:
                     transport.set_prop_pose_handler(None)
+                    transport.set_drop_pose_handler(None)
                 self.stock_doors.close()
                 if world_updates is not None:
                     world_updates.cancel()
@@ -4898,6 +4957,112 @@ class Host:
                 self.control.event("native_resident_placed_pickup_refused", operation_id=operation,
                                    reason=str(error), source=source)
 
+    async def service_resident_inventory_drops(self, bridge):
+        await self.resident_drops.reconcile(self, bridge)
+        game = self.last_game
+        area, save_scope, epoch = game.get("map"), game.get("save_scope"), self.zone_epoch
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        if not (area and pawn and save_scope and epoch and game.get("state") == "hosting"
+                and not self.transitioning and not self.party["wipe"]):
+            return
+        metadata = "@".join((self.control.generation, epoch, save_scope, pawn))
+        seat = (save_scope, area, pawn)
+        if not native_world_loot.resident_scope(metadata, area):
+            return
+
+        for _, scope, donor, sequence, target in bridge.resident_drop_inputs(area, host_epoch=epoch):
+            if (scope, donor) == (save_scope, pawn):
+                operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:stock-drop:{sequence}").hex
+                self.resident_drop_inputs.append((seat, epoch, operation, target))
+        for _ in range(_NATIVE_REQUESTS_PER_PASS):
+            if not self.resident_drop_inputs:
+                break
+            source, visit, operation, target = self.resident_drop_inputs[0]
+            if (source, visit) != (seat, epoch):
+                self.resident_drop_inputs.popleft()
+                continue
+            try:
+                await self.resident_drops.perform(self, bridge, "host", resident_drops.REPORT, target, operation)
+            except party.RuleError as error:
+                if str(error) == resident_drops.PENDING:
+                    break
+                outcome = json.loads(target)
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                    await bridge.command(resident_drops.RELEASE, epoch, outcome["actor"], area, metadata,
+                                         timeout=1, update_status=False)
+                self.control.event("native_resident_inventory_drop_refused", operation_id=operation, reason=str(error))
+            self.resident_drop_inputs.popleft()
+
+        for _, scope, donor, identity, awake, pose in bridge.resident_drop_motion(area, host_epoch=epoch):
+            if (scope, donor) == (save_scope, pawn):
+                self.resident_drops.move(self, "host", epoch, identity, time.monotonic_ns(), awake, pose)
+        for scope, owner_map, donor, target in bridge.resident_host_drop_presses():
+            if (scope, owner_map, donor) != seat:
+                continue
+            try:
+                action, drop_id = self.world_loot.claim_target(game, target)
+                if action == native_guest_drop_record.PICKUP_ACTION:
+                    operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:stock-drop-claim:{target}").hex
+                    await self.resident_drops.perform(self, bridge, "host", resident_drops.CLAIM,
+                                                      f"{epoch}@{drop_id}", operation)
+            except party.RuleError as error:
+                if str(error) != resident_drops.PENDING:
+                    self.control.event("native_resident_inventory_drop_refused", reason=str(error))
+        rows = self.resident_drops.view(self, "host")
+        try:
+            projected = await self.world_loot.sync(
+                bridge, game, {}, self.control.generation, epoch, active=True, resident=metadata, player_drops=rows,
+                resident_drop_actors={key: row["local_actor"] for key, row in rows.items() if "local_actor" in row},
+                resident_drop_motion={key: row["moving"] for key, row in rows.items() if "moving" in row})
+        except (OSError, RuntimeError, TimeoutError, ValueError) as error:
+            if self.world_loot.last_error != str(error):
+                self.world_loot.last_error = str(error)
+                self.control.event("world_loot_projection_unavailable", reason=str(error))
+        else:
+            if self.last_game is game:
+                self.last_game = projected
+
+    async def service_resident_transport(self, bridge, transport) -> None:
+        requests = bridge.resident_transport_requests(self.last_game)
+        pending_trips = (("gold", native_gold.ledger(self.party)["pending"], self.resume_gold),
+                         ("red", native_red.ledger(self.party)["pending"], self.resume_red))
+        if self.stopping or self.transitioning or self.native_checkpoint_unsafe or self.party["wipe"]:
+            return
+        for kind, pending, resume in pending_trips:
+            if not pending:
+                continue
+            if (self.last_game.get("state") != "hosting" or self.last_game.get("map") != pending["source"]
+                    or pending["destination"] == pending["source"] or self.party["players"]["host"]["downed"]
+                    or time.monotonic() < getattr(self, "_resident_transport_retry_at", 0)
+                    or self.travel_refusal(pending["destination"], self.roles())):
+                return
+            self.transitioning = True
+            self._resident_travel_source = self.zone_epoch, pending["source"]
+            try:
+                result = await resume(bridge, transport, recovery=True)
+                if not result["ok"]:
+                    self._resident_transport_retry_at = time.monotonic() + 2
+                    self.control.event("native_resident_transport_deferred", item=kind, result=result)
+            finally:
+                self._resident_travel_source = None
+                self.transitioning = False
+            return
+        for kind, request in requests:
+            handle = {"gold": self.activate_gold, "red": self.activate_red}.get(kind)
+            if handle is None:
+                continue
+            try:
+                result = await handle(bridge, transport, request)
+            except (OSError, RuntimeError, ValueError) as error:
+                if self.stopping:
+                    raise
+                result = {"ok": False, "error": str(error)}
+            self.control.event("native_resident_transport_request", item=kind, sequence=request.sequence,
+                               source=request.source, guid=request.guid, entry=request.entry, result=result)
+            if result.get("pending"):
+                self._resident_transport_retry_at = time.monotonic() + 2
+                break
+
     async def run_resident_host(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
         board = native_wire_board.WireBoardView(bridge, self.control) if self.wire_board_enabled else None
 
@@ -4914,10 +5079,13 @@ class Host:
                 raise RuntimeError(f"Host game exited with code {bridge.process.returncode}")
             await self.observe(bridge, transport)
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
+            if not self.stopping and self.last_game.get(resident_drops.CAPABILITY):
+                await self.service_resident_inventory_drops(bridge)
             if pause_exit is not None and not self.stopping:
                 pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 can_end = (not (self.transitioning or self.native_checkpoint_unsafe or self.party.get("wipe"))
                            and not self.resident_placed_pickups.pending
+                           and not (self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending)
                            and self.last_game.get("state") == "hosting" and pawn
                            and time.monotonic() - self.last_seen <= 1.5)
                 scope = (self.control.generation, self.zone_epoch, pawn) if can_end else None
@@ -4937,8 +5105,10 @@ class Host:
                 if not self.resident_placed_pickups.pending:
                     await self.service_native_rest_requests(bridge)
             if not self.stopping:
-                if not self.resident_placed_pickups.pending:
-                    await self.service_authored_zone_requests(bridge, transport)
+                if not self.resident_placed_pickups.pending and not self.resident_drops.pending:
+                    await self.service_resident_transport(bridge, transport)
+                    if not self.stopping:
+                        await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
                 if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
@@ -5222,6 +5392,8 @@ class Host:
             if self.stopping:
                 return
             self.publish_gameplay_change(transport)
+            if self.resident_native_host and (packets := self.resident_drops.take_motion(self.zone_epoch)):
+                transport.send_drop_poses(packets, lambda guest_id: self.authenticated_guest(guest_id) is not None)
 
     def publish_gameplay_change(self, transport) -> None:
         game, epoch = self.last_game, self.zone_epoch
@@ -6008,6 +6180,7 @@ class Client:
         self.loot_tracking = None
         self.loose_pickup_view = native_loose_pickup.PickupView()
         self.resident_placed_pickup_view = native_resident_placed_pickup.GuestView()
+        self.resident_drop_motion = resident_drops.DropMotionView()
         self.quest_placement_view = native_loose_pickup.QuestPlacementView()
         self.pickup_playback = native_pickup_audio.Playback()
         self.voice_playback = native_voice.Playback()
@@ -8038,6 +8211,35 @@ class Client:
             self.guest_ui.queue_stock_inventory(self)
             self.control.event("native_resident_placed_pickup_projection_deferred", operation_id=operation, reason=str(error))
 
+    async def finish_resident_drop_report(self, scope, operation, target):
+        delay = .1
+        while self.stock_interaction_scope() == scope:
+            try:
+                await self.gameplay_action(resident_drops.REPORT, operation, target)
+                self.world_loot_wake.set()
+                return
+            except (OSError, RuntimeError, link.LinkError):
+                pass
+            except ValueError as error:
+                if str(error) != resident_drops.PENDING:
+                    if self.stock_interaction_scope() == scope and (metadata := self.resident_world_loot_metadata(scope)):
+                        actor = json.loads(target)["actor"]
+                        with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                            await self.bridge.command(resident_drops.RELEASE, scope[1], actor, scope[2], metadata,
+                                                      timeout=1, update_status=False)
+                    self.control.event("native_resident_inventory_drop_refused", operation_id=operation, reason=str(error))
+                    return
+            await asyncio.sleep(delay)
+            delay = min(.65, delay * 2)
+
+    async def report_resident_drop_settled(self, scope, packet):
+        if self.stock_interaction_scope() != scope:
+            return
+        try:
+            await self.gameplay_action(resident_drops.MOTION, uuid.uuid4().hex, resident_drops.encode_settled_pose(packet))
+        except (OSError, RuntimeError, ValueError, link.LinkError) as error:
+            self.control.event("native_resident_inventory_drop_motion_deferred", reason=str(error))
+
     async def run_stock_interactions(self) -> None:
         interact = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         controls = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
@@ -8047,6 +8249,7 @@ class Client:
         pickups = {}
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
+        drop_requests = {}
         latest_power_request = {}
 
         async def report_power(scope, operation, target, previous):
@@ -8061,7 +8264,7 @@ class Client:
                 for worker in workers:
                     if worker.done():
                         await worker
-                for requests in (self.stock_door_requests, pickups):
+                for requests in (self.stock_door_requests, pickups, drop_requests):
                     for target, request in tuple(requests.items()):
                         if request.done():
                             del requests[target]
@@ -8090,7 +8293,26 @@ class Client:
                               and not native_world_loot.target_parts(edge[1])]
                     inputs.extend(self.resident_stock_door_inputs(scope))
                     inputs.extend(self.resident_power_inputs(scope))
+                    inputs.extend(native_ladder.resident_inputs(self, scope))
                     inputs.extend(self.resident_world_loot_inputs(scope))
+                    if scope is not None:
+                        selected = self.last_game.get("save_scope")
+                        if len(drop_requests) < _LOCAL_STOCK_INPUT_BACKLOG:
+                            for visit, save_scope, _, serial, target in self.bridge.resident_drop_inputs(scope[2]):
+                                if visit != scope or save_scope != selected:
+                                    continue
+                                operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:{save_scope}:stock-drop:{serial}").hex
+                                if operation not in drop_requests:
+                                    drop_requests[operation] = asyncio.create_task(self.finish_resident_drop_report(scope, operation, target))
+                        for visit, save_scope, _, identity, awake, transform in self.bridge.resident_drop_motion(scope[2]):
+                            if visit != scope or save_scope != selected:
+                                continue
+                            packet = resident_drops.pack_pose(scope[1], identity, time.monotonic_ns(), awake, transform)
+                            send_pose = getattr(self.transport, "send_drop_pose", None)
+                            if send_pose is not None:
+                                send_pose(packet)
+                            if not awake and identity not in drop_requests:
+                                drop_requests[identity] = asyncio.create_task(self.report_resident_drop_settled(scope, packet))
                     for operation, target in self.resident_placed_pickup_inputs(scope):
                         key = scope, target
                         if key not in pickups and len(pickups) < _LOCAL_STOCK_INPUT_BACKLOG:
@@ -8135,7 +8357,7 @@ class Client:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
-            requests = (*self.stock_door_requests.values(), *pickups.values(), *power_requests)
+            requests = (*self.stock_door_requests.values(), *pickups.values(), *power_requests, *drop_requests.values())
             for request in requests:
                 request.cancel()
             for request in requests:
@@ -8165,6 +8387,9 @@ class Client:
                   and area == self.expected_zone and not self.needs_travel and not self.server_transitioning
                   and not self.stopping)
         fresh = active and time.monotonic() - self.gameplay_seen < 2
+        if resident and not fresh:
+            # A stale snapshot must never retire the owner's original stock drop.
+            return
         gameplay = self.gameplay
         rolls = gameplay.get(native_loot.STATE_KEY, {})
         if self.provisional_crate_rolls:
@@ -8179,8 +8404,15 @@ class Client:
             if resident:
                 stock = {crate: roll for crate, roll in rolls.items()
                          if native_crate_outcome.supported(crate, area, resident=True)}
-                snapshot = await self.world_loot.sync(self.bridge, game, stock, generation, zone, active=fresh,
-                                                      timing=timing, resident=metadata)
+                drops = gameplay.get(native_guest_drop_record.STATE, {})
+                take = getattr(self.transport, "take_drop_poses", None)
+                if isinstance(drops, dict) and take is not None:
+                    drops = self.resident_drop_motion.apply(drops, scope, take(), time.monotonic())
+                snapshot = await self.world_loot.sync(
+                    self.bridge, game, stock, generation, zone, active=fresh, timing=timing, resident=metadata,
+                    player_drops=drops,
+                    resident_drop_actors={key: row["local_actor"] for key, row in drops.items() if "local_actor" in row},
+                    resident_drop_motion={key: row["moving"] for key, row in drops.items() if "moving" in row})
             else:
                 snapshot = await self.world_loot.sync(
                     self.bridge, game, rolls, generation, zone, active=fresh,
@@ -8348,6 +8580,8 @@ class Client:
         target = claim
         settlement = origin = None
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        if resident and action == native_guest_drop_record.PICKUP_ACTION:
+            action, target = resident_drops.CLAIM, f"{scope[1]}@{claim}"
         if action == native_loot.CLAIM:
             guid, _, crate = claim.partition("@")
             if resident:
@@ -8369,7 +8603,7 @@ class Client:
         try:
             return await send()
         except link.LinkError:
-            if resident and action == native_loot.CLAIM and self.stock_interaction_scope() == scope:
+            if resident and action in (native_loot.CLAIM, resident_drops.CLAIM) and self.stock_interaction_scope() == scope:
                 return await send()
             raise
         except ValueError as error:
@@ -8417,7 +8651,7 @@ class Client:
             source = self.world_loot.items.get(loot[1])
             resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
             metadata = self.resident_world_loot_metadata(scope) if resident else None
-            if resident and (not metadata or action != native_loot.CLAIM):
+            if resident and (not metadata or action not in (native_loot.CLAIM, native_guest_drop_record.PICKUP_ACTION)):
                 raise ValueError("native_world_loot_intent_stale")
             if target.endswith(":heard"):
                 self.pickup_playback.remember_preview(self.control, scope[2], scope[1], scope[0], operation)
@@ -8425,6 +8659,24 @@ class Client:
             cue = result.pop(native_pickup_audio.KEY, None)
             if self.stock_interaction_scope() == scope and (not resident or self.resident_world_loot_metadata(scope) == metadata):
                 inventory = result.pop(native_inventory_grant.PICKUP, None)
+                if resident and action == native_guest_drop_record.PICKUP_ACTION:
+                    claimed = result.get(native_guest_drop.RESULT, {})
+                    if (not source or claimed.get("drop_id") != claim or claimed.get("class_path") != source.class_path
+                            or claimed.get("claimed_by") != self.invite["character_id"] or not isinstance(inventory, dict)):
+                        raise RuntimeError("The reclaimed stock drop did not match the requested item")
+                    present = partial(self.world_loot.present_claim, self, self.bridge, loot, operation, None,
+                                      generation=scope[0], source=source, resident=metadata)
+                    try:
+                        projected, applied = await self.guest_ui.present_pickup(
+                            self, scope, operation, claimed, inventory, present)
+                    except (OSError, RuntimeError, TimeoutError):
+                        self.guest_ui.queue_stock_inventory(self)
+                        raise
+                    if not applied:
+                        self.guest_ui.queue_stock_inventory(self)
+                    elif projected is not None and self.stock_interaction_scope() == scope:
+                        self.last_game = projected
+                    return result
                 if resident:
                     return await self.present_resident_crate_pickup(scope, operation, loot, claim, source,
                                                                    metadata, inventory, result)
@@ -8618,11 +8870,13 @@ class Client:
                       if self.prop_carry.has_local_pose_stream else None)
         if isinstance(self.transport, link.ClientLink):
             self.transport.set_gameplay_change_handler(self.wake_for_gameplay_change)
+            self.transport.set_drop_pose_handler(self.world_loot_wake.set)
         try:
             await self.run_session(pause_exit=pause_exit)
         finally:
             if isinstance(self.transport, link.ClientLink):
                 self.transport.set_gameplay_change_handler(None)
+                self.transport.set_drop_pose_handler(None)
             input_tasks = (interact, crates, crate_lids, cues, combat, world_loot)
             for task in input_tasks:
                 if task is not None:

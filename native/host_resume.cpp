@@ -6,6 +6,7 @@
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
 #include "stock_rest.hpp"
+#include "transport_items.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -104,6 +105,7 @@ namespace
         rest::RecoveryRoute route;
         std::optional<rest::RecoveryAnchor> anchor;
     };
+    enum class TravelArrival { overlap, exact_entrance, player_start };
     struct OrdinaryTravel
     {
         Zone destination;
@@ -114,6 +116,7 @@ namespace
         U::FWeakObjectPtr placement_world;
         std::optional<travel::Arrival> placement;
         std::optional<OrdinaryRecovery> recovery;
+        TravelArrival arrival{TravelArrival::overlap};
     };
     struct OrdinaryHost
     {
@@ -393,7 +396,8 @@ namespace
     }
 
     save::TitleResult start_ordinary_travel(const session::HostRoster& roster, std::string_view destination,
-        std::string entrance, double step, std::optional<OrdinaryRecovery> recovery = {})
+        std::string entrance, double step, std::optional<OrdinaryRecovery> recovery = {},
+        TravelArrival arrival = TravelArrival::overlap)
     {
         const bool recovering = recovery.has_value();
         const std::string_view refusal = recovering ? "wipe_recovery_travel_unavailable" : "travel_source_changed";
@@ -412,6 +416,7 @@ namespace
         change.previous_time = previous;
         change.requested_time = step;
         change.recovery = std::move(recovery);
+        change.arrival = arrival;
         ordinary->source = roster.world;
         ordinary->travel.emplace(std::move(change));
         ordinary->stage = OrdinaryStage::changing_zone;
@@ -706,6 +711,26 @@ save::TitleResult resume::change_ordinary_zone(U::UWorld* world, std::string_vie
     return start_ordinary_travel(seat->roster, route.destination, route.entrance, route.travel_time_step.value_or(0));
 }
 
+save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string_view id,
+    std::string_view kind, std::string_view guid, std::string_view source, std::string_view destination,
+    std::string_view entrance, std::string_view host_generation, std::span<const guests::TravelSave> members)
+{
+    if (!ordinary_travel_scope(world, id, source) || source == destination ||
+        !silverfish::native_zone::cooked_campaign_world(destination)) return refused("scripted_travel_scope_unavailable");
+    constexpr std::string_view nexus = "/Game/Classes/Maps/Dreams/GoldNexus_P";
+    const bool to_start = kind == "gold" && destination == nexus && entrance == "PlayerStart_1";
+    const bool to_entrance = kind == "red" && entrance == "Red_Tes";
+    if (!to_start && !to_entrance) return refused("scripted_travel_route_unavailable");
+    const auto seat = observe_ordinary_host(world, source);
+    if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members))
+        return refused("scripted_travel_checkpoint_changed");
+    const auto item = silverfish::native_transport::operate_resident_transport(
+        seat->connection, ordinary->save.Get(), id, kind, "inspect", guid);
+    if (!item.accepted || item.status != "absent") return refused("scripted_travel_debit_unverified");
+    return start_ordinary_travel(seat->roster, destination, std::string{entrance}, 0.0, {},
+        to_start ? TravelArrival::player_start : TravelArrival::exact_entrance);
+}
+
 save::TitleResult resume::change_ordinary_recovery(U::UWorld* world, std::string_view id, std::string_view wipe_id,
     const rest::RecoveryRoute& route, std::string_view host_generation, std::span<const guests::TravelSave> members)
 {
@@ -851,9 +876,12 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                         recovery->route, &ordinary->diagnostic, &anchor);
                     if (change.placement) recovery->anchor.emplace(std::move(anchor));
                 }
+                else if (change.arrival == TravelArrival::player_start)
+                    change.placement = travel::place_player_start_arrival(observed->roster, change.entrance,
+                        ordinary->diagnostic);
                 else
                     change.placement = travel::place_overlap_arrival(observed->roster, change.entrance,
-                        now >= change.placement_deadline, ordinary->diagnostic);
+                        change.arrival == TravelArrival::overlap && now >= change.placement_deadline, ordinary->diagnostic);
             }
             const auto phase = session::observe_phase({result.map, true, true, false, true, true});
             if (change.placement)

@@ -306,6 +306,35 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stats["prop_pose_datagrams_queued"], 1)
             self.assertEqual(stats["prop_pose_datagrams_replaced"], 1)
 
+    async def test_stock_drop_motion_coalesces_per_item_without_replacing_a_prop_grip(self):
+        guest = self.request["guest_id"]
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.client._protocol
+        now = protocol._loop.time()
+        first = b"SFD1" + b"a" * 32
+        second = b"SFD1" + b"b" * 32
+        with patch.object(protocol, "transmit"), patch.object(protocol._loop, "time", return_value=now):
+            self.assertTrue(self.client.send_prop_pose(b"held prop"))
+            self.assertTrue(self.client.send_drop_pose(first + b"old"))
+            self.assertTrue(self.client.send_drop_pose(second + b"other drop"))
+            self.assertTrue(self.client.send_drop_pose(first + b"new"))
+            self.assertEqual(list(protocol._quic._datagrams_pending), [
+                link._PROP_POSE_HEADER + b"held prop",
+                link._DROP_POSE_HEADER + first + b"new",
+                link._DROP_POSE_HEADER + second + b"other drop",
+            ])
+        received = asyncio.Queue()
+        self.host.set_drop_pose_handler(lambda owner, payload: received.put_nowait((owner, payload)))
+        protocol.transmit()
+        self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, first + b"new"))
+        self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, second + b"other drop"))
+
+        woke = asyncio.Event()
+        self.client.set_drop_pose_handler(woke.set)
+        self.host.send_drop_poses((first + b"relayed",), lambda owner: owner == guest)
+        await asyncio.wait_for(woke.wait(), 1)
+        self.assertEqual([packet for _, packet in self.client.take_drop_poses()], [first + b"relayed"])
+
     async def test_relay_expiry_keeps_new_packets_and_replacement_poses(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         protocol = self.client._protocol

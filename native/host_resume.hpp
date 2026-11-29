@@ -58,6 +58,11 @@ namespace silverfish::native_host_resume
     native_save_scope::TitleResult change_ordinary_zone(RC::Unreal::UWorld* world, std::string_view id,
         const native_zone::ExitRequest& route, std::string_view host_generation,
         std::span<const native_host_guest_save::TravelSave> guests);
+    // The worker has committed the item's debit, destination, and exact travel roster.
+    native_save_scope::TitleResult change_ordinary_scripted(RC::Unreal::UWorld* world, std::string_view id,
+        std::string_view kind, std::string_view guid, std::string_view source, std::string_view destination,
+        std::string_view entrance, std::string_view host_generation,
+        std::span<const native_host_guest_save::TravelSave> guests);
     // The wipe owner has verified its downed roster and settled stock recovery inventory.
     native_save_scope::TitleResult change_ordinary_recovery(RC::Unreal::UWorld* world, std::string_view id,
         std::string_view wipe_id, const native_stock_rest::RecoveryRoute& route, std::string_view host_generation,

@@ -325,7 +325,7 @@ class Host:
         area = self.service.last_game["map"]
         command = (ACTION, lease, pawn, edge, str(number), str(pitch), str(yaw), *args)
         if getattr(self.service, "resident_native_host", False):
-            if "placement" not in identity or bridge.local_bridge is None:
+            if ("placement" not in identity and "corpse" not in identity) or bridge.local_bridge is None:
                 raise party.RuleError("native_prop_carry_unavailable_target")
             scope = self.service.last_game.get("save_scope")
             if not _token(scope):

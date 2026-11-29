@@ -26,4 +26,5 @@ namespace silverfish::native_inventory_view
     // The resident guest uses the stock controller's Inventory action directly.
     // Verify the menu is bound to that exact guest's hydrated save.
     std::optional<OrdinaryView> observe_ordinary(const session_observation::Snapshot& snapshot);
+    void refresh_ordinary_pickup(const session_observation::Snapshot& snapshot, RC::Unreal::UObject* save);
 }

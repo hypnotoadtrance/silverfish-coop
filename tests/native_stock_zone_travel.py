@@ -9,7 +9,7 @@ import re
 import uuid
 
 from tools.silverfish import (
-    native_board_contract, native_host_save, native_inventory, native_resident_combat, native_resident_consumable,
+    native_board_contract, native_finite_shop, native_host_save, native_inventory, native_resident_combat, native_resident_consumable,
     native_stock_switch, native_storm_ambience,
     native_weather_view, runtime, steam_cloud,
 )
@@ -44,6 +44,7 @@ STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
+STOCK_INVENTORY_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF"
 STOCK_PLACED_PICKUP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PLACED_PICKUP_PROOF"
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
@@ -672,7 +673,7 @@ async def prove_guest_weather(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-weather-applied.json", {**identity, "view": view, "light": float(observed[1])})
 
 
-def assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before):
+def assert_checkpoint_unchanged(engine, checkpoint, revision, before):
     current = checkpoint(engine)
     assert current["revision"] == revision, (revision, current["revision"])
     after = fingerprint(engine.profile, engine.session_directory)
@@ -703,7 +704,7 @@ async def prove_host_weather(shared, fixture, engine, host, identity, checkpoint
         assert guest["light"] == intensity
     finally:
         assert await fixture.action(38) == b"stock-weather-restored"
-    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / "b-stock-weather-proof.json", {
         **guest, "verified": True, "host_view": view, "checkpoint_unchanged": True,
     })
@@ -752,7 +753,7 @@ async def prove_host_rain(shared, fixture, engine, host, identity, checkpoint):
         assert host.last_game["native_world_view"]["rain_intensity"] == result["dry"]["rain_intensity"] == 0
     finally:
         assert await fixture.action(43) == b"stock-weather-rain-restored"
-    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / "b-stock-rain-proof.json", {**result, "verified": True, "checkpoint_unchanged": True})
 
 
@@ -817,7 +818,7 @@ async def prove_host_weather_cue(shared, fixture, engine, host, identity, checkp
         guest = await message(shared / f"a-stock-{kind}-{index}-applied.json", match, timeout=15)
         assert guest["effect"]["serial"] == cue["serial"]
         results.append({"host": cue, "guest": guest["effect"]})
-    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / f"b-stock-{kind}-proof.json", {
         **identity, "verified": True, "cues": results, "checkpoint_unchanged": True,
     })
@@ -886,7 +887,7 @@ async def prove_host_storm(shared, fixture, engine, host, identity, checkpoint):
     finally:
         restored = await fixture.action(48)
     assert restored == b"stock-storm-host-restored", restored
-    assert_weather_checkpoint_unchanged(engine, checkpoint, revision, before)
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     runtime.write_json(shared / "b-stock-storm-proof.json", {
         **identity, "verified": True, "steps": steps, "checkpoint_unchanged": True,
     })
@@ -1058,6 +1059,67 @@ async def prove_host_merchant(shared, fixture, host, identity, character, pawn, 
     runtime.write_json(shared / "b-stock-merchant-proof.json", {
         **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied,
         "sold": sold, "bought_back": replaced, "checkpoint_unchanged": True,
+    })
+
+
+async def prove_guest_dialogue_shop(shared, fixture, client, identity):
+    assert client.shop_view is not None
+    actor = native_finite_shop.CASTAWAY_ACTOR
+    await message(shared / "b-stock-dialogue-shop-staged.json", lambda row: quick_slot_match(identity, row), timeout=14)
+    interaction = b""
+    try:
+        async with asyncio.timeout(8):
+            while (interaction := await fixture.action(121)) in BOARD_INTERACT_RETRY:
+                await asyncio.sleep(.1)
+        assert interaction == b"stock-dialogue-shop-interact", interaction
+        async with asyncio.timeout(12):
+            while (choice := await fixture.action(122)) in {
+                    b"stock_dialogue_shop_waiting_dialogue", b"stock_dialogue_shop_waiting_response",
+                    b"zone_fixture_pause_lease_unavailable"}:
+                await asyncio.sleep(.1)
+        assert choice == b"stock-dialogue-shop-choice", choice
+        async with asyncio.timeout(12):
+            while (ready := await fixture.action(124)) in {
+                    b"stock_dialogue_shop_waiting_screen", b"stock_dialogue_shop_waiting_stock",
+                    b"zone_fixture_pause_lease_unavailable"}:
+                await asyncio.sleep(.1)
+        tag, *values = ready.decode("utf-8").split("\t")
+        assert tag == "stock-dialogue-shop-ready", ready
+        sequence, shown_wallet, count = map(int, values)
+        scope, wallet, offers = client.shop_view.stock_catalog
+        assert scope == (identity["session"], identity["visit"], sequence, OBSERVATORY, identity["pawn"], actor)
+        assert wallet == shown_wallet and count == len(offers) and count > 0, ready
+        runtime.write_json(shared / "a-stock-dialogue-shop-proof.json", {
+            **identity, "verified": True, "actor": actor, "sequence": sequence, "wallet": wallet,
+            "offers": sorted([row["guid"], row["price"]] for row in offers),
+        })
+    finally:
+        if interaction == b"stock-dialogue-shop-interact":
+            async with asyncio.timeout(5):
+                while (closed := await fixture.action(123)) in {
+                        b"stock_dialogue_shop_waiting_close", b"zone_fixture_pause_lease_unavailable"}:
+                    await asyncio.sleep(.1)
+            assert closed == b"stock-dialogue-shop-closed", closed
+
+
+async def prove_host_dialogue_shop(shared, fixture, engine, identity, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    position = (await fixture.action(120, pawn)).decode("utf-8")
+    tag, *pose, direct, distance, reach = position.split("\t")
+    assert tag == "stock-dialogue-shop-staged" and len(pose) == 3 and direct == "false", position
+    assert float(distance) > float(reach) > 0, position
+    runtime.write_json(shared / "b-stock-dialogue-shop-staged.json", identity)
+    guest = await message(shared / "a-stock-dialogue-shop-proof.json", lambda row: quick_slot_match(identity, row), timeout=36)
+    actor = native_finite_shop.CASTAWAY_ACTOR
+    report = await engine.bridge.command("native-finite-shop-list", pawn, actor, timeout=5)
+    listing = native_finite_shop.matching_report(report, OBSERVATORY, pawn, "listed", guest=True, merchant=actor,
+                                                resident=True)
+    assert guest["actor"] == actor and guest["wallet"] == listing["wallet_after"] == listing["wallet_before"], guest
+    assert guest["offers"] == sorted([row["guid"], row["price"]] for row in listing["offers"]), listing
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+    runtime.write_json(shared / "b-stock-dialogue-shop-proof.json", {
+        **guest, "checkpoint_unchanged": True, "direct_reach": False, "distance": float(distance), "range": float(reach),
     })
 
 
@@ -1723,6 +1785,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     if os.environ.get(STOCK_MERCHANT_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
+        await run_optional(shared, identity, "a", prove_guest_dialogue_shop(shared, fixture, client, identity),
+                           name="dialogue-shop", area=OBSERVATORY, timeout=50)
         await run_optional(shared, identity, "a", prove_guest_merchant(shared, fixture, client, identity),
                            name="merchant", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
@@ -1738,6 +1802,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_placed_pickup(shared, fixture, client, identity),
                            name="placed-pickup", area=OBSERVATORY, timeout=72)
+    if os.environ.get(STOCK_INVENTORY_DROP_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_inventory_drop_proof_fixture import prove_guest_inventory_drop
+
+        await run_optional(shared, identity, "a", prove_guest_inventory_drop(shared, fixture, client, identity),
+                           name="inventory-drop", area=OBSERVATORY, timeout=132)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
@@ -2016,6 +2086,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     if os.environ.get(STOCK_MERCHANT_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
+        await run_optional(shared, guest, "b", prove_host_dialogue_shop(shared, fixture, engine, guest, pawn, checkpoint),
+                           name="dialogue-shop", area=OBSERVATORY, timeout=50)
         await run_optional(shared, guest, "b", prove_host_merchant(shared, fixture, host, guest, character, pawn,
                                                                    checkpoint, engine),
                            name="merchant", area=OBSERVATORY)
@@ -2033,6 +2105,14 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b",
                            prove_host_placed_pickup(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                            name="placed-pickup", area=OBSERVATORY, timeout=72)
+    if os.environ.get(STOCK_INVENTORY_DROP_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_inventory_drop_proof_fixture import prove_host_inventory_drop
+
+        await run_optional(shared, guest, "b",
+                           prove_host_inventory_drop(shared, fixture, engine, host, guest, character, pawn, checkpoint,
+                                                     assert_checkpoint_unchanged),
+                           name="inventory-drop", area=OBSERVATORY, timeout=132)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest

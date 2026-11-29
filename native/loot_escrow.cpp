@@ -1305,6 +1305,93 @@ namespace silverfish::loot_escrow
         }
     }
 
+    std::string_view adopt_stock_drop(Unreal::UWorld* world, Unreal::UObject* pawn,
+        Unreal::UObject* save, Unreal::UObject* stock, Unreal::UObject* scratch,
+        std::string_view identity, int quantity, int ammo)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(scratch) || quantity <= 0)
+            return "native_drop_escrow_unavailable";
+        const auto guid = parse_guid(identity);
+        Inventory inventory;
+        if (guid == Guid{} || !inventory.bind() || scratch->GetClassPrivate() != inventory.save_class)
+            return "native_drop_escrow_schema";
+        const auto qualify = [&](Owner& owner) {
+            return shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
+                reinterpret_cast<Address>(save), reinterpret_cast<Address>(stock), owner);
+        };
+        Owner owner;
+        if (!qualify(owner) || scratch == save || scratch == stock) return "native_drop_owner_unavailable";
+        std::array<Unreal::UObject*, max_party> others{};
+        if (!other_saves(owner, inventory, others)) return "native_drop_owner_conflict";
+        for (auto* other : others)
+        {
+            if (!other) break;
+            Match match;
+            if (other == scratch || !inspect_owner(inventory, other, guid, match) || match.count)
+                return "native_drop_other_owner_conflict";
+        }
+        auto* backpack = inventory.backpack;
+        Unreal::FScriptArrayHelper source(backpack, backpack->ContainerPtrToValuePtr<void>(scratch));
+        if (source.Num() != 1 || !qualified_escrow(inventory, scratch, source, 1))
+            return "native_drop_escrow_shape";
+        const auto* dropped = source.GetRawPtr(0);
+        auto* type = Unreal::Cast<Unreal::UClass>(inventory.klass(dropped));
+        auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
+        auto* stackable = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
+        if (!stackable || stock_cash::is_family(type) || inventory.identity(dropped) != guid ||
+            inventory.never_drop->GetPropertyValueInContainer(dropped) ||
+            inventory.ammo->GetPropertyValueInContainer(dropped) != ammo ||
+            quantity != (stackable->GetPropertyValueInContainer(defaults) ? ammo : 1))
+            return "native_drop_escrow_item";
+
+        Match match;
+        if (!inspect_owner(inventory, save, guid, match) || match.count > 1)
+            return "native_drop_owner_conflict";
+        if (!match.count) return {};
+        if (save == stock || inventory.klass(match.row) != type)
+            return "native_drop_debit_unverified";
+
+        auto* target = backpack->ContainerPtrToValuePtr<void>(save);
+        Unreal::FScriptArrayHelper rows(backpack, target);
+        int index = 0;
+        while (index < rows.Num() && rows.GetRawPtr(index) != match.row) ++index;
+        if (index == rows.Num()) return "native_drop_debit_backpack_required";
+        auto before = copy_value(backpack, target);
+        auto after = before ? copy_value(backpack, before.get()) : Value{};
+        if (!after) return "native_drop_debit_snapshot";
+        Unreal::FScriptArrayHelper staged(backpack, after.get());
+        staged.RemoveValues(index, 1);
+        backpack->CopyCompleteValue(target, after.get());
+        Match remaining;
+        if (qualify(owner) && backpack->Identical(after.get(), target) &&
+            inspect_owner(inventory, save, guid, remaining) && !remaining.count) return {};
+        if (qualify(owner) && backpack->Identical(after.get(), target))
+            backpack->CopyCompleteValue(target, before.get());
+        return qualify(owner) && backpack->Identical(before.get(), target)
+            ? "native_drop_debit_rolled_back" : "mutation_unverified_native_drop_debit";
+    }
+
+    ClaimResult claim_dropped_stock_row(Unreal::UWorld* world, Unreal::UObject* pawn,
+        Unreal::UObject* save, Unreal::UObject* stock, Unreal::UObject* scratch, std::string_view identity)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !world || !pawn || !save || !stock || !scratch)
+            return {false, "native_drop_claim_unavailable"};
+        const auto guid = parse_guid(identity);
+        if (guid == Guid{}) return {false, "native_loot_exact_escrow_guid_required"};
+        const auto qualify = [&](Owner& owner) {
+            return shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
+                reinterpret_cast<Address>(save), reinterpret_cast<Address>(stock), owner);
+        };
+        try
+        {
+            return claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch), 0, guid, true);
+        }
+        catch (const std::exception&)
+        {
+            return {false, "mutation_unverified_native_drop_claim"};
+        }
+    }
+
     ClaimResult claim_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn,
         Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source)
     {
@@ -1501,6 +1588,52 @@ namespace silverfish::loot_escrow
             row->CopyCompleteValue(calculated, value);
             return true;
         });
+    }
+
+    std::optional<StockRow> export_stock_inventory_row(Unreal::UObject* save,
+        Unreal::FStructProperty* schema, const void* value)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(save) || !value) return {};
+        Inventory inventory;
+        if (!inventory.bind() || save->GetClassPrivate() != inventory.save_class || !inventory.same_type(schema) ||
+            !live(inventory.klass(value)) || inventory.identity(value) == Guid{}) return {};
+        StockRow result;
+        if (!export_row(inventory, save, value, result)) return {};
+        return result;
+    }
+
+    std::optional<RollRow> export_stock_drop(Unreal::UObject* save, Unreal::FStructProperty* schema,
+        const void* value, Unreal::UObject* actor)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(save) || !live(actor) || !value) return {};
+        Inventory inventory;
+        if (!inventory.bind() || save->GetClassPrivate() != inventory.save_class || !inventory.same_type(schema) ||
+            !actor->IsA(inventory.item_base) || inventory.klass(value) != actor->GetClassPrivate() ||
+            inventory.identity(value) == Guid{}) return {};
+        auto* actor_payload = field<Unreal::FStructProperty>(actor, STR("DataStruct"));
+        if (!actor_payload || actor_payload->GetStruct().Get() != inventory.payload->GetStruct().Get() ||
+            !matches_actor(inventory.ammo, value, actor, STR("Ammo")) ||
+            !matches_actor(inventory.weight, value, actor, STR("Weight")) ||
+            !matches_actor(inventory.value, value, actor, STR("Value")) ||
+            !matches_actor(inventory.tag, value, actor, STR("DataTag")) ||
+            !matches_actor(inventory.never_drop, value, actor, STR("NeverDrop")) ||
+            !inventory.payload->Identical(inventory.payload->ContainerPtrToValuePtr<void>(value),
+                                          actor_payload->ContainerPtrToValuePtr<void>(actor))) return {};
+
+        RollRow result{actor};
+        if (!export_row(inventory, save, value, result.row)) return {};
+        auto* dropped = static_cast<Unreal::AActor*>(actor);
+        const auto location = dropped->K2_GetActorLocation();
+        const auto rotation = dropped->K2_GetActorRotation();
+        const auto scale = dropped->GetActorScale3D();
+        result.transform = {location.X(), location.Y(), location.Z(), rotation.GetPitch(), rotation.GetYaw(),
+                            rotation.GetRoll(), scale.X(), scale.Y(), scale.Z()};
+        result.actor_name = RC::to_utf8_string(actor->GetFullName());
+        result.ammo = inventory.ammo->GetPropertyValueInContainer(value);
+        if (result.actor_name.empty() || result.actor_name.size() > 512 ||
+            result.actor_name.find_first_of("\t\r\n") != std::string::npos || result.ammo < -1 ||
+            !std::ranges::all_of(result.transform, [](double coordinate) { return std::isfinite(coordinate); })) return {};
+        return result;
     }
 
     bool convert_stock_item(Unreal::UObject* pawn, Unreal::UObject* actor, void* initialized_row)

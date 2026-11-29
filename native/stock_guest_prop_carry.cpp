@@ -1,8 +1,10 @@
 #include "stock_guest_prop_carry.hpp"
 
 #include "content_paths.hpp"
+#include "campaign_npc.hpp"
 #include "guest_join.hpp"
 #include "session_observation.hpp"
+#include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
@@ -31,6 +33,7 @@ namespace
     namespace Hook = U::Hook;
     namespace engine = silverfish::weather_reflection;
     namespace guest = silverfish::native_guest_join;
+    namespace corpses = silverfish::native_stock_prop_motion;
     using Iteration = Hook::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
     using Axes = std::array<double, 3>;
@@ -65,7 +68,8 @@ namespace
     struct Grip
     {
         U::FWeakObjectPtr actor, root, handle;
-        std::string name, placement, class_path;
+        std::string name, placement, class_path, bone;
+        unsigned corpse{};
         std::uint64_t sequence{};
         std::optional<Pose> sample;
         Clock::time_point next_sample{};
@@ -187,10 +191,12 @@ namespace
         auto* actor = current.actor.Get();
         auto* root = current.root.Get();
         auto* handle = current.handle.Get();
-        return live(actor) && live(root) && live(handle) && handle->GetOuterPrivate() == pawn &&
-            object_field(pawn, STR("HeldObject")) == actor && object_field(pawn, STR("PhysicsHandle")) == handle &&
-            object_field(handle, STR("GrabbedComponent")) == root && object_field(actor, STR("PropMesh")) == root &&
-            object_field(actor, STR("RootComponent")) == root && root->GetOuterPrivate() == actor;
+        if (!live(actor) || !live(root) || !live(handle) || handle->GetOuterPrivate() != pawn ||
+            object_field(pawn, STR("HeldObject")) != actor || object_field(pawn, STR("PhysicsHandle")) != handle ||
+            object_field(handle, STR("GrabbedComponent")) != root || root->GetOuterPrivate() != actor) return false;
+        if (current.corpse)
+            return object_field(actor, STR("Mesh")) == root && flag(actor, STR("Alive")) == false;
+        return object_field(actor, STR("PropMesh")) == root && object_field(actor, STR("RootComponent")) == root;
     }
 
     bool simulating(U::UObject* root)
@@ -275,7 +281,11 @@ namespace
         const auto id = sequence + 1;
         auto row = std::format("native-prop-carry-input\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             scope->map, id, scope->pawn_name, action, current.class_path, x, y, z, pitch, yaw);
-        if (action == "grab") row.append("\t").append(current.placement);
+        if (action == "grab")
+        {
+            if (current.corpse) row.append(std::format("\t{}\t{}", current.corpse, current.bone));
+            else row.append("\t").append(current.placement);
+        }
         if (released)
         {
             const auto [dx, dy, dz] = released->velocity;
@@ -314,17 +324,38 @@ namespace
         auto* world = U::Cast<U::UWorld>(scope->world.Get());
         auto* actor = object_field(pawn, STR("HeldObject"));
         auto* root = rigid_root(actor, world);
+        const auto corpse = root ? 0u : silverfish::campaign_npc::resident_corpse_number(world, actor);
+        if (corpse) root = corpses::corpse_mesh(actor, world);
         auto* handle = object_field(pawn, STR("PhysicsHandle"));
         if (!root || !exact(handle, handle_type) || handle->GetOuterPrivate() != pawn ||
-            object_field(handle, STR("GrabbedComponent")) != root || flag(actor, STR("BeingHeld")) != true ||
-            object_field(actor, STR("Holding Actor")) != pawn || !simulating(root)) return;
-        auto path = placement_path(static_cast<U::AActor*>(actor), world);
-        auto name = RC::to_utf8_string(actor->GetFullName());
-        auto class_path = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
-        if (!path || !plain_field(name, 512) || !silverfish::content_paths::item_class(std::string_view{class_path}, 200))
-            return;
-        Grip candidate{actor, root, handle, std::move(name), std::move(*path), std::move(class_path)};
-        candidate.sequence = emit(pawn, "grab", candidate, position(actor));
+            object_field(handle, STR("GrabbedComponent")) != root) return;
+
+        Grip candidate{actor, root, handle, RC::to_utf8_string(actor->GetFullName()), {},
+            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName())};
+        if (!plain_field(candidate.name, 512) ||
+            !silverfish::content_paths::item_class(std::string_view{candidate.class_path}, 200)) return;
+        auto observed = position(actor);
+        if (corpse)
+        {
+            auto* field = member<U::FNameProperty>(pawn, STR("Hit Bone Name"));
+            const auto bone = field ? field->GetPropertyValue(field->ContainerPtrToValuePtr<void>(pawn)) : U::FName{};
+            const auto location = corpses::corpse_bone_location(root, bone);
+            if (!location) return;
+            candidate.bone = RC::to_utf8_string(bone.ToString());
+            if (candidate.bone.empty() || candidate.bone.size() > 64 ||
+                candidate.bone.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_ .-")
+                    != std::string::npos) return;
+            candidate.corpse = corpse;
+            observed = *location;
+        }
+        else
+        {
+            auto path = placement_path(static_cast<U::AActor*>(actor), world);
+            if (!path || flag(actor, STR("BeingHeld")) != true ||
+                object_field(actor, STR("Holding Actor")) != pawn || !simulating(root)) return;
+            candidate.placement = std::move(*path);
+        }
+        candidate.sequence = emit(pawn, "grab", candidate, observed);
         if (candidate.sequence) grip.emplace(std::move(candidate));
     }
 
@@ -379,7 +410,7 @@ namespace
         try
         {
             StockCall started{site, frame, 0, throw_input->GetPropertyValueInContainer(args)};
-            if (grip && body_held(*grip, pawn) && simulating(grip->root.Get()))
+            if (grip && !grip->corpse && body_held(*grip, pawn) && simulating(grip->root.Get()))
                 started.release = capture_release(grip->root.Get());
             input.emplace(std::move(started));
         }
@@ -516,6 +547,8 @@ namespace silverfish::native_stock_guest_prop_carry
     std::string rows(U::UWorld* world)
     {
         if (!same_visit(world) || !grip || !grip->sample || !body_held(*grip, scope->pawn.Get())) return {};
+        if (grip->corpse)
+            return std::format("native-prop-carry-target\t{}\t{}\t{}\n", scope->map, grip->sequence, pose_columns(*grip->sample));
         const bool streamed = grip->placement.starts_with("stream:");
         return std::format("native-prop-carry-target\t{}\t{}\t{}\t{}{}\n", scope->map, grip->sequence,
             pose_columns(*grip->sample), streamed ? "stream:" : "", grip->name);

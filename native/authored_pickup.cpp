@@ -2,6 +2,7 @@
 #include "content_paths.hpp"
 #include "world_path.hpp"
 #include "guest_drop_projection.hpp"
+#include "transport_items.hpp"
 #include "guest_regen.hpp"
 #include "guest_weapon_registry.hpp"
 #include "interaction_input.hpp"
@@ -1810,7 +1811,9 @@ namespace
             function->GetNumParms() != 0 || function->GetReturnProperty() ||
             function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
         auto* pawn = object(screen, STR("PlayerFP"));
-        if (!pawn || silverfish::native_interaction_input::current_local_pawn(address(pawn)) != pawn) return;
+        namespace input = silverfish::native_interaction_input;
+        if (!pawn || (input::current_local_pawn(address(pawn)) != pawn &&
+                      !input::resident_loose_pickup_active(pawn))) return;
         auto* items_property = field<U::FArrayProperty>(screen, STR("FloorItems"));
         auto* actors_property = field<U::FArrayProperty>(screen, STR("FloorActors"));
         auto* item_property = items_property ? U::CastField<U::FStructProperty>(items_property->GetInner()) : nullptr;
@@ -1910,6 +1913,11 @@ namespace
         RowSchema rows;
         if (!rows.bind()) return;
         const auto selected = nearby_selection(screen, rows, rows.read_guid(key->ContainerPtrToValuePtr<void>(args)));
+        if (silverfish::native_transport::resident_drop_waiting_for_adoption(selected.actor))
+        {
+            call.PreventOriginalFunctionCall();
+            return;
+        }
         const bool projected = silverfish::native_guest_drop_projection::owns_actor(selected.actor);
         auto* pawn = nearby_viewer(screen);
         if (!projected && selected.matching_row && exact(pawn, pawn_path) &&

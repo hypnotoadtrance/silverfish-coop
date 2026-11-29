@@ -524,6 +524,41 @@ std::optional<travel::Arrival> travel::place_overlap_arrival(const session::Host
     return Arrival{full_name, persistent ? "arrow" : "streamed-arrow", {local.x, local.y, local.z}};
 }
 
+std::optional<travel::Arrival> travel::place_player_start_arrival(const session::HostRoster& roster,
+    std::string_view name, std::string_view& diagnostic)
+{
+    constexpr std::string_view prefix = "PlayerStart_";
+    diagnostic = "stock_player_start_unavailable";
+    if (!available() || !name.starts_with(prefix) || name.size() <= prefix.size() || name.size() > 24 ||
+        !std::ranges::all_of(name.substr(prefix.size()), [](char digit) { return digit >= '0' && digit <= '9'; }) ||
+        !current_stock_host(roster.world, roster.controller, roster.driver)) return {};
+    static U::FWeakObjectPtr start_cache, vector_cache, rotator_cache, location_cache, rotation_cache;
+    auto* start_type = loaded<U::UClass>(start_cache, STR("/Script/Engine.PlayerStart"));
+    const auto path = roster.world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(name);
+    auto* marker = U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path.c_str(), false, true);
+    if (!live(marker) || !start_type || !marker->IsA(start_type) ||
+        marker->GetOuterPrivate() != object_property(roster.world, STR("PersistentLevel")) ||
+        static_cast<U::AActor*>(marker)->GetWorld() != roster.world) return {};
+    const U::FWeakObjectPtr marker_ref{marker};
+    auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
+    auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
+    const auto position = component_transform(marker,
+        loaded<U::UFunction>(location_cache, STR("/Script/Engine.Actor:K2_GetActorLocation")), vector);
+    const auto rotation = component_transform(marker,
+        loaded<U::UFunction>(rotation_cache, STR("/Script/Engine.Actor:K2_GetActorRotation")), rotator);
+    if (!position || !rotation || marker_ref.Get() != marker ||
+        object_property(roster.controller, STR("Pawn")) != roster.pawn) return {};
+    const auto full_name = RC::to_utf8_string(marker->GetFullName());
+    if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos ||
+        !teleport_arrival(roster, *position, *rotation, vector, rotator, diagnostic)) return {};
+    diagnostic = "stock_player_start_placement_unverified";
+    session::Pawn local;
+    if (!session::read_pawn(roster.world, roster.pawn, false, local)) return {};
+    const double x = local.x - (*position)[0], y = local.y - (*position)[1], z = local.z - (*position)[2];
+    if (x * x + y * y + z * z > 200.0 * 200.0) return {};
+    return Arrival{full_name, "player_start", {local.x, local.y, local.z}};
+}
+
 bool travel::request_guest_source_title(U::UWorld* world, U::UObject* instance)
 {
     if (!available() || !live(world) || !live(instance) || object_property(world, STR("OwningGameInstance")) != instance)
