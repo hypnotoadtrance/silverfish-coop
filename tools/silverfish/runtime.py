@@ -343,7 +343,7 @@ PRIVATE_NATIVE_TITLE_FLAGS = {
 PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
-        "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
+        "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE", "STOCK_WEATHER",
     )
 )
 PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
@@ -3308,6 +3308,10 @@ class Bridge:
                         strikes.append(native_weather_view.parse_lightning(fields))
                 elif fields[0] == native_weather_view.LIGHTNING_PLAYED_TAG and len(fields) == 13 and data.get("state") == "connected":
                     data[native_weather_view.LIGHTNING_PLAYBACK] = native_weather_view.parse_lightning_playback(fields)
+                elif fields[0] == native_weather_view.LIGHTNING_FLASH_TAG and len(fields) == 3 and data.get("state") == "connected":
+                    if not native_guest_drop_record.valid_id(fields[1]) or len(fields[2]) != 1 or fields[2] not in "012345678":
+                        raise ValueError("Invalid resident lightning flash count")
+                    data[native_weather_view.LIGHTNING_FLASHES] = {"epoch": fields[1], "active": int(fields[2])}
                 elif fields == [native_weather_view.LOCAL_APPLY, "1"] and data.get("state") == "connected":
                     data[native_weather_view.LOCAL_CAPABILITY] = True
                 elif fields[0] == "native-world-view" and len(fields) in (21, 27, 32) and fields[1] in ("sample", "applied"):

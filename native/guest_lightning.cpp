@@ -1,6 +1,7 @@
 #include "guest_lightning.hpp"
 
 #include "guest_join.hpp"
+#include "guest_world_view.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
 #include "title_startup.hpp"
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <memory>
 #include <string>
 #include <utility>
@@ -44,7 +46,6 @@ namespace
     using Clock = std::chrono::steady_clock;
     using Lua = RC::LuaMadeSimple::Lua;
     using Vector = std::array<double, 3>;
-    using Flags = std::array<bool, 4>;
     using Byte = std::uint8_t;
 
     constexpr auto direction_class = STR("/Script/Engine.DirectionalLightComponent");
@@ -54,6 +55,14 @@ namespace
     constexpr auto niagara_class = STR("/Script/Niagara.NiagaraComponent");
     constexpr auto system_class = STR("/Script/Niagara.NiagaraSystem");
     constexpr auto audio_class = STR("/Script/Engine.AudioComponent");
+    constexpr auto siren_class = STR("/Game/Classes/Actors/AlarmSiren_BP.AlarmSiren_BP_C");
+    constexpr auto sound_cue_class = STR("/Script/Engine.SoundCue");
+    constexpr std::array siren_assets{
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_01_Cue.StormSiren_01_Cue"),
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_02_Cue.StormSiren_02_Cue"),
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_03_Cue.StormSiren_03_Cue"),
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_04_Cue.StormSiren_04_Cue"),
+    };
     constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
     constexpr auto rotation_type = STR("/Script/CoreUObject.Rotator");
     constexpr auto transform_type = STR("/Script/CoreUObject.Transform");
@@ -79,12 +88,27 @@ namespace
         U::FWeakObjectPtr world;
         std::string visit;
         std::uint64_t serial{};
+        std::string map;
+        Vector position{}, rotation{};
+        std::array<bool, 4> flags{};
     };
 
-    struct Result { const char* status; Flags flags{}; bool played{}; };
+    struct SirenEntry
+    {
+        U::FWeakObjectPtr actor, audio, sound;
+        std::uint64_t serial{};
+    };
+
+    struct SirenState
+    {
+        U::FWeakObjectPtr world;
+        std::string visit;
+        std::array<SirenEntry, 8> sources;
+    };
 
     std::array<Entry, 8> entries;
     Receipt receipt;
+    SirenState sirens;
     H::GlobalCallbackId tick_hook = H::ERROR_ID, travel_hook = H::ERROR_ID;
 
     template <typename T = U::UObject>
@@ -268,6 +292,29 @@ namespace
         return dying && !dying->GetPropertyValueInContainer(pawn);
     }
 
+    U::UObject* siren_audio(U::AActor* actor, U::UWorld* world)
+    {
+        if (!exact(actor, siren_class) || !pawn_live(actor, world)) return nullptr;
+        auto* replicates = field<U::FBoolProperty>(actor->GetClassPrivate(), STR("bReplicates"));
+        auto* audio = object_field(actor, STR("Audio"));
+        return replicates && !replicates->GetPropertyValueInContainer(actor) &&
+            exact(audio, audio_class) && owner(audio) == actor ? audio : nullptr;
+    }
+
+    void stop_siren(SirenEntry& entry, U::UWorld* world)
+    {
+        auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+        auto* audio = entry.audio.Get();
+        auto* sound = entry.sound.Get();
+        entry.audio = U::FWeakObjectPtr{};
+        entry.sound = U::FWeakObjectPtr{};
+        if (!sound || !audio || siren_audio(actor, world) != audio || object_field(audio, STR("Sound")) != sound) return;
+        no_arg(audio, STR("/Script/Engine.AudioComponent:Stop"));
+        auto* indicator = object_field(actor, STR("FX_MineBlink_Converted"));
+        if (exact(indicator, niagara_class) && owner(indicator) == actor)
+            no_arg(indicator, STR("/Script/Engine.ActorComponent:Deactivate"));
+    }
+
     bool extinguish(Entry& entry, U::UWorld* world)
     {
         auto* component = entry.flash.Get();
@@ -310,7 +357,7 @@ namespace
         return dark;
     }
 
-    void clear(U::UWorld* world)
+    void clear_flashes(U::UWorld* world)
     {
         if (!live(world)) return;
         for (auto& entry : entries)
@@ -473,12 +520,12 @@ namespace
         audio->ProcessEvent(call.function, &args);
     }
 
-    Result play(U::UWorld* world, U::AActor* pawn, std::string_view visit, std::uint64_t serial,
-                const Vector& position, const Vector& rotation)
+    light::Playback play(U::UWorld* world, U::AActor* pawn, std::string_view visit, std::uint64_t serial,
+                const Vector& position, const Vector& rotation, std::string_view native_map = {})
     {
         if (receipt.world.Get() != world || receipt.visit != visit)
         {
-            clear(world);
+            clear_flashes(world);
             receipt = {world, std::string{visit}, 0};
         }
         if (serial <= receipt.serial) return {"duplicate"};
@@ -492,12 +539,13 @@ namespace
         auto* thunder = thunder_asset.Get();
         auto* type = find<U::UClass>(direction_class);
         if (!strike || !blast || !thunder || !type) return {"guest_weather_lightning_assets_unavailable"};
-        if (live_world.Get() != world || live_pawn.Get() != pawn || !pawn_live(pawn, world))
+        if (live_world.Get() != world || live_pawn.Get() != pawn || !pawn_live(pawn, world) ||
+            (!native_map.empty() && !silverfish::native_guest_world_view::has_lease(world, visit, native_map)))
             return {"guest_weather_lightning_scope_unavailable"};
 
         // Consume the serial before presenting any effect. A partial effect never replays the cue.
         receipt.serial = serial;
-        Result result{"played", {}, true};
+        light::Playback result{"played", {}, true};
         const auto now = Clock::now();
         auto slot = std::ranges::find_if(entries, [](const auto& entry) { return !entry.world.Get(); });
         if (slot == entries.end())
@@ -539,6 +587,93 @@ namespace
         }
         catch (const std::exception&) {}
         return result;
+    }
+
+    bool cue_ready()
+    {
+        return U::IsInGameThreadRaw() && U::UnrealInitializer::ShouldUseHashTables() &&
+            tick_hook != H::ERROR_ID && travel_hook != H::ERROR_ID;
+    }
+
+    bool valid_siren_path(std::string_view path)
+    {
+        return path.starts_with("/Game/") && path.size() <= 384 &&
+            std::ranges::all_of(path, [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '.' || c == ':';
+            });
+    }
+
+    bool call_siren(U::AActor* actor, U::UObject* sound, double remaining)
+    {
+        auto* function = actor->GetClassPrivate()->GetFunctionByNameInChain(U::FName{STR("StormSiren"), U::FNAME_Find});
+        if (!live(function) || function->GetOuterPrivate() != actor->GetClassPrivate() || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            function->GetNumParms() != 2 || function->GetParmsSize() != 16)
+            return false;
+        auto* cue = field<U::FObjectProperty>(function, STR("NewSound"));
+        auto* time = field<U::FDoubleProperty>(function, STR("Time"));
+        const auto input = [](const U::FProperty* property, int offset, int size) {
+            return property && property->GetOffset_Internal() == offset && property->GetSize() == size &&
+                property->HasAnyPropertyFlags(U::CPF_Parm) && !property->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm);
+        };
+        if (!input(cue, 0, sizeof(void*)) || !input(time, 8, sizeof(double))) return false;
+        auto* sound_type = cue->GetPropertyClass().Get();
+        if (!sound_type || (sound_type != find<U::UClass>(sound_cue_class) &&
+            sound_type != find<U::UClass>(STR("/Script/Engine.SoundBase")))) return false;
+        struct Inputs { U::UObject* sound; double time; } args{sound, remaining};
+        static_assert(sizeof(Inputs) == 16);
+        actor->ProcessEvent(function, &args);
+        return true;
+    }
+
+    constexpr const char* siren_scope_unavailable = "guest_weather_siren_scope_unavailable";
+    constexpr const char* siren_played = "stock weather siren played";
+    constexpr const char* siren_duplicate = "weather siren already played";
+
+    const char* play_siren(U::UWorld* world, std::string_view visit, std::string_view map, std::uint64_t serial,
+                          std::string_view source, int cue, double remaining)
+    {
+        if (sirens.world.Get() != world || sirens.visit != visit)
+        {
+            if (sirens.world.Get() == world)
+                for (auto& entry : sirens.sources) stop_siren(entry, world);
+            sirens = {world, std::string{visit}, {}};
+        }
+        const auto path = RC::to_wstring(source);
+        auto* actor = find<U::AActor>(path.c_str());
+        auto* audio = siren_audio(actor, world);
+        if (!audio || actor->GetPathName() != path) return "guest_weather_siren_actor_unavailable";
+        auto matching = std::ranges::find_if(sirens.sources, [actor](const auto& entry) { return entry.actor.Get() == actor; });
+        if (matching != sirens.sources.end() && serial <= matching->serial) return siren_duplicate;
+        if (matching == sirens.sources.end())
+            matching = std::ranges::find_if(sirens.sources, [](const auto& entry) { return !entry.actor.Get(); });
+        if (matching == sirens.sources.end())
+            matching = std::ranges::find_if(sirens.sources, [](const auto& entry) {
+                auto* sound = entry.sound.Get();
+                return !sound || object_field(entry.audio.Get(), STR("Sound")) != sound;
+            });
+        if (matching == sirens.sources.end()) return "guest_weather_siren_playback_capacity";
+
+        const U::FWeakObjectPtr original_actor{actor}, original_audio{audio};
+        auto* sound = asset(siren_assets[static_cast<std::size_t>(cue) - 1], sound_cue_class);
+        if (!sound) return "guest_weather_siren_sound_unavailable";
+        if (!silverfish::native_guest_world_view::has_lease(world, visit, map) || original_actor.Get() != actor ||
+            original_audio.Get() != audio || siren_audio(actor, world) != audio)
+            return siren_scope_unavailable;
+        if (object_field(audio, STR("Sound")) == sound)
+        {
+            if (matching->actor.Get() != actor) *matching = {actor};
+            matching->serial = serial;
+            return siren_duplicate;
+        }
+        const U::FWeakObjectPtr original_sound{sound};
+        if (!call_siren(actor, sound, remaining) || original_actor.Get() != actor || original_audio.Get() != audio ||
+            original_sound.Get() != sound || siren_audio(actor, world) != audio ||
+            object_field(audio, STR("Sound")) != sound)
+            return "guest_weather_siren_playback_unverified";
+        *matching = {actor, audio, sound, serial};
+        return siren_played;
     }
 
     void tick(U::UEngine* engine)
@@ -617,10 +752,90 @@ namespace
     {
         auto* stack = lua.get_lua_state();
         if (!U::IsInGameThreadRaw() || lua_gettop(stack) != 1 || !luaL_testudata(stack, 1, "UWorld")) return 0;
-        try { clear(lua.get_userdata<RC::LuaType::UWorld>(1, true).get_remote_cpp_object()); }
+        try { clear_flashes(lua.get_userdata<RC::LuaType::UWorld>(1, true).get_remote_cpp_object()); }
         catch (const std::exception&) {}
         return 0;
     }
+}
+
+light::Playback light::play_ordinary(U::UWorld* world, std::string_view visit, std::string_view map,
+    std::uint64_t serial, const Vector& position, const Vector& rotation)
+{
+    constexpr auto unavailable = "guest_weather_lightning_scope_unavailable";
+    const auto within = [](const Vector& values, double limit) {
+        return std::ranges::all_of(values, [limit](double value) { return std::isfinite(value) && std::abs(value) <= limit; });
+    };
+    if (!cue_ready() || !world || serial == 0 || serial >= (std::uint64_t{1} << 31) ||
+        !within(position, 10000000.0) || !within(rotation, 360.0))
+        return {unavailable};
+    try
+    {
+        const auto seat = native_guest_join::clock_seat(world, visit, map);
+        if (!seat || !native_guest_world_view::has_lease(world, visit, map)) return {unavailable};
+        const auto result = play(world, seat->pawn, visit, serial, position, rotation, map);
+        if (result.played)
+        {
+            receipt.map = map;
+            receipt.position = position;
+            receipt.rotation = rotation;
+            receipt.flags = result.flags;
+        }
+        return result;
+    }
+    catch (const std::exception&)
+    {
+        return {"guest_weather_lightning_native_unavailable"};
+    }
+}
+
+const char* light::play_siren_ordinary(U::UWorld* world, std::string_view visit, std::string_view map,
+    std::uint64_t serial, std::string_view source, int cue, double remaining)
+{
+    if (!cue_ready() || !world || serial == 0 || serial >= (std::uint64_t{1} << 53) || !valid_siren_path(source) ||
+        cue < 1 || cue > static_cast<int>(siren_assets.size()) || !std::isfinite(remaining) ||
+        remaining < 0.2 || remaining > 120.0)
+        return siren_scope_unavailable;
+    try
+    {
+        if (!native_guest_join::clock_seat(world, visit, map) || !native_guest_world_view::has_lease(world, visit, map))
+            return siren_scope_unavailable;
+        return play_siren(world, visit, map, serial, source, cue, remaining);
+    }
+    catch (const std::exception&)
+    {
+        return "guest_weather_siren_native_unavailable";
+    }
+}
+
+void light::clear_ordinary(U::UWorld* world)
+{
+    if (!U::IsInGameThreadRaw() || !live(world)) return;
+    try { clear_flashes(world); }
+    catch (const std::exception&) {}
+    if (sirens.world.Get() == world)
+        for (auto& entry : sirens.sources)
+        {
+            try { stop_siren(entry, world); }
+            catch (const std::exception&) {}
+        }
+}
+
+std::string light::rows_ordinary(U::UWorld* world)
+{
+    if (!U::IsInGameThreadRaw() || !world || world != receipt.world.Get() || receipt.map.empty() ||
+        !native_guest_world_view::has_lease(world, receipt.visit, receipt.map))
+        return {};
+    const auto flashes = std::ranges::count_if(entries, [world](const auto& entry) {
+        return entry.world.Get() == world && entry.flash.Get();
+    });
+    const auto& point = receipt.position;
+    const auto& angles = receipt.rotation;
+    const auto& flags = receipt.flags;
+    return std::format("native-weather-lightning-played\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:d}\t{:d}\t{:d}\t{:d}\n"
+                       "native-weather-lightning-flashes\t{}\t{}\n", receipt.visit, receipt.serial,
+        point[0], point[1], point[2], angles[0], angles[1], angles[2],
+        static_cast<int>(flags[0]), static_cast<int>(flags[1]), static_cast<int>(flags[2]), static_cast<int>(flags[3]),
+        receipt.visit, flashes);
 }
 
 void light::install_hooks()
@@ -629,8 +844,10 @@ void light::install_hooks()
     travel_hook = H::RegisterLoadMapPreCallback(
         [](auto& call, U::UEngine*, U::FWorldContext& context, U::FURL, U::UPendingNetGame*, U::FString&) {
             if (!U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented()) return;
-            try { clear(context.GetThisCurrentWorld().Get()); }
+            auto* world = context.GetThisCurrentWorld().Get();
+            try { native_guest_world_view::clear(world); }
             catch (const std::exception&) {}
+            clear_ordinary(world);
         }, {false, true, module, STR("Retire guest lightning before stock travel")});
     if (travel_hook == H::ERROR_ID) return;
     tick_hook = H::RegisterEngineTickPostCallback(
@@ -653,6 +870,7 @@ void light::uninstall_hooks()
     tick_hook = travel_hook = H::ERROR_ID;
     entries = {};
     receipt = {};
+    sirens = {};
 }
 
 void light::register_lua(Lua& lua)

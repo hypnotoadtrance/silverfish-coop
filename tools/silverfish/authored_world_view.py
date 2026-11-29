@@ -1,4 +1,4 @@
-"""Exact cooked outdoor day-cycle placements and their generated Lua table."""
+"""Exact cooked outdoor day-cycle placements for the engine bridges."""
 
 import argparse
 import json
@@ -86,17 +86,35 @@ def render_lua() -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_cpp() -> str:
+    lines = [
+        "// Generated from tools/silverfish/authored_world_view.py.",
+        "// Regenerate with: python -m tools.silverfish.authored_world_view",
+        f"constexpr std::array<Profile, {len(WORLD_VIEW_PROFILES)}> profiles{{{{",
+    ]
+    fields = ("map", "world", "day", "sky", "fog", "cloud")
+    for _, profile in sorted(WORLD_VIEW_PROFILES.items()):
+        lines.append("    {")
+        lines.extend(f"        {json.dumps(profile[field])}," for field in fields)
+        lines.append("    },")
+    lines.append("}};")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="Verify the checked-in Lua table")
+    parser.add_argument("--check", action="store_true", help="Verify the checked-in placement tables")
     arguments = parser.parse_args()
-    target = Path(__file__).resolve().parents[2] / "mod" / "SilverfishCoop" / "Scripts" / "authored_world_view.lua"
-    expected = render_lua()
-    if arguments.check:
-        if not target.is_file() or target.read_text(encoding="utf-8") != expected:
-            parser.exit(1, f"{target} differs from the cooked placement table\n")
-    else:
-        target.write_text(expected, encoding="utf-8", newline="\n")
+    root = Path(__file__).resolve().parents[2]
+    for relative, expected in (("mod/SilverfishCoop/Scripts/authored_world_view.lua", render_lua()),
+                               ("native/authored_world_view.inc", render_cpp())):
+        target = root / relative
+        current = target.read_text(encoding="utf-8") if target.is_file() else None
+        if arguments.check:
+            if current != expected:
+                parser.exit(1, f"{target} differs from the cooked placement table\n")
+        elif current != expected:
+            target.write_text(expected, encoding="utf-8", newline="\n")
     return 0
 
 

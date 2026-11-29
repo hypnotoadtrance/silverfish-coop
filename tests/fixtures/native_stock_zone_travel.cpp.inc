@@ -3,6 +3,7 @@
 #include "guest_primary_input.hpp"
 #include "stock_power.hpp"
 #include "host_guest_save.hpp"
+#include "host_weather.hpp"
 #include "inventory_view.hpp"
 #include "loot_escrow.hpp"
 #include "session_observation.hpp"
@@ -13,7 +14,9 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <numbers>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/UAssetRegistry.hpp>
 #include <Unreal/UAssetRegistryHelpers.hpp>
 
@@ -828,6 +831,235 @@ namespace
             RC::to_utf8_string(target->GetPathName()), value, alive->GetPropertyValueInContainer(target) ? 1 : 0);
     }
 
+    std::optional<session::HostRoster> stock_weather_probe_roster(const Seat& seat)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        constexpr std::string_view crossroads{"/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"};
+        if (session::world_package(world) != crossroads) return {};
+        auto result = session::observe_host_roster(world, crossroads, seat.controller.Get(),
+            static_cast<U::AActor*>(seat.pawn.Get()), 1);
+        if (!result.roster || result.roster->guests.size() != 1 ||
+            result.roster->guests.front().state != session::RosterMemberState::ready ||
+            !bool_field(result.roster->pawn, STR("Dead"), false) ||
+            !bool_field(result.roster->guests.front().pawn, STR("Dead"), false)) return {};
+        return std::move(result.roster);
+    }
+
+    std::string stock_weather_siren_probe(const Seat& seat)
+    {
+        const auto roster = stock_weather_probe_roster(seat);
+        if (!roster) return "stock_weather_fixture_crossroads_host_required";
+        constexpr auto siren_path = STR("/Game/Classes/Actors/AlarmSiren_BP.AlarmSiren_BP_C");
+        constexpr auto cue_path = STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_03_Cue.StormSiren_03_Cue");
+        constexpr auto idle_path = STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/Alarm_Base_Loop_01_Cue.Alarm_Base_Loop_01_Cue");
+        auto* type = load_fixture_item_class(siren_path, STR("/Game/Classes/Actors/AlarmSiren_BP.AlarmSiren_BP"));
+        auto* sound = find<U::UObject>(cue_path);
+        if (!live(sound))
+        {
+            auto* object = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+            if (object && object->GetClassPrivate() == find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl")))
+            {
+                auto cue = static_cast<U::UAssetRegistry*>(object)->GetAssetByObjectPath(U::FName{cue_path, U::FNAME_Add});
+                if (!cue.PackageName().IsNone()) sound = U::UAssetRegistryHelpers::GetAsset(cue);
+            }
+        }
+        if (!type || !exact(sound, STR("/Script/Engine.SoundCue")) || sound->GetPathName() != cue_path)
+            return "stock_weather_fixture_siren_asset_unavailable";
+
+        auto* call = find<U::UFunction>(
+            STR("/Game/Classes/Actors/AlarmSiren_BP.AlarmSiren_BP_C:StormSiren"));
+        auto* input_sound = field<U::FObjectProperty>(call, STR("NewSound"));
+        auto* duration = field<U::FDoubleProperty>(call, STR("Time"));
+        if (!call || call->GetOuterPrivate() != type || call->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            call->GetNumParms() != 2 || call->GetParmsSize() != 16 || call->GetReturnProperty() ||
+            !input_sound || input_sound->GetOffset_Internal() != 0 ||
+            input_sound->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/Engine.SoundBase")) ||
+            !duration || duration->GetOffset_Internal() != 8)
+            return "stock_weather_fixture_siren_schema_unavailable";
+        std::vector<U::AActor*> actors;
+        U::UGameplayStatics::GetAllActorsOfClass(roster->world, type, actors);
+        U::AActor* horn{};
+        for (auto* actor : actors)
+        {
+            if (!exact(actor, siren_path) || actor->GetWorld() != roster->world ||
+                !actor->HasAnyFlags(U::RF_WasLoaded) || !bool_field(actor, STR("bReplicates"), false) ||
+                !bool_field(actor, STR("bActorIsBeingDestroyed"), false)) continue;
+            auto* audio = object_field(actor, STR("Audio"));
+            auto* assigned = object_field(audio, STR("Sound"));
+            if (!exact(audio, STR("/Script/Engine.AudioComponent")) ||
+                audio->GetOuterPrivate() != actor || (live(assigned) && assigned->GetPathName() != idle_path)) continue;
+            if (!horn || actor->GetPathName() < horn->GetPathName()) horn = actor;
+        }
+        if (!horn || !stock_weather_probe_roster(seat)) return "stock_weather_fixture_siren_unavailable";
+        struct Inputs { U::UObject* sound; double seconds; } args{sound, 15.0};
+        static_assert(sizeof(Inputs) == 16);
+        const U::FWeakObjectPtr pending{horn};
+        horn->ProcessEvent(call, &args);
+        if (pending.Get() != horn || object_field(object_field(horn, STR("Audio")), STR("Sound")) != sound)
+            return "stock_weather_fixture_siren_ignored";
+        return std::format("stock-weather-siren\t{}\t3", RC::to_utf8_string(horn->GetPathName()));
+    }
+
+    U::AActor* stock_weather_spawn(U::UWorld* world, U::AActor* context, U::UClass* type,
+        const U::FVector& location, std::uint8_t collision, auto initialize)
+    {
+        auto* statics = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        auto* begin = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass"));
+        auto* finish = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:FinishSpawningActor"));
+        auto* actor_class = find<U::UClass>(STR("/Script/Engine.Actor"));
+        auto* transform = find<U::UScriptStruct>(STR("/Script/CoreUObject.Transform"));
+        const auto verified_spawn = [&](U::UFunction* call, int count, int size, int offset) {
+            auto* position = field<U::FStructProperty>(call, STR("SpawnTransform"));
+            auto* result = field<U::FObjectProperty>(call, STR("ReturnValue"));
+            return statics && actor_class && transform && call && call->GetOuterPrivate() == statics->GetClassPrivate() &&
+                call->HasAnyFunctionFlags(U::FUNC_Native) && call->GetNumParms() == count && call->GetParmsSize() == size &&
+                position && position->GetStruct().Get() == transform && position->GetOffset_Internal() == 0x10 &&
+                position->GetSize() == 0x60 && result && result == call->GetReturnProperty() &&
+                result->GetOffset_Internal() == offset && result->GetPropertyClass().Get() == actor_class;
+        };
+        const auto* spawn_type = field<U::FClassProperty>(begin, STR("ActorClass"));
+        if (!live(context) || context->GetWorld() != world || !type || !actor_class || !type->IsChildOf(actor_class) ||
+            !verified_spawn(begin, 7, 0x90, 0x88) || !verified_spawn(finish, 4, 0x80, 0x78) ||
+            !spawn_type || spawn_type->GetOffset_Internal() != 8 || spawn_type->GetMetaClass().Get() != actor_class)
+            return nullptr;
+        struct Spawn
+        {
+            U::UObject* context;
+            U::UClass* type;
+            U::FTransform_As500Plus transform;
+            std::uint8_t collision;
+            U::UObject* owner{};
+            std::uint8_t scale{1};
+            U::AActor* actor{};
+        } spawn{context, type, {}, collision};
+        spawn.transform = U::FTransform{U::FQuat(0, 0, 0, 1), location, U::FVector(1, 1, 1)};
+        struct Finish
+        {
+            U::AActor* actor;
+            U::FTransform_As500Plus transform;
+            std::uint8_t scale{1};
+            U::AActor* result{};
+        };
+        static_assert(offsetof(Spawn, actor) == 0x88 && offsetof(Finish, result) == 0x78);
+        statics->ProcessEvent(begin, &spawn);
+        if (!live(spawn.actor) || spawn.actor->GetClassPrivate() != type || spawn.actor->GetWorld() != world)
+            return nullptr;
+        const U::FWeakObjectPtr pending{spawn.actor};
+        Finish end{spawn.actor, spawn.transform};
+        if (initialize(spawn.actor)) statics->ProcessEvent(finish, &end);
+        if (end.result == spawn.actor) return end.result;
+        if (pending.Get() == spawn.actor && spawn.actor->GetWorld() == world) spawn.actor->K2_DestroyActor();
+        return nullptr;
+    }
+
+    std::optional<FixtureVector> stock_weather_fixture_impact(U::AActor* local, U::AActor* peer)
+    {
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        auto* trace = find<U::UFunction>(STR("/Script/Engine.KismetSystemLibrary:LineTraceSingle"));
+        auto* context = field<U::FObjectProperty>(trace, STR("WorldContextObject"));
+        auto* start = field<U::FStructProperty>(trace, STR("Start"));
+        auto* end = field<U::FStructProperty>(trace, STR("End"));
+        auto* channel = field<U::FByteProperty>(trace, STR("TraceChannel"));
+        auto* ignored = field<U::FArrayProperty>(trace, STR("ActorsToIgnore"));
+        auto* member = ignored ? U::CastField<U::FObjectProperty>(ignored->GetInner()) : nullptr;
+        auto* hit = field<U::FStructProperty>(trace, STR("OutHit"));
+        auto* self = field<U::FBoolProperty>(trace, STR("bIgnoreSelf"));
+        auto* found = bool_result(trace, 0x178);
+        auto* hit_type = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
+        auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+        auto* impact = field<U::FStructProperty>(hit_type, STR("ImpactPoint"));
+        auto* normal = field<U::FStructProperty>(hit_type, STR("ImpactNormal"));
+        auto* component = field<U::FWeakObjectProperty>(hit_type, STR("Component"));
+        auto* query_type = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:GetCollisionObjectType"));
+        auto* object_type = query_type ? U::CastField<U::FByteProperty>(query_type->GetReturnProperty()) : nullptr;
+        auto* primitive = find<U::UClass>(STR("/Script/Engine.PrimitiveComponent"));
+        if (!library || !trace || trace->GetOuterPrivate() != library->GetClassPrivate() ||
+            !trace->HasAnyFunctionFlags(U::FUNC_Native) || trace->GetNumParms() != 13 ||
+            trace->GetParmsSize() < 0x179 || trace->GetParmsSize() > 512 || !context || !start || !end ||
+            !vector || start->GetStruct().Get() != vector || end->GetStruct().Get() != vector ||
+            start->GetSize() != sizeof(FixtureVector) || end->GetSize() != sizeof(FixtureVector) ||
+            !channel || !member || member->GetOffset_Internal() != 0 || !hit || !hit_type ||
+            hit->GetStruct().Get() != hit_type || !self || !found || !impact || !normal ||
+            impact->GetSize() != sizeof(FixtureVector) || normal->GetSize() != sizeof(FixtureVector) ||
+            !component || !primitive || !query_type || query_type->GetOuterPrivate() != primitive ||
+            !query_type->HasAnyFunctionFlags(U::FUNC_Native) || query_type->GetNumParms() != 1 ||
+            query_type->GetParmsSize() != 1 || !object_type || object_type->GetOffset_Internal() != 0) return {};
+
+        auto center = local->K2_GetActorLocation();
+        auto other = peer->K2_GetActorLocation();
+        const auto safe_vector = [](const auto& point) {
+            return std::ranges::all_of(point, [](double value) { return std::isfinite(value) && std::abs(value) <= 2000000.; });
+        };
+        if (!safe_vector(FixtureVector{center.GetX(), center.GetY(), center.GetZ()}) ||
+            !safe_vector(FixtureVector{other.GetX(), other.GetY(), other.GetZ()})) return {};
+        for (int index = 0; index < 8; ++index)
+        {
+            const double angle = index * std::numbers::pi / 4;
+            const double x = center.GetX() + 1800 * std::cos(angle), y = center.GetY() + 1800 * std::sin(angle);
+            if (std::hypot(x - other.GetX(), y - other.GetY()) < 1000.) continue;
+            struct HitParameters
+            {
+                alignas(16) std::array<std::byte, 512> data{};
+                U::FArrayProperty* ignored;
+                U::FStructProperty* hit;
+                ~HitParameters()
+                {
+                    hit->DestroyValue_InContainer(data.data());
+                    ignored->DestroyValue_InContainer(data.data());
+                }
+            } args{{}, ignored, hit};
+            auto* data = args.data.data();
+            ignored->InitializeValue_InContainer(data);
+            hit->InitializeValue_InContainer(data);
+            const FixtureVector top{x, y, center.GetZ() + 10000}, bottom{x, y, center.GetZ() - 10000};
+            context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), local);
+            std::memcpy(start->ContainerPtrToValuePtr<void>(data), top.data(), sizeof(top));
+            std::memcpy(end->ContainerPtrToValuePtr<void>(data), bottom.data(), sizeof(bottom));
+            channel->SetPropertyValueInContainer(data, 2);
+            self->SetPropertyValueInContainer(data, true);
+            U::FScriptArrayHelper exclusions(ignored, ignored->ContainerPtrToValuePtr<void>(data));
+            for (auto* pawn : {local, peer})
+                member->SetObjectPropertyValue(exclusions.GetRawPtr(exclusions.AddValue()), pawn);
+            library->ProcessEvent(trace, data);
+            if (!found->GetPropertyValueInContainer(data)) continue;
+            const auto* value = hit->ContainerPtrToValuePtr<void>(data);
+            auto* floor = component->GetPropertyValueInContainer(value).Get();
+            if (!live(floor) || !floor->IsA(primitive)) continue;
+            std::uint8_t collision_type{255};
+            floor->ProcessEvent(query_type, &collision_type);
+            if (object_type->GetPropertyValueInContainer(&collision_type) != 0) continue;
+            FixtureVector point{}, direction{};
+            std::memcpy(point.data(), impact->ContainerPtrToValuePtr<void>(value), sizeof(point));
+            std::memcpy(direction.data(), normal->ContainerPtrToValuePtr<void>(value), sizeof(direction));
+            if (safe_vector(point) && safe_vector(direction) && direction[2] > .7 &&
+                std::hypot(point[0] - other.GetX(), point[1] - other.GetY()) >= 1000. &&
+                std::hypot(point[0] - center.GetX(), point[1] - center.GetY()) >= 1000. &&
+                point[2] >= bottom[2] && point[2] + 80. < top[2]) return point;
+        }
+        return {};
+    }
+
+    std::string stock_weather_bolt_probe(const Seat& seat)
+    {
+        const auto roster = stock_weather_probe_roster(seat);
+        if (!roster) return "stock_weather_fixture_crossroads_host_required";
+        auto* local = roster->pawn;
+        auto* peer = roster->guests.front().pawn;
+        constexpr auto bolt = STR("/Game/Classes/Actors/LightningBolt_BP.LightningBolt_BP_C");
+        auto* type = load_fixture_item_class(bolt, STR("/Game/Classes/Actors/LightningBolt_BP.LightningBolt_BP"));
+        const auto current = stock_weather_probe_roster(seat);
+        if (!type || !current || current->world != roster->world || current->pawn != local ||
+            current->guests.front().pawn != peer) return "stock_weather_fixture_bolt_owner_changed";
+        const auto impact = stock_weather_fixture_impact(local, peer);
+        if (!impact) return "stock_weather_fixture_clear_impact_unavailable";
+        const U::FVector spawn_point{(*impact)[0], (*impact)[1], (*impact)[2] + 80};
+        // Match Rain_BP's deferred bolt. The stock BeginPlay traces the impact
+        // and supplies its authored burst. Both admitted players are clear of it.
+        auto* spawned = stock_weather_spawn(roster->world, local, type, spawn_point, 2, [](U::AActor*) { return true; });
+        if (!spawned) return "stock_weather_fixture_bolt_spawning_unverified";
+        return std::format("stock-weather-bolt\t{:.7f}\t{:.7f}\t{:.7f}", (*impact)[0], (*impact)[1], (*impact)[2]);
+    }
+
     std::string stock_primary_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
     {
         auto* pawn = seat.pawn.Get();
@@ -837,6 +1069,150 @@ namespace
         const auto result = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save, request.pawn, target);
         if (!result.accepted) return std::string{result.message};
         return std::format("stock-resident-shot\t{}\t{}\t{}\t{}", request.pawn, result.before, result.after, result.sequence);
+    }
+
+    bool stock_weather_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF");
+    }
+
+    struct WeatherFixtureBaseline
+    {
+        U::FWeakObjectPtr world, day, light;
+        bool realtime{};
+        float intensity{};
+    };
+    WeatherFixtureBaseline stock_weather_baseline;
+
+    std::string stock_weather_siren_probe(const Seat& seat);
+    std::string stock_weather_bolt_probe(const Seat& seat);
+
+    struct WeatherFixtureRain
+    {
+        U::FWeakObjectPtr world, day, actor;
+        bool realtime{}, spawned{};
+        double previous{};
+    };
+    WeatherFixtureRain stock_weather_rain;
+
+    std::string stock_weather_rain_probe(const Seat& seat, U::UWorld* world, U::UObject* day, unsigned action)
+    {
+        constexpr auto path = STR("/Game/Classes/Actors/Rain_BP.Rain_BP_C");
+        auto* type = load_fixture_item_class(path, STR("/Game/Classes/Actors/Rain_BP.Rain_BP"));
+        auto* realtime = field<U::FBoolProperty>(day, STR("UpdateInRealTime"));
+        auto* controller = field<U::FObjectProperty>(day, STR("RainController"));
+        if (!type || !realtime || !controller || controller->GetPropertyClass().Get() != type)
+            return "stock_weather_rain_fixture_schema_unavailable";
+        auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
+        auto* rain = object_field(day, STR("RainController"));
+        const auto change = [&](U::UObject* actor, double intensity) {
+            auto* method = type->GetFunctionByNameInChain(U::FName{STR("UpdateIntensity"), U::FNAME_Find});
+            auto* amount = field<U::FDoubleProperty>(method, STR("Intensity"));
+            auto* rod = field<U::FBoolProperty>(method, STR("LightningRod"));
+            alignas(8) std::array<std::uint8_t, 16> args{};
+            if (!live(actor) || actor->GetClassPrivate() != type || static_cast<U::AActor*>(actor)->GetWorld() != world ||
+                !method || method->GetOuterPrivate() != type || method->GetNumParms() != 2 || method->GetReturnProperty() ||
+                method->GetParmsSize() < 9 || method->GetParmsSize() > args.size() || !amount || !rod ||
+                amount->GetOffset_Internal() || rod->GetOffset_Internal() != sizeof(double)) return false;
+            amount->SetPropertyValueInContainer(args.data(), intensity);
+            rod->SetPropertyValueInContainer(args.data(), false);
+            actor->ProcessEvent(method, args.data());
+            return live(actor) && object_field(day, STR("RainController")) == actor;
+        };
+        if (action != 41)
+        {
+            if (stock_weather_rain.world.Get() != world || stock_weather_rain.day.Get() != day ||
+                stock_weather_rain.actor.Get() != rain || !live(rain)) return "stock_weather_rain_fixture_scope_unavailable";
+            if (action == 42) return change(rain, 0.) ? "stock-weather-rain-dry" : "stock_weather_rain_fixture_dry_failed";
+            const auto original = std::exchange(stock_weather_rain, {});
+            if (original.spawned)
+            {
+                auto* kill = type->GetFunctionByNameInChain(U::FName{STR("KillRain"), U::FNAME_Find});
+                if (kill && kill->GetOuterPrivate() == type && !kill->GetNumParms() && !kill->GetParmsSize())
+                    rain->ProcessEvent(kill, nullptr);
+                controller->SetObjectPropertyValue(controller->ContainerPtrToValuePtr<void>(day), nullptr);
+            }
+            else if (!change(rain, original.previous)) return "stock_weather_rain_fixture_restore_failed";
+            realtime->SetPropertyValueInContainer(day, original.realtime);
+            return "stock-weather-rain-restored";
+        }
+        if (stock_weather_rain.world.Get() == world) return "stock_weather_rain_fixture_already_changed";
+        const auto initial_update = realtime->GetPropertyValueInContainer(day);
+        double previous{};
+        bool spawned{};
+        if (live(rain))
+        {
+            auto* amount = field<U::FDoubleProperty>(rain, STR("Intensity"));
+            if (!amount || rain->GetClassPrivate() != type) return "stock_weather_rain_fixture_actor_unavailable";
+            previous = amount->GetPropertyValueInContainer(rain);
+        }
+        else
+        {
+            rain = stock_weather_spawn(world, pawn, type, pawn->K2_GetActorLocation(), 1, [](U::AActor* created) {
+                constexpr std::array names{STR("Intensity"), STR("Rain_Mod"), STR("Max_LightningChance"), STR("LightningMod")};
+                constexpr std::array values{.55, 1., 0., 0.};
+                for (std::size_t index = 0; index < names.size(); ++index)
+                {
+                    auto* field_value = field<U::FDoubleProperty>(created, names[index]);
+                    if (!field_value) return false;
+                    field_value->SetPropertyValueInContainer(created, values[index]);
+                }
+                return true;
+            });
+            if (!rain) return "stock_weather_rain_fixture_spawn_failed";
+            controller->SetObjectPropertyValue(controller->ContainerPtrToValuePtr<void>(day), rain);
+            spawned = true;
+        }
+        stock_weather_rain = {world, day, rain, initial_update, spawned, previous};
+        realtime->SetPropertyValueInContainer(day, false);
+        return change(rain, .55) ? "stock-weather-rain-wet" : "stock_weather_rain_fixture_wet_failed";
+    }
+
+    std::string stock_weather_fixture_run(const Seat& seat, unsigned action, Role role)
+    {
+        namespace weather = silverfish::native_host_weather;
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        const auto map = session::world_package(world);
+        if (map != "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P" || (role == Role::client && action != 36))
+            return "stock_weather_fixture_scope_unavailable";
+        if (action == 39) return stock_weather_siren_probe(seat);
+        if (action == 40) return stock_weather_bolt_probe(seat);
+        const auto* profile = weather::profile(map);
+        const auto targets = profile ? weather::resolve_targets(world, seat.instance.Get(), *profile) : std::nullopt;
+        auto* save = object_field(seat.pawn.Get(), STR("Save"));
+        const auto sample = targets ? weather::read_view(world, save, *profile, *targets) : std::nullopt;
+        if (!sample) return "stock_weather_fixture_sample_unavailable";
+        if (action >= 41) return stock_weather_rain_probe(seat, world, targets->day, action);
+        if (action == 36) return std::format("stock-world-sample\t{:.9f}\t{:.6f}\t{}",
+            sample->intensity, sample->seconds, sample->visible ? 1 : 0);
+
+        auto* realtime = field<U::FBoolProperty>(targets->day, STR("UpdateInRealTime"));
+        auto* intensity = field<U::FFloatProperty>(targets->light, STR("Intensity"));
+        auto* setter = find<U::UFunction>(STR("/Script/Engine.LightComponent:SetIntensity"));
+        auto* value = field<U::FFloatProperty>(setter, STR("NewIntensity"));
+        if (!realtime || !intensity || !setter || !value || !value->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !setter->HasAnyFunctionFlags(U::FUNC_Native) || setter->GetNumParms() != 1 ||
+            setter->GetParmsSize() != sizeof(float) || value->GetOffset_Internal())
+            return "stock_weather_fixture_setter_unavailable";
+        if (action == 38)
+        {
+            const auto original = std::exchange(stock_weather_baseline, {});
+            if (original.world.Get() != world || original.day.Get() != targets->day ||
+                original.light.Get() != targets->light) return "stock_weather_fixture_original_unavailable";
+            auto restored = original.intensity;
+            targets->light->ProcessEvent(setter, &restored);
+            realtime->SetPropertyValueInContainer(targets->day, original.realtime);
+            return "stock-weather-restored";
+        }
+        if (stock_weather_baseline.world.Get() == world) return "stock_weather_fixture_already_changed";
+        const auto original = intensity->GetPropertyValueInContainer(targets->light);
+        stock_weather_baseline = {world, targets->day, targets->light, realtime->GetPropertyValueInContainer(targets->day), original};
+        realtime->SetPropertyValueInContainer(targets->day, false);
+        float updated = original < 6.f ? 11.5f : 4.25f;
+        targets->light->ProcessEvent(setter, &updated);
+        if (intensity->GetPropertyValueInContainer(targets->light) != updated)
+            return "stock_weather_fixture_intensity_unverified";
+        return std::format("stock-weather-changed\t{}", updated);
     }
 #endif
 
@@ -863,6 +1239,8 @@ namespace
                 result = stock_primary_fixture_run(native_scene->seat, *request);
             else if (request->action == 35 && stock_primary_fixture_enabled() && lease->role == Role::host)
                 result = stock_primary_fixture_target_state(native_scene->seat);
+            else if (request->action >= 36 && request->action <= 43 && stock_weather_fixture_enabled())
+                result = stock_weather_fixture_run(native_scene->seat, request->action, lease->role);
             else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                 ((request->action == 24 || request->action == 31 || request->action == 33) &&
                     stock_personal_use_fixture_enabled()))
@@ -916,6 +1294,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action == 29 || action == 34 || action == 35) && stock_primary_fixture_enabled();
     action_enabled |= (action == 30 || action == 31) && stock_personal_use_fixture_enabled();
     action_enabled |= (action == 32 || action == 33) && stock_personal_use_fixture_enabled();
+    action_enabled |= (action >= 36 && action <= 43) && stock_weather_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

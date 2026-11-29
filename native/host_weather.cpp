@@ -1,33 +1,49 @@
 #include "host_weather.hpp"
 
 #include "interaction_input.hpp"
+#include "session_observation.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <format>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <utility>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaUObject.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FFrame.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 
+namespace weather = silverfish::native_host_weather;
+
 namespace
 {
     namespace U = RC::Unreal;
+    namespace H = U::Hook;
     using Lua = RC::LuaMadeSimple::Lua;
     using Vector = std::array<double, 3>;
     using Color = std::array<float, 4>;
+    using Clock = std::chrono::steady_clock;
+    using weather::Profile;
+
+#include "authored_world_view.inc"
 
     constexpr auto day_class = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
     constexpr auto sky_class = STR("/Game/Assets/StaticMeshes/Mesh_SkyBox/BP_Sky_Sphere_Custom.BP_Sky_Sphere_Custom_C");
@@ -246,17 +262,6 @@ namespace
             0, 922337203685.0);
     }
 
-    struct View
-    {
-        Vector north{}, sun{};
-        bool visible{};
-        double intensity{}, seconds{};
-        Color sky{};
-        std::array<double, 5> weather{};
-        double rain_intensity{};
-        Vector rain_direction{0, 0, 1};
-    };
-
     struct SunTargets
     {
         U::UObject* north;
@@ -278,44 +283,50 @@ namespace
         return SunTargets{north, sun, light};
     }
 
-    U::UObject* read_sun(View& report, U::UObject* day)
+    bool read_sun(weather::Sample& report, U::UObject* north, U::UObject* light)
     {
-        const auto targets = sun_targets(day);
-        if (!targets) return nullptr;
-        auto* north = targets->north;
-        auto* light = targets->light;
         const auto rotation = struct_value<double, U::FDoubleProperty>(
             field<U::FStructProperty>(north, STR("RelativeRotation")), north, rotator_path, rotator_axes);
         const auto intensity = scalar(light, STR("Intensity"), 0, 100000);
         if (!rotation || !intensity ||
             !std::ranges::all_of(*rotation, [](double angle) { return bounded(angle, -360, 360).has_value(); }))
-            return nullptr;
+            return false;
 
         NativeRead forward(light, STR("GetForwardVector"), 1);
         NativeRead visibility(light, STR("IsVisible"), 1);
         auto* direction = forward.result<U::FStructProperty>();
         auto* visible = visibility.result<U::FBoolProperty>();
-        if (!direction || !visible) return nullptr;
+        if (!direction || !visible) return false;
         forward.invoke(light);
         const auto facing = struct_value<double, U::FDoubleProperty>(direction, forward.arguments.data(), vector_path, vector_axes);
         if (!facing || !std::ranges::all_of(*facing, [](double axis) { return bounded(axis, -1.01, 1.01).has_value(); }))
-            return nullptr;
+            return false;
         visibility.invoke(light);
         report.north = *rotation;
         report.sun = *facing;
         report.visible = visible->GetPropertyValueInContainer(visibility.arguments.data());
         report.intensity = *intensity;
-        return light;
+        return true;
     }
 
-    bool read_sky(View& report, U::UWorld* world, U::UObject* day, U::UObject* light, std::string_view name)
+    struct SkyTargets
+    {
+        U::UObject *sky{}, *mesh{}, *material{};
+    };
+
+    std::optional<SkyTargets> sky_targets(U::UWorld* world, U::UObject* day, U::UObject* light, std::string_view name)
     {
         auto* sky = attached_actor(object_field(day, STR("SkySphere")), world, sky_class, name);
-        if (!sky || object_field(sky, STR("Sun_Component")) != light) return false;
+        if (!sky || object_field(sky, STR("Sun_Component")) != light) return {};
         auto* mesh = object_field(sky, STR("SkySphereMesh"));
         auto* material = object_field(sky, STR("Sky material"));
         if (!owned(mesh, sky, STR("/Script/Engine.StaticMeshComponent")) || !exact(material, mid_class) ||
-            mesh_material(mesh) != material) return false;
+            mesh_material(mesh) != material) return {};
+        return SkyTargets{sky, mesh, material};
+    }
+
+    std::optional<Color> read_sky(U::UObject* material)
+    {
         const auto color = material_parameter<Color>(material, STR("K2_GetVectorParameterValue"), STR("Light direction"),
             [](NativeRead& read, U::UObject* target) -> std::optional<Color> {
                 auto* result = read.result<U::FStructProperty>();
@@ -323,10 +334,8 @@ namespace
                 read.invoke(target);
                 return struct_value<float, U::FFloatProperty>(result, read.arguments.data(), color_path, color_axes);
             });
-        if (!color || !std::all_of(color->begin(), color->begin() + 3,
-            [](float axis) { return bounded(axis, -1.01, 1.01).has_value(); })) return false;
-        report.sky = *color;
-        return true;
+        return color && std::all_of(color->begin(), color->begin() + 3,
+            [](float axis) { return bounded(axis, -1.01, 1.01).has_value(); }) ? color : std::nullopt;
     }
 
     struct WeatherTargets
@@ -346,23 +355,17 @@ namespace
         auto* height = object_field(fog, STR("Component"));
         auto* volume = object_field(cloud, STR("VolumetricCloudComponent"));
         auto* material = object_field(day, STR("ClodMat_Inst"));
+        auto* parent = object_field(material, STR("Parent"));
         if (!owned(height, fog, STR("/Script/Engine.ExponentialHeightFogComponent")) ||
             !owned(volume, cloud, STR("/Script/Engine.VolumetricCloudComponent")) ||
             object_field(fog, STR("RootComponent")) != height || object_field(cloud, STR("RootComponent")) != volume ||
-            !exact(material, mid_class) || object_field(volume, STR("Material")) != material) return {};
+            !exact(material, mid_class) || object_field(volume, STR("Material")) != material ||
+            !live(parent) || parent != find<U::UObject>(cloud_material)) return {};
         return WeatherTargets{fog, height, cloud, volume, material};
     }
 
-    bool read_weather(View& report, U::UWorld* world, U::UObject* day, std::string_view fog_name, std::string_view cloud_name)
+    std::optional<std::array<double, 5>> read_weather(U::UObject* height, U::UObject* volume, U::UObject* material)
     {
-        const auto targets = weather_targets(world, day, fog_name, cloud_name);
-        if (!targets) return false;
-        auto* height = targets->height;
-        auto* volume = targets->volume;
-        auto* material = targets->material;
-        auto* parent = object_field(material, STR("Parent"));
-        if (!live(parent) || parent != find<U::UObject>(cloud_material)) return false;
-
         const auto density = scalar(height, STR("FogDensity"), 0, 1.2001);
         const auto falloff = scalar(height, STR("FogHeightFalloff"), 0, 2);
         const auto bottom = scalar(volume, STR("LayerBottomAltitude"), 1, 10);
@@ -374,31 +377,29 @@ namespace
                 read.invoke(target);
                 return bounded(result->GetPropertyValueInContainer(read.arguments.data()), 0, 1);
             });
-        if (!density || !falloff || !bottom || !depth || !offset) return false;
-        report.weather = {*density, *falloff, *bottom, *depth, *offset};
-        return true;
+        if (!density || !falloff || !bottom || !depth || !offset) return {};
+        return std::array{*density, *falloff, *bottom, *depth, *offset};
     }
 
-    bool read_rain(View& report, U::UWorld* world, U::UObject* day)
+    std::optional<std::array<double, 4>> read_rain(U::UWorld* world, U::UObject* day)
     {
+        constexpr std::array dry{0.0, 0.0, 0.0, 1.0};
         auto* controller = field<U::FObjectProperty>(day, STR("RainController"));
-        if (!controller) return false;
+        if (!controller) return {};
         auto* rain = controller->GetObjectPropertyValue(controller->ContainerPtrToValuePtr<void>(day));
         // The stock observer reports a fixed dry snapshot without a live stock rain controller.
-        if (!exact(rain, rain_class)) return true;
+        if (!exact(rain, rain_class)) return dry;
         const auto destroyed = boolean(rain, STR("bActorIsBeingDestroyed"));
-        if (!destroyed) return false;
-        if (*destroyed || static_cast<U::AActor*>(rain)->GetWorld() != world) return true;
+        if (!destroyed) return {};
+        if (*destroyed || static_cast<U::AActor*>(rain)->GetWorld() != world) return dry;
         const auto intensity = scalar(rain, STR("Intensity"), 0, 20);
-        if (!intensity) return false;
-        if (*intensity == 0) return true;
+        if (!intensity) return {};
+        if (*intensity == 0) return dry;
         const auto vector = struct_value<double, U::FDoubleProperty>(
             field<U::FStructProperty>(rain, STR("RainVector")), rain, vector_path, vector_axes);
         if (!vector || !bounded((*vector)[0], -1.01, 1.01) || !bounded((*vector)[1], -1.01, 1.01) ||
-            !bounded((*vector)[2], .99, 1.01)) return false;
-        report.rain_intensity = *intensity;
-        report.rain_direction = *vector;
-        return true;
+            !bounded((*vector)[2], .99, 1.01)) return {};
+        return std::array{*intensity, (*vector)[0], (*vector)[1], (*vector)[2]};
     }
 
     int refuse(lua_State* stack, const char* reason)
@@ -490,20 +491,17 @@ namespace
         if (!map || !world_name || !day_name || !sky_name || !fog_name || !cloud_name ||
             !silverfish::world_path::package(*map) || world->GetFullName() != RC::to_wstring(*world_name))
             return refuse(stack, "authored_world");
-        const auto path = world->GetPathName();
-        if (std::wstring_view{path}.substr(0, path.find('.')) != RC::to_wstring(*map))
-            return refuse(stack, "authored_map");
-        auto* day = authored_day(world, instance, *day_name);
-        if (!day) return refuse(stack, "authored_day");
-
-        View report;
+        const Profile selected{*map, *world_name, *day_name, *sky_name, *fog_name, *cloud_name};
+        const auto targets = weather::resolve_targets(world, instance, selected);
+        if (!targets) return refuse(stack, "authored_day");
+        weather::Sample report;
         const auto seconds = saved_seconds(save);
-        auto* light = read_sun(report, day);
         if (!seconds) return refuse(stack, "saved_clock");
-        if (!light) return refuse(stack, "sun");
-        if (!read_sky(report, world, day, light, *sky_name)) return refuse(stack, "sky");
-        if (!read_weather(report, world, day, *fog_name, *cloud_name)) return refuse(stack, "fog_cloud");
-        if (!read_rain(report, world, day)) return refuse(stack, "rain");
+        if (!read_sun(report, targets->north, targets->light)) return refuse(stack, "sun");
+        if (!targets->sky_material || !(report.sky = read_sky(targets->sky_material))) return refuse(stack, "sky");
+        if (!targets->material || !(report.weather = read_weather(targets->height, targets->volume, targets->material)))
+            return refuse(stack, "fog_cloud");
+        if (!(report.rain = read_rain(world, targets->day))) return refuse(stack, "rain");
         report.seconds = *seconds;
 
         lua_createtable(stack, 0, 23);
@@ -521,29 +519,398 @@ namespace
         number("sun_x", report.sun[0]); number("sun_y", report.sun[1]); number("sun_z", report.sun[2]);
         number("sun_intensity", report.intensity);
         number("game_seconds", report.seconds);
-        number("sky_r", report.sky[0]); number("sky_g", report.sky[1]); number("sky_b", report.sky[2]);
-        number("fog_density", report.weather[0]); number("fog_falloff", report.weather[1]);
-        number("cloud_bottom_km", report.weather[2]); number("cloud_height_km", report.weather[3]);
-        number("cloud_density_offset", report.weather[4]);
-        if (report.rain_intensity == 0)
-        {
-            constexpr std::array rain_keys{"rain_intensity", "rain_x", "rain_y", "rain_z"};
-            for (std::size_t index = 0; index < rain_keys.size(); ++index)
-            {
-                lua_pushinteger(stack, index == 3 ? 1 : 0);
-                lua_setfield(stack, -2, rain_keys[index]);
-            }
-        }
-        else
-        {
-            number("rain_intensity", report.rain_intensity);
-            number("rain_x", report.rain_direction[0]);
-            number("rain_y", report.rain_direction[1]);
-            number("rain_z", report.rain_direction[2]);
-        }
-        RC::LuaType::auto_construct_object(lua, day);
+        const auto& sky = *report.sky;
+        number("sky_r", sky[0]); number("sky_g", sky[1]); number("sky_b", sky[2]);
+        const auto& atmosphere = *report.weather;
+        number("fog_density", atmosphere[0]); number("fog_falloff", atmosphere[1]);
+        number("cloud_bottom_km", atmosphere[2]); number("cloud_height_km", atmosphere[3]);
+        number("cloud_density_offset", atmosphere[4]);
+        const auto& rain = *report.rain;
+        number("rain_intensity", rain[0]);
+        number("rain_x", rain[1]); number("rain_y", rain[2]); number("rain_z", rain[3]);
+        RC::LuaType::auto_construct_object(lua, targets->day);
         return 2;
     }
+
+    constexpr auto bolt_class = STR("/Game/Classes/Actors/LightningBolt_BP.LightningBolt_BP_C");
+    constexpr auto direction_class = STR("/Script/Engine.DirectionalLightComponent");
+    constexpr auto niagara_class = STR("/Script/Niagara.NiagaraComponent");
+    constexpr auto strike_path = STR("/Game/Assets/PFX/NI_Lightning_Strike.NI_Lightning_Strike");
+    constexpr auto blast_path =
+        STR("/Game/Assets/PFX/FX_Blast_PulseGrenade_Converted.FX_Blast_PulseGrenade_Converted");
+    constexpr auto thunder_path = STR("/Game/Assets/Sounds/MetaSounds/MS_LightningStrike.MS_LightningStrike");
+    constexpr auto blast_function =
+        STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C:SpawnExplosion");
+    constexpr auto siren_class = STR("/Game/Classes/Actors/AlarmSiren_BP.AlarmSiren_BP_C");
+    constexpr auto siren_function = STR("/Game/Classes/Actors/AlarmSiren_BP.AlarmSiren_BP_C:StormSiren");
+    constexpr std::array siren_sounds{
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_01_Cue.StormSiren_01_Cue"),
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_02_Cue.StormSiren_02_Cue"),
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_03_Cue.StormSiren_03_Cue"),
+        STR("/Game/Assets/Sounds/CUEs/Alarm_Cues/StormSiren_04_Cue.StormSiren_04_Cue")
+    };
+
+    struct Strike
+    {
+        U::FWeakObjectPtr actor;
+        Clock::time_point until;
+        std::uint32_t serial{};
+        Vector point{}, rotation{};
+    };
+
+    struct Siren
+    {
+        std::string source;
+        Clock::time_point until, reset;
+        std::uint64_t serial{};
+        std::size_t cue{};
+    };
+
+    struct ResidentWeather
+    {
+        U::FWeakObjectPtr world, driver, controller, pawn, save, blast, siren;
+        U::UFunction *blast_address{}, *siren_address{};
+        const Profile* bound_profile{};
+        Clock::time_point expires{}, next_sample{};
+        std::string sample;
+        std::array<Strike, 4> strikes{};
+        std::array<Siren, 4> sirens{};
+    };
+
+    constexpr std::uint64_t max_serial = (std::uint64_t{1} << 53) - 1;
+    constexpr auto sample_interval = std::chrono::seconds{1};
+    constexpr auto observer_lease = std::chrono::seconds{3};
+    constexpr auto strike_lifetime = std::chrono::seconds{3};
+    constexpr auto module = STR("SilverfishCoopNative");
+    ResidentWeather resident;
+    std::uint64_t sample_serial{}, siren_serial{};
+    std::uint32_t strike_serial{};
+    std::array<H::GlobalCallbackId, 3> event_hooks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
+
+    bool authority(U::UObject* actor)
+    {
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        return role && role->GetPropertyValueInContainer(actor) == 3;
+    }
+
+    bool current_host(U::UWorld* world, U::UObject* driver, U::UObject* controller, U::AActor* pawn, U::UObject* save)
+    {
+        if (!live(world) || !live(driver) || !live(controller) || !live(pawn) || !live(save) ||
+            object_field(world, STR("NetDriver")) != driver || object_field(driver, STR("World")) != world ||
+            !field<U::FObjectProperty>(driver, STR("ServerConnection")) || object_field(driver, STR("ServerConnection")) ||
+            object_field(controller, STR("Pawn")) != pawn || object_field(pawn, STR("Controller")) != controller ||
+            !live_actor(pawn, world) || !authority(pawn) || object_field(pawn, STR("Save")) != save)
+            return false;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        return exact(instance, instance_class) && object_field(instance, STR("SaveSlot_Ref")) == save;
+    }
+
+    std::string sample_row(const Profile& profile, const weather::Sample& view, std::uint64_t serial)
+    {
+        std::string row = std::format("native-world-view\tsample\t{}\t{}\t-\t{}\t{:.15g}", profile.map,
+            profile.day, serial, view.seconds);
+        const auto append = [&row](const auto& values) {
+            for (auto value : values) row.append(std::format("\t{:.9g}", value));
+        };
+        append(view.north);
+        append(view.sun);
+        row.append(view.visible ? "\t1" : "\t0").append(std::format("\t{:.9g}", view.intensity));
+        if (view.sky) append(std::span<const float>{view.sky->data(), 3});
+        else row.append("\t-\t-\t-");
+        row.append("\t-\t0\t0");
+        if (view.weather) append(*view.weather);
+        else row.append("\t-\t-\t-\t-\t-");
+        row.append("\t0");
+        if (view.rain) append(*view.rain);
+        else row.append("\t-\t-\t-\t-");
+        row.append("\t0\n");
+        return row;
+    }
+
+    template <typename T>
+    T* input(U::UFunction* function, const U::TCHAR* name, int offset)
+    {
+        auto* property = field<T>(function, name);
+        return property && property->GetOffset_Internal() == offset && property->HasAnyPropertyFlags(U::CPF_Parm) &&
+            !property->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) &&
+            offset + property->GetSize() <= function->GetParmsSize() ? property : nullptr;
+    }
+
+    U::UObject* parameter_object(U::UFunction* function, const void* params, const U::TCHAR* name, int offset)
+    {
+        auto* property = input<U::FObjectProperty>(function, name, offset);
+        return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(params)) : nullptr;
+    }
+
+    bool named_asset(U::UObject* asset, const U::TCHAR* path)
+    {
+        // Avoid a global object look-up during a stock explosion.
+        return live(asset) && asset->GetPathName() == path;
+    }
+
+    template <std::size_t Count>
+    std::optional<Vector> read_component_vector(U::UObject* component, const U::TCHAR* method,
+        const U::TCHAR* path, const std::array<const U::TCHAR*, Count>& axes)
+    {
+        NativeRead read(component, method, 1);
+        auto* property = read.result<U::FStructProperty>();
+        if (!property) return {};
+        read.invoke(component);
+        return struct_value<double, U::FDoubleProperty>(property, read.arguments.data(), path, axes);
+    }
+
+    bool same_point(const Vector& left, const Vector& right)
+    {
+        return std::ranges::all_of(left, [](double value) { return bounded(value, -1e7, 1e7).has_value(); }) &&
+            std::ranges::all_of(right, [](double value) { return bounded(value, -1e7, 1e7).has_value(); }) &&
+            std::abs(left[0] - right[0]) <= .02 && std::abs(left[1] - right[1]) <= .02 &&
+            std::abs(left[2] - right[2]) <= .02;
+    }
+
+    void capture_strike(U::UFunction* function, const void* params, U::UWorld* world, Clock::time_point now)
+    {
+        if (strike_serial >= 0x7fffffff) return;
+        auto* actor = parameter_object(function, params, STR("__WorldContext"), 0x120);
+        if (!exact(actor, bolt_class) || !live_actor(actor, world) || !authority(actor) ||
+            parameter_object(function, params, STR("Instigator"), 0xf8) != actor ||
+            !named_asset(parameter_object(function, params, STR("PFX"), 0xc8), blast_path) ||
+            !named_asset(parameter_object(function, params, STR("SFX"), 0xd8), thunder_path))
+            return;
+        for (const auto& strike : resident.strikes)
+            if (strike.until > now && strike.actor.Get() == actor) return;
+        auto* scale = input<U::FDoubleProperty>(function, STR("PFX_Scale"), 0xd0);
+        auto* volume = input<U::FDoubleProperty>(function, STR("SFX_Vol"), 0xe0);
+        if (!scale || !volume || scale->GetPropertyValueInContainer(params) != 1 ||
+            volume->GetPropertyValueInContainer(params) != 1) return;
+        const auto point = struct_value<double, U::FDoubleProperty>(
+            input<U::FStructProperty>(function, STR("Location"), 0), params, vector_path, vector_axes);
+        const auto impact = struct_value<double, U::FDoubleProperty>(
+            field<U::FStructProperty>(actor, STR("Impact Point")), actor, vector_path, vector_axes);
+        auto* light = object_field(actor, STR("DirectionalLight"));
+        auto* bolt = object_field(actor, STR("NI_Lightning_Strike"));
+        if (!point || !impact || !same_point(*point, *impact) || !owned(light, actor, direction_class) ||
+            !owned(bolt, actor, niagara_class) || !named_asset(object_field(bolt, STR("Asset")), strike_path)) return;
+        const auto location = read_component_vector(bolt, STR("K2_GetComponentLocation"), vector_path, vector_axes);
+        const auto rotation = read_component_vector(light, STR("K2_GetComponentRotation"), rotator_path, rotator_axes);
+        if (!location || !same_point(*point, *location) || !rotation ||
+            !std::ranges::all_of(*rotation, [](double value) { return bounded(value, -360, 360).has_value(); })) return;
+        auto& entry = *std::ranges::min_element(resident.strikes, {}, &Strike::until);
+        entry = {actor, now + strike_lifetime, ++strike_serial, *point, *rotation};
+    }
+
+    void capture_siren(U::UObject* actor, U::UFunction* function, const void* params,
+        U::UWorld* world, Clock::time_point now)
+    {
+        if (siren_serial >= max_serial || !exact(actor, siren_class) || !live_actor(actor, world) ||
+            !authority(actor) || boolean(actor, STR("bReplicates")) != false) return;
+        auto* duration = input<U::FDoubleProperty>(function, STR("Time"), 8);
+        const auto seconds = duration ? bounded(duration->GetPropertyValueInContainer(params), .25, 120) : std::nullopt;
+        auto* sound = parameter_object(function, params, STR("NewSound"), 0);
+        auto* audio = object_field(actor, STR("Audio"));
+        // Capture after the stock call so its DoOnce can decline a competing warning.
+        if (!seconds || !live(sound) || !owned(audio, actor, STR("/Script/Engine.AudioComponent")) ||
+            object_field(audio, STR("Sound")) != sound) return;
+        const auto sound_path = sound->GetPathName();
+        const auto cue = std::ranges::find_if(siren_sounds, [&sound_path](auto* path) { return sound_path == path; });
+        if (cue == siren_sounds.end()) return;
+        const auto index = static_cast<std::size_t>(cue - siren_sounds.begin()) + 1;
+        auto source = RC::to_utf8_string(actor->GetPathName());
+        if (source.size() > 384 || !source.starts_with("/Game/") ||
+            !std::ranges::all_of(source, [](char value) {
+                return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+                    (value >= '0' && value <= '9') || value == '_' || value == '/' || value == '.' || value == ':';
+            })) return;
+        auto previous = std::ranges::find(resident.sirens, source, &Siren::source);
+        if (previous != resident.sirens.end() && previous->cue == index && now < previous->reset) return;
+        if (previous == resident.sirens.end()) previous = std::ranges::min_element(resident.sirens, {}, &Siren::until);
+        const auto expires = now + std::chrono::milliseconds{static_cast<int>(*seconds * 1000)};
+        *previous = {std::move(source), expires, expires + std::chrono::seconds{4}, ++siren_serial, index};
+    }
+
+    void capture_event(H::TCallbackIterationData<void>& call, U::UObject* object, U::UFunction* function,
+        const void* params)
+    {
+        if (!U::IsInGameThreadRaw() || !function ||
+            (function != resident.blast_address && function != resident.siren_address) ||
+            !params || call.OriginalFunctionCallPrevented()) return;
+        const bool strike = function == resident.blast_address;
+        if ((strike ? resident.blast.Get() : resident.siren.Get()) != function) return;
+        const auto now = Clock::now();
+        auto* world = static_cast<U::UWorld*>(resident.world.Get());
+        if (now >= resident.expires || !current_host(world, resident.driver.Get(), resident.controller.Get(),
+            static_cast<U::AActor*>(resident.pawn.Get()), resident.save.Get())) return;
+        if (strike) capture_strike(function, params, world, now);
+        else capture_siren(object, function, params, world, now);
+    }
+
+    void append_cues(std::string& frame, Clock::time_point now)
+    {
+        std::array<const Strike*, 4> strikes{};
+        const auto end = std::ranges::transform(resident.strikes, strikes.begin(), [](const Strike& strike) { return &strike; }).out;
+        std::sort(strikes.begin(), end, [](const Strike* first, const Strike* second) {
+            return first->serial < second->serial;
+        });
+        for (const auto* strike : strikes)
+        {
+            const double remaining = std::chrono::duration<double>(strike->until - now).count();
+            if (remaining < .001) continue;
+            const auto& point = strike->point;
+            const auto& angles = strike->rotation;
+            frame.append(std::format("native-weather-lightning\t{}\t{:.3f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\n",
+                strike->serial, remaining, point[0], point[1], point[2], angles[0], angles[1], angles[2]));
+        }
+        const auto wall_seconds = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        for (const auto& siren : resident.sirens)
+        {
+            const auto remaining = std::chrono::duration<double>(siren.until - now).count();
+            if (remaining < .2) continue;
+            frame.append(std::format("native-weather-siren\t{}\t{}\t{}\t{:.3f}\n",
+                siren.serial, siren.source, siren.cue, wall_seconds + remaining));
+        }
+    }
+}
+
+const weather::Profile* weather::profile(std::string_view area)
+{
+    const auto found = std::ranges::lower_bound(profiles, area, {}, &Profile::map);
+    return found != profiles.end() && found->map == area ? &*found : nullptr;
+}
+
+std::optional<weather::Targets> weather::resolve_targets(U::UWorld* world, U::UObject* instance, const Profile& profile)
+{
+    if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() || !live(world) ||
+        !exact(instance, instance_class) || object_field(world, STR("OwningGameInstance")) != instance ||
+        !silverfish::world_path::package(profile.map) || world->GetFullName() != RC::to_wstring(profile.world)) return {};
+    const auto path = world->GetPathName();
+    if (std::wstring_view{path}.substr(0, path.find('.')) != RC::to_wstring(profile.map)) return {};
+    auto* day = authored_day(world, instance, profile.day);
+    const auto sun = day ? sun_targets(day) : std::nullopt;
+    if (!sun) return {};
+    Targets result{day, sun->north, sun->sun, sun->light};
+    if (const auto sky = sky_targets(world, day, sun->light, profile.sky))
+    {
+        result.sky = sky->sky;
+        result.sky_mesh = sky->mesh;
+        result.sky_material = sky->material;
+    }
+    if (const auto fog_cloud = weather_targets(world, day, profile.fog, profile.cloud))
+    {
+        result.fog = fog_cloud->fog;
+        result.height = fog_cloud->height;
+        result.cloud = fog_cloud->cloud;
+        result.volume = fog_cloud->volume;
+        result.material = fog_cloud->material;
+    }
+    return result;
+}
+
+std::optional<weather::Sample> weather::read_view(U::UWorld* world, U::UObject* save,
+    const Profile& profile, const Targets& targets)
+{
+    if (!U::IsInGameThreadRaw() || !live(world) || !exact(save, save_class) || !live_actor(targets.day, world) ||
+        object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != save ||
+        targets.day->GetFullName() != RC::to_wstring(profile.day) ||
+        !live(targets.north) || !live(targets.light)) return {};
+    const auto seconds = saved_seconds(save);
+    Sample sample;
+    if (!seconds || !read_sun(sample, targets.north, targets.light)) return {};
+    sample.seconds = *seconds;
+    if (live(targets.sky_material)) sample.sky = read_sky(targets.sky_material);
+    if (live(targets.height) && live(targets.volume) && live(targets.material))
+        sample.weather = read_weather(targets.height, targets.volume, targets.material);
+    sample.rain = read_rain(world, targets.day);
+    return sample;
+}
+
+void weather::append_resident(std::string& frame, const session_observation::Snapshot& host)
+{
+    if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables()) return;
+    if (host.server_connection || host.pawns.empty() || !host.world || !host.driver || !host.controller)
+    {
+        retire_resident();
+        return;
+    }
+    const auto& local = host.pawns.front();
+    const auto now = Clock::now();
+    if (!resident.bound_profile || resident.bound_profile->map != host.map || resident.world.Get() != host.world ||
+        resident.driver.Get() != host.driver || resident.controller.Get() != host.controller ||
+        resident.pawn.Get() != local.actor || resident.save.Get() != local.save)
+    {
+        resident = {};
+        const auto* selected = profile(host.map);
+        if (!selected || local.controller != host.controller ||
+            !current_host(host.world, host.driver, host.controller, local.actor, local.save)) return;
+        resident.world = host.world;
+        resident.driver = host.driver;
+        resident.controller = host.controller;
+        resident.pawn = local.actor;
+        resident.save = local.save;
+        resident.bound_profile = selected;
+    }
+    resident.expires = now + observer_lease;
+    if (now >= resident.next_sample)
+    {
+        resident.next_sample = now + sample_interval;
+        resident.sample.clear();
+        if (!current_host(host.world, host.driver, host.controller, local.actor, local.save))
+        {
+            retire_resident();
+            return;
+        }
+        if (!resident.blast.Get())
+        {
+            resident.blast_address = find<U::UFunction>(blast_function);
+            resident.blast = resident.blast_address;
+        }
+        if (!resident.siren.Get())
+        {
+            resident.siren_address = find<U::UFunction>(siren_function);
+            resident.siren = resident.siren_address;
+        }
+        const auto& selected = *resident.bound_profile;
+        const auto targets = resolve_targets(host.world, object_field(host.world, STR("OwningGameInstance")), selected);
+        if (targets && sample_serial < max_serial)
+        {
+            if (const auto observed = read_view(host.world, local.save, selected, *targets))
+                resident.sample = sample_row(selected, *observed, ++sample_serial);
+        }
+    }
+    frame.append(resident.sample);
+    append_cues(frame, now);
+}
+
+void weather::retire_resident()
+{
+    if (U::IsInGameThreadRaw()) resident = {};
+}
+
+void weather::install_hooks()
+{
+    if (std::ranges::any_of(event_hooks, [](auto id) { return id != H::ERROR_ID; })) return;
+    event_hooks[0] = H::RegisterProcessEventPostCallback(
+        [](auto& call, U::UObject* object, U::UFunction* function, void* params) {
+            try { capture_event(call, object, function, params); }
+            catch (const std::exception&) {}
+        }, {false, false, module, STR("Observe stock host weather cues")});
+    const auto script = [](auto& call, U::UObject* object, U::FFrame& frame, void*) {
+        try { capture_event(call, object, frame.Node(), frame.Locals()); }
+        catch (const std::exception&) {}
+    };
+    event_hooks[1] = H::RegisterProcessInternalPostCallback(script,
+        {false, false, module, STR("Observe stock host weather script cues")});
+    event_hooks[2] = H::RegisterProcessLocalScriptFunctionPostCallback(script,
+        {false, false, module, STR("Observe stock authored host weather effects")});
+    if (std::ranges::any_of(event_hooks, [](auto id) { return id == H::ERROR_ID; })) uninstall_hooks();
+}
+
+void weather::uninstall_hooks()
+{
+    for (auto& hook : event_hooks)
+    {
+        if (hook != H::ERROR_ID) H::UnregisterCallback(hook);
+        hook = H::ERROR_ID;
+    }
+    resident = {};
 }
 
 void silverfish::native_host_weather::register_lua(Lua& lua)

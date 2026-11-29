@@ -7,7 +7,9 @@ import os
 import re
 import uuid
 
-from tools.silverfish import native_host_save, native_resident_combat, native_resident_consumable, native_stock_switch, runtime
+from tools.silverfish import (
+    native_host_save, native_resident_combat, native_resident_consumable, native_stock_switch, native_weather_view, runtime,
+)
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
@@ -28,6 +30,7 @@ STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
+STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
 QUICK_SLOT_RECEIPT = "b-stock-quick-slot-proof.json"
 QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
@@ -608,6 +611,160 @@ def quick_slot_proof(shared):
         return None
 
 
+async def prove_guest_weather(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    requested = await message(shared / "b-stock-weather-target.json", lambda row: quick_slot_match(identity, row), timeout=12)
+
+    def projected():
+        proof = client.last_game.get("native_world_view", {})
+        if ((proof.get("mode"), proof.get("map"), proof.get("epoch")) ==
+                ("applied", CROSSROADS, identity["visit"])
+                and proof.get("save_unchanged") is True and proof.get("sun_intensity") == requested["intensity"]):
+            return proof
+        return None
+
+    view = await wait_for(projected, "the changed stock Crossroads light in the guest's current visit", timeout=10)
+    observed = (await fixture.action(36)).split(b"\t")
+    assert len(observed) == 4 and observed[0] == b"stock-world-sample", observed
+    assert float(observed[1]) == requested["intensity"], (observed, view)
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-weather-applied.json", {**identity, "view": view, "light": float(observed[1])})
+
+
+async def prove_host_weather(shared, fixture, engine, host, identity, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    changed = (await fixture.action(37)).split(b"\t")
+    assert len(changed) == 2 and changed[0] == b"stock-weather-changed", changed
+    intensity = float(changed[1])
+    try:
+        runtime.write_json(shared / "b-stock-weather-target.json", {**identity, "intensity": intensity})
+        guest = await message(shared / "a-stock-weather-applied.json", lambda row: quick_slot_match(identity, row), timeout=12)
+        view = host.last_game.get("native_world_view", {})
+        assert (view.get("mode"), view.get("map"), view.get("sun_intensity")) == ("sample", CROSSROADS, intensity), view
+        assert guest["light"] == intensity
+    finally:
+        assert await fixture.action(38) == b"stock-weather-restored"
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    runtime.write_json(shared / "b-stock-weather-proof.json", {
+        **guest, "verified": True, "host_view": view, "checkpoint_unchanged": True,
+    })
+
+
+def weather_view(worker, identity):
+    view = worker.last_game.get("native_world_view", {})
+    return view if (view.get("mode"), view.get("map"), view.get("epoch")) == (
+        "applied", CROSSROADS, identity["visit"]) and view.get("save_unchanged") is True else None
+
+
+async def prove_guest_rain(shared, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+
+    def observed(intensity):
+        view = weather_view(client, identity)
+        if (view and abs(view.get("rain_intensity", -1) - intensity) < .0001
+                and (view.get("rain_verified") is True or intensity > 0 and view.get("rain_skipped_nullrhi") is True)):
+            return view
+        return None
+
+    match = lambda row: quick_slot_match(identity, row)
+    await message(shared / "b-stock-rain-wet.json", match, timeout=10)
+    wet = await wait_for(lambda: observed(.55), "projected stock rain", timeout=10)
+    runtime.write_json(shared / "a-stock-rain-wet.json", {**identity, "wet": wet})
+    await message(shared / "b-stock-rain-dry.json", match, timeout=10)
+    dry = await wait_for(lambda: observed(0), "clear rain projection", timeout=10)
+    assert dry["sequence"] > wet["sequence"] and fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-rain-applied.json", {**identity, "wet": wet, "dry": dry})
+
+
+async def prove_host_rain(shared, fixture, engine, host, identity, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    match = lambda row: quick_slot_match(identity, row)
+    wet = await fixture.action(41)
+    assert wet == b"stock-weather-rain-wet", wet
+    try:
+        runtime.write_json(shared / "b-stock-rain-wet.json", identity)
+        guest = await message(shared / "a-stock-rain-wet.json", match, timeout=16)
+        assert abs(guest["wet"]["rain_intensity"] - .55) < .0001
+        assert abs(host.last_game["native_world_view"]["rain_intensity"] - .55) < .0001
+        assert await fixture.action(42) == b"stock-weather-rain-dry"
+        runtime.write_json(shared / "b-stock-rain-dry.json", identity)
+        result = await message(shared / "a-stock-rain-applied.json", match, timeout=16)
+        assert host.last_game["native_world_view"]["rain_intensity"] == result["dry"]["rain_intensity"] == 0
+    finally:
+        assert await fixture.action(43) == b"stock-weather-rain-restored"
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    runtime.write_json(shared / "b-stock-rain-proof.json", {**result, "verified": True, "checkpoint_unchanged": True})
+
+
+async def prove_guest_weather_cue(shared, client, identity, kind):
+    before = fingerprint(client.bridge.process.profile)
+    await wait_for(lambda: weather_view(client, identity), "an active native weather lease", timeout=10)
+    match = lambda row: quick_slot_match(identity, row)
+    count = 2 if kind == "lightning" else 1
+    effects = []
+    for index in range(count):
+        baseline = len(worker_events(client.control))
+        runtime.write_json(shared / f"a-stock-{kind}-{index}-ready.json", identity)
+        expected = await message(shared / f"b-stock-{kind}-{index}.json", match, timeout=10)
+        effect = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+                                              if row.get("event") == f"native_weather_{kind}_played"
+                                              and row.get("serial") == expected["serial"]), None),
+                                f"stock {kind} playback", timeout=8)
+        if kind == "lightning":
+            assert effect["position"] == expected["position"] and effect.get("flash_registered") is True, effect
+            assert not effects or effects[-1]["serial"] < effect["serial"]
+            await wait_for(lambda: client.last_game.get(native_weather_view.LIGHTNING_FLASHES) ==
+                           {"active": 0, "epoch": identity["visit"]}, "the guest flash to retire", timeout=7)
+        else:
+            assert effect["cue"] == 3 and effect["source"] == expected["source"], effect
+        effects.append(effect)
+        runtime.write_json(shared / f"a-stock-{kind}-{index}-applied.json", {**identity, "effect": effect})
+    assert fingerprint(client.bridge.process.profile) == before
+
+
+async def prove_host_weather_cue(shared, fixture, engine, host, identity, checkpoint, kind):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    match = lambda row: quick_slot_match(identity, row)
+    count = 2 if kind == "lightning" else 1
+    results = []
+    for index in range(count):
+        await message(shared / f"a-stock-{kind}-{index}-ready.json", match, timeout=12)
+        if kind == "lightning":
+            key = native_weather_view.LIGHTNING
+            seen = {row["serial"] for row in host.last_game.get(key, [])}
+            requested = (await fixture.action(40)).split(b"\t")
+            assert len(requested) == 4 and requested[0] == b"stock-weather-bolt", requested
+            point = list(map(float, requested[1:]))
+
+            def current():
+                return next((row for row in host.last_game.get(key, []) if row["serial"] not in seen and
+                             sum((left - right)**2 for left, right in zip(point, row["position"], strict=True)) <= 25), None)
+
+        else:
+            key = native_weather_view.KEY
+            seen = {row[0] for row in host.last_game.get(key, [])}
+            requested = (await fixture.action(39)).split(b"\t")
+            assert len(requested) == 3 and requested[0] == b"stock-weather-siren" and requested[2] == b"3", requested
+            source = requested[1].decode("ascii")
+
+            def current():
+                return next(({"serial": row[0], "source": row[1]} for row in host.last_game.get(key, [])
+                             if row[0] not in seen and row[1] == source and row[2] == 3), None)
+
+        cue = await wait_for(current, f"the observed host stock {kind}", timeout=8)
+        runtime.write_json(shared / f"b-stock-{kind}-{index}.json", {**identity, **cue})
+        guest = await message(shared / f"a-stock-{kind}-{index}-applied.json", match, timeout=15)
+        assert guest["effect"]["serial"] == cue["serial"]
+        results.append({"host": cue, "guest": guest["effect"]})
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    runtime.write_json(shared / f"b-stock-{kind}-proof.json", {
+        **identity, "verified": True, "cues": results, "checkpoint_unchanged": True,
+    })
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -666,6 +823,15 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             except (AssertionError, RuntimeError, TimeoutError) as error:
                 identity["quick_slot"] = {"error": repr(error)}
         runtime.write_json(shared / f"a-travel-{index}.json", identity)
+        if index == 1 and os.environ.get(STOCK_WEATHER_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_weather(shared, fixture, client, identity),
+                               name="weather")
+            await run_optional(shared, identity, "a", prove_guest_rain(shared, client, identity), name="rain")
+            for kind in ("siren", "lightning"):
+                await run_optional(shared, identity, "a", prove_guest_weather_cue(shared, client, identity, kind),
+                                   name=kind)
         if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
             from . import _native_stock_door_live_fixture as doors
 
@@ -788,6 +954,16 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
                 legs[-1]["quick_slot"] = {"verified": False, "error": repr(error)}
         pawn = target
+        if index == 1 and os.environ.get(STOCK_WEATHER_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_weather(shared, fixture, engine, host, guest, checkpoint),
+                               name="weather")
+            await run_optional(shared, guest, "b", prove_host_rain(shared, fixture, engine, host, guest, checkpoint),
+                               name="rain")
+            for kind in ("siren", "lightning"):
+                await run_optional(shared, guest, "b",
+                                   prove_host_weather_cue(shared, fixture, engine, host, guest, checkpoint, kind), name=kind)
         if index == 1 and os.environ.get(STOCK_DOOR_FLAG) == "1":
             from . import _native_stock_door_live_fixture as doors
 
