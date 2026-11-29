@@ -3,8 +3,10 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace RC::LuaMadeSimple
 {
@@ -20,6 +22,7 @@ namespace silverfish::session_observation
 }
 
 namespace silverfish::native_host_resume { struct OrdinaryObservation; }
+namespace silverfish::native_resident_party_view { struct Target; }
 
 namespace silverfish::native_stock_rest
 {
@@ -80,4 +83,45 @@ namespace silverfish::native_stock_rest
     Result inspect_ordinary(const native_host_resume::OrdinaryObservation&, std::string_view actor);
     Result apply_ordinary(const native_host_resume::OrdinaryObservation&, std::string_view actor,
                           std::uint64_t sequence, int hours, bool insomnia);
+
+    struct RecoveryRules
+    {
+        bool extraction{}, drop_bone_pile{}, lose_slot_per_death{};
+        int keep_slots{};
+        bool operator==(const RecoveryRules&) const = default;
+    };
+
+    struct RecoveryAnchor
+    {
+        std::string map, bed, actor, placement;
+        std::array<double, 3> position{}, rotation{};
+        RecoveryRules rules;
+        bool operator==(const RecoveryAnchor&) const = default;
+    };
+
+    struct RecoveryMember { std::string_view character, pawn; };
+
+    struct RecoveryPlacement
+    {
+        std::string character, pawn;
+        std::array<double, 3> position{};
+        double health{};
+    };
+
+    struct RecoveryResult
+    {
+        Outcome outcome{Outcome::refused};
+        std::string_view reason;
+        std::vector<RecoveryPlacement> placements;
+    };
+
+    // Only same-map stock rest points are supported. Inspect before settling wipe choices.
+    std::optional<RecoveryAnchor> inspect_recovery(const native_host_resume::OrdinaryObservation&,
+        std::string_view* diagnostic = nullptr);
+    // The host has settled stock inventory for the exact admitted wipe participants.
+    RecoveryResult recover_same_map(const native_host_resume::OrdinaryObservation&, const RecoveryAnchor&,
+        std::span<const RecoveryMember>, bool inspect_only = false);
+    // The caller verifies the authenticated wipe receipt and the guest's local visit.
+    RecoveryResult recover_local(const native_resident_party_view::Target&, const RecoveryAnchor&,
+        const RecoveryPlacement&, bool inspect_only = false);
 }

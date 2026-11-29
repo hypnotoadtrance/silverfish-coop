@@ -1,0 +1,504 @@
+"""In-memory selection barrier for exact stock party wipe inventories."""
+
+from dataclasses import dataclass, field
+from types import MappingProxyType
+import time
+import uuid
+
+from . import native_inventory_wipe, native_resident_party, party
+from .native_gold import valid_guid
+
+
+HOST = "native-resident-wipe-host"
+GUEST = "native-resident-wipe-guest"
+CHOOSE = "native-resident-wipe-choose"
+PREPARED = "native-resident-wipe-prepared"
+ARRIVED = "native-resident-wipe-arrived"
+FRAME = "native_resident_wipe"
+CAPABILITY = "native-resident-wipe"
+RETRY_DELAY = .25
+REPLY = "native-resident-wipe-reply"
+POLICIES = frozenset(("selectable", "locked", "excluded"))
+MAX_SEATS = 5
+MAX_KEEP = 10
+
+
+def selected_guids(text):
+    if text == "-":
+        return ()
+    if not isinstance(text, str) or len(text) > (33 * MAX_KEEP - 1):
+        raise party.RuleError("native_wipe_invalid_selection")
+    guids = tuple(text.split(","))
+    if len(guids) != len(set(guids)) or not all(map(valid_guid, guids)):
+        raise party.RuleError("native_wipe_invalid_selection")
+    return tuple(sorted(guids))
+
+
+def encode_selection(guids):
+    return ",".join(guids) or "-"
+
+
+def parse_choice(target):
+    if not isinstance(target, str) or len(target) > 33 * (MAX_KEEP + 2):
+        raise party.RuleError("native_wipe_invalid_request")
+    fields = target.split("@", 2)
+    if len(fields) != 3 or not all(map(native_resident_party.token, fields[:2])):
+        raise party.RuleError("native_wipe_invalid_request")
+    return fields[0], fields[1], selected_guids(fields[2])
+
+
+def parse_reply(raw, request):
+    lines = raw[:-1].split("\n") if raw.endswith("\n") else []
+    header = lines[0].split("\t") if lines else []
+    wipe_id, verb = request[7:9]
+    if len(header) != 8 or tuple(header[:6]) != (REPLY, "1", request[0], request[1], wipe_id, verb):
+        raise RuntimeError("The stock wipe receipt did not identify its request")
+    outcome, reason = header[6:]
+    if outcome == "error" and len(lines) == 1:
+        raise RuntimeError(reason or "native_wipe_unverified")
+    if reason != "-":
+        raise RuntimeError("The stock wipe receipt was incomplete")
+    if verb == "inspect" and outcome == "inspected" and len(lines) == 2:
+        fields = lines[1].split("\t")
+        if (len(fields) == 3 and fields[0] in ("-", *(str(number) for number in range(MAX_KEEP + 1)))
+                and fields[1] in ("0", "1") and fields[2] in ("0", "1")):
+            return Rules(None if fields[0] == "-" else int(fields[0]), fields[1] == "1", fields[2] == "1")
+    if verb == "capture" and outcome == "captured" and len(lines) <= native_inventory_wipe.MAX_ITEMS + 1:
+        manifest = {}
+        for line in lines[1:]:
+            row = line.split("\t")
+            if len(row) != 2 or not valid_guid(row[0]) or row[0] in manifest or row[1] not in POLICIES:
+                raise RuntimeError("The stock wipe receipt contained an ambiguous item")
+            manifest[row[0]] = row[1]
+        return manifest
+    if verb == "poll" and outcome == "waiting" and len(lines) == 1:
+        return None
+    if verb == "poll" and outcome == "selected" and len(lines) == 2:
+        row = lines[1].split("\t")
+        if len(row) == 2 and native_resident_party.serial(row[0]):
+            return row[0], selected_guids(row[1])
+    if verb == "recover" and request[1] == HOST and outcome == "recovered":
+        return parse_recovery(lines[1:])
+    if verb in ("show", "ack", "prepare", "close", "recover") and outcome == "applied" and len(lines) == 1:
+        return True
+    raise RuntimeError("The stock wipe receipt was incomplete")
+
+
+def parse_recovery(lines):
+    if not 2 <= len(lines) <= MAX_SEATS + 1:
+        raise RuntimeError("The stock wipe recovery receipt did not include a party")
+    anchor = lines[0].split("\t")
+    if not valid_anchor(anchor):
+        raise RuntimeError("The stock wipe recovery receipt used an invalid rest")
+    placements = {}
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) != 7 or fields[0] != "member":
+            raise RuntimeError("The stock wipe recovery receipt did not include a placement")
+        owner, pawn, *values = fields[1:]
+        if (owner in placements or not native_resident_party.character(owner) or not native_resident_party.body(pawn)
+                or not valid_position(values)):
+            raise RuntimeError("The stock wipe recovery receipt named an invalid owner or placement")
+        placements[owner] = (pawn, values)
+    return anchor, placements
+
+
+def valid_coordinates(values, bound):
+    try:
+        return all(abs(float(value)) <= bound for value in values)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def valid_anchor(fields):
+    return (isinstance(fields, list) and len(fields) == 14 and fields[0] == "rest"
+            and all(isinstance(field, str) and field and len(field) <= 420 and "|" not in field for field in fields)
+            and fields[2] in ("arrow", "alternate", "player_start") and valid_coordinates(fields[4:10], 1e8)
+            and all(value in ("0", "1") for value in fields[10:13])
+            and fields[13] in tuple(map(str, range(MAX_KEEP + 1))))
+
+
+def valid_position(values):
+    return (isinstance(values, (list, tuple)) and len(values) == 4
+            and all(isinstance(value, str) and len(value) <= 30 for value in values)
+            and valid_coordinates(values[:3], 1e8) and valid_coordinates(values[3:], 1e6) and float(values[3]) > 0)
+
+
+@dataclass(frozen=True)
+class Rules:
+    # None preserves the stock layout. An integer enables retention penalties.
+    keep_slots: int | None
+    drop_bone_pile: bool
+    lose_slot_per_death: bool
+
+    def argument(self, guids):
+        limit = "-" if self.keep_slots is None else str(self.keep_slots)
+        return f"{limit}|{int(self.drop_bone_pile)}|{int(self.lose_slot_per_death)}|{encode_selection(guids)}"
+
+
+@dataclass(frozen=True)
+class Binding:
+    pawn: str
+    fatal: str
+
+
+@dataclass
+class Draft:
+    """One immutable roster and one accepted stock Continue per owner."""
+
+    identifier: str
+    visit: tuple[str, str, str]
+    epoch: str
+    members: dict[str, Binding]
+    rules: Rules
+    manifests: dict = field(default_factory=dict, init=False)
+    choices: dict = field(default_factory=dict, init=False)
+    prepared: set = field(default_factory=set, init=False)
+
+    def __post_init__(self):
+        if ("host" not in self.members or not 1 <= len(self.members) <= MAX_SEATS
+                or len({member.pawn for member in self.members.values()}) != len(self.members)):
+            raise party.RuleError("native_wipe_invalid_roster")
+        self.members = MappingProxyType(dict(self.members))
+
+    def capture(self, actor, manifest):
+        if actor not in self.members:
+            raise party.RuleError("native_wipe_actor_unavailable")
+        if (any(not valid_guid(guid) or policy not in POLICIES for guid, policy in manifest.items())
+                or sum(policy == "locked" for policy in manifest.values()) > 1):
+            raise party.RuleError("native_wipe_ambiguous_manifest")
+        if self.manifests.setdefault(actor, MappingProxyType(dict(manifest))) != manifest:
+            raise party.RuleError("native_wipe_inventory_changed")
+
+    @property
+    def ready(self):
+        return self.members.keys() == self.manifests.keys()
+
+    def confirm(self, actor, operation, guids):
+        if not self.ready or actor not in self.members or not native_resident_party.token(operation):
+            raise party.RuleError("native_wipe_selection_unavailable")
+        if (len(guids) > MAX_KEEP or len(set(guids)) != len(guids) or not all(map(valid_guid, guids))):
+            raise party.RuleError("native_wipe_invalid_selection")
+        guids = tuple(sorted(guids))
+        prior = self.choices.get(actor)
+        if prior is not None:
+            if prior[1] != guids:
+                raise party.RuleError("native_wipe_selection_already_confirmed")
+            return False
+        manifest = self.manifests[actor]
+        forced = sum(policy == "locked" for policy in manifest.values())
+        limit = self.rules.keep_slots
+        available = max(0, limit - forced) if limit is not None else 0
+        if len(guids) > available or any(manifest.get(guid) != "selectable" for guid in guids):
+            raise party.RuleError("native_wipe_selection_refused")
+        self.choices[actor] = (operation, guids)
+        return True
+
+    @property
+    def confirmed(self):
+        return self.ready and self.choices.keys() == self.members.keys()
+
+    def prepare(self, actor, guids):
+        if not self.confirmed or actor not in self.members or self.choices[actor][1] != guids:
+            raise party.RuleError("native_wipe_prepare_unconfirmed")
+        self.prepared.add(actor)
+
+    @property
+    def can_commit(self):
+        return self.confirmed and self.prepared == self.members.keys()
+
+    def view(self, owner):
+        if not self.ready or owner not in self.members:
+            return None
+        return {"id": self.identifier, "limit": self.rules.keep_slots,
+                "confirmed": list(self.choices[owner][1]) if owner in self.choices else None,
+                "awaiting": len(self.members) - len(self.choices)}
+
+
+
+
+class HostWipe:
+    def __init__(self):
+        self.draft = None
+        self.shown = self.ack_pending = False
+        self.host_plans = set()
+        self.recovery = None
+        self.arrived = set()
+        self.retry_at = 0.0
+        self.last_error = None
+
+    @staticmethod
+    async def command(bridge, visit, owner, pawn, identifier, verb, argument="-"):
+        return await bridge.command(HOST, *visit, owner, pawn, identifier, verb, argument,
+                                    timeout=1.5, update_status=False)
+
+    def signature(self):
+        if not self.draft:
+            return None
+        return self.draft.identifier, self.draft.ready, len(self.draft.choices), self.recovery is not None
+
+    def view(self, host, owner):
+        draft = self.draft
+        if not draft or draft.visit != native_resident_party.HostRecovery.current(host) or draft.epoch != host.zone_epoch:
+            return None
+        view = draft.view(owner)
+        if view is not None:
+            view.update(session=host.control.generation, epoch=draft.epoch, map=draft.visit[0],
+                        drop=draft.rules.drop_bone_pile, lose=draft.rules.lose_slot_per_death)
+            if self.recovery is not None:
+                anchor, placements = self.recovery
+                view["recovery"] = [anchor, placements[owner][1]]
+        return view
+
+    def action(self, host, actor, action, operation, target):
+        epoch, identifier, guids = parse_choice(target)
+        draft = self.draft
+        injury = host.resident_party.casualties.get(actor)
+        current = native_resident_party.HostRecovery
+        if (not draft or not self.view(host, actor) or (identifier, epoch) != (draft.identifier, draft.epoch)
+                or not native_resident_party.token(operation) or not injury
+                or current.pawns(host).get(actor) != draft.members[actor].pawn
+                or injury.serial != draft.members[actor].fatal):
+            raise party.RuleError("native_wipe_scope_unavailable")
+        if action == CHOOSE:
+            if draft.confirm(actor, operation, guids):
+                host.control.event("native_resident_wipe_choice", wipe_id=identifier, character_id=actor,
+                                   selected=len(guids))
+        elif action == PREPARED:
+            draft.prepare(actor, guids)
+        elif action == ARRIVED and self.recovery is not None and actor in draft.prepared and not guids:
+            self.arrived.add(actor)
+        else:
+            raise party.RuleError("native_wipe_arrival_unavailable")
+        return {"wipe_id": identifier, "action": action}
+
+    async def advance(self, host, bridge):
+        visit = native_resident_party.HostRecovery.current(host)
+        game_wipe = host.party["wipe"]
+        if self.draft and self.draft.visit != visit:
+            if visit is not None:
+                self.reset()
+            return
+        now = time.monotonic()
+        if not visit or not game_wipe or now < self.retry_at:
+            return
+        self.retry_at = now + RETRY_DELAY
+        try:
+            await self._advance(host, bridge, visit, game_wipe)
+        except (OSError, RuntimeError, ValueError) as error:
+            if str(error) != self.last_error:
+                self.last_error = str(error)
+                host.control.event("native_resident_wipe_deferred", wipe_id=game_wipe["id"], reason=self.last_error)
+        else:
+            self.last_error = None
+
+    async def _advance(self, host, bridge, visit, game_wipe):
+        if self.recovery is not None:
+            await self._finish(host, bridge)
+            return
+        owners = host.resident_party.casualties
+        pawns = native_resident_party.HostRecovery.pawns(host)
+        members = {}
+        for owner in game_wipe["roster"]:
+            injury = owners.get(owner)
+            if not injury or injury.applied != "downed" or injury.pawn != pawns.get(owner):
+                return
+            members[owner] = Binding(injury.pawn, injury.serial)
+        identifier = game_wipe["id"]
+        host_pawn = members["host"].pawn
+        if self.draft is None:
+            rules = await self.command(bridge, visit, "host", host_pawn, identifier, "inspect")
+            if rules.keep_slots is not None and (rules.drop_bone_pile or rules.lose_slot_per_death):
+                raise party.RuleError("native_wipe_bone_pile_or_slot_loss_unavailable")
+            self.draft = Draft(identifier, visit, host.zone_epoch, members, rules)
+        draft = self.draft
+        if (draft.identifier, draft.epoch, draft.members) != (identifier, host.zone_epoch, members):
+            return
+        for owner, binding in members.items():
+            if owner not in draft.manifests:
+                draft.capture(owner, await self.command(bridge, visit, owner, binding.pawn, identifier, "capture"))
+                return
+        if not self.shown:
+            argument = f"{draft.rules.keep_slots or 0}|pending"
+            await self.command(bridge, visit, "host", host_pawn, identifier, "show", argument)
+            self.shown = True
+        if not draft.confirmed:
+            if "host" not in draft.choices or self.ack_pending:
+                await self._poll_host(host, bridge, draft, host_pawn)
+            return
+        if self.ack_pending:
+            await self._poll_host(host, bridge, draft, host_pawn)
+        for owner, binding in members.items():
+            if owner in self.host_plans:
+                continue
+            guids = draft.choices[owner][1]
+            await self.command(bridge, visit, owner, binding.pawn, identifier, "prepare", draft.rules.argument(guids))
+            self.host_plans.add(owner)
+            if owner == "host":
+                draft.prepare(owner, guids)
+            return
+        if draft.can_commit:
+            await self._recover(host, bridge, draft, host_pawn)
+
+    def reset(self):
+        self.draft = self.recovery = None
+        self.shown = self.ack_pending = False
+        self.host_plans.clear()
+        self.arrived.clear()
+
+    async def _recover(self, host, bridge, draft, host_pawn):
+        anchor, placements = await self.command(bridge, draft.visit, "host", host_pawn, draft.identifier, "recover")
+        if (placements.keys() != draft.members.keys()
+                or any(pawn != draft.members[owner].pawn for owner, (pawn, _) in placements.items())
+                or native_resident_party.HostRecovery.current(host) != draft.visit or host.zone_epoch != draft.epoch):
+            raise RuntimeError("The stock recovery receipt did not match the confirmed party")
+        for owner, (_, values) in placements.items():
+            maximum = float(values[3])
+            host.party["players"][owner].update(health=maximum, max_health=maximum, downed=False)
+        self.recovery = anchor, placements
+
+    async def _finish(self, host, bridge):
+        draft = self.draft
+        casualties = host.resident_party.casualties
+        if (self.arrived != draft.members.keys() - {"host"}
+                or any(owner not in casualties or casualties[owner].applied != "standing" for owner in draft.members)):
+            return
+        await self.command(bridge, draft.visit, "host", draft.members["host"].pawn, draft.identifier, "close")
+        host.party["wipe"] = None
+        host.control.event("native_resident_wipe_recovered", wipe_id=draft.identifier, map=draft.visit[0],
+                           confirmed=len(draft.members))
+        self.reset()
+
+    async def _poll_host(self, host, bridge, draft, host_pawn):
+        identifier, visit = draft.identifier, draft.visit
+        selected = await self.command(bridge, visit, "host", host_pawn, identifier, "poll")
+        if not selected:
+            self.ack_pending = False
+            return
+        sequence, guids = selected
+        operation = uuid.uuid5(bridge.input_namespace, f"{identifier}:wipe-choice:{sequence}").hex
+        self.ack_pending = True
+        try:
+            self.action(host, "host", CHOOSE, operation, f"{draft.epoch}@{identifier}@{encode_selection(guids)}")
+        except party.RuleError:
+            await self.command(bridge, visit, "host", host_pawn, identifier, "ack", f"{sequence}|0")
+            self.ack_pending = False
+            raise
+        await self.command(bridge, visit, "host", host_pawn, identifier, "ack", f"{sequence}|1")
+        self.ack_pending = False
+
+
+class GuestWipe:
+    def __init__(self):
+        self.key = None
+        self.captured = self.shown = self.prepared = self.recovered = self.closed = self.arrived = False
+        self.retry_at = 0.0
+        self.last_error = None
+
+    @staticmethod
+    def frame(client):
+        scope = client.stock_interaction_scope()
+        frame = client.gameplay.get(FRAME)
+        if (not scope or not isinstance(frame, dict) or time.monotonic() - client.gameplay_seen >= 3
+                or (frame.get("session"), frame.get("epoch"), frame.get("map")) != scope[:3]
+                or not native_resident_party.token(frame.get("id"))):
+            return None
+        limit, choices, awaiting = frame.get("limit"), frame.get("confirmed"), frame.get("awaiting")
+        if (limit is not None and (type(limit) is not int or not 0 <= limit <= MAX_KEEP) or
+                type(awaiting) is not int or not 0 <= awaiting <= MAX_SEATS or
+                (choices is None and not awaiting) or
+                (choices is not None and (type(choices) is not list or len(choices) > (limit or 0)
+                 or not all(map(valid_guid, choices)) or sorted(set(choices)) != choices)) or
+                type(frame.get("drop")) is not bool or type(frame.get("lose")) is not bool):
+            return None
+        save = client.last_game.get("save_scope")
+        if not native_resident_party.token(save):
+            return None
+        recovery = frame.get("recovery")
+        if recovery is not None and (awaiting or not isinstance(recovery, list) or len(recovery) != 2
+                                     or not valid_anchor(recovery[0]) or not valid_position(recovery[1])):
+            return None
+        return (*scope, save, frame["id"]), Rules(limit, frame["drop"], frame["lose"]), choices, awaiting, recovery
+
+    @staticmethod
+    async def command(client, key, verb, argument="-"):
+        session, epoch, area, pawn, save, identifier = key
+        return await client.bridge.command(GUEST, session, epoch, area, save, pawn, identifier, verb, argument,
+                                           timeout=1.5, update_status=False)
+
+    def blocks_projection(self, client):
+        frame = self.frame(client)
+        return bool(frame and frame[-1] is not None and (self.key != frame[0] or not self.recovered))
+
+    async def sync(self, client):
+        frame = self.frame(client)
+        now = time.monotonic()
+        if frame is None or now < self.retry_at:
+            return
+        self.retry_at = now + RETRY_DELAY
+        key, rules, choices, awaiting, recovery = frame
+        if self.key != key:
+            self.key = key
+            self.captured = self.shown = self.prepared = self.ack_pending = False
+            self.recovered = self.closed = self.arrived = False
+        try:
+            if not self.captured:
+                await self.command(client, key, "capture")
+                self.captured = True
+            if not self.shown:
+                chosen = "pending" if choices is None else encode_selection(choices)
+                await self.command(client, key, "show", f"{rules.keep_slots or 0}|{chosen}")
+                self.shown = True
+            if choices is None or self.ack_pending:
+                await self._poll(client, key)
+            if not awaiting and not self.prepared:
+                await self.command(client, key, "prepare", rules.argument(choices))
+                await self._send(client, key, PREPARED, "prepared", choices)
+                self.prepared = True
+            if recovery is not None and self.prepared:
+                await self._recover(client, key, recovery)
+        except (OSError, RuntimeError, ValueError) as error:
+            if str(error) != self.last_error:
+                self.last_error = str(error)
+                client.control.event("native_resident_wipe_deferred", wipe_id=key[-1], reason=self.last_error)
+        else:
+            self.last_error = None
+
+    async def _recover(self, client, key, recovery):
+        anchor, position = recovery
+        if not self.recovered:
+            owner = client.invite["character_id"]
+            if not native_resident_party.character(owner) or owner == "host":
+                raise RuntimeError("The stock wipe recovery requires an enrolled guest")
+            await self.command(client, key, "recover", "|".join((*anchor[1:], owner, *position)))
+            self.recovered = True
+        if not self.closed:
+            await self.command(client, key, "close")
+            self.closed = True
+        if not self.arrived:
+            await self._send(client, key, ARRIVED, "ready", ())
+            self.arrived = True
+
+    @staticmethod
+    async def _send(client, key, action, sequence, guids):
+        _, epoch, _, _, _, identifier = key
+        operation = uuid.uuid5(client.bridge.input_namespace, f"{identifier}:{action}:{sequence}").hex
+        receipt = await client.gameplay_action(action, operation, f"{epoch}@{identifier}@{encode_selection(guids)}")
+        if (receipt.get("wipe_id"), receipt.get("action")) != (identifier, action):
+            raise RuntimeError("The host returned a different stock wipe action")
+
+    async def _poll(self, client, key):
+        selected = await self.command(client, key, "poll")
+        if not selected:
+            self.ack_pending = False
+            return
+        sequence, guids = selected
+        self.ack_pending = True
+        try:
+            await self._send(client, key, CHOOSE, sequence, guids)
+        except ValueError:
+            await self.command(client, key, "ack", f"{sequence}|0")
+            self.ack_pending = False
+            raise
+        await self.command(client, key, "ack", f"{sequence}|1")
+        self.ack_pending = False

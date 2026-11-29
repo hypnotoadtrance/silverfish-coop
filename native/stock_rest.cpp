@@ -2,6 +2,8 @@
 
 #include "guest_join.hpp"
 #include "host_resume.hpp"
+#include "resident_party_view.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <exception>
 #include <numeric>
+#include <numbers>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
@@ -1259,4 +1262,424 @@ namespace silverfish::native_stock_rest
             resident = {};
         }
     }
+}
+
+namespace
+{
+    namespace party = silverfish::native_resident_party_view;
+    namespace reflection = silverfish::weather_reflection;
+    constexpr auto observatory_level = STR("Observitory_P");
+    constexpr auto observatory_package = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P");
+    constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
+    constexpr double recovery_radius = 260.;
+
+    bool recovery_host(const host_resume::OrdinaryObservation& host)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !Unreal::UnrealInitializer::ShouldUseHashTables() ||
+            !host_resume::ordinary_active() || host.phase != session::Phase::hosting || !host.roster ||
+            !host.connection || host.connection->pawns.empty() || host.scope.empty() ||
+            silverfish::native_save_scope::selected_id() != host.scope) return false;
+        const auto& snapshot = *host.connection;
+        const auto& roster = *host.roster;
+        const auto& local = snapshot.pawns.front();
+        auto* world = snapshot.world;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* player = object_field(snapshot.controller, STR("Player"));
+        return is_live(world) && roster.world == world && !snapshot.server_connection && is_live(snapshot.driver) &&
+            roster.driver == snapshot.driver && object_field(world, STR("NetDriver")) == snapshot.driver &&
+            object_field(snapshot.driver, STR("World")) == world && !object_field(snapshot.driver, STR("ServerConnection")) &&
+            roster.map == host.map && snapshot.map == host.map && roster.pawn == local.actor &&
+            roster.controller == snapshot.controller && authority(local.actor, world) && authority(roster.controller, world) &&
+            object_field(local.actor, STR("Controller")) == roster.controller && object_field(roster.controller, STR("Pawn")) == local.actor &&
+            is_live(instance) && is_live(player) && sole_local_player(instance, player) &&
+            is_live(local.save) && local.save->GetClassPrivate() == find<Unreal::UClass>(save_class) &&
+            object_field(instance, STR("SaveSlot_Ref")) == local.save && object_field(local.actor, STR("Save")) == local.save;
+    }
+
+    std::optional<rest::RecoveryRules> recovery_rules(Unreal::UObject* save)
+    {
+        auto* storage = field<Unreal::FStructProperty>(save, STR("GameRules"));
+        auto* type = find<Unreal::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/GameMode_Rules_Struct.GameMode_Rules_Struct"));
+        if (!storage || !type || storage->GetStruct().Get() != type) return {};
+        auto* data = storage->ContainerPtrToValuePtr<void>(save);
+        auto* extraction = field<Unreal::FBoolProperty>(type, STR("ExtractionMode_45_FC0B60E8470417127E7367B262395F41"));
+        auto* drop = field<Unreal::FBoolProperty>(type, STR("Drop_BonePile_43_877E5A2C4F77E5E91CB0ED82EBC3738D"));
+        auto* shrink = field<Unreal::FBoolProperty>(type, STR("LoseSlot_PerDeath_41_60DB8A134132D666D7FD9E9714F51A77"));
+        auto* slots = field<Unreal::FIntProperty>(type, STR("Items_KeptOnDeath_14_9602AB054254974168B43BB0C2924307"));
+        if (!extraction || !drop || !shrink || !slots) return {};
+        const auto limit = slots->GetPropertyValueInContainer(data);
+        if (limit < 0 || limit > 10) return {};
+        return rest::RecoveryRules{extraction->GetPropertyValueInContainer(data),
+            drop->GetPropertyValueInContainer(data), shrink->GetPropertyValueInContainer(data), limit};
+    }
+
+    const Profile* recovery_profile(Unreal::UWorld* world)
+    {
+        if (!is_live(world)) return nullptr;
+        const auto key = world->GetPathName();
+        const auto profile = std::ranges::find(profiles, RC::StringViewType{key}, &Profile::world);
+        return profile == profiles.end() ? nullptr : &*profile;
+    }
+
+    Unreal::UObject* recovery_actor(Unreal::UWorld* world, const Profile& profile, RC::StringViewType name,
+                                   const Unreal::TCHAR* type_name)
+    {
+        auto* actor = find<Unreal::UObject>(placed_path(profile, name).c_str());
+        return is_live(actor) && actor->GetClassPrivate() == find<Unreal::UClass>(type_name) &&
+            actor->HasAnyFlags(Unreal::RF_WasLoaded) && actor_in_world(actor, world) &&
+            static_cast<Unreal::AActor*>(actor)->GetLevel() == object_field(world, STR("PersistentLevel")) ? actor : nullptr;
+    }
+
+    Vector recovery_position(Unreal::AActor* actor)
+    {
+        const auto position = actor->K2_GetActorLocation();
+        return {position.X(), position.Y(), position.Z()};
+    }
+
+    Vector recovery_rotation(Unreal::AActor* actor)
+    {
+        const auto rotation = actor->K2_GetActorRotation();
+        return {rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()};
+    }
+
+    bool recovery_coordinates(const Vector& point) { return std::ranges::all_of(point, coordinate); }
+
+    double recovery_distance(const Vector& first, const Vector& second)
+    {
+        return std::hypot(first[0] - second[0], first[1] - second[1], first[2] - second[2]);
+    }
+
+    std::optional<rest::RecoveryAnchor> recovery_anchor(Unreal::UWorld* world, std::string_view map, std::string_view placement,
+        std::string_view id, rest::RecoveryRules rules)
+    {
+        const auto* profile = recovery_profile(world);
+        if (!profile || session::world_package(world) != map) return {};
+        rest::RecoveryAnchor anchor{std::string{map}, std::string{id}, {}, std::string{placement}, {}, {}, rules};
+        Unreal::UObject* marker{};
+        if (placement == "player_start")
+        {
+            if (RC::to_wstring(map) != observatory_package || !id.empty()) return {};
+            marker = recovery_actor(world, *profile, STR("PlayerStart_4"), STR("/Script/Engine.PlayerStart"));
+        }
+        else
+        {
+            const auto expected = RC::StringType{profile->bed} + STR("-") + world->GetName() + STR("-");
+            auto* bed = recovery_actor(world, *profile, profile->bed, bed_class);
+            if (!bed || RC::to_wstring(id) != expected) return {};
+            if (placement == "arrow")
+            {
+                auto* arrow = object_field(bed, STR("Arrow"));
+                if (!owned_component(arrow, bed, STR("/Script/Engine.ArrowComponent"))) return {};
+                const auto position = scene_vector(arrow, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+                reflection::Call read{arrow, STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"), 1, sizeof(Vector)};
+                auto* rotation = read.param<Unreal::FStructProperty>(STR("ReturnValue"), 0, sizeof(Vector), true);
+                if (!position || !rotation || rotation->GetStruct().Get() != find<Unreal::UScriptStruct>(rotator_type)) return {};
+                read.invoke(arrow);
+                anchor.position = *position;
+                std::memcpy(anchor.rotation.data(), read.data.data(), sizeof(Vector));
+                anchor.actor = RC::to_utf8_string(bed->GetFullName());
+                return recovery_coordinates(anchor.rotation) ? std::optional{std::move(anchor)} : std::nullopt;
+            }
+            if (placement != "alternate" || profile->alternate.empty()) return {};
+            marker = recovery_actor(world, *profile, profile->alternate,
+                STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C"));
+            if (object_field(bed, STR("Safe_AltSpawn")) != marker) return {};
+        }
+        if (!marker) return {};
+        anchor.actor = RC::to_utf8_string(marker->GetFullName());
+        anchor.position = recovery_position(static_cast<Unreal::AActor*>(marker));
+        if (placement == "alternate") anchor.position[2] += 50.;
+        anchor.rotation = recovery_rotation(static_cast<Unreal::AActor*>(marker));
+        return recovery_coordinates(anchor.position) && recovery_coordinates(anchor.rotation)
+            ? std::optional{std::move(anchor)} : std::nullopt;
+    }
+}
+
+std::optional<rest::RecoveryAnchor> rest::inspect_recovery(const host_resume::OrdinaryObservation& host,
+    std::string_view* diagnostic)
+{
+    if (diagnostic) *diagnostic = "party_recovery_host_unavailable";
+    if (!recovery_host(host)) return {};
+    auto* world = host.connection->world;
+    auto* save = host.connection->pawns.front().save;
+    const auto rules = recovery_rules(save);
+    auto* respawn = field<Unreal::FStrProperty>(save, STR("RespawnLevel"));
+    auto* saved_bed = field<Unreal::FStrProperty>(save, STR("Bed"));
+    if (diagnostic) *diagnostic = "party_recovery_stock_save_schema";
+    if (!rules || !respawn || !saved_bed) return {};
+    const auto stored_level = respawn->GetPropertyValueInContainer(save);
+    const auto stored_bed = saved_bed->GetPropertyValueInContainer(save);
+    const auto level = bounded_text(stored_level);
+    const auto bed_id = bounded_text(stored_bed);
+    if (!level || !bed_id) return {};
+    const bool default_start = level->empty() || (bed_id->empty() && (*level == observatory_level || *level == observatory_package));
+    const bool same_map = default_start ? RC::to_wstring(host.map) == observatory_package :
+        (*level == world->GetName() || *level == RC::to_wstring(host.map));
+    if (diagnostic) *diagnostic = "party_recovery_requires_level_travel";
+    if (!same_map) return {};
+    if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
+    const auto resolve = [&](std::string_view placement, std::string_view id) {
+        auto anchor = recovery_anchor(world, host.map, placement, id, *rules);
+        if (anchor && diagnostic) *diagnostic = {};
+        return anchor;
+    };
+    if (default_start) return resolve("player_start", {});
+
+    const auto* profile = recovery_profile(world);
+    auto* bed = profile ? recovery_actor(world, *profile, profile->bed, bed_class) : nullptr;
+    if (!bed || !authority(bed, world) || !exact_bed_profile(bed, *profile, world) || !verify_stock_bed_id(bed, *bed_id)) return {};
+    auto* instance = object_field(world, STR("OwningGameInstance"));
+    const auto points = reputation(instance, bed, *profile);
+    if (!points || !recovery_host(host)) return {};
+    return resolve(*points < profile->minimum && profile->faction ? "alternate" : "arrow", RC::to_utf8_string(*bed_id));
+}
+
+namespace
+{
+    struct RecoveredSeat
+    {
+        Unreal::FWeakObjectPtr pawn, controller, save, movement, equipped;
+        Unreal::UFunction *release_prop{}, *cancel_scope{};
+        Unreal::FObjectProperty* equip_field{};
+        Unreal::FDoubleProperty *health{}, *regen{};
+        bool retire_equipped{};
+        rest::RecoveryPlacement result;
+    };
+
+    bool recovery_seat_current(const RecoveredSeat& seat, Unreal::UWorld* world)
+    {
+        auto* pawn = seat.pawn.Get();
+        auto* controller = seat.controller.Get();
+        auto* save = seat.save.Get();
+        return actor_in_world(pawn, world) && actor_in_world(controller, world) && is_live(save) &&
+            object_field(pawn, STR("Controller")) == controller && object_field(controller, STR("Pawn")) == pawn &&
+            object_field(pawn, STR("Save")) == save && object_field(pawn, STR("CharacterMovement")) == seat.movement.Get() &&
+            is_false(pawn, STR("Dead"));
+    }
+
+    bool owned_equipment(Unreal::UObject* held, Unreal::UObject* pawn, Unreal::UWorld* world)
+    {
+        auto* type = find<Unreal::UClass>(STR("/Game/Classes/Equipment/Equipment_Master_BP.Equipment_Master_BP_C"));
+        return is_live(held) && type && held->IsA(type) && authority(held, world) &&
+            object_field(held, STR("Owner")) == pawn && object_field(held, STR("Instigator")) == pawn &&
+            object_field(held, STR("User")) == pawn && reflection::flag(held, STR("HeldByPlayer")) == true;
+    }
+
+    bool verified_equipment_selection(RecoveredSeat& seat, Unreal::UWorld* world, Unreal::UObject* pawn,
+                                       Unreal::UObject* save)
+    {
+        auto* item = object_field(pawn, STR("EquipedItem"));
+        seat.equip_field = field<Unreal::FObjectProperty>(pawn, STR("EquipedItem"));
+        if (!seat.equip_field) return false;
+        if (!item) return true;
+        if (!owned_equipment(item, pawn, world)) return false;
+        auto* selected = field<Unreal::FIntProperty>(save, STR("PlayerEquipIndex"));
+        auto* array = field<Unreal::FArrayProperty>(save, STR("PlayerEquipment"));
+        auto* row = array ? Unreal::CastField<Unreal::FStructProperty>(array->GetInner()) : nullptr;
+        auto* type = row ? row->GetStruct().Get() : nullptr;
+        auto* item_class = field<Unreal::FClassProperty>(type, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
+        auto* guid = field<Unreal::FStructProperty>(type, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
+        if (!selected || !type || !item_class || !guid || guid->GetSize() != 16 ||
+            guid->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Guid"))) return false;
+        Unreal::FScriptArrayHelper slots(array, array->ContainerPtrToValuePtr<void>(save));
+        const auto slot = selected->GetPropertyValueInContainer(save);
+        if (slots.Num() < 0 || slots.Num() > 4096 || slot < -1 || slot >= slots.Num()) return false;
+        seat.equipped = item;
+        seat.retire_equipped = true;
+        if (slot == -1) return true;
+        auto* data = slots.GetRawPtr(slot);
+        const auto* expected = item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(data));
+        std::array<std::uint32_t, 4> identity{};
+        std::memcpy(identity.data(), guid->ContainerPtrToValuePtr<void>(data), sizeof(identity));
+        if (!!expected != (identity != std::array<std::uint32_t, 4>{})) return false;
+        seat.retire_equipped = expected != item->GetClassPrivate();
+        return true;
+    }
+
+    std::optional<RecoveredSeat> prepare_recovery_seat(Unreal::UWorld* world, Unreal::AActor* pawn,
+        Unreal::UObject* controller, Unreal::UObject* save, std::string_view character)
+    {
+        RecoveredSeat seat;
+        seat.pawn = pawn;
+        seat.controller = controller;
+        seat.save = save;
+        auto* movement = object_field(pawn, STR("CharacterMovement"));
+        seat.movement = movement;
+        auto* pawn_type = find<Unreal::UClass>(pawn_class);
+        if (!pawn_type || !is_live(pawn) || pawn->GetClassPrivate() != pawn_type ||
+            !is_live(movement) || movement->GetOuterPrivate() != pawn || !recovery_seat_current(seat, world) ||
+            !verified_equipment_selection(seat, world, pawn, save) || character.empty()) return {};
+        auto* maximum = field<Unreal::FDoubleProperty>(pawn, STR("MaxHealth"));
+        seat.health = field<Unreal::FDoubleProperty>(save, STR("PlayerHealth"));
+        seat.regen = field<Unreal::FDoubleProperty>(save, STR("PlayerRegen"));
+        if (!maximum || !seat.health || !seat.regen) return {};
+        const auto cap = maximum->GetPropertyValueInContainer(pawn);
+        if (!std::isfinite(cap) || cap <= 0. || cap > 1e6) return {};
+        seat.result = {std::string{character}, RC::to_utf8_string(pawn->GetFullName()), {}, cap};
+        seat.cancel_scope = find<Unreal::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:CancelScope"));
+        seat.release_prop = find<Unreal::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Grab_Release_Object"));
+        if (!script(seat.cancel_scope, pawn_type, 0, 0) ||
+            (!script(seat.release_prop, pawn_type, 3, 3) && !script(seat.release_prop, pawn_type, 3, 4)) ||
+            !is_input(field<Unreal::FBoolProperty>(seat.release_prop, STR("Throw")), 0) ||
+            !is_input(field<Unreal::FBoolProperty>(seat.release_prop, STR("Drop")), 1) ||
+            !is_input(field<Unreal::FBoolProperty>(seat.release_prop, STR("PickUp_Items")), 2)) return {};
+        reflection::Call stop{movement, STR("/Script/Engine.MovementComponent:StopMovementImmediately"), 0, 0};
+        reflection::Call control{controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(Vector)};
+        constexpr auto teleport_path = STR("/Script/Engine.Actor:K2_TeleportTo");
+        const auto* teleport_function = find<Unreal::UFunction>(teleport_path);
+        const auto teleport_size = teleport_function ? static_cast<std::size_t>(teleport_function->GetParmsSize()) : 0;
+        reflection::Call teleport{pawn, teleport_path, 3, teleport_size};
+        reflection::Call net_update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        if (!stop.target || !field<Unreal::FObjectProperty>(pawn, STR("HeldObject")) ||
+            !control.structure(STR("NewRotation"), 0, sizeof(Vector), rotator_type) ||
+            teleport_size < 0x31 || teleport_size > 0x38 ||
+            !teleport.structure(STR("DestLocation"), 0, sizeof(Vector), vector_type) ||
+            !teleport.structure(STR("DestRotation"), sizeof(Vector), sizeof(Vector), rotator_type) ||
+            !teleport.param<Unreal::FBoolProperty>(STR("ReturnValue"), 2 * sizeof(Vector), 1, true) ||
+            (has_role(pawn, 3) && !net_update.target) ||
+            !is_live(handle) || handle->GetOuterPrivate() != pawn ||
+            !field<Unreal::FObjectProperty>(handle, STR("GrabbedComponent"))) return {};
+        return seat;
+    }
+
+    bool remove_recovery_holds(const RecoveredSeat& seat, Unreal::UWorld* world)
+    {
+        auto* pawn = seat.pawn.Get();
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        if (reflection::flag(pawn, STR("Aiming")) == true) pawn->ProcessEvent(seat.cancel_scope, nullptr);
+        if (!recovery_seat_current(seat, world)) return false;
+        if (object_field(pawn, STR("HeldObject")))
+        {
+            std::array<std::byte, 4> args{};
+            field<Unreal::FBoolProperty>(seat.release_prop, STR("Drop"))->SetPropertyValueInContainer(args.data(), true);
+            pawn->ProcessEvent(seat.release_prop, args.data());
+        }
+        if (!recovery_seat_current(seat, world) || object_field(pawn, STR("PhysicsHandle")) != handle ||
+            object_field(pawn, STR("HeldObject")) || object_field(handle, STR("GrabbedComponent"))) return false;
+        if (!seat.retire_equipped) return true;
+        auto* held = object_field(pawn, STR("EquipedItem"));
+        if (!held) return true;
+        if (seat.equipped.Get() != held || !owned_equipment(held, pawn, world)) return false;
+        static_cast<Unreal::AActor*>(held)->K2_DestroyActor();
+        if (!recovery_seat_current(seat, world) || actor_in_world(seat.equipped.Get(), world)) return false;
+        if (object_field(pawn, STR("EquipedItem")) == held)
+            seat.equip_field->SetObjectPropertyValue(seat.equip_field->ContainerPtrToValuePtr<void>(pawn), nullptr);
+        return !object_field(pawn, STR("EquipedItem"));
+    }
+
+    bool place_recovery_seat(RecoveredSeat& seat, Unreal::UWorld* world, const Vector& point, const Vector& rotation)
+    {
+        if (!recovery_seat_current(seat, world)) return false;
+        auto* pawn = static_cast<Unreal::AActor*>(seat.pawn.Get());
+        auto* controller = seat.controller.Get();
+        reflection::Call control{controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(Vector)};
+        if (!control.structure(STR("NewRotation"), 0, sizeof(Vector), rotator_type)) return false;
+        const Unreal::FRotator facing{rotation[0], rotation[1], rotation[2]};
+        if (!pawn->K2_TeleportTo(Unreal::FVector{point[0], point[1], point[2]}, facing) ||
+            !recovery_seat_current(seat, world)) return false;
+        const auto position = recovery_position(pawn);
+        if (!recovery_coordinates(position) || recovery_distance(position, point) > 55.) return false;
+        control.copy_at(0, rotation);
+        control.invoke(controller);
+        seat.result.position = position;
+        return recovery_seat_current(seat, world) && reflection::invoke_empty(seat.movement.Get(),
+            STR("/Script/Engine.MovementComponent:StopMovementImmediately"));
+    }
+
+    bool heal_recovery_seat(const RecoveredSeat& seat, Unreal::UWorld* world, bool server)
+    {
+        if (!recovery_seat_current(seat, world)) return false;
+        auto* save = seat.save.Get();
+        seat.health->SetPropertyValueInContainer(save, seat.result.health);
+        seat.regen->SetPropertyValueInContainer(save, seat.result.health);
+        return seat.health->GetPropertyValueInContainer(save) == seat.result.health &&
+            seat.regen->GetPropertyValueInContainer(save) == seat.result.health &&
+            (!server || reflection::invoke_empty(seat.pawn.Get(), STR("/Script/Engine.Actor:ForceNetUpdate")));
+    }
+}
+
+rest::RecoveryResult rest::recover_same_map(const host_resume::OrdinaryObservation& host, const RecoveryAnchor& expected,
+    std::span<const RecoveryMember> members, bool inspect_only)
+{
+    std::string_view diagnostic;
+    const auto live = inspect_recovery(host, &diagnostic);
+    if (!live) return {Outcome::refused, diagnostic, {}};
+    if (*live != expected || members.empty() || members.size() > 5 || members.front().character != "host")
+        return {Outcome::refused, "party_recovery_plan_changed", {}};
+    const auto& connection = *host.connection;
+    const auto& local = connection.pawns.front();
+    auto* world = connection.world;
+    using namespace silverfish::native_host_guest_save;
+    const auto guests = live_guests(*host.roster, local.save, host.scope);
+    if (members.size() != guests.size() + 1) return {Outcome::refused, "party_recovery_roster_changed", {}};
+    std::vector<RecoveredSeat> seats;
+    seats.reserve(members.size());
+    for (const auto& member : members)
+    {
+        const auto match = std::ranges::find(guests, member.character, &LiveGuest::character);
+        const bool is_host = member.character == "host";
+        if ((is_host ? local.name != member.pawn : match == guests.end() || match->pawn_name != member.pawn) ||
+            std::ranges::any_of(seats, [&](const RecoveredSeat& seat) { return seat.result.character == member.character; }))
+            return {Outcome::refused, "party_recovery_member_changed", {}};
+        auto* pawn = is_host ? local.actor : match->pawn;
+        auto* controller = is_host ? connection.controller : match->controller;
+        auto* save = is_host ? local.save : match->save;
+        auto seat = prepare_recovery_seat(world, pawn, controller, save, member.character);
+        if (!seat || !party::downed(world, pawn)) return {Outcome::refused, "party_recovery_member_not_ready", {}};
+        seats.push_back(std::move(*seat));
+    }
+    if (inspect_only) return {Outcome::inspected, {}, {}};
+
+    const double yaw = live->rotation[1] * std::numbers::pi / 180.;
+    const std::array used_offsets{std::array{0., 0.}, std::array{0., 115.}, std::array{0., -115.},
+        std::array{115., 0.}, std::array{-115., 0.}, std::array{105., 105.}, std::array{105., -105.},
+        std::array{-105., 105.}, std::array{-105., -105.}};
+    RecoveryResult outcome{Outcome::unverified, "mutation_unverified_party_recovery", {}};
+    outcome.placements.reserve(seats.size());
+    for (auto& seat : seats)
+    {
+        if (!recovery_host(host) || !remove_recovery_holds(seat, world)) return outcome;
+        bool moved = false;
+        for (const auto& offset : used_offsets)
+        {
+            Vector candidate = live->position;
+            candidate[0] += std::cos(yaw) * offset[0] - std::sin(yaw) * offset[1];
+            candidate[1] += std::sin(yaw) * offset[0] + std::cos(yaw) * offset[1];
+            if (std::ranges::any_of(outcome.placements, [&](const auto& prior) {
+                return recovery_distance(prior.position, candidate) < 90.;
+            })) continue;
+            if ((moved = place_recovery_seat(seat, world, candidate, live->rotation))) break;
+        }
+        if (!moved) return outcome;
+        outcome.placements.push_back(seat.result);
+    }
+    for (const auto& seat : seats)
+        if (!recovery_host(host) || !heal_recovery_seat(seat, world, true)) return outcome;
+    outcome.outcome = Outcome::applied;
+    outcome.reason = {};
+    return outcome;
+}
+
+rest::RecoveryResult rest::recover_local(const party::Target& target, const RecoveryAnchor& expected,
+    const RecoveryPlacement& placement, bool inspect_only)
+{
+    if (target.seat != party::Seat::guest || target.map != expected.map || !party::downed(target) ||
+        placement.character.empty() || placement.character == "host" || !recovery_coordinates(placement.position) ||
+        !recovery_coordinates(expected.position) || !recovery_coordinates(expected.rotation))
+        return {Outcome::refused, "party_recovery_local_scope_unavailable", {}};
+    const auto local = recovery_anchor(target.world, expected.map, expected.placement, expected.bed, expected.rules);
+    if (!local || local->actor != expected.actor || recovery_distance(local->position, expected.position) > 2. ||
+        recovery_distance(local->rotation, expected.rotation) > 2. ||
+        recovery_distance(local->position, placement.position) > recovery_radius)
+        return {Outcome::refused, "party_recovery_local_marker_changed", {}};
+    auto seat = prepare_recovery_seat(target.world, target.pawn, target.controller, target.save, placement.character);
+    if (!seat || seat->result.health != placement.health)
+        return {Outcome::refused, "party_recovery_local_vitals_changed", {}};
+    if (inspect_only) return {Outcome::inspected, {}, {}};
+    if (!remove_recovery_holds(*seat, target.world) ||
+        !place_recovery_seat(*seat, target.world, placement.position, local->rotation) ||
+        !heal_recovery_seat(*seat, target.world, false))
+        return {Outcome::unverified, "mutation_unverified_party_recovery_local", {}};
+    return {Outcome::applied, {}, {std::move(seat->result)}};
 }

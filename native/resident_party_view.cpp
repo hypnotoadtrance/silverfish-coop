@@ -620,6 +620,14 @@ party::Result party::project(const Target& target, State state, std::optional<do
     return readback ? Result{readback, {}} : Result{{}, "party_projection_readback_unavailable"};
 }
 
+bool party::downed(const Target& target)
+{
+    if (!qualification_error(target).empty()) return false;
+    return std::ranges::any_of(bindings, [&](const auto& bound) {
+        return bound && same_owner(*bound, target) && session_still_owned(*bound);
+    });
+}
+
 bool party::downed(U::UWorld* world, const U::AActor* pawn)
 {
     if (!U::IsInGameThreadRaw() || !world || !pawn) return false;

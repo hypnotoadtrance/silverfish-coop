@@ -42,6 +42,8 @@
 #include "stock_guest_prop_carry.hpp"
 #include "native_death.hpp"
 #include "resident_party_view.hpp"
+#include "inventory_wipe.hpp"
+#include "resident_wipe_inventory.hpp"
 #include "stock_host_guest_prop.hpp"
 #include "stock_reputation.hpp"
 #include "stock_rest.hpp"
@@ -189,7 +191,7 @@ namespace
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact, resident_melee_contact,
         resident_power_report, resident_power_project, resident_power_release,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
-        resident_party_host, resident_party_guest,
+        resident_party_host, resident_party_guest, resident_wipe_host, resident_wipe_guest,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
@@ -206,6 +208,9 @@ namespace
     constexpr std::string_view party_host_action = "native-resident-party-host-project";
     constexpr std::string_view party_guest_action = "native-resident-party-guest-project";
     constexpr std::size_t party_projection_fields = 10;
+    constexpr std::string_view wipe_host_action = "native-resident-wipe-host";
+    constexpr std::string_view wipe_guest_action = "native-resident-wipe-guest";
+    constexpr std::size_t wipe_fields = 10;
     namespace party_view = silverfish::native_resident_party_view;
     namespace death = silverfish::native_death;
     namespace guest_prop = silverfish::native_stock_guest_prop_carry;
@@ -479,6 +484,7 @@ namespace
                 if (action == wallet_sync_action) return NativeCommand::resident_wallet_sync;
                 if (action == reputation_project_action) return NativeCommand::resident_reputation_project;
                 if (action == party_guest_action) return NativeCommand::resident_party_guest;
+                if (action == wipe_guest_action) return NativeCommand::resident_wipe_guest;
                 if (action == prop_arm_action) return NativeCommand::resident_prop_arm;
                 if (action == prop_refuse_action) return NativeCommand::resident_prop_refuse;
                 namespace barter = silverfish::native_resident_barter;
@@ -495,6 +501,7 @@ namespace
             {
                 if (action == board_catalog_action) return NativeCommand::resident_board_catalog;
                 if (action == party_host_action) return NativeCommand::resident_party_host;
+                if (action == wipe_host_action) return NativeCommand::resident_wipe_host;
                 if (action == prop_action) return NativeCommand::resident_prop_host;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
@@ -1176,6 +1183,13 @@ namespace
         // Full-party wipe recovery still needs its own native stock continuation.
         static const bool enabled = environment_enabled(L"SILVERFISH_COOP_HEADLESS") &&
             environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF");
+        return enabled;
+    }
+
+    bool resident_wipe_enabled()
+    {
+        static const bool enabled = resident_party_enabled() &&
+            environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
         return enabled;
     }
 
@@ -2489,6 +2503,7 @@ namespace
     void append_resident_host_prop(std::string& frame, RC::Unreal::UWorld* world);
     void append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host);
     void clear_resident_party();
+    void clear_resident_wipe();
 
     bool tick_native_resident_guest(RC::Unreal::UEngine* engine,
                                     std::shared_ptr<const std::string>* reply_frame = nullptr)
@@ -2633,6 +2648,7 @@ namespace
                     if (resident_party_enabled())
                     {
                         frame.append("native-resident-party-guest\t1\n");
+                        if (resident_wipe_enabled()) frame.append("native-resident-wipe\t1\n");
                         const std::array admitted{pawn.actor};
                         party_view::maintain(connection.world, admitted);
                     }
@@ -5566,6 +5582,7 @@ namespace
         death::retire_resident_host();
         party_view::clear();
         resident_party_projections.clear();
+        clear_resident_wipe();
     }
 
     void append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host)
@@ -5599,6 +5616,7 @@ namespace
         }
         const auto scope_serial = std::to_string(*visit);
         frame.append("native-resident-party-visit\t").append(scope_serial).push_back('\n');
+        if (resident_wipe_enabled()) frame.append("native-resident-wipe\t1\n");
         party_view::maintain(connection.world, admitted);
         std::erase_if(resident_party_projections, [&](const PartyProjection& prior) {
             return prior.world.Get() != connection.world || prior.scope != host.scope || prior.visit != scope_serial ||
@@ -5724,6 +5742,8 @@ namespace
         respond(apply_resident_party(*target, static_cast<std::uint64_t>(*visit), *sequence,
             downed ? party_view::State::downed : party_view::State::standing, *health));
     }
+
+#include "resident_wipe_bridge.cpp.inc"
 
     void dispatch_resident_wallet(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
@@ -6017,6 +6037,8 @@ namespace
             dispatch_resident_take_ammo(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_party_host || action == NativeCommand::resident_party_guest)
             dispatch_resident_party(ticket, action, fields, engine);
+        else if (action == NativeCommand::resident_wipe_host || action == NativeCommand::resident_wipe_guest)
+            dispatch_resident_wipe(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_wallet_sync || action == NativeCommand::resident_wallet_report)
             dispatch_resident_wallet(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_reputation_project)
@@ -6846,7 +6868,10 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_wallet_report = native_action == NativeCommand::resident_wallet_report;
     const bool party_host = native_action == NativeCommand::resident_party_host;
     const bool party_guest = native_action == NativeCommand::resident_party_guest;
+    const bool wipe_host = native_action == NativeCommand::resident_wipe_host;
+    const bool wipe_guest = native_action == NativeCommand::resident_wipe_guest;
     if ((party_host || party_guest) && !resident_party_enabled()) return 0;
+    if ((wipe_host || wipe_guest) && !resident_wipe_enabled()) return 0;
     const bool resident_reputation = native_action == NativeCommand::resident_reputation_project;
     if (reputation_ticket != resident_reputation || (resident_reputation && !resident_guest)) return 0;
     const bool rest_inspect = native_action == NativeCommand::resident_rest_inspect;
@@ -6866,12 +6891,12 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot
                           && !power_project && !power_release && !resident_weather && !resident_quest && !resident_shop_view &&
                           !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_barter_view &&
-                          !resident_reputation && !guest_carry_arm && !guest_carry_refuse && !party_guest) ||
+                          !resident_reputation && !guest_carry_arm && !guest_carry_refuse && !party_guest && !wipe_guest) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
             !resident_reload && !resident_layout && !resident_consumable && !resident_combat && !power_report &&
             !resident_quest && !resident_merchant && !resident_ammo_host && !resident_wallet_report &&
-            !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry && !party_host)) return 0;
+            !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry && !party_host && !wipe_host)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
@@ -6890,6 +6915,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||
             (host_carry && !resident_prop_host_fields({parsed->values.data(), parsed->count})) ||
             ((party_host || party_guest) && parsed->count != party_projection_fields) ||
+            ((wipe_host || wipe_guest) && parsed->count != wipe_fields) ||
             (guest_carry_arm && parsed->count != 6) || (guest_carry_refuse && parsed->count != 3) ||
             (power_project && (parsed->count < 6 || parsed->count > 5 + resident_power_project_limit)) ||
             (resident_weather && !resident_weather_field_count(native_action, parsed->count)) ||

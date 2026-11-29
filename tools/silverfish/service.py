@@ -41,7 +41,7 @@ from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
 from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_inventory_layout
-from . import native_resident_combat, native_resident_consumable, native_resident_party
+from . import native_resident_combat, native_resident_consumable, native_resident_party, native_resident_wipe
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -359,6 +359,7 @@ class Host:
         self.stock_quest_journal = native_stock_quest_journal.HostView()
         self.resident_quest_rewards = native_rewards.ResidentRewards()
         self.resident_party = native_resident_party.HostRecovery()
+        self.resident_wipe = native_resident_wipe.HostWipe()
         self.resident_barter = native_resident_barter.HostBarter()
         self.dialogue_sessions = native_dialogue.DialogueSessions(
             mosby=mosby_dialogue_enabled, shopkeep=shopkeep_dialogue_enabled, mama=mama_dialogue_enabled,
@@ -2306,6 +2307,8 @@ class Host:
             gameplay[native_inventory.UNEQUIP_WORN_CAPABILITY] = 1
         roles = self.roles()
         character = roles.get(role, "")
+        if self.last_game.get(native_resident_wipe.CAPABILITY) and (draft := self.resident_wipe.view(self, character)):
+            gameplay[native_resident_wipe.FRAME] = draft
         if self.native_guest and self.native_profile and "shared_wallet" in gameplay:
             gameplay[native_wallet.ACK] = self.guest_wallet_receipts.get(character, [])
         gameplay["native_backpacks"] = native_inventory_death.visible_bags(self.party, character)
@@ -2516,6 +2519,15 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
+        if action in (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED, native_resident_wipe.ARRIVED):
+            if (not self.last_game.get(native_resident_wipe.CAPABILITY)
+                    or set(request) != {"action", "operation_id", "target"}):
+                return {"ok": False, "error": "native_wipe_scope_unavailable"}
+            try:
+                return {"ok": True, **self.resident_wipe.action(
+                    self, character, action, request["operation_id"], request["target"])}
+            except party.RuleError as error:
+                return {"ok": False, "error": str(error)}
         if self.resident_native_host and action == native_resident_party.REVIVE:
             if set(request) != {"action", "operation_id", "target"}:
                 return {"ok": False, "error": "native_resident_party_invalid_request"}
@@ -5110,7 +5122,10 @@ class Host:
             if package_journal is not None:
                 await package_journal.poll(self, bridge)
             if not self.stopping:
-                await self.settle_wipe(bridge, transport)
+                if self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft:
+                    await self.resident_wipe.advance(self, bridge)
+                else:
+                    await self.settle_wipe(bridge, transport)
                 if self.wipe_view:
                     snapshot = await self.wipe_view.sync(self.last_game, self.public_gameplay()["wipe"], frozen_items, retain)
                     if snapshot is not self.last_game:
@@ -5150,7 +5165,8 @@ class Host:
         visible_drops = frozenset(drop_id for drop_id, row in self.party.get(native_guest_drop_record.STATE, {}).items()
                                   if row["map"] == scope[0] and row["claim_id"] is None)
         journal = self.stock_quest_journal.frame(*scope) if self.resident_native_host else None
-        state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal,
+        wipe_state = self.resident_wipe.signature() if game.get(native_resident_wipe.CAPABILITY) else None
+        state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal, wipe_state,
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops)
@@ -5906,6 +5922,7 @@ class Client:
         self.gameplay = {}
         self.gameplay_snapshots = gameplay_snapshot.ClientSnapshots()
         self.resident_party = native_resident_party.GuestRecovery()
+        self.resident_wipe = native_resident_wipe.GuestWipe()
         self.zone_epoch = None
         self.viewer_role = "guest"
         self.expected_zone = None
@@ -7326,8 +7343,12 @@ class Client:
         now = time.monotonic()
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         if resident:
+            wipe_capable = self.last_game.get(native_resident_wipe.CAPABILITY)
+            if wipe_capable:
+                await self.resident_wipe.sync(self)
             if self.last_game.get(native_resident_party.GUEST_ROW):
-                await self.resident_party.project(self)
+                if not wipe_capable or not self.resident_wipe.blocks_projection(self):
+                    await self.resident_party.project(self)
                 await self.resident_party.presses(self, self.bridge.resident_party_presses())
             visit = self.stock_interaction_scope()
             if now >= self.next_resident_door_projection:

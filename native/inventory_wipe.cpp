@@ -1,15 +1,22 @@
 #include "inventory_wipe.hpp"
 
+#include "content_paths.hpp"
+#include "resident_party_view.hpp"
+#include "weather_reflection.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <map>
 #include <memory>
 #include <set>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -17,8 +24,14 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FText.hpp>
+#include <Unreal/FURL.hpp>
+#include <Unreal/FWorldContext.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
@@ -61,7 +74,7 @@ namespace
     std::atomic<bool> screen_hooks_installed{};
     std::atomic<Unreal::UClass*> guarded_screen_class{};
     thread_local std::array<ScreenScope, 8> screens;
-    std::array<Hook::GlobalCallbackId, 2> screen_callbacks{Hook::ERROR_ID, Hook::ERROR_ID};
+    std::array<Hook::GlobalCallbackId, 3> screen_callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
 
     template <typename T>
     T* find(const Unreal::TCHAR* name)
@@ -126,17 +139,10 @@ namespace
         intercept_screen(iteration, widget, frame.Node());
     }
 
-    bool bind_screen(Address address)
+    bool bind_screen(Unreal::UObject* widget)
     {
         auto* type = find<Unreal::UClass>(wipe_screen_path);
-        if (!type) return false;
-        Unreal::UObject* widget = nullptr;
-        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* object, int, int) {
-            if (reinterpret_cast<Address>(object) != address) return RC::LoopAction::Continue;
-            if (live(object) && object->GetClassPrivate() == type) widget = object;
-            return RC::LoopAction::Break;
-        });
-        if (!widget) return false;
+        if (!live(widget) || !type || widget->GetClassPrivate() != type) return false;
 
         auto position = screens.end();
         for (auto entry = screens.begin(); entry != screens.end(); ++entry)
@@ -163,6 +169,27 @@ namespace
         return true;
     }
 
+    bool bind_legacy_screen(Address address)
+    {
+        Unreal::UObject* widget = nullptr;
+        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* object, int, int) {
+            if (reinterpret_cast<Address>(object) != address) return RC::LoopAction::Continue;
+            widget = object;
+            return RC::LoopAction::Break;
+        });
+        return bind_screen(widget);
+    }
+
+    unsigned take_actions(const Unreal::UObject* widget)
+    {
+        for (auto& screen : screens)
+        {
+            if (!widget || screen.widget.Get() != widget) continue;
+            return std::exchange(screen.pending, 0);
+        }
+        return 0;
+    }
+
     int arm_screen(const Lua& lua)
     {
         bool armed = false;
@@ -170,7 +197,7 @@ namespace
             lua.get_stack_size() == 1 && lua.is_integer(1))
         {
             const auto address = lua.get_integer();
-            armed = address > 0 && bind_screen(static_cast<Address>(address));
+            armed = address > 0 && bind_legacy_screen(static_cast<Address>(address));
         }
         lua.set_bool(armed);
         return 1;
@@ -183,13 +210,7 @@ namespace
             lua.get_stack_size() == 1 && lua.is_integer(1))
         {
             const auto address = lua.get_integer();
-            for (auto& screen : screens)
-            {
-                if (address <= 0 || reinterpret_cast<Address>(screen.widget.Get()) != static_cast<Address>(address)) continue;
-                pending = screen.pending;
-                screen.pending = 0;
-                break;
-            }
+            if (address > 0) pending = take_actions(reinterpret_cast<const Unreal::UObject*>(static_cast<Address>(address)));
         }
         lua.set_integer(pending);
         return 1;
@@ -903,27 +924,727 @@ namespace
     }
 }
 
-namespace silverfish::inventory_wipe
+#include "resident_wipe_inventory.inc"
+
+namespace
 {
-    void install_screen_hooks()
+    namespace wipe = silverfish::inventory_wipe;
+    namespace party = silverfish::native_resident_party_view;
+    namespace engine = silverfish::weather_reflection;
+    using Object = Unreal::UObject;
+
+    constexpr auto chooser_controller = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C");
+    constexpr auto chooser_asset =
+        STR("/Game/Classes/GUI/GameOver_RespawnPenalties_Widget.GameOver_RespawnPenalties_Widget");
+    constexpr auto chooser_panel = STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C");
+    constexpr auto chooser_manager = STR("/Game/Classes/GUI/New/Components/ItemManager.ItemManager_C");
+    constexpr auto chooser_card = STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C");
+    constexpr auto chooser_pawn_type = STR("/Script/Engine.Pawn");
+    constexpr auto chooser_controller_type = STR("/Script/Engine.PlayerController");
+    constexpr auto chooser_widget_type = STR("/Script/UMG.UserWidget");
+    constexpr auto chooser_widget_base = STR("/Script/UMG.Widget");
+    constexpr std::string_view chooser_black_stone =
+        "/Game/Classes/Items/Artifacts/Art_BlackStone.Art_BlackStone_C";
+    constexpr std::uint64_t chooser_serial_limit = (std::uint64_t{1} << 53) - 1;
+
+    enum class WipeStore { backpack, equipment, armor, helmet };
+    struct Preview
     {
-        if (!enabled() || !flag("SILVERFISH_COOP_NATIVE_WIPE_VIEW") ||
-            screen_hooks_installed.load(std::memory_order_acquire)) return;
+        std::string guid, class_path;
+        WipeStore source;
+        int index, quantity;
+        bool stackable;
+        wipe::KeepPolicy policy;
+    };
+
+    struct Chooser
+    {
+        Unreal::FWeakObjectPtr world, driver, connection, pawn, controller, save, screen;
+        std::string scope, visit, map, id, owner;
+        party::Seat seat;
+        int limit{}, locked{};
+        Inventory inventory;
+        std::map<Guid, Preview> items;
+        std::vector<Guid> order;
+        std::optional<std::vector<std::string>> confirmed;
+        std::optional<wipe::ChooserSubmission> submission;
+        std::optional<std::pair<std::uint64_t, bool>> last_result;
+        bool mounted{}, closing{};
+    };
+
+    std::optional<Chooser> chooser;
+    std::uint64_t chooser_sequence{};
+    bool ensure_screen_hooks();
+
+    std::optional<WipeStore> wipe_store(std::string_view field)
+    {
+        if (field == "backpack") return WipeStore::backpack;
+        if (field == "equipment") return WipeStore::equipment;
+        if (field == "armor") return WipeStore::armor;
+        if (field == "helmet") return WipeStore::helmet;
+        return {};
+    }
+
+    bool lower_hex(char value)
+    {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+    }
+
+    bool chooser_owner(std::string_view owner, const party::Target& target)
+    {
+        if (target.seat == party::Seat::host) return owner == "host";
+        if (target.seat != party::Seat::guest || owner.size() != 36 || target.scope.size() != 32) return false;
+        std::size_t offset{};
+        for (std::size_t i = 0; i < owner.size(); ++i)
+        {
+            if (i == 8 || i == 13 || i == 18 || i == 23)
+            {
+                if (owner[i] != '-') return false;
+            }
+            else if (!lower_hex(owner[i]) || owner[i] != target.scope[offset++]) return false;
+        }
+        return true;
+    }
+
+    bool same_chooser(const Chooser& bound, const party::Target& target)
+    {
+        return bound.world.Get() == target.world && bound.driver.Get() == target.driver &&
+            bound.connection.Get() == target.server_connection && bound.pawn.Get() == target.pawn &&
+            bound.controller.Get() == target.controller && bound.save.Get() == target.save &&
+            bound.scope == target.scope && bound.visit == target.visit && bound.map == target.map && bound.seat == target.seat;
+    }
+
+    bool chooser_target(const party::Target& target)
+    {
+        return (target.seat == party::Seat::host || target.seat == party::Seat::guest) && party::downed(target);
+    }
+
+    bool read_draft(Chooser& bound, const wipe::ChooserDraft& draft)
+    {
+        if (draft.items.size() > max_items || draft.limit < 0 || draft.limit > 10) return false;
+        if (draft.limit == 0)
+        {
+            if (draft.confirmed && !draft.confirmed->empty()) return false;
+            if (draft.confirmed) bound.confirmed.emplace();
+            return true;
+        }
+        std::set<std::pair<WipeStore, int>> positions;
+        for (const auto& item : draft.items)
+        {
+            const auto id = parse_guid(item.guid);
+            const auto store = wipe_store(item.source);
+            if (id == Guid{} || !store || !silverfish::content_paths::item_class(item.class_path, 512) ||
+                item.index < 0 || item.index >= max_array_rows || item.quantity < 1 || (!item.stackable && item.quantity != 1) ||
+                ((*store == WipeStore::armor || *store == WipeStore::helmet) && item.index != 0) ||
+                !positions.emplace(*store, item.index).second)
+                return false;
+            if (item.policy == wipe::KeepPolicy::locked)
+            {
+                if (*store != WipeStore::backpack || item.class_path != chooser_black_stone || ++bound.locked > 1) return false;
+            }
+            else if (item.policy == wipe::KeepPolicy::excluded)
+            {
+                if (*store != WipeStore::backpack || item.class_path == chooser_black_stone) return false;
+            }
+            else if (item.policy != wipe::KeepPolicy::selectable ||
+                (*store == WipeStore::backpack && item.class_path == chooser_black_stone)) return false;
+
+            if (!bound.items.emplace(id, Preview{std::string{item.guid}, std::string{item.class_path}, *store,
+                    item.index, item.quantity, item.stackable, item.policy}).second) return false;
+            bound.order.push_back(id);
+        }
+        if (!draft.confirmed) return true;
+
+        if (draft.confirmed->size() > static_cast<std::size_t>(std::max(0, bound.limit - bound.locked))) return false;
+        auto& selected = bound.confirmed.emplace();
+        for (const auto guid : *draft.confirmed)
+        {
+            const auto choice = bound.items.find(parse_guid(guid));
+            if (choice == bound.items.end() || choice->second.policy != wipe::KeepPolicy::selectable ||
+                std::ranges::find(selected, guid) != selected.end()) return false;
+            selected.emplace_back(guid);
+        }
+        std::ranges::sort(selected);
+        return true;
+    }
+
+    Unreal::UClass* load_chooser_asset(const Unreal::TCHAR* class_path, const Unreal::TCHAR* asset_path)
+    {
+        if (auto* type = find<Unreal::UClass>(class_path)) return type;
+        // UE4SS uses this asset resolver for a cold cooked widget class.
+        auto* object = Unreal::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        auto* registry_type = find<Unreal::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl"));
+        auto* registry_default = find<Object>(STR("/Script/AssetRegistry.Default__AssetRegistryImpl"));
+        constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+        if (!object || !registry_type || object->GetClassPrivate() != registry_type ||
+            (!live(object) && !(object == registry_default && !object->IsUnreachable() &&
+                object->HasAnyFlags(Unreal::RF_ClassDefaultObject) && !object->HasAnyFlags(destroyed))))
+            return nullptr;
+        auto* registry = static_cast<Unreal::UAssetRegistry*>(object);
+        auto asset = registry->GetAssetByObjectPath(Unreal::FName{class_path, Unreal::FNAME_Add});
+        if (asset.PackageName().IsNone() && asset_path)
+            asset = registry->GetAssetByObjectPath(Unreal::FName{asset_path, Unreal::FNAME_Add});
+        if (asset.PackageName().IsNone()) return nullptr;
+        Unreal::UAssetRegistryHelpers::GetAsset(asset);
+        return find<Unreal::UClass>(class_path);
+    }
+
+    Unreal::UFunction* chooser_script(Object* receiver, const Unreal::TCHAR* name, int count)
+    {
+        auto* fn = live(receiver) ?
+            receiver->GetFunctionByNameInChain(Unreal::FName{name, Unreal::FNAME_Find}) : nullptr;
+        return fn && fn->GetOuterPrivate() == receiver->GetClassPrivate() && fn->GetNumParms() == count &&
+            !fn->GetReturnProperty() && !fn->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net | Unreal::FUNC_Static)
+            ? fn : nullptr;
+    }
+
+    template<typename T>
+    T* chooser_single_param(Unreal::UFunction* fn)
+    {
+        if (!fn) return nullptr;
+        for (auto* property : Unreal::TFieldRange<Unreal::FProperty>(fn, Unreal::EFieldIterationFlags::None))
+        {
+            if (!property->HasAnyPropertyFlags(Unreal::CPF_Parm)) continue;
+            auto* typed = Unreal::CastField<T>(property);
+            return typed && typed->GetArrayDim() == 1 && typed->GetOffset_Internal() == 0 &&
+                typed->GetSize() == fn->GetParmsSize() &&
+                !typed->HasAnyPropertyFlags(Unreal::CPF_ReturnParm) ? typed : nullptr;
+        }
+        return nullptr;
+    }
+
+    Unreal::FObjectProperty* widget_entries(Unreal::FArrayProperty* array)
+    {
+        auto* entry = array ? Unreal::CastField<Unreal::FObjectProperty>(array->GetInner()) : nullptr;
+        auto* type = find<Unreal::UClass>(STR("/Script/UMG.Widget"));
+        auto* klass = entry ? entry->GetPropertyClass().Get() : nullptr;
+        return type && klass && klass->IsChildOf(type) && entry->GetArrayDim() == 1 ? entry : nullptr;
+    }
+
+    struct MenuTop
+    {
+        Object* widget{};
+        int size{-1};
+    };
+
+    MenuTop chooser_top(Object* controller)
+    {
+        auto* stack = field<Unreal::FArrayProperty>(controller, STR("MenuStack"));
+        auto* entry = widget_entries(stack);
+        if (!entry || entry->GetPropertyClass().Get() != find<Unreal::UClass>(chooser_widget_type)) return {};
+        Unreal::FScriptArrayHelper rows(stack, stack->ContainerPtrToValuePtr<void>(controller));
+        if (rows.Num() < 0 || rows.Num() > 16) return {};
+        return {rows.Num() ? entry->GetObjectPropertyValue(rows.GetRawPtr(rows.Num() - 1)) : nullptr, rows.Num()};
+    }
+
+    bool chooser_widget_owner(Object* widget, const Chooser& bound)
+    {
+        if (!live(widget) || widget->GetWorld() != bound.world.Get()) return false;
+        engine::Call controller{widget, STR("/Script/UMG.Widget:GetOwningPlayer"), 1, sizeof(void*)};
+        engine::Call pawn{widget, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, sizeof(void*)};
+        if (!controller.object(STR("ReturnValue"), 0, chooser_controller_type, true) ||
+            !pawn.object(STR("ReturnValue"), 0, chooser_pawn_type, true)) return false;
+        controller.invoke(widget);
+        pawn.invoke(widget);
+        return controller.output(0) == bound.controller.Get() && pawn.output(0) == bound.pawn.Get();
+    }
+
+    bool close_stock_menu(Object* controller)
+    {
+        auto* close = chooser_script(controller, STR("CloseMenu"), 1);
+        auto* done = chooser_single_param<Unreal::FBoolProperty>(close);
+        if (!done || done->GetSize() != 1 || !done->HasAnyPropertyFlags(Unreal::CPF_OutParm)) return false;
+        std::uint8_t output{};
+        controller->ProcessEvent(close, &output);
+        return done->GetPropertyValueInContainer(&output);
+    }
+
+    bool clear_chooser_blockers(const Chooser& bound)
+    {
+        auto* controller = bound.controller.Get();
+        auto top = chooser_top(controller);
+        while (top.size > 0)
+        {
+            auto* widget = top.widget;
+            if ((!engine::exact(widget, STR("/Game/Classes/GUI/Menu_Pause_Widget.Menu_Pause_Widget_C")) &&
+                 !engine::exact(widget, STR("/Game/Classes/GUI/Menu_QuestLog_Widget.Menu_QuestLog_Widget_C")) &&
+                 !engine::exact(widget, STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C"))) ||
+                !chooser_widget_owner(widget, bound) ||
+                engine::read_bool(widget, STR("/Script/UMG.Widget:IsInViewport")) != true ||
+                !close_stock_menu(controller)) return false;
+            const auto after = chooser_top(controller);
+            if (after.size != top.size - 1) return false;
+            top = after;
+        }
+        return top.size == 0;
+    }
+
+    bool set_chooser_enabled(Object* widget, bool enabled)
+    {
+        engine::Call call{widget, STR("/Script/UMG.Widget:SetIsEnabled"), 1, 1};
+        if (!call.set_bool(STR("bInIsEnabled"), 0, enabled)) return false;
+        call.invoke(widget);
+        return engine::read_bool(widget, STR("/Script/UMG.Widget:GetIsEnabled")) == enabled;
+    }
+
+    bool set_chooser_opacity(Object* widget, float value)
+    {
+        engine::Call call{widget, STR("/Script/UMG.Widget:SetRenderOpacity"), 1, sizeof(float)};
+        if (!call.param<Unreal::FFloatProperty>(STR("InOpacity"), 0, sizeof(float))) return false;
+        call.copy_at(0, value);
+        call.invoke(widget);
+        return true;
+    }
+
+    bool set_chooser_message(Object* button, const wchar_t* message)
+    {
+        auto* type = find<Unreal::UClass>(chooser_widget_base);
+        if (!type || !live(button) || !button->IsA(type)) return false;
+        auto* text = field<Unreal::FTextProperty>(button, STR("Button_Text"));
+        const auto size = Unreal::FText::StaticSize();
+        if (!text || size <= 0 || size > Unreal::FText::MaxStorageSize || text->GetSize() != size) return false;
+        alignas(std::max_align_t) std::array<std::byte, Unreal::FText::MaxStorageSize> input{};
+        const Unreal::FText value{message};
+        value.CopyBorrowedTo(input.data());
+        text->CopyCompleteValue(text->ContainerPtrToValuePtr<void>(button), input.data());
+        return true;
+    }
+
+    bool close_chooser_screen(Chooser& bound)
+    {
+        auto* screen = bound.screen.Get();
+        if (!screen || !chooser_widget_owner(screen, bound)) return true;
+        if (bound.closing) return false;
+        bound.closing = true;
+        auto* controller = bound.controller.Get();
+        if (chooser_top(controller).widget == screen)
+        {
+            if (!engine::write_flag(screen, STR("Is Unclosable"), false) || !close_stock_menu(controller))
+            {
+                bound.closing = false;
+                return false;
+            }
+        }
+        if (live(screen) && engine::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport")) == true)
+            engine::invoke_empty(screen, STR("/Script/UMG.Widget:RemoveFromParent"));
+        bound.closing = false;
+        return chooser_top(controller).widget != screen &&
+            (!live(screen) || engine::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport")) == false);
+    }
+
+    const void* stock_preview_source(const Inventory& inventory, Object* save, const Preview& item)
+    {
+        if (!live(save)) return nullptr;
+        if (item.source == WipeStore::armor) return inventory.armor->ContainerPtrToValuePtr<void>(save);
+        if (item.source == WipeStore::helmet) return inventory.helmet->ContainerPtrToValuePtr<void>(save);
+        auto* property = item.source == WipeStore::backpack ? inventory.backpack : inventory.equipment;
+        Unreal::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(save));
+        return rows.Num() <= max_array_rows && item.index < rows.Num() ? rows.GetRawPtr(item.index) : nullptr;
+    }
+
+    bool chooser_factory_row(const Chooser& bound, const Preview& item, void* destination)
+    {
+        constexpr auto factory = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_Inventory.FL_Inventory_C:MakeDefaultItem");
+        constexpr auto library_path = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_Inventory.Default__FL_Inventory_C");
+        const auto wide = RC::to_wstring(item.class_path);
+        auto asset = wide;
+        if (asset.ends_with(STR("_C"))) asset.resize(asset.size() - 2);
+        auto* type = load_chooser_asset(wide.c_str(), asset.c_str());
+        auto* library = find<Object>(library_path);
+        auto* fn = find<Unreal::UFunction>(factory);
+        auto* kind = field<Unreal::FClassProperty>(fn, STR("Item_Class"));
+        auto* world_context = field<Unreal::FObjectProperty>(fn, STR("__WorldContext"));
+        auto* output = field<Unreal::FStructProperty>(fn, STR("Item"));
+        auto* pawn = bound.pawn.Get();
+        constexpr std::size_t capacity = 256;
+        if (!type || !type->IsChildOf(bound.inventory.base) || !live(pawn) || !engine::valid(library) ||
+            !library->HasAnyFlags(Unreal::RF_ClassDefaultObject) || !fn || fn->GetOuterPrivate() != library->GetClassPrivate() ||
+            fn->GetNumParms() != 3 || fn->GetReturnProperty() || fn->GetParmsSize() > capacity ||
+            fn->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            !kind || kind->GetMetaClass().Get() != bound.inventory.base || kind->GetOffset_Internal() != 0 ||
+            !kind->HasAnyPropertyFlags(Unreal::CPF_Parm) || kind->HasAnyPropertyFlags(Unreal::CPF_OutParm) ||
+            !world_context || !world_context->GetPropertyClass().Get() || !pawn->IsA(world_context->GetPropertyClass().Get()) ||
+            world_context->GetOffset_Internal() != sizeof(void*) ||
+            !world_context->HasAnyPropertyFlags(Unreal::CPF_Parm) || world_context->HasAnyPropertyFlags(Unreal::CPF_OutParm) ||
+            !output || output->GetStruct().Get() != bound.inventory.type || output->GetOffset_Internal() != 2 * sizeof(void*) ||
+            !output->HasAllPropertyFlags(Unreal::CPF_Parm | Unreal::CPF_OutParm) ||
+            output->GetOffset_Internal() + output->GetSize() > fn->GetParmsSize()) return false;
+
+        alignas(std::max_align_t) std::array<std::byte, capacity> parameters{};
+        output->InitializeValue_InContainer(parameters.data());
+        const auto release = [output](void* memory) { output->DestroyValue_InContainer(memory); };
+        const std::unique_ptr<void, decltype(release)> owned(parameters.data(), release);
+        kind->SetObjectPropertyValue(kind->ContainerPtrToValuePtr<void>(parameters.data()), type);
+        world_context->SetObjectPropertyValue(world_context->ContainerPtrToValuePtr<void>(parameters.data()), pawn);
+        library->ProcessEvent(fn, parameters.data());
+        auto* row = output->ContainerPtrToValuePtr<void>(parameters.data());
+        if (bound.inventory.klass(row) != type || bound.pawn.Get() != pawn) return false;
+        bound.inventory.row->CopyCompleteValue(destination, row);
+        return true;
+    }
+
+    bool preview_identity(const Inventory& inventory, const void* row, const Preview& item, const Guid& id)
+    {
+        auto* type = inventory.klass(row);
+        return live(type) && inventory.id(row) == id && RC::to_utf8_string(type->GetPathName()) == item.class_path;
+    }
+
+    Unreal::FIntProperty* preview_quantity(const Inventory& inventory)
+    {
+        return field<Unreal::FIntProperty>(inventory.type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
+    }
+
+    bool place_preview(const Chooser& bound, const Preview& item, const Guid& id, void* destination)
+    {
+        const auto& inventory = bound.inventory;
+        const auto* original = stock_preview_source(inventory, bound.save.Get(), item);
+        if (original && preview_identity(inventory, original, item, id))
+            inventory.row->CopyCompleteValue(destination, original);
+        else if (!chooser_factory_row(bound, item, destination)) return false;
+
+        auto* data = inventory.guid->ContainerPtrToValuePtr<void>(destination);
+        for (std::size_t i = 0; i < id.size(); ++i)
+            inventory.words[i]->SetPropertyValueInContainer(data, std::bit_cast<std::int32_t>(id[i]));
+        if (item.stackable)
+        {
+            auto* quantity = preview_quantity(inventory);
+            if (!quantity) return false;
+            quantity->SetPropertyValueInContainer(destination, item.quantity);
+            if (quantity->GetPropertyValueInContainer(destination) != item.quantity) return false;
+        }
+        return preview_identity(inventory, destination, item, id);
+    }
+
+    struct StockChooserWidgets
+    {
+        Object *screen{}, *panel{}, *manager{}, *button{};
+        Unreal::FArrayProperty *inventory{}, *kept{}, *slots{}, *cards{};
+    };
+
+    std::optional<StockChooserWidgets> chooser_widgets(const Chooser& bound)
+    {
+        StockChooserWidgets out;
+        out.screen = bound.screen.Get();
+        if (!engine::exact(out.screen, wipe_screen_path) || !chooser_widget_owner(out.screen, bound)) return {};
+        out.panel = object_field(out.screen, STR("InventoryPanel"));
+        out.manager = object_field(out.screen, STR("ItemManager"));
+        out.button = object_field(out.screen, STR("Button_Continue"));
+        out.inventory = field<Unreal::FArrayProperty>(out.screen, STR("PlayerInventory"));
+        out.kept = field<Unreal::FArrayProperty>(out.screen, STR("ItemsToKeep"));
+        out.slots = field<Unreal::FArrayProperty>(out.screen, STR("KeptItemSlots"));
+        out.cards = field<Unreal::FArrayProperty>(out.panel, STR("Cards"));
+        if (!engine::exact(out.panel, chooser_panel) || !engine::exact(out.manager, chooser_manager) ||
+            !live(out.button) || !out.inventory || !out.kept ||
+            !bound.inventory.same_type(out.inventory->GetInner()) || !bound.inventory.same_type(out.kept->GetInner()) ||
+            !widget_entries(out.slots) || !widget_entries(out.cards)) return {};
+        return out;
+    }
+
+    bool chooser_slots(const Chooser& bound, const StockChooserWidgets& ui)
+    {
+        auto* create = chooser_script(ui.screen, STR("CreateKeepSlot"), 1);
+        auto* index = chooser_single_param<Unreal::FIntProperty>(create);
+        auto* set_targets = chooser_script(ui.panel, STR("SetQuickMoveTargets"), 1);
+        auto* targets = chooser_single_param<Unreal::FArrayProperty>(set_targets);
+        auto* input = widget_entries(targets);
+        auto* entry = widget_entries(ui.slots);
+        if (!index || index->HasAnyPropertyFlags(Unreal::CPF_OutParm) || !input || !entry) return false;
+        for (int slot = 0; slot < bound.limit; ++slot)
+        {
+            int args = slot;
+            ui.screen->ProcessEvent(create, &args);
+            if (bound.screen.Get() != ui.screen) return false;
+        }
+
+        Unreal::FScriptArrayHelper slots(ui.slots, ui.slots->ContainerPtrToValuePtr<void>(ui.screen));
+        if (slots.Num() != bound.limit) return false;
+        auto values = new_value(targets);
+        if (!values) return false;
+        Unreal::FScriptArrayHelper quick_move(targets, values.get());
+        for (int i = 0; i < slots.Num(); ++i)
+        {
+            auto* widget = entry->GetObjectPropertyValue(slots.GetRawPtr(i));
+            if (!live(widget) || !widget->IsA(input->GetPropertyClass().Get())) return false;
+            if (i < bound.locked)
+            {
+                if (!set_chooser_enabled(widget, false)) return false;
+            }
+            else input->SetObjectPropertyValue(quick_move.GetRawPtr(quick_move.AddValue()), widget);
+        }
+        ui.panel->ProcessEvent(set_targets, values.get());
+        return true;
+    }
+
+    bool chooser_controls(const Chooser& bound, const StockChooserWidgets& ui, bool selectable)
+    {
+        auto* entry = widget_entries(ui.slots);
+        if (!entry) return false;
+        Unreal::FScriptArrayHelper slots(ui.slots, ui.slots->ContainerPtrToValuePtr<void>(ui.screen));
+        if (slots.Num() != bound.limit) return false;
+        if (!set_chooser_enabled(ui.button, selectable) || !set_chooser_enabled(ui.panel, selectable) ||
+            !set_chooser_enabled(ui.manager, selectable)) return false;
+        for (int i = 0; i < slots.Num(); ++i)
+        {
+            auto* widget = entry->GetObjectPropertyValue(slots.GetRawPtr(i));
+            if (!set_chooser_enabled(widget, selectable && i >= bound.locked)) return false;
+        }
+        const auto message = selectable ? L"Retry confirmation" : L"Waiting for the party";
+        return set_chooser_message(ui.button, message);
+    }
+
+    bool render_chooser(Chooser& bound, const StockChooserWidgets& ui)
+    {
+        Unreal::FScriptArrayHelper rows(ui.inventory, ui.inventory->ContainerPtrToValuePtr<void>(ui.screen));
+        Unreal::FScriptArrayHelper kept(ui.kept, ui.kept->ContainerPtrToValuePtr<void>(ui.screen));
+        Unreal::FScriptArrayHelper slots(ui.slots, ui.slots->ContainerPtrToValuePtr<void>(ui.screen));
+        if (rows.Num() || kept.Num() || slots.Num()) return false;
+
+        for (int i = 0; i < bound.limit; ++i) kept.AddValue();
+        auto staged_row = new_value(bound.inventory.row);
+        if (!staged_row) return false;
+        int next_kept = bound.locked;
+        for (const auto& id : bound.order)
+        {
+            const auto& item = bound.items.at(id);
+            if (item.policy == wipe::KeepPolicy::excluded) continue;
+            if (!place_preview(bound, item, id, staged_row.get()) || bound.screen.Get() != ui.screen) return false;
+            void* destination{};
+            if (item.policy == wipe::KeepPolicy::locked) destination = kept.GetRawPtr(0);
+            else if (bound.confirmed && std::ranges::find(*bound.confirmed, item.guid) != bound.confirmed->end())
+                destination = kept.GetRawPtr(next_kept++);
+            else destination = rows.GetRawPtr(rows.AddValue());
+            bound.inventory.row->CopyCompleteValue(destination, staged_row.get());
+            if (!preview_identity(bound.inventory, destination, item, id)) return false;
+        }
+        const auto cards_expected = rows.Num();
+        auto* refresh = chooser_script(ui.panel, STR("FullRefresh"), 0);
+        if (!refresh || refresh->GetParmsSize()) return false;
+        ui.panel->ProcessEvent(refresh, nullptr);
+        auto* entry = widget_entries(ui.cards);
+        Unreal::FScriptArrayHelper cards(ui.cards, ui.cards->ContainerPtrToValuePtr<void>(ui.panel));
+        if (!entry || cards.Num() != cards_expected) return false;
+        std::set<Guid> checked;
+        for (int i = 0; i < cards.Num(); ++i)
+        {
+            auto* card = entry->GetObjectPropertyValue(cards.GetRawPtr(i));
+            if (!engine::exact(card, chooser_card)) return false;
+            auto* item = field<Unreal::FStructProperty>(card, STR("Item"));
+            if (!bound.inventory.same_type(item)) return false;
+            const auto* row = item->ContainerPtrToValuePtr<void>(card);
+            const auto id = bound.inventory.id(row);
+            const auto found = bound.items.find(id);
+            if (found == bound.items.end() || !checked.insert(id).second ||
+                found->second.policy != wipe::KeepPolicy::selectable ||
+                (bound.confirmed && std::ranges::find(*bound.confirmed, found->second.guid) != bound.confirmed->end()) ||
+                !preview_identity(bound.inventory, row, found->second, id)) return false;
+        }
+        if (!chooser_slots(bound, ui)) return false;
+        if (bound.confirmed && !chooser_controls(bound, ui, false)) return false;
+        return true;
+    }
+
+    std::optional<std::vector<std::string>> read_chooser_choices(Chooser& bound, const StockChooserWidgets& ui)
+    {
+        if (engine::flag(ui.manager, STR("HoldingItem")) != false ||
+            engine::flag(ui.manager, STR("IsSplittingStack")) != false) return {};
+        auto* quantity = preview_quantity(bound.inventory);
+        Unreal::FScriptArrayHelper kept(ui.kept, ui.kept->ContainerPtrToValuePtr<void>(ui.screen));
+        if (!quantity || kept.Num() != bound.limit) return {};
+        std::set<Guid> checked;
+        std::vector<std::string> choices;
+        for (int i = 0; i < kept.Num(); ++i)
+        {
+            const auto* row = kept.GetRawPtr(i);
+            if (bound.inventory.blank(row))
+            {
+                if (i < bound.locked) return {};
+                continue;
+            }
+            const auto id = bound.inventory.id(row);
+            const auto found = bound.items.find(id);
+            if (found == bound.items.end() || !checked.insert(id).second) return {};
+            const auto& item = found->second;
+            if (item.policy == wipe::KeepPolicy::excluded ||
+                (item.policy == wipe::KeepPolicy::locked) != (i < bound.locked) ||
+                !preview_identity(bound.inventory, row, item, id) ||
+                (item.stackable && quantity->GetPropertyValueInContainer(row) != item.quantity)) return {};
+            if (item.policy == wipe::KeepPolicy::selectable) choices.push_back(item.guid);
+        }
+        std::ranges::sort(choices);
+        return choices;
+    }
+
+    std::string_view mount_chooser(Chooser& bound, const party::Target& target)
+    {
+        auto* controller = bound.controller.Get();
+        if (engine::flag(controller, STR("Loading")) != false || !clear_chooser_blockers(bound))
+            return "party_wipe_stock_menu_busy";
+        auto* type = load_chooser_asset(wipe_screen_path, chooser_asset);
+        auto* library = find<Object>(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
+        engine::Call create{library, STR("/Script/UMG.WidgetBlueprintLibrary:Create"), 4, 4 * sizeof(void*), true};
+        auto* kind = create.param<Unreal::FClassProperty>(STR("WidgetType"), sizeof(void*), sizeof(void*));
+        auto* add = chooser_script(controller, STR("AddMenu"), 1);
+        auto* menu = chooser_single_param<Unreal::FObjectProperty>(add);
+        auto* widget_type = find<Unreal::UClass>(chooser_widget_type);
+        if (!widget_type || !type || !type->IsChildOf(widget_type) ||
+            !create.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !kind || kind->GetMetaClass().Get() != widget_type ||
+            !create.object(STR("OwningPlayer"), 2 * sizeof(void*), chooser_controller_type) ||
+            !create.object(STR("ReturnValue"), 3 * sizeof(void*), chooser_widget_type, true) ||
+            !menu || menu->GetPropertyClass().Get() != widget_type || !chooser_target(target))
+            return "party_wipe_stock_widget_schema";
+
+        create.copy_at(0, target.pawn);
+        create.copy_at(sizeof(void*), type);
+        create.copy_at(2 * sizeof(void*), controller);
+        create.invoke(library);
+        auto* screen = create.output(3 * sizeof(void*));
+        if (!engine::exact(screen, wipe_screen_path) || !chooser_widget_owner(screen, bound) ||
+            !chooser_target(target) || !bind_screen(screen))
+            return "party_wipe_stock_widget_guard";
+        bound.screen = screen;
+        if (!set_chooser_opacity(screen, 0.0f) || !set_chooser_enabled(screen, false))
+            return "party_wipe_stock_widget_presentation";
+
+        controller->ProcessEvent(add, &screen);
+        const auto top = chooser_top(controller);
+        if (bound.screen.Get() != screen || top.size != 1 || top.widget != screen || !chooser_target(target) ||
+            engine::read_bool(screen, STR("/Script/UMG.Widget:IsInViewport")) != true || (take_actions(screen) & 2) != 2 ||
+            !engine::write_flag(screen, STR("Is Unclosable"), true))
+            return "party_wipe_stock_widget_stack";
+        const auto ui = chooser_widgets(bound);
+        if (!ui || !render_chooser(bound, *ui) || !chooser_target(target))
+            return "party_wipe_stock_inventory_projection";
+        if (!set_chooser_opacity(screen, 1.0f) || !set_chooser_enabled(screen, true))
+            return "party_wipe_stock_widget_presentation";
+        return {};
+    }
+
+    bool current_chooser(const party::Target& target, std::string_view id)
+    {
+        return chooser && chooser->mounted && !chooser->closing && chooser->id == id && same_chooser(*chooser, target) &&
+            chooser_target(target) && chooser_top(target.controller).widget == chooser->screen.Get() &&
+            engine::read_bool(chooser->screen.Get(), STR("/Script/UMG.Widget:IsInViewport")) == true;
+    }
+
+    bool ensure_screen_hooks()
+    {
+        if (screen_hooks_installed.load(std::memory_order_acquire)) return true;
         constexpr auto owner = STR("SilverfishCoopNative");
         screen_callbacks[0] = Hook::RegisterProcessEventPreCallback(
             intercept_screen_event, {false, false, owner, STR("Stock co-op wipe screen events")});
         screen_callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             intercept_screen_script, {false, false, owner, STR("Stock co-op wipe screen script")});
-        if (screen_callbacks[0] == Hook::ERROR_ID || screen_callbacks[1] == Hook::ERROR_ID)
+        screen_callbacks[2] = Hook::RegisterLoadMapPreCallback(
+            [](auto& call, Unreal::UEngine*, Unreal::FWorldContext& context, Unreal::FURL, Unreal::UPendingNetGame*, Unreal::FString&) {
+                if (!Unreal::IsInGameThreadRaw() || !chooser || call.OriginalFunctionCallPrevented()) return;
+                try
+                {
+                    if (auto* world = context.GetThisCurrentWorld().Get()) wipe::clear_chooser(world);
+                }
+                catch (const std::exception&) {}
+            }, {false, true, owner, STR("Close the co-op wipe chooser before stock travel")});
+        if (std::ranges::any_of(screen_callbacks, [](auto id) { return id == Hook::ERROR_ID; }))
         {
-            uninstall_screen_hooks();
-            return;
+            wipe::uninstall_screen_hooks();
+            return false;
         }
         screen_hooks_installed.store(true, std::memory_order_release);
+        return true;
+    }
+
+}
+
+namespace silverfish::inventory_wipe
+{
+    ChooserResult show_chooser(const party::Target& target, const ChooserDraft& draft)
+    {
+        if (!chooser_target(target) || !chooser_owner(draft.owner, target))
+            return {false, "party_wipe_local_posture_unavailable"};
+        if (draft.id.size() != 32 || !std::ranges::all_of(draft.id, lower_hex) ||
+            std::ranges::all_of(draft.id, [](char c) { return c == '0'; }))
+            return {false, "party_wipe_invalid_id"};
+        if (current_chooser(target, draft.id) && chooser->owner == draft.owner &&
+            chooser->limit == draft.limit && (!draft.confirmed || (chooser->confirmed &&
+                std::ranges::is_permutation(*draft.confirmed, *chooser->confirmed))))
+            return {true, {}};
+        if (chooser)
+        {
+            clear_chooser();
+            if (chooser) return {false, "party_wipe_prior_chooser_close_unverified"};
+        }
+
+        Chooser next{
+            target.world, target.driver, target.server_connection, target.pawn, target.controller, target.save, nullptr,
+            std::string{target.scope}, std::string{target.visit}, std::string{target.map}, std::string{draft.id},
+            std::string{draft.owner}, target.seat, draft.limit
+        };
+        if (!next.inventory.bind(target.save) || !read_draft(next, draft))
+            return {false, "party_wipe_stock_inventory_scope"};
+        if (!ensure_screen_hooks()) return {false, "party_wipe_stock_guard_unavailable"};
+        const auto error = mount_chooser(next, target);
+        if (!error.empty())
+        {
+            if (!close_chooser_screen(next)) chooser.emplace(std::move(next));
+            return {false, error};
+        }
+        next.mounted = true;
+        chooser.emplace(std::move(next));
+        return {true, {}};
+    }
+
+    std::optional<ChooserSubmission> chooser_submission(const party::Target& target, std::string_view wipe_id)
+    {
+        if (!current_chooser(target, wipe_id) || chooser->confirmed) return {};
+        auto& bound = *chooser;
+        if (bound.submission) return bound.submission;
+        if (!(take_actions(bound.screen.Get()) & 1) || chooser_sequence == chooser_serial_limit) return {};
+        const auto ui = chooser_widgets(bound);
+        if (!ui) return {};
+        auto selected = read_chooser_choices(bound, *ui);
+        if (!selected)
+        {
+            set_chooser_message(ui->button, L"Choose whole items or stacks");
+            return {};
+        }
+        if (!chooser_controls(bound, *ui, false) || !current_chooser(target, wipe_id))
+        {
+            chooser_controls(bound, *ui, true);
+            return {};
+        }
+        bound.submission.emplace(ChooserSubmission{++chooser_sequence, std::move(*selected)});
+        return bound.submission;
+    }
+
+    bool chooser_result(const party::Target& target, std::string_view wipe_id, std::uint64_t sequence, bool accepted)
+    {
+        if (!current_chooser(target, wipe_id)) return false;
+        if (!chooser->submission) return chooser->last_result == std::pair{sequence, accepted};
+        if (chooser->submission->sequence != sequence) return false;
+        const auto ui = chooser_widgets(*chooser);
+        if (!ui || !chooser_controls(*chooser, *ui, !accepted)) return false;
+        if (accepted) chooser->confirmed.emplace(std::move(chooser->submission->guids));
+        chooser->submission.reset();
+        chooser->last_result = {sequence, accepted};
+        return true;
+    }
+
+    bool clear_chooser(Unreal::UWorld* world)
+    {
+        if (!chooser || (world && world != chooser->world.Get())) return true;
+        if (!Unreal::IsInGameThreadRaw() || chooser->closing || !close_chooser_screen(*chooser)) return false;
+        chooser.reset();
+        return true;
+    }
+
+    void install_screen_hooks()
+    {
+        if (enabled() && flag("SILVERFISH_COOP_NATIVE_WIPE_VIEW")) ensure_screen_hooks();
     }
 
     void uninstall_screen_hooks()
     {
+        clear_chooser();
         screen_hooks_installed.store(false, std::memory_order_release);
         guarded_screen_class.store(nullptr, std::memory_order_release);
         for (auto& callback : screen_callbacks)

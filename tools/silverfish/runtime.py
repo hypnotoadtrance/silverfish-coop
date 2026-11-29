@@ -35,7 +35,7 @@ from . import native_guest_drop_projection, native_guest_drop_record, native_gue
 from . import native_crate_outcome, native_loot, native_pickup_audio, native_world_loot
 from . import native_loose_pickup
 from . import native_mushrooms, native_critters
-from . import native_prop_carry, native_resident_party
+from . import native_prop_carry, native_resident_party, native_resident_wipe
 from . import native_flare
 from . import native_stock_enemy_drops
 from . import native_flashlight, native_lantern, native_stock_door, native_stock_switch
@@ -344,7 +344,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
         "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
-        "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "PARTY_RECOVERY",
+        "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "PARTY_RECOVERY", "PARTY_WIPE",
         "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL", "STOCK_MERCHANT", "STOCK_NPC_IDENTITY",
         "STOCK_NPC_BARTER", "STOCK_REST",
     )
@@ -2023,6 +2023,8 @@ class Bridge:
                         raise ValueError("Invalid native party visit")
                     data[fields[0]] = fields[1]
                 elif fields == [native_resident_party.GUEST_ROW, "1"] and data.get("state") == "connected":
+                    data[fields[0]] = True
+                elif fields == [native_resident_wipe.CAPABILITY, "1"] and data.get("state") in ("hosting", "connected"):
                     data[fields[0]] = True
                 elif fields == ["native-zone-party-guard", "1"]:
                     data["native_zone_party_guard"] = True
@@ -4662,6 +4664,8 @@ class Bridge:
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
+            if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST):
+                raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
                           *native_resident_combat.ACTIONS,
@@ -4809,6 +4813,8 @@ class Bridge:
                 return native_rest.parse_resident_reply(raw, fields)
             if action in (native_resident_party.HOST_PROJECT, native_resident_party.GUEST_PROJECT):
                 return native_resident_party.parse_reply(raw, fields)
+            if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST):
+                return native_resident_wipe.parse_reply(raw, fields)
             if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):
                 return native_wallet.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:

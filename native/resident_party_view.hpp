@@ -39,6 +39,7 @@ namespace silverfish::native_resident_party_view
     };
 
     Result project(const Target& target, State state, std::optional<double> health = {});
+    bool downed(const Target& target);
     bool downed(RC::Unreal::UWorld* world, const RC::Unreal::AActor* pawn);
     void maintain(RC::Unreal::UWorld* world, std::span<RC::Unreal::AActor* const> admitted);
     void clear(RC::Unreal::UWorld* world = nullptr);
