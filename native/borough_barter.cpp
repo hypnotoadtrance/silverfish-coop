@@ -1293,26 +1293,45 @@ namespace
         bool refused{};
     };
 
-    bool export_barter_row(const NpcBarter& barter, U::FStructProperty* property, const void* row,
-                           U::UClass* type, const Guid& id, int units, std::string& result)
+    std::string_view export_barter_row(const NpcBarter& barter, U::FStructProperty* property, const void* row,
+                                      U::UClass* type, const Guid& id, int units, std::string& result)
     {
         constexpr std::size_t row_limit = 8192;
         const auto& layout = barter.layout;
-        if (layout.identity(row) != id || layout.klass(row) != type || barter_units(layout, row) != units) return false;
+        if (layout.identity(row) != id || layout.klass(row) != type || barter_units(layout, row) != units)
+            return "barter_refused_catalog_row_identity";
         U::FString exported;
         property->ExportTextItem_Direct(exported, row, nullptr, barter.owner.save, U::PPF_Delimited);
-        if (exported.Len() < 2 || static_cast<std::size_t>(exported.Len()) > row_limit) return false;
+        if (exported.Len() < 2 || static_cast<std::size_t>(exported.Len()) > row_limit)
+            return "barter_refused_catalog_row_export_size";
         const std::wstring_view text{*exported, static_cast<std::size_t>(exported.Len())};
-        if (!text.starts_with(L'(') || !text.ends_with(L')')) return false;
+        if (!text.starts_with(L'(') || !text.ends_with(L')')) return "barter_refused_catalog_row_export_shape";
         result = RC::to_utf8_string(text);
-        if (result.size() > row_limit || std::ranges::any_of(result, [](unsigned char byte) {
-                return byte < 32 || byte == 127;
-            })) return false;
+        if (result.size() > row_limit) return "barter_refused_catalog_row_wire_size";
+        if (std::ranges::any_of(result, [](unsigned char byte) { return byte < 32 || byte == 127; }))
+            return "barter_refused_catalog_row_wire_character";
 
         Value decoded(property->AllocateAndInitializeValue(), {property});
-        return decoded && property->ImportText_Direct(text.data(), decoded.get(), barter.owner.save, U::PPF_Delimited,
-                                                      nullptr) == text.data() + text.size() &&
-            property->Identical(row, decoded.get());
+        if (!decoded) return "barter_refused_catalog_row_allocate";
+        if (property->ImportText_Direct(text.data(), decoded.get(), barter.owner.save, U::PPF_Delimited,
+                                        nullptr) != text.data() + text.size())
+            return "barter_refused_catalog_row_import";
+        if (property->Identical(row, decoded.get())) return {};
+
+        // Keep the exact row check and report the first differing field through the existing receipt.
+        const auto differs = [&](U::FProperty* field) {
+            return !field->Identical(field->ContainerPtrToValuePtr<void>(row),
+                                     field->ContainerPtrToValuePtr<void>(decoded.get()));
+        };
+        if (differs(layout.item)) return "barter_refused_catalog_row_class";
+        if (differs(layout.guid)) return "barter_refused_catalog_row_guid";
+        if (differs(layout.units)) return "barter_refused_catalog_row_ammo_or_stack";
+        if (differs(layout.weight)) return "barter_refused_catalog_row_weight";
+        if (differs(layout.value)) return "barter_refused_catalog_row_value";
+        if (differs(layout.never)) return "barter_refused_catalog_row_never_drop";
+        if (differs(layout.tag)) return "barter_refused_catalog_row_data_tag";
+        if (differs(layout.data)) return "barter_refused_catalog_row_data_struct";
+        return "barter_refused_catalog_row_struct";
     }
 
     struct BarterPreferences
@@ -1445,8 +1464,9 @@ namespace
 
                 std::string text;
                 const auto count = barter_units(layout, item);
-                if (!export_barter_row(barter, row, item, type, guid, count, text) ||
-                    text_bytes + text.size() > catalog_text_limit) return "barter_refused_catalog_row";
+                if (const auto error = export_barter_row(barter, row, item, type, guid, count, text); !error.empty())
+                    return error;
+                if (text_bytes + text.size() > catalog_text_limit) return "barter_refused_catalog_row_total_size";
                 text_bytes += text.size();
                 result.items.push_back({guid, std::move(path), layout.units->GetPropertyValueInContainer(item),
                     value, weight, quote, layout.never->GetPropertyValueInContainer(item), std::move(text)});
@@ -1547,7 +1567,7 @@ namespace
                 if (!silverfish::content_paths::item_class(std::string_view{type}, 512) ||
                     (guest_row && !export_barter_row(barter, row, guest_row, item,
                         outbound ? choice.guid : transferred, outbound ? available - choice.units : choice.units,
-                        transfer.guest_row)) ||
+                        transfer.guest_row).empty()) ||
                     evidence->bytes + transfer.guest_row.size() > evidence_limit)
                 {
                     evidence->refused = true;
