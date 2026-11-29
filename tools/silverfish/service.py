@@ -6692,6 +6692,8 @@ class Client:
         session, epoch = self.host_session, self.zone_epoch
         drained_us = time.monotonic_ns() // 1000 if self.trace_crate_timing else None
         if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            if scope is None or self.stock_interaction_scope() != scope:
+                return
             save_scope = self.last_game.get("save_scope")
             intents = [(sequence, crate, "stock", "resident_stock_input")
                        for host_session, visit, selected, area, pawn, sequence, crate

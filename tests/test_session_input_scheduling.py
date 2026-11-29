@@ -1602,6 +1602,30 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    async def test_resident_crate_inputs_wait_for_the_current_visit(self):
+        client = self.guest(AsyncMock())
+        client.invite["native_loot_input"] = True
+        session, epoch, selected = "a" * 32, "b" * 32, "c" * 32
+        pawn = "Player_FP_C Observitory_P.TestPawn"
+        crate = next(name for name, area in native_loot.CRATES.items() if area == OBSERVATORY)
+        scope = (session, epoch, OBSERVATORY, pawn)
+        client.host_session, client.zone_epoch = session, epoch
+        client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
+        client.stock_interaction_scope = Mock(return_value=None)
+        client.bridge.resident_crate_presses.return_value = [
+            (session, "d" * 32, selected, OBSERVATORY, pawn, 1, crate),
+            (session, epoch, selected, OBSERVATORY, pawn, 2, crate),
+        ]
+        schedule = Mock()
+        await client.service_crate_interaction(None, schedule=schedule)
+        await client.service_crate_interaction(scope, schedule=schedule)
+        client.bridge.resident_crate_presses.assert_not_called()
+        client.stock_interaction_scope.return_value = scope
+        client.bridge.input_namespace = uuid.UUID(int=1)
+        await client.service_crate_interaction(scope, schedule=schedule)
+        client.bridge.resident_crate_presses.assert_called_once_with()
+        schedule.assert_called_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
+
     async def test_resident_guest_skips_the_legacy_player_projection_lane(self):
         client = self.guest(AsyncMock())
         client.transport.connected = True

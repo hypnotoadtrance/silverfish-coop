@@ -2392,6 +2392,7 @@ namespace
             frame.push_back('\n');
         }
         std::optional<pause::PauseOffer> pause_offer;
+        bool stock_visit = false;
         if (observation && observation->connection)
         {
             const auto& connection = *observation->connection;
@@ -2401,6 +2402,7 @@ namespace
                 namespace items = silverfish::native_guest_item;
                 const auto& pawn = connection.pawns.front();
                 const auto seat = resident_door_seat(connection, visit->save);
+                stock_visit = observation->phase == session::Phase::connected;
                 std::string board_event, shop_event;
                 publish_resident_stock_presses(seat, connection, *visit, board_event, shop_event);
                 append_resident_board_menu(frame, connection, visit->visit, std::move(board_event));
@@ -2538,11 +2540,9 @@ namespace
             }
         }
         if (pause_offer) append_pause_offer(frame, "guest", *pause_offer);
-        else
-        {
-            pause::clear_guest();
-            clear_resident_stock_interactions();
-        }
+        else pause::clear_guest();
+        // Gameplay input belongs to the active visit, which can outlive an individual Pause offer.
+        if (!stock_visit) clear_resident_stock_interactions();
         if (observation && observation->world_start)
         {
             const auto& start = *observation->world_start;
