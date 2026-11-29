@@ -19,6 +19,9 @@ async def action(host, bridge, actor: str, verb: str, target: str | None) -> dic
         visit, board, target = native_board_contract.menu_selection(target)
         native_board_contract.require_visit(host, visit)
         area, _, _ = native_board_contract.scope(host, actor, board)
+        if getattr(host, "resident_native_host", False):
+            return await native_board_contract.perform(
+                host, bridge, actor, verb.removeprefix("native-quest-"), target, board=board, visit=visit)
         jammer_board = (board == native_flood_jammer.OBSERVATORY_BOUNTY_BOARD
                         and target in native_flood_jammer.OBSERVATORY_BOUNTIES)
         collection = native_computer_board.CONTRACTS.get(target)

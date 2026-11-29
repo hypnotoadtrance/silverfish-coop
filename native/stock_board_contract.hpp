@@ -1,0 +1,27 @@
+#pragma once
+
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace RC::Unreal { class AActor; class UWorld; }
+namespace silverfish::session_observation { struct Snapshot; }
+
+namespace silverfish::stock_board_contract
+{
+    struct Result
+    {
+        bool accepted{};
+        std::string message, row;
+    };
+
+    // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
+    RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);
+
+    // The bridge authenticates the board menu selection for the current visit before calling these.
+    Result catalog(const session_observation::Snapshot& host, std::string_view pawn, std::string_view board,
+        std::string_view specialized = "-", std::string_view excluded = "-");
+    Result action(const session_observation::Snapshot& host, std::string_view pawn, std::string_view board,
+        std::string_view quest, std::string_view verb, std::string_view mode,
+        std::span<const std::string_view> inspected = {});
+}

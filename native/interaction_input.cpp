@@ -1,4 +1,5 @@
 #include "interaction_input.hpp"
+#include "stock_board_view.hpp"
 #include "content_paths.hpp"
 #include "critter_view.hpp"
 #include "guest_join.hpp"
@@ -621,7 +622,8 @@ namespace
         });
     }
 
-    bool placed_wire_board(Unreal::UObject* world, Unreal::UObject* actor, Unreal::UObject* box)
+    bool placed_wire_board(Unreal::UObject* world, Unreal::UObject* actor, Unreal::UObject* box,
+        const Scope& current = scope)
     {
         if (!live(actor) || !uses_stock_board_functions(actor->GetClassPrivate()) ||
             !actor->HasAnyFlags(Unreal::RF_WasLoaded)) return false;
@@ -629,8 +631,8 @@ namespace
         auto* destroying = field<Unreal::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
         return destroying && !destroying->GetPropertyValueInContainer(actor) &&
             silverfish::native_zone::visible_actor_level(placed, static_cast<Unreal::UWorld*>(world)) &&
-            (!scope.host || live_actor_role(actor, 3)) &&
-            object_field(actor, STR("As Game Instance FP")) == scope.instance.Get() &&
+            (!current.host || live_actor_role(actor, 3)) &&
+            object_field(actor, STR("As Game Instance FP")) == current.instance.Get() &&
             live(box) && box->GetClassPrivate() == find<Unreal::UClass>(wire_board_box) &&
             box->GetOuterPrivate() == actor && object_field(actor, STR("Box")) == box;
     }
@@ -722,14 +724,18 @@ namespace
         wire_board.pending = {++wire_sequence, now + receipt_lifetime};
     }
 
-    Unreal::UObject* top_menu()
+    Unreal::UObject* top_menu_for(Unreal::UObject* controller)
     {
-        auto* controller = scope.controller.Get();
         auto* stack = field<Unreal::FArrayProperty>(controller, STR("MenuStack"));
         auto* object = stack ? Unreal::CastField<Unreal::FObjectProperty>(stack->GetInner()) : nullptr;
         if (!object) return nullptr;
         Unreal::FScriptArrayHelper entries(stack, stack->ContainerPtrToValuePtr<void>(controller));
         return entries.Num() > 0 && entries.Num() <= 16 ? object->GetObjectPropertyValue(entries.GetRawPtr(entries.Num() - 1)) : nullptr;
+    }
+
+    Unreal::UObject* top_menu()
+    {
+        return top_menu_for(scope.controller.Get());
     }
 
     Unreal::UObject* stock_menu_board(Unreal::UObject* log)
@@ -1357,6 +1363,7 @@ namespace
         intercept_npc_barter(iteration, actor, function);
         intercept_stock_board_validation(iteration, actor, function);
         intercept_stock_board(iteration, actor, function);
+        silverfish::stock_board_view::intercept(iteration, actor, function);
         intercept_sewer_trade(iteration, actor, function, parameters);
         intercept_castaway_response(iteration, actor, function, parameters);
         intercept_sewer_overlap(iteration, actor, function, parameters);
@@ -3426,6 +3433,27 @@ namespace
 
 namespace silverfish::native_interaction_input
 {
+    Unreal::UObject* resident_stock_board_target(const ResidentPress& press)
+    {
+        const auto& binding = resident.binding;
+        if (!live(press.component) || press.pawn != binding.pawn.Get()) return nullptr;
+        auto* board = press.component->GetOuterPrivate();
+        return placed_wire_board(binding.world.Get(), board, press.component, binding) ? board : nullptr;
+    }
+
+    std::optional<ResidentBoardMenu> resident_stock_board_menu(const session_observation::Snapshot& snapshot)
+    {
+        if (!available() || !snapshot.world || snapshot.pawns.empty() || !standing(snapshot.pawns.front().actor))
+            return {};
+        auto* menu = top_menu_for(snapshot.controller);
+        if (!live(menu) || menu->GetClassPrivate() != find<Unreal::UClass>(quest_log) || menu->GetWorld() != snapshot.world)
+            return {};
+        auto* field_is_board = field<Unreal::FBoolProperty>(menu, STR("BountyBoard"));
+        auto* board = object_field(menu, STR("BountyBoard_Ref"));
+        if (!field_is_board || !field_is_board->GetPropertyValueInContainer(menu) || !live(board)) return {};
+        return ResidentBoardMenu{menu, board};
+    }
+
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot)
     {
         if (!available()) return false;

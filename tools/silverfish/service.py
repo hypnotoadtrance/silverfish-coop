@@ -49,6 +49,7 @@ from .restart_wipe_guard import RestartWipeGuard
 from . import native_borough_barter, native_dust_cabinet, native_mindcore, native_mosby_station_view, native_mosby_tape, native_smg_hold
 from . import native_cistern_lockpick, native_datasilo_door, native_datasilo_lift, native_mindcore_carry, native_mindcore_view
 from . import native_flashlight, native_ladder, native_lantern, native_stock_door, native_stock_switch
+from . import native_stock_quest_journal
 from . import native_player_avatar
 from . import native_pickup_audio
 from . import native_damage_feedback, native_storm_ambience, native_weather_view
@@ -354,6 +355,7 @@ class Host:
         self.broker_input = broker_input
         self.wipe_view_enabled = wipe_view_enabled
         self.wire_board_enabled = wire_board_enabled
+        self.stock_quest_journal = native_stock_quest_journal.HostView()
         self.dialogue_sessions = native_dialogue.DialogueSessions(
             mosby=mosby_dialogue_enabled, shopkeep=shopkeep_dialogue_enabled, mama=mama_dialogue_enabled,
             sewer=sewer_dialogue_enabled,
@@ -1137,6 +1139,9 @@ class Host:
             if strikes := native_weather_view.lightning_frame(self.last_game, area, time.monotonic() - self.last_seen):
                 view["host_world"][native_weather_view.LIGHTNING] = strikes
         view["native_quests"] = self.party.get("native_quests", {})
+        if self.resident_native_host and not self.transitioning and (
+                journal := self.stock_quest_journal.frame(area, self.zone_epoch)) is not None:
+            view["host_world"][native_stock_quest_journal.KEY] = journal
         if jammer_pose := native_flood_jammer.pose_frame(self.last_game, self.zone_epoch):
             view[native_flood_jammer.POSE] = jammer_pose
         if rolls := native_loot.published(self.party.get(native_loot.STATE_KEY, {}), area, game=self.last_game):
@@ -2505,8 +2510,15 @@ class Host:
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
+            native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin",
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
+        if self.resident_native_host and action in ("native-quest-start", "native-quest-turnin"):
+            try:
+                visit, _, _ = native_board_contract.menu_selection(request.get("target"))
+                native_board_contract.require_visit(self, visit)
+            except party.RuleError as error:
+                return {"ok": False, "error": str(error)}
         if action == native_prop_carry.AIM and self.prop_carry_bridge and set(request) == {"action", "operation_id", "target"}:
             try:
                 return self.prop_carry.aim(self.prop_carry_bridge, character, request["target"])
@@ -2782,10 +2794,11 @@ class Host:
             elif action == native_turret_photo.BOARD_LIST:
                 result = await native_turret_photo.offers(self, bridge, character, target)
             elif action == native_board_contract.CATALOG:
-                specialists = native_wire_board.catalog_specialists(self.last_game.get("map"), target)
+                specialists = (() if self.resident_native_host else
+                               native_wire_board.catalog_specialists(self.last_game.get("map"), target))
                 result = await native_board_contract.catalog(
                     self, bridge, character, target, specialized=specialists,
-                    excluded=native_quest.AUTHORED_BOARD_ACTIONS - specialists)
+                    excluded=() if self.resident_native_host else native_quest.AUTHORED_BOARD_ACTIONS - specialists)
             elif action == native_turret_photo.SHUTTER:
                 result = await native_turret_photo.shutter(self, bridge, character, target, request["operation_id"])
             elif action == native_turret_photo.STOCK_SHUTTER:
@@ -4762,8 +4775,15 @@ class Host:
                 self.mindcore_carry.close()
 
     async def run_resident_host(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
+        board = native_wire_board.WireBoardView(bridge, self.control) if self.wire_board_enabled else None
+
         async def end_session(_operation):
             return await self.end_session(bridge, transport)
+
+        async def board_action(action, _operation, target):
+            if action == native_board_contract.CATALOG:
+                return await native_board_contract.catalog(self, bridge, "host", target)
+            return await native_quest.action(self, bridge, "host", action, target)
 
         while not self.stopping:
             if bridge.process.poll() is not None:
@@ -4785,6 +4805,10 @@ class Host:
                 await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
+                if board and not self.stopping and not self.native_checkpoint_unsafe:
+                    await board.sync(self.last_game, self.zone_epoch,
+                                     not self.transitioning and not self.party["wipe"], board_action)
+                    await self.stock_quest_journal.refresh(self, bridge)
             self.publish_host_status(transport, bridge)
             if not self.stopping:
                 await bridge.wait_for_interaction(.25, wake_event=self.native_request_ready)
@@ -5080,7 +5104,8 @@ class Host:
         # need an early snapshot. Motion continues on its normal cadences.
         visible_drops = frozenset(drop_id for drop_id, row in self.party.get(native_guest_drop_record.STATE, {}).items()
                                   if row["map"] == scope[0] and row["claim_id"] is None)
-        state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}),
+        journal = self.stock_quest_journal.frame(*scope) if self.resident_native_host else None
+        state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal,
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops)
@@ -5310,7 +5335,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         raise ValueError("Stock placed CQC enemy loot requires the current native co-op stage")
     broker_input = native_guest and native_zones and staged_script(work, "native_broker_input.lua")
     wipe_view_enabled = stage_options["native_wipe_view"]
-    wire_board_enabled = native_guest and native_zones and staged_script(work, "native_wire_board.lua")
+    wire_board_enabled = native_guest and native_zones and (
+        private_native_stage(work) or staged_script(work, "native_wire_board.lua"))
     dialogue_enabled = native_guest and native_zones and staged_script(work, "native_dialogue.lua")
     mosby_dialogue_enabled = dialogue_enabled and staged_script(work, "native_dialogue_mosby.lua")
     shopkeep_dialogue_enabled = dialogue_enabled and staged_script(work, "native_dialogue_shopkeep.lua", "ShopKeep_Shop")
@@ -5910,6 +5936,7 @@ class Client:
         self.stock_pickup_slots = asyncio.Semaphore(_LOCAL_STOCK_PICKUP_REQUESTS)
         self.last_broker_intent = 0
         self.wire_board = native_wire_board.WireBoardView(bridge, control) if invite.get("native_wire_board") else None
+        self.stock_quest_journal = native_stock_quest_journal.GuestView()
         self.dead_drop_projection = (None, 0.0)
         self.dialogue_view = (native_dialogue.DialogueView(
             bridge, control, mosby=invite.get("native_dialogue_mosby", False),
@@ -8494,6 +8521,8 @@ class Client:
                 self.last_game = await self.wire_board.sync(
                     self.last_game, epoch, current, self.gameplay_action, visit=self.zone_epoch,
                 )
+                if current and self.last_game.get("native_resident_guest_status"):
+                    await self.stock_quest_journal.refresh(self)
             if self.dialogue_view:
                 current = active and not self.stopping and self.host_session and self.zone_epoch and time.monotonic() - self.gameplay_seen < 2
                 epoch = f"{self.host_session}:{self.zone_epoch}"
@@ -8598,8 +8627,8 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
         raise ValueError("Restage the native client for stock wipe item selection")
     if broker_input and not staged_script(work, "native_broker_input.lua"):
         raise ValueError("Restage the native client for stock Broker station interaction")
-    if invite.get("native_wire_board") and not staged_script(work, "native_wire_board.lua"):
-        raise ValueError("Restage the native client for stock Copper Stop interaction")
+    if invite.get("native_wire_board") and not (private_native or staged_script(work, "native_wire_board.lua")):
+        raise ValueError("Restage the native client for stock bounty board interactions")
     if mosby_station_enabled and not staged_script(work, "native_mosby_station_view.lua"):
         raise ValueError("Restage the native client for stock Stone Maze station interaction")
     if mindcore_view_enabled and not (native_zones and expanded_zones

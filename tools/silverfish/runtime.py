@@ -25,7 +25,7 @@ from .guest_request_scope import mark_effect
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
 from . import native_finite_shop, native_shop_view
 from .native_finite_shop import parse_item as parse_finite_shop_item, parse_summary as parse_finite_shop_summary
-from . import native_board_contract
+from . import native_board_contract, native_stock_quest_journal
 from . import native_authored_pickup, native_borough_barter, native_dead_drop, native_ladder, native_dialogue, native_downed_markers, native_enemy_shells, native_flood_jammer, native_mosby_station_view, native_mosby_tape
 from . import native_npc_barter
 from . import native_cistern_lockpick, native_datasilo_door, native_datasilo_lift, native_mindcore, native_mindcore_carry, native_mindcore_fixture, native_mindcore_view
@@ -344,7 +344,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
         "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
-        "STOCK_WEATHER", "STOCK_STORM",
+        "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD",
     )
 )
 PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
@@ -4413,6 +4413,17 @@ class Bridge:
                 reply[native_board_contract.MENU_KEY] = {"map": area, "pawn": pawn, "board": board, "quest": "-",
                                                         "state": "visible", "sequence": int(sequence), "open": int(sequence)}
                 return reply
+        if fields[1] == native_board_contract.MENU_RESULT and len(fields) == 7 and len(row) == 8:
+            sequence, expected_area, pawn, quest, state = fields[2:7]
+            board, opened = row[3], row[7]
+            if (phase in ("hosting", "connected") and expected_area == area
+                    and native_board_contract.board_matches_map(board, area) and _held_input_sequence(sequence)
+                    and _held_input_sequence(opened) and int(opened) < int(sequence)
+                    and native_board_contract.quest_id(quest) and state in ("accepted", "completed", "unavailable")
+                    and row == ["native-wire-board-stock", area, pawn, board, quest, state, sequence, opened]):
+                reply[native_board_contract.MENU_KEY] = {"map": area, "pawn": pawn, "board": board, "quest": quest,
+                                                        "state": state, "sequence": int(sequence), "open": int(opened)}
+                return reply
         raise RuntimeError("The stock board receipt did not verify the requested menu")
 
     def _local_inventory_action_reply(self, raw: str, fields: tuple[str, ...]) -> dict:
@@ -4718,9 +4729,12 @@ class Bridge:
                            *native_stock_switch.ACTIONS)
                     and raw.startswith("native-stock-interaction-reply\t")):
                 return self._local_stock_interaction_reply(raw, fields)
-            if (action in (native_board_contract.COMMAND, native_board_contract.CATALOG, native_board_contract.MENU_OPEN)
+            if (action in (native_board_contract.COMMAND, native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
+                           native_board_contract.MENU_RESULT)
                     and raw.startswith(native_board_contract.MENU_REPLY + "\t")):
                 return self._local_board_menu_reply(raw, fields)
+            if action in (native_stock_quest_journal.CAPTURE, native_stock_quest_journal.PROJECT):
+                return native_stock_quest_journal.parse_reply(raw, fields)
             if (action in (native_dead_drop.PROJECT, native_dead_drop.CLEAR)
                     and raw.startswith(native_dead_drop.REPLY + "\t")):
                 return native_dead_drop.parse_projection_reply(raw, fields)

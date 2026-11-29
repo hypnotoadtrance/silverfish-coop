@@ -1,0 +1,473 @@
+#include "stock_quest_journal.hpp"
+
+#include "guest_join.hpp"
+#include "session_observation.hpp"
+#include "world_path.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <exception>
+#include <format>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include <Helpers/String.hpp>
+#include <Unreal/AActor.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/UObjectHashTables.hpp>
+#include <Unreal/World.hpp>
+
+namespace journal = silverfish::native_stock_quest_journal;
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace join = silverfish::native_guest_join;
+    namespace census = silverfish::session_observation;
+
+    constexpr auto instance_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
+    constexpr auto save_path = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
+    constexpr auto quest_path = STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct");
+    constexpr auto item_path = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
+    constexpr int sparse_limit = 1024;
+    constexpr int flag_limit = 16384;
+    constexpr int detail_limit = 128;
+
+    template <typename T>
+    T* find(const U::TCHAR* path)
+    {
+        return U::Cast<T>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
+    }
+
+    template <typename T, typename Owner>
+    T* field(Owner* owner, const U::TCHAR* name)
+    {
+        auto* property = owner ? U::CastField<T>(owner->GetPropertyByNameInChain(name)) : nullptr;
+        return property && property->GetArrayDim() == 1 ? property : nullptr;
+    }
+
+    bool live(U::UObject* object)
+    {
+        constexpr auto excluded = static_cast<U::EObjectFlags>(
+            U::RF_ClassDefaultObject | U::RF_ArchetypeObject | U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        return object && !object->HasAnyFlags(excluded) && !object->IsUnreachable();
+    }
+
+    bool exact(U::UObject* object, const U::TCHAR* path)
+    {
+        auto* type = live(object) ? object->GetClassPrivate() : nullptr;
+        return type && type == find<U::UClass>(path);
+    }
+
+    U::UObject* object(U::UObject* owner, const U::TCHAR* name)
+    {
+        auto* property = live(owner) ? field<U::FObjectProperty>(owner, name) : nullptr;
+        return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(owner)) : nullptr;
+    }
+
+    bool usable(const U::FScriptMap* data, int limit)
+    {
+        return data && data->Num() >= 0 && data->Num() <= data->GetMaxIndex() && data->GetMaxIndex() <= limit;
+    }
+
+    struct NameMap
+    {
+        U::FMapProperty* map{};
+        U::FNameProperty* key{};
+        U::FScriptMapLayout layout{};
+
+        bool bind(U::UObject* save, const U::TCHAR* name, U::FProperty* value, int limit)
+        {
+            map = field<U::FMapProperty>(save, name);
+            key = map ? U::CastField<U::FNameProperty>(map->GetKeyProp()) : nullptr;
+            if (!value || !key || key->GetArrayDim() != 1 || key->GetSize() != sizeof(U::FName) ||
+                key->GetOffset_Internal() != 0 || !key->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash) ||
+                value->GetArrayDim() != 1) return false;
+            layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+                value->GetSize(), value->GetMinAlignment());
+            return value->GetOffset_Internal() == layout.ValueOffset && usable(data(save), limit);
+        }
+
+        U::FScriptMap* data(U::UObject* save) const { return map->ContainerPtrToValuePtr<U::FScriptMap>(save); }
+        auto hash() const { return [this](const void* raw) { return key->GetValueTypeHash(raw); }; }
+        auto equal() const { return [this](const void* first, const void* second) { return key->Identical(first, second); }; }
+
+        void* find_value(U::FScriptMap* data, const U::FName& name) const
+        {
+            return data->FindValue(&name, layout, hash(), equal());
+        }
+
+        void* add(U::FScriptMap* data, const U::FName& name, U::FStructProperty* row) const
+        {
+            return data->FindOrAdd(&name, layout, hash(), equal(), [&](void* key_value, void* row_value) {
+                key->InitializeValue(key_value);
+                key->SetPropertyValue(key_value, name);
+                row->InitializeValue(row_value);
+            });
+        }
+    };
+
+    struct QuestMap
+    {
+        U::UScriptStruct* type{};
+        U::FStructProperty* row{};
+        U::FIntProperty *step{}, *final{};
+        U::FNameProperty* track{};
+        NameMap entries;
+        std::array<U::FProperty*, 7> display{};
+
+        bool bind(U::UObject* save)
+        {
+            if (!exact(save, save_path)) return false;
+            type = find<U::UScriptStruct>(quest_path);
+            auto* quests = field<U::FMapProperty>(save, STR("ActiveQuests"));
+            row = quests ? U::CastField<U::FStructProperty>(quests->GetValueProp()) : nullptr;
+            step = field<U::FIntProperty>(type, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+            final = field<U::FIntProperty>(type, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+            track = field<U::FNameProperty>(type, STR("TrackFlag_ForStep_111_31112EA54B887C1D869E1291BC819774"));
+            return type && row && row->GetStruct().Get() == type && row->GetSize() == type->GetStructureSize() &&
+                step && step->GetSize() == sizeof(int) && final && final->GetSize() == sizeof(int) &&
+                track && track->GetSize() == sizeof(U::FName) && entries.bind(save, STR("ActiveQuests"), row, sparse_limit);
+        }
+
+        bool bind_display()
+        {
+            auto* name = field<U::FTextProperty>(type, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
+            auto* giver = field<U::FTextProperty>(type, STR("QuestGiver_37_600BE36F48EDD8652F17A2B41BEFDEA0"));
+            auto* kind = field<U::FByteProperty>(type, STR("QuestType_47_1031681D471E9929E30B17985E174BBE"));
+            auto* icon = field<U::FObjectProperty>(type, STR("Icon_91_1888AD0747DA23F500530E9AAC14D830"));
+            auto* descriptions = field<U::FArrayProperty>(type, STR("Descriptions_ByStep_20_CE78450B4708786A5D7D71BFE2D3DE0B"));
+            auto* images = field<U::FArrayProperty>(type, STR("Images_ByStep_92_0AB9A29B482457A8FB719ABB327DDD56"));
+            auto* objectives = field<U::FArrayProperty>(type, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+            auto* texture_type = find<U::UClass>(STR("/Script/Engine.Texture2D"));
+            auto* item_type = find<U::UClass>(item_path);
+            auto* detail = descriptions ? U::CastField<U::FTextProperty>(descriptions->GetInner()) : nullptr;
+            auto* image = images ? U::CastField<U::FObjectProperty>(images->GetInner()) : nullptr;
+            auto* objective = objectives ? U::CastField<U::FClassProperty>(objectives->GetInner()) : nullptr;
+            if (!name || !giver || !kind || !texture_type || !item_type || !icon ||
+                icon->GetPropertyClass().Get() != texture_type || !detail || detail->GetArrayDim() != 1 ||
+                !image || image->GetArrayDim() != 1 || image->GetPropertyClass().Get() != texture_type ||
+                !objective || objective->GetArrayDim() != 1 || objective->GetMetaClass().Get() != item_type) return false;
+            display = {name, giver, kind, icon, descriptions, images, objectives};
+            return true;
+        }
+
+        bool valid_details(const void* source) const
+        {
+            for (auto* property : std::span{display}.subspan(4, 3))
+            {
+                auto* array = U::CastField<U::FArrayProperty>(property);
+                const U::FScriptArrayHelper fields(array, array->ContainerPtrToValuePtr<void>(source));
+                if (fields.Num() < 0 || fields.Num() > detail_limit) return false;
+            }
+            return true;
+        }
+
+        void write_display(void* destination, const void* source, int current, int objective_step) const
+        {
+            for (auto* property : display)
+                property->CopyCompleteValue(property->ContainerPtrToValuePtr<void>(destination),
+                    property->ContainerPtrToValuePtr<void>(source));
+            // The stock Journal refreshes tracked steps using Flags. The guest
+            // displays the resolved campaign step instead of consulting a local flag.
+            track->SetPropertyValueInContainer(destination, U::FName{});
+            step->SetPropertyValueInContainer(destination, current);
+            final->SetPropertyValueInContainer(destination, objective_step);
+        }
+    };
+
+    U::UDataTable* stock_table(const QuestMap& quests)
+    {
+        auto* source = find<U::UDataTable>(table_path);
+        return exact(source, STR("/Script/Engine.DataTable")) &&
+            source->GetRowStruct().Get() == quests.type ? source : nullptr;
+    }
+
+    struct Row
+    {
+        std::string id;
+        int step{}, final{};
+        bool operator==(const Row&) const = default;
+    };
+
+    struct RequestRow
+    {
+        Row row;
+        U::FName key;
+        const void* stock;
+    };
+
+    struct ProjectionState
+    {
+        U::FWeakObjectPtr world, save;
+        std::string visit, map;
+        std::vector<Row> rows;
+    };
+
+    ProjectionState last;
+
+    constexpr bool alnum(char byte)
+    {
+        return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9');
+    }
+
+    bool valid_id(std::string_view id)
+    {
+        return !id.empty() && id.size() <= 96 && (alnum(id.front()) || id.front() == '_') &&
+            std::ranges::all_of(id, [](char byte) { return alnum(byte) || byte == '_' || byte == '-' || byte == '.'; });
+    }
+
+    std::string wire_id(const U::FName& key)
+    {
+        if (key.IsNone()) return {};
+        auto id = RC::to_utf8_string(std::wstring_view{key.ToString()});
+        // The package spelling can reach the stock FName pool first.
+        if (id == "Note_FarmHouse") id = "Note_Farmhouse";
+        return valid_id(id) ? id : std::string{};
+    }
+
+    std::optional<U::FName> known_name(std::string_view id)
+    {
+        if (!valid_id(id)) return {};
+        const auto name = RC::to_wstring(id);
+        const U::FName key(name.c_str(), U::FNAME_Find);
+        return wire_id(key) == id ? std::optional{key} : std::nullopt;
+    }
+
+    std::optional<int> number(std::string_view text)
+    {
+        int result{};
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return {};
+        return result;
+    }
+
+    std::optional<Row> parse(std::string_view text)
+    {
+        const auto name_end = text.find('|');
+        const auto step_end = name_end == text.npos ? text.npos : text.find('|', name_end + 1);
+        if (step_end == text.npos || !valid_id(text.substr(0, name_end))) return {};
+        const auto step = number(text.substr(name_end + 1, step_end - name_end - 1));
+        const auto final = number(text.substr(step_end + 1));
+        if (!step || !final || *final < 0) return {};
+        return Row{std::string{text.substr(0, name_end)}, *step, *final};
+    }
+
+    void append_rows(std::string& data, std::span<const Row> rows)
+    {
+        for (const auto& row : rows)
+            data.append(std::format("native-stock-quest-row\t{}\t{}\t{}\n", row.id, row.step, row.final));
+    }
+
+    bool current_save(U::UWorld* world, U::AActor* pawn, U::UObject* controller, U::UObject* save)
+    {
+        auto* instance = object(world, STR("OwningGameInstance"));
+        return exact(instance, instance_path) && exact(save, save_path) && live(pawn) && live(controller) &&
+            pawn->GetWorld() == world && object(controller, STR("Pawn")) == pawn &&
+            object(pawn, STR("Controller")) == controller && object(pawn, STR("Save")) == save &&
+            object(instance, STR("SaveSlot_Ref")) == save;
+    }
+
+    U::UObject* host_save(const census::Snapshot& host)
+    {
+        if (!live(host.world) || !live(host.driver) || host.server_connection || host.pawns.empty() ||
+            object(host.world, STR("NetDriver")) != host.driver || object(host.driver, STR("World")) != host.world ||
+            !field<U::FObjectProperty>(host.driver, STR("ServerConnection")) ||
+            object(host.driver, STR("ServerConnection"))) return nullptr;
+        const auto& local = host.pawns.front();
+        auto* role = field<U::FByteProperty>(local.actor, STR("Role"));
+        return local.guest_slot == 0 && local.controller == host.controller && role &&
+            role->GetPropertyValueInContainer(local.actor) == 3 &&
+            current_save(host.world, local.actor, host.controller, local.save) ? local.save : nullptr;
+    }
+
+    U::UObject* guest_save(U::UWorld* world, std::string_view visit, std::string_view map)
+    {
+        const auto seat = join::clock_seat(world, visit, map);
+        return seat && current_save(world, seat->pawn, seat->controller, seat->save) ? seat->save : nullptr;
+    }
+
+    std::optional<std::vector<Row>> collect(U::UObject* save, const QuestMap& quests, U::UDataTable* table,
+        bool resolve_tracked)
+    {
+        NameMap flags;
+        U::FIntProperty* flag_value{};
+        if (resolve_tracked)
+        {
+            auto* property = field<U::FMapProperty>(save, STR("Flags"));
+            flag_value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+            if (!flag_value || flag_value->GetSize() != sizeof(int) ||
+                !flags.bind(save, STR("Flags"), flag_value, flag_limit)) return {};
+        }
+        const auto* rows = quests.entries.data(save);
+        std::vector<Row> result;
+        for (int index = 0; index < rows->GetMaxIndex(); ++index)
+        {
+            if (!rows->IsValidIndex(index)) continue;
+            const auto* entry = rows->GetData(index, quests.entries.layout);
+            const auto key = quests.entries.key->GetPropertyValue(entry);
+            auto id = wire_id(key);
+            if (id.empty()) continue;
+            if (!table->FindRowUnchecked(key)) continue;
+            const auto* data = quests.row->ContainerPtrToValuePtr<void>(entry);
+            const auto final = quests.final->GetPropertyValueInContainer(data);
+            if (final < 0) return {};
+            auto step = quests.step->GetPropertyValueInContainer(data);
+            if (resolve_tracked && step > 0)
+            {
+                const auto flag = quests.track->GetPropertyValueInContainer(data);
+                if (!flag.IsNone())
+                    if (const auto* value = flags.find_value(flags.data(save), flag))
+                        step = flag_value->GetPropertyValue(value);
+            }
+            if (result.size() == journal::row_limit) return {};
+            result.push_back({std::move(id), step, final});
+        }
+        std::ranges::sort(result, {}, &Row::id);
+        return result;
+    }
+
+    struct PropertyDeleter
+    {
+        U::FProperty* property;
+        void operator()(void* value) const { property->DestroyAndFreeValue(value); }
+    };
+    using PropertyValue = std::unique_ptr<void, PropertyDeleter>;
+
+    journal::Projection apply(U::UWorld* world, std::string_view visit, std::string_view map,
+        std::span<const std::string_view> rows)
+    {
+        if (rows.size() > journal::row_limit || !silverfish::world_path::package(map))
+            return {"native_quest_journal_invalid_payload"};
+        auto* save = guest_save(world, visit, map);
+        QuestMap quests;
+        if (!save || !quests.bind(save) || !quests.bind_display()) return {"native_quest_journal_scope_unavailable"};
+        auto* table = stock_table(quests);
+        if (!table) return {"native_quest_journal_stock_catalog_unavailable"};
+
+        std::vector<RequestRow> requested;
+        requested.reserve(rows.size());
+        for (const auto text : rows)
+        {
+            auto value = parse(text);
+            const auto key = value ? known_name(value->id) : std::nullopt;
+            const auto* stock = key ? table->FindRowUnchecked(*key) : nullptr;
+            if (!value || !key || !stock || !quests.valid_details(stock) ||
+                std::ranges::any_of(requested, [key](const auto& row) { return row.key == *key; }))
+                return {"native_quest_journal_invalid_payload"};
+            requested.push_back({std::move(*value), *key, stock});
+        }
+        std::ranges::sort(requested, {}, [](const RequestRow& row) -> const auto& { return row.row.id; });
+
+        PropertyValue prepared{quests.entries.map->AllocateAndInitializeValue(), {quests.entries.map}};
+        if (!prepared) return {"native_quest_journal_staging_unavailable"};
+        auto* replacement = static_cast<U::FScriptMap*>(prepared.get());
+        auto* current = quests.entries.data(save);
+        // Preserve local rows outside the stock catalog. Rebuild the qualified
+        // stock rows as display data only, matching the existing guest Journal.
+        for (int index = 0; index < current->GetMaxIndex(); ++index)
+        {
+            if (!current->IsValidIndex(index)) continue;
+            const auto* existing = current->GetData(index, quests.entries.layout);
+            const auto key = quests.entries.key->GetPropertyValue(existing);
+            if (table->FindRowUnchecked(key) && !wire_id(key).empty()) continue;
+            if (replacement->Num() + requested.size() >= sparse_limit)
+                return {"native_quest_journal_staging_limit"};
+            auto* kept = quests.entries.add(replacement, key, quests.row);
+            if (!kept) return {"native_quest_journal_staging_unavailable"};
+            quests.row->CopyCompleteValue(kept, quests.row->ContainerPtrToValuePtr<void>(existing));
+        }
+        std::vector<Row> expected;
+        expected.reserve(requested.size());
+        for (const auto& entry : requested)
+        {
+            auto* display = quests.entries.add(replacement, entry.key, quests.row);
+            if (!display) return {"native_quest_journal_staging_unavailable"};
+            quests.write_display(display, entry.stock, entry.row.step, entry.row.final);
+            expected.push_back(entry.row);
+        }
+        ProjectionState next{world, save, std::string{visit}, std::string{map}, std::move(expected)};
+        if (guest_save(world, visit, map) != save) return {"native_quest_journal_scope_unavailable"};
+        if (!quests.entries.map->Identical(current, replacement))
+        {
+            PropertyValue previous{quests.entries.map->AllocateAndInitializeValue(), {quests.entries.map}};
+            if (!previous) return {"native_quest_journal_staging_unavailable"};
+            quests.entries.map->CopyCompleteValue(previous.get(), current);
+            try
+            {
+                quests.entries.map->CopyCompleteValue(current, replacement);
+                if (!quests.entries.map->Identical(current, replacement))
+                {
+                    quests.entries.map->CopyCompleteValue(current, previous.get());
+                    return {"native_quest_journal_readback_mismatch"};
+                }
+            }
+            catch (const std::exception&)
+            {
+                quests.entries.map->CopyCompleteValue(current, previous.get());
+                return {"native_quest_journal_readback_mismatch"};
+            }
+        }
+        last = std::move(next);
+        return {"applied", last.rows.size()};
+    }
+}
+
+std::string journal::canonical_rows(const census::Snapshot& host)
+{
+    if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables()) return {};
+    try
+    {
+        auto* save = host_save(host);
+        QuestMap quests;
+        if (!quests.bind(save)) return {};
+        auto* table = stock_table(quests);
+        const auto rows = table ? collect(save, quests, table, true) : std::nullopt;
+        if (!rows) return {};
+        auto result = std::format("native-stock-quest-journal\t{}\n", rows->size());
+        append_rows(result, *rows);
+        return result;
+    }
+    catch (const std::exception&) { return {}; }
+}
+
+journal::Projection journal::project(U::UWorld* world, std::string_view visit, std::string_view map,
+    std::span<const std::string_view> rows)
+{
+    if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables())
+        return {"native_quest_journal_scope_unavailable"};
+    try { return apply(world, visit, map, rows); }
+    catch (const std::exception&) { return {"native_quest_journal_unavailable"}; }
+}
+
+std::string journal::guest_rows(U::UWorld* world)
+{
+    if (!U::IsInGameThreadRaw() || !world || last.world.Get() != world) return {};
+    try
+    {
+        auto* save = guest_save(world, last.visit, last.map);
+        QuestMap quests;
+        if (!save || save != last.save.Get() || !quests.bind(save)) return {};
+        auto* table = stock_table(quests);
+        const auto rows = table ? collect(save, quests, table, false) : std::nullopt;
+        if (!rows || *rows != last.rows) return {};
+        auto result = std::format("native-stock-quest-journal-guest\t{}\t{}\n", last.visit, rows->size());
+        append_rows(result, *rows);
+        return result;
+    }
+    catch (const std::exception&) { return {}; }
+}
+
+void journal::clear(U::UWorld* world)
+{
+    if (U::IsInGameThreadRaw() && (!world || last.world.Get() == world)) last = {};
+}

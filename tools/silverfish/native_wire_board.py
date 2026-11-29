@@ -233,7 +233,8 @@ class WireBoardView:
         try:
             target = quest
             observatory_jammer = area == OBSERVATORY and quest in native_flood_jammer.OBSERVATORY_BOUNTIES
-            if projected and (observatory_jammer or quest not in catalog_specialists(area, board)):
+            resident = snapshot.get("native_resident_guest_status") or snapshot.get("native_resident_host_status")
+            if projected and (resident or observatory_jammer or quest not in catalog_specialists(area, board)):
                 target = native_board_contract.menu_target(visit, board, quest)
             result = await action(verb, operation, target)
             step = result.get("step")
@@ -249,7 +250,8 @@ class WireBoardView:
             self.control.event("native_wire_board_interaction_rejected", sequence=sequence, operation_id=operation,
                                kind=kind, reason=str(error), board=board, quest=quest)
         try:
-            return await self.bridge.command("native-wire-board-stock-result", str(sequence), area, pawn, quest, state, timeout=2)
+            reply = await self.bridge.command(native_board_contract.MENU_RESULT, str(sequence), area, pawn, quest, state, timeout=2)
+            return snapshot if reply.get(native_board_contract.MENU_REPLY) else reply
         except (OSError, RuntimeError, ValueError) as error:
             self.control.event("native_wire_board_render_rejected", operation_id=operation, reason=str(error))
         return snapshot
