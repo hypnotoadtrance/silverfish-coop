@@ -2,8 +2,9 @@
 
 import asyncio
 import math
+import time
 
-from tools.silverfish import native_prop_carry, runtime
+from tools.silverfish import native_prop_carry, party, runtime
 from tools.silverfish.travel import CROSSROADS
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
@@ -14,6 +15,9 @@ ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
 FULL_ACTOR = f"Prop_TypeWriter_C {ACTOR}"
 ATTEMPTS = 3
 RELEASE_REQUEST = "b-stock-guest-prop-release-request"
+HOLD_REQUEST = "b-stock-guest-prop-hold-request"
+HOLD_WINDOW_NS = 3_000_000_000
+HOLD_PAIR_GAP_NS = 150_000_000
 
 
 def _matches(identity, row):
@@ -102,7 +106,7 @@ async def await_stock_guest_prop_approach(client, position, *, identity=None, to
 async def _body(fixture, pawn):
     report = await _fixture(fixture, 96, pawn)
     row = report.split("\t")
-    assert (len(row) == 17 and row[:2] == ["stock-guest-prop-sample", ACTOR] and row[13] in {"guest", "other", "-"}
+    assert (len(row) in (17, 23) and row[:2] == ["stock-guest-prop-sample", ACTOR] and row[13] in {"guest", "other", "-"}
             and all(row[i] in {"0", "1"} for i in (11, 12, 14, 15)) and row[16] in {"0", "1", "2", "3"}), report
     if row[16] == "0":
         # A placed body can remain a local map actor until the stock channel opens.
@@ -112,6 +116,7 @@ async def _body(fixture, pawn):
         "actor": row[1], "position": values[:3], "rotation": values[3:6], "velocity": values[6:9],
         "held": row[11] == "1", "guest_grip": row[12] == "1", "holder": row[13],
         "replicated": row[14] == "1", "movement": row[15] == "1", "role": int(row[16]),
+        "handle_target": _numbers(row[17:]) if len(row) == 23 else None,
     }
 
 
@@ -163,12 +168,62 @@ def _stock_target(client, serial=None, moved_from=None):
     return None
 
 
+async def _hold_samples(fixture, pawn, start_ns, lease_state):
+    # Both isolated game processes use the same Windows monotonic clock.
+    await asyncio.sleep(max(0, (start_ns - time.monotonic_ns()) / 1e9))
+    deadline = start_ns + HOLD_WINDOW_NS
+    samples, previous = [], None
+    try:
+        async with asyncio.timeout(max(0, (deadline - time.monotonic_ns()) / 1e9)):
+            while len(samples) < 32:
+                began = time.monotonic_ns()
+                pose = await _body(fixture, pawn)
+                ended = time.monotonic_ns()
+                wire = lease_state()
+                matches = (wire is not None and _held(pose) and math.hypot(*pose["velocity"]) < 12
+                           and (pose["role"] == 1 if pawn == "local" else
+                                pose["role"] == 3 and pose["replicated"] and pose["movement"]))
+                settled = matches and previous is not None and _body_converged(previous, pose, distance=4)
+                samples.append({"began_ns": began, "ended_ns": ended, "pose": pose, "wire": wire,
+                                "settled": settled})
+                previous = pose if matches else None
+                await asyncio.sleep(.10)
+    except TimeoutError:
+        pass
+    return samples
+
+
+def _paired_hold_samples(host_samples, guest_samples):
+    def timed(samples):
+        return [(index, (row["began_ns"] + row["ended_ns"]) // 2, row["pose"])
+                for index, row in enumerate(samples) if row["settled"]
+                and row["ended_ns"] - row["began_ns"] <= HOLD_PAIR_GAP_NS]
+
+    local = timed(guest_samples)
+    pairs, after = [], -1
+    for host, host_ns, host_pose in timed(host_samples):
+        candidates = [(guest, guest_ns, guest_pose) for guest, guest_ns, guest_pose in local if guest > after]
+        if not candidates:
+            break
+        guest, guest_ns, guest_pose = min(candidates, key=lambda row: abs(host_ns - row[1]))
+        if abs(host_ns - guest_ns) > HOLD_PAIR_GAP_NS:
+            continue
+        host_target, guest_target = host_pose["handle_target"], guest_pose["handle_target"]
+        pairs.append({"host": host, "guest": guest, "host_ns": host_ns, "guest_ns": guest_ns,
+                      "body_gap_cm": math.dist(host_pose["position"], guest_pose["position"]),
+                      "target_gap_cm": (math.dist(host_target[:3], guest_target[:3])
+                                        if host_target and guest_target else None)})
+        after = guest
+    return pairs
+
+
 async def prove_guest_stock_prop(shared, fixture, client, identity):
     assert identity["map"] == CROSSROADS
     before = fingerprint(client.bridge.process.profile)
     origin = await _observe(fixture, "local", _free, "guest baseline")
     _write(shared, "a-stock-guest-prop-initial", identity, pose=origin)
     failure = None
+    lease = serial = None
     try:
         for attempt in range(ATTEMPTS):
             staged = await _read(shared, f"b-stock-guest-prop-stage-{attempt}", identity)
@@ -187,16 +242,33 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
         grip = _stock_target(client, serial)
         assert grip is not None, "The stock typewriter grip changed before the guest reported its settled body"
         _write(shared, "a-stock-guest-prop-held", identity, pose=held, grip=grip)
+        request = await _read_host_grip(shared, HOLD_REQUEST, identity)
+        lease = request["lease"]
+        assert request["serial"] == serial and party.REQUEST_ID.fullmatch(lease), request
+
+        def guest_lease():
+            carry = client.prop_carry
+            target = _stock_target(client, serial)
+            if (client.stock_interaction_scope() != (identity["session"], identity["visit"], CROSSROADS, identity["pawn"])
+                    or (carry.lease, carry.grab) != (lease, serial) or target is None):
+                return None
+            return {"target": target["pose"], "send_attempt_sequence": carry.sample, "last_sent_target": carry.last_pose}
+
+        samples = await _hold_samples(fixture, "local", request["start_ns"], guest_lease)
+        _write(shared, "a-stock-guest-prop-hold-samples", identity, lease=lease, serial=serial,
+               start_ns=request["start_ns"], samples=samples)
         host_hold = await _read_host_grip(shared, "b-stock-guest-prop-held", identity)
-        assert host_hold["serial"] == serial, host_hold
+        assert (host_hold["lease"], host_hold["serial"]) == (lease, serial), host_hold
         before_turn = await _observe_stable(fixture, "local",
                                             lambda pose: _held(pose) and pose["role"] == 1
                                             and _stock_target(client, serial)
                                             and _body_converged(pose, host_hold["pose"], distance=20),
                                             f"the same guest stock grip near host hold {host_hold['pose']['position']}")
 
+        target_before_turn = _stock_target(client, serial)
+        assert target_before_turn is not None, "The verified typewriter grip changed before camera motion"
         assert await _fixture(fixture, 99) == f"stock-guest-prop-turned\t{ACTOR}"
-        turned_target = await wait_for(lambda: _stock_target(client, grip["grab"], grip["pose"][:3]),
+        turned_target = await wait_for(lambda: _stock_target(client, serial, target_before_turn["pose"][:3]),
                                        "the same stock typewriter grip after camera motion", timeout=7)
         turned = await _observe_stable(fixture, "local",
                                        lambda pose: _held(pose) and pose["role"] == 1
@@ -210,6 +282,7 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
     finally:
         try:
             released = await _fixture(fixture, 100)
+            _write(shared, "a-stock-guest-prop-release", identity, lease=lease, serial=serial, reply=released)
             if failure is None:
                 assert released == "stock-guest-prop-released\tstock-drop", released
             elif released not in ("stock-guest-prop-released\tstock-drop", "stock-guest-prop-released\tno-grip",
@@ -249,7 +322,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
 
     origin = await _observe(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3, "host baseline")
     await _read(shared, "a-stock-guest-prop-initial", identity)
-    failure = None
+    failure = grab = None
     try:
         for attempt in range(ATTEMPTS):
             position = await stage_stock_guest_prop(fixture, pawn)
@@ -265,11 +338,34 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         assert _held(local["pose"]) and math.hypot(*local["pose"]["velocity"]) < 12, local
         grab = await wait_for(lambda: edge("grab", exact_serial=serial),
                               "the host to accept this guest's typewriter grab", timeout=7)
-        held = await _observe_stable(fixture, pawn,
-                                     lambda pose: _held(pose) and pose["replicated"] and pose["movement"]
-                                     and pose["role"] == 3 and _body_converged(pose, local["pose"]),
-                                     f"stable host stock grip near guest settled body {local['pose']['position']}")
-        _write(shared, "b-stock-guest-prop-held", identity, pose=held, lease=grab["lease"], serial=serial)
+        lease = grab["lease"]
+        assert party.REQUEST_ID.fullmatch(lease), grab
+        start_ns = time.monotonic_ns() + 350_000_000
+        _write(shared, HOLD_REQUEST, identity, lease=lease, serial=serial, start_ns=start_ns)
+
+        def host_lease():
+            carry = fixture.worker.prop_carry
+            holder = carry.holders.get(identity["character"])
+            if (carry.epoch != identity["visit"] or holder is None or holder.get("closing")
+                    or (holder["lease"], holder["sequence"], holder["pawn"], holder["actor"])
+                    != (lease, serial, pawn, FULL_ACTOR)):
+                return None
+            return {"received_sequence": holder["sample"], "worker_pose": carry.poses.get(lease)}
+
+        samples = await _hold_samples(fixture, pawn, start_ns, host_lease)
+        _write(shared, "b-stock-guest-prop-hold-samples", identity, lease=lease, serial=serial,
+               start_ns=start_ns, samples=samples)
+        guest_samples = await _read(shared, "a-stock-guest-prop-hold-samples", identity)
+        assert (guest_samples["lease"], guest_samples["serial"], guest_samples["start_ns"]) == (
+            lease, serial, start_ns), guest_samples
+        pairs = _paired_hold_samples(samples, guest_samples["samples"])
+        _write(shared, "b-stock-guest-prop-hold-pairs", identity, lease=lease, serial=serial, pairs=pairs)
+        latest = pairs[-1] if pairs else None
+        assert latest and min(latest["host_ns"], latest["guest_ns"]) >= start_ns + HOLD_WINDOW_NS - 650_000_000, (
+            "No contemporaneous settled typewriter readback at the end of the held pose")
+        assert latest["body_gap_cm"] <= 65., ("The contemporaneous stock typewriter bodies diverged", latest)
+        held = samples[latest["host"]]["pose"]
+        _write(shared, "b-stock-guest-prop-held", identity, pose=held, lease=lease, serial=serial, paired=latest)
 
         local = await _read(shared, "a-stock-guest-prop-turned", identity)
         assert local["grip"]["grab"] == serial, local
@@ -281,6 +377,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         _write(shared, "b-stock-guest-prop-turned", identity, pose=turned)
         release = await wait_for(lambda: edge("drop", after=serial, lease=grab["lease"]),
                                  "the host to accept this guest's typewriter release", timeout=9)
+        _write(shared, "b-stock-guest-prop-release", identity, receipt=release)
         assert release.get("release_pose_applied") is True, release
         local_drop = await _read(shared, "a-stock-guest-prop-dropped", identity)
         dropped = await _observe_stable(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3
@@ -297,6 +394,9 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
     finally:
         try:
             restored = await _restore_after_release(fixture, pawn)
+            if failure is not None and grab is not None:
+                released = edge("drop", after=grab["sequence"], lease=grab["lease"])
+                _write(shared, "b-stock-guest-prop-release", identity, receipt=released, restored=restored)
             if failure is None:
                 assert restored == "stock-guest-prop-stage-restored\trestored", restored
             elif restored not in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"):

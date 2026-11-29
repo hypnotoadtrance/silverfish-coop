@@ -157,11 +157,30 @@ namespace
             if (!angles || !velocity || !replicates || !movement || !net_role)
                 return "stock_guest_prop_fixture_pose_unavailable";
             const auto holder_name = holder == pawn ? "guest" : holder ? "other" : "-";
-            return std::format("stock-guest-prop-sample\t{}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}"
+            auto sample = std::format("stock-guest-prop-sample\t{}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}"
                 "\t{:.6f}\t{:.6f}\t{:.6f}\t{}\t{}\t{}\t{}\t{}\t{}",
                 label, (*center)[0], (*center)[1], (*center)[2], (*angles)[0], (*angles)[1], (*angles)[2],
                 (*velocity)[0], (*velocity)[1], (*velocity)[2], *held ? 1 : 0, exact_grip ? 1 : 0, holder_name,
                 *replicates ? 1 : 0, *movement ? 1 : 0, static_cast<int>(net_role->GetPropertyValueInContainer(actor)));
+            if (exact_grip)
+            {
+                std::array<double, 6> target{};
+                melee_calls::Call read{handle, STR("/Script/Engine.PhysicsHandleComponent:GetTargetLocationAndRotation"),
+                    2, sizeof(target)};
+                auto* location = read.structure(STR("TargetLocation"), 0, sizeof(FixtureVector),
+                    STR("/Script/CoreUObject.Vector"));
+                auto* rotation = read.structure(STR("TargetRotation"), sizeof(FixtureVector), sizeof(FixtureVector),
+                    STR("/Script/CoreUObject.Rotator"));
+                if (location && rotation && location->HasAnyPropertyFlags(U::CPF_OutParm) &&
+                    rotation->HasAnyPropertyFlags(U::CPF_OutParm))
+                {
+                    read.invoke(handle);
+                    std::memcpy(target.data(), read.data.data(), sizeof(target));
+                    if (std::ranges::all_of(target, [](double axis) { return std::isfinite(axis); }))
+                        for (const double axis : target) sample.append(std::format("\t{:.6f}", axis));
+                }
+            }
+            return sample;
         }
 
         if (host)
