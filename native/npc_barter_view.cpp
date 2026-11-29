@@ -293,7 +293,7 @@ namespace
         return StockFrame{frame};
     }
 
-    U::UClass* resolve_item(std::string_view class_path)
+    U::UClass* resolve_item(std::string_view class_path, bool allow_base = false)
     {
         if (!silverfish::content_paths::item_class(class_path, 512)) return nullptr;
         const auto path = RC::to_wstring(class_path);
@@ -310,7 +310,8 @@ namespace
             type = find<U::UClass>(path.c_str());
         }
         auto* base = find<U::UClass>(item_base);
-        return live(type) && base && type != base && type->IsChildOf(base) && type->GetPathName() == path ? type : nullptr;
+        return live(type) && base && (allow_base || type != base) && type->IsChildOf(base) &&
+            type->GetPathName() == path ? type : nullptr;
     }
 
     struct ItemLayout
@@ -480,26 +481,30 @@ namespace
         {
             auto staged = allocate(property);
             if (!staged || stock.size() > max_preferences) return Value{nullptr, {property}};
+            if (stock.empty()) return staged;
+            auto lookup_key = allocate(key);
+            if (!lookup_key) return Value{nullptr, {property}};
             auto* map = static_cast<U::FScriptMap*>(staged.get());
+            const auto hash = [&](const void* data) { return key->GetValueTypeHash(data); };
+            const auto equal = [&](const void* left, const void* right) { return key->Identical(left, right); };
             std::set<U::UClass*> seen;
             for (const auto& preference : stock)
             {
-                auto* type = resolve_item(preference.item_class);
+                auto* type = resolve_item(preference.item_class, true);
                 if (!type || !std::isfinite(preference.weight) || preference.weight <= 0 ||
                     preference.weight > 100 || !seen.insert(type).second) return Value{nullptr, {property}};
-                U::UObject* key_value = type;
-                const auto* entry = map->FindOrAdd(&key_value, layout,
-                    [&](const void* data) { return key->GetValueTypeHash(data); },
-                    [&](const void* left, const void* right) { return key->Identical(left, right); },
+                key->SetObjectPropertyValue(lookup_key.get(), type);
+                const auto* weight = map->FindOrAdd(lookup_key.get(), layout, hash, equal,
                     [&](void* key_buffer, void* value_buffer) {
                         key->InitializeValue(key_buffer);
-                        key->SetObjectPropertyValue(key_buffer, type);
+                        key->CopyCompleteValue(key_buffer, lookup_key.get());
                         value->InitializeValue(value_buffer);
                         value->SetPropertyValue(value_buffer, preference.weight);
                     });
-                if (!entry || key->GetObjectPropertyValue(entry) != type ||
-                    value->GetPropertyValueInContainer(entry) != preference.weight) return Value{nullptr, {property}};
+                if (!weight || value->GetPropertyValue(weight) != preference.weight ||
+                    map->FindValue(lookup_key.get(), layout, hash, equal) != weight) return Value{nullptr, {property}};
             }
+            if (static_cast<std::size_t>(map->Num()) != stock.size()) return Value{nullptr, {property}};
             return staged;
         }
     };
