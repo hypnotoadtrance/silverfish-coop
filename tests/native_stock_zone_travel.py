@@ -626,7 +626,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        assert tag == "stock-crossroads-frame-sample" and len(values) == (14 if walk else 13), interval_frame
+        assert tag == "stock-crossroads-frame-sample" and len(values) == (15 if walk else 13), interval_frame
         (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
          crate_roll, crate_receipt) = map(int, values[:13])
         assert intervals > 0 and 0 < p50 <= p99 <= longest, interval_frame
@@ -642,7 +642,8 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         }
         if walk:
             result["max_walk_cm"] = distance = float(values[13])
-            moved = 50 <= distance <= 450 if guest else distance == 0
+            result["walk_input_ticks"] = input_ticks = int(values[14])
+            moved = 50 <= distance <= 450 and input_ticks >= 10 if guest else distance == input_ticks == 0
             assert moved, interval_frame
         result["verified"] = True
     except (AssertionError, RuntimeError, ValueError, TimeoutError, OSError) as error:

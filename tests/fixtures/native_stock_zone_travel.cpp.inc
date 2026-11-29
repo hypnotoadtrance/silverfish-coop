@@ -1623,28 +1623,17 @@ namespace
         Lease lease;
         Clock::time_point start, expires;
         bool walk{};
-        U::FStructProperty* movement_input{};
+        U::UFunction* add_movement{};
+        U::FBoolProperty* force{};
         FixtureVector origin{};
         double max_walk_cm{};
+        unsigned walk_input_ticks{};
     };
     std::optional<CrossroadsFrameSample> crossroads_frame_sample;
 
-    void stop_crossroads_walk(CrossroadsFrameSample& sample)
-    {
-        if (auto* property = std::exchange(sample.movement_input, nullptr))
-        {
-            auto* pawn = sample.seat.pawn.Get();
-            if (live(pawn) && field<U::FStructProperty>(pawn, STR("MovementInput")) == property)
-            {
-                constexpr std::array<double, 2> neutral{};
-                std::memcpy(property->ContainerPtrToValuePtr<void>(pawn), neutral.data(), sizeof(neutral));
-            }
-        }
-    }
-
     void drive_crossroads_walk(CrossroadsFrameSample& sample, Clock::time_point now)
     {
-        if (!sample.movement_input || now < sample.start) return;
+        if (!sample.add_movement || now < sample.start) return;
         auto* pawn = U::Cast<U::AActor>(sample.seat.pawn.Get());
         auto* controller = sample.seat.controller.Get();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - sample.start).count();
@@ -1652,7 +1641,7 @@ namespace
             object_field(controller, STR("Pawn")) != pawn || !bool_field(pawn, STR("MoveInputs_Enabled"), true) ||
             !bool_field(pawn, STR("Dead"), false) || elapsed >= 6000)
         {
-            stop_crossroads_walk(sample);
+            sample.add_movement = nullptr;
             return;
         }
         const auto position = pawn->K2_GetActorLocation();
@@ -1660,13 +1649,16 @@ namespace
         if (!std::isfinite(distance) || !std::isfinite(position.Z()) ||
             distance > 450. || std::abs(position.Z() - sample.origin[2]) > 75.)
         {
-            stop_crossroads_walk(sample);
+            sample.add_movement = nullptr;
             return;
         }
         sample.max_walk_cm = std::max(sample.max_walk_cm, distance);
-        constexpr std::array<std::array<double, 2>, 4> steps{{{0., .6}, {0., -.6}, {.6, 0.}, {-.6, 0.}}};
+        constexpr std::array<FixtureVector, 4> steps{{{0., 1., 0.}, {0., -1., 0.}, {1., 0., 0.}, {-1., 0., 0.}}};
         const auto& direction = steps[(elapsed / 500) % steps.size()];
-        std::memcpy(sample.movement_input->ContainerPtrToValuePtr<void>(pawn), direction.data(), sizeof(direction));
+        struct { FixtureVector world_direction; float scale; std::uint8_t force; } args{direction, .6f, 0};
+        sample.force->SetPropertyValueInContainer(&args, false);
+        pawn->ProcessEvent(sample.add_movement, &args);
+        ++sample.walk_input_ticks;
     }
 
     std::string start_crossroads_frame_fixture(const Seat& seat, const Lease& lease, const ZoneFixtureRequest& request)
@@ -1681,19 +1673,25 @@ namespace
         if (walk && lease.role == Role::client)
         {
             auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
-            auto* property = field<U::FStructProperty>(pawn, STR("MovementInput"));
-            std::array<double, 2> current{};
-            if (!property || property->GetSize() != sizeof(current) ||
-                property->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector2D")) ||
+            auto* call = find<U::UFunction>(STR("/Script/Engine.Pawn:AddMovementInput"));
+            auto* direction = field<U::FStructProperty>(call, STR("WorldDirection"));
+            auto* scale = field<U::FFloatProperty>(call, STR("ScaleValue"));
+            auto* force = field<U::FBoolProperty>(call, STR("bForce"));
+            if (!direction || !scale || !force || call->GetNumParms() != 3 || call->GetReturnProperty() ||
+                call->GetParmsSize() < 29 || call->GetParmsSize() > 32 ||
+                call->GetOuterPrivate() != find<U::UClass>(STR("/Script/Engine.Pawn")) ||
+                !call->HasAnyFunctionFlags(U::FUNC_Native) || call->HasAnyFunctionFlags(U::FUNC_Net) ||
+                direction->GetOffset_Internal() != 0 || direction->GetSize() != sizeof(FixtureVector) ||
+                direction->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+                scale->GetOffset_Internal() != 24 || force->GetOffset_Internal() != 28 ||
                 !bool_field(pawn, STR("MoveInputs_Enabled"), true) || !bool_field(pawn, STR("Dead"), false))
                 return "stock_crossroads_walk_input_unavailable";
-            std::memcpy(current.data(), property->ContainerPtrToValuePtr<void>(pawn), sizeof(current));
-            if (current != std::array<double, 2>{}) return "stock_crossroads_walk_input_busy";
             const auto position = pawn->K2_GetActorLocation();
             sample.origin = {position.X(), position.Y(), position.Z()};
             if (!std::ranges::all_of(sample.origin, [](double v) { return std::isfinite(v); }))
                 return "stock_crossroads_walk_invalid_origin";
-            sample.movement_input = property;
+            sample.add_movement = call;
+            sample.force = force;
         }
         if (!silverfish::local_bridge::start_isolated_tick_sample())
             return "stock_crossroads_frame_sample_unavailable";
@@ -1705,8 +1703,7 @@ namespace
     {
         if (!crossroads_frame_sample || request.token != crossroads_frame_sample->lease.token)
             return "stock_crossroads_frame_sample_not_owned";
-        auto sample = std::exchange(crossroads_frame_sample, std::nullopt);
-        stop_crossroads_walk(*sample);
+        const auto sample = std::exchange(crossroads_frame_sample, std::nullopt);
         if (!sample->seat.current(sample->lease))
         {
             silverfish::local_bridge::finish_isolated_tick_sample();
@@ -1714,7 +1711,7 @@ namespace
         }
         auto row = finish_frame_sample("stock-crossroads-frame-sample");
         if (sample->walk && row.starts_with("stock-crossroads-frame-sample\t"))
-            row += std::format("\t{:.3f}", sample->max_walk_cm);
+            row += std::format("\t{:.3f}\t{}", sample->max_walk_cm, sample->walk_input_ticks);
         return row;
     }
 
@@ -1813,7 +1810,6 @@ namespace
             const auto now = Clock::now();
             if (now >= crossroads_frame_sample->expires)
             {
-                stop_crossroads_walk(*crossroads_frame_sample);
                 crossroads_frame_sample.reset();
                 silverfish::local_bridge::finish_isolated_tick_sample();
             }
