@@ -171,6 +171,74 @@ async def quick_slot_canonical(engine, host, character, pawn, guid, area):
     return sha256(row[5]).hexdigest()
 
 
+async def observe_stock_ladder(fixture, actor, state):
+    expected = f"stock-ladder-{state}".encode("ascii")
+    async with asyncio.timeout(8):
+        while (latest := await fixture.action(127, actor)) != expected:
+            assert latest in {b"stock-ladder-released", b"stock-ladder-pending", b"stock-ladder-mounted",
+                              b"zone_fixture_pause_lease_unavailable"}, latest
+            await asyncio.sleep(.08)
+
+
+async def prove_guest_stock_ladder(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    match = lambda row: quick_slot_match(identity, row)
+    for lane in range(4):
+        stage = await message(shared / f"b-stock-ladder-stage-{lane}.json", match, timeout=10)
+        actor = stage["actor"]
+        async with asyncio.timeout(4):
+            while (pressed := await fixture.action(126, actor)) == b"zone_fixture_pause_lease_unavailable":
+                await asyncio.sleep(.1)
+        if pressed not in (b"door_fixture_guest_not_at_knob", b"door_fixture_stock_focus_missed_exact_knob"):
+            assert pressed == b"stock-ladder-interact", pressed
+        runtime.write_json(shared / f"a-stock-ladder-press-{lane}.json", {
+            **identity, "pressed": pressed == b"stock-ladder-interact", "stock_result": pressed.decode("ascii"),
+        })
+        if pressed == b"stock-ladder-interact":
+            break
+    else:
+        raise AssertionError("Could not aim stock Interact at a reachable Crossroads ladder")
+    await observe_stock_ladder(fixture, actor, "mounted")
+    await message(shared / "b-stock-ladder-guest-mounted.json", match, timeout=10)
+    assert await fixture.action(128, actor) == b"stock-ladder-dismounted"
+    await observe_stock_ladder(fixture, actor, "released")
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-ladder-proof.json", {**identity, "verified": True, "actor": actor,
+                      "stock_interact": True, "stock_dismount": True, "guest_files_unchanged": True})
+
+
+async def prove_host_stock_ladder(shared, fixture, engine, identity, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    match = lambda row: quick_slot_match(identity, row)
+    staged = False
+    try:
+        for lane in range(4):
+            stage = (await fixture.action(125, pawn)).decode("utf-8")
+            tag, actor, *position = stage.split("\t")
+            assert tag == "stock-ladder-staged" and len(position) == 3, stage
+            staged = True
+            runtime.write_json(shared / f"b-stock-ladder-stage-{lane}.json", {
+                **identity, "actor": actor, "position": list(map(float, position)),
+            })
+            response = await message(shared / f"a-stock-ladder-press-{lane}.json", match, timeout=10)
+            if response["pressed"] is True:
+                break
+        else:
+            raise AssertionError("The guest could not aim the stock Crossroads ladder")
+        await observe_stock_ladder(fixture, actor, "mounted")
+        runtime.write_json(shared / "b-stock-ladder-guest-mounted.json", {**identity, "actor": actor})
+        guest = await message(shared / "a-stock-ladder-proof.json", match, timeout=14)
+        assert guest["verified"] and guest["actor"] == actor, guest
+        await observe_stock_ladder(fixture, actor, "released")
+        assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+        runtime.write_json(shared / "b-stock-ladder-proof.json", {**guest, "checkpoint_unchanged": True})
+    finally:
+        if staged:
+            restored = await fixture.action(129, pawn)
+            assert restored == b"stock-ladder-restored", restored
+
+
 async def observe_guest_sidearm(fixture, client, identity, guid, *, after=0):
     def observed():
         report = client.last_game.get("native_guest_equipment_selection", {})
@@ -1883,6 +1951,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", prove_guest_stock_prop(shared, fixture, client, identity),
                                name="guest-prop")
+            await run_optional(shared, identity, "a", prove_guest_stock_ladder(shared, fixture, client, identity),
+                               name="ladder", timeout=55)
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):
@@ -2247,6 +2317,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
             await run_optional(shared, guest, "b", prove_host_stock_guest_prop(shared, fixture, engine, guest, pawn, checkpoint),
                                name="guest-prop")
+            await run_optional(shared, guest, "b", prove_host_stock_ladder(shared, fixture, engine, guest, pawn, checkpoint),
+                               name="ladder", timeout=55)
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):
