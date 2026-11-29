@@ -41,7 +41,7 @@ from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
 from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_inventory_layout
-from . import native_resident_combat, native_resident_consumable
+from . import native_resident_combat, native_resident_consumable, native_resident_party
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -358,6 +358,7 @@ class Host:
         self.wire_board_enabled = wire_board_enabled
         self.stock_quest_journal = native_stock_quest_journal.HostView()
         self.resident_quest_rewards = native_rewards.ResidentRewards()
+        self.resident_party = native_resident_party.HostRecovery()
         self.resident_barter = native_resident_barter.HostBarter()
         self.dialogue_sessions = native_dialogue.DialogueSessions(
             mosby=mosby_dialogue_enabled, shopkeep=shopkeep_dialogue_enabled, mama=mama_dialogue_enabled,
@@ -2281,6 +2282,8 @@ class Host:
             return {"ok": True, "gameplay": {}, "zone_epoch": source[0], "viewer_role": role,
                     "zone": source[1], "travel_in_progress": True}
         gameplay = self.public_gameplay()
+        if self.resident_native_host and (recovery := self.resident_party.frame(self)) is not None:
+            gameplay[native_resident_party.FRAME] = recovery
         gameplay[native_loot.ROLL_REVISION] = self.crate_publication.observe(
             gameplay.get(native_loot.STATE_KEY, {}), (self.last_game.get("map"), self.zone_epoch))
         if self.native_guest and self.prop_carry_bridge is not None:
@@ -2513,6 +2516,13 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
+        if self.resident_native_host and action == native_resident_party.REVIVE:
+            if set(request) != {"action", "operation_id", "target"}:
+                return {"ok": False, "error": "native_resident_party_invalid_request"}
+            try:
+                return {"ok": True, **self.resident_party.revive(self, character, request["operation_id"], request["target"])}
+            except party.RuleError as error:
+                return {"ok": False, "error": str(error)}
         if self.resident_native_host and action not in (
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_guest_consumable.COOKED_MEAL,
@@ -4829,6 +4839,10 @@ class Host:
                 self.remember_resident_guest_states()
                 if self.guest_inventory_snapshots.transfers:
                     self.guest_inventory_snapshots.expire()
+                if self.last_game.get(native_resident_party.VISIT_ROW) or self.resident_party.visit:
+                    self.resident_party.capture(self, bridge, bridge.resident_party_fatals())
+                    self.resident_party.host_presses(self, bridge, bridge.resident_party_presses())
+                    await self.resident_party.project(self, bridge)
                 await self.resident_quest_rewards.settle(self, bridge)
             if not self.stopping:
                 await self.service_native_rest_requests(bridge)
@@ -5891,6 +5905,7 @@ class Client:
         self.last_game = {}
         self.gameplay = {}
         self.gameplay_snapshots = gameplay_snapshot.ClientSnapshots()
+        self.resident_party = native_resident_party.GuestRecovery()
         self.zone_epoch = None
         self.viewer_role = "guest"
         self.expected_zone = None
@@ -7311,6 +7326,9 @@ class Client:
         now = time.monotonic()
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         if resident:
+            if self.last_game.get(native_resident_party.GUEST_ROW):
+                await self.resident_party.project(self)
+                await self.resident_party.presses(self, self.bridge.resident_party_presses())
             visit = self.stock_interaction_scope()
             if now >= self.next_resident_door_projection:
                 await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)

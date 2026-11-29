@@ -1,0 +1,45 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace RC::Unreal { class UObject; class UWorld; }
+
+namespace silverfish::native_death
+{
+    struct ResidentHost
+    {
+        RC::Unreal::UWorld* world{};
+        RC::Unreal::UObject *driver{}, *controller{}, *pawn{}, *canonical{};
+        std::string_view save_scope;
+    };
+
+    struct ResidentGuest
+    {
+        RC::Unreal::UObject *connection{}, *controller{}, *pawn{}, *detached{};
+        std::string_view character;
+    };
+
+    struct ResidentHit
+    {
+        std::uint64_t visit{}, sequence{};
+        std::string_view save_scope, pawn, character;
+    };
+
+    // The game-thread caller supplies the current stock host and exact admitted detached guests.
+    // Renew only while the native down, revive, and recovery routes are available.
+    std::optional<std::uint64_t> observe_resident_host(const ResidentHost&, std::span<const ResidentGuest>);
+    void retire_resident_host();
+
+    // Hit names are borrowed until the next scope change. Mark delivery only after the FIFO accepts the row.
+    std::optional<ResidentHit> pending_resident_hit(RC::Unreal::UWorld*);
+    bool publish_resident_hit(RC::Unreal::UWorld*, std::uint64_t visit, std::uint64_t sequence);
+    bool resident_hit_matches(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::uint64_t visit, std::uint64_t sequence);
+
+    // Call after verified standing projection on this save, with the original fatal sequence.
+    bool rearm_resident(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        std::uint64_t visit, std::uint64_t sequence);
+}

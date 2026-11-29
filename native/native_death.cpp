@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <DynamicOutput/DynamicOutput.hpp>
+#include <Helpers/String.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Mod/CppUserModBase.hpp>
 #include <Unreal/AActor.hpp>
@@ -29,10 +30,13 @@
 
 #include "black_stone.hpp"
 #include "local_bridge.hpp"
+#include "native_death.hpp"
+#include "resident_party_view.hpp"
 #include "guest_item.hpp"
 #include "guest_armor.hpp"
 #include "guest_melee.hpp"
 #include "host_landmine.hpp"
+#include "host_resume.hpp"
 #include "host_dig.hpp"
 #include "host_weather.hpp"
 #include "host_invitation_clipboard.hpp"
@@ -98,6 +102,7 @@ namespace
 {
     namespace Unreal = RC::Unreal;
     namespace Hook = Unreal::Hook;
+    namespace resident_death = silverfish::native_death;
     using Lua = RC::LuaMadeSimple::Lua;
     using Clock = std::chrono::steady_clock;
     using Iteration = Hook::TCallbackIterationData<void>;
@@ -129,6 +134,7 @@ namespace
     constexpr std::uint8_t falling_mode = 3; // EMovementMode::MOVE_Falling in UE 5.4.
     constexpr double stock_fall_duration = 0.5;
     constexpr std::size_t max_guests = 4;
+    constexpr auto resident_serial_limit = (std::uint64_t{1} << 53) - 1;
 
     // An even generation has no Lua bridge. Refreshing the generation invalidates
     // game-thread authorization without touching Lua from another thread.
@@ -275,10 +281,39 @@ namespace
         std::int64_t token{};
     };
 
+    enum class FatalDelivery { standing, pending, published };
+
+    struct ResidentMember
+    {
+        ScopedPawn pawn;
+        SaveOwnership ownership;
+        ControllerBinding controller;
+        Unreal::FObjectProperty* player_controller{};
+        Unreal::FBoolProperty *destroying{}, *dead{};
+        Unreal::FDoubleProperty* health{};
+        std::string name, character;
+        std::uint64_t sequence{};
+        FatalDelivery delivery{FatalDelivery::standing};
+    };
+
+    struct ResidentDeathScope
+    {
+        Unreal::FWeakObjectPtr world;
+        Unreal::UFunction* die{};
+        ListenerBinding listener;
+        ResidentMember host;
+        std::array<ResidentMember, max_guests> guests;
+        std::string save_scope;
+        std::uint64_t visit{};
+        Clock::time_point expires{};
+    };
+
     thread_local Probe probe;
     thread_local DeathScope death_scope;
     thread_local std::int64_t next_scope_token{};
     thread_local std::array<DeathHit, 3 * (max_guests + 1)> death_hits;
+    thread_local ResidentDeathScope resident_death_scope;
+    thread_local std::uint64_t next_resident_visit{}, next_resident_hit{};
     thread_local std::uint64_t friendly_fire_generation{};
     thread_local std::int64_t friendly_fire_count{};
     thread_local bool warned_missing_damage_frame{};
@@ -543,13 +578,12 @@ namespace
         return helper.Num() == 1 ? inner->GetObjectPropertyValue(helper.GetRawPtr()) : nullptr;
     }
 
-    [[nodiscard]] bool bind_listener(DeathScope& scope, Unreal::UWorld* world)
+    [[nodiscard]] bool bind_listener(ListenerBinding& listener, const SaveOwnership& ownership, Unreal::UWorld* world)
     {
-        auto* instance = scope.ownership.instance.Get();
-        auto& listener = scope.listener;
+        auto* instance = ownership.instance.Get();
         listener.world_driver = object_field(world, STR("NetDriver"));
         auto* driver = read_object(listener.world_driver, world);
-        auto* stock = read_object(scope.ownership.instance_slot, instance);
+        auto* stock = read_object(ownership.instance_slot, instance);
         if (!live_object(driver) || !live_object(stock))
         {
             return false;
@@ -564,6 +598,19 @@ namespace
         return listener.server_connection && listener.connection_entry && listener.local_players;
     }
 
+    [[nodiscard]] bool qualified_listener(const ListenerBinding& listener, const SaveOwnership& ownership,
+                                          Unreal::UObject* world)
+    {
+        auto* instance = ownership.instance.Get();
+        auto* driver = listener.driver.Get();
+        auto* stock = listener.stock_save.Get();
+        return world && live_object(instance) && live_object(driver) && live_object(stock) &&
+            stock->GetClassPrivate() == ownership.save_class &&
+            read_object(ownership.world_instance, world) == instance && read_object(ownership.instance_slot, instance) == stock &&
+            read_object(listener.world_driver, world) == driver && !read_object(listener.server_connection, driver) &&
+            listener.connection_entry;
+    }
+
     [[nodiscard]] bool qualified_roster(const DeathScope& scope)
     {
         const auto& listener = scope.listener;
@@ -571,15 +618,7 @@ namespace
         auto* instance = scope.ownership.instance.Get();
         auto* driver = listener.driver.Get();
         auto* stock = listener.stock_save.Get();
-        if (!world || !live_object(instance) || !live_object(driver) || !live_object(stock) ||
-            stock->GetClassPrivate() != scope.ownership.save_class ||
-            read_object(scope.ownership.world_instance, world) != instance ||
-            read_object(scope.ownership.instance_slot, instance) != stock ||
-            read_object(listener.world_driver, world) != driver ||
-            read_object(listener.server_connection, driver) || !listener.connection_entry)
-        {
-            return false;
-        }
+        if (!qualified_listener(listener, scope.ownership, world)) return false;
         if (scope.local.address)
         {
             auto* pawn = scope.local.object.Get();
@@ -668,6 +707,123 @@ namespace
     {
         auto* property = object ? Unreal::CastField<Property>(object->GetPropertyByNameInChain(name)) : nullptr;
         return property && property->GetArrayDim() == 1 ? property : nullptr;
+    }
+
+    [[nodiscard]] bool resident_wire_name(std::string_view text, std::size_t max_size)
+    {
+        return !text.empty() && text.size() <= max_size &&
+            std::ranges::none_of(text, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
+    }
+
+    [[nodiscard]] bool resident_death_available()
+    {
+        return scope_hooks_ready.load(std::memory_order_acquire) &&
+            (bridge_generation.load(std::memory_order_acquire) & 1) == 0 &&
+            silverfish::native_host_resume::ordinary_active();
+    }
+
+    [[nodiscard]] std::optional<ResidentMember> bind_resident_member(Unreal::UWorld* world, Unreal::UFunction* die,
+        Unreal::UObject* pawn, Unreal::UObject* controller, Unreal::UObject* connection, Unreal::UObject* save,
+        std::string_view character)
+    {
+        if (!die || !live_object(pawn) || pawn->GetClassPrivate() != die->GetOuterPrivate() ||
+            !resident_wire_name(character, 64)) return {};
+        ResidentMember member;
+        member.pawn = {reinterpret_cast<std::uintptr_t>(pawn), pawn, reflected_field<Unreal::FByteProperty>(pawn, STR("Role"))};
+        if (authority_world(member.pawn) != world || !bind_save(member.ownership, pawn, world) ||
+            member.ownership.save.Get() != save || !bind_controller(member.controller, pawn, !connection) ||
+            member.controller.controller.Get() != controller || (connection && member.controller.player.Get() != connection))
+            return {};
+        member.destroying = reflected_field<Unreal::FBoolProperty>(pawn, STR("bActorIsBeingDestroyed"));
+        member.dead = reflected_field<Unreal::FBoolProperty>(pawn, STR("Dead"));
+        member.health = reflected_field<Unreal::FDoubleProperty>(save, STR("PlayerHealth"));
+        member.player_controller = connection ? object_field(connection, STR("PlayerController")) : nullptr;
+        if (!member.destroying || !member.dead || !member.health || (connection && !member.player_controller)) return {};
+        member.name = RC::to_utf8_string(pawn->GetFullName());
+        if (!resident_wire_name(member.name, 512)) return {};
+        member.character = character;
+        return member;
+    }
+
+    [[nodiscard]] bool resident_body_current(const ResidentMember& member, Unreal::UWorld* world)
+    {
+        auto* pawn = member.pawn.object.Get();
+        return live_object(pawn) && !member.destroying->GetPropertyValueInContainer(pawn) &&
+            !member.dead->GetPropertyValueInContainer(pawn) && authority_world(member.pawn) == world &&
+            controller_in_world(member.controller, pawn, world);
+    }
+
+    [[nodiscard]] bool resident_host_current(const ResidentDeathScope& scope, Unreal::UWorld* world)
+    {
+        const auto& host = scope.host;
+        auto* local_player = host.controller.player.Get();
+        auto* stock = scope.listener.stock_save.Get();
+        return world && scope.world.Get() == world &&
+            qualified_listener(scope.listener, host.ownership, world) && resident_body_current(host, world) &&
+            read_object(host.ownership.pawn_save, host.pawn.object.Get()) == stock &&
+            only_object(scope.listener.local_players, host.ownership.instance.Get()) == local_player;
+    }
+
+    [[nodiscard]] bool resident_guest_current(const ResidentDeathScope& scope, const ResidentMember& guest,
+                                               Unreal::UWorld* world)
+    {
+        auto* connection = guest.controller.player.Get();
+        auto* driver = scope.listener.driver.Get();
+        if (!connection || !driver || !resident_body_current(guest, world) ||
+            guest.ownership.instance.Get() != scope.host.ownership.instance.Get() ||
+            !same_detached_save(guest.ownership, guest.pawn.object.Get(), world) ||
+            read_object(guest.player_controller, connection) != guest.controller.controller.Get()) return false;
+
+        const auto& listener = scope.listener;
+        Unreal::FScriptArrayHelper clients(listener.client_connections,
+            listener.client_connections->ContainerPtrToValuePtr<void>(driver));
+        if (clients.Num() > static_cast<int>(silverfish::session_observation::host_roster_limit)) return false;
+        bool present = false;
+        for (int index = 0; index < clients.Num(); ++index)
+        {
+            if (listener.connection_entry->GetObjectPropertyValue(clients.GetRawPtr(index)) != connection) continue;
+            if (present) return false;
+            present = true;
+        }
+        return present;
+    }
+
+    [[nodiscard]] bool same_resident_guest(const ResidentMember& member, const resident_death::ResidentGuest& guest)
+    {
+        return member.pawn.object.Get() == guest.pawn && member.controller.controller.Get() == guest.controller &&
+            member.controller.player.Get() == guest.connection && member.ownership.save.Get() == guest.detached &&
+            member.character == guest.character;
+    }
+
+    [[nodiscard]] bool resident_visit_current(Unreal::UWorld* world)
+    {
+        const auto& scope = resident_death_scope;
+        return scope.visit && Clock::now() < scope.expires && resident_death_available() &&
+            silverfish::native_save_scope::selected_id() == scope.save_scope && resident_host_current(scope, world);
+    }
+
+    [[nodiscard]] ResidentMember* resident_target(Unreal::UWorld* world, Unreal::UObject* pawn)
+    {
+        auto& scope = resident_death_scope;
+        if (!pawn || !resident_visit_current(world)) return nullptr;
+        if (scope.host.pawn.object.Get() == pawn) return &scope.host;
+        auto guest = std::ranges::find_if(scope.guests, [pawn](const ResidentMember& member) {
+            return member.pawn.object.Get() == pawn;
+        });
+        return guest != scope.guests.end() && resident_guest_current(scope, *guest, world) ? &*guest : nullptr;
+    }
+
+    [[nodiscard]] ResidentMember* next_resident_pending(Unreal::UWorld* world)
+    {
+        auto& scope = resident_death_scope;
+        if (!resident_visit_current(world)) return nullptr;
+        auto* pending = scope.host.delivery == FatalDelivery::pending ? &scope.host : nullptr;
+        for (auto& guest : scope.guests)
+        {
+            if (guest.delivery == FatalDelivery::pending && (!pending || guest.sequence < pending->sequence) &&
+                resident_guest_current(scope, guest, world)) pending = &guest;
+        }
+        return pending;
     }
 
     struct GameplayTimeParams
@@ -796,7 +952,7 @@ namespace
         }
         if (!world) return false;
         next.world = world;
-        if (!bind_listener(next, world) || !qualified_roster(next)) return false;
+        if (!bind_listener(next.listener, next.ownership, world) || !qualified_roster(next)) return false;
         if (host_address)
         {
             if (!addresses.empty()) next.friendly_fire = find_friendly_fire();
@@ -1137,6 +1293,21 @@ namespace
 
     void intercept_death(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* callee)
     {
+        if (context && callee && callee == resident_death_scope.die && !iteration.OriginalFunctionCallPrevented())
+        {
+            auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get());
+            auto* member = resident_target(world, context);
+            if (member && (member->delivery != FatalDelivery::standing || next_resident_hit < resident_serial_limit))
+            {
+                iteration.PreventOriginalFunctionCall();
+                if (iteration.OriginalFunctionCallPrevented() && member->delivery == FatalDelivery::standing)
+                {
+                    member->sequence = ++next_resident_hit;
+                    member->delivery = FatalDelivery::pending;
+                }
+                return;
+            }
+        }
         const auto address = reinterpret_cast<std::uintptr_t>(context);
         const bool probe_match = probe.pawn_address == address && probe.die == callee;
         if (!context || !callee || (!probe_match && death_scope.die != callee) ||
@@ -1622,7 +1793,8 @@ namespace
             return;
         }
         auto* callee = frame.Node();
-        if (context && callee && (callee == probe.die || callee == death_scope.die || callee == client_damage_scope.offhand ||
+        if (context && callee && (callee == probe.die || callee == death_scope.die || callee == resident_death_scope.die ||
+                                  callee == client_damage_scope.offhand ||
                                   callee == death_scope.friendly_fire.damage || client_damage_scope.accepts(callee)))
         {
             // ProcessLocalScriptFunction receives the prepared callee frame on
@@ -1677,6 +1849,7 @@ namespace
             silverfish::native_lenny_quest::uninstall_hooks();
             silverfish::native_guest_clock::uninstall_hooks();
             silverfish::native_guest_lightning::uninstall_hooks();
+            silverfish::native_resident_party_view::uninstall_hooks();
             silverfish::native_guest_primary_input::uninstall_hooks();
             silverfish::native_guest_reload_view::uninstall_hooks();
             silverfish::native_host_dig::uninstall_hooks();
@@ -1799,6 +1972,7 @@ namespace
                         if (Unreal::IsInGameThreadRaw())
                         {
                             silverfish::native_guest_health::retire_ordinary();
+                            silverfish::native_death::retire_resident_host();
                             death_scope = {};
                             client_damage_scope = {};
                         }
@@ -1820,6 +1994,7 @@ namespace
             {
                 return;
             }
+            silverfish::native_death::retire_resident_host();
             ordinary_damage_generation.fetch_add(1, std::memory_order_acq_rel);
             silverfish::native_zone::register_lua(lua);
             silverfish::native_transport::register_lua(lua);
@@ -1960,6 +2135,125 @@ namespace
         Unreal::UFunction* jump_shake{};
         std::pair<int, int> jump_shake_hook{};
     };
+}
+
+std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(const ResidentHost& host,
+    std::span<const ResidentGuest> guests)
+{
+    if (!Unreal::IsInGameThreadRaw()) return {};
+    auto& scope = resident_death_scope;
+    if (!resident_death_available() || !Unreal::UnrealInitializer::ShouldUseHashTables() || !host.world || !host.driver ||
+        guests.size() > max_guests || host.save_scope.size() != 32 ||
+        host.save_scope.find_first_not_of("0123456789abcdef") != std::string_view::npos ||
+        silverfish::native_save_scope::selected_id() != host.save_scope)
+    {
+        scope = {};
+        return {};
+    }
+
+    for (std::size_t index = 0; index < guests.size(); ++index)
+    {
+        const auto& guest = guests[index];
+        if (!guest.connection || !guest.controller || !guest.pawn || !guest.detached || guest.pawn == host.pawn ||
+            guest.controller == host.controller || guest.detached == host.canonical || guest.character == "host" ||
+            std::ranges::any_of(guests.first(index), [&](const ResidentGuest& earlier) {
+                return earlier.connection == guest.connection || earlier.controller == guest.controller ||
+                    earlier.pawn == guest.pawn || earlier.detached == guest.detached || earlier.character == guest.character;
+            }))
+        {
+            scope = {};
+            return {};
+        }
+    }
+
+    if (scope.world.Get() != host.world || scope.listener.driver.Get() != host.driver ||
+        scope.host.controller.controller.Get() != host.controller || scope.host.pawn.object.Get() != host.pawn ||
+        scope.listener.stock_save.Get() != host.canonical || scope.save_scope != host.save_scope)
+    {
+        scope = {};
+        if (next_resident_visit == resident_serial_limit) return {};
+        ResidentDeathScope next;
+        next.die = find_player_script(die_path, die_full_name);
+        auto member = bind_resident_member(host.world, next.die, host.pawn, host.controller, nullptr, host.canonical, "host");
+        if (!member) return {};
+        next.host = std::move(*member);
+        next.world = host.world;
+        if (!bind_listener(next.listener, next.host.ownership, host.world) || next.listener.driver.Get() != host.driver ||
+            next.listener.stock_save.Get() != host.canonical || !resident_host_current(next, host.world)) return {};
+        next.save_scope = host.save_scope;
+        next.visit = ++next_resident_visit;
+        scope = std::move(next);
+    }
+    else if (!resident_host_current(scope, host.world))
+    {
+        scope = {};
+        return {};
+    }
+
+    // A connecting client can exist in the driver array before its detached owner is ready.
+    // Keep current enrolled pawns armed while membership changes around them.
+    for (auto& member : scope.guests)
+    {
+        if (!member.name.empty() && (!resident_guest_current(scope, member, host.world) ||
+            std::ranges::none_of(guests, [&](const ResidentGuest& guest) { return same_resident_guest(member, guest); })))
+            member = {};
+    }
+    for (const auto& guest : guests)
+    {
+        if (std::ranges::any_of(scope.guests, [&](const ResidentMember& member) { return same_resident_guest(member, guest); }))
+            continue;
+        auto member = bind_resident_member(host.world, scope.die, guest.pawn, guest.controller, guest.connection,
+            guest.detached, guest.character);
+        if (!member || !resident_guest_current(scope, *member, host.world)) continue;
+        auto entry = std::ranges::find_if(scope.guests, [](const ResidentMember& row) { return row.name.empty(); });
+        if (entry != scope.guests.end()) *entry = std::move(*member);
+    }
+    scope.expires = Clock::now() + scope_timeout;
+    return scope.visit;
+}
+
+void silverfish::native_death::retire_resident_host()
+{
+    if (Unreal::IsInGameThreadRaw()) resident_death_scope = {};
+}
+
+std::optional<silverfish::native_death::ResidentHit> silverfish::native_death::pending_resident_hit(Unreal::UWorld* world)
+{
+    const auto* member = Unreal::IsInGameThreadRaw() ? next_resident_pending(world) : nullptr;
+    if (!member) return {};
+    return ResidentHit{resident_death_scope.visit, member->sequence, resident_death_scope.save_scope,
+        member->name, member->character};
+}
+
+bool silverfish::native_death::publish_resident_hit(Unreal::UWorld* world, std::uint64_t visit, std::uint64_t sequence)
+{
+    if (!Unreal::IsInGameThreadRaw() || visit != resident_death_scope.visit) return false;
+    auto* member = next_resident_pending(world);
+    if (!member || member->sequence != sequence) return false;
+    member->delivery = FatalDelivery::published;
+    return true;
+}
+
+bool silverfish::native_death::resident_hit_matches(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
+    std::uint64_t visit, std::uint64_t sequence)
+{
+    if (!Unreal::IsInGameThreadRaw() || !sequence || visit != resident_death_scope.visit) return false;
+    const auto* member = resident_target(world, pawn);
+    return member && member->delivery != FatalDelivery::standing && member->sequence == sequence &&
+        member->ownership.save.Get() == save;
+}
+
+bool silverfish::native_death::rearm_resident(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
+    std::uint64_t visit, std::uint64_t sequence)
+{
+    if (!Unreal::IsInGameThreadRaw() || !sequence || visit != resident_death_scope.visit) return false;
+    auto* member = resident_target(world, pawn);
+    if (!member || member->sequence != sequence || member->delivery == FatalDelivery::pending ||
+        member->ownership.save.Get() != save) return false;
+    const auto health = member->health->GetPropertyValueInContainer(save);
+    if (!std::isfinite(health) || health <= 0.) return false;
+    member->delivery = FatalDelivery::standing;
+    return true;
 }
 
 std::optional<silverfish::native_guest_health::ClientSeat> silverfish::native_guest_health::client_damage_seat(

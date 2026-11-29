@@ -518,6 +518,19 @@ save::TitleResult guest::release_retained(const session::HostRoster& roster, U::
     return {true, true, done};
 }
 
+std::vector<guest::LiveGuest> guest::live_guests(const session::HostRoster& roster, U::UObject* stock, std::string_view scope)
+{
+    auto* instance = exact_host(roster, stock, scope);
+    if (!instance || !exact_campaign(instance, stock, scope)) return {};
+    std::vector<LiveGuest> result;
+    result.reserve(roster.guests.size());
+    for (const auto& entry : campaign->guests)
+        if (binding_live(entry, roster))
+            result.push_back({U::Cast<U::AActor>(entry.pawn.Get()), entry.controller.Get(), entry.connection.Get(),
+                entry.detached.Get(), entry.character, entry.pawn_name});
+    return result;
+}
+
 std::string guest::status_rows(const session::HostRoster& roster, U::UObject* stock, std::string_view scope)
 {
     auto* instance = exact_host(roster, stock, scope);

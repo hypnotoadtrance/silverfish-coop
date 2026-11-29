@@ -35,7 +35,7 @@ from . import native_guest_drop_projection, native_guest_drop_record, native_gue
 from . import native_crate_outcome, native_loot, native_pickup_audio, native_world_loot
 from . import native_loose_pickup
 from . import native_mushrooms, native_critters
-from . import native_prop_carry
+from . import native_prop_carry, native_resident_party
 from . import native_flare
 from . import native_stock_enemy_drops
 from . import native_flashlight, native_lantern, native_stock_door, native_stock_switch
@@ -344,7 +344,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
     "SILVERFISH_COOP_NATIVE_" + name + "_PROOF" for name in (
         "SELECTABLE_ROLE", "STOCK_ZONE_TRAVEL", "STOCK_DOOR", "STOCK_CRATE", "STOCK_CRATE_CLAIM",
         "STOCK_QUICK_SLOT", "STOCK_INVENTORY", "STOCK_RELOAD", "STOCK_PERSONAL_USE", "STOCK_POWER", "STOCK_FIRE",
-        "STOCK_HOST_PROP", "STOCK_GUEST_PROP",
+        "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "PARTY_RECOVERY",
         "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL", "STOCK_MERCHANT", "STOCK_NPC_IDENTITY",
         "STOCK_NPC_BARTER", "STOCK_REST",
     )
@@ -1160,6 +1160,8 @@ class Bridge:
         self._local_door_presses: deque[bytes] = deque()
         self._local_resident_power_presses: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
+        self._local_resident_party_fatals = deque()
+        self._local_resident_party_presses = deque()
         self._local_zone_records = deque(maxlen=64)
         self._local_authored_zone_records = deque(maxlen=64)
         self._local_stardust_records = deque(maxlen=64)
@@ -1252,6 +1254,7 @@ class Bridge:
                         len(self._local_primary_records), len(self._local_reload_records), len(self._local_held_fire_records),
                         len(self._local_host_camera_records),
                         len(self._local_death_records), len(self._local_zone_records),
+                        len(self._local_resident_party_fatals), len(self._local_resident_party_presses),
                         len(self._local_authored_zone_records), len(self._local_stardust_records),
                         len(self._local_fruiting_stardust_records), len(self._local_prop_carry_records))
         if room and self.local_bridge is not None and self.local_bridge.input_ready():
@@ -1277,6 +1280,11 @@ class Bridge:
                     self._local_resident_power_presses.append(record)
                 elif record.startswith(b"downed\t"):
                     self._local_death_records.append(record)
+                elif record.startswith(native_resident_party.FATAL):
+                    self._local_resident_party_fatals.append(record)
+                elif record.startswith(native_resident_party.PRESS):
+                    self._local_resident_party_presses.append(record)
+                    self.wake_guest_update()
                 elif record.startswith(b"request\t"):
                     self._local_zone_records.append(record)
                 elif record.startswith(b"authored-request\t"):
@@ -1313,6 +1321,12 @@ class Bridge:
 
     def stock_door_confirmations(self):
         return self._take_local_inputs(self._local_door_confirmations)
+
+    def resident_party_fatals(self):
+        return self._take_local_inputs(self._local_resident_party_fatals)
+
+    def resident_party_presses(self):
+        return self._take_local_inputs(self._local_resident_party_presses)
 
     def stock_door_presses(self) -> list[tuple[str, str, str, str, str, int, str]]:
         presses = []
@@ -2003,6 +2017,13 @@ class Bridge:
                             and ((state == "armed" and serial == "0")
                                  or (state == "requested" and re.fullmatch(r"[1-9][0-9]{0,14}", serial)))):
                         data["stock_pause_exit"] = {"role": role, "state": state, "press": int(serial)}
+                elif fields[0] == native_resident_party.VISIT_ROW:
+                    if (len(fields) != 2 or data.get("state") != "hosting" or fields[0] in data
+                            or not native_resident_party.serial(fields[1])):
+                        raise ValueError("Invalid native party visit")
+                    data[fields[0]] = fields[1]
+                elif fields == [native_resident_party.GUEST_ROW, "1"] and data.get("state") == "connected":
+                    data[fields[0]] = True
                 elif fields == ["native-zone-party-guard", "1"]:
                     data["native_zone_party_guard"] = True
                 elif fields == ["native-paired-save-capture", "1"] and data.get("state") == "hosting":
@@ -4786,6 +4807,8 @@ class Bridge:
                 return native_stock_reputation.parse_reply(raw, fields)
             if action in native_rest.RESIDENT_ACTIONS:
                 return native_rest.parse_resident_reply(raw, fields)
+            if action in (native_resident_party.HOST_PROJECT, native_resident_party.GUEST_PROJECT):
+                return native_resident_party.parse_reply(raw, fields)
             if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):
                 return native_wallet.parse_resident_reply(raw, fields)
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:

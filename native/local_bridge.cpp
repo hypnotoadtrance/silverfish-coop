@@ -40,6 +40,8 @@
 #include "stock_quest_journal.hpp"
 #include "stock_prop_motion.hpp"
 #include "stock_guest_prop_carry.hpp"
+#include "native_death.hpp"
+#include "resident_party_view.hpp"
 #include "stock_host_guest_prop.hpp"
 #include "stock_reputation.hpp"
 #include "stock_rest.hpp"
@@ -187,6 +189,7 @@ namespace
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact, resident_melee_contact,
         resident_power_report, resident_power_project, resident_power_release,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
+        resident_party_host, resident_party_guest,
         resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
@@ -200,6 +203,11 @@ namespace
     constexpr std::string_view prop_arm_action = "native-prop-carry-arm-filter";
     constexpr std::string_view prop_refuse_action = "native-prop-carry-refuse";
     constexpr std::size_t prop_handoff_fields = 24;
+    constexpr std::string_view party_host_action = "native-resident-party-host-project";
+    constexpr std::string_view party_guest_action = "native-resident-party-guest-project";
+    constexpr std::size_t party_projection_fields = 10;
+    namespace party_view = silverfish::native_resident_party_view;
+    namespace death = silverfish::native_death;
     namespace guest_prop = silverfish::native_stock_guest_prop_carry;
     namespace host_prop = silverfish::native_stock_host_guest_prop;
 
@@ -470,6 +478,7 @@ namespace
                 if (action == quest_xp_projection_action) return NativeCommand::resident_quest_xp_project;
                 if (action == wallet_sync_action) return NativeCommand::resident_wallet_sync;
                 if (action == reputation_project_action) return NativeCommand::resident_reputation_project;
+                if (action == party_guest_action) return NativeCommand::resident_party_guest;
                 if (action == prop_arm_action) return NativeCommand::resident_prop_arm;
                 if (action == prop_refuse_action) return NativeCommand::resident_prop_refuse;
                 namespace barter = silverfish::native_resident_barter;
@@ -485,6 +494,7 @@ namespace
             else
             {
                 if (action == board_catalog_action) return NativeCommand::resident_board_catalog;
+                if (action == party_host_action) return NativeCommand::resident_party_host;
                 if (action == prop_action) return NativeCommand::resident_prop_host;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
@@ -1159,6 +1169,14 @@ namespace
             return guest ? ResidentOwner::guest : ResidentOwner::host;
         }();
         return role;
+    }
+
+    bool resident_party_enabled()
+    {
+        // Full-party wipe recovery still needs its own native stock continuation.
+        static const bool enabled = environment_enabled(L"SILVERFISH_COOP_HEADLESS") &&
+            environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF");
+        return enabled;
     }
 
     bool native_selectable_requested()
@@ -2393,6 +2411,13 @@ namespace
                 auto event = shop_view::begin(seat.world, seat.pawn, shop, visit.visit);
                 if (!event.empty()) shop_event = std::move(event);
             }
+            else if (inventory_ready && resident_party_enabled() && press->revive_candidate)
+            {
+                std::string row{"native-resident-party-revive-input\t"};
+                row.append(visit.map).append("\t").append(visit.scope).append("\t").append(visit.visit).append("\t")
+                    .append(std::to_string(press->sequence)).append("\t").append(pawn).push_back('\n');
+                if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+            }
             else if (auto intent = door::from_press(seat, press->component))
             {
                 auto row = resident_input_prefix("native-stock-door-press", visit, pawn);
@@ -2462,6 +2487,8 @@ namespace
     }
 
     void append_resident_host_prop(std::string& frame, RC::Unreal::UWorld* world);
+    void append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host);
+    void clear_resident_party();
 
     bool tick_native_resident_guest(RC::Unreal::UEngine* engine,
                                     std::shared_ptr<const std::string>* reply_frame = nullptr)
@@ -2489,6 +2516,7 @@ namespace
         {
             pause::clear_guest();
             reputation::clear_guest();
+            if (resident_party_enabled()) clear_resident_party();
             if (guest_prop::available()) guest_prop::uninstall_hooks();
             melee::retire_ordinary_contacts();
             silverfish::campaign_npc::clear_resident_identities();
@@ -2599,7 +2627,16 @@ namespace
                 }
                 std::string board_event, shop_event;
                 publish_resident_stock_presses(seat, connection, *visit, board_event, shop_event);
-                if (stock_visit) append_resident_guest_prop(frame, connection);
+                if (stock_visit)
+                {
+                    append_resident_guest_prop(frame, connection);
+                    if (resident_party_enabled())
+                    {
+                        frame.append("native-resident-party-guest\t1\n");
+                        const std::array admitted{pawn.actor};
+                        party_view::maintain(connection.world, admitted);
+                    }
+                }
                 append_resident_board_menu(frame, connection, visit->visit, std::move(board_event));
                 if (resident_shop_enabled())
                     append_resident_shop_menu(frame, connection, visit->visit, std::move(shop_event));
@@ -2756,6 +2793,7 @@ namespace
             silverfish::campaign_npc::clear_resident_identities();
             silverfish::native_npc_barter_view::clear_ordinary();
             silverfish::native_stock_rest::observe_ordinary({}, session::Seat::guest, {});
+            if (resident_party_enabled()) clear_resident_party();
             reputation::clear_guest();
             if (guest_prop::available()) guest_prop::uninstall_hooks();
             melee::retire_ordinary_contacts();
@@ -3075,6 +3113,7 @@ namespace
             (creation->stage == creator::Stage::cancelled || creation->stage == creator::Stage::failed);
         if (retiring)
         {
+            if (resident_party_enabled()) clear_resident_party();
             if (creator::active())
             {
                 if (!creator_at_title)
@@ -3176,10 +3215,18 @@ namespace
             }
         }
         else zone::clear_resident_host();
+        if (!hosting && resident_party_enabled())
+        {
+            clear_resident_party();
+            door_input::clear_resident_interaction();
+        }
         if (hosting)
         {
             discard_resident_escrows(world);
             const auto& connection = *observation->connection;
+            if (resident_party_enabled() && observation->roster && !scope.empty() && scope == observation->scope)
+                append_resident_host_party(frame, *observation);
+            else if (resident_party_enabled()) clear_resident_party();
             append_native_pawn_rows(frame, connection);
             silverfish::native_host_weather::append_resident(frame, connection);
             if (!connection.pawns.empty())
@@ -5498,6 +5545,186 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
 
+    struct PartyProjection
+    {
+        RC::Unreal::FWeakObjectPtr world, pawn, save;
+        std::string scope, visit;
+        std::int64_t sequence{};
+        party_view::State state{};
+
+        bool matches(const party_view::Target& target) const
+        {
+            return world.Get() == target.world && pawn.Get() == target.pawn && save.Get() == target.save &&
+                scope == target.scope && visit == target.visit;
+        }
+    };
+
+    std::vector<PartyProjection> resident_party_projections;
+
+    void clear_resident_party()
+    {
+        death::retire_resident_host();
+        party_view::clear();
+        resident_party_projections.clear();
+    }
+
+    void append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host)
+    {
+        namespace guests = silverfish::native_host_guest_save;
+        const auto& connection = *host.connection;
+        if (connection.pawns.empty())
+        {
+            clear_resident_party();
+            door_input::clear_resident_interaction();
+            return;
+        }
+        const auto& local = connection.pawns.front();
+        const auto live = guests::live_guests(*host.roster, local.save, host.scope);
+        std::vector<death::ResidentGuest> peers;
+        std::vector<RC::Unreal::AActor*> admitted{local.actor};
+        peers.reserve(live.size());
+        admitted.reserve(live.size() + 1);
+        for (const auto& member : live)
+        {
+            peers.push_back({member.connection, member.controller, member.pawn, member.save, member.character});
+            admitted.push_back(member.pawn);
+        }
+        const auto visit = death::observe_resident_host(
+            {connection.world, connection.driver, connection.controller, local.actor, local.save, host.scope}, peers);
+        if (!visit)
+        {
+            clear_resident_party();
+            door_input::clear_resident_interaction();
+            return;
+        }
+        const auto scope_serial = std::to_string(*visit);
+        frame.append("native-resident-party-visit\t").append(scope_serial).push_back('\n');
+        party_view::maintain(connection.world, admitted);
+        std::erase_if(resident_party_projections, [&](const PartyProjection& prior) {
+            return prior.world.Get() != connection.world || prior.scope != host.scope || prior.visit != scope_serial ||
+                std::ranges::none_of(admitted, [&](auto* pawn) { return prior.pawn.Get() == pawn; });
+        });
+        for (std::size_t count = 0; count < admitted.size(); ++count)
+        {
+            const auto hit = death::pending_resident_hit(connection.world);
+            if (!hit || hit->visit != *visit || hit->save_scope != host.scope) break;
+            std::string row{"native-resident-party-fatal\t"};
+            row.append(host.map).append("\t").append(hit->save_scope).append("\t").append(scope_serial).append("\t")
+                .append(std::to_string(hit->sequence)).append("\t").append(hit->character).append("\t").append(hit->pawn)
+                .push_back('\n');
+            if (!silverfish::local_bridge::queue_input(std::move(row)) ||
+                !death::publish_resident_hit(connection.world, *visit, hit->sequence)) break;
+        }
+        if (!door_input::configure_resident_host_interaction(connection, host.scope)) return;
+        for (int count = 0; count < 8; ++count)
+        {
+            const auto press = door_input::peek_resident_interaction();
+            if (!press || press->pawn != local.actor) break;
+            if (press->revive_candidate)
+            {
+                std::string row{"native-resident-party-revive-input\t"};
+                row.append(host.map).append("\t").append(host.scope).append("\t").append(scope_serial).append("\t")
+                    .append(std::to_string(press->sequence)).append("\t").append(local.name).push_back('\n');
+                if (!silverfish::local_bridge::queue_input(std::move(row))) break;
+            }
+            if (!door_input::consume_resident_interaction(press->sequence)) break;
+        }
+    }
+
+    std::optional<party_view::Target> resident_party_host_target(RC::Unreal::UWorld* world,
+        std::string_view area, std::string_view scope, std::string_view visit, std::string_view owner, std::string_view pawn)
+    {
+        namespace host = silverfish::native_host_resume;
+        namespace guests = silverfish::native_host_guest_save;
+        const auto observed = host::observe_ordinary(world, std::nullopt);
+        if (!observed || observed->phase != observation::Phase::hosting || observed->map != area || observed->scope != scope ||
+            !observed->roster || !observed->connection || observed->connection->pawns.empty()) return {};
+        const auto& connection = *observed->connection;
+        const auto& local = connection.pawns.front();
+        if (owner == "host")
+        {
+            if (local.name != pawn) return {};
+            return party_view::Target{world, connection.driver, nullptr, local.actor, connection.controller,
+                local.save, local.save, scope, visit, area, party_view::Seat::host};
+        }
+        auto* detached = guests::find_live(*observed->roster, local.save, scope, owner, pawn);
+        const auto member = std::ranges::find(observed->roster->guests, pawn, &observation::RosterMember::pawn_name);
+        if (!detached || member == observed->roster->guests.end()) return {};
+        return party_view::Target{world, connection.driver, nullptr, member->pawn, member->controller,
+            detached, local.save, scope, visit, area, party_view::Seat::host_guest};
+    }
+
+    std::optional<party_view::Target> resident_party_guest_target(RC::Unreal::UWorld* world,
+        std::string_view session, std::string_view visit, std::string_view area, std::string_view scope, std::string_view pawn)
+    {
+        namespace guest = silverfish::native_guest_join;
+        if (!guest::ordinary_visit_matches(world, session, visit, area, scope)) return {};
+        const auto seat = guest::clock_seat(world, visit, area);
+        if (!seat || !seat->pawn || RC::to_utf8_string(seat->pawn->GetFullName()) != pawn ||
+            !silverfish::native_guest_item::inventory_bootstrap_ready(seat->save)) return {};
+        return party_view::Target{world, seat->driver, seat->connection, seat->pawn, seat->controller,
+            seat->save, nullptr, scope, visit, area, party_view::Seat::guest};
+    }
+
+    std::string_view apply_resident_party(const party_view::Target& target, std::uint64_t visit,
+        std::int64_t sequence, party_view::State state, double health)
+    {
+        std::erase_if(resident_party_projections, [&](const PartyProjection& old) {
+            return !old.pawn.Get() || !old.save.Get() || old.world.Get() != target.world ||
+                (old.pawn.Get() == target.pawn && !old.matches(target));
+        });
+        const auto prior = std::ranges::find_if(resident_party_projections,
+            [&](const PartyProjection& item) { return item.matches(target); });
+        if (prior != resident_party_projections.end())
+        {
+            if (sequence < prior->sequence || (sequence == prior->sequence && prior->state == party_view::State::standing &&
+                    state == party_view::State::downed)) return "native_party_projection_superseded";
+            if (sequence == prior->sequence && state == prior->state) return {};
+        }
+        if (visit && !death::resident_hit_matches(target.world, target.pawn, target.save, visit, sequence))
+            return "native_party_fatal_scope_unavailable";
+        if (prior == resident_party_projections.end() && resident_party_projections.size() >= observation::host_roster_limit + 1)
+            return "native_party_projection_capacity";
+        const auto outcome = party_view::project(target, state, health);
+        if (!outcome.view || outcome.view->state != state)
+            return outcome.reason.empty() ? "native_party_projection_unverified" : outcome.reason;
+        if (visit && state == party_view::State::standing &&
+            (!outcome.view->revived || !death::rearm_resident(target.world, target.pawn, target.save, visit, sequence)))
+            return "native_party_rearm_unverified";
+        PartyProjection receipt{target.world, target.pawn, target.save, std::string{target.scope},
+            std::string{target.visit}, sequence, state};
+        if (prior != resident_party_projections.end()) *prior = std::move(receipt);
+        else resident_party_projections.push_back(std::move(receipt));
+        return {};
+    }
+
+    void dispatch_resident_party(std::int64_t ticket, NativeCommand action,
+        std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
+    {
+        if (!claim_native_command(ticket, action, fields.size() == party_projection_fields)) return;
+        const auto respond = [&](std::string_view error) {
+            std::string reply;
+            append_loot_columns(reply, {"native-resident-party-reply", "1", fields[0], fields[1],
+                error.empty() ? "applied" : "error", error.empty() ? "-" : error});
+            publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+        };
+        const bool host = action == NativeCommand::resident_party_host;
+        const auto sequence = unsigned_field(fields[7]);
+        const auto visit = host ? unsigned_field(fields[4]) : std::optional<std::int64_t>{0};
+        const auto health = title_number<double>(fields[9]);
+        const bool downed = fields[8] == "downed";
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        if (!resident_party_enabled() || !world || !sequence || *sequence <= 0 || *sequence >= (1ll << 53) ||
+            !visit || (host && (*visit <= 0 || *visit >= (1ll << 53))) || (!downed && fields[8] != "standing") ||
+            !health || !std::isfinite(*health) || *health < 0. || *health > 1.e6 || downed != (*health == 0.))
+            return respond("native_party_projection_arguments");
+        const auto target = host ? resident_party_host_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]) :
+            resident_party_guest_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]);
+        if (!target) return respond("native_party_projection_scope_unavailable");
+        respond(apply_resident_party(*target, static_cast<std::uint64_t>(*visit), *sequence,
+            downed ? party_view::State::downed : party_view::State::standing, *health));
+    }
+
     void dispatch_resident_wallet(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
     {
@@ -5788,6 +6015,8 @@ namespace
             dispatch_resident_rest(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_take_ammo_guest || action == NativeCommand::resident_take_ammo_host)
             dispatch_resident_take_ammo(ticket, action, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_party_host || action == NativeCommand::resident_party_guest)
+            dispatch_resident_party(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_wallet_sync || action == NativeCommand::resident_wallet_report)
             dispatch_resident_wallet(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_reputation_project)
@@ -6615,6 +6844,9 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_shop_item = native_action == NativeCommand::resident_shop_item;
     const bool resident_wallet_sync = native_action == NativeCommand::resident_wallet_sync;
     const bool resident_wallet_report = native_action == NativeCommand::resident_wallet_report;
+    const bool party_host = native_action == NativeCommand::resident_party_host;
+    const bool party_guest = native_action == NativeCommand::resident_party_guest;
+    if ((party_host || party_guest) && !resident_party_enabled()) return 0;
     const bool resident_reputation = native_action == NativeCommand::resident_reputation_project;
     if (reputation_ticket != resident_reputation || (resident_reputation && !resident_guest)) return 0;
     const bool rest_inspect = native_action == NativeCommand::resident_rest_inspect;
@@ -6634,12 +6866,12 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot
                           && !power_project && !power_release && !resident_weather && !resident_quest && !resident_shop_view &&
                           !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_barter_view &&
-                          !resident_reputation && !guest_carry_arm && !guest_carry_refuse) ||
+                          !resident_reputation && !guest_carry_arm && !guest_carry_refuse && !party_guest) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
             !resident_reload && !resident_layout && !resident_consumable && !resident_combat && !power_report &&
             !resident_quest && !resident_merchant && !resident_ammo_host && !resident_wallet_report &&
-            !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry)) return 0;
+            !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry && !party_host)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
@@ -6657,6 +6889,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_combat && parsed->count != 8) ||
             (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||
             (host_carry && !resident_prop_host_fields({parsed->values.data(), parsed->count})) ||
+            ((party_host || party_guest) && parsed->count != party_projection_fields) ||
             (guest_carry_arm && parsed->count != 6) || (guest_carry_refuse && parsed->count != 3) ||
             (power_project && (parsed->count < 6 || parsed->count > 5 + resident_power_project_limit)) ||
             (resident_weather && !resident_weather_field_count(native_action, parsed->count)) ||

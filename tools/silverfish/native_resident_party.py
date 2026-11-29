@@ -1,0 +1,286 @@
+"""Scoped stock down and revive state for the resident co-op runtime."""
+
+from dataclasses import dataclass
+import math
+import time
+import uuid
+
+from . import party
+
+
+VISIT_ROW = "native-resident-party-visit"
+GUEST_ROW = "native-resident-party-guest"
+FATAL = b"native-resident-party-fatal\t"
+PRESS = b"native-resident-party-revive-input\t"
+FRAME = "native_resident_party"
+HOST_PROJECT = "native-resident-party-host-project"
+GUEST_PROJECT = "native-resident-party-guest-project"
+PROJECT_REPLY = "native-resident-party-reply"
+REVIVE = "native-resident-party-revive"
+RETRY_DELAY = .25
+
+
+def serial(value):
+    if not isinstance(value, str) or not value.isdecimal() or len(value) > 16:
+        return None
+    number = int(value)
+    return number if 0 < number < 2**53 and str(number) == value else None
+
+
+def token(value):
+    return isinstance(value, str) and party.REQUEST_ID.fullmatch(value) is not None
+
+
+def character(value):
+    if value == "host":
+        return True
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def body(value):
+    return (isinstance(value, str) and value.startswith("Player_FP_C /Game/")
+            and len(value) <= 420 and all(ord(letter) >= 32 for letter in value))
+
+
+def _fields(raw, name, count):
+    try:
+        fields = raw.decode("utf-8").split("\t")
+    except UnicodeDecodeError:
+        return None
+    return fields[1:] if len(fields) == count and fields[0] == name.decode().rstrip("\t") else None
+
+
+def parse_press(raw):
+    fields = _fields(raw, PRESS, 6)
+    if fields:
+        area, save, visit, sequence, pawn = fields
+        if area.startswith("/Game/") and token(save) and (serial(visit) or token(visit)) and serial(sequence) and body(pawn):
+            return area, save, visit, sequence, pawn
+    return None
+
+
+def parse_fatal(raw):
+    fields = _fields(raw, FATAL, 7)
+    if fields:
+        area, save, visit, sequence, owner, pawn = fields
+        if area.startswith("/Game/") and token(save) and serial(visit) and serial(sequence) and character(owner) and body(pawn):
+            return area, save, visit, sequence, owner, pawn
+    return None
+
+
+def parse_reply(raw, request):
+    fields = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 1024 else []
+    if len(fields) != 6 or fields[:4] != [PROJECT_REPLY, "1", request[0], request[1]]:
+        raise RuntimeError("The native party projection receipt did not identify its command")
+    if fields[4] != "applied" or fields[5] != "-":
+        raise RuntimeError(fields[5] or "The native party projection did not verify the stock state")
+    return True
+
+
+@dataclass
+class Casualty:
+    pawn: str
+    serial: str
+    applied: str | None = None
+    retry_at: float = 0.0
+
+
+class HostRecovery:
+    def __init__(self):
+        self.visit = None
+        self.casualties = {}
+
+    @staticmethod
+    def current(host):
+        game = host.last_game
+        area, scope, visit = game.get("map"), game.get("save_scope"), game.get(VISIT_ROW)
+        if (host.resident_native_host and not host.stopping and not host.transitioning
+                and game.get("state") == "hosting" and isinstance(area, str) and token(scope) and serial(visit)):
+            return area, scope, visit
+
+    @staticmethod
+    def pawns(host):
+        return {"host": host.last_game.get("pawns", {}).get("local", {}).get("name"),
+                **{owner: row["pawn"] for owner, row in host.native_recipients().items() if row.get("connected")}}
+
+    @staticmethod
+    def _operation(bridge, visit, kind, sequence):
+        return uuid.uuid5(bridge.input_namespace, ":".join((*visit, kind, sequence))).hex
+
+    def capture(self, host, bridge, rows):
+        visit = self.current(host)
+        if visit != self.visit:
+            self.visit, self.casualties = visit, {}
+        if not visit:
+            return
+        pawns = self.pawns(host)
+        for parsed in map(parse_fatal, rows):
+            if not parsed or parsed[:3] != visit:
+                continue
+            *_, sequence, owner, pawn = parsed
+            if pawns.get(owner) != pawn:
+                continue
+            prior = self.casualties.get(owner)
+            if prior and prior.pawn == pawn and int(prior.serial) >= int(sequence):
+                continue
+            try:
+                host.act("host", self._operation(bridge, visit, "down", sequence), "native-down", owner, 1000)
+            except party.RuleError as error:
+                host.control.event("native_resident_party_fatal_refused", reason=str(error), character=owner)
+                continue
+            self.casualties[owner] = Casualty(pawn, sequence)
+
+    async def project(self, host, bridge):
+        visit = self.current(host)
+        if visit is None or visit != self.visit:
+            return
+        pawns = self.pawns(host)
+        for owner, injury in tuple(self.casualties.items()):
+            player = host.party["players"].get(owner)
+            if not player or pawns.get(owner) != injury.pawn:
+                continue
+            state = "downed" if player["downed"] else "standing"
+            now = time.monotonic()
+            if injury.applied == state or now < injury.retry_at:
+                continue
+            injury.retry_at = now + RETRY_DELAY
+            health = 0 if player["downed"] else player["health"]
+            try:
+                await bridge.command(HOST_PROJECT, *visit, owner, injury.pawn, injury.serial, state, str(health),
+                                     timeout=1, update_status=False)
+            except (OSError, RuntimeError, ValueError) as error:
+                host.control.event("native_resident_party_projection_deferred", character=owner, reason=str(error))
+                continue
+            if self.current(host) == visit:
+                injury.applied = state
+
+    def frame(self, host):
+        if self.visit is None or self.current(host) != self.visit:
+            return None
+        rows = []
+        pawns = self.pawns(host)
+        for owner, wound in self.casualties.items():
+            player = host.party["players"].get(owner)
+            if player and pawns.get(owner) == wound.pawn:
+                state = "downed" if player["downed"] else "standing"
+                if wound.applied == state:
+                    rows.append([owner, wound.pawn, int(wound.serial), player["downed"], player["health"]])
+        return {"session": host.control.generation, "epoch": host.zone_epoch, "map": self.visit[0], "rows": rows}
+
+    def revive(self, host, actor, operation, epoch, target=None):
+        visit = self.current(host)
+        if visit is None or visit != self.visit or epoch != host.zone_epoch:
+            raise party.RuleError("native_resident_party_visit_unavailable")
+        if target is not None and not character(target):
+            raise party.RuleError("target_not_revivable")
+        if not token(operation):
+            raise party.RuleError("invalid_operation_id")
+        prior = next((entry for entry in host.party["receipts"].get(actor, [])
+                      if entry["id"] == operation), None)
+        if prior:
+            chosen = prior["request"][1]
+            if prior["result"].get("effect") != "revive" or target not in (None, chosen):
+                raise party.RuleError("operation_id_conflict")
+            return host.act(actor, operation, "interact", chosen)
+        pawns = host.authoritative_pawns(host.roles())
+        names = self.pawns(host)
+        origin = pawns.get(actor)
+        if not origin or not names.get(actor):
+            raise party.RuleError("actor_unavailable")
+        candidates = []
+        for owner, injury in self.casualties.items():
+            position = pawns.get(owner)
+            if (owner != actor and (target is None or target == owner) and position
+                    and names.get(owner) == injury.pawn and position["map"] == origin["map"]
+                    and injury.applied == "downed" and host.party["players"][owner]["downed"]):
+                distance = math.dist(position["location"], origin["location"])
+                if distance <= party.INTERACT_RANGE:
+                    candidates.append((distance, owner))
+        if not candidates:
+            raise party.RuleError("no_downed_teammate_in_range")
+        return host.act(actor, operation, "interact", min(candidates)[1])
+
+    def host_presses(self, host, bridge, records):
+        visit = self.current(host)
+        if not visit or visit != self.visit:
+            return
+        host_pawn = self.pawns(host)["host"]
+        for row in map(parse_press, records):
+            if row and row[:3] == visit and row[4] == host_pawn:
+                operation = self._operation(bridge, visit, "revive", row[3])
+                try:
+                    self.revive(host, "host", operation, host.zone_epoch)
+                except party.RuleError:
+                    continue
+
+
+class GuestRecovery:
+    def __init__(self):
+        self.applied = None
+        self.retry_at = 0.0
+
+    @staticmethod
+    def current(client):
+        visit = client.stock_interaction_scope()
+        frame = client.gameplay.get(FRAME)
+        save = client.last_game.get("save_scope")
+        if (not visit or not client.last_game.get(GUEST_ROW) or not token(save) or not isinstance(frame, dict)
+                or (frame.get("session"), frame.get("epoch"), frame.get("map")) != visit[:3]
+                or time.monotonic() - client.gameplay_seen >= 3):
+            return None
+        rows = frame.get("rows")
+        if not isinstance(rows, list) or len(rows) > 5:
+            return None
+        parsed = []
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 5:
+                return None
+            owner, pawn, sequence, downed, health = row
+            if (not character(owner) or not body(pawn) or type(sequence) is not int or not 0 < sequence < 2**53
+                    or type(downed) is not bool or type(health) not in (int, float) or not 0 <= health <= 1e6
+                    or downed != (health == 0) or any(item[0] == owner for item in parsed)):
+                return None
+            parsed.append((owner, pawn, sequence, downed, health))
+        return (*visit, save), parsed
+
+    async def project(self, client):
+        current = self.current(client)
+        if current is None:
+            return
+        (session, epoch, area, pawn, save), rows = current
+        local = next((row for row in rows if row[0] == client.invite.get("character_id")), None)
+        if local is None:
+            return
+        _, _, sequence, downed, health = local
+        key = session, epoch, area, pawn, save, sequence, downed
+        now = time.monotonic()
+        if self.applied == key or now < self.retry_at:
+            return
+        self.retry_at = now + RETRY_DELAY
+        try:
+            await client.bridge.command(GUEST_PROJECT, session, epoch, area, save, pawn, str(sequence),
+                                        "downed" if downed else "standing", str(health), timeout=1, update_status=False)
+        except (OSError, RuntimeError, ValueError) as error:
+            client.control.event("native_resident_party_projection_deferred", reason=str(error))
+            return
+        if client.stock_interaction_scope() == (session, epoch, area, pawn) and client.last_game.get("save_scope") == save:
+            self.applied = key
+
+    async def presses(self, client, records):
+        current = self.current(client)
+        if current is None:
+            return
+        (session, epoch, area, pawn, save), rows = current
+        if not any(downed and owner != client.invite.get("character_id") for owner, _, _, downed, _ in rows):
+            return
+        for press in map(parse_press, records):
+            if not press or press[:3] != (area, save, epoch) or press[4] != pawn:
+                continue
+            operation = uuid.uuid5(client.bridge.input_namespace, f"{session}:{epoch}:{save}:revive:{press[3]}").hex
+            try:
+                await client.gameplay_action(REVIVE, operation, epoch)
+            except (OSError, RuntimeError, ValueError) as error:
+                client.control.event("native_resident_party_revive_refused", reason=str(error))

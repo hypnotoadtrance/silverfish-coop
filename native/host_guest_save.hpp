@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace silverfish::native_host_guest_save
 {
@@ -52,6 +53,16 @@ namespace silverfish::native_host_guest_save
         std::string_view scope, std::span<const TravelSave> guests);
     bool retire_travel_source(const session_observation::HostRoster& destination, RC::Unreal::UObject* stock,
         std::string_view scope, std::string_view source);
+    struct LiveGuest
+    {
+        RC::Unreal::AActor* pawn{};
+        RC::Unreal::UObject *controller{}, *connection{}, *save{};
+        std::string_view character, pawn_name;
+    };
+
+    // The views belong to this synchronous game-thread census.
+    std::vector<LiveGuest> live_guests(const session_observation::HostRoster& roster,
+        RC::Unreal::UObject* stock, std::string_view scope);
     std::string status_rows(const session_observation::HostRoster& roster, RC::Unreal::UObject* stock, std::string_view scope);
     native_save_scope::TitleResult close_scope(const native_title_entry::Input& title, std::string_view scope);
 }

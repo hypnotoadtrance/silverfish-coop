@@ -1774,6 +1774,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="shot-contact", area=OBSERVATORY)
             await run_optional(shared, identity, "a", prove_guest_melee_contact(shared, fixture, client, identity),
                                name="melee", area=OBSERVATORY)
+    if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_party_proof_fixture import prove_guest_party
+
+        await run_optional(shared, identity, "a", prove_guest_party(shared, fixture, client, identity),
+                           name="party", area=OBSERVATORY)
     return identity
 
 
@@ -2078,4 +2084,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                                name="melee", area=OBSERVATORY)
+    if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_party_proof_fixture import prove_host_party
+
+        await run_optional(shared, guest, "b", prove_host_party(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                           name="party", area=OBSERVATORY)
     return pawn

@@ -1335,6 +1335,8 @@ namespace
     std::string stock_host_prop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_guest_prop_fixture_enabled(unsigned action);
     std::string stock_guest_prop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_party_fixture_enabled();
+    std::string stock_party_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
 #endif
@@ -1389,6 +1391,8 @@ namespace
                     result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 96 && request->action <= 100 && stock_guest_prop_fixture_enabled(request->action))
                     result = stock_guest_prop_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 101 && request->action <= 103 && stock_party_fixture_enabled())
+                    result = stock_party_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
                 else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
@@ -1463,6 +1467,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 88 && action <= 92) && stock_melee_fixture_enabled();
     action_enabled |= (action >= 93 && action <= 95) && stock_host_prop_fixture_enabled();
     action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);
+    action_enabled |= (action >= 101 && action <= 103) && stock_party_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||

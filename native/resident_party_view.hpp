@@ -1,0 +1,46 @@
+#pragma once
+
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace RC::Unreal { class AActor; class UObject; class UWorld; }
+
+namespace silverfish::native_resident_party_view
+{
+    enum class Seat { host, host_guest, guest };
+    enum class State { standing, downed };
+
+    // Borrowed for the synchronous game-thread call. The worker authenticates
+    // the host-side guest through its live detached-save roster.
+    struct Target
+    {
+        RC::Unreal::UWorld* world{};
+        RC::Unreal::UObject *driver{}, *server_connection{};
+        RC::Unreal::AActor* pawn{};
+        RC::Unreal::UObject *controller{}, *save{}, *canonical_save{};
+        std::string_view scope, visit, map;
+        Seat seat{};
+    };
+
+    struct View
+    {
+        State state{};
+        bool crouched{};
+        double speed{}, jump_velocity{};
+        double health{};
+        bool revived{};
+    };
+
+    struct Result
+    {
+        std::optional<View> view;
+        std::string_view reason;
+    };
+
+    Result project(const Target& target, State state, std::optional<double> health = {});
+    bool downed(RC::Unreal::UWorld* world, const RC::Unreal::AActor* pawn);
+    void maintain(RC::Unreal::UWorld* world, std::span<RC::Unreal::AActor* const> admitted);
+    void clear(RC::Unreal::UWorld* world = nullptr);
+    void uninstall_hooks();
+}
