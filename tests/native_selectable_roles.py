@@ -112,6 +112,10 @@ async def observe_host(work, engine, host, pause_exit):
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         guest_pawn = await travel_host(shared, engine, host, pause_exit, evidence, character, guest_pawn,
                                        NAME, checkpoint, bound)
+        if runtime.read_json(shared / SETTINGS).get("transport_recovery") is True:
+            from ._native_selectable_recovery_fixture import host as recover_host
+
+            guest_pawn = await recover_host(shared, engine, host, evidence, character, bound, checkpoint, role_frame)
         current = checkpoint(engine)
         pawn = host.last_game["pawns"]["local"]["name"]
     quit_receipt = await message(shared / "a-guest-quit.json", lambda row: row.get("session") == evidence["session"])
@@ -151,6 +155,10 @@ async def observe_guest(client, pause_exit):
             character, identity["session"], identity["visit"]))
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         identity = await travel_guest(shared, client, pause_exit, identity, NAME, role_frame)
+        if runtime.read_json(shared / SETTINGS).get("transport_recovery") is True:
+            from ._native_selectable_recovery_fixture import guest as recover_guest
+
+            identity = await recover_guest(shared, client, identity, role_frame)
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"] is True, departure
