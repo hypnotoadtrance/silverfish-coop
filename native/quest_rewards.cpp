@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -32,9 +33,10 @@
 namespace
 {
     namespace U = RC::Unreal;
+    namespace rewards = silverfish::native_quest_rewards;
     using Lua = RC::LuaMadeSimple::Lua;
     using Address = std::uintptr_t;
-    using Guid = std::array<std::uint32_t, 4>;
+    using Guid = rewards::BoardObjectiveGuid;
     constexpr int max_guests = 4;
     constexpr int max_inventory = 4096;
     constexpr auto borough_world_path = STR("/Game/Classes/Maps/Maps_SafeZones/Borough.Borough");
@@ -193,15 +195,21 @@ namespace
         return result;
     }
 
-    U::UWorld* current_campaign_world(Address pawn_address, U::UClass* pawn_class)
+    U::UObject* campaign_pawn(Address pawn_address, U::UClass* pawn_class)
     {
         if (!pawn_class) return nullptr;
-        U::UWorld* world{};
+        U::UObject* pawn{};
         U::UObjectGlobals::ForEachUObject([&](U::UObject* candidate, int, int) {
             if (address(candidate) != pawn_address) return RC::LoopAction::Continue;
-            if (exact(candidate, pawn_class)) world = static_cast<U::AActor*>(candidate)->GetWorld();
+            if (exact(candidate, pawn_class)) pawn = candidate;
             return RC::LoopAction::Break;
         });
+        return pawn;
+    }
+
+    U::UWorld* current_campaign_world(U::UObject* pawn, U::UClass* pawn_class)
+    {
+        auto* world = exact(pawn, pawn_class) ? static_cast<U::AActor*>(pawn)->GetWorld() : nullptr;
         if (!exact(world, find<U::UClass>(STR("/Script/Engine.World")))) return nullptr;
         const auto path = world->GetPathName();
         if (!silverfish::world_path::object(std::wstring_view{path}) ||
@@ -235,8 +243,23 @@ namespace
             case PartyWorld::scav_bar: world = find<U::UWorld>(scav_bar_world_path); break;
             case PartyWorld::shopkeep: world = find<U::UWorld>(shopkeep_world_path); break;
             case PartyWorld::observatory: world = find<U::UWorld>(observatory_world_path); break;
-            case PartyWorld::current_campaign: world = current_campaign_world(pawn_address, pawn_class); break;
+            case PartyWorld::current_campaign: world = current_campaign_world(campaign_pawn(pawn_address, pawn_class), pawn_class); break;
             }
+            return read_seats(reinterpret_cast<U::UObject*>(pawn_address), reinterpret_cast<U::UObject*>(save_address),
+                reinterpret_cast<U::UObject*>(stock_address), guest, pawn_class);
+        }
+
+        bool read(const rewards::BoardRedemptionRequest& request)
+        {
+            auto* pawn_class = find<U::UClass>(pawn_path);
+            world = current_campaign_world(request.pawn, pawn_class);
+            return world && world == request.world &&
+                read_seats(request.pawn, request.participant_save, request.canonical_save, true, pawn_class);
+        }
+
+        bool read_seats(U::UObject* expected_pawn, U::UObject* expected_save, U::UObject* expected_stock,
+            bool guest, U::UClass* pawn_class)
+        {
             if (!live(world)) return false;
             auto* save_class = find<U::UClass>(save_path);
             auto* controller_class = find<U::UClass>(controller_path);
@@ -248,7 +271,7 @@ namespace
                 !field<U::FObjectProperty>(driver, STR("ServerConnection")) || object(driver, STR("ServerConnection")) ||
                 !pawn_class || !save_class || !controller_class || !local_class || !connection_class) return false;
             stock = object(instance, STR("SaveSlot_Ref"));
-            if (!exact(stock, save_class) || address(stock) != stock_address) return false;
+            if (!exact(stock, save_class) || stock != expected_stock) return false;
 
             auto* locals = field<U::FArrayProperty>(instance, STR("LocalPlayers"));
             auto* local_item = locals ? U::CastField<U::FObjectProperty>(locals->GetInner()) : nullptr;
@@ -270,7 +293,7 @@ namespace
             if (!live(local) || !local->IsA(local_class)) return false;
             host = controlled(local);
             if (!host || object(host, STR("Save")) != stock) return false;
-            if (!guest && address(host) == pawn_address && address(stock) == save_address)
+            if (!guest && host == expected_pawn && stock == expected_save)
             {
                 target = host;
                 target_seat = local;
@@ -291,7 +314,7 @@ namespace
                 auto* save = object(pawn, STR("Save"));
                 if (!exact(save, save_class)) return false;
                 guest_saves[static_cast<std::size_t>(index)] = save;
-                if (guest && address(pawn) == pawn_address && address(save) == save_address && save != stock)
+                if (guest && pawn == expected_pawn && save == expected_save && save != stock)
                 {
                     target = pawn;
                     target_seat = connection;
@@ -964,17 +987,9 @@ namespace
             wanted, objective_id, Quest.stackable_unit, &Quest == &missing_contact_objective);
     }
 
-    struct BoardObjective
+    std::vector<rewards::BoardObjective> read_board_objectives(std::string_view input)
     {
-        U::UClass* type{};
-        Guid guid{};
-        int units{};
-        int slot{};
-    };
-
-    std::vector<BoardObjective> read_board_objectives(std::string_view input, const Inventory& inventory)
-    {
-        std::vector<BoardObjective> objectives;
+        std::vector<rewards::BoardObjective> objectives;
         if (input.empty() || input.size() > 16 * 302 || input.back() == ',') return {};
         while (!input.empty())
         {
@@ -992,9 +1007,7 @@ namespace
                 units < -1 || !silverfish::content_paths::item_class(path)) return {};
             const std::wstring name(path.begin(), path.end());
             auto* type = find<U::UClass>(name.c_str());
-            if (!live(type) || !type->IsChildOf(inventory.base_class) || type->GetPathName() != name ||
-                std::ranges::find(objectives, type, &BoardObjective::type) != objectives.end() ||
-                std::ranges::find(objectives, guid, &BoardObjective::guid) != objectives.end()) return {};
+            if (!live(type) || type->GetPathName() != name) return {};
             objectives.push_back({type, guid, units});
             if (end == input.npos) break;
             input.remove_prefix(end + 1);
@@ -1002,7 +1015,7 @@ namespace
         return objectives;
     }
 
-    std::vector<U::UClass*> read_board_rewards(std::string_view input, const Inventory& inventory)
+    std::vector<U::UClass*> read_board_rewards(std::string_view input)
     {
         std::vector<U::UClass*> rewards;
         if (input.empty() || input.size() > 8 * 257 || input.back() == ',') return {};
@@ -1013,8 +1026,7 @@ namespace
             if (rewards.size() >= 8 || !silverfish::content_paths::item_class(path)) return {};
             const std::wstring name(path.begin(), path.end());
             auto* type = find<U::UClass>(name.c_str());
-            if (!live(type) || !type->IsChildOf(inventory.base_class) || type->GetPathName() != name ||
-                std::ranges::find(rewards, type) != rewards.end()) return {};
+            if (!live(type) || type->GetPathName() != name) return {};
             rewards.push_back(type);
             if (end == input.npos) break;
             input.remove_prefix(end + 1);
@@ -1022,39 +1034,50 @@ namespace
         return rewards;
     }
 
-    int redeem_board_objectives(const Lua& lua)
+    bool board_item(U::UClass* item, const Inventory& inventory)
     {
-        const auto fail = [&](std::string_view reason) { return reply(lua, false, reason); };
-        std::array<Address, 3> args{};
-        const bool has_rewards = lua.get_stack_size() == 9;
-        if (!available(lua, has_rewards ? 9 : 8) || !lua.is_string(4) || !lua.is_integer(5) || !lua.is_integer(6) ||
-            !lua.is_integer(7) || !lua.is_string(8) || (has_rewards && !lua.is_string(9)) || !read_addresses(lua, args))
-            return fail("board_objective_arguments_unqualified");
-        const std::string quest{lua.get_string()};
-        const auto final_step = lua.get_integer(), cash = lua.get_integer(), xp = lua.get_integer();
-        const std::string selection{lua.get_string()};
-        const std::string reward_paths = has_rewards ? std::string{lua.get_string()} : std::string{};
-        constexpr auto max_value = 2147483647;
-        if (!silverfish::content_paths::quest_id(std::string_view{quest}) ||
-            final_step < 1 || final_step > max_value || cash < 0 || cash > max_value || xp < 0 || xp > max_value)
-            return fail("board_objective_arguments_unqualified");
+        if (!live(item) || !item->IsChildOf(inventory.base_class)) return false;
+        const auto path = item->GetPathName();
+        return silverfish::content_paths::item_class(std::wstring_view{path}) && find<U::UClass>(path.c_str()) == item;
+    }
 
-        constexpr auto location = PartyWorld::current_campaign;
+    rewards::BoardRedemptionResult redeem_board(const rewards::BoardRedemptionRequest& request)
+    {
+        const auto fail = [](std::string_view reason) { return rewards::BoardRedemptionResult{false, reason, {}}; };
+        if (!U::IsInGameThreadRaw() || !silverfish::content_paths::quest_id(request.quest) ||
+            request.final_step < 1 || request.cash < 0 || request.xp < 0)
+            return fail("board_objective_arguments_unqualified");
         Party party;
         Inventory inventory;
-        if (!party.read(args[0], args[1], args[2], true, location) || !inventory.bind(false))
+        if (!party.read(request) || !inventory.bind(false))
             return fail("board_objective_exact_detached_guest_required");
-        auto objectives = read_board_objectives(selection, inventory);
-        const auto rewards = read_board_rewards(reward_paths, inventory);
-        if ((objectives.empty() && (selection != "-" || rewards.empty())) || (has_rewards && rewards.empty()))
+        const auto objectives = request.objectives;
+        const auto item_rewards = request.rewards;
+        if ((objectives.empty() && item_rewards.empty()) || objectives.size() > 16 || item_rewards.size() > 8)
             return fail("board_objective_arguments_unqualified");
         std::vector<U::UClass*> classes;
-        for (const auto& item : objectives) classes.push_back(item.type);
-        const std::wstring quest_name(quest.begin(), quest.end());
+        classes.reserve(objectives.size());
+        for (std::size_t index = 0; index < objectives.size(); ++index)
+        {
+            const auto& item = objectives[index];
+            const auto prior = objectives.first(index);
+            if (!board_item(item.type, inventory) || item.guid == Guid{} || item.units < -1 ||
+                std::ranges::find(classes, item.type) != classes.end() ||
+                std::ranges::find(prior, item.guid, &rewards::BoardObjective::guid) != prior.end())
+                return fail("board_objective_arguments_unqualified");
+            classes.push_back(item.type);
+        }
+        for (std::size_t index = 0; index < item_rewards.size(); ++index)
+        {
+            const auto prior = item_rewards.first(index);
+            if (!board_item(item_rewards[index], inventory) || std::ranges::find(prior, item_rewards[index]) != prior.end())
+                return fail("board_objective_arguments_unqualified");
+        }
+        const std::wstring quest_name(request.quest);
         const auto matches_recipe = [&] {
             return objective_recipe(party.stock, quest_name.c_str(), classes.empty() ? nullptr : classes.front(),
-                static_cast<int>(cash), nullptr, nullptr, WirePhase::active, static_cast<int>(final_step),
-                static_cast<int>(xp), 0, nullptr, classes, rewards);
+                request.cash, nullptr, nullptr, WirePhase::active, request.final_step,
+                request.xp, 0, nullptr, classes, item_rewards);
         };
         if (!matches_recipe()) return fail("board_objective_active_recipe_required");
         BoardDeposit deposit{U::FName{quest_name.c_str(), U::FNAME_Find}};
@@ -1091,7 +1114,7 @@ namespace
         };
         const auto same_party = [&] {
             Party current;
-            return current.read(args[0], args[1], args[2], true, location) && party.same_identity(current);
+            return current.read(request) && party.same_identity(current);
         };
         const auto guid_count = [&](const Guid& guid, std::size_t first) {
             int found = 0;
@@ -1103,14 +1126,16 @@ namespace
             }
             return found;
         };
-        for (auto& item : objectives)
+        std::array<int, 16> slots{};
+        for (std::size_t selection = 0; selection < objectives.size(); ++selection)
         {
+            const auto& item = objectives[selection];
             Inventory::Match match;
             if (!inventory.locate(party.detached, item.guid, match) || match.count != 1 || match.backpack_index < 0 ||
                 inventory.klass(match.row) != item.type || inventory.ammo->GetPropertyValueInContainer(match.row) != item.units ||
                 guid_count(item.guid, 1) != 0) return fail("board_objective_selection_changed");
-            item.slot = match.backpack_index;
-            for (int index = 0; index < item.slot; ++index)
+            slots[selection] = match.backpack_index;
+            for (int index = 0; index < match.backpack_index; ++index)
                 if (inventory.klass(from_rows.GetRawPtr(index)) == item.type) return fail("board_objective_first_stack_changed");
         }
 
@@ -1124,25 +1149,27 @@ namespace
         {
             const auto* type = inventory.klass(planned_to.GetRawPtr(index));
             // Isolate these classes so the stock pickup can't merge a reward into the host's own stack.
-            if (std::ranges::find(classes, type) != classes.end() || std::ranges::find(rewards, type) != rewards.end())
+            if (std::ranges::find(classes, type) != classes.end() || std::ranges::find(item_rewards, type) != item_rewards.end())
                 planned_to.RemoveValues(index, 1);
         }
         const int host_rows = planned_to.Num();
-        if (host_rows + std::max(objectives.size(), rewards.size()) > max_inventory ||
-            planned_from.Num() + rewards.size() > max_inventory)
+        if (host_rows + std::max(objectives.size(), item_rewards.size()) > max_inventory ||
+            planned_from.Num() + item_rewards.size() > max_inventory)
             return fail("board_objective_inventory_full");
 
         std::vector<Guid> consumed;
         std::vector<int> removed;
-        for (const auto& item : objectives)
+        for (std::size_t selection = 0; selection < objectives.size(); ++selection)
         {
+            const auto& item = objectives[selection];
+            const auto slot = slots[selection];
             auto* defaults = item.type->GetClassDefaultObject().Get();
             auto* stacks = field<U::FBoolProperty>(defaults, STR("Stacks"));
             if (!stacks || !defaults->HasAnyFlags(U::RF_ClassDefaultObject))
                 return fail("board_objective_stack_layout_unqualified");
             const bool stackable = stacks->GetPropertyValueInContainer(defaults);
             if (stackable && item.units < 1) return fail("board_objective_quantity_changed");
-            const void* moving = original.GetRawPtr(item.slot);
+            const void* moving = original.GetRawPtr(slot);
             Value portion(nullptr, {inventory.row}), remainder(nullptr, {inventory.row});
             Guid spent = item.guid;
             if (stackable && item.units > 1)
@@ -1158,11 +1185,11 @@ namespace
                     !split_row_matches(inventory, moving, remainder.get(), item.units - 1, item.guid))
                     return fail("board_objective_stock_split_unverified");
                 moving = portion.get();
-                auto* row = planned_from.GetRawPtr(item.slot);
+                auto* row = planned_from.GetRawPtr(slot);
                 inventory.row->CopyCompleteValue(row, remainder.get());
                 if (!inventory.identical(row, remainder.get())) return fail("board_objective_remainder_unverified");
             }
-            else removed.push_back(item.slot);
+            else removed.push_back(slot);
             if (std::ranges::find(consumed, spent) != consumed.end()) return fail("board_objective_guid_collision");
             consumed.push_back(spent);
             auto* destination = planned_to.GetRawPtr(planned_to.AddValue());
@@ -1192,7 +1219,7 @@ namespace
                 redeemed = deposit.redeem(party);
                 if (!objectives.empty()) planned_to.RemoveValues(host_rows, static_cast<int>(objectives.size()));
                 redeemed = redeemed && inventories[0].unchanged();
-                if (redeemed && !rewards.empty())
+                if (redeemed && !item_rewards.empty())
                 {
                     // The stock callback creates these complete inventory rows, including any item-specific metadata.
                     U::FScriptArrayHelper awarded(inventory.backpack, to);
@@ -1202,8 +1229,8 @@ namespace
                     for (int index = 0; index < prior_host.Num(); ++index)
                         original_ids.push_back(inventory.identity(prior_host.GetRawPtr(index)));
                     std::ranges::sort(original_ids);
-                    const bool expected_size = awarded.Num() == host_rows + static_cast<int>(rewards.size());
-                    std::vector<U::UClass*> outstanding{rewards};
+                    const bool expected_size = awarded.Num() == host_rows + static_cast<int>(item_rewards.size());
+                    std::vector<U::UClass*> outstanding(item_rewards.begin(), item_rewards.end());
                     std::vector<Guid> granted;
                     redeemed = expected_size && inventories[1].unchanged(1);
                     for (int index = 0; redeemed && index < awarded.Num(); ++index)
@@ -1248,15 +1275,48 @@ namespace
             restore(0, from);
             return fail("mutation_unverified_stock_board_objective_debit");
         }
+        return {true, "redeemed", std::move(consumed)};
+    }
+
+    int redeem_board_objectives_lua(const Lua& lua)
+    {
+        const auto fail = [&](std::string_view reason) { return reply(lua, false, reason); };
+        std::array<Address, 3> args{};
+        const bool has_rewards = lua.get_stack_size() == 9;
+        if (!available(lua, has_rewards ? 9 : 8) || !lua.is_string(4) || !lua.is_integer(5) || !lua.is_integer(6) ||
+            !lua.is_integer(7) || !lua.is_string(8) || (has_rewards && !lua.is_string(9)) || !read_addresses(lua, args))
+            return fail("board_objective_arguments_unqualified");
+        const std::string quest{lua.get_string()};
+        const auto final_step = lua.get_integer(), cash = lua.get_integer(), xp = lua.get_integer();
+        const std::string selection{lua.get_string()};
+        const std::string reward_paths = has_rewards ? std::string{lua.get_string()} : std::string{};
+        constexpr auto max_value = 2147483647;
+        if (!silverfish::content_paths::quest_id(std::string_view{quest}) ||
+            final_step < 1 || final_step > max_value || cash < 0 || cash > max_value || xp < 0 || xp > max_value)
+            return fail("board_objective_arguments_unqualified");
+
+        auto* pawn_class = find<U::UClass>(pawn_path);
+        auto* pawn = campaign_pawn(args[0], pawn_class);
+        auto* world = current_campaign_world(pawn, pawn_class);
+        if (!world) return fail("board_objective_exact_detached_guest_required");
+        const auto objectives = read_board_objectives(selection);
+        const auto item_rewards = read_board_rewards(reward_paths);
+        if ((objectives.empty() && (selection != "-" || item_rewards.empty())) || (has_rewards && item_rewards.empty()))
+            return fail("board_objective_arguments_unqualified");
+        const std::wstring quest_name(quest.begin(), quest.end());
+        const auto result = rewards::redeem_board_objectives({world, pawn, reinterpret_cast<U::UObject*>(args[1]),
+            reinterpret_cast<U::UObject*>(args[2]), quest_name, static_cast<int>(final_step),
+            static_cast<int>(cash), static_cast<int>(xp), objectives, item_rewards});
+        if (!result.redeemed) return fail(result.message);
         std::string receipt;
-        for (const auto& guid : consumed)
+        for (const auto& guid : result.consumed)
         {
             if (!receipt.empty()) receipt += ',';
             receipt += guid_text(guid);
         }
-        const auto result = reply(lua, true, "redeemed");
+        const auto returned = reply(lua, true, result.message);
         lua.set_string(receipt);
-        return result + 1;
+        return returned + 1;
     }
 
     template <bool MeetBroker>
@@ -1912,6 +1972,12 @@ namespace
     }
 }
 
+silverfish::native_quest_rewards::BoardRedemptionResult silverfish::native_quest_rewards::redeem_board_objectives(
+    const BoardRedemptionRequest& request)
+{
+    return redeem_board(request);
+}
+
 bool silverfish::native_quest_rewards::active_dead_drop(U::UObject* canonical_save, U::UObject* item)
 {
     if (!live(item) || !exact(canonical_save, find<U::UClass>(save_path))) return false;
@@ -1947,7 +2013,7 @@ void silverfish::native_quest_rewards::register_lua(RC::LuaMadeSimple::Lua& lua)
     lua.register_function("SilverfishStagePocketWatchObjective", stage_objective<pocket_watch_objective>);
     lua.register_function("SilverfishStageSavloRingObjective", stage_objective<savlo_ring_objective>);
     lua.register_function("SilverfishStageMolassesObjective", stage_objective<molasses_objective>);
-    lua.register_function("SilverfishRedeemBoardObjectives", redeem_board_objectives);
+    lua.register_function("SilverfishRedeemBoardObjectives", redeem_board_objectives_lua);
     lua.register_function("SilverfishStageSavloKeycardObjective", stage_objective<savlo_keycard_objective>);
     lua.register_function("SilverfishStagePumpRoomObjective", stage_objective<pump_room_objective>);
     lua.register_function("SilverfishStageStoneMazeObjective", stage_objective<stone_maze_objective>);
