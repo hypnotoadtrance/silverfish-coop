@@ -3700,7 +3700,7 @@ namespace
         return parsed.ec == std::errc{} && parsed.ptr == end;
     }
 
-    constexpr std::size_t max_container_report = 8192;
+    constexpr std::size_t max_container_report = 31'600;
     constexpr std::size_t max_container_results = 8;
     constexpr std::size_t max_container_row_text = 1800;
 
@@ -6501,28 +6501,30 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
     if (source_index < 0) return conflict;
     const auto* source_row = live_bag.GetRawPtr(source_index);
     auto* source_type = Unreal::Cast<Unreal::UClass>(inventory.row_class(source_row));
+    const bool starter = silverfish::native_guest_consumable::qualifies_starter_bag(source_type);
     auto* never_drop = field<Unreal::FBoolProperty>(inventory.type->GetStruct().Get(),
         STR("NeverDrop_21_57B44A714ED0B2B1776A5DA7627B4A8D"));
-    if (!silverfish::native_guest_consumable::qualifies_stock_container(source_type) ||
+    if ((!starter && !silverfish::native_guest_consumable::qualifies_stock_container(source_type)) ||
         source_type->GetPathName() != RC::to_wstring(report->source_class) || !never_drop ||
-        never_drop->GetPropertyValueInContainer(source_row) ||
+        (!starter && never_drop->GetPropertyValueInContainer(source_row)) ||
         inventory.ammo->GetPropertyValueInContainer(source_row) != report->source_before) return conflict;
 
-    // The stock inherited use declares the classes it can grant. Match those
-    // classes without executing the use or constructing another copy of its items.
-    auto* defaults = source_type->GetClassDefaultObject().Get();
-    auto* contents = field<Unreal::FArrayProperty>(source_type, STR("Contents"));
-    auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
-    if (!defaults || !entry) return row_error;
-    Unreal::FScriptArrayHelper choices(contents, contents->ContainerPtrToValuePtr<void>(defaults));
     auto* base = inventory.item_class->GetMetaClass().Get();
     std::vector<Unreal::UClass*> rewards;
-    for (int index = 0; index < choices.Num(); ++index)
+    if (!starter)
     {
-        auto* type = Unreal::Cast<Unreal::UClass>(entry->GetObjectPropertyValue(choices.GetRawPtr(index)));
-        if (live(type) && base && type != base && type->IsChildOf(base)) rewards.push_back(type);
+        auto* defaults = source_type->GetClassDefaultObject().Get();
+        auto* contents = field<Unreal::FArrayProperty>(source_type, STR("Contents"));
+        auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
+        if (!defaults || !entry) return row_error;
+        Unreal::FScriptArrayHelper choices(contents, contents->ContainerPtrToValuePtr<void>(defaults));
+        for (int index = 0; index < choices.Num(); ++index)
+        {
+            auto* type = Unreal::Cast<Unreal::UClass>(entry->GetObjectPropertyValue(choices.GetRawPtr(index)));
+            if (live(type) && base && type != base && type->IsChildOf(base)) rewards.push_back(type);
+        }
+        if (report->results.size() > rewards.size()) return row_error;
     }
-    if (report->results.size() > rewards.size()) return row_error;
 
     const auto additions = std::ranges::count_if(report->results, [](const auto& row) { return !row.before; });
     if (live_bag.Num() - 1 + additions > max_inventory) return "native_personal_consumable_container_capacity";
@@ -6540,10 +6542,23 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
 
     for (const auto& row : report->results)
     {
-        const auto path = RC::to_wstring(row.item_class);
-        const auto authored = std::ranges::find_if(rewards, [&](auto* type) { return type && type->GetPathName() == path; });
-        if (authored == rewards.end()) return row_error;
-        auto* type = std::exchange(*authored, nullptr);
+        Unreal::UClass* type{};
+        if (starter)
+        {
+            // The local stock bag rolls its instance contents. Preserve the exact
+            // resulting rows and never roll a second starter bag on the host.
+            type = load_inventory_class(row.item_class, base);
+            if (!type || silverfish::native_guest_consumable::qualifies_starter_bag(type)) return row_error;
+        }
+        else
+        {
+            const auto path = RC::to_wstring(row.item_class);
+            const auto authored = std::ranges::find_if(rewards, [&](auto* candidate) {
+                return candidate && candidate->GetPathName() == path;
+            });
+            if (authored == rewards.end()) return row_error;
+            type = std::exchange(*authored, nullptr);
+        }
         Value typed(inventory.type->AllocateAndInitializeValue(), {inventory.type});
         if (!typed || !import_bootstrap_row(context, inventory, typed.get(), row.guid, type, row.text) ||
             inventory.ammo->GetPropertyValueInContainer(typed.get()) != row.after ||

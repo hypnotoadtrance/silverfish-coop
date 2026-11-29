@@ -17,6 +17,10 @@ ANGLER_COLORS = "native_angler_colors"
 ANGLER_MAP = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
 OBSERVER_OPACITY = "native_observer_opacity"
 CANISTERS = "native_explosive_canisters"
+MOBILE_CANISTERS = "native_mobile_canisters"
+MOBILE_CANISTER_VIEW = "native_mobile_canister_view"
+RESIDENT_MOBILE_CANISTERS = "native-resident-mobile-canisters-project"
+MAX_MOBILE_CANISTER_BYTES = 256 * 99
 FIXED_EXPLOSIVES = "native_fixed_explosives"
 ACID_POOLS = "native_acid_pools"
 ACID_POOL_VIEW = "native_acid_pool_view"
@@ -49,6 +53,7 @@ _MAX_ACID_POOLS = 64
 _MAX_DYNAMIC_ACID_SIZE = 4
 _ACID_STATE = re.compile(r"([A-Za-z0-9_]{1,96}):[afe]((?::[-.0-9,]+){3}(?::[0-9]{1,2}\.[0-9]{3})?)?")
 _ACID_VECTOR = re.compile(r"-?[0-9]{1,8}\.[0-9]{3}(?:,-?[0-9]{1,8}\.[0-9]{3}){2}")
+_MOBILE_CANISTER_STATE = re.compile(r"([A-Za-z0-9_]{1,96}):[012]")
 
 
 def valid_acid_pools(states):
@@ -92,6 +97,22 @@ def acid_resident_reply(raw, fields):
 
 def fixed_resident_reply(raw, fields):
     return _resident_roster_reply(raw, fields, "native-resident-fixed-explosives-reply", FIXED_EXPLOSIVE_VIEW)
+
+
+def mobile_canister_resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-mobile-canisters-reply", MOBILE_CANISTER_VIEW)
+
+
+def valid_mobile_canisters(states):
+    if type(states) is not list or not 0 < len(states) <= MAX_SENSORS:
+        return False
+    previous = ""
+    for row in states:
+        match = _MOBILE_CANISTER_STATE.fullmatch(row) if type(row) is str else None
+        if not match or match[1] <= previous:
+            return False
+        previous = match[1]
+    return True
 
 
 async def _project_resident_roster(playback, client, visit, action, view, states):
@@ -163,6 +184,19 @@ class AcidPoolPlayback:
             return updated
         self.retry = (fingerprint, time.monotonic() + 1)
         return game
+
+
+class MobileCanisterPlayback:
+    def __init__(self):
+        self.applied = None
+        self.retry = None
+
+    async def project_resident(self, client, frame, visit):
+        if not _current_roster(client, frame, visit):
+            return
+        states = frame.get("actors")
+        if valid_mobile_canisters(states):
+            await _project_resident_roster(self, client, visit, RESIDENT_MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, states)
 
 
 def valid_angler_colors(row):

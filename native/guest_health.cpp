@@ -1,5 +1,11 @@
 #include "guest_health.hpp"
 #include "guest_join.hpp"
+#include "guest_regen.hpp"
+#include "guest_sickness.hpp"
+#include "host_guest_save.hpp"
+#include "local_bridge.hpp"
+#include "resident_party_view.hpp"
+#include "save_copy.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -9,6 +15,7 @@
 #include <utility>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
+#include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
@@ -69,7 +76,7 @@ namespace
         U::FNameProperty* key{};
         U::FIntProperty* value{};
         U::FScriptMapLayout layout{};
-        U::FIntProperty* pawn_intoxication{};
+        U::FIntProperty *pawn_intoxication{}, *pawn_sickness{};
 
         bool bind_schema(U::UObject* player, U::UObject* view)
         {
@@ -91,6 +98,7 @@ namespace
                 if (!qualified(index, view_type)) return false;
             if (!qualified(maximum, player_type)) return false;
             pawn_intoxication = field<U::FIntProperty>(player_type, STR("Intoxication"));
+            pawn_sickness = field<U::FIntProperty>(player_type, STR("Sickness"));
             flags = field<U::FMapProperty>(view_type, STR("Flags"));
             key = flags ? U::CastField<U::FNameProperty>(flags->GetKeyProp()) : nullptr;
             value = flags ? U::CastField<U::FIntProperty>(flags->GetValueProp()) : nullptr;
@@ -240,6 +248,22 @@ namespace
     {
         return index >= fatigue && index <= sickness;
     }
+
+    void append_stock_vitals(std::string& frame, std::string_view name, const silverfish::StockVitals& vitals)
+    {
+        frame.append("native-guest-vitals\t");
+        silverfish::local_bridge::append_status_text(frame, name);
+        for (const auto value : {vitals.food, vitals.regen, vitals.stim})
+        {
+            frame.push_back('\t');
+            silverfish::local_bridge::append_status_number(frame, value);
+        }
+        for (const auto value : {vitals.fatigue, vitals.intox, vitals.sickness})
+            frame.append("\t").append(std::to_string(value));
+        frame.push_back('\t');
+        silverfish::local_bridge::append_status_number(frame, vitals.rads);
+        frame.push_back('\n');
+    }
 }
 
 std::optional<health::OrdinaryDamage> health::observe_ordinary(const session_observation::Snapshot& snapshot,
@@ -278,6 +302,47 @@ void health::retire_ordinary()
     retire_ordinary_damage();
 }
 
+void health::append_resident_vitals(std::string& frame, const session_observation::Pawn& pawn)
+{
+    if (const auto vitals = read_stock_vitals(pawn.actor, pawn.save)) append_stock_vitals(frame, pawn.name, *vitals);
+}
+
+void health::append_resident_host_vitals(std::string& frame, session_observation::Snapshot& snapshot,
+    std::span<const native_host_guest_save::LiveGuest> guests)
+{
+    if (!U::IsInGameThreadRaw() || snapshot.server_connection || snapshot.pawns.empty() ||
+        guests.size() > session_observation::host_roster_limit) return;
+    auto& local = snapshot.pawns.front();
+    std::array<U::UObject*, session_observation::host_roster_limit> admitted{};
+    std::ranges::transform(guests, admitted.begin(), [](const auto& guest) { return guest.pawn; });
+    const auto pawns = std::span{admitted}.first(guests.size());
+    native_guest_regen::retain_resident(pawns);
+    native_guest_sickness::retain_resident(pawns);
+    append_resident_vitals(frame, local);
+    for (const auto& guest : guests)
+    {
+        native_guest_sickness::observe_resident(guest.pawn, guest.save, local.save);
+        const auto result = native_guest_regen::pulse_resident(guest.pawn, guest.save, local.save,
+            !native_resident_party_view::downed(snapshot.world, guest.pawn));
+        if (result.starts_with("mutation_unverified_"))
+            frame.append("diagnostic\tnative guest regeneration: ").append(result).push_back('\n');
+        const auto pawn = std::ranges::find(snapshot.pawns, guest.pawn, &session_observation::Pawn::actor);
+        if (pawn == snapshot.pawns.end() || pawn->save != guest.save) continue;
+        if (const auto vitals = read_stock_vitals(guest.pawn, guest.save))
+        {
+            // The host census precedes the pulse. Send health and its ceiling from the same stock state.
+            if (pawn->health) pawn->health = vitals->health;
+            append_stock_vitals(frame, pawn->name, *vitals);
+        }
+    }
+}
+
+void health::retire_resident_host_vitals()
+{
+    native_guest_regen::retain_resident({});
+    native_guest_sickness::retain_resident({});
+}
+
 std::optional<health::Prepared> health::prepare(std::span<const std::string_view> fields, bool ordinary)
 {
     if (!U::IsInGameThreadRaw() || !binding.id || binding.ordinary != ordinary || (fields.size() != 9 && fields.size() != 11 &&
@@ -312,16 +377,23 @@ std::optional<health::Prepared> health::prepare(std::span<const std::string_view
     {
         const auto flags = binding.read_flags();
         if (!flags) return {};
-        for (std::size_t index = fatigue; index <= sickness; ++index)
-            if (operation.values[index] && *operation.values[index] != (*flags)[index - fatigue]) return {};
-        if (operation.values[intoxication] &&
-            binding.pawn_intoxication->GetPropertyValueInContainer(seat->pawn) != *operation.values[intoxication])
-            return {};
+        if (ordinary)
+        {
+            if (operation.values[sickness] && !binding.pawn_sickness) return {};
+        }
+        else
+        {
+            for (std::size_t index = fatigue; index <= sickness; ++index)
+                if (operation.values[index] && *operation.values[index] != (*flags)[index - fatigue]) return {};
+            if (operation.values[intoxication] &&
+                binding.pawn_intoxication->GetPropertyValueInContainer(seat->pawn) != *operation.values[intoxication])
+                return {};
+        }
     }
     // The Lua path refreshes the stock inventory info when these fields change.
     const auto food_changed = operation.values[food] && !matches(binding.read_numeric(food), *operation.values[food]);
     const auto rads_changed = operation.values[radiation] && !matches(binding.read_numeric(radiation), *operation.values[radiation]);
-    if (food_changed || rads_changed)
+    if (!ordinary && (food_changed || rads_changed))
     {
         auto* menus = field<U::FArrayProperty>(seat->controller, STR("MenuStack"));
         if (!menus || U::FScriptArrayHelper(menus, menus->ContainerPtrToValuePtr<void>(seat->controller)).Num() != 0)
@@ -339,8 +411,21 @@ std::optional<std::string> health::apply(const Prepared& operation)
     if (!seat || !binding.current(*seat)) return {};
     auto* pawn = seat->pawn;
     auto* save = binding.save.Get();
+    const auto& values = operation.values;
+    if (binding.ordinary && (values[fatigue] || values[intoxication] || values[sickness]))
+    {
+        const auto to_flag = [](std::optional<double> value) {
+            return value.transform([](double flag) { return static_cast<std::int32_t>(flag); });
+        };
+        if (!native_guest_sickness::project_vital_flags(save,
+                {to_flag(values[fatigue]), to_flag(values[intoxication]), to_flag(values[sickness])})) return {};
+        if (const auto value = to_flag(values[intoxication]))
+            binding.pawn_intoxication->SetPropertyValueInContainer(pawn, *value);
+        if (const auto value = to_flag(values[sickness]))
+            binding.pawn_sickness->SetPropertyValueInContainer(pawn, std::clamp(*value, 0, 120));
+    }
     for (const auto index : {maximum, hit_points, food, regeneration, stimulant, radiation})
-        if (const auto value = operation.values[index]; value && !matches(binding.read_numeric(index), *value))
+        if (const auto value = values[index]; value && !matches(binding.read_numeric(index), *value))
             binding.numeric[index]->SetPropertyValueInContainer(index == maximum ? pawn : save, *value);
 
     auto actual = operation.values;
@@ -352,6 +437,9 @@ std::optional<std::string> health::apply(const Prepared& operation)
             if (actual[index]) actual[index] = (*flags)[index - fatigue];
         if (actual[intoxication] &&
             binding.pawn_intoxication->GetPropertyValueInContainer(pawn) != *actual[intoxication]) return {};
+        if (binding.ordinary && actual[sickness] &&
+            binding.pawn_sickness->GetPropertyValueInContainer(pawn) !=
+                std::clamp(static_cast<std::int32_t>(*actual[sickness]), 0, 120)) return {};
     }
     std::string reply;
     reply.reserve(operation.count * 16 + 1);

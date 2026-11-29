@@ -3,6 +3,7 @@
 #include "anomaly_fields.hpp"
 #include "enemy_loot.hpp"
 #include "guest_regen.hpp"
+#include "session_observation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
@@ -49,7 +51,7 @@ namespace
     constexpr auto resolve_psy_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:Resolve_PsyAttack");
     constexpr auto psy_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C:PsyAttack");
     constexpr auto owner = STR("SilverfishCoopNative");
-    constexpr int max_entries = 4;
+    constexpr auto max_entries = silverfish::session_observation::host_roster_limit;
     constexpr int max_flags = 16384;
     constexpr auto lease = std::chrono::seconds(2);
 
@@ -73,6 +75,11 @@ namespace
     bool shadow_enabled()
     {
         return opt_in("SILVERFISH_COOP_NATIVE_ZONE") && opt_in("SILVERFISH_COOP_NATIVE_GUEST_SAVE");
+    }
+
+    bool resident_enabled()
+    {
+        return shadow_enabled() && opt_in("SILVERFISH_COOP_RESIDENT_TITLE");
     }
 
     bool sickness_routing{}, crossroads_routing{}, shadow_routing{};
@@ -241,6 +248,20 @@ namespace
             if (!pair) return false;
             value->SetPropertyValue(pair, expected);
             return map->Num() == count + (before.found ? 0 : 1) && read(name) == Flag{true, expected};
+        }
+
+        void restore(const U::FName& name, Flag expected) const
+        {
+            const auto before = read(name);
+            if (!before.found) return;
+            if (expected.found)
+            {
+                write(name, before, expected.value);
+                return;
+            }
+            const auto index = map->FindPairIndex(&name, layout, [&](const void* raw) { return key->GetValueTypeHash(raw); },
+                [&](const void* a, const void* b) { return key->Identical(a, b); });
+            if (index >= 0) map->RemoveAt(index, layout);
         }
     };
 
@@ -532,6 +553,38 @@ namespace
         return 2;
     }
 
+    std::pair<bool, std::string_view> renew(U::UObject* pawn, U::UObject* guest, U::UObject* stock)
+    {
+        if (!available() || !pawn || !guest || !stock || guest == stock) return {false, "refused_sickness_scope"};
+        if (!schema_bound) schema_bound = schema.bind();
+        if (!schema_bound) return {false, "refused_stock_sickness_schema"};
+        auto* instance = object(pawn, STR("As Game Instance FP"));
+        auto* existing = entry_for(pawn);
+        if (!silverfish::native_guest_regen::qualifies_detached_guest(pawn, guest, stock))
+            return {false, "refused_detached_binding"};
+        if (existing && existing->guest.Get() == guest && existing->stock.Get() == stock && existing->instance.Get() == instance)
+        {
+            existing->expires = Clock::now() + lease;
+            return {true, existing->proof.status};
+        }
+        Flags detached_flags, stock_flags;
+        if (!detached_flags.bind(guest) || !stock_flags.bind(stock)) return {false, "refused_detached_binding"};
+        const auto active = generation.load(std::memory_order_acquire);
+        const auto empty = std::ranges::find_if(entries, [active](const Entry& entry) {
+            return entry.generation != active || !entry.pawn.Get();
+        });
+        if (!existing && empty == entries.end()) return {false, "refused_sickness_roster_full"};
+        auto& entry = existing ? *existing : *empty;
+        entry = {};
+        entry.pawn = pawn;
+        entry.guest = guest;
+        entry.stock = stock;
+        entry.instance = instance;
+        entry.expires = Clock::now() + lease;
+        entry.generation = active;
+        return {true, entry.proof.status};
+    }
+
     int set_scope(const Lua& lua)
     {
         if (!available() || lua.get_stack_size() != 3 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3))
@@ -541,9 +594,6 @@ namespace
         const auto stock_address = lua.get_integer();
         if (pawn_address <= 0 || guest_address <= 0 || stock_address <= 0 || guest_address == stock_address)
             return result(lua, false, "refused_sickness_scope");
-        if (!schema_bound) schema_bound = schema.bind();
-        if (!schema_bound) return result(lua, false, "refused_stock_sickness_schema");
-
         auto* existing = entry_for(static_cast<Address>(pawn_address));
         auto* pawn = existing ? existing->pawn.Get() : nullptr;
         if (!pawn)
@@ -555,30 +605,10 @@ namespace
         auto* guest = object(pawn, STR("Save"));
         auto* instance = object(pawn, STR("As Game Instance FP"));
         auto* stock = object(instance, STR("SaveSlot_Ref"));
-        Flags detached_flags, stock_flags;
-        if (address(guest) != static_cast<Address>(guest_address) || address(stock) != static_cast<Address>(stock_address) ||
-            !silverfish::native_guest_regen::qualifies_detached_guest(pawn, guest, stock) ||
-            !detached_flags.bind(guest) || !stock_flags.bind(stock))
+        if (address(guest) != static_cast<Address>(guest_address) || address(stock) != static_cast<Address>(stock_address))
             return result(lua, false, "refused_detached_binding");
-        if (existing && existing->guest.Get() == guest && existing->stock.Get() == stock && existing->instance.Get() == instance)
-        {
-            existing->expires = Clock::now() + lease;
-            return result(lua, true, existing->proof.status);
-        }
-        const auto active = generation.load(std::memory_order_acquire);
-        const auto empty = std::ranges::find_if(entries, [active](const Entry& entry) {
-            return entry.generation != active || !entry.pawn.Get();
-        });
-        if (!existing && empty == entries.end()) return result(lua, false, "refused_sickness_roster_full");
-        auto& entry = existing ? *existing : *empty;
-        entry = {};
-        entry.pawn = pawn;
-        entry.guest = guest;
-        entry.stock = stock;
-        entry.instance = instance;
-        entry.expires = Clock::now() + lease;
-        entry.generation = active;
-        return result(lua, true, entry.proof.status);
+        const auto [ok, status] = renew(pawn, guest, stock);
+        return result(lua, ok, status);
     }
 
     int read(const Lua& lua)
@@ -732,10 +762,50 @@ bool silverfish::native_guest_sickness::barter_psy(U::UObject* pawn, U::UObject*
     return true;
 }
 
+bool silverfish::native_guest_sickness::project_vital_flags(U::UObject* private_save,
+    const std::array<std::optional<std::int32_t>, 3>& values)
+{
+    constexpr auto excluded = static_cast<U::EObjectFlags>(U::RF_ClassDefaultObject | U::RF_ArchetypeObject |
+        U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+    if (!U::IsInGameThreadRaw() || !private_save || private_save->IsUnreachable() ||
+        private_save->HasAnyFlags(excluded) || !private_save->GetOuterPrivate() ||
+        private_save->GetOuterPrivate()->GetPathName() != STR("/Engine/Transient")) return false;
+    Flags flags;
+    if (!flags.bind(private_save)) return false;
+    static const std::array names{U::FName{STR("Player_Fatigue")}, U::FName{STR("Player_Intox")}, U::FName{STR("Sickness")}};
+    std::array<Flag, names.size()> before{};
+    std::array<bool, names.size()> changed{};
+    for (std::size_t index = 0; index < names.size(); ++index)
+    {
+        if (!values[index]) continue;
+        before[index] = flags.read(names[index]);
+        changed[index] = before[index].value != *values[index];
+        if (!changed[index] || flags.write(names[index], before[index], *values[index])) continue;
+        for (std::size_t rollback = 0; rollback <= index; ++rollback)
+            if (changed[rollback]) flags.restore(names[rollback], before[rollback]);
+        return false;
+    }
+    return true;
+}
+
+void silverfish::native_guest_sickness::observe_resident(U::UObject* pawn, U::UObject* detached, U::UObject* stock)
+{
+    static const bool enabled = resident_enabled();
+    if (enabled) renew(pawn, detached, stock);
+}
+
+void silverfish::native_guest_sickness::retain_resident(std::span<U::UObject* const> pawns)
+{
+    static const bool enabled = resident_enabled();
+    if (!enabled || !available()) return;
+    for (auto& entry : entries)
+        if (std::ranges::find(pawns, entry.pawn.Get()) == pawns.end()) entry = {};
+}
+
 void silverfish::native_guest_sickness::install_hooks()
 {
     if (callback != Hook::ERROR_ID) return;
-    sickness_routing = enabled();
+    sickness_routing = enabled() || resident_enabled();
     shadow_routing = shadow_enabled();
     // Default Crossroads Flayers can infect a guest through the shared GameInstance.
     crossroads_routing = shadow_routing && opt_in("SILVERFISH_COOP_NATIVE_CROSSROADS_ROSTER");

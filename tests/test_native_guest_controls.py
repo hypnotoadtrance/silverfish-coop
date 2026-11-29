@@ -568,6 +568,28 @@ class NativeGuestHealthViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("regen", frame)
         self.assertNotIn("stim", frame)
 
+    async def test_native_status_projects_only_the_recipient_passive_effects(self):
+        character = str(self.token)
+        host_pawn = "Player_FP_C Host"
+        member = {"connected": True, "alias": "guest2", "pawn": self.pawn}
+        status = (
+            f"schema\t1\nseq\t12\nsession\thost\thosting\t{self.area}\t0\t1\n"
+            f"pawn\tlocal\t{host_pawn}\t230\t1\t2\t3\tController\t250\n"
+            f"pawn\tguest2\t{self.pawn}\t77\t1\t2\t3\tController2\t250\n"
+            f"native-guest-vitals\t{host_pawn}\t190\t230\t0\t11\t0\t0\t0\n"
+            f"native-guest-vitals\t{self.pawn}\t54.2\t112.8\t3\t32\t9\t104\t1.7\n"
+        )
+        game = runtime.Bridge(Path("unused"), None)._parse_status(status, cache=False)
+        frame = native_guest_ui.health_frame(game, self.epoch, character, member,
+                                             {"character_id": character, "downed": False})
+        self.client.gameplay[native_guest_ui.HEALTH] = frame
+        await self.view.sync_health(self.client, True)
+        self.assertEqual((self.body["health"], self.body["max_health"]), (77, 250))
+        self.assertEqual(self.game[native_guest_ui.VITALS], {
+            self.pawn: {"food": 54.2, "regen": 112.8, "stim": 3, "fatigue": 32,
+                        "intox": 9, "sickness": 104, "rads": 1.7},
+        })
+
     async def test_radiation_can_change_and_clear_without_changing_health(self):
         self.frame["rads"] = 1.7
         await self.view.sync_health(self.client, True)

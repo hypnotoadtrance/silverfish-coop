@@ -16,7 +16,8 @@ INPUT = ACTION.encode("ascii") + b"\t"
 REPLY = ACTION + "-reply"
 RESULT = "native_resident_personal_consumable"
 MAX_BODY = 512
-MAX_CONTAINER_BODY = 8192
+MAX_CONTAINER_BODY = 31_600
+_CONTAINER_PREFIXES = ("kit|", "mail|")
 _RECEIPTS_PER_VISIT = 64
 _STATUS_SEQUENCE = re.compile(r"0|[1-9][0-9]{0,15}")
 _REFUSAL = re.compile(r"(?:native_personal_consumable_|mutation_unverified_)[a-z0-9_]{1,96}")
@@ -66,12 +67,18 @@ def parse_container(body: str) -> tuple[str, str, int, tuple[str, ...]]:
     if not isinstance(body, str) or not 0 < len(body) <= MAX_CONTAINER_BODY or not body.isascii():
         raise ValueError("Invalid stock container use")
     kind, source, item_class, previous, output = body.split("|")
-    rows = output.split(";")
-    if kind != "kit" or not valid_guid(source) or not item_class_name(item_class, 512) or not 1 <= len(rows) <= 8:
+    if not valid_guid(source) or not item_class_name(item_class, 512):
         raise ValueError("Invalid stock container source")
     before = _quantity(previous)
     if before > 1:
         raise ValueError("Invalid stock container source count")
+    if kind == "mail":
+        if item_class not in native_guest_consumable.MAIL_CLASSES or output != "-":
+            raise ValueError("Invalid shared mail package result")
+        return source, item_class, before, ()
+    rows = output.split(";")
+    if kind != "kit" or not 1 <= len(rows) <= 8:
+        raise ValueError("Invalid stock container output")
     seen = {source}
     merged = []
     for row in rows:
@@ -103,7 +110,7 @@ def parse_body(body: str) -> tuple[str, str, int]:
 def parse_input(record: bytes) -> ConsumableInput | None:
     if parts := native_inventory_layout.scoped_input(record, INPUT, record_limit=RESIDENT_ITEM_USE_INPUT_LIMIT):
         try:
-            if parts[2].startswith("kit|"):
+            if parts[2].startswith(_CONTAINER_PREFIXES):
                 parse_container(parts[2])
                 return ContainerInput(*parts)
             parse_body(parts[2])
@@ -141,7 +148,7 @@ class HostConsumables:
         if parts is None:
             raise party.RuleError("native_personal_consumable_invalid_request")
         session, epoch, sequence, body = parts
-        container = body.startswith("kit|")
+        container = body.startswith(_CONTAINER_PREFIXES)
         try:
             if container:
                 guid, item_class, before, merged = parse_container(body)

@@ -379,7 +379,7 @@ namespace
         if (!live(package) || !item_in_world(actor, world) || actor->HasAnyFlags(U::RF_WasLoaded) || !locals ||
             scope.deferred->GetObjectPropertyValue(scope.deferred->ContainerPtrToValuePtr<void>(locals)) != actor ||
             already_observed(world, actor) || !begin_roll(world)) return;
-        record_drop(actor, RC::to_utf8_string(package->GetFullName()), {});
+        record_drop(actor, RC::to_utf8_string(package->GetFullName()), {}, false, OrdinaryOrigin::enemy);
     }
 
     void observe_buried_spawn(U::UObject* receiver, U::FFrame& frame)

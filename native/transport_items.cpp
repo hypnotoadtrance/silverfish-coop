@@ -3597,6 +3597,7 @@ namespace
         Unreal::FWeakObjectPtr packet_actor;
         int packet_raw_count{};
         bool packet{};
+        bool mail{};
         bool applied{};
     };
 
@@ -3629,6 +3630,7 @@ namespace
         const Unreal::FFrame* frame{};
         int depth{};
         ResidentUseValue backpack;
+        std::array<Unreal::FWeakObjectPtr, 16> rewards;
     };
 
     struct ResidentUseScope
@@ -3802,7 +3804,8 @@ namespace
         return entries->Num() >= 0 && entries->Num() <= entries->GetMaxIndex() && entries->GetMaxIndex() <= inventory_limit;
     }
 
-    constexpr std::size_t max_resident_packet_bytes = 8192;
+    // A full starter roll can contain eight typed rows within one action.
+    constexpr std::size_t max_resident_packet_bytes = 31'600;
     constexpr std::size_t max_resident_packet_outputs = 8;
     constexpr std::size_t max_resident_packet_row_bytes = 1800;
 
@@ -3817,24 +3820,20 @@ namespace
         return result;
     }
 
-    std::optional<std::string> resident_packet_payload(Unreal::UObject* save, Unreal::UClass* type,
-        Unreal::FArrayProperty* bag, Unreal::FStructProperty* row, const ResidentPacketGrant& grant)
+    std::optional<std::string> resident_packet_payload(Unreal::UObject* save, Unreal::FArrayProperty* bag,
+        Unreal::FStructProperty* row, const ResidentPacketGrant& grant)
     {
         const auto& used = grant.opened;
         auto* structure = row->GetStruct().Get();
         const GuidFields identity(structure);
         auto* classes = field<Unreal::FClassProperty>(structure, item_class_name);
         auto* ammo = field<Unreal::FIntProperty>(structure, item_ammo_name);
-        auto* defaults = type->GetClassDefaultObject().Get();
-        auto* contents = field<Unreal::FArrayProperty>(defaults, STR("Contents"));
-        auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
-        if (!identity.valid() || !classes || !ammo || !entry || grant.backpack.get_deleter().property != bag)
+        if (!identity.valid() || !classes || !ammo || grant.backpack.get_deleter().property != bag)
             return {};
 
-        Unreal::FScriptArrayHelper allowed(contents, contents->ContainerPtrToValuePtr<void>(defaults));
         Unreal::FScriptArrayHelper before(bag, grant.backpack.get());
         Unreal::FScriptArrayHelper after(bag, bag->ContainerPtrToValuePtr<void>(save));
-        if (allowed.Num() <= 0 || allowed.Num() > 16 || before.Num() < 0 || before.Num() > inventory_limit || after.Num() < 0 ||
+        if (before.Num() < 0 || before.Num() > inventory_limit || after.Num() < 0 ||
             after.Num() > inventory_limit) return {};
 
         std::map<Guid, const void*> previous;
@@ -3862,10 +3861,9 @@ namespace
 
             auto* output_class = Unreal::Cast<Unreal::UClass>(object_value(classes, value));
             if (!live(output_class) || ++outputs > max_resident_packet_outputs) return {};
-            bool stock_output{};
-            for (int choice = 0; choice < allowed.Num(); ++choice)
-                stock_output |= object_value(entry, allowed.GetRawPtr(choice)) == output_class;
-            if (!stock_output) return {};
+            if (std::ranges::none_of(grant.rewards, [output_class](const auto& reward) {
+                    return reward.Get() == output_class;
+                })) return {};
             const int count = ammo->GetPropertyValueInContainer(value);
             std::string prior{"-"};
             if (original)
@@ -3940,11 +3938,19 @@ namespace
         auto* row = bag ? Unreal::CastField<Unreal::FStructProperty>(bag->GetInner()) : nullptr;
         auto* structure = row ? row->GetStruct().Get() : nullptr;
         if (!structure || structure->GetPathName() != item_path) return true;
+        auto* contents = field<Unreal::FArrayProperty>(context, STR("Contents"));
+        auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
+        if (!entry) return true;
+        Unreal::FScriptArrayHelper choices(contents, contents->ContainerPtrToValuePtr<void>(context));
+        std::array<Unreal::FWeakObjectPtr, 16> rewards;
+        if (choices.Num() < 1 || choices.Num() > static_cast<int>(rewards.size())) return true;
+        for (int index = 0; index < choices.Num(); ++index)
+            rewards[index] = object_value(entry, choices.GetRawPtr(index));
         Unreal::FScriptArrayHelper rows(bag, bag->ContainerPtrToValuePtr<void>(save));
         if (rows.Num() < 0 || rows.Num() > inventory_limit) return true;
         auto snapshot = copy_use_property(bag, save);
         if (snapshot) resident_use.packet_grant.emplace(ResidentPacketGrant{std::move(packet), call, frame, 0,
-            std::move(snapshot)});
+            std::move(snapshot), std::move(rewards)});
         return true;
     }
 
@@ -3964,14 +3970,23 @@ namespace
         if (iteration.OriginalFunctionCallPrevented() || !current_resident_use() ||
             resident_use_sequence >= static_cast<std::uint64_t>(max_drop_sequence)) return true;
         auto* save = resident_use.save.Get();
-        auto* type = Unreal::Cast<Unreal::UClass>(grant.opened.type.Get());
         auto* bag = field<Unreal::FArrayProperty>(save, STR("PlayerBackpack"));
         auto* row = bag ? Unreal::CastField<Unreal::FStructProperty>(bag->GetInner()) : nullptr;
         auto* structure = row ? row->GetStruct().Get() : nullptr;
-        if (!type || !structure || structure->GetPathName() != item_path) return true;
-        if (auto payload = resident_packet_payload(save, type, bag, row, grant))
+        if (!structure || structure->GetPathName() != item_path) return true;
+        if (auto payload = resident_packet_payload(save, bag, row, grant))
             resident_use.pending.push_back({++resident_use_sequence, std::move(*payload)});
         return true;
+    }
+
+    bool resident_use_actor(const ResidentUseAttempt& attempt, Unreal::UObject* context, Unreal::UFunction* function)
+    {
+        auto* pawn = resident_use.pawn.Get();
+        return function == attempt.effects && live(context) && pawn &&
+            context->GetClassPrivate() == attempt.type.Get() && !context->HasAnyFlags(Unreal::RF_WasLoaded) &&
+            static_cast<Unreal::AActor*>(context)->GetWorld() == resident_use.world.Get() &&
+            object_field(context, STR("Owner")) == pawn && object_field(context, STR("Instigator")) == pawn &&
+            object_field(context, STR("Player_Ref")) == pawn;
     }
 
     void resident_use_pre(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
@@ -3980,6 +3995,15 @@ namespace
         if (!function || !context || resident_packet_pre(iteration, context, function, call, frame)) return;
         if (auto& running = resident_use.attempt; running)
         {
+            // Mail generates shared world actors. Let the stock menu and local use
+            // animation run, then let the admitted host execute the spawn once.
+            if (running->mail && !iteration.OriginalFunctionCallPrevented() &&
+                resident_use_actor(*running, context, function))
+            {
+                iteration.PreventOriginalFunctionCall();
+                running->applied = true;
+                return;
+            }
             if (running->call == call && running->frame == frame && running->trigger == function &&
                 running->manager.Get() == context) ++running->depth;
             return;
@@ -4004,10 +4028,12 @@ namespace
         if (!identity.valid() || !item.value || item.artifact) return;
         auto* type = Unreal::Cast<Unreal::UClass>(object_value(field<Unreal::FClassProperty>(item.structure, item_class_name), item.value));
         const bool blueprint = !quick_use && resident_blueprint_type(type);
-        const bool packet = !blueprint && silverfish::native_guest_consumable::qualifies_stock_container(type);
+        const bool packet = !blueprint && (silverfish::native_guest_consumable::qualifies_stock_container(type) ||
+            silverfish::native_guest_consumable::qualifies_starter_bag(type));
+        const bool mail = !blueprint && !packet && silverfish::native_guest_consumable::qualifies_mail_package(type);
         if (!blueprint && resident_use.pending.size() + resident_use.packets.size() >= max_pending_resident_uses)
             return;
-        if (!blueprint && !packet && (taking || inserting || quick_use ||
+        if (!blueprint && !packet && !mail && (taking || inserting || quick_use ||
             !silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type))) return;
         if (menu_use || taking || quick_use)
         {
@@ -4043,7 +4069,7 @@ namespace
             return;
         }
         const auto drag = resident_use.drag;
-        const bool held = packet && !menu_use && !quick_use && drag.manager.Get() == context &&
+        const bool held = (packet || mail) && !menu_use && !quick_use && drag.manager.Get() == context &&
             drag.item_class.Get() == type && drag.guid == guid && drag.count == raw;
         if (row->ammo ? row->ammo != raw : !held) return;
         auto path = RC::to_utf8_string(type->GetPathName());
@@ -4061,10 +4087,11 @@ namespace
         attempt.path = std::move(path);
         attempt.pack_size = row->pack_size;
         if (!attempt.effects) return;
-        if (packet)
+        if (packet || mail)
         {
             if (raw < -1 || raw > 1 || (!menu_use && !quick_use && !held)) return;
-            attempt.packet = true;
+            attempt.packet = packet;
+            attempt.mail = mail;
             attempt.packet_raw_count = raw;
             resident_use.attempt.emplace(std::move(attempt));
             return;
@@ -4100,17 +4127,10 @@ namespace
         if (resident_packet_post(iteration, context, function, call, frame)) return;
         auto& running = resident_use.attempt;
         if (!running || !function || !context) return;
-        if (function == running->effects && !iteration.OriginalFunctionCallPrevented() && live(context) &&
-            context->GetClassPrivate() == running->type.Get() && !context->HasAnyFlags(Unreal::RF_WasLoaded) &&
-            static_cast<Unreal::AActor*>(context)->GetWorld() == resident_use.world.Get())
+        if (!running->mail && !iteration.OriginalFunctionCallPrevented() && resident_use_actor(*running, context, function))
         {
-            auto* pawn = resident_use.pawn.Get();
-            if (pawn && object_field(context, STR("Owner")) == pawn && object_field(context, STR("Instigator")) == pawn &&
-                object_field(context, STR("Player_Ref")) == pawn)
-            {
-                running->applied = true;
-                if (running->packet) running->packet_actor = context;
-            }
+            running->applied = true;
+            if (running->packet) running->packet_actor = context;
             return;
         }
         if (running->call != call || running->frame != frame ||
@@ -4132,6 +4152,18 @@ namespace
         auto* structure = row_field ? row_field->GetStruct().Get() : nullptr;
         if (!type || !structure || structure->GetPathName() != item_path) return;
         const auto remaining = resident_use_row(save, structure, type, consumed.guid);
+        if (consumed.mail)
+        {
+            if (remaining && !remaining->ammo)
+            {
+                resident_use.drag = {};
+                const auto guid = format_guid(consumed.guid);
+                auto payload = std::format("mail|{}|{}|{}|-", std::string_view(guid.data(), guid.size()),
+                    consumed.path, consumed.packet_raw_count);
+                resident_use.pending.push_back({++resident_use_sequence, std::move(payload)});
+            }
+            return;
+        }
         if (consumed.packet)
         {
             if (remaining && !remaining->ammo)

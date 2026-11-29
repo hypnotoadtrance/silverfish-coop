@@ -124,7 +124,6 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto route = wipe_rest::inspect_recovery_route(*observed, &refusal);
         if (!route) return wipe_error(refusal);
         const bool crossing = route->destination != route->source;
-        if (crossing && !resident_wipe_travel_enabled()) return wipe_error("party_recovery_requires_level_travel");
         if (!crossing)
         {
             const auto anchor = wipe_rest::inspect_recovery(*observed, &refusal);
@@ -314,7 +313,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
     {
         namespace guest = silverfish::native_guest_join;
         auto& wipe = *resident_wipe;
-        if (!resident_wipe_travel_enabled() || target.seat == party_view::Seat::host_guest)
+        if (target.seat == party_view::Seat::host_guest)
             return wipe_error("native_wipe_departure_unavailable");
         const bool host = target.seat == party_view::Seat::host;
         const auto append_vitals = [&] {
@@ -399,13 +398,16 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         namespace save = silverfish::native_save_scope;
         namespace guests = silverfish::native_host_guest_save;
         const auto refusal = [](std::string_view error) { return save::TitleResult{false, false, error}; };
-        if (!resident_wipe_travel_enabled() || !resident_wipe || !world || fields.count < 7 ||
-            fields.count > 13 || !(fields.count % 2)) return refusal("native_wipe_travel_unavailable");
+        constexpr std::size_t first_guest = 7;
+        std::array<guests::TravelSave, 4> saves;
+        if (!resident_party_enabled() || !resident_wipe || !world || fields.count < first_guest ||
+            fields.count > first_guest + 2 * saves.size() || (fields.count - first_guest) % 2)
+            return refusal("native_wipe_travel_unavailable");
         const auto& value = fields.values;
         const auto& wipe = *resident_wipe;
         if (!wipe.route || wipe.world.Get() != world || wipe.scope != value[2] || wipe.map != value[3] ||
             wipe.route->destination != value[4] || wipe.identifier != value[5] ||
-            wipe.departure_vitals.size() != (fields.count - 7) / 2 + 1 || !stock_generation(value[6]))
+            wipe.departure_vitals.size() != (fields.count - first_guest) / 2 + 1 || !stock_generation(value[6]))
             return refusal("native_wipe_travel_source_changed");
         const auto visit = unsigned_field(wipe.visit);
         if (!visit || !*visit || std::ranges::any_of(wipe.seats, [&](const ResidentWipeSeat& seat) {
@@ -420,11 +422,10 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             return posture == resident_party_projections.end() || posture->state != party_view::State::downed ||
                 !death::resident_hit_matches(world, pawn, target->save, *visit, posture->sequence);
         })) return refusal("native_wipe_travel_source_changed");
-        std::array<guests::TravelSave, 3> saves;
-        const auto count = (fields.count - 7) / 2;
+        const auto count = (fields.count - first_guest) / 2;
         for (std::size_t index = 0; index < count; ++index)
         {
-            const auto field = 7 + 2 * index;
+            const auto field = first_guest + 2 * index;
             if (value[field] == "host" || !stock_generation(value[field + 1]) ||
                 std::ranges::find(wipe.departure_vitals, value[field],
                     &std::pair<std::string, double>::first) == wipe.departure_vitals.end())
@@ -442,7 +443,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         namespace guest = silverfish::native_guest_join;
         namespace host = silverfish::native_host_resume;
         const auto fields = wipe_parts<20>(argument, '|');
-        if (!resident_wipe_travel_enabled() || !fields || !native_scope_id((*fields)[0]) ||
+        if (!fields || !native_scope_id((*fields)[0]) ||
             !(*fields)[1].starts_with("/Game/") || (*fields)[1] == target.map)
             return wipe_error("native_wipe_arrival_arguments");
         const auto arrival = read_wipe_placement(target, owner, std::span{*fields}.subspan<2>());
@@ -639,7 +640,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto id = fields[7], verb = fields[8], argument = fields[9];
         const bool host = action == NativeCommand::resident_wipe_host;
         WipeReply result = wipe_error("native_wipe_scope_unavailable");
-        if (resident_wipe_enabled() && native_scope_id(id))
+        if (resident_party_enabled() && native_scope_id(id))
         {
             auto* world = silverfish::native_title_startup::command_world(engine);
             const auto target = world ? (host ? resident_party_host_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]) :

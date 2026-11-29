@@ -31,7 +31,7 @@ namespace
     using Lua = RC::LuaMadeSimple::Lua;
     using Address = std::uintptr_t;
 
-    constexpr int max_guests = 4;
+    constexpr int max_guests = static_cast<int>(silverfish::session_observation::host_roster_limit);
     constexpr double max_gap = 0.5;
     constexpr double max_step = 1.0 / 30.0;
     constexpr auto pawn_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
@@ -597,7 +597,7 @@ namespace
 
     std::array<Entry, max_guests> entries{};
 
-    Entry* qualify(Address requested, Address save, Address canonical, RosterFields& fields)
+    Entry* qualify(Address requested, Address save, Address canonical, RosterFields& fields, U::UObject* pawn = nullptr)
     {
         Entry* available{};
         for (auto& entry : entries)
@@ -615,7 +615,14 @@ namespace
                 available = &entry;
             }
         }
-        if (!available || !available->scope.bind(requested, save, canonical, fields)) return nullptr;
+        if (!available) return nullptr;
+        const bool bound = pawn ? available->scope.bind_player(pawn, save, canonical, fields) :
+            available->scope.bind(requested, save, canonical, fields);
+        if (!bound)
+        {
+            *available = {};
+            return nullptr;
+        }
         available->requested = requested;
         return available;
     }
@@ -667,41 +674,40 @@ namespace
         pawn->ProcessEvent(damage, nullptr);
     }
 
-    int pulse(const Lua& lua)
+    struct Pulse
     {
-        if (!enabled() || !U::IsInGameThreadRaw() || lua.get_stack_size() != 3 ||
-            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3))
-            return reply(lua, "refused_scope");
-        const auto requested = lua.get_integer();
-        const auto save = lua.get_integer();
-        const auto canonical = lua.get_integer();
-        if (requested <= 0 || save <= 0 || canonical <= 0 || save == canonical) return reply(lua, "refused_identity");
-        RosterFields fields;
-        auto* entry = qualify(requested, save, canonical, fields);
-        if (!entry) return reply(lua, "refused_exact_detached_save");
-        if (entry->blocked) return reply(lua, "refused_unverified_prior_pulse");
+        std::string_view status;
+        Snapshot before{}, after{};
+        double seconds{};
+        bool observed{};
+    };
+
+    Pulse pulse_bound(Entry* entry, RosterFields& fields, bool standing)
+    {
+        if (!entry) return {"refused_exact_detached_save"};
+        if (entry->blocked) return {"refused_unverified_prior_pulse"};
 
         const auto now = world_seconds(entry->scope.world.Get());
         const auto prior = entry->last;
         entry->last = std::isfinite(now) && now >= 0.0 ? now : -1.0;
-        if (entry->last < 0.0) return reply(lua, "refused_world_clock");
+        if (entry->last < 0.0) return {"refused_world_clock"};
 
         auto* pawn = entry->scope.pawn.Get();
-        if (!pawn || static_cast<U::AActor*>(pawn)->IsActorTickEnabled() || !is_false(pawn, STR("Dead")))
+        if (!standing || !pawn || static_cast<U::AActor*>(pawn)->IsActorTickEnabled() || !is_false(pawn, STR("Dead")))
         {
             entry->last = -1.0;
             entry->radiation_due = -1.0;
-            return reply(lua, "paused_pawn_gate");
+            return {"paused_pawn_gate"};
         }
         pulse_radiation(*entry, pawn, now);
         if (entry->scope.pawn.Get() != pawn || !is_false(pawn, STR("Dead")) || !is_false(pawn, STR("IsWeaponBlocked")) ||
             !is_false(pawn, STR("UsingItem")))
         {
             entry->last = -1.0;
-            return reply(lua, "paused_pawn_gate");
+            return {"paused_pawn_gate"};
         }
         Health health;
-        if (!health.bind(entry->scope)) return reply(lua, "refused_health_schema");
+        if (!health.bind(entry->scope)) return {"refused_health_schema"};
         const auto before = health.snapshot();
         const auto host = health.read(health.stock);
         const auto maximum = health.maximum->GetPropertyValueInContainer(pawn);
@@ -713,7 +719,7 @@ namespace
             initial.food < 0.0 || initial.food > 200.0 || initial.stim < 0.0 || initial.rads < 0.0)
         {
             entry->last = -1.0;
-            return reply(lua, "paused_vitals");
+            return {"paused_vitals"};
         }
 
         const double elapsed = now - prior;
@@ -722,11 +728,11 @@ namespace
         if (!owned.read(health.save))
         {
             entry->last = -1.0;
-            return reply(lua, "refused_unqualified_passives");
+            return {"refused_unqualified_passives"};
         }
         if (prior < 0.0 || elapsed < 0.0 || elapsed > max_gap || seconds > max_gap)
-            return reply(lua, "anchored", *entry, before, before, 0.0);
-        if (seconds <= 0.0) return reply(lua, "paused_game_clock", *entry, before, before, 0.0);
+            return {"anchored", before, before, 0.0, true};
+        if (seconds <= 0.0) return {"paused_game_clock", before, before, 0.0, true};
 
         const double boost = owned.boost();
         const int hunger = owned.hunger();
@@ -749,13 +755,29 @@ namespace
             }
             entry->blocked = true;
             if (exact_scope) health.restore(before);
-            return reply(lua, host_unchanged && health.snapshot() == before
-                ? "rolled_back_readback" : "mutation_unverified_readback");
+            return {host_unchanged && health.snapshot() == before
+                ? "rolled_back_readback" : "mutation_unverified_readback"};
         }
 
         entry->total += seconds;
         ++entry->pulses;
-        return reply(lua, "applied", *entry, before, previous, seconds);
+        return {"applied", before, previous, seconds, true};
+    }
+
+    int pulse(const Lua& lua)
+    {
+        if (!enabled() || !U::IsInGameThreadRaw() || lua.get_stack_size() != 3 ||
+            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3))
+            return reply(lua, "refused_scope");
+        const auto requested = lua.get_integer();
+        const auto save = lua.get_integer();
+        const auto canonical = lua.get_integer();
+        if (requested <= 0 || save <= 0 || canonical <= 0 || save == canonical) return reply(lua, "refused_identity");
+        RosterFields fields;
+        auto* entry = qualify(requested, save, canonical, fields);
+        const auto result = pulse_bound(entry, fields, true);
+        return result.observed ? reply(lua, result.status, *entry, result.before, result.after, result.seconds) :
+            reply(lua, result.status);
     }
 
     int clear(const Lua& lua)
@@ -782,6 +804,22 @@ bool silverfish::native_guest_regen::qualifies_detached_guest(RC::Unreal::UObjec
     if (!U::IsInGameThreadRaw()) return false;
     RosterFields fields;
     return Scope{}.bind_player(pawn, address(detached), address(stock), fields);
+}
+
+std::string_view silverfish::native_guest_regen::pulse_resident(RC::Unreal::UObject* pawn,
+    RC::Unreal::UObject* detached, RC::Unreal::UObject* stock, bool standing)
+{
+    if (!U::IsInGameThreadRaw() || !pawn || !detached || !stock || detached == stock) return "refused_scope";
+    RosterFields fields;
+    auto* entry = qualify(address(pawn), address(detached), address(stock), fields, pawn);
+    return pulse_bound(entry, fields, standing).status;
+}
+
+void silverfish::native_guest_regen::retain_resident(std::span<RC::Unreal::UObject* const> pawns)
+{
+    if (!U::IsInGameThreadRaw()) return;
+    for (auto& entry : entries)
+        if (std::ranges::find(pawns, entry.scope.pawn.Get()) == pawns.end()) entry = {};
 }
 
 void silverfish::native_guest_regen::register_lua(RC::LuaMadeSimple::Lua& lua)

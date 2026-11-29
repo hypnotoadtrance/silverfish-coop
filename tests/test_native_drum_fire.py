@@ -1,5 +1,7 @@
 import unittest
 from pathlib import Path
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from tools.silverfish import native_drum_fire as fire
@@ -7,6 +9,38 @@ from tools.silverfish.runtime import Bridge
 
 
 class GroundFireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_playback_uses_the_current_lease_and_applies_removal_once(self):
+        area, epoch, session, scope = "/Game/Classes/Maps/CrossRoads", "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, area, "Player_FP_C_2"
+        component = "1|0,2|4,10,20,30,0,90,0,1,1,1"
+        bridge = Bridge(Path("unused"), None)
+
+        async def command(request, timeout, **options):
+            ticket, action, *arguments = request.decode().strip().split("\t")
+            assert action == fire.RESIDENT
+            self.assertEqual(arguments[:5], [area, session, epoch, scope, visit[3]])
+            return f"{fire.REPLY}\t1\t{ticket}\t{area}\t{epoch}\taccepted\n"
+
+        local = AsyncMock(side_effect=command)
+        bridge.local_bridge = SimpleNamespace(command=local)
+        client = SimpleNamespace(
+            last_game={"save_scope": scope}, gameplay_seen=time.monotonic(), bridge=bridge,
+            stock_interaction_scope=lambda: visit,
+        )
+        playback = fire.ResidentPlayback()
+        frame = {"map": area, "epoch": epoch, "revision": 3, "fields": [component]}
+        await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+        local.assert_not_awaited()
+        await playback.project(client, frame, visit)
+        await playback.project(client, frame, visit)
+        self.assertEqual(local.await_count, 1)
+        self.assertTrue(local.await_args.args[0].endswith(f"\t3:{component}\n".encode()))
+
+        await playback.project(client, {**frame, "revision": 4, "fields": []}, visit)
+        await playback.project(client, frame, visit)
+        self.assertEqual(local.await_count, 2)
+        self.assertTrue(local.await_args.args[0].endswith(b"\t4:-\n"))
+
     async def test_live_snapshot_applies_once_to_the_current_visit_and_projects_empty_state(self):
         area, epoch = "/Game/Classes/Maps/CrossRoads", "a" * 32
         view = "1|0,2|4,10,20,30,0,90,0,1,1,1"

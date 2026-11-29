@@ -25,6 +25,9 @@ namespace silverfish::native_guest_consumable
     bool qualifies_resident_personal_consumable(RC::Unreal::UClass* type);
     std::string apply_detached_personal_use(RC::Unreal::UObject* pawn, RC::Unreal::UObject* guest,
         RC::Unreal::UObject* host, std::string_view body);
+    std::string apply_detached_mail_use(RC::Unreal::UObject* pawn, RC::Unreal::UObject* guest,
+        RC::Unreal::UObject* host, std::string_view body);
+    bool qualifies_starter_bag(RC::Unreal::UClass* type);
     struct ResidentCookedMeal
     {
         std::uint64_t sequence;

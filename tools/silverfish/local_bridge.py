@@ -20,7 +20,8 @@ STATUS_LIMIT = 2 * 1024 * 1024
 # Match the native FIFO and its largest accepted input record.
 INPUT_LIMIT = 1536
 CRATE_OUTCOME_INPUT_LIMIT = 4096
-RESIDENT_ITEM_USE_INPUT_LIMIT = 8960
+_PREVIOUS_RESIDENT_ITEM_USE_INPUT_LIMIT = 8960
+RESIDENT_ITEM_USE_INPUT_LIMIT = 32_768
 RESIDENT_DROP_INPUT_LIMIT = 10496
 INPUT_CAPACITY = 64
 ZONE_ROSTER_LIMIT = 8192
@@ -200,7 +201,8 @@ class LocalBridge(LocalStatus):
         if max_record is not None:
             max_record.argtypes, max_record.restype = [], ctypes.c_uint32
             record_limit = max_record()
-            if record_limit in (RESIDENT_ITEM_USE_INPUT_LIMIT, RESIDENT_DROP_INPUT_LIMIT):
+            if record_limit in (RESIDENT_ITEM_USE_INPUT_LIMIT, RESIDENT_DROP_INPUT_LIMIT,
+                                _PREVIOUS_RESIDENT_ITEM_USE_INPUT_LIMIT):
                 input_padding = record_limit - INPUT_LIMIT
         self._read_input_batch = getattr(library, "SilverfishBridgeReadInputBatchV1", None)
         if self._read_input_batch is not None:

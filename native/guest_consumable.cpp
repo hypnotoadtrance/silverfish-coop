@@ -995,7 +995,7 @@ namespace
         return 10;
     }
 
-    Unreal::UObject* stock_container_defaults(Unreal::UClass* type)
+    Unreal::UObject* stock_container_defaults(Unreal::UClass* type, bool starter = false)
     {
         auto* base = find<Unreal::UClass>(stock_container_path);
         auto* item = find<Unreal::UClass>(item_base_path);
@@ -1003,7 +1003,7 @@ namespace
             silverfish::native_guest_consumable::qualifies_mail_package(type) ||
             silverfish::native_guest_consumable::qualifies_missing_contact_package(type)) return nullptr;
         const auto path = type->GetPathName();
-        if (path == starter_bag_path || path == hyper_bag_path) return nullptr;
+        if ((path == starter_bag_path || path == hyper_bag_path) != starter) return nullptr;
 
         auto* defaults = type->GetClassDefaultObject().Get();
         auto* stock = find<Unreal::UFunction>(stock_container_effects);
@@ -1019,6 +1019,7 @@ namespace
             !read_bool(defaults, STR("AddToInventory"), true) || !read_bool(defaults, STR("Important"), false) ||
             !read_bool(defaults, STR("Stacks"), false)) return nullptr;
 
+        if (starter) return defaults; // ReceiveBeginPlay fills Contents on the opened instance.
         Unreal::FScriptArrayHelper choices(contents, contents->ContainerPtrToValuePtr<void>(defaults));
         return choices.Num() > 0 && choices.Num() <= max_package_rewards ? defaults : nullptr;
     }
@@ -1037,7 +1038,13 @@ namespace
 
     enum class Package { starter, mail, missing_contact, stock_container };
 
-    int open_stock_package(const Lua& lua, Package package)
+    struct PackageOutcome
+    {
+        std::string status, variant, rewards;
+    };
+
+    PackageOutcome open_stock_package(const Scope& scope, const Guid& source, Package package,
+        std::wstring_view expected_type = {}, std::optional<int> expected_count = {})
     {
         const bool container = package == Package::stock_container;
         const bool mail = package == Package::mail;
@@ -1045,19 +1052,12 @@ namespace
         const auto* kind = container ? "guest_stock_container" : mail ? "guest_mail_package" :
             sealed ? "guest_missing_contact_package" : "guest_starter_bag";
         const auto refuse = [&](std::string_view reason) {
-            return result(lua, false, std::format("{}_refused_{}", kind, reason));
+            return PackageOutcome{std::format("{}_refused_{}", kind, reason)};
         };
         const auto uncertain = [&](std::string_view reason) {
-            return result(lua, false, std::format("mutation_unverified_{}_{}", kind, reason));
+            return PackageOutcome{std::format("mutation_unverified_{}_{}", kind, reason)};
         };
-        if (!enabled() || !Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 4 ||
-            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) || !lua.is_string(4))
-            return refuse("scope");
-        const auto pawn = lua.get_integer(), detached = lua.get_integer(), stock = lua.get_integer();
-        Guid source{};
-        Scope scope;
-        if (pawn <= 0 || detached <= 0 || stock <= 0 || !parse_guid(lua.get_string(), source) ||
-            !scope.bind(pawn, detached, stock) || !read_bool(scope.pawn, STR("Dead"), false) ||
+        if (!scope.current() || !read_bool(scope.pawn, STR("Dead"), false) ||
             !read_bool(scope.pawn, STR("HeadUnderWater"), false))
             return refuse("owner");
 
@@ -1106,13 +1106,14 @@ namespace
         const bool supported = container ? container_defaults != nullptr :
             sealed ? bag_path == missing_contact_path : mail ? bag_path == mail_path || bag_path == small_mail_path :
             bag_path == starter_bag_path || bag_path == hyper_bag_path;
-        if (selected == -1 || !supported ||
+        if (selected == -1 || !supported || (!expected_type.empty() && bag_path != expected_type) ||
             !type->IsChildOf(row.item_base) || rows_contain(host, source) || gear_contains(scope.guest, source) ||
             gear_contains(scope.stock, source))
             return refuse("exact_bag");
         const auto* selected_row = guest.GetRawPtr(selected);
         const auto quantity = row.quantity->GetPropertyValueInContainer(selected_row);
-        if ((container || mail || sealed) && (quantity < -1 || quantity > 1))
+        if ((expected_count && *expected_count != quantity) ||
+            ((container || mail || sealed) && (quantity < -1 || quantity > 1)))
             return refuse("quantity");
         auto* never_drop = container ? field<Unreal::FBoolProperty>(row.type, STR("NeverDrop_21_57B44A714ED0B2B1776A5DA7627B4A8D")) : nullptr;
         if (container && (!never_drop || never_drop->GetPropertyValueInContainer(selected_row)))
@@ -1278,9 +1279,7 @@ namespace
             bag->ProcessEvent(effects, nullptr);
             if (!unchanged() || !backpack->Identical(guest_rows, prepared.get()))
                 return uncertain("effect");
-            result(lua, true, "used");
-            lua.set_string(bag_path == mail_path ? "regular" : "small");
-            return 3;
+            return {"used", bag_path == mail_path ? "regular" : "small"};
         }
         auto* contents_owner = container ? container_defaults : bag;
         Unreal::FScriptArrayHelper stock_contents(contents, contents->ContainerPtrToValuePtr<void>(contents_owner));
@@ -1432,10 +1431,29 @@ namespace
                     before_units, after_units);
             }
         }
-        result(lua, true, "used");
-        if (container) lua.set_string(RC::to_utf8_string(bag_path));
-        else lua.set_string(sealed ? "sealed" : bag_path == starter_bag_path ? "random" : "hyperrandom");
-        lua.set_string(awarded);
+        return {"used", container ? RC::to_utf8_string(bag_path) :
+            sealed ? "sealed" : bag_path == starter_bag_path ? "random" : "hyperrandom", std::move(awarded)};
+    }
+
+    int open_stock_package(const Lua& lua, Package package)
+    {
+        const auto* kind = package == Package::stock_container ? "guest_stock_container" :
+            package == Package::mail ? "guest_mail_package" :
+            package == Package::missing_contact ? "guest_missing_contact_package" : "guest_starter_bag";
+        if (!enabled() || !Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 4 ||
+            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) || !lua.is_string(4))
+            return result(lua, false, std::format("{}_refused_scope", kind));
+        const auto pawn = lua.get_integer(), detached = lua.get_integer(), stock = lua.get_integer();
+        Guid source{};
+        Scope scope;
+        if (pawn <= 0 || detached <= 0 || stock <= 0 || !parse_guid(lua.get_string(), source) ||
+            !scope.bind(pawn, detached, stock)) return result(lua, false, std::format("{}_refused_owner", kind));
+        const auto opened = open_stock_package(scope, source, package);
+        if (opened.status != "used") return result(lua, false, opened.status);
+        result(lua, true, opened.status);
+        lua.set_string(opened.variant);
+        if (package == Package::mail) return 3;
+        lua.set_string(opened.rewards);
         return 4;
     }
 
@@ -2121,6 +2139,25 @@ std::string silverfish::native_guest_consumable::apply_detached_personal_use(
     return std::string{"native_personal_consumable_refused_"}.append(outcome.status);
 }
 
+std::string silverfish::native_guest_consumable::apply_detached_mail_use(
+    Unreal::UObject* pawn, Unreal::UObject* guest, Unreal::UObject* host, std::string_view body)
+{
+    std::array<std::string_view, 5> fields;
+    Guid guid{};
+    int count{};
+    if (!Unreal::IsInGameThreadRaw() || !pawn || !guest || !host || guest == host ||
+        !split_exact(body, '|', fields) || fields[0] != "mail" || fields[4] != "-" || !parse_guid(fields[1], guid) ||
+        !parse_number(fields[3], count) || count < -1 || count > 1) return "native_personal_consumable_mail_payload";
+    const auto item = RC::to_wstring(fields[2]);
+    if (item != mail_path && item != small_mail_path) return "native_personal_consumable_mail_class";
+    Scope scope;
+    if (!scope.bind_exact(pawn, address(guest), address(host))) return "native_personal_consumable_mail_scope";
+    const auto opened = open_stock_package(scope, guid, Package::mail, item, count);
+    if (opened.status == "used") return "applied";
+    if (opened.status.starts_with("mutation_unverified_")) return opened.status;
+    return std::string{"native_personal_consumable_"}.append(opened.status);
+}
+
 std::optional<silverfish::native_guest_consumable::ResidentCookedMeal>
 silverfish::native_guest_consumable::observe_resident_cooked_meal(
     const session_observation::Snapshot& guest, const native_guest_join::OrdinaryVisit& visit)
@@ -2201,6 +2238,11 @@ bool silverfish::native_guest_consumable::qualifies_missing_contact_package(Unre
 bool silverfish::native_guest_consumable::qualifies_stock_container(Unreal::UClass* type)
 {
     return Unreal::IsInGameThreadRaw() && stock_container_defaults(type);
+}
+
+bool silverfish::native_guest_consumable::qualifies_starter_bag(Unreal::UClass* type)
+{
+    return Unreal::IsInGameThreadRaw() && stock_container_defaults(type, true);
 }
 
 void silverfish::native_guest_consumable::install_hooks()

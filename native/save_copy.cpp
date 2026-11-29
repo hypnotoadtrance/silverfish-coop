@@ -63,7 +63,7 @@ namespace
         constexpr auto excluded = static_cast<Unreal::EObjectFlags>(
             Unreal::RF_ClassDefaultObject | Unreal::RF_ArchetypeObject |
             Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
-        return !object->HasAnyFlags(excluded) && !object->IsUnreachable();
+        return object && !object->HasAnyFlags(excluded) && !object->IsUnreachable();
     }
 
     struct VitalsReader
@@ -105,6 +105,38 @@ namespace
         }
     };
 
+    std::optional<silverfish::StockVitals> stock_vitals(Unreal::UObject* pawn, Unreal::UObject* expected_save)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live_instance(pawn) || !expected_save) return {};
+        static VitalsReader reader;
+        auto* player_type = Unreal::Cast<Unreal::UClass>(reader.pawn_type.Get());
+        auto* save_type = Unreal::Cast<Unreal::UClass>(reader.save_type.Get());
+        if (!player_type) player_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, pawn_path);
+        if (!save_type) save_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, save_path);
+        if (pawn->GetClassPrivate() != player_type || !reader.bind(player_type, save_type)) return {};
+        auto* save = reader.save_slot->GetObjectPropertyValue(reader.save_slot->ContainerPtrToValuePtr<void>(pawn));
+        if (save != expected_save || !live_instance(save) || save->GetClassPrivate() != save_type) return {};
+
+        auto* flags = reader.flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save);
+        if (!flags || flags->Num() < 0 || flags->Num() > flags->GetMaxIndex() || flags->GetMaxIndex() >= 16384) return {};
+        const auto hash = [](const void* value) { return reader.flag_key->GetValueTypeHash(value); };
+        const auto equal = [](const void* first, const void* second) { return reader.flag_key->Identical(first, second); };
+        static const std::array names{Unreal::FName{STR("Player_Fatigue")}, Unreal::FName{STR("Player_Intox")},
+            Unreal::FName{STR("Sickness")}};
+        const auto flag = [&](const Unreal::FName& key) {
+            const auto* value = flags->FindValue(&key, reader.flag_layout, hash, equal);
+            return value ? reader.flag_value->GetPropertyValue(value) : 0;
+        };
+        std::array<double, 5> values{};
+        for (std::size_t index = 0; index < values.size(); ++index)
+        {
+            values[index] = reader.vitals[index]->GetPropertyValueInContainer(save);
+            if (!std::isfinite(values[index])) return {};
+        }
+        return silverfish::StockVitals{values[0], values[1], values[2], values[3], values[4],
+            flag(names[0]), flag(names[1]), flag(names[2])};
+    }
+
     int read_bound_vitals(const Lua& lua)
     {
         if (!Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 3 || !lua.is_string(1) ||
@@ -125,7 +157,6 @@ namespace
         };
         static std::array<Seat, 8> seats{};
         static std::size_t next_seat{};
-        static VitalsReader reader;
         Unreal::UObject* pawn{};
         for (auto& seat : seats)
         {
@@ -143,35 +174,13 @@ namespace
             pawn = Unreal::UObjectGlobals::StaticFindObject<Unreal::UObject*>(nullptr, nullptr, path.c_str());
             if (reinterpret_cast<std::uintptr_t>(pawn) != static_cast<std::uintptr_t>(pawn_address)) return 0;
         }
-        if (!live_instance(pawn)) return 0;
-        auto* player_type = Unreal::Cast<Unreal::UClass>(reader.pawn_type.Get());
-        auto* save_type = Unreal::Cast<Unreal::UClass>(reader.save_type.Get());
-        if (!player_type) player_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, pawn_path);
-        if (!save_type) save_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, save_path);
-        if (pawn->GetClassPrivate() != player_type || !reader.bind(player_type, save_type)) return 0;
-        auto* save = reader.save_slot->GetObjectPropertyValue(reader.save_slot->ContainerPtrToValuePtr<void>(pawn));
-        if (reinterpret_cast<std::uintptr_t>(save) != static_cast<std::uintptr_t>(save_address) ||
-            !live_instance(save) || save->GetClassPrivate() != save_type) return 0;
-
-        auto* flags = reader.flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save);
-        if (!flags || flags->Num() < 0 || flags->Num() > flags->GetMaxIndex() || flags->GetMaxIndex() >= 16384) return 0;
-        const auto hash = [](const void* value) { return reader.flag_key->GetValueTypeHash(value); };
-        const auto equal = [](const void* first, const void* second) { return reader.flag_key->Identical(first, second); };
-        static const std::array names{Unreal::FName{STR("Player_Fatigue")}, Unreal::FName{STR("Player_Intox")},
-            Unreal::FName{STR("Sickness")}};
-        std::array<double, 5> values{};
-        for (std::size_t index = 0; index < values.size(); ++index)
-        {
-            values[index] = reader.vitals[index]->GetPropertyValueInContainer(save);
-            if (!std::isfinite(values[index])) return 0;
-        }
+        auto* expected = reinterpret_cast<Unreal::UObject*>(static_cast<std::uintptr_t>(save_address));
+        const auto values = stock_vitals(pawn, expected);
+        if (!values) return 0;
         if (!cached) seats[next_seat++ % seats.size()] = {pawn, name};
-        for (const auto value : values) lua.set_number(value);
-        for (const auto& key : names)
-        {
-            const auto* value = flags->FindValue(&key, reader.flag_layout, hash, equal);
-            lua.set_integer(value ? reader.flag_value->GetPropertyValue(value) : 0);
-        }
+        for (const auto value : {values->health, values->regen, values->food, values->stim, values->rads})
+            lua.set_number(value);
+        for (const auto value : {values->fatigue, values->intox, values->sickness}) lua.set_integer(value);
         return 8;
     }
 
@@ -593,6 +602,11 @@ namespace
             return result(lua, false, "native_save_operation_failed");
         }
     }
+}
+
+std::optional<silverfish::StockVitals> silverfish::read_stock_vitals(Unreal::UObject* pawn, Unreal::UObject* expected_save)
+{
+    return stock_vitals(pawn, expected_save);
 }
 
 void silverfish::register_native_save_copy_lua(RC::LuaMadeSimple::Lua& lua)

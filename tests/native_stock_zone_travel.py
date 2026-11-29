@@ -794,6 +794,82 @@ async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character
     })
 
 
+STOCK_PACKAGES = (
+    (137, "/Game/Classes/Items/HyperRandom_GearBag_Starter.HyperRandom_GearBag_Starter_C"),
+    (139, "/Game/Classes/Items/Package_Mail.Package_Mail_C"),
+    (141, "/Game/Classes/Items/Package_Mail_Small.Package_Mail_Small_C"),
+)
+
+
+async def prove_guest_packages(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    for seed_action, _ in STOCK_PACKAGES:
+        seed = await message(shared / f"b-stock-package-{seed_action}.json",
+                             lambda row: quick_slot_match(identity, row), timeout=14)
+        guid = seed["guid"]
+        assert await fixture.action(seed_action, guid) == b"stock_package_seeded"
+        for _ in range(8):
+            menu = await fixture.action(20)
+            if menu.startswith(b"stock-inventory\topen\t"):
+                break
+            if menu == b"stock-inventory\tclosed\t0":
+                assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+            await asyncio.sleep(.6)
+        else:
+            raise AssertionError(f"The stock inventory did not open for {guid}: {menu!r}")
+        seen = {row.get("operation_id") for row in worker_events(client.control)}
+        assert await fixture.action(seed_action + 1, guid) == b"stock-package-use\t" + guid.encode("ascii")
+        outcome = await wait_for(lambda: next((row for row in worker_events(client.control)
+                                                if row.get("event") == "native_container_item_use_relayed"
+                                                and row.get("operation_id") not in seen), None),
+                                 "the stock package settlement", timeout=13)
+        if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
+            assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+        assert fingerprint(client.bridge.process.profile) == before
+        runtime.write_json(shared / f"a-stock-package-{seed_action}.json", {**identity, "guid": guid, "outcome": outcome})
+
+
+async def prove_host_packages(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+    read = engine.bridge.capture_guest_inventory
+    member, = (member for member in host.members.members if member.character_id == character)
+    evidence = {}
+    for seed_action, item_class in STOCK_PACKAGES:
+        guid = uuid.uuid4().hex.upper()
+        assert await fixture.action(seed_action, quick_slot_arguments(host, character, pawn, guid)) == b"stock_package_seeded"
+        runtime.write_json(shared / f"b-stock-package-{seed_action}.json", {**identity, "guid": guid})
+        guest = await message(shared / f"a-stock-package-{seed_action}.json",
+                              lambda row: quick_slot_match(identity, row), timeout=28)
+        assert guest["guid"] == guid
+        sequence, operation = (guest["outcome"][key] for key in ("sequence", "operation_id"))
+        _, receipts = host.guest_personal_consumables.completed[character]
+        (recorded_operation, report), proof = receipts[sequence]
+        assert operation == recorded_operation
+        source, reported_class, _, _ = native_resident_consumable.parse_container(report)
+        assert (source, reported_class) == (guid, item_class)
+        payload = await read(*scope)
+        rows = {parts[3]: parts for line in payload.splitlines()
+                if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]}
+        assert guid.encode("ascii") not in rows
+        kind, _, _, _, output = report.split("|")
+        if seed_action == 137:
+            assert kind == "kit"
+            for row in output.split(";"):
+                result_guid, result_class, *_ = row.split(",")
+                assert rows[result_guid.encode("ascii")][4] == result_class.encode("ascii")
+        else:
+            assert kind == "mail" and output == "-"
+        target = f"{identity['session']}@{identity['visit']}@{sequence}@{report}"
+        assert await host.guest_personal_consumables.apply(
+            host, engine.bridge, member.guest_id, character, operation, target) == proof
+        assert await read(*scope) == payload
+        assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+        evidence[item_class] = {"debit": guid, "operation_id": operation, "replay_unchanged": True}
+    runtime.write_json(shared / "b-stock-packages-proof.json", {**identity, "verified": True, "packages": evidence})
+
+
 async def prove_guest_quick_slot(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     expected = await message(shared / "b-stock-quick-slot-stage.json", lambda row: quick_slot_match(identity, row), timeout=12)
@@ -2093,6 +2169,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="use", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_ammo_kit(shared, fixture, client, identity),
                            name="ammo-kit", area=OBSERVATORY)
+        await run_optional(shared, identity, "a", prove_guest_packages(shared, fixture, client, identity),
+                           name="packages", area=OBSERVATORY)
     if os.environ.get(STOCK_POWER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -2400,6 +2478,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_ammo_kit(shared, fixture, engine, host, guest,
                                                                   character, pawn, checkpoint),
                            name="ammo-kit", area=OBSERVATORY)
+        await run_optional(shared, guest, "b", prove_host_packages(shared, fixture, engine, host, guest,
+                                                                  character, pawn, checkpoint),
+                           name="packages", area=OBSERVATORY)
     if os.environ.get(STOCK_POWER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 

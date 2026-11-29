@@ -2655,6 +2655,10 @@ class Host:
                 gameplay[native_damage_feedback.KEY] = hurt_frame
             if ground_fire := native_drum_fire.host_frame(self.last_game, self.zone_epoch):
                 gameplay[native_drum_fire.KEY] = ground_fire
+            if mobile := self.last_game.get(native_anomaly_effects.MOBILE_CANISTERS):
+                gameplay[native_anomaly_effects.MOBILE_CANISTERS] = {
+                    "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": mobile,
+                }
             sensors = [[row["path"], row["relative"]] for row in self.last_game.get(native_anomaly_effects.VORTEX_SENSORS, [])
                        if row["path"]]
             if sensors:
@@ -6509,6 +6513,8 @@ class Client:
         self.anomaly_playback = native_anomaly_effects.Playback()
         self.acid_pool_playback = native_anomaly_effects.AcidPoolPlayback()
         self.fixed_explosive_playback = native_anomaly_effects.FixedExplosivePlayback()
+        self.drum_fire_playback = native_drum_fire.ResidentPlayback()
+        self.mobile_canister_playback = native_anomaly_effects.MobileCanisterPlayback()
         self.destructible_playback = native_destructibles.Playback()
         self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
@@ -7932,6 +7938,10 @@ class Client:
                 await self.acid_pool_playback.project_resident(self, acid, visit)
             if fixed := self.gameplay.get(native_anomaly_effects.FIXED_EXPLOSIVES):
                 await self.fixed_explosive_playback.project_resident(self, fixed, visit)
+            if ground_fire := self.gameplay.get(native_drum_fire.KEY):
+                await self.drum_fire_playback.project(self, ground_fire, visit)
+            if mobile := self.gameplay.get(native_anomaly_effects.MOBILE_CANISTERS):
+                await self.mobile_canister_playback.project_resident(self, mobile, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:

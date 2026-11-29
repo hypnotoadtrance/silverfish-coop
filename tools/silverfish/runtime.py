@@ -3787,6 +3787,11 @@ class Bridge:
                 elif fields[0] == "native-drum-fire-host" and 2 <= len(fields) <= 2 + native_drum_fire.MAX_FIELDS:
                     if data.get("state") == "hosting" and (frame := native_drum_fire.parse_host(fields[1], fields[2:])):
                         data[native_drum_fire.KEY] = frame
+                elif (fields[0] == "native-mobile-canisters-roster" and len(fields) == 2
+                        and data.get("state") == "hosting" and data.get(NATIVE_RESIDENT_HOST_STATUS)):
+                    if (len(fields[1]) <= native_anomaly_effects.MAX_MOBILE_CANISTER_BYTES
+                            and native_anomaly_effects.valid_mobile_canisters(roster := fields[1].split("|"))):
+                        data[native_anomaly_effects.MOBILE_CANISTERS] = roster
                 elif fields[0] == "native-drum-fire-view" and len(fields) == 5 and data.get("state") == "connected":
                     epoch = fields[1]
                     revision, desired, rendered = map(int, fields[2:])
@@ -4850,7 +4855,6 @@ class Bridge:
                        if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
                        (5, 6) if action == native_board_contract.MENU_OPEN else
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
-                       (4,) if action == native_resident_consumable.ACTION and self.local_bridge is not None else
                        (16, 20) if action == native_guest_weapon.RELOAD_PROJECT and self.local_bridge is not None else
                        (11,) if action in (native_resident_placed_pickup.VIEW, native_resident_inventory_drop.COMMAND)
                        and self.local_bridge is not None else
@@ -4860,12 +4864,18 @@ class Bridge:
                        (12,) if action == native_shop_view.PROJECT_ITEM and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
         def field_limit(index):
+            if index == 4 and action == native_resident_consumable.ACTION and self.local_bridge is not None:
+                return native_resident_consumable.MAX_CONTAINER_BODY
             if index == 7 and action == native_destructibles.RESIDENT_COMMAND:
                 return native_destructibles.MAX_ROSTER_BYTES
             if index == 7 and action == native_anomaly_effects.RESIDENT_ACID:
                 return native_anomaly_effects.MAX_ACID_ROSTER_BYTES
             if index == 7 and action == native_anomaly_effects.RESIDENT_FIXED:
                 return native_anomaly_effects.MAX_FIXED_ROSTER_BYTES
+            if index == 7 and action == native_drum_fire.RESIDENT:
+                return native_drum_fire.MAX_RESIDENT_BYTES
+            if index == 7 and action == native_anomaly_effects.RESIDENT_MOBILE_CANISTERS:
+                return native_anomaly_effects.MAX_MOBILE_CANISTER_BYTES
             return 8192 if index in long_fields else 1024
 
         if any(len(value) > field_limit(index) or "\t" in value or "\r" in value or "\n" in value
@@ -4921,8 +4931,11 @@ class Bridge:
                 raise RuntimeError("Native weapon cues require the in-memory bridge")
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
-            if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED):
+            if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED,
+                          native_anomaly_effects.RESIDENT_MOBILE_CANISTERS):
                 raise RuntimeError("Resident world rosters require the in-memory bridge")
+            if action == native_drum_fire.RESIDENT:
+                raise RuntimeError("Resident ground fire requires the in-memory bridge")
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action == native_damage_feedback.RESIDENT:
@@ -5084,6 +5097,10 @@ class Bridge:
                 return native_anomaly_effects.acid_resident_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_FIXED:
                 return native_anomaly_effects.fixed_resident_reply(raw, fields)
+            if action == native_drum_fire.RESIDENT:
+                return native_drum_fire.resident_reply(raw, fields)
+            if action == native_anomaly_effects.RESIDENT_MOBILE_CANISTERS:
+                return native_anomaly_effects.mobile_canister_resident_reply(raw, fields)
             if action == native_player_avatar.PROJECT and raw.startswith(native_player_avatar.REPLY + "\t"):
                 return self._local_avatar_outfit_reply(raw, fields)
             if (action in (native_player_avatar.HOST_AIM, native_player_avatar.GUEST_SPRINTS)

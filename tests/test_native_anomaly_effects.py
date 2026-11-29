@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from tools.silverfish.native_anomaly_effects import (
     ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
     FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosivePlayback, fixed_resident_reply,
+    MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, RESIDENT_MOBILE_CANISTERS, MobileCanisterPlayback, valid_mobile_canisters,
     ANGLER_COLORS, ANGLER_MAP, CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
     KEY, VORTEX_SENSORS,
     angler_frame, observer_frame, project_angler_colors, project_canisters, project_electrodes,
@@ -20,6 +21,27 @@ from tools.silverfish.native_weather_view import (
 
 
 class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_mobile_canister_phase_is_scoped_and_idempotent(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30,
+                      stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value={MOBILE_CANISTER_VIEW: {"map": area, "epoch": epoch}})
+        states = ["Prop_FuelDrum_C_2:1", "Prop_PropaneTank_Small_C_1:2"]
+        self.assertFalse(valid_mobile_canisters(states[::-1]))
+        self.assertFalse(valid_mobile_canisters(states + ["Prop_PropaneTank_Small_C_1:0"]))
+        playback = MobileCanisterPlayback()
+        frame = {"map": area, "epoch": epoch, "actors": states}
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            await playback.project_resident(client, {**frame, "epoch": "d" * 32}, visit)
+            await playback.project_resident(client, frame, visit)
+            await playback.project_resident(client, frame, visit)
+        client.bridge.command.assert_awaited_once_with(
+            RESIDENT_MOBILE_CANISTERS, area, session, epoch, save, pawn, "|".join(states),
+            timeout=.35, update_status=False, skip_if_busy=True,
+        )
+
     def test_world_cues_reach_a_dream_guest_without_a_bound_save(self):
         area, epoch = "/Game/Classes/Maps/Dreams/TheRook_P", "a" * 32
         cues = [[1, "wandering", [0, 0, 0], 1, .6], [2, "wandering", [200, 0, 0], 1, .6]]

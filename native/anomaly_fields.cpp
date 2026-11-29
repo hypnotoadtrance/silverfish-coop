@@ -33,6 +33,7 @@
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Hooks.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Transform.hpp>
 #include <Unreal/UAssetRegistry.hpp>
 #include <Unreal/UAssetRegistryHelpers.hpp>
@@ -731,6 +732,70 @@ namespace
         return 0;
     }
 
+    struct DrumParticle
+    {
+        U::FWeakObjectPtr component;
+        std::array<double, 9> transform;
+    };
+
+    std::optional<std::vector<DrumParticle>> sample_drum_particles(const DrumFire& fire)
+    {
+        auto* actor = U::Cast<U::AActor>(fire.actor.Get());
+        if (!actor || !fire.world.Get()) return {};
+        constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        auto* actor_type = actor->GetClassPrivate();
+        auto* dying = property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+        auto* role = property<U::FByteProperty>(actor, STR("Role"));
+        if (!actor_type || actor_type->GetFName() != drum_fire_name || actor_type->GetPathName() != drum_fire_class ||
+            actor->GetWorld() != fire.world.Get() || actor->IsUnreachable() || actor->HasAnyFlags(destroyed) ||
+            !dying || dying->GetPropertyValueInContainer(actor) || !role || role->GetPropertyValueInContainer(actor) != 3) return {};
+        auto* particles = property<U::FArrayProperty>(actor, STR("Particles"));
+        auto* element = particles ? U::CastField<U::FObjectProperty>(particles->GetInner()) : nullptr;
+        auto* component_type = element ? element->GetPropertyClass().Get() : nullptr;
+        if (!particles || particles->GetArrayDim() != 1 || !component_type ||
+            component_type->GetPathName() != STR("/Script/Niagara.NiagaraComponent")) return {};
+
+        U::FScriptArrayHelper components(particles, particles->ContainerPtrToValuePtr<void>(actor));
+        constexpr int max_particles = 64;
+        if (!components.Num() || components.Num() > max_particles) return std::vector<DrumParticle>{};
+        auto* asset_property = property<U::FObjectProperty>(component_type, STR("Asset"));
+        auto* asset = U::UObjectGlobals::StaticFindObject<U::UObject*>(nullptr, nullptr,
+            STR("/Game/Assets/PFX/NI_FireMolotov.NI_FireMolotov"));
+        auto* asset_type = asset_property ? asset_property->GetPropertyClass().Get() : nullptr;
+        if (!asset || asset->IsUnreachable() || asset->HasAnyFlags(destroyed) ||
+            !asset_type || asset->GetClassPrivate() != asset_type ||
+            asset_type->GetPathName() != STR("/Script/Niagara.NiagaraSystem")) return {};
+        auto* owner_getter = stock_getter<U::FObjectProperty>(component_type, STR("GetOwner"),
+            STR("/Script/Engine.ActorComponent"), sizeof(U::UObject*));
+        auto* to_world = stock_getter<U::FStructProperty>(component_type, STR("K2_GetComponentToWorld"),
+            STR("/Script/Engine.SceneComponent"), sizeof(U::FTransform_As500Plus));
+        auto* get_rotation = stock_getter<U::FStructProperty>(component_type, STR("K2_GetComponentRotation"),
+            STR("/Script/Engine.SceneComponent"), sizeof(U::FRotator::As500Plus));
+        if (!owner_getter || !struct_return_type_is(to_world, STR("/Script/CoreUObject.Transform")) ||
+            !struct_return_type_is(get_rotation, STR("/Script/CoreUObject.Rotator"))) return {};
+
+        std::vector<DrumParticle> result;
+        result.reserve(components.Num());
+        for (int index = 0; index < components.Num(); ++index)
+        {
+            auto* component = element->GetObjectPropertyValue(components.GetRawPtr(index));
+            if (!component || component->IsUnreachable() || component->HasAnyFlags(destroyed)) continue;
+            if (component->GetClassPrivate() != component_type) return {};
+            if (asset_property->GetObjectPropertyValue(asset_property->ContainerPtrToValuePtr<void>(component)) != asset)
+                continue;
+            U::UObject* component_owner = nullptr;
+            component->ProcessEvent(owner_getter, &component_owner);
+            if (component_owner != actor) continue;
+            U::FTransform_As500Plus transform;
+            U::FRotator::As500Plus rotation{0, 0, 0};
+            component->ProcessEvent(to_world, &transform);
+            component->ProcessEvent(get_rotation, &rotation);
+            result.push_back({component, {transform.Translation.X, transform.Translation.Y, transform.Translation.Z,
+                rotation.Pitch, rotation.Yaw, rotation.Roll, transform.Scale3D.X, transform.Scale3D.Y, transform.Scale3D.Z}});
+        }
+        return result;
+    }
+
     int read_drum_fire_particles(const Lua& lua)
     {
         auto* stack = lua.get_lua_state();
@@ -744,69 +809,20 @@ namespace
                 reinterpret_cast<std::uintptr_t>(current.world.Get()) == world_address;
         });
         if (slot == sampled_drum_fires.end()) return 0;
-        auto* actor = static_cast<U::AActor*>(slot->actor.Get());
-        constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
-        auto* actor_type = actor->GetClassPrivate();
-        auto* dying = property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-        auto* role = property<U::FByteProperty>(actor, STR("Role"));
-        if (!actor_type || actor_type->GetFName() != drum_fire_name || actor_type->GetPathName() != drum_fire_class ||
-            actor->GetWorld() != slot->world.Get() || actor->IsUnreachable() || actor->HasAnyFlags(destroyed) ||
-            !dying || dying->GetPropertyValueInContainer(actor) || !role || role->GetPropertyValueInContainer(actor) != 3) return 0;
-        auto* particles = property<U::FArrayProperty>(actor, STR("Particles"));
-        auto* element = particles ? U::CastField<U::FObjectProperty>(particles->GetInner()) : nullptr;
-        auto* component_type = element ? element->GetPropertyClass().Get() : nullptr;
-        if (!particles || particles->GetArrayDim() != 1 || !component_type ||
-            component_type->GetPathName() != STR("/Script/Niagara.NiagaraComponent")) return 0;
-
-        U::FScriptArrayHelper components(particles, particles->ContainerPtrToValuePtr<void>(actor));
-        constexpr int max_particles = 64;
-        constexpr int sample_width = 10;
-        if (!components.Num() || components.Num() > max_particles)
+        const auto sampled = sample_drum_particles(*slot);
+        if (!sampled) return 0;
+        if (sampled->empty())
         {
             lua_pushboolean(stack, false);
             return 1;
         }
-        auto* asset_property = property<U::FObjectProperty>(component_type, STR("Asset"));
-        auto* asset = U::UObjectGlobals::StaticFindObject<U::UObject*>(nullptr, nullptr,
-            STR("/Game/Assets/PFX/NI_FireMolotov.NI_FireMolotov"));
-        auto* asset_type = asset_property ? asset_property->GetPropertyClass().Get() : nullptr;
-        if (!asset || asset->IsUnreachable() || asset->HasAnyFlags(destroyed) ||
-            !asset_type || asset->GetClassPrivate() != asset_type ||
-            asset_type->GetPathName() != STR("/Script/Niagara.NiagaraSystem")) return 0;
-        auto* owner_getter = stock_getter<U::FObjectProperty>(component_type, STR("GetOwner"),
-            STR("/Script/Engine.ActorComponent"), sizeof(U::UObject*));
-        auto* to_world = stock_getter<U::FStructProperty>(component_type, STR("K2_GetComponentToWorld"),
-            STR("/Script/Engine.SceneComponent"), sizeof(U::FTransform_As500Plus));
-        auto* get_rotation = stock_getter<U::FStructProperty>(component_type, STR("K2_GetComponentRotation"),
-            STR("/Script/Engine.SceneComponent"), sizeof(U::FRotator::As500Plus));
-        if (!owner_getter || !struct_return_type_is(to_world, STR("/Script/CoreUObject.Transform")) ||
-            !struct_return_type_is(get_rotation, STR("/Script/CoreUObject.Rotator"))) return 0;
-
-        lua_createtable(stack, components.Num() * sample_width, 0);
+        lua_createtable(stack, static_cast<int>(sampled->size()) * 10, 0);
         int output = 0;
-        for (int index = 0; index < components.Num(); ++index)
+        for (const auto& particle : *sampled)
         {
-            auto* component = element->GetObjectPropertyValue(components.GetRawPtr(index));
-            if (!component || component->IsUnreachable() || component->HasAnyFlags(destroyed)) continue;
-            if (component->GetClassPrivate() != component_type)
-            {
-                // Preserve reflection support for modded component subclasses.
-                lua_pop(stack, 1);
-                return 0;
-            }
-            if (asset_property->GetObjectPropertyValue(asset_property->ContainerPtrToValuePtr<void>(component)) != asset)
-                continue;
-            U::UObject* component_owner = nullptr;
-            component->ProcessEvent(owner_getter, &component_owner);
-            if (component_owner != actor) continue;
-            U::FTransform_As500Plus transform;
-            U::FRotator::As500Plus rotation{0, 0, 0};
-            component->ProcessEvent(to_world, &transform);
-            component->ProcessEvent(get_rotation, &rotation);
-            lua_pushinteger(stack, static_cast<lua_Integer>(reinterpret_cast<std::uintptr_t>(component)));
+            lua_pushinteger(stack, static_cast<lua_Integer>(reinterpret_cast<std::uintptr_t>(particle.component.Get())));
             lua_rawseti(stack, -2, ++output);
-            for (auto number : {transform.Translation.X, transform.Translation.Y, transform.Translation.Z,
-                rotation.Pitch, rotation.Yaw, rotation.Roll, transform.Scale3D.X, transform.Scale3D.Y, transform.Scale3D.Z})
+            for (auto number : particle.transform)
             {
                 lua_pushnumber(stack, number);
                 lua_rawseti(stack, -2, ++output);
@@ -1518,6 +1534,8 @@ namespace
 
 #include "anomaly_acid.inc"
 #include "anomaly_fixed_props.inc"
+#include "anomaly_mobile_props.inc"
+#include "anomaly_drum_fire.inc"
 
     struct TravelSpawn
     {
@@ -1855,6 +1873,7 @@ namespace
             if (call.OriginalFunctionCallPrevented()) return;
         }
         if (!guest_session && suppress_resident_fixed(call, actor, function, name)) return;
+        if (!guest_session && suppress_resident_canister(call, actor, function, name)) return;
         if (!guest_session) return;
         if (name == user_construction_script)
         {
@@ -2353,6 +2372,91 @@ namespace silverfish::native_anomaly_fields
         guest_fixed = {};
     }
 
+    const std::string& ordinary_mobile_canisters(U::UWorld* world)
+    {
+        static const std::string empty;
+        if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_listen_world(world)) return empty;
+        return sample_resident_canisters(world);
+    }
+
+    bool apply_ordinary_mobile_canisters(U::UWorld* world, std::string_view roster)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world) ||
+            roster.empty() || roster.size() > resident_canister_limit * 99 || roster.back() == '|') return false;
+        std::vector<std::pair<std::string, char>> desired;
+        while (!roster.empty())
+        {
+            const auto entry = drum_column(roster, '|');
+            const auto colon = entry.find(':');
+            if (colon == entry.npos || colon > 96 || colon + 2 != entry.size() ||
+                !breakable_token(entry.substr(0, colon)) || desired.size() == resident_canister_limit ||
+                entry.back() < '0' || entry.back() > '2' ||
+                (!desired.empty() && entry.substr(0, colon) <= desired.back().first)) return false;
+            desired.emplace_back(entry.substr(0, colon), entry.back());
+        }
+        auto& state = guest_canisters;
+        initialize_canisters(state, world);
+        if (state.overflow) return false;
+        state.desired = std::move(desired);
+        state.next_sample = {};
+        maintain_guest_canisters(world);
+        return true;
+    }
+
+    const std::string& ordinary_drum_fire_rows(U::UWorld* world)
+    {
+        static const std::string empty;
+        if (!U::IsInGameThreadRaw() || !breakable_object(world) || !resident_listen_world(world)) return empty;
+        return sample_resident_drum_fire(world);
+    }
+
+    bool apply_ordinary_drum_fire(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
+            !guest_network_world(world) || !reflected::live_actor(pawn, world)) return false;
+        std::uint32_t revision{};
+        if (!parse_drum_number(drum_column(frame, ':'), revision) || !revision || revision > drum_revision_limit)
+            return false;
+        auto& state = guest_ground_fire;
+        const bool same_visit = state.world.Get() == world && state.pawn.Get() == pawn && state.visit == visit;
+        if (same_visit && revision <= state.revision) return true;
+        std::vector<DrumParticleView> wanted;
+        if (!parse_resident_drum_fire(frame, wanted)) return false;
+        if (!same_visit)
+        {
+            clear_guest_drum_fire();
+            state.world = world;
+            state.pawn = pawn;
+            state.visit = visit;
+        }
+        state.revision = revision;
+        state.wanted = std::move(wanted);
+        state.expires = Clock::now() + std::chrono::seconds(18);
+        state.next_render = {};
+        state.settled = false;
+        return true;
+    }
+
+    std::string maintain_ordinary_mobile_effects(U::UWorld* world, U::UObject* pawn)
+    {
+        if (!U::IsInGameThreadRaw()) return {};
+        maintain_guest_canisters(world);
+        maintain_guest_drum_fire(world, pawn);
+        const auto& state = guest_ground_fire;
+        if (!state.revision) return {};
+        return "native-drum-fire-view\t" + state.visit + "\t" + std::to_string(state.revision) + "\t" +
+            std::to_string(state.wanted.size()) + "\t" + std::to_string(state.rendered.size()) + "\n";
+    }
+
+    void clear_ordinary_mobile_effects()
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        clear_guest_drum_fire();
+        clear_resident_canisters();
+        host_ground_fire = {};
+        drum_fires = {};
+    }
+
     bool exact_observer_gaze(U::UObject* actor, U::UObject* pawn)
     {
         return observer_enabled && checking_observer.frame && checking_observer.actor.Get() == actor &&
@@ -2587,6 +2691,7 @@ namespace silverfish::native_anomaly_fields
                 capture_acid_instigator(call, actor);
                 capture_resident_acid(call, actor);
                 capture_resident_fixed(actor);
+                capture_resident_canister(actor);
                 if (observer_enabled) capture_observer_reward(call, actor);
             }, {false, false, owner, STR("Track actual stock anomaly and prop child actors")});
         if (!installed()) uninstall_hooks();
@@ -2596,6 +2701,7 @@ namespace silverfish::native_anomaly_fields
     {
         clear_ordinary_acid();
         clear_ordinary_fixed();
+        clear_ordinary_mobile_effects();
         anomaly_samples.clear();
         electrode_sample = {};
         travel_spawn = {};

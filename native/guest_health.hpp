@@ -10,7 +10,8 @@
 
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; }
-namespace silverfish::session_observation { struct Snapshot; }
+namespace silverfish::session_observation { struct Pawn; struct Snapshot; }
+namespace silverfish::native_host_guest_save { struct LiveGuest; }
 
 namespace silverfish::native_guest_health
 {
@@ -37,6 +38,11 @@ namespace silverfish::native_guest_health
         RC::Unreal::UObject* driver, RC::Unreal::UObject* connection,
         std::string_view session, std::string_view epoch, std::string_view* diagnostic);
     void retire_ordinary_damage();
+
+    void append_resident_vitals(std::string& frame, const session_observation::Pawn& pawn);
+    void append_resident_host_vitals(std::string& frame, session_observation::Snapshot& snapshot,
+        std::span<const native_host_guest_save::LiveGuest> guests);
+    void retire_resident_host_vitals();
 
     void register_lua(RC::LuaMadeSimple::Lua& lua);
 

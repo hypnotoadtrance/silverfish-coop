@@ -14,6 +14,7 @@ PAWN = f"Player_FP_C {AREA}.Observitory_P:PersistentLevel.Player_FP_C_2"
 OWNER = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
 SESSION, VISIT, SAVE = "1" * 32, "2" * 32, OWNER.replace("-", "")
 FIRST, SECOND = "A" * 32, "B" * 32
+THIRD = "C" * 32
 DELTA = f"0:{FIRST}:-,1:-:{FIRST},8:-:{SECOND}"
 MOVE_BACK = f"0:-:{FIRST},1:{FIRST}:-"
 SCOPE = SESSION, VISIT, SAVE, AREA, PAWN
@@ -24,6 +25,12 @@ KIT_CLASS = "/Game/Classes/Items/AmmoKit_9mm.AmmoKit_9mm_C"
 AMMO_CLASS = "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"
 KIT_ROW = f"{SECOND},{AMMO_CLASS},9,63," + "2A" * 680
 KIT = f"kit|{FIRST}|{KIT_CLASS}|0|{KIT_ROW}"
+MAIL_CLASS = "/Game/Classes/Items/Package_Mail.Package_Mail_C"
+SMALL_MAIL_CLASS = "/Game/Classes/Items/Package_Mail_Small.Package_Mail_Small_C"
+MAIL = f"mail|{THIRD}|{MAIL_CLASS}|0|-"
+STARTER_CLASS = "/Game/Classes/Items/HyperRandom_GearBag_Starter.HyperRandom_GearBag_Starter_C"
+STARTER_ROWS = ";".join(f"{index:032X},{AMMO_CLASS},-,63," + "2A" * 1800 for index in range(1, 9))
+STARTER = f"kit|{FIRST}|{STARTER_CLASS}|0|{STARTER_ROWS}"
 
 
 def record(sequence, delta=DELTA, scope=SCOPE):
@@ -95,6 +102,19 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
                           KIT.replace(",9,63,", ",9,9,"), KIT[:-1], KIT + "AB" * 1300, KIT + "\n"):
             with self.subTest(size=len(malformed)), self.assertRaises(ValueError):
                 consumable.parse_container(malformed)
+
+    def test_full_starter_and_mail_records_preserve_stock_source_and_result_shape(self):
+        cases = ((STARTER, (FIRST, STARTER_CLASS, 0, ())), (MAIL, (THIRD, MAIL_CLASS, 0, ())),
+                 (MAIL.replace(MAIL_CLASS, SMALL_MAIL_CLASS), (THIRD, SMALL_MAIL_CLASS, 0, ())))
+        for body, parsed in cases:
+            with self.subTest(source=parsed[1]):
+                frame = "\t".join((consumable.ACTION, *SCOPE, "3", body)).encode("ascii")
+                self.assertEqual(consumable.parse_container(body), parsed)
+                self.assertEqual(consumable.parse_input(frame), consumable.ContainerInput(SCOPE, 3, body))
+        for invalid in (MAIL.replace(MAIL_CLASS, KIT_CLASS), MAIL.replace("|0|-", "|1|" + KIT_ROW),
+                        MAIL.replace("|0|-", "|2|-"), MAIL + ";", STARTER + ";" + KIT_ROW):
+            with self.subTest(size=len(invalid)), self.assertRaises(ValueError):
+                consumable.parse_container(invalid)
 
     async def test_host_dispatch_authenticates_deduplicates_and_retains_without_a_checkpoint(self):
         host = SimpleNamespace(
@@ -259,7 +279,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             guest_lease_ids=lambda: {OWNER: "lease"}, checkpoint_native=AsyncMock(),
             native_recipients=lambda: {OWNER: {"connected": True, "pawn": PAWN}},
             authenticated_guest=lambda key: ("guest", OWNER) if key == "peer" else None,
-            party={"players": {OWNER: {"native_inventory": {FIRST: {}, SECOND: {}}}},
+            party={"players": {OWNER: {"native_inventory": {FIRST: {}, SECOND: {}, THIRD: {}}}},
                    "wipe": None, "pending_spawns": {}},
             last_game={"mode": "host", "state": "hosting", "map": AREA, "native_guest_save_retention": True},
             native_pickup=SimpleNamespace(forget_committed_row=Mock()),
@@ -271,11 +291,12 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         async def command(payload, timeout):
             nonce, action, pawn, owner, body, operation = payload.decode().rstrip("\n").split("\t")
             self.assertEqual((action, pawn, owner), (consumable.ACTION, PAWN, OWNER))
-            self.assertGreater(len(body), 1024)
+            self.assertIn(body, (STARTER, MAIL, KIT))
             return f"{consumable.REPLY}\t1\t{nonce}\t{AREA}\t{pawn}\t{owner}\t{operation}\t{next(statuses)}\t24\n"
 
         bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
-        events = [consumable.ContainerInput(SCOPE, sequence, KIT) for sequence in range(1, 5)]
+        events = [consumable.ContainerInput(SCOPE, sequence, body)
+                  for sequence, body in enumerate((STARTER, MAIL, KIT, KIT), 1)]
         settler = consumable.HostConsumables()
 
         async def deliver(event):
@@ -293,7 +314,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "verification_required"):
                 await deliver(events[3])
         self.assertEqual(bridge.local_bridge.command.await_count, 3)
-        self.assertEqual(host.party["players"][OWNER]["native_inventory"], {})
+        self.assertEqual(host.party["players"][OWNER]["native_inventory"], {SECOND: {}})
         host.checkpoint_native.assert_not_awaited()
         self.assertFalse(host.native_checkpoint_unsafe)
         self.assertFalse(host.stopping)

@@ -120,9 +120,9 @@ namespace
     // Match the ctypes reader buffer in tools/silverfish/local_bridge.py.
     constexpr std::uint32_t input_limit = 1536;
     constexpr std::uint32_t crate_outcome_input_limit = 4096;
-    constexpr std::uint32_t resident_item_use_limit = 8960;
+    constexpr std::uint32_t resident_item_use_limit = 32 * 1024;
     constexpr std::uint32_t resident_drop_input_limit = 10496;
-    constexpr std::size_t resident_container_body_limit = 8192;
+    constexpr std::size_t resident_container_body_limit = 31'600;
     constexpr std::string_view resident_cooked_meal_action = "native-resident-cooked-meal";
     constexpr std::string_view resident_personal_consumable_action = "native-resident-personal-consumable";
     constexpr std::string_view resident_personal_consumable_input = "native-resident-personal-consumable\t";
@@ -208,7 +208,8 @@ namespace
         resident_door_dispatch, resident_door_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_weapon_shot, resident_weapon_contact, resident_melee_contact, resident_dig_contact,
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
-        resident_breakables_project, resident_acid_project, resident_fixed_project,
+        resident_breakables_project, resident_acid_project, resident_fixed_project, resident_drum_fire_project,
+        resident_mobile_canisters_project,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
         resident_party_host, resident_party_guest, resident_hurt, resident_wipe_host, resident_wipe_guest,
         resident_bag_frame, resident_bag_claim, resident_bag_read, resident_bag_apply, resident_bag_receipt,
@@ -230,6 +231,8 @@ namespace
     constexpr std::string_view breakables_action = "native-resident-breakables-project";
     constexpr std::string_view acid_action = "native-resident-acid-pools-project";
     constexpr std::string_view fixed_props_action = "native-resident-fixed-explosives-project";
+    constexpr std::string_view drum_fire_action = "native-resident-drum-fire-project";
+    constexpr std::string_view canisters_action = "native-resident-mobile-canisters-project";
     constexpr std::string_view prop_action = "native-prop-carry";
     constexpr std::string_view prop_arm_action = "native-prop-carry-arm-filter";
     constexpr std::string_view prop_refuse_action = "native-prop-carry-refuse";
@@ -550,6 +553,8 @@ namespace
                 if (action == breakables_action) return NativeCommand::resident_breakables_project;
                 if (action == acid_action) return NativeCommand::resident_acid_project;
                 if (action == fixed_props_action) return NativeCommand::resident_fixed_project;
+                if (action == drum_fire_action) return NativeCommand::resident_drum_fire_project;
+                if (action == canisters_action) return NativeCommand::resident_mobile_canisters_project;
                 if (action == reputation_project_action) return NativeCommand::resident_reputation_project;
                 if (action == party_guest_action) return NativeCommand::resident_party_guest;
                 if (action == "native-resident-guest-hurt") return NativeCommand::resident_hurt;
@@ -1253,35 +1258,20 @@ namespace
         return role;
     }
 
-    bool resident_party_enabled()
-    {
-        // Full-party wipe recovery still needs its own native stock continuation.
-        static const bool enabled = environment_enabled(L"SILVERFISH_COOP_HEADLESS") &&
-            environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF");
-        return enabled;
-    }
-
     thread_local std::string resident_friendly_fire_scope;
-
-    bool resident_wipe_enabled()
-    {
-        static const bool enabled = resident_party_enabled() &&
-            environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
-        return enabled;
-    }
-
-    bool resident_wipe_travel_enabled()
-    {
-        static const bool enabled = resident_wipe_enabled() &&
-            environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF");
-        return enabled;
-    }
 
     bool native_selectable_requested()
     {
         static const bool enabled = environment_enabled(L"SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") &&
             !environment_enabled(L"SILVERFISH_COOP_NATIVE_GUEST_STATUS") &&
             !environment_enabled(L"SILVERFISH_COOP_NATIVE_HOST_STATUS");
+        return enabled;
+    }
+
+    bool resident_party_enabled()
+    {
+        static const bool enabled = environment_enabled(L"SILVERFISH_COOP_NATIVE_EVENTS") &&
+            (native_selectable_requested() || native_resident_requested() != ResidentOwner::none);
         return enabled;
     }
 
@@ -2301,6 +2291,7 @@ namespace
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
         silverfish::native_anomaly_fields::clear_ordinary_acid();
         silverfish::native_anomaly_fields::clear_ordinary_fixed();
+        silverfish::native_anomaly_fields::clear_ordinary_mobile_effects();
         resident_crate_rolls.clear();
         resident_ladder::clear_guest();
         silverfish::native_guest_item::retire_inventory_layout();
@@ -2771,7 +2762,7 @@ namespace
     }
 
     void append_resident_host_prop(std::string& frame, RC::Unreal::UWorld* world);
-    std::string append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host);
+    std::string append_resident_host_party(std::string& frame, silverfish::native_host_resume::OrdinaryObservation& host);
     void publish_resident_host_presses(const silverfish::native_host_resume::OrdinaryObservation& host,
                                       std::string_view party_visit);
     void clear_resident_party();
@@ -2922,11 +2913,11 @@ namespace
                 {
                     silverfish::native_anomaly_fields::maintain_ordinary_breakables(connection.world);
                     silverfish::native_anomaly_fields::maintain_ordinary_acid(connection.world);
+                    frame.append(silverfish::native_anomaly_fields::maintain_ordinary_mobile_effects(connection.world, pawn.actor));
                     append_resident_guest_prop(frame, connection);
                     if (resident_party_enabled())
                     {
-                        frame.append("native-resident-party-guest\t1\n");
-                        if (resident_wipe_enabled()) frame.append("native-resident-wipe\t1\n");
+                        frame.append("native-resident-party-guest\t1\nnative-resident-wipe\t1\n");
                         const std::array admitted{pawn.actor};
                         party_view::maintain(connection.world, admitted);
                     }
@@ -3081,6 +3072,7 @@ namespace
             if (const auto damage = silverfish::native_guest_health::observe_ordinary(
                     connection, health_fixture ? &health_diagnostic : nullptr))
             {
+                silverfish::native_guest_health::append_resident_vitals(frame, connection.pawns.front());
                 frame.append("native-client-damage\t").append(observation->map).push_back('\t');
                 append_status_field(frame, connection.pawns.front().name);
                 frame.append(damage->dead ? "\t1\t" : "\t0\t").append(std::to_string(damage->deal)).push_back('\t');
@@ -3367,7 +3359,8 @@ namespace
         {
             pause::clear_host();
             zone::clear_resident_host();
-            death::retire_resident_host();
+            if (resident_party_enabled()) clear_resident_party();
+            else death::retire_resident_host();
             resident_friendly_fire_scope.clear();
             silverfish::native_host_weather::retire_resident();
             discard_resident_escrows();
@@ -3534,6 +3527,8 @@ namespace
             }
         }
         else zone::clear_resident_host();
+        if (!hosting || !observation->roster || scope.empty() || scope != observation->scope)
+            silverfish::native_guest_health::retire_resident_host_vitals();
         if (!hosting)
         {
             if (resident_party_enabled())
@@ -3589,6 +3584,9 @@ namespace
                     if (const auto roster = silverfish::native_anomaly_fields::ordinary_acid_roster(connection.world))
                         frame.append("native-acid-pool-roster\t").append(observation->map).append("\t").append(*roster).push_back('\n');
                     frame.append(silverfish::native_anomaly_fields::ordinary_fixed_rows(connection.world));
+                    frame.append(silverfish::native_anomaly_fields::ordinary_drum_fire_rows(connection.world));
+                    if (const auto& roster = silverfish::native_anomaly_fields::ordinary_mobile_canisters(connection.world); !roster.empty())
+                        frame.append("native-mobile-canisters-roster\t").append(roster).push_back('\n');
                 }
             }
             if (observation->roster)
@@ -3620,7 +3618,7 @@ namespace
                 }
                 frame.push_back('\n');
             }
-            if (resident_wipe_travel_enabled()) append_wipe_arrival(frame, *observation);
+            if (resident_party_enabled()) append_wipe_arrival(frame, *observation);
             if (!observation->matrix_trip.empty())
                 frame.append("native-resident-matrix-arrival\t").append(observation->matrix_trip).push_back('\n');
             const auto append_host_save = [&frame](std::string_view state, std::string_view generation,
@@ -5641,6 +5639,7 @@ namespace
         const auto area = session::world_package(world);
         const auto operation = fields[5], body = fields[4];
         const bool container = body.starts_with("kit|");
+        const bool mail = body.starts_with("mail|");
         std::string outcome = is_meal ? "guest_cooked_meal_refused_scope" : "native_personal_consumable_scope";
         if (world && sequence && fields[2].size() <= 512 && body.size() <= (container ? resident_container_body_limit : 768) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
@@ -5675,8 +5674,10 @@ namespace
                         }
                         else
                         {
-                            outcome = container ? silverfish::native_guest_item::apply_detached_container_use(member->pawn, save, body) :
-                                consumables::apply_detached_personal_use(member->pawn, save, stock, body);
+                            if (container) outcome = silverfish::native_guest_item::apply_detached_container_use(
+                                member->pawn, save, body);
+                            else if (mail) outcome = consumables::apply_detached_mail_use(member->pawn, save, stock, body);
+                            else outcome = consumables::apply_detached_personal_use(member->pawn, save, stock, body);
                         }
                         if (outcome == "applied" || outcome.starts_with("cooked meal ") || outcome.starts_with("mutation_unverified_"))
                         {
@@ -6097,6 +6098,8 @@ namespace
         if (!claim_native_command(ticket, action, fields.size() == 8)) return;
         const bool acid = action == NativeCommand::resident_acid_project;
         const bool fixed = action == NativeCommand::resident_fixed_project;
+        const bool ground_fire = action == NativeCommand::resident_drum_fire_project;
+        const bool canisters = action == NativeCommand::resident_mobile_canisters_project;
         auto* world = silverfish::native_title_startup::command_world(engine);
         bool accepted{};
         if (resident_status_sequence(status) && world && session::world_package(world) == fields[2])
@@ -6110,12 +6113,17 @@ namespace
                     namespace hazards = silverfish::native_anomaly_fields;
                     if (acid) accepted = hazards::apply_ordinary_acid(world, fields[7]);
                     else if (fixed) accepted = hazards::apply_ordinary_fixed(world, fields[7]);
+                    else if (ground_fire) accepted = hazards::apply_ordinary_drum_fire(
+                        world, connection->pawns.front().actor, fields[4], fields[7]);
+                    else if (canisters) accepted = hazards::apply_ordinary_mobile_canisters(world, fields[7]);
                     else accepted = hazards::apply_ordinary_breakables(world, fields[7]);
                 }
             }
         }
         std::string reply;
-        const auto tag = acid ? "native-resident-acid-pools-reply" : fixed ? "native-resident-fixed-explosives-reply"
+        const auto tag = ground_fire ? "native-resident-drum-fire-reply" :
+            canisters ? "native-resident-mobile-canisters-reply" :
+            acid ? "native-resident-acid-pools-reply" : fixed ? "native-resident-fixed-explosives-reply"
                                                                          : "native-resident-breakables-reply";
         append_loot_columns(reply, {tag,
             "1", fields[0], fields[2], fields[4],
@@ -6560,12 +6568,14 @@ namespace
         clear_resident_wipe();
     }
 
-    std::string append_resident_host_party(std::string& frame, const silverfish::native_host_resume::OrdinaryObservation& host)
+    std::string append_resident_host_party(std::string& frame, silverfish::native_host_resume::OrdinaryObservation& host)
     {
         namespace guests = silverfish::native_host_guest_save;
-        const auto& connection = *host.connection;
+        namespace health = silverfish::native_guest_health;
+        auto& connection = *host.connection;
         if (connection.pawns.empty())
         {
+            health::retire_resident_host_vitals();
             clear_resident_party();
             return {};
         }
@@ -6575,6 +6585,7 @@ namespace
         const bool party_enabled = resident_party_enabled();
         if (live.size() > peers.size())
         {
+            health::retire_resident_host_vitals();
             clear_resident_party();
             return {};
         }
@@ -6586,17 +6597,19 @@ namespace
                 party_enabled, resident_friendly_fire_scope == host.scope}, std::span{peers}.first(live.size()));
         if (!visit)
         {
+            health::retire_resident_host_vitals();
             clear_resident_party();
             return {};
         }
+        health::append_resident_host_vitals(frame, connection, live);
         silverfish::native_guest_hurt::append_host(frame, connection.world);
         if (!party_enabled) return {};
-        std::vector<RC::Unreal::AActor*> admitted{local.actor};
-        admitted.reserve(live.size() + 1);
-        for (const auto& member : live) admitted.push_back(member.pawn);
+        std::array<RC::Unreal::AActor*, observation::host_roster_limit + 1> pawns;
+        pawns[0] = local.actor;
+        std::ranges::transform(live, pawns.begin() + 1, &guests::LiveGuest::pawn);
+        const auto admitted = std::span{pawns}.first(live.size() + 1);
         const auto scope_serial = std::to_string(*visit);
-        frame.append("native-resident-party-visit\t").append(scope_serial).push_back('\n');
-        if (resident_wipe_enabled()) frame.append("native-resident-wipe\t1\n");
+        frame.append("native-resident-party-visit\t").append(scope_serial).append("\nnative-resident-wipe\t1\n");
         party_view::maintain(connection.world, admitted);
         std::erase_if(resident_party_projections, [&](const PartyProjection& prior) {
             return prior.world.Get() != connection.world || prior.scope != host.scope || prior.visit != scope_serial ||
@@ -7255,7 +7268,8 @@ namespace
         else if (action == NativeCommand::resident_power_project || action == NativeCommand::resident_power_release)
             dispatch_resident_power_project(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_breakables_project || action == NativeCommand::resident_acid_project ||
-                 action == NativeCommand::resident_fixed_project)
+                 action == NativeCommand::resident_fixed_project || action == NativeCommand::resident_drum_fire_project ||
+                 action == NativeCommand::resident_mobile_canisters_project)
             dispatch_resident_world_roster(ticket, action, fields, *snapshot, engine);
         else if (resident_weather_command(action))
             dispatch_resident_weather(ticket, action, fields, *snapshot, engine);
@@ -7866,7 +7880,7 @@ extern "C" __declspec(dllexport) int SilverfishBridgeInputReadyV1()
 
 extern "C" __declspec(dllexport) std::uint32_t SilverfishBridgeMaxInputRecordV1()
 {
-    return resident_drop_input_limit;
+    return std::max(resident_item_use_limit, resident_drop_input_limit);
 }
 
 extern "C" __declspec(dllexport) int SilverfishBridgeEnableCrateOutcomeInputV1(std::uint32_t record_capacity)
@@ -8123,7 +8137,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool power_project = native_action == NativeCommand::resident_power_project;
     const bool power_release = native_action == NativeCommand::resident_power_release;
     const bool world_roster_project = native_action == NativeCommand::resident_breakables_project ||
-        native_action == NativeCommand::resident_acid_project || native_action == NativeCommand::resident_fixed_project;
+        native_action == NativeCommand::resident_acid_project || native_action == NativeCommand::resident_fixed_project ||
+        native_action == NativeCommand::resident_drum_fire_project || native_action == NativeCommand::resident_mobile_canisters_project;
     const bool host_carry = native_action == NativeCommand::resident_prop_host;
     const bool ladder_apply = native_action == NativeCommand::resident_ladder_apply;
     const bool guest_carry_arm = native_action == NativeCommand::resident_prop_arm;
@@ -8140,8 +8155,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_hurt = native_action == NativeCommand::resident_hurt;
     const bool wipe_host = native_action == NativeCommand::resident_wipe_host;
     const bool wipe_guest = native_action == NativeCommand::resident_wipe_guest;
-    if ((party_host || party_guest) && !resident_party_enabled()) return 0;
-    if ((wipe_host || wipe_guest) && !resident_wipe_enabled()) return 0;
+    if ((party_host || wipe_host) && (!resident_party_enabled() || native_resident_owner != ResidentOwner::host)) return 0;
+    if ((party_guest || wipe_guest) && (!resident_party_enabled() || native_resident_owner != ResidentOwner::guest)) return 0;
     const bool resident_reputation = native_action == NativeCommand::resident_reputation_project;
     if (reputation_ticket != resident_reputation || (resident_reputation && !resident_guest)) return 0;
     const bool rest_inspect = native_action == NativeCommand::resident_rest_inspect;
