@@ -36,6 +36,7 @@ namespace
         melee_fixture::StockCameraPose original_camera;
         std::string old_held;
         double health{};
+        std::optional<double> original_health;
         int selected{-1};
         std::size_t next_approach{};
         bool changed_aim{}, tapped{};
@@ -324,6 +325,14 @@ namespace
                 layout.row->CopyCompleteValue(cell, empty.get());
                 if (!layout.row->Identical(cell, empty.get())) return "stock_melee_fixture_cleanup_unverified";
             }
+            if (host && witness.original_health)
+            {
+                if (witness.prop.Get() != toolbox || !exact(toolbox, melee_fixture_prop) || !health)
+                    return "stock_melee_fixture_health_restore_unavailable";
+                health->SetPropertyValueInContainer(toolbox, *witness.original_health);
+                if (health->GetPropertyValueInContainer(toolbox) != *witness.original_health)
+                    return "stock_melee_fixture_health_restore_unverified";
+            }
             if (host && pawn->K2_TeleportTo(witness.original_pawn, witness.original_facing))
                 melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
             witness = {};
@@ -341,9 +350,15 @@ namespace
             const auto path = stock_board_approach(seat, approach, toolbox, *center,
                 "stock-melee-approach", &witness.next_approach);
             if (!path.starts_with("stock-melee-approach\t")) return path;
-            witness.health = hp;
+            if (!witness.original_health) witness.original_health = hp;
+            // Keep the authored toolbox alive long enough to read its stock impulse after the hit.
+            const double baseline = std::max(hp, 1000.0);
+            health->SetPropertyValueInContainer(toolbox, baseline);
+            if (health->GetPropertyValueInContainer(toolbox) != baseline)
+                return "stock_melee_fixture_health_stage_unverified";
+            witness.health = baseline;
             witness.prop_origin = *center;
-            return std::format("stock-melee-host-staged\t{}\t{}\t{:.8f}", melee_fixture_guid_text, label, hp);
+            return std::format("stock-melee-host-staged\t{}\t{}\t{:.8f}", melee_fixture_guid_text, label, baseline);
         }
         if (host)
         {
