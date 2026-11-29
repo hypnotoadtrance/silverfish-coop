@@ -1,10 +1,11 @@
+import asyncio
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 import uuid
 
-from tools.silverfish import native_ladder, party
+from tools.silverfish import native_ladder, service
 from tools.silverfish.travel import CROSSROADS
 
 
@@ -29,22 +30,46 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
             for index, mode in ((2, "mount"), (3, "release"))
         ])
 
-    async def test_resident_mount_uses_exact_guest_scope_and_skips_legacy_command(self):
+    async def test_authenticated_resident_mount_and_release_use_the_exact_guest(self):
         host = SimpleNamespace(
             last_game={"state": "hosting", "save_scope": SCOPE, "map": CROSSROADS},
             last_seen=time.monotonic(), zone_epoch=VISIT, native_guest=True, native_zones=True,
             resident_native_host=True, stopping=False, transitioning=False,
             native_recipients=lambda: {CHARACTER: {"connected": True, "pawn": PAWN}},
             party={"players": {CHARACTER: {"downed": False}}, "wipe": None},
+            authenticated_guest=lambda peer: ("guest", CHARACTER) if peer == "peer" else None,
+            guest_leave_pending=lambda _: False,
+            native_requests=asyncio.Queue(), native_request_ready=asyncio.Event(),
+            pickup_audio=SimpleNamespace(frame=lambda *args, **kwargs: None),
         )
-        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "mounted"}}))
-        result = await native_ladder.apply(host, bridge, CHARACTER, f"{VISIT}@ladder:mount:5,-7,9")
-        self.assertEqual(result, {"native_ladder": {"state": "mounted"}})
-        bridge.command.assert_awaited_once_with(native_ladder.COMMAND, SCOPE, VISIT, CROSSROADS, CHARACTER,
-                                                PAWN, "mount", "5", "-7", "9", timeout=2, update_status=False)
-        with self.assertRaisesRegex(party.RuleError, "ladder_scope_unavailable"):
-            await native_ladder.apply(host, bridge, CHARACTER, f"{SESSION}@ladder:release:5,-7,9")
-        self.assertEqual(bridge.command.await_count, 1)
+        host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[{"ack": {"message": state}}
+                                                                for state in ("mounted", "released")]))
+
+        def request(edge, visit=VISIT):
+            return {"action": native_ladder.ACTION, "operation_id": uuid.uuid4().hex,
+                    "target": f"{visit}@ladder:{edge}:5,-7,9"}
+
+        async def dispatch(body):
+            accepted = service.Host.guest_request(host, "peer", body)
+            self.assertTrue(asyncio.iscoroutine(accepted), accepted)
+            async with asyncio.TaskGroup() as tasks:
+                pending = tasks.create_task(accepted)
+                await asyncio.wait_for(host.native_request_ready.wait(), 1)
+                await service.Host.service_guest_native_requests(host, bridge)
+                return await asyncio.wait_for(pending, 1)
+
+        unauthorized = service.Host.guest_request(host, "unknown", request("mount"))
+        self.assertEqual(unauthorized, {"ok": False, "error": "guest_not_active"})
+        for edge, state in (("mount", "mounted"), ("release", "released")):
+            with self.subTest(edge=edge):
+                self.assertEqual(await dispatch(request(edge)), {"ok": True, "native_ladder": {"state": state}})
+        self.assertEqual(await dispatch(request("release", SESSION)), {"ok": False, "error": "ladder_scope_unavailable"})
+        self.assertEqual(bridge.command.await_args_list, [
+            call(native_ladder.COMMAND, SCOPE, VISIT, CROSSROADS, CHARACTER, PAWN, edge, "5", "-7", "9",
+                 timeout=2, update_status=False)
+            for edge in ("mount", "release")
+        ])
 
     def test_ladder_reply_cannot_accept_other_pawn_or_action(self):
         request = ["fixture", native_ladder.COMMAND, SCOPE, VISIT, CROSSROADS, CHARACTER, PAWN, "mount", "5", "-7", "9"]

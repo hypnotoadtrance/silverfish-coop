@@ -19,6 +19,7 @@ from tools.silverfish import (
     native_weather_view, native_world_loot, runtime, steam_cloud,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
+from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, _loaded_bridge_library
@@ -200,11 +201,15 @@ async def quick_slot_canonical(engine, host, character, pawn, guid, area):
 
 async def observe_stock_ladder(fixture, actor, state):
     expected = f"stock-ladder-{state}".encode("ascii")
-    async with asyncio.timeout(8):
-        while (latest := await fixture.action(127, actor)) != expected:
-            assert latest in {b"stock-ladder-released", b"stock-ladder-pending", b"stock-ladder-mounted",
-                              b"zone_fixture_pause_lease_unavailable"}, latest
-            await asyncio.sleep(.08)
+    latest = None
+    try:
+        async with asyncio.timeout(8):
+            while (latest := await fixture.action(127, actor)) != expected:
+                assert latest in {b"stock-ladder-released", b"stock-ladder-pending", b"stock-ladder-mounted",
+                                  b"zone_fixture_pause_lease_unavailable"}, latest
+                await asyncio.sleep(.08)
+    except TimeoutError as error:
+        raise AssertionError(f"The {fixture.role} ladder did not report {state} for {actor}. Last reply {latest!r}.") from error
 
 
 async def _mushroom_fixture_action(fixture, action, argument):
@@ -462,6 +467,14 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
     assert armed == b"stock-crossroads-frame-sample-started", armed
     frame_error = None
     try:
+        # A late Pause offer on one seat must not make the two transport
+        # windows measure different portions of the visit.
+        scope = {key: identity[key] for key in ("pid", "session", "visit", "map")}
+        peer = "b" if guest else "a"
+        runtime.write_json(shared / f"{side}-stock-crossroads-frame-armed.json", scope)
+        await message(shared / f"{peer}-stock-crossroads-frame-armed.json",
+                      lambda row: row == scope, timeout=4.5)
+        assert current_visit(), "The Crossroads visit changed before the shared sample"
         with link.measure_heartbeat_timing(transport) as heartbeat_frame:
             first = transport.statistics()
             started = time.monotonic_ns()
@@ -2646,7 +2659,7 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
     return identity
 
 
-async def scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound):
+async def scripted_stock_host(shared, fixture, engine, host, identity, guest, character, checkpoint, bound):
     async def stock(action, argument, expected):
         reply = b""
         try:
@@ -2662,6 +2675,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, character
             raise TimeoutError(f"Stock travel action {action} in {host.last_game.get('map')} returned {reply!r}") from error
 
     events = []
+    guest_pid, guest_scope = guest["pid"], guest["scope"]
     active_guid = None
     roles = host.roles()
     refusal = host.travel_refusal(OBSERVATORY, roles, staying=True)
@@ -2733,24 +2747,31 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, character
             native_resident_transport.Travel(kind, guid, source, destination, entrance).verify_arrival(host.last_game)
             _, item = await native_resident_transport.operate(host, engine.bridge, kind, "inspect", guid)
             assert (item["state"], item["quantity"]) == ("absent", 0), item
-        step = {"pid": engine.pid, "session": identity["session"], "character": character,
+        step = {"pid": engine.pid, "session": identity["session"], "character": character, "host_guest_pawn": pawn,
                 "source": source, "map": destination,
                 "visit": host.zone_epoch, "kind": kind, "guid": guid, "location": arrival["location"],
                 "arrival": arrival, "from_driver": old_driver, "to_driver": host.last_game["native_roster"]["driver"],
                 "revision": current["revision"]}
         runtime.write_json(shared / f"b-stock-scripted-{index}.json", step)
         guest = await message(shared / f"a-stock-scripted-{index}.json", lambda row:
-                              (row.get("session"), row.get("character"), row.get("kind"),
+                              (row.get("pid"), row.get("session"), row.get("character"), row.get("kind"),
                                row.get("source"), row.get("map")) ==
-                              (identity["session"], character, kind, source, destination)
-                              and (row.get("visit") == host.zone_epoch
+                              (guest_pid, identity["session"], character, kind, source, destination)
+                              and (row.get("visit") == step["visit"]
                                    or row.get("visit") is None and row.get("verified") is False), timeout=42)
-        assert guest["verified"], guest
+        assert (guest["verified"] is True and guest.get("scope") == guest_scope
+                and named_actor(destination, guest.get("pawn"), "Player_FP_C")), guest
+        # The guest's local actor name can differ from the host's mirror name.
+        await wait_for(lambda: (host.control.generation, host.zone_epoch, host.last_game.get("map"),
+                                host.last_game.get("state"), host.last_game.get("save_scope"), bound()) ==
+                       (identity["session"], step["visit"], destination, "hosting", identity["scope"], pawn),
+                       "the exact host guest binding after the scripted arrival", timeout=6)
         events.append(step)
     runtime.write_json(shared / "b-stock-scripted-travel-proof.json", {
-        "pid": engine.pid, "guest_pid": guest["pid"], "session": identity["session"], "verified": True, "legs": events,
+        "pid": engine.pid, "guest_pid": guest_pid, "session": identity["session"], "verified": True, "legs": events,
+        "guest_pawn": guest["pawn"], "host_guest_pawn": pawn,
     })
-    return pawn
+    return pawn, guest
 
 
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
@@ -3425,9 +3446,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                                name="melee", area=OBSERVATORY)
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
-        pawn = await scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound)
-        guest = await message(shared / f"a-stock-scripted-{len(SCRIPTED_LEGS)}.json",
-            lambda row: row.get("session") == session and row.get("visit") == host.zone_epoch and row.get("pawn") == pawn)
+        pawn, guest = await scripted_stock_host(shared, fixture, engine, host, identity, guest,
+                                                character, checkpoint, bound)
     if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_host_party

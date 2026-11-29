@@ -308,6 +308,32 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             trace.row(sequence).queued_ns = 1
         self.assertEqual([row["sequence"] for row in trace.frame()], list(range(3, limit + 3)))
 
+    def test_heartbeat_iocp_matches_receives_by_identity_across_inline_completion(self):
+        proactor = SimpleNamespace(_register=lambda _ov, _sock, finish: finish(), send=Mock(), sendto=Mock())
+        hooks = link._HeartbeatIocpHooks(proactor)
+        self.addCleanup(hooks.restore)
+        sock = object()
+        trace = hooks.traces[sock] = link._HeartbeatIocpTrace()
+        first = bytes(bytearray(b"same payload"))
+        second = bytes(bytearray(b"same payload"))
+        self.assertIsNot(first, second)
+
+        # The next result can be harvested before the previous datagram is dispatched.
+        with patch.object(link, "perf_counter_ns", side_effect=(10, 20)):
+            proactor._register(None, sock, lambda: (first, ("127.0.0.1", 10000)))
+            proactor._register(None, sock, lambda: (second, ("127.0.0.1", 10000)))
+        self.assertEqual(trace.take_receive_ns(first), 10)
+        self.assertEqual(trace.take_receive_ns(second), 20)
+        self.assertIsNone(trace.take_receive_ns(first))
+
+        limit = link._HEARTBEAT_IOCP_RECEIVE_HISTORY
+        packets = [index.to_bytes(2) for index in range(limit + 1)]
+        for index, packet in enumerate(packets):
+            trace.record_receive(packet, index)
+        self.assertEqual(len(trace.received), limit)
+        self.assertIsNone(trace.take_receive_ns(packets[0]))
+        self.assertEqual(trace.take_receive_ns(packets[-1]), limit)
+
     async def test_heartbeat_continues_after_eight_missing_echoes(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         host = self.host._protocols[self.request["guest_id"]]

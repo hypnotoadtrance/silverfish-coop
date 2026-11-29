@@ -134,6 +134,7 @@ _CATALOG_KEEPALIVE_INTERVAL = 3.0
 _MAX_CATALOG_KEEPALIVE_PROBES = 8
 _GAME_HEARTBEAT_HISTORY = 64
 _HEARTBEAT_TIMING_HISTORY = 256
+_HEARTBEAT_IOCP_RECEIVE_HISTORY = 8
 _MAX_GAME_PACKET = 65507
 _FRAGMENT_SIZE = 1024
 _SNAPSHOT_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
@@ -769,13 +770,24 @@ class _HeartbeatIocpTrace:
         self.active = True
         self.queued: dict[bytes, _HeartbeatIocpSend] = {}
         self.registering: _HeartbeatIocpSend | None = None
-        self.received: tuple[bytes, int] | None = None
+        self.received: dict[int, tuple[bytes, int]] = {}
 
     def watch_send(self, data: bytes) -> _HeartbeatIocpSend:
         if len(self.queued) >= _HEARTBEAT_TIMING_HISTORY:
             self.queued.pop(next(iter(self.queued)))
         send = self.queued[data] = _HeartbeatIocpSend()
         return send
+
+    def record_receive(self, data: bytes, observed_ns: int) -> None:
+        # Proactor can finish its next receive inline before dispatching this one.
+        # Keep the bytes alive so the object's ID cannot be reused before dispatch.
+        if len(self.received) >= _HEARTBEAT_IOCP_RECEIVE_HISTORY:
+            self.received.pop(next(iter(self.received)))
+        self.received[id(data)] = data, observed_ns
+
+    def take_receive_ns(self, data: bytes) -> int | None:
+        observed = self.received.pop(id(data), None)
+        return observed[1] if observed is not None else None
 
 
 class _HeartbeatIocpHooks:
@@ -816,8 +828,8 @@ class _HeartbeatIocpHooks:
                     send.result_ns = observed_ns
                 else:
                     data = result[0] if isinstance(result, tuple) else result
-                    if isinstance(data, bytes):
-                        trace.received = data, observed_ns
+                    if isinstance(data, bytes) and data:
+                        trace.record_receive(data, observed_ns)
             return result
 
         return self.register(ov, obj, finished)
@@ -850,7 +862,7 @@ def _measure_heartbeat_iocp(protocol: _LinkProtocol) -> Iterator[_HeartbeatIocpT
     finally:
         trace.active = False
         trace.queued.clear()
-        trace.received = None
+        trace.received.clear()
         del hooks.traces[sock]
         if not hooks.traces:
             hooks.restore()
@@ -957,9 +969,8 @@ class _LinkProtocol(QuicConnectionProtocol):
         timing = self._heartbeat_timing
         if timing is not None:
             timing.udp_received_ns = perf_counter_ns()
-            if timing.iocp is not None and (result := timing.iocp.received) is not None and result[0] is data:
-                timing.udp_receive_iocp_result_ns = result[1]
-                timing.iocp.received = None
+            if timing.iocp is not None:
+                timing.udp_receive_iocp_result_ns = timing.iocp.take_receive_ns(data)
         self._stats.quic_datagrams_received += 1
         self._stats.quic_payload_bytes_received += len(data)
         try:

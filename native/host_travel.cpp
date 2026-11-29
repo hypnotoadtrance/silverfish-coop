@@ -782,7 +782,10 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
     {
         auto& member = members[index];
         bool placed{};
-        const auto points = std::span{offsets}.first(index == 0 && anchor.exact_host_anchor ? 1 : offsets.size());
+        // The party leader already occupied the center when this arrival was
+        // recorded. Returning guests start with offset points around it.
+        const auto points = returning ? std::span{offsets}.subspan(1)
+            : std::span{offsets}.first(index == 0 && anchor.exact_host_anchor ? 1 : offsets.size());
         for (const auto& offset : points)
         {
             auto point = anchor.position;
