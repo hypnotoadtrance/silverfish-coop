@@ -2481,7 +2481,7 @@ namespace
         {
             pause::clear_guest();
             reputation::clear_guest();
-            guest_prop::clear_ordinary();
+            if (guest_prop::available()) guest_prop::uninstall_hooks();
             melee::retire_ordinary_contacts();
             silverfish::campaign_npc::clear_resident_identities();
             clear_resident_stock_interactions();
@@ -2749,7 +2749,7 @@ namespace
             silverfish::native_npc_barter_view::clear_ordinary();
             silverfish::native_stock_rest::observe_ordinary({}, session::Seat::guest, {});
             reputation::clear_guest();
-            guest_prop::clear_ordinary();
+            if (guest_prop::available()) guest_prop::uninstall_hooks();
             melee::retire_ordinary_contacts();
             clear_resident_stock_interactions();
         }
