@@ -34,6 +34,10 @@ PUBLISHED = "native_resident_inventory_drop_published"
 CLAIMED = "native_resident_inventory_drop_claimed"
 
 
+class NearbyFloorActorMissing(AssertionError):
+    pass
+
+
 def _write(shared, identity, case, stage, **fields):
     runtime.write_json(shared / f"stock-inventory-drop-{case.kind}-{stage}.json", {**identity, **fields})
 
@@ -45,15 +49,21 @@ async def _read(shared, identity, case, stage, timeout=14):
                          timeout=timeout)
 
 
-async def _action(fixture, number, argument, tag, *, timeout=7):
-    deadline = asyncio.get_running_loop().time() + timeout
+async def _action(fixture, number, argument, tag, *, timeout=7, reapproach=False):
+    clock = asyncio.get_running_loop().time
+    started = clock()
+    deadline = started + timeout
     while True:
         raw = await fixture.action(number, argument)
         fields = raw.decode("utf-8").split("\t")
         if fields[0] == tag:
             return fields[1:]
         assert raw.startswith(b"stock_drop_waiting_") or raw == b"zone_fixture_pause_lease_unavailable", raw
-        if asyncio.get_running_loop().time() >= deadline:
+        now = clock()
+        if (reapproach and fields[0] == "stock_drop_waiting_nearby_floor_actor"
+                and now - started >= .65):
+            raise NearbyFloorActorMissing(raw)
+        if now >= deadline:
             raise AssertionError(f"Stock drop action {number} stalled at {raw!r}")
         await asyncio.sleep(.075)
 
@@ -202,14 +212,32 @@ async def _claim(shared, identity, fixture, worker, case, before):
                 await asyncio.sleep(.1)
     except TimeoutError as error:
         raise AssertionError(f"Drop {drop_id} projected at {local_position}, expected {published['settled']}") from error
-    _position(await _action(fixture, 119, f"local|{actor}", "stock-drop-positioned"))
-    await _menu(fixture, "open")
+    approaches = []
+    rifle = case.kind == "rifle"
     try:
-        guid, shown = await _action(fixture, 118, f"nearby|{actor}", "stock-drop-nearby")
+        for candidate in range(4 if rifle else 1):
+            approach = f"nearby-{candidate}" if rifle else "local"
+            position = _position(await _action(fixture, 119, f"{approach}|{actor}", "stock-drop-positioned"))
+            if any(math.dist(position, prior["position"]) <= 35 for prior in approaches):
+                continue
+            attempt = {"position": position}
+            approaches.append(attempt)
+            await _menu(fixture, "open")
+            try:
+                guid, shown = await _action(fixture, 118, f"nearby|{actor}", "stock-drop-nearby",
+                                            reapproach=rifle)
+            except NearbyFloorActorMissing as error:
+                attempt["result"] = error.args[0].decode("ascii")
+                await _menu(fixture, "close")
+                continue
+            attempt["result"] = "stock-drop-nearby"
+            break
+        else:
+            raise AssertionError(f"Drop {drop_id} ({actor}) absent from Nearby at floor-checked approaches {approaches!r}")
         assert valid_guid(guid) and (case.kind != "ammo" or int(shown) == case.quantity), (guid, shown)
         assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
         _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
-               nearby_rounds=int(shown), world_position=local_position)
+               nearby_rounds=int(shown), world_position=local_position, approaches=approaches)
         claim = await _read(shared, identity, case, "claim")
         assert claim["drop_id"] == drop_id
         deadline = asyncio.get_running_loop().time() + 8

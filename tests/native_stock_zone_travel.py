@@ -1060,7 +1060,7 @@ async def prove_guest_reload_switch(shared, fixture, client, identity):
 
 async def prove_host_reload_switch(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     initial = fingerprint(engine.profile, engine.session_directory)
-    revision = checkpoint(engine)["revision"]
+    committed = checkpoint(engine)
     scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
     match = lambda row: quick_slot_match(identity, row)
     checked = await message(shared / "b-stock-reload-proof.json", match, timeout=5)
@@ -1102,7 +1102,8 @@ async def prove_host_reload_switch(shared, fixture, engine, host, identity, char
                 assert stack not in after
         assert after.keys() == (before.keys() | {returned}) - {stack for stack, (_, count) in changed.items() if count == 0}
         assert all(after.get(item) == value for item, value in before.items() if item != guid and item not in changed)
-        assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+        assert checkpoint(engine) == committed
+        assert_checkpoint_unchanged(engine, checkpoint, committed["revision"], initial)
         evidence = {**guest, "returned_guid": returned, "returned_row_sha256": sha256(row.encode("utf-8")).hexdigest(),
                     "host_save_unchanged": True, "checkpoint_unchanged": True}
         runtime.write_json(shared / f"b-stock-reload-switch-{step}.json", evidence)

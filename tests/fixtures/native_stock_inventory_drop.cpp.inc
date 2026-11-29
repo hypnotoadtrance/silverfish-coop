@@ -225,13 +225,14 @@ namespace
                 items.rounds->GetPropertyValueInContainer(item->ContainerPtrToValuePtr<void>(card)))
                 : "stock_drop_waiting_backpack_card";
         }
-        if (!actor) return "stock_drop_waiting_nearby_view";
+        if (!actor) return "stock_drop_waiting_nearby_replica";
         ObjectArray displayed(menu.screen, STR("FloorActors"));
         auto* array = items.array(menu.screen, STR("FloorItems"));
         if (!array || displayed.size() < 0 || displayed.size() > stock_merchant_row_limit)
             return "stock_drop_fixture_floor_schema_unavailable";
         U::FScriptArrayHelper rows(array, array->ContainerPtrToValuePtr<void>(menu.screen));
-        if (rows.Num() != displayed.size()) return "stock_drop_waiting_nearby_view";
+        if (rows.Num() != displayed.size())
+            return std::format("stock_drop_waiting_nearby_rows\t{}\t{}", displayed.size(), rows.Num());
         for (int index = 0; index < rows.Num(); ++index)
         {
             if (displayed.at(index) != actor) continue;
@@ -239,14 +240,16 @@ namespace
             const auto guid = items.identity(row);
             const int rounds = items.rounds->GetPropertyValueInContainer(row);
             auto* card = stock_drop_card(menu, menu.panel, items, guid, actor->GetClassPrivate(), rounds);
-            if (!card) return "stock_drop_waiting_nearby_card";
+            if (!card)
+                return std::format("stock_drop_waiting_nearby_card_mismatch\t{}\t{}\t{}",
+                    index, stock_merchant_identity(guid), rounds);
             if (verb == "nearby")
                 return std::format("stock-drop-nearby\t{}\t{}", stock_merchant_identity(guid), rounds);
             if (verb != "pickup" || !stock_drop_context(menu, card, STR("ActionPickup")))
                 return "stock_drop_fixture_context_pickup_unverified";
             return "stock-drop-pickup-pressed";
         }
-        return "stock_drop_waiting_nearby_card";
+        return std::format("stock_drop_waiting_nearby_floor_actor\t{}", displayed.size());
     }
 
     std::string stock_inventory_drop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -274,13 +277,19 @@ namespace
         if (request.action == 118) return stock_drop_observe(seat, items, world, first, rest);
         if (request.action == 119)
         {
+            const bool nearby = first.starts_with("nearby-");
+            if (nearby && (first.size() != 8 || first.back() < '0' || first.back() > '3' || rest == "campfire"))
+                return "stock_drop_fixture_position_arguments";
+            const auto owner = nearby ? std::string_view{"local"} : first;
             auto* target = rest == "campfire" ? U::Cast<U::AActor>(find<U::UObject>(stock_drop_campfire))
                 : stock_drop_actor(world, rest);
             if ((!stock_actor(target, world, role == Role::host ? 3 : 2) && !stock_actor(target, world, 3)) ||
-                (first != "local" && role != Role::host)) return "stock_drop_waiting_position_target";
+                (owner != "local" && role != Role::host) ||
+                (nearby && (bool_field(target, STR("bHidden"), true) || !target->GetActorEnableCollision())))
+                return "stock_drop_waiting_position_target";
             const auto location = target->K2_GetActorLocation();
-            ZoneFixtureRequest position{request.token, std::string{first}, request.action, request.serial};
-            std::size_t next = first == "local" ? 0 : 2;
+            ZoneFixtureRequest position{request.token, std::string{owner}, request.action, request.serial};
+            std::size_t next = nearby ? first.back() - '0' : owner == "local" ? 0 : 2;
             return stock_board_approach(seat, position, target, {location.X(), location.Y(), location.Z()},
                 "stock-drop-positioned", &next);
         }

@@ -140,8 +140,14 @@ namespace silverfish::stock_door_fixture
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
                                         const char* private_flag)
     {
-        if (!env_flag(private_flag) || !fixture_enabled() || !available() || !standing(pawn) || !live(knob))
-            return "door_fixture_stock_input_not_ready";
+        const bool detail = host && std::string_view{private_flag} == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF";
+        const auto unready = [detail](std::string_view reason) -> std::string_view {
+            return detail ? reason : "door_fixture_stock_input_not_ready";
+        };
+        if (!env_flag(private_flag) || !fixture_enabled()) return unready("door_fixture_stock_flag_unavailable");
+        if (!available()) return unready("door_fixture_stock_hook_unavailable");
+        if (!standing(pawn)) return unready("door_fixture_stock_pawn_not_standing");
+        if (!live(knob)) return unready("door_fixture_stock_knob_unavailable");
         Scope local;
         if constexpr (host)
         {
@@ -152,15 +158,18 @@ namespace silverfish::stock_door_fixture
             if (binding.pawn.Get() != pawn || !live_scope(binding)) return false;
             return host || (Clock::now() < binding.expires && resident_visit_matches());
         };
-        if (!current()) return host ? "door_fixture_stock_input_not_ready" : "door_fixture_guest_input_not_ready";
+        if (!current()) return host ? unready("door_fixture_stock_scope_changed") : "door_fixture_guest_input_not_ready";
         if constexpr (!host) prune_resident_presses(Clock::now());
         auto* action = binding.action.Get();
         auto* held = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
         ValueFactory factory;
-        if (event_depth || (!host && (resident.count || resident_sequence == max_sequence)) ||
-            !held || held->GetPropertyValueInContainer(pawn) || !binding.completed.function.Get() ||
-            !factory.bind(action, binding.started.value->GetStruct().Get()))
-            return "door_fixture_stock_input_not_ready";
+        if (event_depth || (!host && (resident.count || resident_sequence == max_sequence)))
+            return unready("door_fixture_stock_input_busy");
+        if (!held) return unready("door_fixture_stock_held_field_unavailable");
+        if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");
+        if (!binding.completed.function.Get()) return unready("door_fixture_stock_completed_wrapper_unavailable");
+        if (!factory.bind(action, binding.started.value->GetStruct().Get()))
+            return unready("door_fixture_stock_input_value_unavailable");
 
         auto* camera = object_field(pawn, STR("Camera"));
         auto* trace = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:LookTrace"));

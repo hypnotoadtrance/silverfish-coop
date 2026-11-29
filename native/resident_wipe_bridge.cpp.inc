@@ -550,7 +550,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
                 !bit((*fields)[1]) || !bit((*fields)[2]) || !guids) return wipe_error("native_wipe_invalid_plan");
             const wipe_inventory::Rules rules{slots ? std::optional<int>(static_cast<int>(*slots)) : std::nullopt,
                 (*fields)[1] == "1", (*fields)[2] == "1"};
-            auto prepared = wipe_inventory::prepare(seat->capture.frozen, rules, *guids);
+            auto prepared = wipe_inventory::prepare(target, seat->capture.frozen, rules, *guids);
             if (!prepared.plan) return wipe_error(prepared.reason);
             std::string rows;
             for (const auto& guid : prepared.kept) append_loot_columns(rows, {"kept", guid});

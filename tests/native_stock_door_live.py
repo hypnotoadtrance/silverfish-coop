@@ -25,6 +25,10 @@ ALREADY_CLOSED = b"stock_door_baseline_already_closed"
 RETRY = {
     b"door_fixture_guest_input_not_ready",
     b"door_fixture_stock_input_not_ready",
+    b"door_fixture_stock_hook_unavailable",
+    b"door_fixture_stock_scope_changed",
+    b"door_fixture_stock_input_busy",
+    b"door_fixture_stock_interact_held",
     b"door_fixture_guest_not_at_knob",
     b"door_fixture_stock_focus_missed_exact_knob",
     b"zone_fixture_pause_lease_unavailable",

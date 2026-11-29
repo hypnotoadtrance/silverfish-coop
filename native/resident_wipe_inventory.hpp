@@ -58,8 +58,8 @@ namespace silverfish::native_resident_wipe_inventory
 
     // Keep all snapshot and plan ownership on the game thread. The images retain stock item references until released.
     Capture capture(const native_resident_party_view::Target& target);
-    Prepared prepare(const std::shared_ptr<const Frozen>& frozen, const Rules& rules,
-                     std::span<const std::string_view> selected);
+    Prepared prepare(const native_resident_party_view::Target& target, const std::shared_ptr<const Frozen>& frozen,
+                     const Rules& rules, std::span<const std::string_view> selected);
     // The bridge must pin this exact typed bag in its owner-scoped escrow before accepting a recovery.
     RC::Unreal::UObject* prepared_bag(const std::shared_ptr<const Plan>& plan);
     Commit commit(std::span<const OwnerCommit> owners);

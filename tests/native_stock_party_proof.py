@@ -130,7 +130,7 @@ async def prove_guest_party(shared, fixture, client, identity):
 
 
 async def prove_host_party(shared, fixture, engine, host, identity, character, pawn, checkpoint):
-    revision = checkpoint(engine)["revision"]
+    committed = checkpoint(engine)
     before = fingerprint(engine.profile, engine.session_directory)
     await _read(shared, "a-stock-party-initial", identity)
     await wait_for(lambda: host.resident_party.visit, "the native party death scope")
@@ -164,7 +164,7 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     after = await _posture(fixture, "local")
     assert after["name"] == local["name"] and not after["dead"] and after["health"] >= local["health"] - .01, after
     assert len(receipts("downed")) == 1 and len(receipts("revive")) == 1
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    _assert_saved_campaign_unchanged(engine, checkpoint, committed, before)
     _write(shared, "b-stock-party-proof", identity, verified=True, host_mirror=pawn, downed=downed,
            standing=standing, host_health_unchanged=True, campaign_unchanged=True)
 
@@ -270,7 +270,7 @@ async def prove_host_downed_travel_arrival(shared, fixture, engine, host, source
     assert attempt["host_mirror"] != pawn
     baseline = {**attempt["baseline"], "name": pawn}
     prior, character = attempt["prior"], identity["character"]
-    revision = checkpoint(engine)["revision"]
+    committed = checkpoint(engine)
     before = fingerprint(engine.profile, engine.session_directory)
     fatal = _travel_party_receipts(host, character, prior, "downed")
     assert fatal and host.party["players"][character]["downed"] is True, fatal
@@ -304,7 +304,7 @@ async def prove_host_downed_travel_arrival(shared, fixture, engine, host, source
     assert guest["posture"] is not None and witness["verified"] and witness["fatal"] == previous["fatal"] == fatal[0]["id"]
     assert carried and len(fatal) == 1 and _travel_party_receipts(host, character, prior, "downed") == fatal, fatal
     assert _travel_party_receipts(host, character, prior, "revive") == revived and host.party["wipe"] is None
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    _assert_saved_campaign_unchanged(engine, checkpoint, committed, before)
     _write(shared, "b-stock-downed-travel-proof", identity, verified=True, source_visit=source["visit"],
            before=previous["posture"], downed=downed, standing=standing, carry=carried,
            fatal=fatal[0]["id"], revive=revived[0]["id"], campaign_unchanged=True)
@@ -498,9 +498,9 @@ def _wipe_recovered(state, before, staging, keep):
         assert state["inventory"] == [f"B0:{keep}"] and state["selected"] == state["equipped"] == "-", state
 
 
-def _assert_same_map_wipe_saves(engine, checkpoint, before, before_files):
+def _assert_saved_campaign_unchanged(engine, checkpoint, before, before_files):
     committed = checkpoint(engine)
-    assert committed["revision"] == before["revision"], (before["revision"], committed["revision"])
+    assert committed == before, ("Committed campaign changed during gameplay", before["revision"], committed["revision"])
     current = fingerprint(engine.profile, engine.session_directory)
     campaign = before["campaign_id"].replace("-", "")
     backup = engine.profile / "Saved" / "SaveGames" / steam_cloud.FOLDER / f"SFCoopBackup-{campaign}.sav"
@@ -514,8 +514,8 @@ def _assert_same_map_wipe_saves(engine, checkpoint, before, before_files):
         for label, paths in (("added", added), ("removed", removed), ("changed", changed))
     }
 
-    # The title worker can publish a cloud mirror of an already-authorized
-    # save during the wipe. Require the same checkpoint and stock generations.
+    # The title worker can publish a cloud mirror of an already committed
+    # save during gameplay. Require the same checkpoint and stock generations.
     if before_files.get(backup_key) != current.get(backup_key):
         with steam_cloud._open_backup(backup) as archive:
             mirrored, slots, _ = steam_cloud._read_archive(archive, backup, engine.profile)
@@ -646,7 +646,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         assert await _wipe_screen(fixture) == initial
         waiting = await _wipe_state(fixture, "local")
         assert _down(waiting, host_before) and waiting["inventory"] == host_before["inventory"]
-        _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
+        _assert_saved_campaign_unchanged(engine, checkpoint, committed, before_files)
 
         selection = host_items[0] if mode == "extract" else "-"
         if mode == "extract":
@@ -666,7 +666,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         _wipe_recovered(local, host_before, staging, host_items[0])
         _wipe_recovered(remote, guest_before, staging, guest_items[0])
         assert math.dist(local["position"], remote["position"]) >= 90, (local, remote)
-        _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
+        _assert_saved_campaign_unchanged(engine, checkpoint, committed, before_files)
         bags = {}
         if mode == "extract":
             assert await _wipe_action(fixture, 104, "keep-slots", "stock-party-wipe-keep-slots", 2) == ["0"]
@@ -704,7 +704,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
 
     await _wipe_action(fixture, 104, "restore", "stock-party-wipe-rules-restored", 1)
     assert same_world()
-    _assert_same_map_wipe_saves(engine, checkpoint, committed, before_files)
+    _assert_saved_campaign_unchanged(engine, checkpoint, committed, before_files)
     _write(shared, "b-stock-wipe-proof", identity, verified=True, cases=cases, stock_continue=True,
            rules_restored=True, driver_unchanged=True, campaign_unchanged=True)
 

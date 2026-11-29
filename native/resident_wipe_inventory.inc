@@ -31,13 +31,6 @@ namespace silverfish::native_resident_wipe_inventory
                   controller(target.controller), save(target.save), canonical(target.canonical_save), scope(target.scope),
                   visit(target.visit), map(target.map), seat(target.seat) {}
 
-            party::Target get() const
-            {
-                return {static_cast<Unreal::UWorld*>(world.Get()), driver.Get(), server.Get(),
-                    static_cast<Unreal::AActor*>(pawn.Get()), controller.Get(), save.Get(), canonical.Get(),
-                    scope, visit, map, seat};
-            }
-
             bool matches(const party::Target& target) const
             {
                 return world.Get() == target.world && driver.Get() == target.driver && server.Get() == target.server_connection &&
@@ -159,7 +152,7 @@ namespace silverfish::native_resident_wipe_inventory
     {
         std::shared_ptr<const Frozen> before;
         StockFrame after, bag;
-        Unreal::UObject* proposed() const { return after ? after.get() : before->frame.get(); }
+        bool preserves_inventory() const { return !after; }
     };
 
     std::string_view selection_policy(const Item& item)
@@ -184,10 +177,10 @@ namespace silverfish::native_resident_wipe_inventory
         return {std::move(frozen), std::move(items), {}};
     }
 
-    Prepared prepare(const std::shared_ptr<const Frozen>& frozen, const Rules& rules,
+    Prepared prepare(const party::Target& target, const std::shared_ptr<const Frozen>& frozen, const Rules& rules,
                      std::span<const std::string_view> selected)
     {
-        if (!Unreal::IsInGameThreadRaw() || !frozen || !live(frozen->frame.get()) || !party::downed(frozen->owner.get()))
+        if (!Unreal::IsInGameThreadRaw() || !frozen || !frozen->owner.matches(target) || !party::downed(target))
             return {.reason = "native_resident_wipe_frozen_owner_unavailable"};
         const auto keep_slots = rules.keep_slots.value_or(0);
         if (keep_slots < 0 || keep_slots > 10 || selected.size() > static_cast<std::size_t>(keep_slots))
@@ -213,7 +206,7 @@ namespace silverfish::native_resident_wipe_inventory
 
         auto* before = frozen->frame.get();
         Inventory inventory;
-        if (!inventory.bind(before)) return {.reason = "native_resident_wipe_plan_schema"};
+        if (!live(before) || !inventory.bind(before)) return {.reason = "native_resident_wipe_plan_schema"};
         Partition partition{inventory};
         for (const auto& item : frozen->items)
         {
@@ -231,7 +224,7 @@ namespace silverfish::native_resident_wipe_inventory
 
         auto after = make_frame();
         const auto blank = new_value(inventory.row);
-        if (!after || !blank || !inventory.blank(blank.get()) || !party::downed(frozen->owner.get()))
+        if (!after || !blank || !inventory.blank(blank.get()) || !party::downed(target))
             return {.reason = "native_resident_wipe_plan_snapshot_unavailable"};
         copy_inventory(inventory, before, after.get());
         auto backpack = store(inventory.backpack, before, after.get());
@@ -274,9 +267,12 @@ namespace silverfish::native_resident_wipe_inventory
     {
         if (!Unreal::IsInGameThreadRaw() || owners.empty() || owners.size() > session_observation::host_roster_limit + 1)
             return {false, "native_resident_wipe_commit_scope_unavailable"};
-        const auto& first = owners.front().target;
+        const auto& first = owners.front();
+        const auto& anchor = first.target;
+        if (!first.plan || !party::downed(anchor)) return {false, "native_resident_wipe_commit_schema"};
+        const bool preserve = first.plan->preserves_inventory();
         Inventory inventory;
-        if (!party::downed(first) || !inventory.bind(first.save)) return {false, "native_resident_wipe_commit_schema"};
+        if (!preserve && !inventory.bind(anchor.save)) return {false, "native_resident_wipe_commit_schema"};
         std::set<Unreal::UObject*> saves, pawns;
         std::set<const void*> live_arrays;
         std::vector<const OwnerCommit*> pending;
@@ -284,18 +280,23 @@ namespace silverfish::native_resident_wipe_inventory
         for (const auto& owner : owners)
         {
             const auto& target = owner.target;
-            if (!owner.plan || !owner.plan->before->owner.matches(target) || target.world != first.world ||
-                target.driver != first.driver || target.server_connection != first.server_connection || target.scope != first.scope ||
-                target.visit != first.visit || target.map != first.map || target.canonical_save != first.canonical_save ||
+            if (!owner.plan || !owner.plan->before->owner.matches(target) || target.world != anchor.world ||
+                target.driver != anchor.driver || target.server_connection != anchor.server_connection || target.scope != anchor.scope ||
+                target.visit != anchor.visit || target.map != anchor.map || target.canonical_save != anchor.canonical_save ||
                 (target.seat == party::Seat::guest && owners.size() != 1) || !party::downed(target) ||
                 !saves.insert(target.save).second || !pawns.insert(target.pawn).second)
                 return {false, "native_resident_wipe_commit_owner_unavailable"};
+            if (owner.plan->preserves_inventory() != preserve)
+                return {false, "native_resident_wipe_commit_mode_changed"};
             if (owner.admitted_bag_escrow != owner.plan->bag.get() ||
-                (owner.admitted_bag_escrow && !live(owner.admitted_bag_escrow)))
+                (owner.admitted_bag_escrow && (preserve || !live(owner.admitted_bag_escrow))))
                 return {false, "native_resident_wipe_bag_escrow_unavailable"};
 
+            // Preserve carries the live inventory through recovery, including stock changes since capture.
+            if (preserve) continue;
+
             auto* before = owner.plan->before->frame.get();
-            auto* after = owner.plan->proposed();
+            auto* after = owner.plan->after.get();
             if (!bounded(inventory, target.save) || !live(before) || !live(after) ||
                 !std::ranges::all_of(properties(inventory), [&](auto* property) {
                     const auto* current = property->ContainerPtrToValuePtr<void>(target.save);
@@ -313,16 +314,18 @@ namespace silverfish::native_resident_wipe_inventory
             pending.push_back(&owner);
         }
 
+        if (preserve) return {true, {}};
+
         std::size_t attempted = 0;
         try
         {
             for (const auto* owner : pending)
             {
                 ++attempted;
-                copy_inventory(inventory, owner->plan->proposed(), owner->target.save);
+                copy_inventory(inventory, owner->plan->after.get(), owner->target.save);
             }
             if (std::ranges::all_of(owners, [&](const auto& owner) {
-                    return party::downed(owner.target) && matches_inventory(inventory, owner.plan->proposed(), owner.target.save);
+                    return party::downed(owner.target) && matches_inventory(inventory, owner.plan->after.get(), owner.target.save);
                 })) return {true, {}};
         }
         catch (const std::exception&) {}

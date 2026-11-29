@@ -392,11 +392,13 @@ namespace
 
         std::string_view result = "door_fixture_guest_not_at_knob";
         std::string hit = "none";
+        FixtureVector last_eye{};
         double reach{};
         for (const auto& point : points)
         {
             const auto eye = zone_fixture_vector(camera, location);
             if (!eye) return "stock_placed_fixture_camera_location";
+            last_eye = *eye;
             const double x = point[0] - (*eye)[0], y = point[1] - (*eye)[1], z = point[2] - (*eye)[2];
             const double planar = std::hypot(x, y);
             reach = std::hypot(planar, z);
@@ -433,8 +435,10 @@ namespace
                 return std::format("stock_placed_fixture_interact_unverified\t{}", result);
             }
         }
-        return std::format("stock_placed_waiting_interact\t{}\treach={:.0f}\tpoints={}\thit={}",
-            result, reach, points.size(), hit);
+        return std::format("stock_placed_waiting_interact\t{}\treach={:.0f}\tpoints={}\thit={}"
+            "\teye={:.1f},{:.1f},{:.1f}\tbox={:.1f},{:.1f},{:.1f}",
+            result, reach, points.size(), hit, last_eye[0], last_eye[1], last_eye[2],
+            (*center)[0], (*center)[1], (*center)[2]);
     }
 
     std::string stock_placed_pickup_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -504,7 +508,7 @@ namespace
         U::FRotator facing;
         struct Attempt
         {
-            U::FWeakObjectPtr fruit;
+            U::FWeakObjectPtr patch, fruit;
             std::size_t lane{};
         };
         std::array<Attempt, 4> attempts{};
@@ -582,13 +586,15 @@ namespace
             U::AActor* patch;
             U::AActor* actor;
             FixtureVector center;
-            std::size_t attempts;
+            std::size_t fruit_attempts, patch_attempts;
         };
         std::vector<Fruit> targets;
         for (auto* patch : patches)
         {
             auto* children = live_map->ContainerPtrToValuePtr<U::FScriptMap>(patch);
             if (!children || children->Num() <= 0 || children->Num() > 128 || children->GetMaxIndex() > 256) continue;
+            const auto patch_attempts = std::count_if(state.attempts.begin(), state.attempts.end(),
+                [&](const auto& attempt) { return attempt.patch.Get() == patch; });
             for (int index = 0; index < children->GetMaxIndex(); ++index)
             {
                 if (!children->IsValidIndex(index)) continue;
@@ -600,12 +606,15 @@ namespace
                 if (!center || !exact(box, stock_box_type) || box->GetOuterPrivate() != fruit) continue;
                 const auto tried = std::count_if(state.attempts.begin(), state.attempts.end(),
                     [&](const auto& attempt) { return attempt.fruit.Get() == fruit; });
-                targets.push_back({patch, fruit, *center, static_cast<std::size_t>(tried)});
+                targets.push_back({patch, fruit, *center, static_cast<std::size_t>(tried),
+                    static_cast<std::size_t>(patch_attempts)});
             }
         }
-        // An intact target can be obscured by terrain from every entrance lane.
-        // Try another natural fruit before revisiting it from a fresh angle.
-        std::ranges::stable_sort(targets, {}, &Fruit::attempts);
+        // Adjacent fruit can share the same occlusion. Try separate patches
+        // before returning to one from a fresh angle.
+        std::ranges::stable_sort(targets, {}, [](const Fruit& target) {
+            return std::pair{target.fruit_attempts, target.patch_attempts};
+        });
         constexpr std::array offsets{std::array{105., 0.}, std::array{-105., 0.},
                                      std::array{0., 105.}, std::array{0., -105.}};
         for (const auto& target : targets)
@@ -619,7 +628,7 @@ namespace
                 const auto x = center[0] + offsets[lane][0], y = center[1] + offsets[lane][1];
                 const auto ground = floor.ground(guest, host, target.actor, x, y, center[2] + 170., center[2] - 110.);
                 if (!ground || !guest->K2_TeleportTo(U::FVector{x, y, *ground + half + 2.}, state.facing)) continue;
-                state.attempts[state.used++] = {target.actor, lane};
+                state.attempts[state.used++] = {target.patch, target.actor, lane};
                 stock_mushroom_refresh_position(guest);
                 return std::format("stock-mushroom-staged\t{}\t{}", RC::to_utf8_string(target.patch->GetPathName()),
                     RC::to_utf8_string(target.actor->GetPathName()));
