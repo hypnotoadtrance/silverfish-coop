@@ -193,7 +193,11 @@ namespace
         engine::Call owner{widget, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, sizeof(void*)};
         if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return false;
         owner.invoke(widget);
-        return owner.output(0) == pawn && engine::read_bool(widget, STR("/Script/UMG.Widget:IsInViewport")) == true;
+        const auto* stock_owner = owner.output(0);
+        // Stock barter can mount without an OwningPlayer. Check its controller stack and bound
+        // PlayerFP and GameInstanceFP before the caller admits that widget.
+        return (!stock_owner || stock_owner == pawn) &&
+            engine::read_bool(widget, STR("/Script/UMG.Widget:IsInViewport")) == true;
     }
 
     bool linked_menu(const Screen& current, U::UWorld* world)
