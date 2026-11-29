@@ -1642,6 +1642,7 @@ def assert_checkpoint_unchanged(engine, checkpoint, revision, before):
         exported, slots, _ = steam_cloud._read_archive(archive, mirror, engine.profile)
         assert exported == current and all(steam_cloud._verified(archive.read(name), record)
                                            for name, record in slots.items()), revision
+    return {"archive": mirror.name, "revision": revision, "verified_slots": len(slots)}
 
 
 async def prove_host_weather(shared, fixture, engine, host, identity, checkpoint):

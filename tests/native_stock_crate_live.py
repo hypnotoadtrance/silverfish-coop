@@ -15,6 +15,7 @@ from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
 from ._native_stock_door_live_fixture import PRESSED, RETRY, run_optional as run_stock_optional
 from ._native_stock_guest_prop_proof_fixture import await_stock_guest_prop_approach
+from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
@@ -246,10 +247,15 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
     runtime.write_json(shared / f"b-{stem}-adopted.json", {**identity, "roll": roll})
     peer = await wait_message(shared, f"a-{stem}-adopted.json", identity)
     assert peer["roll"] == roll
-    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
+    if area == CROSSROADS:
+        mirror = assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
+    else:
+        assert checkpoint(engine)["revision"] == revision
+        assert fingerprint(engine.profile, engine.session_directory) == initial
+        mirror = None
     return {**identity, "pid": engine.pid, "verified": True, "roll": roll, "accepted": adopted,
             "local_event": peer["local_event"], "interaction": peer["interaction"], "timing": peer["timing"],
-            "request_hash": request_hash, "checkpoint_unchanged": True}
+            "request_hash": request_hash, "checkpoint_unchanged": True, "prior_checkpoint_mirror": mirror}
 
 
 async def host(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, crate=CRATE, name="crate"):
