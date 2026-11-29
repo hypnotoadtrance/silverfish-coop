@@ -112,7 +112,23 @@ namespace
             bool_field(guest.pawn, STR("Dead"), false) ? guest.pawn : nullptr;
     }
 
-    bool stock_cook_approach(const Seat& seat, U::AActor* fire, U::AActor* guest)
+    struct StockCookTarget
+    {
+        U::UObject* box;
+        FixtureVector center;
+    };
+
+    std::optional<StockCookTarget> stock_cook_target(U::AActor* pot)
+    {
+        // The cooked pot's Box blocks Interactable independently of the visible meshes.
+        auto* box = object_field(pot, STR("Box"));
+        if (!exact(box, stock_box_type) || box->GetOuterPrivate() != pot) return {};
+        const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!center) return {};
+        return StockCookTarget{box, *center};
+    }
+
+    bool stock_cook_approach(const Seat& seat, U::AActor* fire, U::AActor* guest, const FixtureVector& point)
     {
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
         auto* capsule = object_field(guest, STR("CapsuleComponent"));
@@ -125,15 +141,14 @@ namespace
         const auto half_height = result->GetPropertyValueInContainer(height.data.data());
         if (!std::isfinite(half_height) || half_height < 20 || half_height > 150) return false;
 
-        const auto point = fire->K2_GetActorLocation();
         constexpr std::array offsets{std::array{0., -145.}, std::array{-145., 0.}, std::array{0., 145.}, std::array{145., 0.}};
         for (const auto& offset : offsets)
         {
-            const double x = point.X() + offset[0], y = point.Y() + offset[1];
-            const auto ground = floor.ground(guest, seat.pawn.Get(), fire, x, y, point.Z() + 250, point.Z() - 380);
+            const double x = point[0] + offset[0], y = point[1] + offset[1];
+            const auto ground = floor.ground(guest, seat.pawn.Get(), fire, x, y, point[2] + 250, point[2] - 380);
             if (!ground) continue;
             const double z = *ground + half_height + 2;
-            if (std::hypot(145., z - point.Z()) > 220. ||
+            if (std::hypot(145., z - point[2]) > 220. ||
                 !guest->K2_TeleportTo(U::FVector{x, y, z}, guest->K2_GetActorRotation())) continue;
             cook_calls::invoke_empty(guest, STR("/Script/Engine.Actor:ForceNetUpdate"));
             return true;
@@ -166,41 +181,13 @@ namespace
         return nullptr;
     }
 
-    std::string_view stock_cook_interact(U::AActor* pawn, U::AActor* pot)
+    std::string_view stock_cook_interact(U::AActor* pawn, const StockCookTarget& target)
     {
-        constexpr std::array meshes{
-            STR("SM_Prop_Camp_Fireplace_01"), STR("SM_Prop_Camp_Fireplace_Stones_01"), STR("SM_Prop_Camp_Fire_Tripod_01"),
-        };
-        constexpr auto mesh_type = STR("/Script/Engine.StaticMeshComponent");
-        constexpr auto get_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
-        constexpr auto missed = "door_fixture_stock_focus_missed_exact_knob";
-        constexpr auto distant = "door_fixture_guest_not_at_knob";
-        bool has_mesh = false;
-        bool tested_focus = false;
-        for (const auto* name : meshes)
-        {
-            auto* mesh = object_field(pot, name);
-            if (!exact(mesh, mesh_type) || mesh->GetOuterPrivate() != pot) continue;
-            const auto center = zone_fixture_vector(mesh, get_location);
-            if (!center) continue;
-            has_mesh = true;
-            for (double rise : {25., 50., 0., 75.})
-            {
-                auto target = *center;
-                target[2] += rise;
-                // Use the normal LookTrace and exact Enhanced Input binding. Never force focus.
-                const auto input = silverfish::stock_door_fixture::press(pawn, mesh, target, stock_cook_flag);
-                if (input != missed && input != distant)
-                {
-                    if (input == "door_fixture_guest_input_not_ready" || input == "door_fixture_stock_input_not_ready")
-                        return "stock_cook_approach_not_arrived";
-                    return input;
-                }
-                if (input == missed) tested_focus = true;
-            }
-        }
-        if (!has_mesh) return "stock_cook_interaction_mesh_unavailable";
-        return tested_focus ? "stock_cook_interaction_focus_missed" : "stock_cook_approach_not_arrived";
+        const auto input = silverfish::stock_door_fixture::press(pawn, target.box, target.center, stock_cook_flag);
+        if (input == "door_fixture_stock_focus_missed_exact_knob") return "stock_cook_interaction_focus_missed";
+        if (input == "door_fixture_guest_not_at_knob" || input == "door_fixture_guest_input_not_ready" ||
+            input == "door_fixture_stock_input_not_ready") return "stock_cook_approach_not_arrived";
+        return input;
     }
 
     std::string stock_cook_eat(const Seat& seat, U::AActor* fire, U::FDoubleProperty* ready,
@@ -208,8 +195,11 @@ namespace
     {
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         auto* controller = seat.controller.Get();
-        const auto point = pawn->K2_GetActorLocation(), pot = fire->K2_GetActorLocation();
-        if (std::hypot(point.X() - pot.X(), point.Y() - pot.Y(), point.Z() - pot.Z()) > 230.)
+        const auto target = stock_cook_target(fire);
+        if (!target) return "stock_cook_interaction_box_unavailable";
+        const auto& center = target->center;
+        const auto point = pawn->K2_GetActorLocation();
+        if (std::hypot(point.X() - center[0], point.Y() - center[1], point.Z() - center[2]) > 230.)
             return "stock_cook_approach_not_arrived";
         ObjectArray menus(controller, STR("MenuStack"));
         if (menus.size() != 0 || ready->GetPropertyValueInContainer(fire) != 0.)
@@ -228,7 +218,7 @@ namespace
             !closed->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || (!empty && !add_input))
             return "stock_cook_widget_schema_unavailable";
 
-        const auto opened = stock_cook_interact(pawn, fire);
+        const auto opened = stock_cook_interact(pawn, *target);
         if (opened != "stock_interact_pressed") return std::string(opened);
         auto* menu = menus.size() == 1 ? menus.at(0) : nullptr;
         auto* press = find<U::UFunction>(stock_cook_button);
@@ -300,7 +290,9 @@ namespace
         if (request.action == 56)
             return std::format("stock-cook-state\t{}\t{}\t{:.6f}", local.read(), remote.read(), remaining);
         if (request.action != 54 || remaining != 0.) return "stock_cook_host_action_unavailable";
-        if (!stock_cook_approach(seat, pot, guest)) return "stock_cook_fixture_floor_unavailable";
+        const auto target = stock_cook_target(pot);
+        if (!target) return "stock_cook_interaction_box_unavailable";
+        if (!stock_cook_approach(seat, pot, guest, target->center)) return "stock_cook_fixture_floor_unavailable";
         if (!remote.seed()) return "stock_cook_fixture_seed_unverified";
         return "stock-cook-staged";
     }

@@ -329,27 +329,62 @@ namespace
         return fields;
     }
 
-    bool stock_merchant_take(const MerchantMenu& menu, U::UObject* card)
+    bool stock_merchant_take_label(U::UObject* button)
+    {
+        auto* block = object_field(button, STR("TextBlock_0"));
+        if (!exact(block, STR("/Script/UMG.TextBlock"))) return false;
+        const int size = U::FText::StaticSize();
+        if (size <= 0 || size > U::FText::MaxStorageSize) return false;
+        merchant_calls::Call read{block, STR("/Script/UMG.TextBlock:GetText"), 1, static_cast<std::size_t>(size)};
+        auto* text = read.param<U::FTextProperty>(STR("ReturnValue"), 0, size, true);
+        if (!text) return false;
+
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetTextLibrary"));
+        constexpr auto path = STR("/Script/Engine.KismetTextLibrary:EqualEqual_TextText");
+        auto* function = find<U::UFunction>(path);
+        const auto result_offset = 2 * static_cast<std::size_t>(size);
+        if (!function || function->GetParmsSize() < result_offset + 1 || function->GetParmsSize() > result_offset + 8)
+            return false;
+        merchant_calls::Call equal{library, path, 3, function->GetParmsSize(), true};
+        auto* result = equal.param<U::FBoolProperty>(STR("ReturnValue"), result_offset, 1, true);
+        if (!result || !equal.param<U::FTextProperty>(STR("A"), 0, size) ||
+            !equal.param<U::FTextProperty>(STR("B"), size, size)) return false;
+
+        text->InitializeValue_InContainer(read.data.data());
+        read.invoke(block);
+        const auto displayed = U::FText::StealFromBuffer(read.data.data());
+        if (!displayed.GetTextData()) return false;
+        const U::FText expected{STR("TAKE AMMO")};
+        displayed.CopyBorrowedTo(equal.data.data());
+        expected.CopyBorrowedTo(equal.data.data() + size);
+        equal.invoke(library);
+        return result->GetPropertyValueInContainer(equal.data.data());
+    }
+
+    std::string_view stock_merchant_take(const MerchantMenu& menu, U::UObject* card)
     {
         auto* open = stock_merchant_method(menu.manager, STR("OpenContextMenu"), 1, sizeof(void*));
         auto* input = field<U::FObjectProperty>(open, STR("ItemCard"));
         if (!input || input->GetPropertyClass().Get() != find<U::UClass>(stock_merchant_card) ||
-            input->GetOffset_Internal() != 0 || !input->HasAnyPropertyFlags(U::CPF_Parm)) return false;
+            input->GetOffset_Internal() != 0 || !input->HasAnyPropertyFlags(U::CPF_Parm))
+            return "stock_shop_fixture_context_open_unavailable";
         menu.manager->ProcessEvent(open, &card);
         auto* context = object_field(menu.manager, STR("ItemContextMenu"));
         if (!exact(context, stock_merchant_context) || object_field(context, STR("Item Card")) != card ||
-            object_field(context, STR("ItemManager")) != menu.manager) return false;
+            object_field(context, STR("ItemManager")) != menu.manager)
+            return "stock_shop_fixture_context_card_unverified";
         auto* button = object_field(context, STR("Button_SplitStack"));
-        auto* label = field<U::FTextProperty>(button, STR("Button_Text"));
-        if (!exact(button, stock_merchant_button) || !label ||
-            merchant_calls::read_bool(button, STR("/Script/UMG.Widget:IsVisible")) != true) return false;
-        const auto text = label->GetPropertyValueInContainer(button).ToFString();
-        if (std::wstring_view{*text, static_cast<std::size_t>(text.Len())} != STR("TAKE AMMO")) return false;
+        if (!exact(button, stock_merchant_button) ||
+            merchant_calls::read_bool(button, STR("/Script/UMG.Widget:IsVisible")) != true)
+            return "stock_shop_fixture_take_ammo_button_hidden";
+        if (!stock_merchant_take_label(button)) return "stock_shop_fixture_take_ammo_label_unverified";
         auto* pressed = stock_merchant_method(context, STR(
             "BndEvt__ItemContextMenu_Button_SplitStack_K2Node_ComponentBoundEvent_7_Pressed__DelegateSignature"), 0, 0);
-        if (!pressed) return false;
+        if (!pressed) return "stock_shop_fixture_take_ammo_press_unavailable";
         context->ProcessEvent(pressed, nullptr);
-        return merchant_calls::read_bool(context, STR("/Script/UMG.Widget:IsVisible")) == false;
+        if (merchant_calls::read_bool(context, STR("/Script/UMG.Widget:IsVisible")) != false)
+            return "stock_shop_fixture_take_ammo_context_still_visible";
+        return {};
     }
 
     bool stock_merchant_drag(const MerchantMenu& menu, U::UObject* card, const MerchantItems& items,
@@ -523,7 +558,10 @@ namespace
         const auto rounds = request.action == 60 ? stock_merchant_rounds : 0;
         auto* card = before->count == 1 && before->rounds == rounds ? menu.card(items, *rifle, rounds) : nullptr;
         if (!card) return "stock_shop_fixture_exact_rifle_card_unavailable";
-        if (request.action == 60 && !stock_merchant_take(menu, card)) return "stock_shop_fixture_take_ammo_button_unverified";
+        if (request.action == 60)
+        {
+            if (const auto error = stock_merchant_take(menu, card); !error.empty()) return std::string{error};
+        }
         if (request.action == 61 && !stock_merchant_drag(menu, card, items, *rifle, menu.panel)) return "stock_shop_fixture_sell_drag_unverified";
         const auto after = items.scan(save, STR("PlayerBackpack"), *rifle);
         if (!after || after->count != 1 || after->rounds != rounds || after->reserve != before->reserve)

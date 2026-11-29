@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <memory>
 #include <numbers>
@@ -1335,54 +1336,62 @@ namespace
         }
         if (!request) return;
         std::string result = "zone_fixture_pause_lease_unavailable";
-        const auto lease = read_lease();
-        if (native_scene && lease && lease->native_scene && lease->token == request->token &&
-            native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
+        try
         {
+            const auto lease = read_lease();
+            if (native_scene && lease && lease->native_scene && lease->token == request->token &&
+                native_scene->identity.role == lease->role && native_scene->seat.current(*lease))
+            {
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-            if (request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled())
-                result = stock_power_fixture_run(native_scene->seat, *request);
-            else if ((request->action == 29 || request->action == 34) && stock_primary_fixture_enabled() &&
-                lease->role == Role::client)
-                result = stock_primary_fixture_run(native_scene->seat, *request);
-            else if (request->action == 35 && stock_primary_fixture_enabled() && lease->role == Role::host)
-                result = stock_primary_fixture_target_state(native_scene->seat);
-            else if (request->action >= 36 && request->action <= 43 && stock_weather_fixture_enabled())
-                result = stock_weather_fixture_run(native_scene->seat, request->action, lease->role);
-            else if (request->action >= 44 && request->action <= 48 && stock_storm_fixture_enabled())
-                result = stock_storm_fixture_run(native_scene->seat, request->action, lease->role);
-            else if (request->action >= 49 && request->action <= 53 && stock_board_fixture_enabled())
-                result = stock_board_fixture_run(native_scene->seat, *request, lease->role);
-            else if (request->action >= 54 && request->action <= 56 && stock_cooked_meal_fixture_enabled())
-                result = stock_cooked_meal_fixture_run(native_scene->seat, *request, lease->role);
-            else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
-                result = stock_merchant_fixture_action(native_scene->seat, *request);
-            else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
-                ((request->action == 24 || request->action == 31 || request->action == 33) &&
-                    stock_personal_use_fixture_enabled()))
-                result = stock_inventory_fixture_run(native_scene->seat, *request, lease->role);
-            else if ((request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled()) ||
-                     (request->action == 22 && stock_reload_fixture_enabled()) ||
-                     ((request->action == 23 || request->action == 30 || request->action == 32 ||
-                        (request->action == 25 && lease->role == Role::host)) &&
-                      stock_personal_use_fixture_enabled()))
-                result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
-            else
+                if (request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled())
+                    result = stock_power_fixture_run(native_scene->seat, *request);
+                else if ((request->action == 29 || request->action == 34) && stock_primary_fixture_enabled() &&
+                    lease->role == Role::client)
+                    result = stock_primary_fixture_run(native_scene->seat, *request);
+                else if (request->action == 35 && stock_primary_fixture_enabled() && lease->role == Role::host)
+                    result = stock_primary_fixture_target_state(native_scene->seat);
+                else if (request->action >= 36 && request->action <= 43 && stock_weather_fixture_enabled())
+                    result = stock_weather_fixture_run(native_scene->seat, request->action, lease->role);
+                else if (request->action >= 44 && request->action <= 48 && stock_storm_fixture_enabled())
+                    result = stock_storm_fixture_run(native_scene->seat, request->action, lease->role);
+                else if (request->action >= 49 && request->action <= 53 && stock_board_fixture_enabled())
+                    result = stock_board_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 54 && request->action <= 56 && stock_cooked_meal_fixture_enabled())
+                    result = stock_cooked_meal_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
+                    result = stock_merchant_fixture_action(native_scene->seat, *request);
+                else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
+                    ((request->action == 24 || request->action == 31 || request->action == 33) &&
+                        stock_personal_use_fixture_enabled()))
+                    result = stock_inventory_fixture_run(native_scene->seat, *request, lease->role);
+                else if ((request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled()) ||
+                         (request->action == 22 && stock_reload_fixture_enabled()) ||
+                         ((request->action == 23 || request->action == 30 || request->action == 32 ||
+                            (request->action == 25 && lease->role == Role::host)) &&
+                          stock_personal_use_fixture_enabled()))
+                    result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
+                else
 #endif
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
-            if (request->action >= 9 && request->action <= 14 && stock_crate_fixture_enabled())
-                result = stock_crate_fixture_run(native_scene->seat, *request, lease->role);
-            else
+                if (request->action >= 9 && request->action <= 14 && stock_crate_fixture_enabled())
+                    result = stock_crate_fixture_run(native_scene->seat, *request, lease->role);
+                else
 #endif
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
-            if (request->action > 4 && request->action < 9 && stock_door_fixture_enabled())
-                result = stock_door_fixture_run(native_scene->seat, *request, lease->role);
-            else
+                if (request->action > 4 && request->action < 9 && stock_door_fixture_enabled())
+                    result = stock_door_fixture_run(native_scene->seat, *request, lease->role);
+                else
 #endif
-            if (lease->role == Role::client && request->action == 1)
-                result = zone_fixture_inventory(native_scene->seat);
-            else if (lease->role == Role::host && request->action > 1)
-                result = zone_fixture_cross(native_scene->seat, *request);
+                if (lease->role == Role::client && request->action == 1)
+                    result = zone_fixture_inventory(native_scene->seat);
+                else if (lease->role == Role::host && request->action > 1)
+                    result = zone_fixture_cross(native_scene->seat, *request);
+            }
+        }
+        catch (const std::exception& error)
+        {
+            result = "zone_fixture_exception:";
+            result.append(std::string_view{error.what()}.substr(0, 256));
         }
         std::lock_guard lock(zone_fixture_mutex);
         zone_fixture_result = std::move(result);
