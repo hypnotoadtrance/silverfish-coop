@@ -25,6 +25,7 @@ namespace silverfish::native_guest_melee
     RC::Unreal::UObject* player_contact_target(std::string_view identity, RC::Unreal::UWorld* world);
     bool present_local_input(RC::Unreal::UObject* pawn, RC::Unreal::UObject* weapon, bool down,
                              std::string_view guid = {});
+    RC::Unreal::UObject* fixture_first_combo_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* weapon);
 
     struct MeleeContact
     {

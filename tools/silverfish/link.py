@@ -134,6 +134,7 @@ _MAX_CATALOG_KEEPALIVE_PROBES = 8
 _GAME_HEARTBEAT_HISTORY = 64
 _MAX_GAME_PACKET = 65507
 _FRAGMENT_SIZE = 1024
+_SNAPSHOT_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
 LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
 _FRAGMENT_HEADER = struct.Struct("!IHH")
 _COMPRESSED_FRAGMENT = 1 << 15
@@ -524,6 +525,7 @@ class _TransportStatistics:
     relay_queue_wait_over_20ms_frames: int = 0
     relay_queue_wait_over_50ms_frames: int = 0
     interaction_priority_passes: int = 0
+    snapshot_priority_passes: int = 0
     weapon_cues_rejected_full_queue: int = 0
     prop_pose_datagrams_queued: int = 0
     prop_pose_datagrams_replaced: int = 0
@@ -745,7 +747,9 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._next_packet_id = 0
         self._game_enqueued: deque[float] = deque()
         self._next_game_expiry: float | None = None
-        self._interaction_streams: dict[int, int] = {}
+        self._interaction_streams: dict[int, tuple[int, float]] = {}
+        self._snapshot_streams: dict[int, tuple[int, float]] = {}
+        self._snapshot_reservation_at = 0.
         trace = self._quic._quic_logger
         self._packet_mix_trace = trace if isinstance(trace, _PacketMixTrace) else None
 
@@ -775,27 +779,62 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._quic.send_stream_data(_ADMISSION_STREAM, payload, end_stream=True)
         self.transmit()
 
-    def _send_action_stream(self, stream_id: int, payload: bytes, *, priority: bool = True) -> None:
+    def _send_action_stream(self, stream_id: int, payload: bytes, *, snapshot: bool = False) -> None:
         self._quic.send_stream_data(stream_id, payload, end_stream=True)
-        if priority and self.game_access and len(payload) <= _FRAGMENT_SIZE:
-            self._interaction_streams[stream_id] = len(payload)
+        if self.game_access:
+            if snapshot:
+                self._snapshot_streams[stream_id] = len(payload), self._loop.time() + STATE_INTERVAL
+            elif len(payload) <= _FRAGMENT_SIZE:
+                self._interaction_streams[stream_id] = len(payload), 0.
         self.transmit()
 
-    def _ready_interactions(self) -> set[int]:
+    def _ready_streams(self, tracked: dict[int, tuple[int, float]], now: float) -> set[int]:
         ready = set()
         remaining = self._quic._remote_max_data - self._quic._remote_max_data_used
-        for stream_id, size in tuple(self._interaction_streams.items()):
+        for stream_id, (size, ready_at) in tuple(tracked.items()):
             stream = self._quic._streams.get(stream_id)
             if stream is None or stream.sender.is_finished:
-                del self._interaction_streams[stream_id]
+                del tracked[stream_id]
                 continue
             sender = stream.sender
-            if stream.is_blocked or sender.buffer_is_empty or sender.reset_pending:
+            if now < ready_at or stream.is_blocked or sender.buffer_is_empty or sender.reset_pending:
                 continue
             limit = min(stream.max_stream_data_remote, sender.highest_offset + remaining, size)
             if sender.next_offset < limit or sender.next_offset == size and sender._pending_eof:
                 ready.add(stream_id)
         return ready
+
+    def _transmit_without_datagrams(self, pending: deque[bytes]) -> None:
+        self._quic._datagrams_pending = deque()
+        try:
+            super().transmit()
+        finally:
+            self._quic._datagrams_pending = pending
+
+    def _transmit_snapshot_reservation(self, stream_id: int, pending: deque[bytes], now: float) -> bool:
+        quic = self._quic
+        stream = quic._streams[stream_id]
+        sender = stream.sender
+        before = sender.next_offset, sender._pending_eof
+        remote_limit = stream.max_stream_data_remote
+        queue = quic._streams_queue
+        # Reserve a bounded part of one snapshot before another datagram batch.
+        # aioquic still applies the peer's flow limits and normal congestion control.
+        stream.max_stream_data_remote = min(remote_limit, before[0] + _SNAPSHOT_RESERVATION_BYTES)
+        quic._streams_queue = [stream]
+        try:
+            self._transmit_without_datagrams(pending)
+        finally:
+            quic._streams_queue = [other for other in queue if other is not stream] + quic._streams_queue
+            stream.max_stream_data_remote = remote_limit
+        if before == (sender.next_offset, sender._pending_eof):
+            return False
+        self._stats.snapshot_priority_passes += 1
+        self._snapshot_reservation_at = now + STATE_INTERVAL
+        size, _ = self._snapshot_streams[stream_id]
+        self._snapshot_streams[stream_id] = size, self._snapshot_reservation_at
+        self._transmit_soon()
+        return True
 
     def forward_game_packet(self, data: bytes) -> None:
         if not self.authorized or not self.game_access or self.terminated or not 0 < len(data) <= _MAX_GAME_PACKET:
@@ -903,21 +942,22 @@ class _LinkProtocol(QuicConnectionProtocol):
         now = self._loop.time()
         self._expire_game_queue(now)
         pending = self._quic._datagrams_pending
-        if self._interaction_streams and (ready := self._ready_interactions()):
+        snapshots = self._ready_streams(self._snapshot_streams, now) if self._snapshot_streams else set()
+        if self._interaction_streams and (ready := self._ready_streams(self._interaction_streams, now)):
             # aioquic 1.3 writes DATAGRAM frames before STREAM frames. Give a
             # small interaction a pass ahead of datagrams and bulk streams.
             self._quic._streams_queue.sort(key=lambda stream: stream.stream_id not in ready)
             if pending:
                 self._stats.interaction_priority_passes += 1
-                self._quic._datagrams_pending = deque()
-                try:
-                    super().transmit()
-                finally:
-                    self._quic._datagrams_pending = pending
+                self._transmit_without_datagrams(pending)
                 # If congestion held back the stream, the next ACK or QUIC
                 # timer retries it. When it was sent, resume the datagram queue.
-                if not self._ready_interactions():
+                if not self._ready_streams(self._interaction_streams, now):
                     self._transmit_soon()
+                return
+        elif pending and snapshots and now >= self._snapshot_reservation_at:
+            oldest = min(snapshots, key=lambda stream_id: (self._snapshot_streams[stream_id][1], stream_id))
+            if self._transmit_snapshot_reservation(oldest, pending, now):
                 return
         try:
             super().transmit()
@@ -1124,7 +1164,7 @@ class _HostProtocol(_LinkProtocol):
             # streams. Older guests advertise the original 32 KiB window.
             response = await self.host._run_action(self, action, self._quic._remote_max_stream_data_bidi_local)
             if response is not None and self.authorized and not self.terminated and not action.abandoned:
-                self._send_action_stream(stream_id, response, priority=not action.snapshot)
+                self._send_action_stream(stream_id, response, snapshot=action.snapshot)
                 self._stats.snapshot_replies_queued += action.snapshot
         finally:
             self._actions.pop(stream_id, None)
@@ -1767,7 +1807,7 @@ class _ClientProtocol(_LinkProtocol):
         stream_id = self._quic.get_next_available_stream_id()
         action = self._actions[stream_id] = _OutgoingAction(self._loop.create_future(), snapshot=snapshot)
         try:
-            self._send_action_stream(stream_id, body, priority=not snapshot)
+            self._send_action_stream(stream_id, body, snapshot=snapshot)
             self._stats.snapshot_requests_issued += snapshot
             async with asyncio.timeout(timeout):
                 return await action.response
@@ -1775,6 +1815,7 @@ class _ClientProtocol(_LinkProtocol):
             if snapshot and self.authorized and not self.terminated:
                 # Stop the obsolete reply without promising rollback of a request
                 # already delivered to the host.
+                self._snapshot_streams.pop(stream_id, None)
                 with suppress(OSError, ValueError):
                     self._quic.stop_stream(stream_id, _SNAPSHOT_CANCELLED)
                     self.transmit()

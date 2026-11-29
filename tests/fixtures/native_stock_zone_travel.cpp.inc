@@ -1603,14 +1603,35 @@ namespace
         return "stock_frame_sample_empty";
     }
 
-    std::string crossroads_frame_fixture(const Seat& seat, unsigned action)
+    struct CrossroadsFrameSample
+    {
+        Seat seat;
+        Lease lease;
+        Clock::time_point expires;
+    };
+    std::optional<CrossroadsFrameSample> crossroads_frame_sample;
+
+    std::string start_crossroads_frame_fixture(const Seat& seat, const Lease& lease)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         if (!world || session::world_package(world) != stock_overlaps[1].map)
             return "stock_crossroads_frame_sample_wrong_world";
-        if (action == 152)
-            return silverfish::local_bridge::start_isolated_tick_sample()
-                ? "stock-crossroads-frame-sample-started" : "stock_crossroads_frame_sample_unavailable";
+        if (!silverfish::local_bridge::start_isolated_tick_sample())
+            return "stock_crossroads_frame_sample_unavailable";
+        crossroads_frame_sample = CrossroadsFrameSample{seat, lease, Clock::now() + std::chrono::seconds{12}};
+        return "stock-crossroads-frame-sample-started";
+    }
+
+    std::string stop_crossroads_frame_fixture(const ZoneFixtureRequest& request)
+    {
+        if (!crossroads_frame_sample || request.token != crossroads_frame_sample->lease.token)
+            return "stock_crossroads_frame_sample_not_owned";
+        const auto sample = std::exchange(crossroads_frame_sample, std::nullopt);
+        if (!sample->seat.current(sample->lease))
+        {
+            silverfish::local_bridge::finish_isolated_tick_sample();
+            return "stock_crossroads_frame_sample_scene_changed";
+        }
         return finish_frame_sample("stock-crossroads-frame-sample");
     }
 
@@ -1630,6 +1651,11 @@ namespace
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
+        if (crossroads_frame_sample && Clock::now() >= crossroads_frame_sample->expires)
+        {
+            crossroads_frame_sample.reset();
+            silverfish::local_bridge::finish_isolated_tick_sample();
+        }
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
         stock_melee_fixture_sample();
 #endif
@@ -1643,6 +1669,9 @@ namespace
         std::string result = "zone_fixture_pause_lease_unavailable";
         try
         {
+            if (request->action == 153 && crossroads_frame_fixture_enabled())
+                result = stop_crossroads_frame_fixture(*request);
+            else
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
             if (auto seeded = run_seeded_wipe_fixture(*request)) result = std::move(*seeded);
             else
@@ -1740,8 +1769,8 @@ namespace
                     result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
                 else
 #endif
-                if (request->action >= 152 && request->action <= 153 && crossroads_frame_fixture_enabled())
-                    result = crossroads_frame_fixture(native_scene->seat, request->action);
+                if (request->action == 152 && crossroads_frame_fixture_enabled())
+                    result = start_crossroads_frame_fixture(native_scene->seat, *lease);
                 else
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
                 if (request->action >= 178 && request->action <= 179 && lease->role == Role::client &&

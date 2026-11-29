@@ -66,9 +66,9 @@ namespace
                 if (!ground || !peer->K2_TeleportTo(U::FVector{x, y, *ground + half + 3.}, state.facing)) continue;
                 state.target = actor;
                 state.next = index + 1;
-                auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
-                if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
-                    update->HasAnyFunctionFlags(U::FUNC_Native)) peer->ProcessEvent(update, nullptr);
+                if (!stock_fixture_publish_guest_pose(seat, peer))
+                    return stock_fixture_restore_guest_pose(seat, peer, state.original, state.facing)
+                        ? "stock_ladder_fixture_stage_publish_unavailable" : "stock_ladder_fixture_restore_unverified";
                 const auto actual = peer->K2_GetActorLocation();
                 return std::format("stock-ladder-staged\t{}\t{:.4f}\t{:.4f}\t{:.4f}",
                     RC::to_utf8_string(actor->GetFullName()), actual.X(), actual.Y(), actual.Z());
@@ -91,12 +91,15 @@ namespace
         if (request.action == 129 && role == Role::host)
         {
             auto* guest = stock_guest_prop_remote(seat, request.pawn);
-            if (!guest || ladder_fixture.world.Get() != world || ladder_fixture.peer.Get() != guest ||
-                !bool_field(guest, STR("OnLadder"), false) ||
-                !guest->K2_TeleportTo(ladder_fixture.original, ladder_fixture.facing))
+            if (!guest || ladder_fixture.world.Get() != world || ladder_fixture.peer.Get() != guest)
+                return "stock_ladder_fixture_restore_unverified";
+            if (!bool_field(guest, STR("OnLadder"), false))
+                return "stock_ladder_fixture_guest_still_mounted";
+            if (!stock_fixture_restore_guest_pose(seat, guest, ladder_fixture.original, ladder_fixture.facing))
                 return "stock_ladder_fixture_restore_unverified";
             ladder_fixture = {};
-            return "stock-ladder-restored";
+            const auto actual = guest->K2_GetActorLocation();
+            return std::format("stock-ladder-restored\t{:.4f}\t{:.4f}\t{:.4f}", actual.X(), actual.Y(), actual.Z());
         }
 
         auto* target = stock_ladder_target(world, request.pawn);

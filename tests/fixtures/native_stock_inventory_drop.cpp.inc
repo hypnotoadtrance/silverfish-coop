@@ -382,9 +382,17 @@ namespace
         {
             if (session::world_package(world) != stock_board_map)
                 return "stock_scripted_fixture_regroup_wrong_world";
+            const auto observed = session::observe_host_roster(world, stock_board_map, seat.controller.Get(), pawn, 1);
+            if (!observed.roster || observed.roster->guests.size() != 1 ||
+                observed.roster->guests.front().pawn_name != request.pawn)
+                return "stock_scripted_fixture_regroup_guest_unavailable";
+            auto* guest = U::Cast<U::AActor>(observed.roster->guests.front().pawn);
             const auto point = pawn->K2_GetActorLocation();
-            return stock_board_approach(seat, request, pawn, {point.X(), point.Y(), point.Z()},
+            auto placed = stock_board_approach(seat, request, pawn, {point.X(), point.Y(), point.Z()},
                 "stock-scripted-regroup");
+            if (placed.starts_with("stock-scripted-regroup\t") && !stock_fixture_publish_guest_pose(seat, guest))
+                return "stock_scripted_fixture_regroup_publish_unavailable";
+            return placed;
         }
         if (request.action == 136)
         {

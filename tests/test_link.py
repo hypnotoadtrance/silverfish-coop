@@ -903,10 +903,90 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
                 self.application_handler = reply
                 before = self.host.statistics()["interaction_priority_passes"]
+                snapshot_passes = self.host.statistics()["snapshot_priority_passes"]
                 self.assertEqual(await self.client.request({"action": "snapshot"}), result)
                 self.assertCountEqual([(await self.client_inbox.next())[0] for _ in packets], packets)
                 self.assertEqual(self.host.statistics()["interaction_priority_passes"], before)
+                self.assertEqual(self.host.statistics()["snapshot_priority_passes"], snapshot_passes)
                 self.assertFalse(host_protocol._quic._datagrams_pending)
+
+    async def test_overdue_snapshots_get_a_bounded_turn_ahead_of_game_packets(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(64)
+        await asyncio.sleep(.05)
+        guest = self.client._protocol
+        host = self.host._protocols[self.request["guest_id"]]
+        random = Random(7)
+        game_packets = (random.randbytes(link._FRAGMENT_SIZE), random.randbytes(123))
+        request = link._encode_action({"action": "snapshot", "zone_epoch": "9" * 32})
+        reply = random.randbytes(2 * link._SNAPSHOT_RESERVATION_BYTES)
+
+        for protocol, payload, budget in ((guest, request, 1200), (host, reply, 12_000)):
+            with self.subTest(payload_size=len(payload)):
+                quic = protocol._quic
+                stream_id = quic.get_next_available_stream_id()
+                pending = quic._datagrams_pending
+                now = protocol._loop.time()
+
+                def queue_game_packets():
+                    for packet in game_packets:
+                        protocol.forward_game_packet(packet)
+
+                def send_with_budget(byte_count):
+                    with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + byte_count):
+                        protocol.transmit()
+
+                # Give the real aioquic writer one MTU of flight allowance.
+                # These two DATAGRAM frames fill it without leaving room for STREAM.
+                with (patch.object(protocol._loop, "time", return_value=now) as clock,
+                      patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+                      patch.object(protocol._transport, "sendto"),
+                      patch.object(protocol, "_transmit_soon") as reschedule):
+                    queue_game_packets()
+                    with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + 1200):
+                        protocol._send_action_stream(stream_id, payload, snapshot=True)
+                    stream = quic._streams[stream_id]
+                    remote_limit = stream.max_stream_data_remote
+                    self.assertEqual(stream.sender.highest_offset, 0)
+                    self.assertFalse(pending)
+                    self.assertEqual(protocol._stats.snapshot_priority_passes, 0)
+
+                    clock.return_value += link.STATE_INTERVAL
+                    queue_game_packets()
+                    with patch.object(quic, "_remote_max_data", quic._remote_max_data_used):
+                        send_with_budget(1200)
+                    self.assertEqual(stream.sender.highest_offset, 0)
+                    self.assertFalse(pending)
+                    self.assertEqual(protocol._stats.snapshot_priority_passes, 0)
+
+                    queue_game_packets()
+                    actual_transmit = link.QuicConnectionProtocol.transmit
+
+                    def control_only_reservation(sender):
+                        if quic._datagrams_pending:
+                            actual_transmit(sender)
+
+                    with patch.object(link.QuicConnectionProtocol, "transmit", autospec=True,
+                                      side_effect=control_only_reservation) as transmit:
+                        send_with_budget(1200)
+                    self.assertEqual(transmit.call_count, 2)
+                    self.assertEqual(stream.sender.highest_offset, 0)
+                    self.assertFalse(pending)
+                    self.assertEqual(protocol._stats.snapshot_priority_passes, 0)
+
+                    queue_game_packets()
+                    reschedule.reset_mock()
+                    send_with_budget(budget)
+                    self.assertEqual(stream.sender.highest_offset, min(len(payload), link._SNAPSHOT_RESERVATION_BYTES))
+                    self.assertEqual(stream.max_stream_data_remote, remote_limit)
+                    self.assertEqual(len(pending), 2)
+                    self.assertEqual(protocol._stats.snapshot_priority_passes, 1)
+                    reschedule.assert_called_once_with()
+
+                    send_with_budget(1200)
+                    self.assertFalse(pending)
+                    self.assertFalse(protocol._game_enqueued)
+                    self.assertEqual(protocol._stats.snapshot_priority_passes, 1)
 
     async def test_flow_blocked_interaction_leaves_relay_datagrams_eligible(self):
         self.assertTrue((await self.connect_guest())["accepted"])
@@ -918,7 +998,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             protocol._send_action_stream(stream_id, b"pending interaction")
 
         pending = quic._datagrams_pending
-        self.assertEqual(protocol._ready_interactions(), {stream_id})
+        self.assertEqual(protocol._ready_streams(protocol._interaction_streams, protocol._loop.time()), {stream_id})
         with patch.object(quic, "_remote_max_data", quic._remote_max_data_used), \
                 patch.object(link.QuicConnectionProtocol, "transmit", side_effect=pending.popleft):
             protocol.transmit()

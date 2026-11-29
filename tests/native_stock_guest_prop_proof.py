@@ -76,12 +76,27 @@ async def _restore_after_release(fixture, pawn):
         raise AssertionError("The authoritative stock typewriter grip did not clear before restoration") from error
 
 
-async def await_stock_guest_prop_approach(client, position):
-    def approached():
-        point = client.last_game.get("pawns", {}).get("local", {}).get("location")
-        return point if point and math.dist(point, position) < 65 else None
+async def await_stock_guest_prop_approach(client, position, *, identity=None, tolerance=65,
+                                         label="the guest's stock typewriter approach"):
+    latest = None
 
-    return await wait_for(approached, "the guest's stock typewriter approach", timeout=6)
+    def approached():
+        nonlocal latest
+        frame = client.last_game
+        pawn = frame.get("pawns", {}).get("local", {})
+        if identity is not None and (client.host_session, client.zone_epoch, frame.get("map"), pawn.get("name")) != (
+                identity["session"], identity["visit"], identity["map"], identity["pawn"]):
+            return None
+        latest = pawn.get("location")
+        if (not isinstance(latest, (list, tuple)) or len(latest) != 3
+                or any(type(axis) not in (float, int) or not math.isfinite(axis) for axis in latest)):
+            return None
+        return latest if math.dist(latest, position) < tolerance else None
+
+    try:
+        return await wait_for(approached, label, timeout=6)
+    except AssertionError as error:
+        raise AssertionError(f"Timed out waiting for {label} at {position!r}, last readback {latest!r}") from error
 
 
 async def _body(fixture, pawn):
@@ -158,9 +173,9 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
         for attempt in range(ATTEMPTS):
             staged = await _read(shared, f"b-stock-guest-prop-stage-{attempt}", identity)
 
-            await await_stock_guest_prop_approach(client, staged["position"])
+            where = await await_stock_guest_prop_approach(client, staged["position"], identity=identity)
             reply = await _fixture(fixture, 98)
-            _write(shared, f"a-stock-guest-prop-attempt-{attempt}", identity, reply=reply)
+            _write(shared, f"a-stock-guest-prop-attempt-{attempt}", identity, reply=reply, guest_position=where)
             if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
                 break
         assert reply == f"stock-guest-prop-grab-dispatched\t{ACTOR}", reply

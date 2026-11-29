@@ -377,7 +377,8 @@ namespace
                 return "stock_melee_fixture_health_stage_unverified";
             witness.health = baseline;
             witness.prop_origin = *center;
-            return std::format("stock-melee-host-staged\t{}\t{}\t{:.8f}", melee_fixture_guid_text, label, baseline);
+            return std::format("stock-melee-host-staged\t{}\t{}\t{:.8f}{}", melee_fixture_guid_text, label, baseline,
+                std::string_view{path}.substr(std::string_view{"stock-melee-approach"}.size()));
         }
         if (host)
         {
@@ -425,12 +426,22 @@ namespace
             const bool camera_restored = melee_fixture::restore_stock_camera_pose(camera, witness.original_camera);
             witness.changed_aim = !(control_restored && camera_restored);
         };
-        if (!stock_melee_focus(pawn, toolbox) || !held_matches())
+        auto* weapon = object_field(pawn, STR("EquipedItem"));
+        if (!held_matches())
         {
             restore_aim();
-            return "stock_melee_fixture_stock_focus_missed_toolbox";
+            return "stock_melee_fixture_stock_selection_changed";
         }
-        auto* weapon = object_field(pawn, STR("EquipedItem"));
+        // LookTrace can select the toolbox while the wider melee sweep hits an NPC beside it.
+        auto* selected = melee_fixture::fixture_first_combo_contact(pawn, weapon);
+        if (!stock_melee_focus(pawn, toolbox) || selected != mesh)
+        {
+            restore_aim();
+            if (witness.changed_aim) return "stock_melee_fixture_aim_restore_unverified";
+            auto* actor = live(selected) ? selected->GetOuterPrivate() : nullptr;
+            const auto actual = live(actor) ? RC::to_utf8_string(actor->GetPathName()) : "-";
+            return std::format("stock-melee-guest-attempt\t{}\t{}\tblocked\t{}", melee_fixture_guid_text, label, actual);
+        }
         const bool started = melee_fixture::present_local_input(pawn, weapon, true, melee_fixture_guid_text);
         if (!started)
         {
@@ -442,6 +453,6 @@ namespace
             return "stock_melee_fixture_stock_release_unverified";
         // Keep the verified stock aim until the AnimNotify runs and the other
         // seat proves the result. Cleanup restores the exact previous view.
-        return std::format("stock-melee-guest-tap\t{}\t{}\t{:.8f}", melee_fixture_guid_text, label, distance);
+        return std::format("stock-melee-guest-attempt\t{}\t{}\ttapped\t{:.8f}", melee_fixture_guid_text, label, distance);
     }
 }

@@ -217,9 +217,13 @@ async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, ch
         return [row for row in worker_events(host.control) if row.get("event") == "gameplay_action"
                 and row.get("operation_id") not in prior and row.get("effect") == effect and row.get("target") == character]
 
-    async with asyncio.timeout(7):
-        while (release := await _action(fixture, 175, pawn)) == ["stock_party_fall_waiting_standing_floor"]:
-            await asyncio.sleep(.1)
+    release = []
+    try:
+        async with asyncio.timeout(7):
+            while (release := await _action(fixture, 175, pawn))[0] == "stock_party_fall_waiting_standing_floor":
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"The stock Crossroads fall staging did not settle. Last reply {release!r}.") from error
     assert len(release) == 6 and release[:3] == ["stock-party-fall-released", pawn, native_kill_volume.VOLUME], release
     _write(shared, "b-stock-crossroads-fall-release", identity, pawn=pawn, volume=release[2],
            start=list(map(float, release[3:])))

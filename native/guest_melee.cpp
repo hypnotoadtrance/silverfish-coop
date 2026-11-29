@@ -2618,6 +2618,23 @@ bool silverfish::native_guest_melee::ordinary_weapon(RC::Unreal::UObject* weapon
         local_function(weapon, master, STR("Contact"), 1);
 }
 
+U::UObject* melee::fixture_first_combo_contact(U::UObject* pawn, U::UObject* weapon)
+{
+    if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") ||
+        !env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") || !live(pawn) || !ordinary_weapon(weapon) ||
+        object(pawn, STR("EquipedItem")) != weapon || object(weapon, STR("User")) != pawn ||
+        object(weapon, STR("Player_Ref")) != pawn) return nullptr;
+
+    Swing swing;
+    swing.mode = SwingMode::ordinary;
+    swing.pipe = weapon;
+    swing.animation = object(weapon, STR("As Melee Wep Anim BP"));
+    swing.contact = local_function(weapon, find<U::UClass>(master_path), STR("Contact"), 1);
+    if (!stock_attack(swing)) return nullptr;
+    const auto trace = stock_trace(weapon, pawn, nullptr, nullptr, nullptr, swing.range, swing.radius, true);
+    return trace ? trace->first : nullptr;
+}
+
 bool silverfish::native_guest_melee::present_local_input(U::UObject* pawn, U::UObject* weapon, bool down, std::string_view guid)
 {
     if (!U::IsInGameThreadRaw() || !live(pawn) || !live(weapon) || object(weapon, STR("Player_Ref")) != pawn ||

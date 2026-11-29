@@ -41,6 +41,65 @@ namespace
             exact(detached, stock_merchant_save) && detached != object_field(local, STR("Save")) ? remote.pawn : nullptr;
     }
 
+    bool stock_fixture_publish_guest_pose(const Seat& seat, U::AActor* pawn)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* driver = object_field(world, STR("NetDriver"));
+        auto* controller = object_field(pawn, STR("Controller"));
+        auto* connection = object_field(controller, STR("Player"));
+        if (!world || !live(driver) || !live(controller) || !live(connection) ||
+            connection == object_field(seat.controller.Get(), STR("Player")) ||
+            object_field(driver, STR("World")) != world || object_field(driver, STR("ServerConnection")) ||
+            object_field(connection, STR("Driver")) != driver ||
+            object_field(connection, STR("PlayerController")) != controller ||
+            object_field(controller, STR("Pawn")) != pawn || !stock_actor(pawn, world, 3)) return false;
+
+        struct ClientPose { FixtureVector position, rotation; };
+        constexpr auto flags = U::FUNC_Native | U::FUNC_Net | U::FUNC_NetReliable | U::FUNC_NetClient;
+        auto* move = find<U::UFunction>(STR("/Script/Engine.Controller:ClientSetLocation"));
+        auto* owner = move ? U::Cast<U::UClass>(move->GetOuterPrivate()) : nullptr;
+        const auto parameter = [move](const U::TCHAR* name, std::size_t offset, const U::TCHAR* type) {
+            auto* property = field<U::FStructProperty>(move, name);
+            return property && property->GetOffset_Internal() == offset &&
+                property->GetSize() == sizeof(FixtureVector) &&
+                property->GetStruct().Get() == find<U::UScriptStruct>(type) &&
+                property->HasAnyPropertyFlags(U::CPF_Parm) &&
+                !property->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm);
+        };
+        if (!owner || !controller->IsA(owner) || !move->GetFunc() || !move->HasAllFunctionFlags(flags) ||
+            move->HasAnyFunctionFlags(U::FUNC_Static | U::FUNC_NetServer | U::FUNC_NetMulticast) ||
+            move->GetNumParms() != 2 || move->GetParmsSize() != sizeof(ClientPose) || move->GetReturnProperty() ||
+            !parameter(STR("NewLocation"), offsetof(ClientPose, position), STR("/Script/CoreUObject.Vector")) ||
+            !parameter(STR("NewRotation"), offsetof(ClientPose, rotation), STR("/Script/CoreUObject.Rotator")))
+            return false;
+
+        const auto position = zone_fixture_vector(pawn, STR("/Script/Engine.Actor:K2_GetActorLocation"));
+        const auto rotation = stock_melee_control_rotation(controller);
+        auto* movement = object_field(pawn, STR("CharacterMovement"));
+        const U::FWeakObjectPtr saved_pawn{pawn}, saved_controller{controller}, saved_connection{connection};
+        if (!position || !rotation || !live(movement) || movement->GetOuterPrivate() != pawn ||
+            !melee_calls::invoke_empty(movement, STR("/Script/Engine.MovementComponent:StopMovementImmediately")) ||
+            saved_pawn.Get() != pawn ||
+            !melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate")) ||
+            saved_pawn.Get() != pawn || saved_controller.Get() != controller || saved_connection.Get() != connection ||
+            pawn->GetWorld() != world || object_field(controller, STR("Pawn")) != pawn ||
+            object_field(controller, STR("Player")) != connection) return false;
+        // ForceNetUpdate alone cannot place the owning client's autonomous pawn.
+        ClientPose pose{*position, *rotation};
+        controller->ProcessEvent(move, &pose);
+        return true;
+    }
+
+    bool stock_fixture_restore_guest_pose(const Seat& seat, U::AActor* pawn, const U::FVector& original,
+                                          const U::FRotator& facing)
+    {
+        const U::FWeakObjectPtr retained{pawn};
+        if (!live(pawn) || !pawn->K2_TeleportTo(original, facing) || retained.Get() != pawn) return false;
+        const auto position = pawn->K2_GetActorLocation();
+        return std::hypot(position.X() - original.X(), position.Y() - original.Y(), position.Z() - original.Z()) < 35.
+            && stock_fixture_publish_guest_pose(seat, pawn);
+    }
+
     bool stock_guest_prop_restore_view(U::AActor* pawn, U::UObject* controller, U::UObject* camera,
                                        const GuestPropGrip& grip)
     {
@@ -116,9 +175,8 @@ namespace
             if (request.action == 100)
             {
                 if (holder == pawn || !empty_grip) return "stock_guest_prop_fixture_stage_body_busy";
-                if (!pawn->K2_TeleportTo(witness.original, witness.facing))
+                if (!stock_fixture_restore_guest_pose(seat, pawn, witness.original, witness.facing))
                     return "stock_guest_prop_fixture_stage_restore_unverified";
-                melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
                 witness = {};
                 return "stock-guest-prop-stage-restored\trestored";
             }
@@ -131,6 +189,10 @@ namespace
             if (!stock_merchant_approach(seat, pawn, actor, near_floor, retry, witness.next) &&
                 !stock_merchant_approach(seat, pawn, actor, *center, retry, witness.next))
                 return "stock_guest_prop_fixture_stage_floor_unavailable";
+            if (!stock_fixture_publish_guest_pose(seat, pawn))
+                return stock_fixture_restore_guest_pose(seat, pawn, witness.original, witness.facing)
+                    ? "stock_guest_prop_fixture_stage_publish_unavailable"
+                    : "stock_guest_prop_fixture_stage_restore_unverified";
             const auto where = pawn->K2_GetActorLocation();
             return std::format("stock-guest-prop-staged\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
                 label, where.X(), where.Y(), where.Z());

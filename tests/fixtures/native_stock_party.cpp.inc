@@ -789,11 +789,17 @@ namespace
         const auto start = victim->K2_GetActorLocation();
         const auto helper = local->K2_GetActorLocation();
         const auto top = (*point)[2] + (*extent)[2];
-        if (!grounded(movement, victim) || !grounded(helper_movement, local) ||
+        const bool victim_grounded = grounded(movement, victim);
+        const bool helper_grounded = grounded(helper_movement, local);
+        const bool victim_downed = party_fixture::downed(world, victim);
+        const bool helper_downed = party_fixture::downed(world, local);
+        const bool victim_holding = live(object_field(victim, STR("HeldObject")));
+        if (!victim_grounded || !helper_grounded ||
             !(start.Z() > top + 400.) || !(helper.Z() > top + 400.) ||
-            party_fixture::downed(world, victim) || party_fixture::downed(world, local) ||
-            live(object_field(victim, STR("HeldObject"))))
-            return "stock_party_fall_waiting_standing_floor";
+            victim_downed || helper_downed || victim_holding)
+            return std::format("stock_party_fall_waiting_standing_floor\tguest_grounded={}\thost_grounded={}"
+                "\tguest_z={:.2f}\thost_z={:.2f}\tvolume_top_z={:.2f}\tguest_downed={}\thost_downed={}\tguest_holding={}",
+                victim_grounded, helper_grounded, start.Z(), helper.Z(), top, victim_downed, helper_downed, victim_holding);
         if (!exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != victim)
             return "stock_party_fall_capsule_unavailable";
         party_calls::Call half{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, sizeof(float)};

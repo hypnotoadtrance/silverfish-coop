@@ -94,6 +94,7 @@ class StockZoneFixture:
         self.copy.argtypes, self.copy.restype = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32
         self.worker, self.pause_exit, self.role = worker, pause_exit, role
         self._wipe_token = None
+        self._crossroads_sample_token = None
 
     def reset_wipe_token(self):
         self._wipe_token = None
@@ -106,7 +107,12 @@ class StockZoneFixture:
             return None
 
         def submit():
-            token = self._wipe_token if 106 <= action <= 108 and self._wipe_token else offered()
+            if action == 153:
+                token = self._crossroads_sample_token
+            elif 106 <= action <= 108 and self._wipe_token:
+                token = self._wipe_token
+            else:
+                token = offered()
             if token and (serial := self.submit(token.encode("ascii"), action, pawn.encode("ascii"))):
                 return serial, token
             return None
@@ -119,6 +125,10 @@ class StockZoneFixture:
             return buffer[:size] if size else None
 
         result = await wait_for(read, f"the exact stock zone fixture action {action}", timeout=7)
+        if action == 152 and result == b"stock-crossroads-frame-sample-started":
+            self._crossroads_sample_token = token
+        elif action == 153:
+            self._crossroads_sample_token = None
         if action == 104:
             if (result.startswith((b"stock-party-wipe-staged\t", b"stock-party-wipe-travel-staged\t"))
                     or result == b"stock-party-wipe-guest-seeded"):
@@ -471,6 +481,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         "game_packets_queued", "game_packets_compressed", "game_payload_bytes_queued", "game_wire_payload_bytes_queued",
         "game_payload_bytes_delivered", "snapshot_plaintext_bytes", "snapshot_encoded_bytes", "snapshot_received_bytes",
         "snapshot_requests_issued", "snapshot_requests_received", "snapshot_replies_queued", "snapshot_client_timeouts",
+        "snapshot_priority_passes",
         "snapshot_responses_encoded", "snapshot_delta_responses", "snapshot_responses_decoded",
         "keepalive_probes_queued", "keepalive_probes_acked", "keepalive_ticks_congested",
         "keepalive_rtt_total_us", "keepalive_rtt_over_100ms",
@@ -576,11 +587,15 @@ async def prove_stock_guest_clock(shared, worker, identity, side):
 
 
 async def prove_guest_stock_ladder(shared, fixture, client, identity):
+    from ._native_stock_guest_prop_proof_fixture import await_stock_guest_prop_approach
+
     before = fingerprint(client.bridge.process.profile)
     match = lambda row: quick_slot_match(identity, row)
     for lane in range(4):
         stage = await message(shared / f"b-stock-ladder-stage-{lane}.json", match, timeout=10)
         actor = stage["actor"]
+        where = await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
+                                                     label="the guest's stock ladder approach")
         async with asyncio.timeout(4):
             while (pressed := await fixture.action(126, actor)) == b"zone_fixture_pause_lease_unavailable":
                 await asyncio.sleep(.1)
@@ -588,15 +603,28 @@ async def prove_guest_stock_ladder(shared, fixture, client, identity):
             assert pressed == b"stock-ladder-interact", pressed
         runtime.write_json(shared / f"a-stock-ladder-press-{lane}.json", {
             **identity, "pressed": pressed == b"stock-ladder-interact", "stock_result": pressed.decode("ascii"),
+            "guest_position": where,
         })
         if pressed == b"stock-ladder-interact":
             break
     else:
         raise AssertionError("Could not aim stock Interact at a reachable Crossroads ladder")
-    await observe_stock_ladder(fixture, actor, "mounted")
-    await message(shared / "b-stock-ladder-guest-mounted.json", match, timeout=10)
-    assert await fixture.action(128, actor) == b"stock-ladder-dismounted"
+    try:
+        await observe_stock_ladder(fixture, actor, "mounted")
+        await message(shared / "b-stock-ladder-guest-mounted.json", match, timeout=10)
+        assert await fixture.action(128, actor) == b"stock-ladder-dismounted"
+    except BaseException as error:
+        try:
+            if await fixture.action(127, actor) == b"stock-ladder-mounted":
+                assert await fixture.action(128, actor) == b"stock-ladder-dismounted"
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as cleanup:
+            error.add_note(f"Guest ladder cleanup failed with {cleanup!r}")
+        raise
     await observe_stock_ladder(fixture, actor, "released")
+    runtime.write_json(shared / "a-stock-ladder-dismounted.json", {**identity, "actor": actor})
+    restored = await message(shared / "b-stock-ladder-restored.json", match, timeout=12)
+    await await_stock_guest_prop_approach(client, restored["position"], identity=identity, tolerance=35,
+                                         label="the guest's restored stock ladder position")
     assert fingerprint(client.bridge.process.profile) == before
     runtime.write_json(shared / "a-stock-ladder-proof.json", {**identity, "verified": True, "actor": actor,
                       "stock_interact": True, "stock_dismount": True, "guest_files_unchanged": True})
@@ -616,22 +644,29 @@ async def prove_host_stock_ladder(shared, fixture, engine, identity, pawn, check
             runtime.write_json(shared / f"b-stock-ladder-stage-{lane}.json", {
                 **identity, "actor": actor, "position": list(map(float, position)),
             })
-            response = await message(shared / f"a-stock-ladder-press-{lane}.json", match, timeout=10)
+            response = await message(shared / f"a-stock-ladder-press-{lane}.json", match, timeout=12)
             if response["pressed"] is True:
                 break
         else:
             raise AssertionError("The guest could not aim the stock Crossroads ladder")
         await observe_stock_ladder(fixture, actor, "mounted")
         runtime.write_json(shared / "b-stock-ladder-guest-mounted.json", {**identity, "actor": actor})
-        guest = await message(shared / "a-stock-ladder-proof.json", match, timeout=14)
-        assert guest["verified"] and guest["actor"] == actor, guest
+        dismounted = await message(shared / "a-stock-ladder-dismounted.json", match, timeout=14)
+        assert dismounted["actor"] == actor, dismounted
         await observe_stock_ladder(fixture, actor, "released")
-        assert_checkpoint_unchanged(engine, checkpoint, revision, before)
-        runtime.write_json(shared / "b-stock-ladder-proof.json", {**guest, "checkpoint_unchanged": True})
     finally:
         if staged:
-            restored = await fixture.action(129, pawn)
-            assert restored == b"stock-ladder-restored", restored
+            async with asyncio.timeout(8):
+                while (restored := await fixture.action(129, pawn)) in (
+                        b"stock_ladder_fixture_guest_still_mounted", b"zone_fixture_pause_lease_unavailable"):
+                    await asyncio.sleep(.1)
+            tag, *position = restored.decode("ascii").split("\t")
+            assert tag == "stock-ladder-restored" and len(position) == 3, restored
+            runtime.write_json(shared / "b-stock-ladder-restored.json", {**identity, "position": list(map(float, position))})
+    guest = await message(shared / "a-stock-ladder-proof.json", match, timeout=12)
+    assert guest["verified"] and guest["actor"] == actor, guest
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+    runtime.write_json(shared / "b-stock-ladder-proof.json", {**guest, "checkpoint_unchanged": True})
 
 
 async def observe_guest_sidearm(fixture, client, identity, guid, *, after=0):
@@ -2431,7 +2466,7 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     assert not origin["held"] and not origin["local_grip"], origin
     runtime.write_json(shared / "a-stock-host-prop-initial.json", {**identity, "pose": origin})
     staged = await message(shared / "b-stock-host-prop-observer-stage.json", match, timeout=12)
-    where = await await_stock_guest_prop_approach(client, staged["position"])
+    where = await await_stock_guest_prop_approach(client, staged["position"], identity=identity)
     runtime.write_json(shared / "a-stock-host-prop-observer-ready.json", {**identity, "position": where})
 
     held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
@@ -2916,7 +2951,7 @@ async def _stock_melee_fixture(fixture, action, argument, tag, columns):
                 await asyncio.sleep(.12)
     except TimeoutError as error:
         raise TimeoutError(f"Stock melee action {action} stalled with {latest!r}") from error
-    row = latest.decode("ascii").split("\t")
+    row = latest.decode("utf-8").split("\t")
     assert len(row) == columns and row[0] == tag, (action, latest)
     return row[1:]
 
@@ -2942,8 +2977,23 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
         assert staged == [guid, target], staged
         await message(shared / "b-stock-melee-held.json", match, timeout=10)
         start = len(worker_events(client.control))
-        used = await _stock_melee_fixture(fixture, 90, "local", "stock-melee-guest-tap", 4)
-        assert used[:2] == [guid, target] and 0 < float(used[2]) < 1000, used
+        for lane in range(4):
+            approach = await message(shared / f"b-stock-melee-approach-{lane}.json", match, timeout=8)
+
+            def positioned():
+                point = client.last_game.get("pawns", {}).get("local", {}).get("location")
+                return point and math.dist(point, approach["position"]) < 35
+
+            await wait_for(positioned, "the guest to reach the stock toolbox approach", timeout=6)
+            used = await _stock_melee_fixture(fixture, 90, "local", "stock-melee-guest-attempt", 5)
+            assert used[:2] == [guid, target] and used[2] in {"blocked", "tapped"}, used
+            runtime.write_json(shared / f"a-stock-melee-attempt-{lane}.json",
+                               {**identity, "result": used[2], "detail": used[3]})
+            if used[2] == "tapped":
+                assert 0 < float(used[3]) < 1000, used
+                break
+        else:
+            raise AssertionError(f"No stock toolbox approach cleared the melee sweep: {used!r}")
         contact = await wait_for(lambda: next((event for event in worker_events(client.control)[start:]
                                                if event.get("event", "").startswith("native_melee_contact_")), None),
                                  "the guest's stock melee contact relay", timeout=10)
@@ -2971,8 +3021,11 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
     owner = f"{host.last_game['save_scope']}|{character}|{pawn}"
     revision = checkpoint(engine)["revision"]
     initial = fingerprint(engine.profile, engine.session_directory)
-    guid, target, before = await _stock_melee_fixture(fixture, 88, owner, "stock-melee-host-staged", 4)
-    before = float(before)
+    async def stage():
+        guid, target, health, *position = await _stock_melee_fixture(fixture, 88, owner, "stock-melee-host-staged", 7)
+        return guid, target, float(health), list(map(float, position))
+
+    guid, target, before, position = await stage()
 
     async def readback():
         row = await _stock_melee_fixture(fixture, 91, owner, "stock-melee-host-readback", 8)
@@ -3003,6 +3056,16 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         player, = await wait_for(admitted, "the guest's admitted avatar identity", timeout=5)
         since = time.time()
         runtime.write_json(shared / "b-stock-melee-held.json", {**identity, "guid": guid})
+        for lane in range(4):
+            if lane:
+                next_guid, next_target, next_health, position = await stage()
+                assert (next_guid, next_target, next_health) == (guid, target, before)
+            runtime.write_json(shared / f"b-stock-melee-approach-{lane}.json", {**identity, "position": position})
+            attempt = await message(shared / f"a-stock-melee-attempt-{lane}.json", match, timeout=14)
+            if attempt["result"] == "tapped":
+                break
+        else:
+            raise AssertionError(f"Guest could not reach the toolbox with a stock sweep: {attempt!r}")
         operation = await message(shared / "a-stock-melee-contact.json", match, timeout=12)
         contact = await wait_for(lambda: outcome(operation), "the host's melee receipt for the guest's action", timeout=10)
         runtime.write_json(shared / "b-stock-melee-receipt.json", {**identity, "contact": contact})
