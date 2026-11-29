@@ -72,6 +72,8 @@ namespace silverfish::native_host_travel
         std::string_view tag, bool allow_stock_spawn, std::string_view& diagnostic);
     std::optional<Arrival> place_door_arrival(const session_observation::HostRoster& roster,
         std::string_view tag, std::string_view door, std::string_view& diagnostic);
+    bool place_returning_guest(const session_observation::HostRoster& roster, const Arrival& arrival,
+        std::string_view pawn, std::string_view& diagnostic);
     // The caller authenticates the committed roster and canonical save.
     // Inspect qualifies the same live roster and exact stock marker without moving anyone.
     std::optional<Arrival> warp_entrance_party(const session_observation::HostRoster& roster, std::string_view tag,

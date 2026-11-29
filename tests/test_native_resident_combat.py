@@ -16,7 +16,7 @@ GUID = "ABCDEF0123456789" * 2
 SHOT = f"{GUID}|8|7"
 CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
 PLAYER_CONTACT = CONTACT.replace(TARGET, "player:42")
-MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12"])
+MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "spine_02"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
 
@@ -37,6 +37,12 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
         self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
         self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(";750;0;", ";nan;0;"))))
+        legacy = MELEE_CONTACT.rsplit(";", 1)[0]
+        self.assertTrue(combat.native_guest_melee.contact_payload(legacy.partition("|")[2]))
+        self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, legacy)))
+        self.assertIsNotNone(combat.parse_input(wire(combat.MELEE, 2, legacy + ";-")))
+        for invalid in ("", "1" * 128, "spine\n02", "spine;02", "spine|02", "spine@02"):
+            self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, legacy + ";" + invalid)))
         self.assertIsNone(combat.parse_input(wire(combat.SHOT, 1, f"{GUID}|8|6")))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 1, CONTACT)))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace("4000.25", "nan"))))
@@ -87,6 +93,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             strike = await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE)
             self.assertEqual(strike[combat.MeleeContactInput.result_key]["effect"], "hit")
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE), strike)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee.replace("spine_02", "head"), combat.MELEE)
             self.assertEqual(dispatch.await_count, 4)
             dig = f"{SESSION}@{EPOCH}@1@{DIG_CONTACT}"
             dig_op = "6" * 32

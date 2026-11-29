@@ -34,7 +34,11 @@ namespace silverfish::native_guest_melee
         std::array<double, 11> damage{};
         double knockback{};
         bool breach{};
+        // An empty name is a stock hit with no bone. Legacy Lua reports omit it.
+        std::optional<std::string> bone;
     };
+
+    bool valid_contact_bone(std::string_view bone);
 
     struct ResidentContact
     {

@@ -3795,6 +3795,10 @@ class Host:
             details = {"role": role} if role else {}
             self.control.event("native_guest_save_restored", character_id=character, **details, **proof)
         self.last_game, self.last_seen = snapshot, time.monotonic()
+        arrival = snapshot.get("ack", {}).get("message")
+        if self.resident_native_host and arrival and arrival != "native guest save bound":
+            self.control.event("native_guest_travel_arrival", character_id=character, pawn=pawn, map=area,
+                               result=arrival)
         if self.resident_native_host and self.resident_wipe.travel:
             await self.resident_wipe.place_returning_guest(self, bridge, character, pawn, frame)
 

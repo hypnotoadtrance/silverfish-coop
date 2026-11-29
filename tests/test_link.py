@@ -248,6 +248,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         client = self.client._protocol
         host = self.host._protocols[self.request["guest_id"]]
         transports = client._transport, host._transport
+        proactor = getattr(asyncio.get_running_loop(), "_proactor", None)
+        iocp_methods = (proactor._register, proactor.send, proactor.sendto) if proactor is not None else None
 
         with (link.measure_heartbeat_timing(self.client) as guest_frame,
               link.measure_heartbeat_timing(self.host) as host_frame):
@@ -268,11 +270,30 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(times, sorted(times))
             self.assertGreaterEqual(guest["udp_handoff_count"], 1)
             self.assertGreaterEqual(peer["udp_handoff_count"], 1)
+            if proactor is not None:
+                fields = ("udp_send_iocp_submit_ns", "udp_send_iocp_result_ns", "udp_receive_iocp_result_ns")
+                async with asyncio.timeout(2):
+                    while True:
+                        peers = {row["sequence"]: row for row in host_frame()}
+                        pair = next(((row, host_row) for row in guest_frame()
+                                     if (host_row := peers.get(row["sequence"])) is not None
+                                     and all(seat[field] is not None for seat in (row, host_row) for field in fields)),
+                                    None)
+                        if pair is not None:
+                            break
+                        await asyncio.sleep(.01)
+                for row in pair:
+                    self.assertLessEqual(row["udp_handoff_first_ns"], row["udp_send_iocp_submit_ns"])
+                    self.assertLessEqual(row["udp_send_iocp_submit_ns"], row["udp_send_iocp_result_ns"])
+                    self.assertLessEqual(row["udp_receive_iocp_result_ns"], row["udp_received_ns"])
 
         captured_guest, captured_host = guest_frame(), host_frame()
         self.assertIsNone(client._heartbeat_timing)
         self.assertIsNone(host._heartbeat_timing)
         self.assertEqual((client._transport, host._transport), transports)
+        if proactor is not None:
+            self.assertEqual((proactor._register, proactor.send, proactor.sendto), iocp_methods)
+            self.assertNotIn(proactor, link._HEARTBEAT_IOCP_HOOKS)
         acks = self.client.statistics()["keepalive_probes_acked"]
         async with asyncio.timeout(2):
             while self.client.statistics()["keepalive_probes_acked"] <= acks:

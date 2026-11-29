@@ -63,7 +63,7 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         raise ValueError("Invalid native stock shot report")
     if action == MELEE:
         guid, _, contact = body.partition("|")
-        if not valid_guid(guid) or not native_guest_melee.contact_payload(contact):
+        if not valid_guid(guid) or not native_guest_melee.contact_payload(contact, resident=True):
             raise ValueError("Invalid native stock melee contact")
         return guid, contact
     if action == DIG:

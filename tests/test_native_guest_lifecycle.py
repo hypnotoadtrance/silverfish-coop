@@ -3,7 +3,7 @@ import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish import native_host_save, party, runtime
 from tools.silverfish.campaign import CampaignStore
@@ -172,6 +172,7 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
         host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True}
         host.persist_native_guest, host.native_profile = True, object()
         host.pending_guest_saves, host.control = {}, Mock()
+        host.resident_wipe = SimpleNamespace(travel=None)
         character = "69d4b565-ff2f-4528-a1fc-b18cc2dcef30"
         pawn, controller, connection = "Player_FP_C Guest", "PlayerControler_FP_C Guest", "IpConnection Guest"
         binding = Assignment("guest", character, "d1", "c1", connection, controller, pawn)
@@ -179,7 +180,7 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
         proof = {"state": "restored", "slot": generation, "pawn": pawn}
         bridge = Mock(command=AsyncMock(return_value={
             **host.last_game, "native_guest_save_members": {pawn: {"state": "bound", "pawn": pawn}},
-            "native_guest_save_member_frames": {pawn: proof},
+            "native_guest_save_member_frames": {pawn: proof}, "ack": {"message": "guest_arrival_applied"},
         }))
         with patch.object(native_host_save, "guest_record", return_value={"slot": generation}) as verified:
             await host.bind_guest_save(bridge, pawn, character, {"native_guest_save": {"slot": generation}},
@@ -187,7 +188,11 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
         verified.assert_called_once_with(host.native_profile, {"slot": generation}, character)
         bridge.command.assert_awaited_once_with("native-guest-bind-exact", pawn, controller, connection,
                                                character, "123", generation, timeout=7)
-        host.control.event.assert_called_once_with("native_guest_save_restored", character_id=character, role="guest", **proof)
+        host.control.event.assert_has_calls([
+            call("native_guest_save_restored", character_id=character, role="guest", **proof),
+            call("native_guest_travel_arrival", character_id=character, pawn=pawn, map=OBSERVATORY,
+                 result="guest_arrival_applied"),
+        ])
         with self.assertRaisesRegex(RuntimeError, "custom guest profile"):
             await host.bind_guest_save(bridge, pawn, character, {"creator_profile": "custom"}, "-", binding=binding)
         self.assertEqual(bridge.command.await_count, 1)

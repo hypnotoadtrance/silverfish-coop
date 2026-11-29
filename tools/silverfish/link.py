@@ -742,6 +742,7 @@ class _HeartbeatTimingRow:
     queued_ns: int | None = None
     received_ns: int | None = None
     udp_received_ns: int | None = None
+    udp_receive_iocp_result_ns: int | None = None
     udp_handoff_first_ns: int | None = None
     udp_handoff_last_ns: int | None = None
     udp_handoff_count: int = 0
@@ -754,19 +755,124 @@ class _HeartbeatHandoff:
     last_ns: int | None = None
     count: int = 0
     buffer_max: int | None = None
+    send: _HeartbeatIocpSend | None = None
+
+
+@dataclass(slots=True)
+class _HeartbeatIocpSend:
+    submitted_ns: int | None = None
+    result_ns: int | None = None
+
+
+class _HeartbeatIocpTrace:
+    def __init__(self) -> None:
+        self.active = True
+        self.queued: dict[bytes, _HeartbeatIocpSend] = {}
+        self.registering: _HeartbeatIocpSend | None = None
+        self.received: tuple[bytes, int] | None = None
+
+    def watch_send(self, data: bytes) -> _HeartbeatIocpSend:
+        if len(self.queued) >= _HEARTBEAT_TIMING_HISTORY:
+            self.queued.pop(next(iter(self.queued)))
+        send = self.queued[data] = _HeartbeatIocpSend()
+        return send
+
+
+class _HeartbeatIocpHooks:
+    """Read result times at the pinned Proactor callback on selected UDP sockets."""
+
+    def __init__(self, proactor: Any) -> None:
+        self.proactor = proactor
+        self.traces: dict[Any, _HeartbeatIocpTrace] = {}
+        self.register, self.send, self.sendto = proactor._register, proactor.send, proactor.sendto
+        proactor._register = self._register
+        proactor.send = self._watch_sender(self.send)
+        proactor.sendto = self._watch_sender(self.sendto)
+
+    def _watch_sender(self, submit: Callable[..., Any]) -> Callable[..., Any]:
+        def send(conn: Any, buf: bytes, *args: Any, **kwargs: Any) -> Any:
+            trace = self.traces.get(conn)
+            if trace is None or (receipt := trace.queued.pop(buf, None)) is None:
+                return submit(conn, buf, *args, **kwargs)
+            receipt.submitted_ns = perf_counter_ns()
+            trace.registering = receipt
+            try:
+                return submit(conn, buf, *args, **kwargs)
+            finally:
+                trace.registering = None
+        return send
+
+    def _register(self, ov: Any, obj: Any, callback: Callable[..., Any]) -> Any:
+        trace = self.traces.get(obj)
+        if trace is None:
+            return self.register(ov, obj, callback)
+        send = trace.registering
+
+        def finished(*args: Any) -> Any:
+            observed_ns = perf_counter_ns()
+            result = callback(*args)
+            if trace.active:
+                if send is not None:
+                    send.result_ns = observed_ns
+                else:
+                    data = result[0] if isinstance(result, tuple) else result
+                    if isinstance(data, bytes):
+                        trace.received = data, observed_ns
+            return result
+
+        return self.register(ov, obj, finished)
+
+    def restore(self) -> None:
+        self.proactor._register = self.register
+        self.proactor.send = self.send
+        self.proactor.sendto = self.sendto
+
+
+_HEARTBEAT_IOCP_HOOKS: dict[Any, _HeartbeatIocpHooks] = {}
+
+
+@contextmanager
+def _measure_heartbeat_iocp(protocol: _LinkProtocol) -> Iterator[_HeartbeatIocpTrace | None]:
+    proactor = getattr(protocol._loop, "_proactor", None)
+    sock = getattr(protocol._transport, "_sock", None)
+    if proactor is None or sock is None:
+        yield None
+        return
+
+    hooks = _HEARTBEAT_IOCP_HOOKS.get(proactor)
+    if hooks is None:
+        hooks = _HEARTBEAT_IOCP_HOOKS[proactor] = _HeartbeatIocpHooks(proactor)
+    if sock in hooks.traces:
+        raise LinkError("heartbeat socket timing is already being measured")
+    trace = hooks.traces[sock] = _HeartbeatIocpTrace()
+    try:
+        yield trace
+    finally:
+        trace.active = False
+        trace.queued.clear()
+        trace.received = None
+        del hooks.traces[sock]
+        if not hooks.traces:
+            hooks.restore()
+            del _HEARTBEAT_IOCP_HOOKS[proactor]
 
 
 class _HeartbeatTimingTrace:
-    def __init__(self) -> None:
+    def __init__(self, iocp: _HeartbeatIocpTrace | None = None) -> None:
         self.rows: dict[int, _HeartbeatTimingRow] = {}
+        self.sends: dict[int, _HeartbeatIocpSend] = {}
+        self.iocp = iocp
         self.udp_received_ns: int | None = None
+        self.udp_receive_iocp_result_ns: int | None = None
         self.handoff: _HeartbeatHandoff | None = None
 
     def row(self, sequence: int) -> _HeartbeatTimingRow:
         row = self.rows.get(sequence)
         if row is None:
             if len(self.rows) >= _HEARTBEAT_TIMING_HISTORY:
-                self.rows.pop(next(iter(self.rows)))
+                oldest = next(iter(self.rows))
+                self.rows.pop(oldest)
+                self.sends.pop(oldest, None)
             row = self.rows[sequence] = _HeartbeatTimingRow(sequence)
         return row
 
@@ -774,6 +880,7 @@ class _HeartbeatTimingTrace:
         row = self.row(sequence)
         row.received_ns = at_ns
         row.udp_received_ns = self.udp_received_ns
+        row.udp_receive_iocp_result_ns = self.udp_receive_iocp_result_ns
 
     def finish_handoff(self, sequence: int, departed: bool) -> None:
         handoff, self.handoff = self.handoff, None
@@ -783,9 +890,18 @@ class _HeartbeatTimingTrace:
             row.udp_handoff_last_ns = handoff.last_ns
             row.udp_handoff_count = handoff.count
             row.udp_write_buffer_max_bytes = handoff.buffer_max
+            if handoff.count == 1 and handoff.send is not None:
+                self.sends[sequence] = handoff.send
 
     def frame(self) -> list[dict[str, int | None]]:
-        return [asdict(self.rows[sequence]) for sequence in sorted(self.rows)]
+        rows = []
+        for sequence in sorted(self.rows):
+            row = asdict(self.rows[sequence])
+            send = self.sends.get(sequence)
+            row["udp_send_iocp_submit_ns"] = None if send is None else send.submitted_ns
+            row["udp_send_iocp_result_ns"] = None if send is None else send.result_ns
+            rows.append(row)
+        return rows
 
 
 class _HeartbeatTimingTransport:
@@ -799,6 +915,8 @@ class _HeartbeatTimingTransport:
             self._transport.sendto(data, address)
             return
         at_ns = perf_counter_ns()
+        if handoff.count == 0 and self._trace.iocp is not None:
+            handoff.send = self._trace.iocp.watch_send(data)
         self._transport.sendto(data, address)
         if handoff.first_ns is None:
             handoff.first_ns = at_ns
@@ -839,6 +957,9 @@ class _LinkProtocol(QuicConnectionProtocol):
         timing = self._heartbeat_timing
         if timing is not None:
             timing.udp_received_ns = perf_counter_ns()
+            if timing.iocp is not None and (result := timing.iocp.received) is not None and result[0] is data:
+                timing.udp_receive_iocp_result_ns = result[1]
+                timing.iocp.received = None
         self._stats.quic_datagrams_received += 1
         self._stats.quic_payload_bytes_received += len(data)
         try:
@@ -846,6 +967,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         finally:
             if timing is not None:
                 timing.udp_received_ns = None
+                timing.udp_receive_iocp_result_ns = None
             if self._packet_mix_trace is not None:
                 self._packet_mix_trace.finish_receive()
 
@@ -2373,15 +2495,16 @@ def measure_heartbeat_timing(transport: ClientLink | HostLink) -> Iterator[Calla
         raise LinkError("heartbeat tracing requires one admitted gameplay seat")
     if protocol._heartbeat_timing is not None:
         raise LinkError("heartbeat timing is already being measured")
-    trace = _HeartbeatTimingTrace()
     original = protocol._transport
-    protocol._heartbeat_timing = trace
-    protocol._transport = _HeartbeatTimingTransport(original, trace)
-    try:
-        yield trace.frame
-    finally:
-        protocol._transport = original
-        protocol._heartbeat_timing = None
+    with _measure_heartbeat_iocp(protocol) as iocp:
+        trace = _HeartbeatTimingTrace(iocp)
+        protocol._heartbeat_timing = trace
+        protocol._transport = _HeartbeatTimingTransport(original, trace)
+        try:
+            yield trace.frame
+        finally:
+            protocol._transport = original
+            protocol._heartbeat_timing = None
 
 
 async def start_client(

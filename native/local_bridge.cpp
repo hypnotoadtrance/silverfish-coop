@@ -2887,6 +2887,7 @@ namespace
     std::string resident_melee_body(const melee::ResidentContact& event)
     {
         const auto& hit = event.contact;
+        if (!hit.bone || !melee::valid_contact_bone(*hit.bone)) return {};
         std::string row = event.guid + '|' + hit.identity + ';' + hit.component;
         const auto append = [&](double value) {
             std::array<char, 32> bytes{};
@@ -2899,7 +2900,10 @@ namespace
         if (!std::ranges::all_of(hit.offset, append) || !std::ranges::all_of(hit.direction, append) ||
             !append(hit.knockback)) return {};
         row.append(hit.breach ? ";1" : ";0");
-        if (!std::ranges::all_of(hit.damage, append) || row.size() > resident_melee_body_limit) return {};
+        if (!std::ranges::all_of(hit.damage, append)) return {};
+        row.push_back(';');
+        row.append(hit.bone->empty() ? "-" : *hit.bone);
+        if (row.size() > resident_melee_body_limit) return {};
         return row;
     }
 
@@ -4233,9 +4237,11 @@ namespace
                     return refuse("The saved guest health did not match");
                 health = amount;
             }
-            const auto bound = guests::bind(roster, stock,
-                {scope, value[5], value[2], value[3], value[4], generation, health, creator});
-            return bound.save ? save::TitleResult{true, true, "native guest save bound"} : refuse(bound.reason);
+            const guests::BindRequest request{scope, value[5], value[2], value[3], value[4], generation, health, creator};
+            const auto bound = guests::bind(roster, stock, request);
+            if (!bound.save) return refuse(bound.reason);
+            const auto arrival = silverfish::native_host_resume::place_ordinary_returning_guest(roster, request, bound.save);
+            return {true, true, arrival};
         }
         if (action == NativeCommand::host_guest_retain && fields.count == 4)
             return guests::retain(roster, stock, scope, value[3], value[2]);
@@ -6577,8 +6583,10 @@ namespace
 
     std::optional<melee::MeleeContact> parse_resident_melee_contact(std::string_view text)
     {
-        const auto parts = split_fixed_fields<21>(text, ';');
+        const auto parts = split_fixed_fields<22>(text, ';');
         if (!parts || ((*parts)[9] != "0" && (*parts)[9] != "1")) return {};
+        const auto bone = parts->back();
+        if (bone != "-" && (bone.empty() || !melee::valid_contact_bone(bone))) return {};
         melee::MeleeContact hit{std::string{(*parts)[0]}, std::string{(*parts)[1]}};
         std::size_t index = 2;
         const auto parse = [&](double& value) {
@@ -6591,6 +6599,7 @@ namespace
             !parse(hit.knockback)) return {};
         hit.breach = (*parts)[index++] == "1";
         if (!std::ranges::all_of(hit.damage, parse)) return {};
+        hit.bone.emplace(bone == "-" ? std::string_view{} : bone);
         return hit;
     }
 

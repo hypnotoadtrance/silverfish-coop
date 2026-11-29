@@ -2577,38 +2577,72 @@ async def wipe_travel_return(shared, identity, side, run, host=None):
     return choice["mode"] == "recovered"
 
 
+def _scripted_location(frame):
+    location = frame.get("location")
+    if isinstance(location, (list, tuple)) and len(location) == 3 and all(
+            type(value) in (int, float) and math.isfinite(value) for value in location):
+        return list(location)
+    return None
+
+
 async def scripted_stock_guest(shared, fixture, client, identity, name, role_frame):
     def matches(row):
         return (row.get("session"), row.get("character")) == (identity["session"], identity["character"])
 
     for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
-        host = await message(shared / f"b-stock-scripted-{index}.json", matches, timeout=55)
-        assert (host["kind"], host["map"], host["source"]) == (kind, destination, identity["map"]), host
-        if identity["map"] == destination:
-            assert host["visit"] == identity["visit"]
-        else:
-            assert host["visit"] != identity["visit"]
+        path = shared / f"a-stock-scripted-{index}.json"
+        source = identity["map"]
+        host = {}
+        target = None
+        phase = "host_arrival"
+        try:
+            host = await message(shared / f"b-stock-scripted-{index}.json", matches, timeout=55)
+            assert (host["kind"], host["map"], host["source"]) == (kind, destination, source), host
+            assert (host["visit"] == identity["visit"]) == (source == destination), host
+            target = _scripted_location(host)
+            assert target is not None, host
 
-        def ready():
+            def ready():
+                frame = client.last_game
+                pawn = frame.get("pawns", {}).get("local", {})
+                location = _scripted_location(pawn)
+                if (client.host_session == identity["session"] and client.zone_epoch == host["visit"]
+                        and frame.get("state") == "connected" and frame.get("map") == destination
+                        and frame.get("save_scope") == identity["scope"] and frame.get("server_connection") is True
+                        and frame.get("sequence", 0) > identity["sequence"] and location is not None
+                        and math.dist(location, target) <= 600):
+                    return frame
+                return None
+
+            phase = "guest_arrival"
+            frame = await wait_for(ready, f"the connected guest at the stock {kind} arrival", timeout=26)
+            pawn = frame["pawns"]["local"]["name"]
+            assert (pawn == identity["pawn"]) == (source == destination), (identity, pawn)
+            phase = "guest_inventory"
+            inventory = await local_inventory(fixture, name)
+            assert inventory == identity["inventory"], inventory
+            phase = "guest_role"
+            identity = {**identity, "map": destination, "visit": host["visit"], "pawn": pawn,
+                        "sequence": role_frame(frame, "guest", client.bridge, area=destination)}
+        except (Exception, asyncio.CancelledError) as error:
             frame = client.last_game
             pawn = frame.get("pawns", {}).get("local", {})
-            location = pawn.get("location", ())
-            if (client.host_session == identity["session"] and client.zone_epoch == host["visit"]
-                    and frame.get("state") == "connected" and frame.get("map") == destination
-                    and frame.get("save_scope") == identity["scope"] and frame.get("server_connection") is True
-                    and frame.get("sequence", 0) > identity["sequence"] and len(location) == 3
-                    and math.dist(location, host["location"]) <= 600):
-                return frame
-            return None
-
-        frame = await wait_for(ready, f"the connected guest at the stock {kind} arrival", timeout=26)
-        pawn = frame["pawns"]["local"]["name"]
-        assert (pawn == identity["pawn"]) == (identity["map"] == destination), (identity, pawn)
-        inventory = await local_inventory(fixture, name)
-        assert inventory == identity["inventory"], inventory
-        identity = {**identity, "map": destination, "visit": host["visit"], "pawn": pawn,
-                    "sequence": role_frame(frame, "guest", client.bridge, area=destination)}
-        runtime.write_json(shared / f"a-stock-scripted-{index}.json", {**identity, "kind": kind, "verified": True})
+            location = _scripted_location(pawn)
+            distance = math.dist(location, target) if location and target else None
+            runtime.write_json(path, {
+                "pid": identity["pid"], "session": identity["session"], "character": identity["character"],
+                "source": source, "map": destination, "visit": host.get("visit"), "kind": kind,
+                "verified": False, "phase": phase, "error": repr(error)[:1024],
+                "expected": {"scope": identity["scope"], "location": target},
+                "observed": {"session": client.host_session, "visit": client.zone_epoch,
+                             "map": frame.get("map"), "scope": frame.get("save_scope"), "state": frame.get("state"),
+                             "server_connection": frame.get("server_connection"), "sequence": frame.get("sequence"),
+                             "pawn": pawn.get("name"), "location": location,
+                             "distance_cm": distance if distance is not None and math.isfinite(distance) else None},
+            })
+            raise
+        runtime.write_json(path, {**identity, "source": source, "kind": kind, "verified": True,
+                                  "location": frame["pawns"]["local"]["location"]})
     return identity
 
 
@@ -2699,15 +2733,19 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, character
             native_resident_transport.Travel(kind, guid, source, destination, entrance).verify_arrival(host.last_game)
             _, item = await native_resident_transport.operate(host, engine.bridge, kind, "inspect", guid)
             assert (item["state"], item["quantity"]) == ("absent", 0), item
-        step = {"session": identity["session"], "character": character, "source": source, "map": destination,
+        step = {"pid": engine.pid, "session": identity["session"], "character": character,
+                "source": source, "map": destination,
                 "visit": host.zone_epoch, "kind": kind, "guid": guid, "location": arrival["location"],
                 "arrival": arrival, "from_driver": old_driver, "to_driver": host.last_game["native_roster"]["driver"],
                 "revision": current["revision"]}
         runtime.write_json(shared / f"b-stock-scripted-{index}.json", step)
         guest = await message(shared / f"a-stock-scripted-{index}.json", lambda row:
-                              (row.get("session"), row.get("visit"), row.get("character"), row.get("kind")) ==
-                              (identity["session"], host.zone_epoch, character, kind), timeout=29)
-        assert guest["verified"] and guest["map"] == destination, guest
+                              (row.get("session"), row.get("character"), row.get("kind"),
+                               row.get("source"), row.get("map")) ==
+                              (identity["session"], character, kind, source, destination)
+                              and (row.get("visit") == host.zone_epoch
+                                   or row.get("visit") is None and row.get("verified") is False), timeout=42)
+        assert guest["verified"], guest
         events.append(step)
     runtime.write_json(shared / "b-stock-scripted-travel-proof.json", {
         "pid": engine.pid, "guest_pid": guest["pid"], "session": identity["session"], "verified": True, "legs": events,

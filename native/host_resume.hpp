@@ -83,6 +83,8 @@ namespace silverfish::native_host_resume
     // The snapshot and its engine pointers are borrowed for the synchronous game-thread caller.
     std::optional<OrdinaryObservation> observe_ordinary(RC::Unreal::UWorld* world,
         const std::optional<native_title_entry::Input>& title);
+    std::string_view place_ordinary_returning_guest(const session_observation::HostRoster& roster,
+        const native_host_guest_save::BindRequest& binding, RC::Unreal::UObject* detached_save);
     native_save_scope::TitleResult return_ordinary(RC::Unreal::UWorld* world,
         const std::optional<native_title_entry::Input>& title, std::string_view id);
     native_save_scope::TitleResult finish_ordinary(const native_title_entry::Input& title, std::string_view id);

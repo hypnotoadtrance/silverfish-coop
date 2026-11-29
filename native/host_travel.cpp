@@ -618,14 +618,15 @@ std::optional<travel::Arrival> travel::warp_entrance_party(const session::HostRo
 }
 
 static std::optional<travel::Arrival> warp_qualified_party(const session::HostRoster& roster,
-    const travel::StockMarker& anchor, bool inspect_only, bool matrix, std::string_view& diagnostic)
+    const travel::StockMarker& anchor, bool inspect_only, bool matrix, std::string_view& diagnostic,
+    const session::RosterMember* returning = nullptr)
 {
     using travel::Arrival;
     diagnostic = "scripted_travel_warp_roster_unavailable";
     if (!available() || !current_stock_host(roster.world, roster.controller, roster.driver) ||
         roster.guests.size() > 3) return {};
     const auto marker_current = [&] {
-        if (matrix) return current_stock_host(roster.world, roster.controller, roster.driver).has_value();
+        if (matrix || returning) return current_stock_host(roster.world, roster.controller, roster.driver).has_value();
         auto* actor = U::Cast<U::AActor>(anchor.actor.Get());
         return live(actor) && live(anchor.anchor.Get()) && actor->GetWorld() == roster.world;
     };
@@ -646,6 +647,13 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
     auto* stop = loaded<U::UFunction>(stop_cache, STR("/Script/Engine.MovementComponent:StopMovementImmediately"));
     auto* update = loaded<U::UFunction>(update_cache, STR("/Script/Engine.Actor:ForceNetUpdate"));
     auto* client = loaded<U::UFunction>(client_cache, STR("/Script/Engine.Controller:ClientSetLocation"));
+    auto orientation = anchor.rotation;
+    if (returning)
+    {
+        const auto local = component_transform(roster.controller, control_read, rotator);
+        if (!local) return {};
+        orientation = {0., (*local)[1], 0.};
+    }
     struct ClientPoint { TransformPart location, rotation; };
     constexpr auto size = sizeof(TransformPart);
     constexpr auto client_flags = U::FUNC_Native | U::FUNC_Net | U::FUNC_NetReliable | U::FUNC_NetClient;
@@ -669,6 +677,7 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
     };
     std::vector<Traveller> members;
     members.reserve(1 + roster.guests.size());
+    std::vector<TransformPart> occupied;
     const U::FWeakObjectPtr world{roster.world}, driver{roster.driver};
     const auto member_current = [&](const Traveller& member) {
         auto* avatar = U::Cast<U::AActor>(member.pawn.Get());
@@ -701,28 +710,43 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
         return true;
     };
     diagnostic = "scripted_travel_warp_roster_unavailable";
-    if (!collect(roster.pawn, roster.controller, nullptr)) return {};
-    for (const auto& guest : roster.guests)
-        if (guest.state != session::RosterMemberState::ready || !guest.connection ||
-            !collect(guest.pawn, guest.controller, guest.connection)) return {};
     const auto distance_squared = [](const TransformPart& left, const TransformPart& right) {
         const auto x = left[0] - right[0], y = left[1] - right[1], z = left[2] - right[2];
         return x * x + y * y + z * z;
     };
-    if (std::ranges::any_of(members, [&](const auto& member) {
-            return distance_squared(member.start, members.front().start) > 1500. * 1500.;
-        }))
+    if (returning)
     {
-        diagnostic = "scripted_travel_warp_regroup_required";
-        return {};
+        if (!collect(returning->pawn, returning->controller, returning->connection)) return {};
+        if (distance_squared(members.front().start, anchor.position) <= 300. * 300.)
+            return Arrival{anchor.name, std::string{anchor.placement}, members.front().start};
+        const auto add_occupied = [&](U::AActor* pawn) {
+            if (auto position = component_transform(pawn, location, vector)) occupied.push_back(*position);
+        };
+        add_occupied(roster.pawn);
+        for (const auto& guest : roster.guests)
+            if (&guest != returning && guest.state == session::RosterMemberState::ready) add_occupied(guest.pawn);
+    }
+    else
+    {
+        if (!collect(roster.pawn, roster.controller, nullptr)) return {};
+        for (const auto& guest : roster.guests)
+            if (guest.state != session::RosterMemberState::ready || !guest.connection ||
+                !collect(guest.pawn, guest.controller, guest.connection)) return {};
+        if (std::ranges::any_of(members, [&](const auto& member) {
+                return distance_squared(member.start, members.front().start) > 1500. * 1500.;
+            }))
+        {
+            diagnostic = "scripted_travel_warp_regroup_required";
+            return {};
+        }
     }
     if (inspect_only) return Arrival{anchor.name, std::string{anchor.placement}, anchor.position};
 
     constexpr std::array offsets{std::array{0., 0.}, std::array{140., 0.}, std::array{-140., 0.},
         std::array{0., 140.}, std::array{0., -140.}, std::array{140., 140.}, std::array{-140., -140.}};
     constexpr std::array heights{0., 50., 100.};
-    const auto rise = std::span{heights}.first(anchor.placement == "alternate" ? heights.size() : 1);
-    const double facing = anchor.rotation[1] * std::numbers::pi / 180.;
+    const auto rise = std::span{heights}.first(returning || anchor.placement == "alternate" ? heights.size() : 1);
+    const double facing = orientation[1] * std::numbers::pi / 180.;
     const auto mover = [&](Traveller& member, const TransformPart& point, const TransformPart& facing) {
         auto* pawn = U::Cast<U::AActor>(member.pawn.Get());
         auto* controller = member.controller.Get();
@@ -765,14 +789,16 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
             point[0] += std::cos(facing) * offset[0] - std::sin(facing) * offset[1];
             point[1] += std::sin(facing) * offset[0] + std::cos(facing) * offset[1];
             const auto separated = [&](const TransformPart& candidate) {
-                return std::ranges::none_of(std::span{members}.first(index), [&](const auto& prior) {
+                return std::ranges::none_of(occupied, [&](const auto& prior) {
+                    return distance_squared(prior, candidate) < 90. * 90.;
+                }) && std::ranges::none_of(std::span{members}.first(index), [&](const auto& prior) {
                     return distance_squared(prior.placed, candidate) < 90. * 90.;
                 });
             };
             for (double height : rise)
             {
                 point[2] = anchor.position[2] + height;
-                if (!separated(point) || !mover(member, point, anchor.rotation)) continue;
+                if (!separated(point) || !mover(member, point, orientation)) continue;
                 const auto at = component_transform(member.pawn.Get(), location, vector);
                 if (!at || !member_current(member)) return rollback(index + 1);
                 if (distance_squared(*at, point) > 55. * 55. || !separated(*at)) continue;
@@ -781,7 +807,7 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
                     const auto look = component_transform(member.controller.Get(), control_read, rotator);
                     for (std::size_t axis = 0; axis < 3; ++axis)
                         if (!look || std::abs((*at)[axis] - point[axis]) > (axis == 2 ? 25. : 2.) ||
-                            std::abs(std::remainder((*look)[axis] - anchor.rotation[axis], 360.)) > .05)
+                            std::abs(std::remainder((*look)[axis] - orientation[axis], 360.)) > .05)
                             return rollback(index + 1);
                 }
                 member.placed = *at;
@@ -806,14 +832,15 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
 
     // Publish the owning client's stock controller move only after all server
     // bodies have reached a verified destination in the unchanged world.
-    for (const auto& member : members | std::views::drop(1))
+    for (const auto& member : members)
     {
+        if (!member.remote) continue;
         if (!member_current(member))
         {
             diagnostic = "mutation_unverified_scripted_travel_warp";
             return {};
         }
-        ClientPoint message{member.placed, anchor.rotation};
+        ClientPoint message{member.placed, orientation};
         member.controller.Get()->ProcessEvent(client, &message);
     }
     diagnostic = {};
@@ -824,6 +851,19 @@ std::optional<travel::Arrival> travel::warp_stock_party(const session::HostRoste
     bool inspect_only, std::string_view& diagnostic)
 {
     return warp_qualified_party(roster, anchor, inspect_only, false, diagnostic);
+}
+
+bool travel::place_returning_guest(const session::HostRoster& roster, const Arrival& arrival,
+    std::string_view pawn, std::string_view& diagnostic)
+{
+    const auto guest = std::ranges::find(roster.guests, pawn, &session::RosterMember::pawn_name);
+    if (guest == roster.guests.end() || guest->state != session::RosterMemberState::ready || !guest->connection)
+    {
+        diagnostic = "guest_arrival_pawn_unavailable";
+        return false;
+    }
+    const StockMarker anchor{{}, {}, arrival.position, {}, arrival.actor, arrival.placement};
+    return warp_qualified_party(roster, anchor, false, false, diagnostic, &*guest).has_value();
 }
 
 std::optional<travel::Arrival> travel::warp_matrix_party(const session::HostRoster& roster,

@@ -5,6 +5,7 @@
 #include "guest_join.hpp"
 #include "guest_regen.hpp"
 #include "session_observation.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -313,6 +314,7 @@ namespace
     {
         U::UScriptStruct* type = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
         U::FWeakObjectProperty* component = field<U::FWeakObjectProperty>(type, STR("Component"));
+        U::FNameProperty* bone = field<U::FNameProperty>(type, STR("BoneName"));
         U::FStructProperty* impact = field<U::FStructProperty>(type, STR("ImpactPoint"));
         U::FBoolProperty* blocking = field<U::FBoolProperty>(type, STR("bBlockingHit"));
         U::FBoolProperty* penetrating = field<U::FBoolProperty>(type, STR("bStartPenetrating"));
@@ -322,7 +324,7 @@ namespace
 
         bool bound() const
         {
-            return type && component && vector_field(impact, impact_vector_path) &&
+            return type && component && bone && vector_field(impact, impact_vector_path) &&
                 blocking && penetrating && time && distance && depth;
         }
 
@@ -348,6 +350,7 @@ namespace
     {
         Vector origin{}, direction{}, impact{};
         U::UObject* first{};
+        U::FName bone{};
     };
 
     std::optional<int> player_contact_id(U::UObject* pawn);
@@ -390,7 +393,7 @@ namespace
             auto point = read_vector(hit.impact, row, impact_vector_path);
             if (hit.penetrating->GetPropertyValueInContainer(row))
                 point = origin;
-            if (point) return TraceProof{origin, direction, *point, component};
+            if (point) return TraceProof{origin, direction, *point, component, hit.bone->GetPropertyValueInContainer(row)};
         }
         return {};
     }
@@ -510,7 +513,8 @@ namespace
                     (placed_physics_prop(target, world) && object(target, STR("PropMesh")) == component)))
                 {
                     const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
-                    if (impact) return accept_local(TraceProof{*origin, *direction, *impact, component});
+                    if (impact) return accept_local(TraceProof{*origin, *direction, *impact, component,
+                        hit.bone->GetPropertyValueInContainer(row)});
                 }
                 continue;
             }
@@ -1467,7 +1471,7 @@ namespace
     };
 
     std::optional<GuestMeleeContact> guest_stock_damage(U::UObject* pawn, U::UObject* weapon,
-        U::FFrame& frame, const TraceProof& trace, std::string identity)
+        U::FFrame& frame, const TraceProof& trace, std::string identity, bool resident)
     {
         auto* receiver = trace.first->GetOuterPrivate();
         const auto center = enemy_origin(receiver);
@@ -1504,6 +1508,11 @@ namespace
         GuestMeleeContact report;
         report.identity = std::move(identity);
         report.component = RC::to_utf8_string(trace.first->GetFName().ToString());
+        if (resident)
+        {
+            report.bone = trace.bone.IsNone() ? std::string{} : RC::to_utf8_string(trace.bone.ToString());
+            if (!melee::valid_contact_bone(*report.bone)) return {};
+        }
         report.direction = trace.direction;
         for (std::size_t i = 0; i < report.offset.size(); ++i) report.offset[i] = trace.impact[i] - (*center)[i];
         report.knockback = knockback->GetPropertyValueInContainer(row);
@@ -1559,7 +1568,7 @@ namespace
             if (identity.empty()) identity = silverfish::native_guest_item::shared_contact_identity(receiver);
             if (identity.empty()) status = "contact_identity_unavailable";
             if (local && !identity.empty())
-                contact = guest_stock_damage(pawn, weapon, frame, *selected, identity);
+                contact = guest_stock_damage(pawn, weapon, frame, *selected, identity, resident);
             // The reflected component is only valid in this call.
             selected->first = nullptr;
         }
@@ -2214,7 +2223,7 @@ namespace
     }
 
     std::string_view make_reported_melee_hit(U::UObject* target, U::UObject* component, const Vector& point,
-        const Vector& heading, U::FStructProperty* result, void* destination)
+        const Vector& heading, U::FName bone, U::FStructProperty* result, void* destination)
     {
         auto* statics = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* call = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:MakeHitResult"));
@@ -2248,12 +2257,28 @@ namespace
         for (auto* property : points) std::memcpy(property->ContainerPtrToValuePtr<void>(data), point.data(), sizeof(Vector));
         for (auto* property : normals) std::memcpy(property->ContainerPtrToValuePtr<void>(data), normal.data(), sizeof(Vector));
         statics->ProcessEvent(call, data);
-        const auto* hit = returned->ContainerPtrToValuePtr<void>(data);
+        auto* hit = returned->ContainerPtrToValuePtr<void>(data);
         if (!fields.blocking->GetPropertyValueInContainer(hit) ||
             fields.component->GetPropertyValueInContainer(hit).Get() != component)
             return "reported_contact_hit_result_unverified";
+        fields.bone->SetPropertyValueInContainer(hit, bone);
         result->CopyCompleteValue(destination, hit);
         return {};
+    }
+
+    std::optional<U::FName> reported_skeleton_bone(U::UObject* component, const std::string& bone)
+    {
+        if (bone.empty()) return U::FName{};
+        const auto name = RC::to_generic_string(bone);
+        const U::FName resolved{name.c_str(), U::FNAME_Find};
+        if (resolved.IsNone()) return {};
+        silverfish::weather_reflection::Call index{component, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"),
+            2, sizeof(U::FName) + sizeof(int)};
+        auto* result = index.param<U::FIntProperty>(STR("ReturnValue"), sizeof(U::FName), sizeof(int), true);
+        if (!result || !index.param<U::FNameProperty>(STR("BoneName"), 0, sizeof(U::FName))) return {};
+        index.copy_at(0, resolved);
+        index.invoke(component);
+        return result->GetPropertyValueInContainer(index.data.data()) >= 0 ? std::optional{resolved} : std::nullopt;
     }
 
     std::string_view copy_reported_melee_hit(U::UObject* target, const GuestMeleeContact& report,
@@ -2279,9 +2304,16 @@ namespace
         const Vector contact{(*center)[0] + report.offset[0], (*center)[1] + report.offset[1],
             (*center)[2] + report.offset[2]};
         if (replay_point)
-            return make_reported_melee_hit(target, component, contact, report.direction, result, destination);
+            return make_reported_melee_hit(target, component, contact, report.direction, {}, result, destination);
+        if (report.bone)
+        {
+            const auto bone = reported_skeleton_bone(component, *report.bone);
+            if (!bone) return "reported_contact_skeleton_bone_unavailable";
+            return make_reported_melee_hit(target, component, contact, report.direction, *bone, result, destination);
+        }
 
-        // NPC damage resolves armor and bone from the reported component.
+        // Older Lua reports supply only the component, so retain their local
+        // bone lookup while that release path is still supported.
         auto* trace = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:K2_LineTraceComponent"));
         auto* start = parameter<U::FStructProperty>(trace, STR("TraceStart"));
         auto* end = parameter<U::FStructProperty>(trace, STR("TraceEnd"));
@@ -2411,6 +2443,7 @@ namespace
             !bounded_axis(report.knockback, 100000.0)) return "reported_contact_force";
         if (report.identity.size() > 256 || report.component.empty() || report.component.size() > 127)
             return "reported_contact_identity";
+        if (report.bone && !melee::valid_contact_bone(*report.bone)) return "reported_contact_skeleton_bone_invalid";
         if (std::ranges::any_of(report.damage, [](double value) { return !bounded_axis(value, 100000.0); }))
             return "reported_contact_damage";
         return {};
@@ -2571,6 +2604,13 @@ bool silverfish::native_guest_melee::restore_stock_camera_pose(RC::Unreal::UObje
                                                               const StockCameraPose& previous)
 {
     return live(camera) && set_camera_pose(camera, previous.rotation, false, previous.location);
+}
+
+bool melee::valid_contact_bone(std::string_view bone)
+{
+    return bone.size() <= 127 && bone != "-" && std::ranges::all_of(bone, [](char ch) {
+        return ch >= ' ' && ch <= '~' && ch != ';' && ch != '|' && ch != '@';
+    });
 }
 
 bool silverfish::native_guest_melee::ordinary_world(RC::Unreal::UWorld* world)
