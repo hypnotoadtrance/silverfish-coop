@@ -1781,10 +1781,13 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         await run_optional(shared, identity, "a", prove_guest_party(shared, fixture, client, identity),
                            name="party", area=OBSERVATORY)
         if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") == "1":
-            from ._native_stock_party_proof_fixture import prove_guest_wipe
+            from ._native_stock_party_proof_fixture import party_wipe_blocked, prove_guest_wipe
 
-            await run_optional(shared, identity, "a", prove_guest_wipe(shared, fixture, client, identity),
-                               name="wipe", area=OBSERVATORY, timeout=85)
+            if blocked := await party_wipe_blocked(shared, identity):
+                runtime.write_json(shared / "a-stock-wipe-outcome.json", {**identity, **blocked})
+            else:
+                await run_optional(shared, identity, "a", prove_guest_wipe(shared, fixture, client, identity),
+                                   name="wipe", area=OBSERVATORY, timeout=85)
     return identity
 
 
@@ -1834,7 +1837,9 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
                                                if event.get("event", "").startswith("native_melee_contact_")), None),
                                  "the guest's stock melee contact relay", timeout=10)
         assert contact["event"] == "native_melee_contact_relayed", contact
-        applied = await message(shared / "b-stock-melee-applied.json", match, timeout=8)
+        runtime.write_json(shared / "a-stock-melee-contact.json",
+                           {**identity, "operation_id": contact["operation_id"], "sequence": contact["sequence"]})
+        applied = await message(shared / "b-stock-melee-applied.json", match, timeout=22)
         proof = applied["contact"]
         assert (proof["sequence"], proof["operation_id"]) == (contact["sequence"], contact["operation_id"]), contact
         requested = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
@@ -1863,16 +1868,14 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         assert row[:2] == [guid, target] and float(row[2]) == before and row[6] in ("0", "1"), row
         return float(row[3]), float(row[4]), float(row[5]), row[6] == "1"
 
-    def outcome():
+    def outcome(operation):
         visit, receipts = host.resident_combat.melee_completed.get(character, (None, {}))
         if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                 identity["session"], identity["visit"], OBSERVATORY, pawn):
             return None
-        for _, result in receipts.values():
-            proof = result.get(native_resident_combat.MeleeContactInput.result_key)
-            if proof and proof["contact"].startswith(f"{guid}|{target};"):
-                return proof
-        return None
+        _, result = receipts.get(operation["sequence"], (None, {}))
+        proof = result.get(native_resident_combat.MeleeContactInput.result_key)
+        return proof if proof and proof["operation_id"] == operation["operation_id"] else None
 
     failure = None
     try:
@@ -1883,13 +1886,21 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
             while not (await readback())[3]:
                 await asyncio.sleep(.12)
         runtime.write_json(shared / "b-stock-melee-held.json", {**identity, "guid": guid})
-        contact = await wait_for(outcome, "the host's exact toolbox melee receipt", timeout=15)
-        async with asyncio.timeout(5):
-            while True:
-                after, displacement, speed, _held = await readback()
-                if 0 <= after < before and (displacement > .1 or speed > .1):
-                    break
-                await asyncio.sleep(.10)
+        operation = await message(shared / "a-stock-melee-contact.json", match, timeout=12)
+        contact = await wait_for(lambda: outcome(operation), "the host's melee receipt for the guest's action", timeout=10)
+        runtime.write_json(shared / "b-stock-melee-receipt.json", {**identity, "contact": contact})
+        assert contact["contact"].startswith(f"{guid}|{target};"), contact
+        latest = None
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    latest = await readback()
+                    after, displacement, speed, _held = latest
+                    if 0 <= after < before and (displacement > .1 or speed > .1):
+                        break
+                    await asyncio.sleep(.10)
+        except TimeoutError as error:
+            raise AssertionError(f"Stock toolbox damage and motion were not verified: {latest!r}") from error
         runtime.write_json(shared / "b-stock-melee-applied.json", {**identity, "contact": contact})
         replay = await message(shared / "a-stock-melee-replayed.json", match, timeout=8)
         assert replay["contact"] == contact and (await readback())[0] == after
@@ -2096,8 +2107,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_party(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                            name="party", area=OBSERVATORY)
         if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") == "1":
-            from ._native_stock_party_proof_fixture import prove_host_wipe
+            from ._native_stock_party_proof_fixture import party_wipe_blocked, prove_host_wipe
 
-            await run_optional(shared, guest, "b", prove_host_wipe(shared, fixture, engine, host, guest, character, pawn, checkpoint),
-                               name="wipe", area=OBSERVATORY, timeout=85)
+            if blocked := await party_wipe_blocked(shared, guest):
+                runtime.write_json(shared / "b-stock-wipe-outcome.json", {**guest, **blocked})
+            else:
+                await run_optional(
+                    shared, guest, "b", prove_host_wipe(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                    name="wipe", area=OBSERVATORY, timeout=85,
+                )
     return pawn

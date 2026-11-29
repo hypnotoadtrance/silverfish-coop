@@ -25,6 +25,30 @@ async def _read(shared, name, identity, timeout=14):
     return await message(shared / f"{name}.json", lambda row: _matches(identity, row), timeout=timeout)
 
 
+async def party_wipe_blocked(shared, identity):
+    guest, host = await asyncio.gather(*(_read(shared, f"{seat}-stock-party-outcome", identity) for seat in ("a", "b")))
+    if guest["verified"] and host["verified"]:
+        return None
+
+    def standing(seat):
+        try:
+            witness = runtime.read_json(shared / f"{seat}-stock-party-standing.json", limit=16_384)
+        except (OSError, ValueError):
+            return False
+        posture = witness.get("posture", {})
+        return (_matches(identity, witness) and posture.get("dead") is False and posture.get("jump", 0) > 0
+                and posture.get("health", 0) > 1 and posture.get("downed_gate") is False)
+
+    resumed = {"guest": standing("a"), "host_mirror": standing("b")}
+    if all(resumed.values()):
+        return None
+    return {"verified": False, "blocked_by": "party", "reason": "The preceding teammate revive did not verify standing on both seats",
+            "standing": resumed, "party_outcomes": {
+                seat: {key: outcome[key] for key in ("verified", "error", "stopped_after_peer_failure") if key in outcome}
+                for seat, outcome in (("guest", guest), ("host", host))
+            }}
+
+
 async def _action(fixture, action, pawn):
     async with asyncio.timeout(8):
         while (answer := await fixture.action(action, pawn)) == b"zone_fixture_pause_lease_unavailable":
@@ -34,11 +58,11 @@ async def _action(fixture, action, pawn):
 
 async def _posture(fixture, pawn):
     row = await _action(fixture, 102, pawn)
-    assert len(row) == 7 and row[0] == "stock-party-posture", row
-    _, name, health, dead, crouched, blocked, jump = row
-    assert all(bit in {"0", "1"} for bit in (dead, crouched, blocked)) and math.isfinite(float(health)), row
+    assert len(row) == 8 and row[0] == "stock-party-posture", row
+    _, name, health, dead, crouched, blocked, jump, gate = row
+    assert all(bit in {"0", "1"} for bit in (dead, crouched, blocked, gate)) and math.isfinite(float(health)), row
     return dict(name=name, health=float(health), dead=dead == "1", crouched=crouched == "1",
-                blocked=blocked == "1", jump=int(jump))
+                blocked=blocked == "1", jump=int(jump), downed_gate=gate == "1")
 
 
 async def _await_posture(fixture, pawn, condition):
@@ -54,29 +78,52 @@ async def _await_posture(fixture, pawn, condition):
         raise AssertionError(f"Stock party posture did not settle: {last!r}") from error
 
 
-def _down(row, baseline):
+def _down(row, baseline, *, mirror=False):
     return (row["name"] == baseline["name"] and not row["dead"] and row["crouched"]
-            and row["blocked"] and row["jump"] == 0 and row["health"] <= 1.001)
+            and row["downed_gate"] and (not mirror or row["blocked"]) and row["jump"] == 0 and row["health"] <= 1.001)
 
 
-def _standing(row, baseline, health):
+def _standing(row, baseline, health, *, mirror=False):
     return (row["name"] == baseline["name"] and not row["dead"] and row["jump"] == baseline["jump"]
-            and row["blocked"] == baseline["blocked"] and health - .01 <= row["health"] <= health + 3)
+            and not row["downed_gate"] and (not mirror or row["blocked"] == baseline["blocked"])
+            and health - .01 <= row["health"] <= health + 3)
 
 
 async def prove_guest_party(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     baseline = await _posture(fixture, "local")
     assert not baseline["dead"] and baseline["health"] > 0 and baseline["jump"] > 0, baseline
+    try:
+        fired = runtime.read_json(shared / "b-stock-shot-proof.json", limit=16_384)
+    except (OSError, ValueError):
+        fired = {}
+    prior_guid = fired.get("guid") if _matches(identity, fired) and fired.get("verified") else None
+    requested = f"loaded|{prior_guid}" if prior_guid else "loaded"
+    async with asyncio.timeout(10):
+        while (loaded := await _action(fixture, 109, requested)) == ["stock_party_primary_waiting_sidearm"]:
+            await asyncio.sleep(.1)
+    assert len(loaded) == 4 and loaded[0] == "stock-party-primary-loaded", loaded
+    _, guid, rounds, actor = loaded
+    assert int(rounds) > 0, rounds
     _write(shared, "a-stock-party-initial", identity, posture=baseline)
     await _read(shared, "b-stock-party-downed", identity)
     downed = await _await_posture(fixture, "local", lambda row: _down(row, baseline))
-    _write(shared, "a-stock-party-downed", identity, posture=downed)
+    blocked = await _wipe_action(fixture, 109, guid, "stock-party-primary-blocked", 5)
+    assert blocked == [guid, rounds, rounds, actor], blocked
+    _write(shared, "a-stock-party-downed", identity, posture=downed, fire={"guid": guid, "rounds": int(rounds), "blocked": True})
     revive = await _read(shared, "b-stock-party-standing", identity)
     standing = await _await_posture(fixture, "local", lambda row: _standing(row, baseline, revive["health"]))
+    _write(shared, "a-stock-party-standing", identity, posture=standing)
+    if prior_guid == guid:
+        control = "earlier stock shot"
+    else:
+        fired = await _wipe_action(fixture, 109, f"control|{guid}", "stock-party-primary-control", 5)
+        assert fired == [guid, rounds, str(int(rounds) - 1), actor], fired
+        control = "stock shot after revival"
     assert fingerprint(client.bridge.process.profile) == before
     _write(shared, "a-stock-party-proof", identity, verified=True, before=baseline, downed=downed,
-           standing=standing, guest_files_unchanged=True)
+           standing=standing, fire={"guid": guid, "rounds_while_downed": int(rounds), "control": control},
+           guest_files_unchanged=True)
 
 
 async def prove_host_party(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -99,7 +146,7 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     fired = await _action(fixture, 101, pawn)
     assert len(fired) == 5 and fired[:2] == ["stock-party-fatal-fired", pawn] and fired[4] == "0", fired
     await wait_for(lambda: receipts("downed"), "exact native fatal-hit receipt")
-    downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline))
+    downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True))
     _write(shared, "b-stock-party-downed", identity, posture=downed)
     await _read(shared, "a-stock-party-downed", identity)
     interacted = await _action(fixture, 103, pawn)
@@ -107,7 +154,7 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     acknowledgments = await wait_for(lambda: receipts("revive"), "the stock teammate Interact revive", timeout=10)
     health = max(1., float(maximum) * .10)
     assert len(acknowledgments) == 1 and math.isclose(acknowledgments[0]["health"], health), acknowledgments
-    standing = await _await_posture(fixture, pawn, lambda row: _standing(row, baseline, health))
+    standing = await _await_posture(fixture, pawn, lambda row: _standing(row, baseline, health, mirror=True))
     _write(shared, "b-stock-party-standing", identity, posture=standing, health=health)
     guest = await _read(shared, "a-stock-party-proof", identity)
     assert guest["verified"] is True and guest["guest_files_unchanged"] is True
@@ -145,16 +192,17 @@ async def _wipe_screen(fixture, *, selected="-", enabled=True):
 
 
 async def _wipe_state(fixture, pawn):
-    fields = await _wipe_action(fixture, 108, pawn, "stock-party-wipe-state", 18)
-    name, hp, regen, maximum, x, y, z, dead, crouched, blocked, jump, aim, held, grip, equipped, selected, items = fields
+    fields = await _wipe_action(fixture, 108, pawn, "stock-party-wipe-state", 19)
+    name, hp, regen, maximum, x, y, z, dead, crouched, blocked, jump, aim, held, grip, equipped, selected, items, gate = fields
     numbers = list(map(float, (hp, regen, maximum, x, y, z)))
     assert all(map(math.isfinite, numbers)) and numbers[2] > 0, fields
-    bits = (dead, crouched, blocked, aim, held, grip)
+    bits = (dead, crouched, blocked, aim, held, grip, gate)
     assert all(bit in {"0", "1"} for bit in bits), fields
     return {"name": name, "health": numbers[0], "regen": numbers[1], "maximum": numbers[2],
             "position": numbers[3:], "dead": dead == "1", "crouched": crouched == "1", "blocked": blocked == "1",
             "jump": int(jump), "aiming": aim == "1", "held_prop": held == "1", "grip": grip == "1",
-            "equipped": equipped, "selected": selected, "inventory": items.split(",") if items != "-" else []}
+            "equipped": equipped, "selected": selected, "downed_gate": gate == "1",
+            "inventory": items.split(",") if items != "-" else []}
 
 
 def _wipe_guid_set(state):
@@ -165,7 +213,7 @@ def _wipe_recovered(state, before, staging, keep):
     assert state["name"] == before["name"] and not state["dead"] and state["maximum"] == before["maximum"], state
     assert state["health"] == state["regen"] == state["maximum"], state
     assert math.dist(state["position"], staging["position"]) <= 260, (state, staging)
-    assert state["jump"] == before["jump"] > 0 and state["blocked"] == before["blocked"], (state, before)
+    assert state["jump"] == before["jump"] > 0 and not state["downed_gate"], (state, before)
     assert state["crouched"] == before["crouched"], (state, before)
     assert not state["aiming"] and not state["held_prop"] and not state["grip"], state
     if staging["mode"] == "preserve":
@@ -261,7 +309,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
 
         hit = await _wipe_action(fixture, 101, pawn, "stock-party-fatal-fired", 5)
         assert hit[0] == pawn and hit[-1] == "0", hit
-        await _await_posture(fixture, pawn, lambda row: _down(row, guest_before))
+        await _await_posture(fixture, pawn, lambda row: _down(row, guest_before, mirror=True))
         assert not host.party["players"]["host"]["downed"] and host.party["wipe"] is None
         assert await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2) == [host_before["name"]]
         initial = await _wipe_screen(fixture)

@@ -105,10 +105,11 @@ namespace
         return true;
     }
 
-    bool stock_party_interact(U::AActor* pawn)
+    bool stock_party_input_pair(U::AActor* pawn, const U::TCHAR* action_path, const U::TCHAR* start_path,
+                                const U::TCHAR* finish_path)
     {
         constexpr auto input_type = STR("/Script/EnhancedInput.InputActionValue");
-        auto* input = find<U::UObject>(STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact"));
+        auto* input = find<U::UObject>(action_path);
         auto* input_class = find<U::UClass>(STR("/Script/EnhancedInput.InputAction"));
         auto* library = find<U::UObject>(STR("/Script/EnhancedInput.Default__EnhancedInputLibrary"));
         party_calls::Call make{library, STR("/Script/EnhancedInput.EnhancedInputLibrary:MakeInputActionValueOfType"),
@@ -134,8 +135,8 @@ namespace
                 !stock_party_input<U::FFloatProperty>(function, STR("TriggeredTime"), 0x24, 4)) return {};
             return Event{function, data, source};
         };
-        auto started = bind(STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_19"));
-        auto completed = bind(STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21"));
+        auto started = bind(start_path);
+        auto completed = bind(finish_path);
         if (!started || !completed) return false;
         const U::FWeakObjectPtr lifetime{pawn};
         for (const auto& event : {*started, *completed})
@@ -153,6 +154,113 @@ namespace
             if (lifetime.Get() != pawn) return false;
         }
         return true;
+    }
+
+    bool stock_party_interact(U::AActor* pawn)
+    {
+        return stock_party_input_pair(pawn, STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact"),
+            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_19"),
+            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21"));
+    }
+
+    constexpr auto stock_party_primary = STR("/Game/Classes/Player/Player_Inputs/IA_Use_Primary.IA_Use_Primary");
+    constexpr auto stock_party_primary_start =
+        STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Use_Primary_K2Node_EnhancedInputActionEvent_36");
+    constexpr auto stock_party_primary_finish =
+        STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Use_Primary_K2Node_EnhancedInputActionEvent_37");
+
+    struct StockPartyMagazine
+    {
+        U::FWeakObjectPtr weapon;
+        MerchantGuid guid{};
+        int rounds{};
+    };
+
+    std::optional<StockPartyMagazine> stock_party_magazine(U::AActor* pawn, U::UObject* save)
+    {
+        MerchantItems items;
+        auto* weapon = object_field(pawn, STR("EquipedItem"));
+        auto* base = find<U::UClass>(STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C"));
+        auto* ammo = field<U::FIntProperty>(weapon, STR("Ammo"));
+        auto* slot = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+        auto* array = items.array(save, STR("PlayerEquipment"));
+        if (!items.valid() || !live(weapon) || !base || !weapon->IsA(base) || weapon->GetWorld() != pawn->GetWorld() ||
+            object_field(weapon, STR("User")) != pawn || !ammo || !slot || !array) return {};
+        U::FScriptArrayHelper slots(array, array->ContainerPtrToValuePtr<void>(save));
+        const auto selected = slot->GetPropertyValueInContainer(save);
+        if (selected < 0 || selected >= slots.Num() || slots.Num() > 64) return {};
+        const auto* row = slots.GetRawPtr(selected);
+        const auto guid = items.identity(row);
+        const auto rounds = ammo->GetPropertyValueInContainer(weapon);
+        if (guid == MerchantGuid{} || items.type(row) != weapon->GetClassPrivate() ||
+            rounds < 0 || items.rounds->GetPropertyValueInContainer(row) != rounds) return {};
+        return StockPartyMagazine{weapon, guid, rounds};
+    }
+
+    std::string stock_party_primary_proof(U::UWorld* world, U::AActor* pawn, U::UObject* save,
+                                          std::string_view argument)
+    {
+        const auto magazine = stock_party_magazine(pawn, save);
+        const bool downed = party_fixture::downed(world, pawn);
+        if (argument == "loaded" || argument.starts_with("loaded|"))
+        {
+            const auto wanted = argument == "loaded" ? std::string_view{} : argument.substr(7);
+            const auto expected = wanted.empty() ? std::optional<MerchantGuid>{} : stock_merchant_identity(wanted);
+            if (downed || (!wanted.empty() && !expected)) return "stock_party_primary_scope_unavailable";
+            if (magazine && magazine->rounds > 0 && (!expected || magazine->guid == *expected))
+                return std::format("stock-party-primary-loaded\t{}\t{}\t{}", stock_merchant_identity(magazine->guid),
+                    magazine->rounds, RC::to_utf8_string(magazine->weapon.Get()->GetFullName()));
+
+            MerchantItems items;
+            auto* array = items.array(save, STR("PlayerEquipment"));
+            auto* selected = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+            auto* controller = object_field(pawn, STR("Controller"));
+            if (!items.valid() || !array || !selected || ObjectArray(controller, STR("MenuStack")).size() != 0)
+                return "stock_party_primary_loaded_gun_unavailable";
+            constexpr int sidearm = 1;
+            U::FScriptArrayHelper slots(array, array->ContainerPtrToValuePtr<void>(save));
+            if (slots.Num() <= sidearm || slots.Num() > 64) return "stock_party_primary_loaded_gun_unavailable";
+            const auto* row = slots.GetRawPtr(sidearm);
+            auto* type = U::Cast<U::UClass>(items.type(row));
+            auto* base = find<U::UClass>(STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C"));
+            const auto id = items.identity(row);
+            if (!live(type) || !base || !type->IsChildOf(base) || id == MerchantGuid{} || (expected && id != *expected) ||
+                items.rounds->GetPropertyValueInContainer(row) < 1) return "stock_party_primary_loaded_gun_unavailable";
+            if (selected->GetPropertyValueInContainer(save) != sidearm && !stock_melee_select(pawn, sidearm))
+                return "stock_party_primary_sidearm_select_unavailable";
+            return "stock_party_primary_waiting_sidearm";
+        }
+        if (!magazine || magazine->rounds < 1) return "stock_party_primary_loaded_gun_unavailable";
+        const auto guid = stock_merchant_identity(magazine->guid);
+        const bool control = argument.starts_with("control|");
+        if (control) argument.remove_prefix(std::string_view{"control|"}.size());
+        auto* started = find<U::UFunction>(stock_party_primary_start);
+        if (!started || argument != guid || downed == control) return "stock_party_primary_scope_unavailable";
+
+        namespace hook = U::Hook;
+        unsigned seen{}, prevented{};
+        const auto observer = hook::RegisterProcessEventPostCallback(
+            [&](hook::TCallbackIterationData<void>& call, U::UObject* receiver, U::UFunction* function, void*) {
+                if (!U::IsInGameThreadRaw() || receiver != pawn || function != started) return;
+                ++seen;
+                if (call.OriginalFunctionCallPrevented()) ++prevented;
+            }, {false, false, STR("SilverfishCoopNative"), STR("Prove downed stock input cancellation")});
+        if (observer == hook::ERROR_ID) return "stock_party_primary_observer_unavailable";
+        struct RemoveObserver
+        {
+            hook::GlobalCallbackId observer;
+            ~RemoveObserver() { hook::UnregisterCallback(observer); }
+        } cleanup{observer};
+        if (!stock_party_input_pair(pawn, stock_party_primary, stock_party_primary_start, stock_party_primary_finish))
+            return "stock_party_primary_dispatch_unavailable";
+        const auto actual = stock_party_magazine(pawn, save);
+        if (seen != 1 || prevented != (downed ? 1u : 0u) || !actual || actual->weapon.Get() != magazine->weapon.Get() ||
+            actual->guid != magazine->guid || actual->rounds != magazine->rounds - (control ? 1 : 0) ||
+            party_fixture::downed(world, pawn) != downed)
+            return std::format("stock_party_primary_result_unverified\t{}\t{}\t{}\t{}", seen, prevented,
+                               magazine->rounds, actual ? actual->rounds : -1);
+        return std::format("{}\t{}\t{}\t{}\t{}", downed ? "stock-party-primary-blocked" : "stock-party-primary-control",
+                           guid, magazine->rounds, actual->rounds, RC::to_utf8_string(actual->weapon.Get()->GetFullName()));
     }
 
     constexpr auto stock_party_wipe_screen = STR("/Game/Classes/GUI/GameOver_RespawnPenalties_Widget.GameOver_RespawnPenalties_Widget_C");
@@ -236,6 +344,7 @@ namespace
     {
         if (!host)
         {
+            if (party_fixture::downed(world, pawn)) return "stock_party_wipe_guest_still_downed";
             const auto split = argument.find('|');
             if (split == argument.npos) return "stock_party_wipe_guest_seed_arguments";
             const std::array ids{argument.substr(0, split), argument.substr(split + 1)};
@@ -272,8 +381,9 @@ namespace
         if (!extraction && fields[0] != "preserve") return "stock_party_wipe_host_mode_unavailable";
         auto* remote = stock_merchant_remote(seat, fields[1]);
         auto* detached = object_field(remote, STR("Save"));
-        if (!remote || !live(detached) || detached == save || party_fixture::downed(world, pawn) ||
-            party_fixture::downed(world, remote)) return "stock_party_wipe_seed_owners_unavailable";
+        if (!remote || !live(detached) || detached == save) return "stock_party_wipe_seed_owners_unavailable";
+        if (party_fixture::downed(world, pawn)) return "stock_party_wipe_host_still_downed";
+        if (party_fixture::downed(world, remote)) return "stock_party_wipe_guest_still_downed";
         if (witness.original && (witness.world.Get() != world || witness.save.Get() != save))
             return "stock_party_wipe_seed_owners_changed";
         if (!stock_party_wipe_seed(pawn, save, std::span{fields}.subspan<2, 2>()) ||
@@ -414,14 +524,14 @@ namespace
         }
         auto* equipped = object_field(pawn, STR("EquipedItem"));
         const auto pos = pawn->K2_GetActorLocation();
-        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             RC::to_utf8_string(pawn->GetFullName()), hp->GetPropertyValueInContainer(save), regen->GetPropertyValueInContainer(save),
             maxhp->GetPropertyValueInContainer(pawn), pos.X(), pos.Y(), pos.Z(), bool_field(pawn, STR("Dead"), false) ? 0 : 1,
             bool_field(pawn, STR("bIsCrouched"), true) ? 1 : 0, bool_field(pawn, STR("IsWeaponBlocked"), true) ? 1 : 0,
             jump->GetPropertyValueInContainer(pawn), bool_field(pawn, STR("Aiming"), true) ? 1 : 0,
             live(object_field(pawn, STR("HeldObject"))) ? 1 : 0, live(object_field(handle, STR("GrabbedComponent"))) ? 1 : 0,
             live(equipped) ? RC::to_utf8_string(equipped->GetClassPrivate()->GetPathName()) : "-", selected,
-            inventory.empty() ? "-" : inventory);
+            inventory.empty() ? "-" : inventory, party_fixture::downed(pawn->GetWorld(), pawn) ? 1 : 0);
     }
 
     std::string stock_party_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -436,6 +546,11 @@ namespace
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";
 
+        if (request.action == 109)
+        {
+            if (host) return "stock_party_primary_guest_only";
+            return stock_party_primary_proof(world, local, canonical, request.pawn);
+        }
         if (request.action >= 104)
         {
             if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
@@ -485,9 +600,10 @@ namespace
             auto* weapon = field<U::FBoolProperty>(pawn, STR("IsWeaponBlocked"));
             auto* jump = field<U::FIntProperty>(pawn, STR("JumpMaxCount"));
             if (!crouch || !weapon || !jump) return "stock_party_fixture_posture_schema";
-            return std::format("stock-party-posture\t{}\t{}\t{}\t{}\t{}\t{}", name, before,
+            return std::format("stock-party-posture\t{}\t{}\t{}\t{}\t{}\t{}\t{}", name, before,
                 dead->GetPropertyValueInContainer(pawn) ? 1 : 0, crouch->GetPropertyValueInContainer(pawn) ? 1 : 0,
-                weapon->GetPropertyValueInContainer(pawn) ? 1 : 0, jump->GetPropertyValueInContainer(pawn));
+                weapon->GetPropertyValueInContainer(pawn) ? 1 : 0, jump->GetPropertyValueInContainer(pawn),
+                party_fixture::downed(world, pawn) ? 1 : 0);
         }
 
         if (!host || pawn == local || dead->GetPropertyValueInContainer(pawn) ||

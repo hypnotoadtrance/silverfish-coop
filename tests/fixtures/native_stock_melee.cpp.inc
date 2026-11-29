@@ -35,7 +35,7 @@ namespace
         FixtureVector prop_origin{}, control_original{};
         melee_fixture::StockCameraPose original_camera;
         std::string old_held;
-        double health{};
+        double health{}, peak_speed{}, peak_displacement{};
         std::optional<double> original_health;
         int selected{-1};
         std::size_t next_approach{};
@@ -196,6 +196,25 @@ namespace
         for (const double axis : velocity)
             if (!std::isfinite(axis) || std::abs(axis) > 1000000.) return {};
         return velocity;
+    }
+
+    void stock_melee_fixture_sample()
+    {
+        auto& witness = melee_witness;
+        if (!witness.original_health || witness.health <= 0.) return;
+        auto* prop = static_cast<U::AActor*>(witness.prop.Get());
+        if (!stock_actor(prop, static_cast<U::UWorld*>(witness.world.Get()), 3) ||
+            !bool_field(prop, STR("BeingHeld"), false)) return;
+        auto* health = field<U::FDoubleProperty>(prop, STR("Health"));
+        if (!health || !(health->GetPropertyValueInContainer(prop) < witness.health)) return;
+        auto* mesh = object_field(prop, STR("PropMesh"));
+        if (!live(mesh) || mesh->GetOuterPrivate() != prop) return;
+        if (const auto velocity = stock_melee_velocity(mesh))
+            witness.peak_speed = std::max(witness.peak_speed, std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]));
+        if (const auto center = zone_fixture_vector(mesh, melee_fixture_location))
+            witness.peak_displacement = std::max(witness.peak_displacement,
+                std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
+                    (*center)[2] - witness.prop_origin[2]));
     }
 
     bool stock_melee_focus(U::UObject* pawn, U::UObject* toolbox)
@@ -362,13 +381,11 @@ namespace
         }
         if (host)
         {
-            const auto velocity = stock_melee_velocity(mesh);
-            if (!velocity || witness.health <= 0.) return "stock_melee_fixture_host_motion_unavailable";
-            const double offset = std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
-                (*center)[2] - witness.prop_origin[2]);
-            const double speed = std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]);
+            if (witness.health <= 0.) return "stock_melee_fixture_host_motion_unavailable";
+            stock_melee_fixture_sample();
             return std::format("stock-melee-host-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{:.8f}\t{:.8f}\t{}",
-                melee_fixture_guid_text, label, witness.health, hp, offset, speed, held_matches() ? 1 : 0);
+                melee_fixture_guid_text, label, witness.health, hp, witness.peak_displacement, witness.peak_speed,
+                held_matches() ? 1 : 0);
         }
 
         if (stage)

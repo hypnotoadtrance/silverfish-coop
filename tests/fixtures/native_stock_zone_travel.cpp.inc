@@ -1330,6 +1330,7 @@ namespace
     bool stock_rest_fixture_enabled();
     std::string stock_rest_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_melee_fixture_enabled();
+    void stock_melee_fixture_sample();
     std::string stock_melee_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_host_prop_fixture_enabled();
     std::string stock_host_prop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
@@ -1344,6 +1345,9 @@ namespace
     void zone_fixture_tick()
     {
         if (!zone_fixture_enabled() || !U::IsInGameThreadRaw()) return;
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+        stock_melee_fixture_sample();
+#endif
         std::optional<ZoneFixtureRequest> request;
         {
             std::lock_guard lock(zone_fixture_mutex);
@@ -1391,7 +1395,7 @@ namespace
                     result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 96 && request->action <= 100 && stock_guest_prop_fixture_enabled(request->action))
                     result = stock_guest_prop_fixture_run(native_scene->seat, *request, lease->role);
-                else if (request->action >= 101 && request->action <= 108 && stock_party_fixture_enabled())
+                else if (request->action >= 101 && request->action <= 109 && stock_party_fixture_enabled())
                     result = stock_party_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 57 && request->action <= 65 && stock_merchant_fixture_enabled())
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
@@ -1467,7 +1471,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 88 && action <= 92) && stock_melee_fixture_enabled();
     action_enabled |= (action >= 93 && action <= 95) && stock_host_prop_fixture_enabled();
     action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);
-    action_enabled |= (action >= 101 && action <= 108) && stock_party_fixture_enabled();
+    action_enabled |= (action >= 101 && action <= 109) && stock_party_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
