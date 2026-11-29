@@ -393,7 +393,7 @@ namespace
         }
     }
 
-    void close_host_inventory(const Binding& bound)
+    void close_local_inventory(const Binding& bound)
     {
         auto* controller = bound.controller.Get();
         auto* stack = field<U::FArrayProperty>(controller, STR("MenuStack"));
@@ -463,7 +463,7 @@ namespace
             if (speed.get(pawn) != speed.rounded(prior.pawn_speed[i] * .5) ||
                 value.get(movement) != value.rounded(i == 2 ? 0 : prior.cap)) return false;
         }
-        if (bound.seat == party::Seat::host) close_host_inventory(bound);
+        if (bound.seat != party::Seat::host_guest) close_local_inventory(bound);
         return body_still_owned(bound, pawn, movement) && session_still_owned(bound);
     }
 
