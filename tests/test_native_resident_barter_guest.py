@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import unittest
 from pathlib import Path
@@ -30,6 +31,7 @@ class ReceiptTests(unittest.TestCase):
         confirmation = "\t".join(CONFIRM) + "\n"
         parsed = bridge._parse_status(header + status + confirmation)
         self.assertEqual(parsed[guest.CONFIRM_ROW].screen, parsed[guest.SESSION].screen)
+        json.dumps(parsed)
         malformed = bridge._parse_status(header + status + confirmation.replace(OWNER, "npc:0"))
         self.assertEqual(malformed["state"], "connected")
         self.assertEqual(malformed[guest.SESSION], parsed[guest.SESSION])

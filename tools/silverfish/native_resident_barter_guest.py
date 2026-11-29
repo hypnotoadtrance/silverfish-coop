@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 import time
 import uuid
+from typing import NamedTuple
 
 from . import native_npc_barter as stock
 from . import native_resident_barter as host
@@ -30,8 +31,7 @@ _REASON = re.compile(r"(?:barter_view_|mutation_unverified_)[a-z0-9_]{1,90}")
 _BUSINESS_REFUSAL = re.compile(r"barter_refused_[a-z0-9_]{1,90}")
 
 
-@dataclass(frozen=True)
-class Screen:
+class Screen(NamedTuple):
     opened: int
     session: str
     visit: str
@@ -48,14 +48,12 @@ class Screen:
         return "@".join((self.session, self.visit, self.owner))
 
 
-@dataclass(frozen=True)
-class ScreenState:
+class ScreenState(NamedTuple):
     screen: Screen
     state: str
 
 
-@dataclass(frozen=True)
-class Confirmation:
+class Confirmation(NamedTuple):
     screen: Screen
     sequence: int
     stock_id: str

@@ -131,27 +131,58 @@ namespace
             ? std::optional{static_cast<int>(price)} : std::nullopt;
     }
 
+    U::UObject* stock_barter_screen(const Seat& seat, U::UObject* trader)
+    {
+        ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        auto* screen = stack.size() == 1 ? stack.at(0) : nullptr;
+        return exact(screen, stock_barter::screen_class) && object_field(screen, STR("Trader")) == trader &&
+            screen->GetWorld() == seat.world.Get() ? screen : nullptr;
+    }
+
+    std::string_view stock_barter_open_failure(const Seat& seat, U::UObject* trader)
+    {
+        if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
+            return "stock_npc_barter_unexpected_stock_screen";
+        if (object_field(trader, STR("Player")) != seat.pawn.Get())
+            return "stock_npc_barter_stock_interaction_not_observed";
+
+        // Stock SendInteractionToActor only creates the widget when this
+        // predicate allows trade. Read it on the empty-stack diagnostic path.
+        auto* gate = stock_merchant_method(trader, STR("CheckFaction"), 1, 1);
+        auto* allowed = field<U::FBoolProperty>(gate, STR("CanTrade"));
+        if (!allowed || allowed->GetOffset_Internal() ||
+            !allowed->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm))
+            return "stock_npc_barter_faction_result_unavailable";
+        std::uint8_t result{};
+        trader->ProcessEvent(gate, &result);
+        return allowed->GetPropertyValueInContainer(&result) ? "stock_npc_barter_stock_screen_missing_after_faction" :
+            "stock_npc_barter_faction_refused";
+    }
+
     struct StockNpcBarterMenu
     {
         U::UObject *screen{}, *manager{}, *inventory{}, *offer{};
 
-        bool bind(const Seat& seat, U::UObject* trader)
+        std::string_view bind(const Seat& seat, U::UObject* trader)
         {
-            ObjectArray menus(seat.controller.Get(), STR("MenuStack"));
-            screen = menus.size() == 1 ? menus.at(0) : nullptr;
-            if (!exact(screen, stock_barter::screen_class) || object_field(screen, STR("Trader")) != trader ||
-                screen->GetWorld() != seat.world.Get() || !mounted(screen)) return false;
+            if (!mounted(screen)) return "stock_npc_barter_screen_not_mounted";
             barter_calls::Call owner{screen, STR("/Script/UMG.UserWidget:GetOwningPlayerPawn"), 1, 8};
-            if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true)) return false;
+            if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.Pawn"), true))
+                return "stock_npc_barter_screen_owner_schema_unavailable";
             owner.invoke(screen);
-            if (owner.output(0) != seat.pawn.Get()) return false;
+            if (owner.output(0) != seat.pawn.Get()) return "stock_npc_barter_screen_owner_mismatch";
             manager = object_field(screen, STR("ItemManager"));
             inventory = object_field(screen, STR("TraderInventoryPanel"));
             offer = object_field(screen, STR("TraderOfferPanel"));
-            return exact(manager, stock_merchant_manager) && exact(inventory, stock_merchant_backpack) &&
-                exact(offer, stock_merchant_backpack) && object_field(manager, STR("ParentScreen")) == screen &&
-                object_field(inventory, STR("ItemManager")) == manager && object_field(inventory, STR("Target")) == trader &&
-                object_field(offer, STR("ItemManager")) == manager && object_field(offer, STR("Target")) == screen;
+            if (!exact(manager, stock_merchant_manager) || object_field(manager, STR("ParentScreen")) != screen)
+                return "stock_npc_barter_item_manager_unqualified";
+            if (!exact(inventory, stock_merchant_backpack) || object_field(inventory, STR("ItemManager")) != manager ||
+                object_field(inventory, STR("Target")) != trader)
+                return "stock_npc_barter_inventory_panel_unqualified";
+            if (!exact(offer, stock_merchant_backpack) || object_field(offer, STR("ItemManager")) != manager ||
+                object_field(offer, STR("Target")) != screen)
+                return "stock_npc_barter_offer_panel_unqualified";
+            return {};
         }
     };
 
@@ -317,18 +348,22 @@ namespace
                 !box->IsA(component->GetPropertyClass().Get())) return "stock_npc_barter_interact_schema_unqualified";
             struct { U::AActor* pawn; U::UObject* component; } args{pawn, box};
             trader->ProcessEvent(open, &args);
-            if (!StockNpcBarterMenu{}.bind(seat, trader)) return "stock_npc_barter_stock_screen_unavailable";
+            auto* created = stock_barter_screen(seat, trader);
+            if (!created) return std::string{stock_barter_open_failure(seat, trader)};
+            witness.screen = created;
             witness.source = *expected;
             return std::format("stock-npc-barter-opened\t{}", stock_merchant_identity(*expected));
         }
 
-        StockNpcBarterMenu menu;
-        const auto state = silverfish::native_npc_barter_view::rows(world);
-        if (witness.source != *expected || !menu.bind(seat, trader))
+        auto* screen = stock_barter_screen(seat, trader);
+        if (!screen || screen != witness.screen.Get() || witness.source != *expected)
             return "stock_npc_barter_screen_changed";
+        const auto state = silverfish::native_npc_barter_view::rows(world);
         if (!state.starts_with("native-npc-barter-session\tready\t") || !bool_field(trader, STR("Save"), false) ||
-            barter_calls::read_bool(menu.screen, STR("/Script/UMG.Widget:GetIsEnabled")) != true)
+            barter_calls::read_bool(screen, STR("/Script/UMG.Widget:GetIsEnabled")) != true)
             return "stock_npc_barter_waiting_catalog";
+        StockNpcBarterMenu menu{screen};
+        if (const auto failure = menu.bind(seat, trader); !failure.empty()) return std::string{failure};
         const auto wallet = silverfish::resident_wallet::Wallet::read_balances(save);
         const auto stock = stock_barter_row(items, trader, STR("Inventory"), *expected);
         if (!wallet || !stock) return "stock_npc_barter_local_state_unavailable";
