@@ -18,10 +18,12 @@
 #include "inventory_view.hpp"
 #include "local_catalog_ticket.hpp"
 #include "loot_escrow.hpp"
+#include "npc_barter_view.hpp"
 #include "host_resume.hpp"
 #include "host_travel.hpp"
 #include "host_weather.hpp"
 #include "save_scope.hpp"
+#include "resident_barter.hpp"
 #include "resident_wallet.hpp"
 #include "session_exit_input.hpp"
 #include "shop_view.hpp"
@@ -172,7 +174,7 @@ namespace
         resident_world_view, resident_lightning, resident_siren, resident_storm,
         resident_board_catalog, resident_board_contract, resident_board_view, resident_quest_capture, resident_quest_project, resident_quest_xp,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
-        resident_wallet_sync, resident_wallet_report,
+        resident_wallet_sync, resident_wallet_report, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
         resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
@@ -369,6 +371,14 @@ namespace
         }
     }
 
+    bool barter_view_field_count(std::string_view action, std::size_t count)
+    {
+        namespace barter = silverfish::native_resident_barter;
+        if (action == barter::paint_action) return count == 8;
+        if (action == barter::settle_action) return count == 10;
+        return action == barter::refuse_action && count == 9;
+    }
+
     bool shop_view_field_count(std::string_view action, std::size_t count)
     {
         if (action == shop_render_action) return count == 8;
@@ -424,6 +434,9 @@ namespace
             {
                 if (action == quest_project_action) return NativeCommand::resident_quest_project;
                 if (action == wallet_sync_action) return NativeCommand::resident_wallet_sync;
+                namespace barter = silverfish::native_resident_barter;
+                if (action == barter::paint_action || action == barter::settle_action || action == barter::refuse_action)
+                    return NativeCommand::resident_barter_view;
                 if (action == take_ammo_guest_action) return NativeCommand::resident_take_ammo_guest;
                 if (action == shop_item_action) return NativeCommand::resident_shop_item;
                 if (action == shop_render_action || action == shop_refresh_action || action == shop_unavailable_action ||
@@ -438,6 +451,8 @@ namespace
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == quest_xp_action) return NativeCommand::resident_quest_xp;
                 if (action == wallet_report_action) return NativeCommand::resident_wallet_report;
+                if (action == silverfish::native_resident_barter::catalog_action) return NativeCommand::resident_barter_catalog;
+                if (action == silverfish::native_resident_barter::exchange_action) return NativeCommand::resident_barter_exchange;
                 if (action == take_ammo_host_action) return NativeCommand::resident_take_ammo_host;
                 if (action == merchant_list_action || action == merchant_quote_action || action == merchant_sell_action ||
                     action == merchant_buy_action || action == merchant_buy_quantity_action) return NativeCommand::resident_merchant;
@@ -1958,6 +1973,27 @@ namespace
         return enabled;
     }
 
+    void append_resident_barter_menu(std::string& frame, const observation::Snapshot& seat)
+    {
+        namespace barter = silverfish::native_npc_barter_view;
+        static thread_local RC::Unreal::FWeakObjectPtr world;
+        static thread_local std::string pending;
+        if (world.Get() != seat.world)
+        {
+            world = seat.world;
+            pending.clear();
+        }
+        barter::observe(seat);
+        if (pending.empty())
+        {
+            pending = barter::take_event(seat.world);
+            if (pending.ends_with('\n')) pending.pop_back();
+        }
+        if (pending.size() > input_limit || (!pending.empty() && silverfish::local_bridge::queue_input(pending)))
+            pending.clear();
+        frame.append(barter::rows(seat.world));
+    }
+
     void append_resident_shop_menu(std::string& frame, const observation::Snapshot& seat, std::string_view visit,
         std::string open_event)
     {
@@ -2418,6 +2454,7 @@ namespace
                 if (stock_visit)
                 {
                     silverfish::campaign_npc::observe_resident_identities(connection, session::Seat::guest, visit->visit);
+                    if (resident_shop_enabled()) append_resident_barter_menu(frame, connection);
                     if (const auto status = resident_wallet_state.observe_guest(visit->save, visit->session, visit->scope))
                     {
                         frame.append("wallet\t").append(std::to_string(status->cash)).push_back('\n');
@@ -2569,6 +2606,7 @@ namespace
         if (!stock_visit)
         {
             silverfish::campaign_npc::clear_resident_identities();
+            silverfish::native_npc_barter_view::clear_ordinary();
             clear_resident_stock_interactions();
         }
         if (observation && observation->world_start)
@@ -2801,6 +2839,7 @@ namespace
             resident_consumable_receipts.clear();
             resident_shot_receipts.clear();
             resident_quest_xp_receipts.clear();
+            silverfish::native_resident_barter::clear_host();
             return false;
         }
         if (retiring)
@@ -5131,7 +5170,8 @@ namespace
             std::memcpy(buffer.data(), command.data(), length);
             ticket = active_ticket;
             native_owner = native_resident_owner;
-            if (action == NativeCommand::inventory_apply || action == NativeCommand::resident_shop_view)
+            if (action == NativeCommand::inventory_apply || action == NativeCommand::resident_shop_view ||
+                action == NativeCommand::resident_barter_view)
                 typed_body = typed_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
@@ -5174,6 +5214,22 @@ namespace
             dispatch_resident_take_ammo(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_wallet_sync || action == NativeCommand::resident_wallet_report)
             dispatch_resident_wallet(ticket, action, fields, engine);
+        else if (action == NativeCommand::resident_barter_view)
+        {
+            if (!claim_native_command(ticket, action, barter_view_field_count(fields[1], fields.size()))) return;
+            auto body = silverfish::native_resident_barter::dispatch_guest(
+                silverfish::native_title_startup::command_world(engine), fields,
+                typed_body ? std::string_view{*typed_body} : std::string_view{});
+            publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(body)));
+        }
+        else if (action == NativeCommand::resident_barter_catalog || action == NativeCommand::resident_barter_exchange)
+        {
+            const bool catalog = action == NativeCommand::resident_barter_catalog;
+            if (!claim_native_command(ticket, action, fields.size() == (catalog ? 6 : 11))) return;
+            auto body = silverfish::native_resident_barter::dispatch(
+                silverfish::native_title_startup::command_world(engine), catalog, fields);
+            publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(body)));
+        }
         else if (action == NativeCommand::resident_shop_item)
             dispatch_resident_shop_item(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_shop_view || action == NativeCommand::resident_merchant)
@@ -5919,14 +5975,20 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
         header[request_id_size] == '\t' &&
         header.substr(request_id_size + 1, shop_verb) == shop_render_action &&
         header[request_id_size + shop_verb + 1] == '\t';
+    namespace barter = silverfish::native_resident_barter;
+    const auto has_verb = [header](std::string_view verb) {
+        return header.size() > request_id_size + verb.size() + 2 && header[request_id_size] == '\t' &&
+            header.substr(request_id_size + 1, verb.size()) == verb && header[request_id_size + verb.size() + 1] == '\t';
+    };
+    const bool barter_ticket = has_verb(barter::paint_action) || has_verb(barter::settle_action);
     std::shared_ptr<const std::string> typed_body;
     std::string large_catalog;
-    if (inventory_ticket)
+    if (inventory_ticket || barter_ticket)
     {
         namespace items = silverfish::native_guest_item;
         const auto body = request.substr(header.size());
         if (line_end == request.npos || body.empty() || body.back() != '\n' ||
-            body.size() > items::inventory_bootstrap_max_bytes) return 0;
+            body.size() > (barter_ticket ? 512 * 1024 : items::inventory_bootstrap_max_bytes)) return 0;
         try { typed_body = std::make_shared<const std::string>(body); }
         catch (const std::exception&) { return 0; }
     }
@@ -5942,7 +6004,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_title_attached && !title_command(native_title_action)) return 0;
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
     const auto native_action = native_title_attached ? native_title_action :
-        classify_native_command(inventory_ticket || (resident_guest && shop_ticket) ? header : request, native_resident_owner);
+        classify_native_command(inventory_ticket || barter_ticket || (resident_guest && shop_ticket) ? header : request,
+            native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
     if (clock_fixture && !silverfish::native_guest_clock::ordinary_fixture_enabled()) return 0;
     const bool reload_fixture = native_action == NativeCommand::reload_fixture;
@@ -5969,6 +6032,10 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_shop_item = native_action == NativeCommand::resident_shop_item;
     const bool resident_wallet_sync = native_action == NativeCommand::resident_wallet_sync;
     const bool resident_wallet_report = native_action == NativeCommand::resident_wallet_report;
+    const bool resident_barter_catalog = native_action == NativeCommand::resident_barter_catalog;
+    const bool resident_barter_exchange = native_action == NativeCommand::resident_barter_exchange;
+    const bool resident_barter_view = native_action == NativeCommand::resident_barter_view;
+    if (barter_ticket && !resident_barter_view) return 0;
     const bool resident_merchant = native_action == NativeCommand::resident_merchant;
     const bool resident_ammo_host = native_action == NativeCommand::resident_take_ammo_host;
     const bool resident_ammo_guest = native_action == NativeCommand::resident_take_ammo_guest;
@@ -5979,15 +6046,17 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot
                           && !power_project && !power_release && !resident_weather && !resident_quest && !resident_shop_view &&
-                          !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync) ||
+                          !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_barter_view) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
             !resident_reload && !resident_layout && !resident_consumable && !resident_fire && !power_report &&
-            !resident_quest && !resident_merchant && !resident_ammo_host && !resident_wallet_report)) return 0;
+            !resident_quest && !resident_merchant && !resident_ammo_host && !resident_wallet_report &&
+            !resident_barter_catalog && !resident_barter_exchange)) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
-        const auto parsed = parse_native_command(inventory_apply || (resident_shop_view && shop_ticket) ? header : request,
+        const bool header_only = inventory_apply || barter_ticket || (resident_shop_view && shop_ticket);
+        const auto parsed = parse_native_command(header_only ? header : request,
             native_field_limit(native_action));
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
             (resident_health && parsed->count < 9) ||
@@ -6007,12 +6076,14 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_merchant && !merchant_field_count(parsed->values[1], parsed->count)) ||
             (resident_wallet_sync && parsed->count != 11 && parsed->count != 12) ||
             (resident_wallet_report && parsed->count != 9) ||
+            (resident_barter_catalog && parsed->count != 6) || (resident_barter_exchange && parsed->count != 11) ||
+            (resident_barter_view && !barter_view_field_count(parsed->values[1], parsed->count)) ||
             ((resident_ammo_host || resident_ammo_guest) && parsed->count != 9) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
-    if (inventory_apply || (resident_shop_view && shop_ticket))
+    if (inventory_apply || barter_ticket || (resident_shop_view && shop_ticket))
     {
-        if (!inventory_apply)
+        if (resident_shop_view && shop_ticket)
         {
             try { typed_body = std::make_shared<const std::string>(request.substr(header.size())); }
             catch (const std::exception&) { return 0; }

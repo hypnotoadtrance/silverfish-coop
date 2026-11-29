@@ -1667,7 +1667,7 @@ namespace
         return 0;
     }
 
-    Unreal::UObject* resolve_shared_npc(std::string_view identity, Unreal::UWorld* world)
+    Unreal::UObject* resolve_npc_reference(std::string_view identity, Unreal::UWorld* world)
     {
         if (!valid_contact_path(identity)) return nullptr;
         const auto number = contact_number(identity);
@@ -1693,7 +1693,13 @@ namespace
                 !silverfish::campaign_npc::is_spawned_stock_npc(candidate)) target = candidate;
         }
         return authority(target) && available_projectile_target(target, world) &&
-            field<Unreal::FBoolProperty>(target, STR("Alive")) && takes_projectile_damage(target) ? target : nullptr;
+            field<Unreal::FBoolProperty>(target, STR("Alive")) ? target : nullptr;
+    }
+
+    Unreal::UObject* resolve_shared_npc(std::string_view identity, Unreal::UWorld* world)
+    {
+        auto* target = resolve_npc_reference(identity, world);
+        return target && takes_projectile_damage(target) ? target : nullptr;
     }
 
     ReportedNpcHit reported_npc_hit(Unreal::AActor* projectile, Unreal::UObject* pawn, const ShotView& view)
@@ -6837,6 +6843,11 @@ void silverfish::native_guest_item::clear_stock_npc_contact_references()
 Unreal::UObject* silverfish::native_guest_item::shared_npc_target(std::string_view identity, Unreal::UWorld* world)
 {
     return resolve_shared_npc(identity, world);
+}
+
+Unreal::UObject* silverfish::native_guest_item::shared_npc_reference(std::string_view identity, Unreal::UWorld* world)
+{
+    return resolve_npc_reference(identity, world);
 }
 
 std::string silverfish::native_guest_item::shared_contact_identity(Unreal::UObject* target)

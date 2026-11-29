@@ -25,7 +25,7 @@ from . import (direct_ip, link, matrix_service, native_authored_pickup, native_b
                native_purple, native_quest, native_quest_catalog, native_red, native_rest, native_rewards, native_shop_view, native_turret_photo,
                native_wipe_view, native_wire_board, native_zone_rejoin, party, wipe)
 from .campaign import CampaignError, CampaignFormatError, CampaignStore, DEFAULT_RECONNECT_GRACE, DELETED
-from . import native_npc_barter, native_spratt, native_spratt_fixture
+from . import native_npc_barter, native_resident_barter, native_resident_barter_guest, native_spratt, native_spratt_fixture
 from .authored_routes import AUTHORED_ROUTES, MAPS as EXPANDED_MAPS, AuthoredRoute
 from .authored_world_view import WORLD_VIEW_ACTORS
 from . import native_map_preflight
@@ -123,6 +123,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         *native_guest_drop.ACTIONS,
                         "native-wipe-items", "native-wipe-recover",
                         *native_finite_shop.ACTIONS, native_npc_barter.OPEN, native_npc_barter.EXCHANGE,
+                        *native_resident_barter.ACTIONS,
                         native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_enemy_loot.CLAIM, native_stock_enemy_drops.CLAIM,
                         native_mushrooms.CLAIM, native_critters.ACTION,
                         native_prop_carry.ACTION, native_flare.ACTION,
@@ -357,6 +358,7 @@ class Host:
         self.wire_board_enabled = wire_board_enabled
         self.stock_quest_journal = native_stock_quest_journal.HostView()
         self.resident_quest_rewards = native_rewards.ResidentRewards()
+        self.resident_barter = native_resident_barter.HostBarter()
         self.dialogue_sessions = native_dialogue.DialogueSessions(
             mosby=mosby_dialogue_enabled, shopkeep=shopkeep_dialogue_enabled, mama=mama_dialogue_enabled,
             sewer=sewer_dialogue_enabled,
@@ -2513,7 +2515,7 @@ class Host:
             *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
-            native_inventory.TAKE_AMMO, native_wallet.REPORT,
+            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if self.resident_native_host and action in ("native-quest-start", "native-quest-turnin"):
@@ -2824,6 +2826,8 @@ class Host:
             elif action in native_finite_shop.ACTIONS:
                 result = await native_finite_shop.perform(self, bridge, character, action, target, request["operation_id"],
                                                           merchant=request.get("merchant"))
+            elif action in native_resident_barter.ACTIONS and self.resident_native_host and self.native_shop_view:
+                result = await self.resident_barter.perform(self, bridge, guest_id, character, action, target, request["operation_id"])
             elif action in (native_npc_barter.OPEN, native_npc_barter.EXCHANGE):
                 result = await native_npc_barter.perform(self, bridge, character, action, target, request["operation_id"])
             elif action == native_loose_pickup.CLAIM:
@@ -5898,6 +5902,7 @@ class Client:
         self.enemy_shell_view = native_enemy_shells.ShellView()
         self.shop_view = native_shop_view.ShopView() if invite.get("native_shop_view") else None
         self.npc_barter_view = native_npc_barter.View() if self.shop_view else None
+        self.resident_barter_view = native_resident_barter_guest.GuestBarter() if self.shop_view else None
         self.server_transitioning = False
         self.native_return_reservation: int | None = None
         self.native_return_retry_allowed = False
@@ -8418,6 +8423,8 @@ class Client:
             await self.guest_personal_actions.close()
             await self.guest_inventory_bootstrap.close()
             await self.cooked_meals.close()
+            if self.resident_barter_view:
+                await self.resident_barter_view.close()
             await self.guest_ui.close()
             await self.guest_wallet.close()
             await self.guest_grants.close()
@@ -8537,7 +8544,12 @@ class Client:
                 self.last_game = await self.dialogue_view.sync(self.last_game, epoch, current, self.gameplay_action)
             await self.guest_wallet.sync(self)
             await self.guest_grants.sync(self)
-            if self.npc_barter_view:
+            if self.resident_barter_view and self.last_game.get("native_resident_guest_status"):
+                barter_events = self.bridge.resident_barter_events()
+                if confirmation := self.last_game.get(native_resident_barter_guest.CONFIRM_ROW):
+                    barter_events.append(confirmation)
+                await self.resident_barter_view.sync(self, active and not self.stopping, barter_events)
+            elif self.npc_barter_view:
                 await self.npc_barter_view.sync(self, active and not self.stopping and time.monotonic() - self.gameplay_seen < 2)
             if self.mosby_station:
                 current = active and not self.stopping and self.host_session and self.zone_epoch and time.monotonic() - self.gameplay_seen < 2
@@ -8556,7 +8568,8 @@ class Client:
             await self.poll_stock_inventory(active)
             barter_view = self.last_game.get(native_npc_barter.VIEW, {})
             if self.stock_inventory_job is None:
-                if barter_view.get("state") in ("opening", "ready", "confirming"):
+                if (barter_view.get("state") in ("opening", "ready", "confirming")
+                        or self.last_game.get(native_resident_barter_guest.SESSION)):
                     await self.guest_ui.close()
                 else:
                     await self.guest_ui.sync(self, active)

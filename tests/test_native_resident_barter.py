@@ -1,0 +1,181 @@
+import asyncio
+import json
+import random
+import string
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from tools.silverfish import native_resident_barter as barter
+from tools.silverfish import party
+from tools.silverfish.travel import OBSERVATORY
+
+
+SESSION = "1" * 32
+VISIT = "2" * 32
+OPERATION = "3" * 32
+STOCK = "4" * 32
+BRIDGE_ID = "5" * 32
+CHARACTER = "1da63cfd-4aac-4611-a7a1-505efa858ffc"
+OWNER = "npc:5"
+PAWN = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+CLASS = "/Game/Classes/Items/Item_CopperWire.Item_CopperWire_C"
+GIVE, RECEIVE, PORTION = "A" * 32, "B" * 32, "C" * 32
+CATALOG_TARGET = "@".join((SESSION, VISIT, OWNER))
+EXCHANGE_TARGET = "@".join((CATALOG_TARGET, STOCK, f"{GIVE}:1", f"{RECEIVE}:2", "15"))
+
+
+def reply(action, *rows):
+    verb = "catalog" if action == barter.CATALOG else "exchange"
+    fields = (BRIDGE_ID, action, OBSERVATORY, PAWN, CHARACTER, OWNER)
+    if action == barter.EXCHANGE:
+        fields += (OPERATION, STOCK, f"{GIVE}:1", f"{RECEIVE}:2", "15")
+    header = "\t".join((barter.REPLY, "1", BRIDGE_ID, verb, OBSERVATORY, PAWN, CHARACTER, OWNER, "accepted", "-"))
+    return "\n".join((header, *("\t".join(row) for row in rows), "")), fields
+
+
+def catalog_reply():
+    return reply(
+        barter.CATALOG,
+        ("catalog", STOCK, "100", "1", "-35", "1.25", "1", "1"),
+        ("item", RECEIVE, CLASS, "4", "0.75", "12", "0", "15.125", "(StockItem=Wire)"),
+        ("pref", CLASS, "0.9"),
+    )
+
+
+def exchange_reply():
+    return reply(
+        barter.EXCHANGE,
+        ("exchange", OPERATION, STOCK, "100", "85", "2"),
+        ("moved", "give", GIVE, GIVE, CLASS, "1", "1", "0", "-"),
+        ("moved", "receive", RECEIVE, PORTION, CLASS, "2", "4", "4", "(StockItem=WirePortion)"),
+    )
+
+
+class ReceiptTests(unittest.TestCase):
+    def test_catalog_uses_exact_identity_and_typed_stock_row(self):
+        raw, fields = catalog_reply()
+        result = barter.parse_reply(raw, fields)
+        self.assertEqual((result["owner"], result["stock_id"], result["cash"], result["preferences"]),
+                         (OWNER, STOCK, 100, {CLASS: 0.9}))
+        self.assertEqual(result["stock"][0]["text"], "(StockItem=Wire)")
+        with self.assertRaises(barter.BarterReplyError):
+            barter.parse_reply(raw.replace(OWNER, "npc:6"), fields)
+        with self.assertRaises(barter.BarterReplyError):
+            barter.parse_reply(raw.replace("(StockItem=Wire)", "(bad\rrow)"), fields)
+
+    def test_exchange_requires_exact_minted_identity_and_remaining_stack(self):
+        raw, fields = exchange_reply()
+        result = barter.parse_reply(raw, fields)
+        self.assertEqual(result["cash"], 85)
+        self.assertIsNone(result["transfers"][0]["guest_row"])
+        self.assertEqual(result["transfers"][1]["guest_row"]["guid"], PORTION)
+        with self.assertRaises(barter.BarterReplyError):
+            barter.parse_reply(raw.replace(PORTION, RECEIVE), fields)
+        with self.assertRaises(barter.BarterReplyError):
+            barter.parse_reply(raw.replace("\t2\t4\t4\t", "\t3\t4\t4\t"), fields)
+        with self.assertRaises(barter.BarterReplyError):
+            barter.parse_reply(raw.replace("\t100\t85\t", "\t100\t86\t"), fields)
+
+    def test_large_catalog_fits_regular_action_frames_and_verifies_each_chunk(self):
+        rng = random.Random(27)
+        proof = {"owner": OWNER, "status": "accepted", "typed": "".join(rng.choices(string.printable[:94], k=90_000))}
+        response = barter._Response.build(proof)
+        frames = [response.frame(OPERATION, OWNER, i) for i in range(len(response.chunks))]
+        self.assertGreater(len(frames), 1)
+        self.assertTrue(all(len(json.dumps({"result": frame}).encode()) < 32 * 1024 for frame in frames))
+        self.assertEqual(barter.decode_response(frames, OPERATION, OWNER), proof)
+        with self.assertRaises(barter.BarterReplyError):
+            barter.decode_response(frames[::-1], OPERATION, OWNER)
+        with self.assertRaises(barter.BarterReplyError):
+            barter.decode_response(frames, "6" * 32, OWNER)
+
+
+class HostBarterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.host = SimpleNamespace(
+            native_recipients=lambda: {CHARACTER: {"connected": True, "pawn": PAWN}},
+            authenticated_guest=lambda payload: ("guest", CHARACTER) if payload == "guest" else None,
+            last_game={"map": OBSERVATORY, "state": "hosting"},
+            last_seen=time.monotonic(),
+            control=Mock(generation=SESSION),
+            zone_epoch=VISIT,
+            party=party.new_party(),
+            native_pickup=Mock(),
+            resident_native_host=True,
+            transitioning=False,
+            stopping=False,
+            native_checkpoint_unsafe=False,
+            checkpoint_native=AsyncMock(),
+        )
+        self.host.party["players"][CHARACTER] = {"downed": False, "native_inventory": {GIVE: {"stock": 1}}}
+        self.bridge = SimpleNamespace(command=AsyncMock(), local_bridge=True)
+        self.adapter = barter.HostBarter()
+
+    async def perform(self, action=barter.EXCHANGE, target=EXCHANGE_TARGET, operation=OPERATION):
+        return await self.adapter.perform(self.host, self.bridge, "guest", CHARACTER, action, target, operation)
+
+    async def test_exchange_recovers_after_lost_native_reply_and_preserves_worker_receipt(self):
+        report = barter.parse_reply(*exchange_reply())
+        self.bridge.command.side_effect = [asyncio.TimeoutError(), report]
+        with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)) as retain:
+            output = await self.perform()
+            self.assertEqual(await self.perform(), output)
+            with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+                await self.perform(target=EXCHANGE_TARGET[:-2] + "16")
+        retain.assert_awaited_once_with(self.host, self.bridge, CHARACTER, PAWN)
+        self.host.checkpoint_native.assert_not_awaited()
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.bridge.command.await_args_list[0].args, self.bridge.command.await_args_list[1].args)
+        self.assertEqual(barter.decode_response([output], OPERATION, OWNER), {**report, "session": SESSION, "visit": VISIT})
+        self.assertEqual(self.host.party["economy"]["wallet"], 85)
+        self.assertNotIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
+        self.assertFalse(self.host.stopping)
+
+    async def test_uncertain_exchange_does_not_replay_or_stop_the_host(self):
+        self.bridge.command.side_effect = asyncio.TimeoutError()
+        with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            with self.assertRaises(asyncio.TimeoutError):
+                await self.perform()
+            with self.assertRaises(party.RuleError):
+                await self.perform()
+            with self.assertRaisesRegex(party.RuleError, "verification_required"):
+                await self.perform(operation="9" * 32)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertFalse(self.host.stopping)
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_catalog_skips_an_unchanged_version_and_checks_owner_scope(self):
+        self.bridge.command.return_value = barter.parse_reply(*catalog_reply())
+        first = await self.perform(barter.CATALOG, CATALOG_TARGET)
+        current = first[barter.STOCK_VERSION]
+        same = await self.perform(barter.CATALOG, f"{CATALOG_TARGET}@{current}", "6" * 32)
+        self.assertEqual(same, {barter.STOCK_VERSION: current})
+        with self.assertRaisesRegex(party.RuleError, "invalid_trader"):
+            await self.perform(barter.CATALOG, CATALOG_TARGET.replace(OWNER, STOCK), "7" * 32)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_catalog_chunks_use_one_game_thread_read(self):
+        rng = random.Random(15)
+        proof = barter.parse_reply(*catalog_reply())
+        template = proof["stock"][0]
+        proof["stock"] = [{**template, "guid": f"{index:032X}",
+                           "text": "(" + "".join(rng.choices(string.ascii_letters, k=7_980)) + ")"}
+                          for index in range(1, 12)]
+        self.bridge.command.return_value = proof
+        first = await self.perform(barter.CATALOG, CATALOG_TARGET)
+        self.assertGreater(first[barter.RESULT]["count"], 1)
+
+        async def gameplay_action(action, operation, target):
+            return await self.perform(action, target, operation)
+
+        client = SimpleNamespace(gameplay_action=gameplay_action)
+        result = await barter.read_response(client, barter.CATALOG, CATALOG_TARGET, OPERATION, first)
+        self.assertEqual(result[barter.RESULT], {**proof, "session": SESSION, "visit": VISIT})
+        self.assertEqual(self.bridge.command.await_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

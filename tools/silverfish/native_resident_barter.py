@@ -1,0 +1,416 @@
+"""Read stock NPC barter and settle its exact inventory transfer through the resident bridge."""
+
+import asyncio
+import base64
+from collections import OrderedDict
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import re
+import time
+import zlib
+
+from . import native_finite_shop, native_guest_inventory, native_inventory, native_npc_barter, party
+from .content_paths import actor_package, item_class_name
+from .local_bridge import LocalCommandNotSubmitted
+from .native_gold import valid_guid
+
+
+CATALOG = "native-resident-barter-catalog"
+EXCHANGE = "native-resident-barter-exchange"
+ACTIONS = (CATALOG, EXCHANGE)
+REPLY = "native-resident-barter-reply"
+RESULT = "native_resident_barter"
+STOCK_VERSION = "native_resident_barter_stock_version"
+MAX_LOCAL_REPLY = 512 * 1024
+MAX_BODY = 512 * 1024
+CHUNK_BYTES = native_guest_inventory.CHUNK_BYTES
+MAX_COMPRESSED = MAX_BODY + 64 * 1024
+_MAX_CATALOGS = 24
+_MAX_RECEIPTS = 64
+_MAX_OPERATIONS = 1024
+_REPLICATED_NPC = re.compile(r"npc:([1-9][0-9]{0,4})")
+_REFUSAL = re.compile(r"(?:barter_refused_|native_resident_barter_|mutation_unverified_)[a-z0-9_]{1,90}")
+_CHUNK = re.compile(r"chunk:([1-9][0-9]?)")
+_VERB = dict(zip(ACTIONS, ("catalog", "exchange"), strict=True))
+
+
+class BarterReplyError(RuntimeError):
+    """The game reply could not verify the requested scope or stock outcome."""
+
+
+def _token(value):
+    return isinstance(value, str) and party.REQUEST_ID.fullmatch(value) is not None
+
+
+def valid_owner(owner, area):
+    if not isinstance(owner, str) or not owner or len(owner) > 256:
+        return False
+    if match := _REPLICATED_NPC.fullmatch(owner):
+        return int(match[1]) <= 65535
+    # The native registry verifies exact world membership for both placed and streamed NPCs.
+    return isinstance(area, str) and actor_package(owner) is not None
+
+
+def _catalog(rows, proof):
+    if not rows or len(rows[0]) != 8 or rows[0][0] != "catalog":
+        raise ValueError("Missing stock NPC barter catalog")
+    _, stock_id, cash, accepts, seed, minimum, count, pref_count = rows[0]
+    count = native_npc_barter.integer(count, 0, native_npc_barter.MAX_ITEMS)
+    pref_count = native_npc_barter.integer(pref_count, 0, 256)
+    if len(rows) != 1 + count + pref_count:
+        raise ValueError("Incomplete stock NPC barter catalog")
+    stock, preferences = rows[1:1 + count], rows[1 + count:]
+    if (any(len(row) != 9 or row[0] != "item" for row in stock)
+            or any(len(row) != 3 or row[0] != "pref" for row in preferences)):
+        raise ValueError("Invalid stock NPC barter catalog row")
+    summary = [REPLY, proof["map"], stock_id, proof["pawn"], cash, accepts, str(count), "-", seed, minimum]
+    catalog = native_npc_barter.parse(summary, [row[:-1] for row in stock], [], preferences)
+    used = 0
+    for offer, row in zip(catalog["stock"], stock, strict=True):
+        typed = native_finite_shop.parse_purchased_row([row[0], row[1], row[2], row[-1]])
+        used += len(typed["text"].encode("utf-8"))
+        if used > 128 * 1024:
+            raise ValueError("The typed NPC barter catalog exceeded its stock limit")
+        offer["text"] = typed["text"]
+    catalog.pop("trader")
+    return {**catalog, "stock_id": stock_id}
+
+
+def _selection(give, receive):
+    selected = {"give": native_npc_barter.selection(give), "receive": native_npc_barter.selection(receive)}
+    if selected["give"].keys() & selected["receive"].keys():
+        raise ValueError("The same item cannot be offered and requested")
+    return selected
+
+
+def _exchange(rows, request):
+    if not rows or len(rows[0]) != 6 or rows[0][0] != "exchange":
+        raise ValueError("Missing stock NPC barter exchange")
+    _, operation, stock_id, before, after, count = rows[0]
+    request_operation, request_stock, give, receive, cash = request
+    if (operation, stock_id) != (request_operation, request_stock) or not valid_guid(stock_id):
+        raise ValueError("The stock barter exchange named another operation or trader")
+    integer = native_npc_barter.integer
+    count = integer(count, 1, 24)
+    before, after = (integer(value, 0, native_npc_barter.MAX_CASH) for value in (before, after))
+    if len(rows) != count + 1 or before - after != integer(cash, 0, native_npc_barter.MAX_CASH):
+        raise ValueError("The stock barter exchange did not match its wallet or transfer count")
+    expected = _selection(give, receive)
+    transfers, moved, source_ids, destination_ids = [], {"give": {}, "receive": {}}, set(), set()
+    typed_bytes = 0
+    for fields in rows[1:]:
+        if len(fields) != 9 or fields[0] != "moved":
+            raise ValueError("Invalid stock NPC barter transfer")
+        _, direction, source, destination, item_class, units, source_units, source_ammo, text = fields
+        units = integer(units, 1, 1000000)
+        source_units = integer(source_units, units, native_npc_barter.MAX_CASH)
+        source_ammo = integer(source_ammo, -(2**31), 2**31 - 1)
+        partial = units < source_units
+        if (direction not in moved or not valid_guid(source) or not valid_guid(destination)
+                or not item_class_name(item_class, 512) or source in source_ids or destination in destination_ids
+                or partial != (source != destination) or (partial and source_units != source_ammo)):
+            raise ValueError("Invalid stock NPC barter transfer identity")
+        guest_guid = destination if direction == "receive" else source
+        expects_text = direction == "receive" or partial
+        if expects_text != (text != "-"):
+            raise ValueError("Missing or unexpected guest barter inventory row")
+        guest_row = native_finite_shop.parse_purchased_row([fields[0], guest_guid, item_class, text]) if expects_text else None
+        if guest_row:
+            typed_bytes += len(guest_row["text"].encode("utf-8"))
+        if typed_bytes > 32 * 1024:
+            raise ValueError("The typed NPC barter exchange exceeded its transfer limit")
+        moved[direction][source] = units
+        source_ids.add(source)
+        destination_ids.add(destination)
+        transfers.append(dict(direction=direction, source_guid=source, guid=destination, class_path=item_class,
+                              quantity=units, source_units=source_units, source_ammo=source_ammo, guest_row=guest_row))
+    if moved != expected or any(row["guid"] in source_ids and row["guid"] != row["source_guid"] for row in transfers):
+        raise ValueError("The stock barter exchange did not settle the exact requested rows")
+    return dict(operation_id=operation, stock_id=stock_id, cash_before=before, cash=after, transfers=transfers)
+
+
+def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
+    action = fields[1] if len(fields) >= 2 else None
+    if (action not in ACTIONS or len(fields) != (6 if action == CATALOG else 11)
+            or not isinstance(raw, str) or len(raw) > MAX_LOCAL_REPLY or not raw.endswith("\n")
+            or len(raw.encode("utf-8")) > MAX_LOCAL_REPLY):
+        raise BarterReplyError("Invalid native NPC barter reply bounds")
+    bridge_id, _, area, pawn, character, owner, *request = fields
+    rows = [row.split("\t") for row in raw[:-1].split("\n")]
+    header = rows[0]
+    if (len(header) != 10 or tuple(header[:8]) != (REPLY, "1", bridge_id, _VERB[action], area, pawn, character, owner)
+            or not valid_owner(owner, area) or not native_npc_barter.pawn_in_map(pawn, area)):
+        raise BarterReplyError("The native NPC barter reply belonged to another command or visit")
+    accepted, reason = header[8:]
+    result = dict(verb=_VERB[action], map=area, pawn=pawn, character=character, owner=owner, status=accepted)
+    if accepted == "error" and len(rows) == 1 and _REFUSAL.fullmatch(reason):
+        return {**result, "reason": reason}
+    if accepted != "accepted" or reason != "-":
+        raise BarterReplyError("Invalid native NPC barter reply status")
+    try:
+        payload = _catalog(rows[1:], result) if action == CATALOG else _exchange(rows[1:], request)
+    except ValueError as error:
+        raise BarterReplyError("The native NPC barter reply did not verify its stock rows") from error
+    return {**result, **payload}
+
+
+@dataclass(frozen=True)
+class _Response:
+    stock_version: str | None
+    chunks: tuple[str, ...] = ()
+    digest: str = ""
+    raw_bytes: int = 0
+    compressed_bytes: int = 0
+
+    @classmethod
+    def build(cls, report, version=None):
+        raw = json.dumps(report, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(raw) > MAX_BODY:
+            raise BarterReplyError(f"The NPC barter reply exceeded its {MAX_BODY}-byte body limit")
+        compressed = zlib.compress(raw, level=1)
+        chunks = tuple(base64.b64encode(compressed[start:start + CHUNK_BYTES]).decode("ascii")
+                       for start in range(0, len(compressed), CHUNK_BYTES))
+        return cls(version, chunks, sha256(raw).hexdigest(), len(raw), len(compressed))
+
+    def frame(self, operation, owner, index=0):
+        result = {STOCK_VERSION: self.stock_version} if self.stock_version else {}
+        if not self.chunks and index == 0:
+            return result
+        if not 0 <= index < len(self.chunks):
+            raise party.RuleError("native_resident_barter_chunk_unavailable")
+        result[RESULT] = dict(schema=1, operation=operation, owner=owner, ordinal=index, count=len(self.chunks),
+                              raw_bytes=self.raw_bytes, compressed_bytes=self.compressed_bytes, digest=self.digest,
+                              payload=self.chunks[index])
+        return result
+
+
+def _chunk(frame, operation, owner):
+    metadata = frame.get(RESULT) if isinstance(frame, dict) else None
+    if not isinstance(metadata, dict) or set(metadata) != {"schema", "operation", "owner", "ordinal", "count", "raw_bytes",
+                                                            "compressed_bytes", "digest", "payload"}:
+        raise BarterReplyError("Invalid NPC barter response chunk")
+    ordinal, count, raw, compressed = (metadata[key] for key in ("ordinal", "count", "raw_bytes", "compressed_bytes"))
+    if (type(metadata["schema"]) is not int or metadata["schema"] != 1
+            or (metadata["operation"], metadata["owner"]) != (operation, owner)
+            or any(type(number) is not int for number in (ordinal, count, raw, compressed))
+            or not 0 < raw <= MAX_BODY or not 0 < compressed <= MAX_COMPRESSED
+            or count != (compressed + CHUNK_BYTES - 1) // CHUNK_BYTES or not 0 <= ordinal < count
+            or not isinstance(metadata["digest"], str) or not native_npc_barter.STOCK_DIGEST.fullmatch(metadata["digest"])
+            or not isinstance(metadata["payload"], str) or len(metadata["payload"]) > 4 * ((CHUNK_BYTES + 2) // 3)):
+        raise BarterReplyError("Invalid scoped NPC barter chunk bounds")
+    return metadata
+
+
+def decode_response(frames, operation, owner) -> dict:
+    """Decode and verify an ordered set of response chunks from the same request."""
+    if not isinstance(frames, (tuple, list)) or not 1 <= len(frames) <= (MAX_COMPRESSED + CHUNK_BYTES - 1) // CHUNK_BYTES:
+        raise BarterReplyError("Invalid NPC barter response size")
+    chunks = [_chunk(frame, operation, owner) for frame in frames]
+    if not chunks or len(chunks) != chunks[0]["count"]:
+        raise BarterReplyError("Incomplete NPC barter response")
+    first = chunks[0]
+    keys = ("count", "raw_bytes", "compressed_bytes", "digest")
+    signature = tuple(first[key] for key in keys)
+    compressed = bytearray()
+    try:
+        for index, chunk in enumerate(chunks):
+            if chunk["ordinal"] != index or tuple(chunk[key] for key in keys) != signature:
+                raise ValueError("NPC barter response crossed requests")
+            payload = base64.b64decode(chunk["payload"], validate=True)
+            if len(payload) != min(CHUNK_BYTES, first["compressed_bytes"] - len(compressed)):
+                raise ValueError("Invalid NPC barter chunk size")
+            compressed.extend(payload)
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(compressed, first["raw_bytes"] + 1)
+        if (len(raw) != first["raw_bytes"] or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+                or sha256(raw).hexdigest() != first["digest"]):
+            raise ValueError("NPC barter response did not verify")
+        result = json.loads(raw)
+        if not isinstance(result, dict) or result.get("owner") != owner or result.get("status") != "accepted":
+            raise ValueError("Invalid NPC barter proof scope")
+        return result
+    except (ValueError, zlib.error, RecursionError) as error:
+        raise BarterReplyError("Could not verify the bounded native NPC barter response") from error
+
+
+async def read_response(client, action, target, operation, initial):
+    """Fetch the rest of a catalog or settled exchange without rerunning the action."""
+    session, visit, owner, *extra = target.split("@")
+    if RESULT not in initial:
+        version = initial.get(STOCK_VERSION)
+        if (action == CATALOG and len(extra) == 1 and isinstance(version, str)
+                and native_npc_barter.STOCK_DIGEST.fullmatch(version) and extra[0] == version):
+            return initial
+        raise BarterReplyError("Missing native NPC barter response")
+    count = _chunk(initial, operation, owner)["count"]
+    frames = [initial]
+    for index in range(1, count):
+        frames.append(await client.gameplay_action(action, operation, f"{session}@{visit}@{owner}@chunk:{index}"))
+    result = decode_response(frames, operation, owner)
+    if (result.get("verb"), result.get("session"), result.get("visit")) != (_VERB[action], session, visit) or (
+            action == EXCHANGE and result.get("operation_id") != operation):
+        raise BarterReplyError("The native NPC barter proof belonged to another operation")
+    return {**initial, RESULT: result}
+
+
+class HostBarter:
+    """Hold settled stock receipts in memory for the active campaign visit."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.visit = None
+        self.catalogs = OrderedDict()
+        self.receipts = OrderedDict()
+        self.operations = {}
+        self.unverified = set()
+
+    @staticmethod
+    def _current(host, bridge, guest_id, character, session, epoch):
+        visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
+        player = host.party["players"].get(character)
+        if (not host.resident_native_host or bridge.local_bridge is None or visit is None
+                or time.monotonic() - host.last_seen > 3 or host.party.get("wipe") or not player
+                or player["downed"] or character in host.party["pending_spawns"]):
+            raise party.RuleError("native_resident_barter_owner_unavailable")
+        return visit
+
+    @staticmethod
+    async def _command(bridge, arguments, visit, owner, action):
+        def verified(result):
+            return (isinstance(result, dict)
+                    and (result.get("map"), result.get("pawn"), result.get("character"),
+                         result.get("owner"), result.get("verb")) ==
+                    (visit.area, visit.pawn, visit.character, owner, _VERB[action])
+                    and result.get("status") in ("accepted", "error"))
+
+        # The native exchange records its exact operation and proposal before replying.
+        # Recover that same receipt once if the first verified outcome is lost.
+        for timeout in ((1.0, 5.0) if action == EXCHANGE else (4.0,)):
+            try:
+                result = await bridge.command(action, *arguments, timeout=timeout, update_status=False)
+                if not verified(result):
+                    raise BarterReplyError("The stock NPC barter result did not match the admitted view")
+                break
+            except (TimeoutError, BarterReplyError):
+                if timeout != 1.0:
+                    raise
+            except LocalCommandNotSubmitted as error:
+                if timeout != 5.0:
+                    raise
+                raise BarterReplyError("The stock NPC barter did not return its operation receipt") from error
+        return result
+
+    def _record(self, cache, maximum, key, fingerprint, response):
+        cache[key] = fingerprint, response
+        if len(cache) > maximum:
+            cache.popitem(last=False)
+
+    async def perform(self, host, bridge, guest_id, character, action, target, operation):
+        if action not in ACTIONS or not _token(operation) or not isinstance(target, str) or len(target) > 2000:
+            raise party.RuleError("native_resident_barter_invalid_request")
+        parts = target.split("@")
+        if len(parts) not in (3, 4, 7) or not all(_token(part) for part in parts[:2]):
+            raise party.RuleError("native_resident_barter_invalid_request")
+        session, epoch, owner, *proposal = parts
+        async with self.lock:
+            visit = self._current(host, bridge, guest_id, character, session, epoch)
+            if not valid_owner(owner, visit.area):
+                raise party.RuleError("native_resident_barter_invalid_trader")
+            if self.visit != (session, epoch):
+                self.visit = session, epoch
+                self.catalogs.clear()
+                self.receipts.clear()
+                self.operations.clear()
+                self.unverified.clear()
+            cache = self.catalogs if action == CATALOG else self.receipts
+            key = character, operation
+            chunk = _CHUNK.fullmatch(proposal[0]) if len(proposal) == 1 else None
+            if chunk:
+                found = cache.get(key)
+                if not found or found[0][:3] != (visit, action, owner):
+                    raise party.RuleError("native_resident_barter_chunk_unavailable")
+                return found[1].frame(operation, owner, int(chunk[1]))
+
+            if action == CATALOG:
+                known = proposal[0] if len(proposal) == 1 else None
+                if len(proposal) > 1 or known is not None and not native_npc_barter.STOCK_DIGEST.fullmatch(known):
+                    raise party.RuleError("native_resident_barter_invalid_stock_version")
+                extra = ()
+            else:
+                if len(proposal) != 4 or not valid_guid(proposal[0]):
+                    raise party.RuleError("native_resident_barter_invalid_exchange")
+                stock_id, give, receive, cash = proposal
+                try:
+                    selected = _selection(give, receive)
+                    payment = native_npc_barter.integer(cash, 0, native_npc_barter.MAX_CASH)
+                except ValueError as error:
+                    raise party.RuleError("native_resident_barter_invalid_exchange") from error
+                if not selected["give"] and not (selected["receive"] and payment):
+                    raise party.RuleError("native_resident_barter_invalid_exchange")
+                extra = operation, stock_id, give or "-", receive or "-", cash
+            fingerprint = visit, action, owner, tuple(proposal)
+            if found := cache.get(key):
+                if found[0] != fingerprint:
+                    raise party.RuleError("operation_id_conflict")
+                return found[1].frame(operation, owner)
+            if action == EXCHANGE and key in self.operations:
+                if self.operations[key] != fingerprint:
+                    raise party.RuleError("operation_id_conflict")
+                raise party.RuleError("native_resident_barter_receipt_expired")
+            if (visit, owner) in self.unverified:
+                raise party.RuleError("native_resident_barter_verification_required")
+            if action == EXCHANGE:
+                if len(self.operations) >= _MAX_OPERATIONS:
+                    raise party.RuleError("native_resident_barter_operation_capacity")
+                retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
+                if not retained or self._current(host, bridge, guest_id, character, session, epoch) != visit:
+                    raise party.RuleError("native_resident_barter_guest_scope_changed")
+            arguments = visit.area, visit.pawn, character, owner, *extra
+            try:
+                report = await self._command(bridge, arguments, visit, owner, action)
+            except LocalCommandNotSubmitted as error:
+                raise party.RuleError("native_resident_barter_bridge_busy") from error
+            except (OSError, RuntimeError, ValueError, asyncio.CancelledError):
+                if action == EXCHANGE:
+                    self._quarantine(host, visit, owner, operation, fingerprint)
+                raise
+            if report["status"] == "error":
+                reason = report.get("reason")
+                if not isinstance(reason, str) or not _REFUSAL.fullmatch(reason):
+                    reason = "mutation_unverified_npc_barter_receipt"
+                if reason.startswith("mutation_unverified_"):
+                    self._quarantine(host, visit, owner, operation, fingerprint)
+                raise party.RuleError(reason)
+
+            report = {**report, "session": session, "visit": epoch}
+            if action == CATALOG:
+                version = native_npc_barter.stock_version(report)
+                response = _Response(version) if version == known else _Response.build(report, version)
+                self._record(cache, _MAX_CATALOGS, key, fingerprint, response)
+            else:
+                try:
+                    response = _Response.build(report)
+                    self.operations[key] = fingerprint
+                    self._record(cache, _MAX_RECEIPTS, key, fingerprint, response)
+                    self._publish_exchange(host, visit, report)
+                except (RuntimeError, ValueError, KeyError, TypeError):
+                    self._quarantine(host, visit, owner, operation, fingerprint)
+                    raise
+            return response.frame(operation, owner)
+
+    def _quarantine(self, host, visit, owner, operation, fingerprint):
+        self.unverified.add((visit, owner))
+        self.operations[(visit.character, operation)] = fingerprint
+        host.control.event("native_resident_barter_unverified", character_id=visit.character, owner=owner, operation_id=operation)
+
+    @staticmethod
+    def _publish_exchange(host, visit, report):
+        inventory = host.party["players"][visit.character].get("native_inventory", {})
+        for transfer in report["transfers"]:
+            guid = transfer["source_guid"] if transfer["direction"] == "give" else transfer["guid"]
+            inventory.pop(guid, None)
+            host.native_pickup.forget_committed_row(visit.character, guid)
+        host.party["economy"].update(wallet=report["cash"], native_wallet_active=True)
+        if host.last_game.get("map") == visit.area and host.zone_epoch == visit.epoch:
+            host.last_game = {**host.last_game, "native_wallet": report["cash"]}

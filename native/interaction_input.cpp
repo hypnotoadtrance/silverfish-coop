@@ -6,6 +6,7 @@
 #include "mosby_station_input.hpp"
 #include "mindcore_input.hpp"
 #include "npc_barter.hpp"
+#include "npc_barter_view.hpp"
 #include "stock_power.hpp"
 #include "zone_exit.hpp"
 
@@ -1987,6 +1988,8 @@ namespace
     void intercept_npc_barter(Iteration& call, Unreal::UObject* object, Unreal::UFunction* function)
     {
         if (!object || !function || call.OriginalFunctionCallPrevented()) return;
+        silverfish::native_npc_barter_view::intercept(call, object, function);
+        if (call.OriginalFunctionCallPrevented()) return;
         static const Unreal::FName confirm{STR("CompleteTrade")};
         if (function->GetFName() != confirm || function != find<Unreal::UFunction>(npc_barter_complete) ||
             function->GetNumParms() != 0 || function->GetParmsSize() != 0 || function->GetReturnProperty() ||

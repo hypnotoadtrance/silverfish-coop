@@ -38,6 +38,7 @@ STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
 STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
 STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
+STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
 STORM_PESTILENCE = STORM_ROOT + "PestilenceStorm_BP.PestilenceStorm_BP_C"
@@ -1281,6 +1282,11 @@ async def await_npc_fixture(fixture, action, key, *waiting):
         76: ("stock-npc-identity-observed", 4, 15),
         77: ("stock-npc-identity-retired", 2, 10),
         78: ("stock-npc-identity-retired", 2, 10),
+        79: ("stock-npc-barter-staged", 6, 9),
+        80: ("stock-npc-barter-opened", 2, 8),
+        81: ("stock-npc-barter-confirmed", 4, 12),
+        82: ("stock-npc-barter-host", 6, 10),
+        83: ("stock-npc-barter-guest", 6, 12),
     }[action]
     row = None
     try:
@@ -1298,6 +1304,62 @@ async def await_npc_fixture(fixture, action, key, *waiting):
     return fields
 
 
+def npc_barter_receipt(row, source, expected_wallet):
+    _, guid, stock, acquired, quantity, wallet = row
+    assert guid == source and re.fullmatch(r"[A-F0-9]{32}", acquired) and acquired != source, row
+    assert [int(stock), int(quantity), int(wallet)] == [5, 3, expected_wallet], row
+    return {"source": guid, "stock": int(stock), "acquired": acquired, "quantity": int(quantity), "wallet": int(wallet)}
+
+
+async def prove_guest_npc_barter(shared, fixture, identity, key):
+    match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
+    async with asyncio.timeout(30):
+        staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=9)
+        source, before = staged["source"], staged["wallet"]
+        arguments = f"{key}|{source}"
+        opened = await await_npc_fixture(fixture, 80, arguments, "stock_npc_barter_waiting_stock_link",
+                                        "stock_npc_barter_waiting_approach")
+        assert opened[1] == source, opened
+        confirmed = await await_npc_fixture(fixture, 81, arguments, "stock_npc_barter_waiting_catalog")
+        price = int(confirmed[3])
+        assert confirmed[1] == source and int(confirmed[2]) == before and 0 < price <= before, confirmed
+        runtime.write_json(shared / "a-stock-npc-barter-confirmed.json", {
+            **identity, "key": key, "source": source, "price": price,
+        })
+        host = await message(shared / "b-stock-npc-barter-proof.json", match, timeout=12)
+        raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
+                                      "stock_npc_barter_waiting_guest_commit")
+        observed = npc_barter_receipt(raw, source, before - price)
+        assert observed == host["settlement"], (observed, host)
+        runtime.write_json(shared / "a-stock-npc-barter-proof.json", {
+            **identity, "key": key, "verified": True, "price": price, "settlement": observed,
+        })
+
+
+async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
+    async with asyncio.timeout(30):
+        revision = checkpoint(engine)["revision"]
+        staged = await await_npc_fixture(fixture, 79, key, "stock_npc_barter_waiting_stock_link")
+        _, source, cash, x, y, z = staged
+        assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 1200, staged
+        runtime.write_json(shared / "b-stock-npc-barter-staged.json", {
+            **identity, "key": key, "source": source, "wallet": int(cash), "approach": [float(x), float(y), float(z)],
+        })
+        confirmed = await message(shared / "a-stock-npc-barter-confirmed.json", match, timeout=16)
+        price = confirmed["price"]
+        assert confirmed["source"] == source and 0 < price <= int(cash), confirmed
+        raw = await await_npc_fixture(fixture, 82, key, "stock_npc_barter_waiting_host_commit")
+        observed = npc_barter_receipt(raw, source, int(cash) - price)
+        assert revision == checkpoint(engine)["revision"]
+        runtime.write_json(shared / "b-stock-npc-barter-proof.json", {
+            **identity, "key": key, "verified": True, "price": price, "settlement": observed,
+            "host_backpack_unchanged": True, "checkpoint_unchanged": True,
+        })
+        await message(shared / "a-stock-npc-barter-proof.json", match, timeout=12)
+        assert revision == checkpoint(engine)["revision"]
+
+
 async def prove_guest_npc_identity(shared, fixture, identity):
     match = lambda row: quick_slot_match(identity, row)
     ready = await message(shared / "b-stock-npc-identity-ready.json", match, timeout=18)
@@ -1306,6 +1368,11 @@ async def prove_guest_npc_identity(shared, fixture, identity):
     _, shared_key, item_class, replica = observed
     assert (shared_key, item_class) == (key, ready["npc_class"]), observed
     runtime.write_json(shared / "a-stock-npc-identity-observed.json", {**identity, "key": key, "actor": replica})
+    if os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_npc_barter(shared, fixture, identity, key),
+                           name="npc-barter", area=OBSERVATORY)
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -1325,6 +1392,11 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine)
     runtime.write_json(shared / "b-stock-npc-identity-ready.json", ready)
     replica = await message(shared / "a-stock-npc-identity-observed.json", match, timeout=18)
     assert replica["key"] == key, replica
+    if os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "b", prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engine),
+                           name="npc-barter", area=OBSERVATORY)
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)

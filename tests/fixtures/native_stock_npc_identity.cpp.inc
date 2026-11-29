@@ -5,8 +5,7 @@ namespace
 {
     namespace npc_identity = silverfish::campaign_npc;
     constexpr std::string_view stock_identity_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
-    constexpr auto stock_identity_template = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:"
-        "PersistentLevel.NPC_LoneStalker_C_0");
+    constexpr auto stock_identity_npc_asset = STR("/Game/Classes/NPCs/NPC_LoneStalker.NPC_LoneStalker");
     constexpr auto stock_identity_npc_type = STR("/Game/Classes/NPCs/NPC_LoneStalker.NPC_LoneStalker_C");
     constexpr auto stock_identity_marker_type = STR("/Script/Engine.TargetPoint");
     constexpr std::string_view stock_identity_prefix = "5346434F4F504241525445520000";
@@ -78,18 +77,54 @@ namespace
             !call->GetParmsSize() && !call->GetReturnProperty() ? call : nullptr;
     }
 
+    std::optional<U::FVector> stock_identity_spawn_point(U::UWorld* world, U::UClass* type, U::AActor* host,
+                                                        U::AActor* guest)
+    {
+        const auto host_position = host->K2_GetActorLocation();
+        const auto guest_position = guest->K2_GetActorLocation();
+        const auto near_players = [&](const U::FVector& point) {
+            const auto suitable = [&point](const U::FVector& player) {
+                const double distance = std::hypot(point.X() - player.X(), point.Y() - player.Y());
+                return distance >= 250. && distance <= 5000. && std::abs(point.Z() - player.Z()) <= 500.;
+            };
+            return suitable(host_position) && suitable(guest_position);
+        };
+
+        // Observatory can spawn the roaming NPC under a runtime name. Use a
+        // nearby exact-class instance only as a location reference.
+        std::vector<U::AActor*> actors;
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+        for (auto* existing : actors)
+        {
+            if (!stock_actor(existing, world, 3) || existing->GetClassPrivate() != type ||
+                !bool_field(existing, STR("Alive"), true)) continue;
+            const auto origin = existing->K2_GetActorLocation();
+            const U::FVector point{origin.X() + 120, origin.Y() + 50, origin.Z() + 15};
+            if (near_players(point)) return point;
+        }
+
+        if (const auto surface = stock_weather_fixture_impact(host, guest))
+        {
+            const U::FVector point{(*surface)[0], (*surface)[1], (*surface)[2] + 110.};
+            if (near_players(point)) return point;
+        }
+        return {};
+    }
+
     std::string stock_identity_spawn(const Seat& seat, U::UWorld* world)
     {
+        auto* type = load_fixture_item_class(stock_identity_npc_type, stock_identity_npc_asset);
+        if (!type || !type->IsChildOf(find<U::UClass>(STR("/Script/Engine.Character"))))
+            return "stock_npc_identity_class_unavailable";
         const auto roster = session::observe_host_roster(world, stock_identity_map, seat.controller.Get(),
             U::Cast<U::AActor>(seat.pawn.Get()), 1);
         if (!roster.roster || roster.roster->guests.size() != 1 ||
             roster.roster->guests.front().state != session::RosterMemberState::ready)
             return "stock_npc_identity_waiting_roster";
-        auto* original = U::Cast<U::AActor>(find<U::UObject>(stock_identity_template));
-        if (!live(original)) return "stock_npc_identity_template_unavailable";
-        if (!stock_actor(original, world, 3) || original->GetPathName() != stock_identity_template ||
-            !original->HasAnyFlags(U::RF_WasLoaded) || original->GetClassPrivate()->GetPathName() != stock_identity_npc_type)
-            return "stock_npc_identity_template_unqualified";
+        auto* local = roster.roster->pawn;
+        auto* peer = roster.roster->guests.front().pawn;
+        const auto position = stock_identity_spawn_point(world, type, local, peer);
+        if (!position) return "stock_npc_identity_spawn_floor_unavailable";
         constexpr auto movement_type = STR("/Script/Engine.CharacterMovementComponent");
         constexpr auto controller_type = STR("/Script/Engine.Controller");
         auto* disable = stock_identity_no_args(STR("/Script/Engine.CharacterMovementComponent:DisableMovement"), movement_type);
@@ -97,11 +132,9 @@ namespace
         if (!disable) return "stock_npc_identity_movement_function_unavailable";
         if (!stop) return "stock_npc_identity_controller_function_unavailable";
 
-        const auto origin = original->K2_GetActorLocation();
-        const auto facing = original->K2_GetActorRotation();
-        // The portable roaming barter proof used this exact point next to the placed NPC.
-        const U::FVector position{origin.X() + 120, origin.Y() + 50, origin.Z() + 15};
-        auto* actor = world->SpawnActor(original->GetClassPrivate(), &position, &facing);
+        // ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButDontSpawnIfColliding.
+        constexpr std::uint8_t safe_spawn = 3;
+        auto* actor = stock_weather_spawn(world, local, type, *position, safe_spawn, [](U::AActor*) { return true; });
         if (!live(actor)) return "stock_npc_identity_spawn_failed";
         if (!stock_identity_actor(actor, world, 3) || !bool_field(actor, STR("Alive"), true))
         {

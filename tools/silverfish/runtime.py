@@ -23,7 +23,7 @@ import uuid
 from .content_paths import asset_name, item_class_name
 from .guest_request_scope import mark_effect
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
-from . import native_finite_shop, native_rewards, native_shop_view
+from . import native_finite_shop, native_resident_barter, native_resident_barter_guest, native_rewards, native_shop_view
 from .native_finite_shop import parse_item as parse_finite_shop_item, parse_summary as parse_finite_shop_summary
 from . import native_board_contract, native_stock_quest_journal
 from . import native_authored_pickup, native_borough_barter, native_dead_drop, native_ladder, native_dialogue, native_downed_markers, native_enemy_shells, native_flood_jammer, native_mosby_station_view, native_mosby_tape
@@ -1146,7 +1146,8 @@ class Bridge:
         self.resident_status = None
         self._local_interaction_records = deque(maxlen=64)
         self._local_menu_inputs = {tag: deque(maxlen=64) for tag in
-                                   (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view")}
+                                   (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view",
+                                    native_resident_barter_guest.EVENT_ROW.encode(), native_resident_barter_guest.CONFIRM_ROW.encode())}
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
         self._local_resident_crate_presses: deque[bytes] = deque()
@@ -1579,6 +1580,14 @@ class Bridge:
                     and len(fields[1]) <= 16 and 0 < (sequence := int(fields[1])) < 2**53
                     and len(fields[2]) <= 256 and all(len(value) <= 512 for value in fields[3:])):
                 events.append((sequence, *fields[2:]))
+        return events
+
+    def resident_barter_events(self):
+        events = []
+        for tag in (native_resident_barter_guest.EVENT_ROW, native_resident_barter_guest.CONFIRM_ROW):
+            for raw in self._take_local_inputs(self._local_menu_inputs[tag.encode()]):
+                with contextlib.suppress(UnicodeError, ValueError):
+                    events.append(native_resident_barter_guest.parse_event(raw.decode("utf-8").split("\t")))
         return events
 
     def native_wire_board_requests(self) -> list[tuple[int, int, str, str, str, str, str]]:
@@ -2217,6 +2226,17 @@ class Bridge:
                     if npc_barter_reputation is not None:
                         raise ValueError("Duplicate NPC barter reputation")
                     npc_barter_reputation = fields
+                elif fields[0] == native_resident_barter_guest.SESSION_ROW:
+                    with contextlib.suppress(ValueError):
+                        row = native_resident_barter_guest.parse_session(fields)
+                        if (data.get("state"), data.get("map")) == ("connected", row.screen.area):
+                            data[native_resident_barter_guest.SESSION] = row
+                elif fields[0] == native_resident_barter_guest.CONFIRM_ROW:
+                    with contextlib.suppress(ValueError):
+                        confirmation = native_resident_barter_guest.parse_event(fields)
+                        if (view := data.get(native_resident_barter_guest.SESSION)) and (
+                                view.state == "confirming" and confirmation.screen == view.screen):
+                            data[fields[0]] = confirmation
                 elif fields[0] == "native-npc-barter-view":
                     if native_npc_barter.VIEW in data or len(fields) != 9 or data.get("map") != fields[1]:
                         raise ValueError("Invalid NPC barter view")
@@ -4575,7 +4595,15 @@ class Bridge:
             raise ValueError("Invalid game bridge command value")
         request = "\t".join(fields) + "\n"
         header = request.encode("utf-8")
-        if action == native_stash.RENDER_MEMORY:
+        barter_view = action in (native_resident_barter_guest.PAINT, native_resident_barter_guest.SETTLE)
+        if barter_view:
+            if (self.local_bridge is None or not isinstance(catalog_body, bytes)
+                    or not 0 < len(catalog_body) <= native_resident_barter_guest.MAX_BODY
+                    or len(header) > min(1536, native_resident_barter_guest.MAX_HEADER)
+                    or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body):
+                raise ValueError("Invalid resident NPC barter view payload")
+            limits = None
+        elif action == native_stash.RENDER_MEMORY:
             if self.local_bridge is None:
                 raise ValueError("Invalid resident stash view payload")
             limits = native_stash.MEMORY_VIEW_HEADER_MAX_BYTES, native_stash.resident_ticket_body_limit(self.local_bridge)
@@ -4589,13 +4617,14 @@ class Bridge:
                     or catalog_body and (not catalog_body.endswith(b"\n") or not _GUEST_UI_BYTES.fullmatch(catalog_body))):
                 raise ValueError("Invalid resident stash view payload" if action == native_stash.RENDER_MEMORY
                                  else "Invalid stock merchant catalog")
-        elif catalog_body is not None:
-            raise ValueError("A catalog payload requires a stash or merchant view command")
+        elif catalog_body is not None and not barter_view:
+            raise ValueError("This command does not accept a catalog body")
         if self.local_bridge is None:
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION,
-                          native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, *native_resident_combat.ACTIONS):
+                          native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, *native_resident_combat.ACTIONS,
+                          *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
@@ -4725,6 +4754,10 @@ class Bridge:
                 return native_shop_view.parse_resident_reply(raw, fields)
             if action in native_finite_shop.COMPACT_ACTIONS and raw.startswith(native_finite_shop.REPLY + "\t"):
                 return native_finite_shop.parse_resident_reply(raw, fields)
+            if action in native_resident_barter.ACTIONS:
+                return native_resident_barter.parse_reply(raw, fields)
+            if action in native_resident_barter_guest.ACTIONS:
+                return native_resident_barter_guest.parse_reply(raw, fields)
             if action == native_rewards.RESIDENT:
                 return native_rewards.parse_resident_reply(raw, fields)
             if action in (native_wallet.RESIDENT_SYNC, native_wallet.RESIDENT_REPORT):

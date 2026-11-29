@@ -1,0 +1,188 @@
+import asyncio
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from tools.silverfish import native_resident_barter as host
+from tools.silverfish import native_resident_barter_guest as guest
+from tools.silverfish import runtime
+
+from test_native_resident_barter import (
+    BRIDGE_ID, CATALOG_TARGET, CHARACTER, GIVE, OBSERVATORY, OWNER, PAWN, RECEIVE, SESSION, STOCK, VISIT,
+    catalog_reply, exchange_reply,
+)
+
+
+SAVE = "6" * 32
+HOST_PAWN = PAWN.rsplit("_", 1)[0] + "_2147481275"
+STATUS = ["3", SESSION, VISIT, OBSERVATORY, PAWN, OWNER]
+CONFIRM = [guest.CONFIRM_ROW, "4", *STATUS, STOCK, "15", f"{GIVE}:1", f"{RECEIVE}:2"]
+ACCEPT = {"status": "accepted", "reason": "-"}
+
+
+class ReceiptTests(unittest.TestCase):
+    def test_invalid_barter_rows_do_not_discard_current_game_status(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        header = f"schema\t1\nseq\t42\nsession\tclient\tconnected\t{OBSERVATORY}\t0\t1\n"
+        status = "\t".join((guest.SESSION_ROW, "confirming", *STATUS)) + "\n"
+        confirmation = "\t".join(CONFIRM) + "\n"
+        parsed = bridge._parse_status(header + status + confirmation)
+        self.assertEqual(parsed[guest.CONFIRM_ROW].screen, parsed[guest.SESSION].screen)
+        malformed = bridge._parse_status(header + status + confirmation.replace(OWNER, "npc:0"))
+        self.assertEqual(malformed["state"], "connected")
+        self.assertEqual(malformed[guest.SESSION], parsed[guest.SESSION])
+        self.assertNotIn(guest.CONFIRM_ROW, malformed)
+
+    def test_scoped_status_edge_and_local_reply(self):
+        status = guest.parse_session([guest.SESSION_ROW, "opening", *STATUS])
+        confirmation = guest.parse_event(CONFIRM)
+        self.assertEqual(confirmation.screen, status.screen)
+        self.assertEqual(confirmation.sequence, 4)
+        with self.assertRaises(ValueError):
+            guest.parse_event([CONFIRM[0], "3", *CONFIRM[2:]])
+        fields = (BRIDGE_ID, guest.SETTLE, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4", STOCK)
+        reply = "\t".join((guest.REPLY, "1", BRIDGE_ID, *fields[2:9], "accepted", "-")) + "\n"
+        self.assertEqual(guest.parse_reply(reply, fields), ACCEPT)
+        with self.assertRaises(host.BarterReplyError):
+            guest.parse_reply(reply.replace(SAVE, VISIT), fields)
+
+
+class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.catalog = host.parse_reply(*catalog_reply())
+        self.exchange = host.parse_reply(*exchange_reply())
+        self.client = SimpleNamespace(
+            invite={"character_id": CHARACTER},
+            last_game={"save_scope": SAVE},
+            gameplay={"shared_wallet": 100},
+            gameplay_seen=time.monotonic(),
+            stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PAWN),
+            bridge=SimpleNamespace(local_bridge=True, command=AsyncMock(return_value=ACCEPT)),
+            control=Mock(),
+            gameplay_action=AsyncMock(side_effect=self.respond),
+        )
+        self.view = guest.GuestBarter()
+        self.set_state("opening")
+        self.addAsyncCleanup(self.view.close)
+
+    def set_state(self, state):
+        self.client.last_game[guest.SESSION] = guest.parse_session([guest.SESSION_ROW, state, *STATUS])
+
+    async def respond(self, action, operation, target):
+        proof = self.catalog if action == host.CATALOG else {**self.exchange, "operation_id": operation}
+        report = {**proof, "session": SESSION, "visit": VISIT, "pawn": HOST_PAWN}
+        return host._Response.build(report).frame(operation, OWNER)
+
+    async def open_view(self):
+        await self.view.sync(self.client, True)
+        await self.view.task
+        self.set_state("ready")
+        await self.view.sync(self.client, True)
+        self.client.gameplay_action.reset_mock()
+        self.client.bridge.command.reset_mock()
+
+    async def confirmation(self):
+        self.set_state("confirming")
+        event = guest.parse_event(CONFIRM)
+        await self.view.sync(self.client, True, [event, event])
+        return event
+
+    async def test_catalog_accepts_the_host_pawn_for_the_same_guest_and_visit(self):
+        await self.view.sync(self.client, True)
+        await self.view.task
+        self.assertNotEqual(HOST_PAWN, PAWN)
+        self.client.bridge.command.assert_awaited_once()
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
+
+    async def test_catalog_does_not_block_gameplay_and_close_cancels_old_reply(self):
+        waiting = asyncio.Event()
+
+        async def slow_catalog(*args):
+            await waiting.wait()
+            return await self.respond(*args)
+
+        self.client.gameplay_action.side_effect = slow_catalog
+        await self.view.sync(self.client, True)
+        await asyncio.sleep(0)
+        self.assertFalse(self.view.task.done())
+        self.client.gameplay_action.assert_awaited_once()
+        closed = guest.parse_event([guest.EVENT_ROW, "close", *STATUS])
+        await self.view.sync(self.client, True, [closed])
+        await self.view.sync(self.client, True)
+        self.assertIsNone(self.view.task)
+        self.client.bridge.command.assert_not_awaited()
+
+    async def test_settlement_reuses_operation_and_repaints_after_wallet(self):
+        await self.open_view()
+        attempts = 0
+
+        async def dropped_reply(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError()
+            return await self.respond(*args)
+
+        self.client.gameplay_action.side_effect = dropped_reply
+        event = await self.confirmation()
+        await self.view.task
+        calls = self.client.gameplay_action.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0].args[2], f"{CATALOG_TARGET}@{STOCK}@{GIVE}:1@{RECEIVE}:2@15")
+        command = self.client.bridge.command.await_args
+        self.assertEqual(command.args, (guest.SETTLE, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4", STOCK))
+        self.assertTrue(command.kwargs["catalog_body"].startswith(b"exchange\t"))
+        await self.view.sync(self.client, True, [event])
+        self.assertIsNone(self.view.task)
+
+        self.client.bridge.command.reset_mock()
+        self.catalog["cash"] = 85
+        self.set_state("opening")
+        await self.view.sync(self.client, True, [event])
+        await asyncio.sleep(0)
+        self.client.bridge.command.assert_not_awaited()
+        self.client.gameplay_seen = time.monotonic()
+        self.client.gameplay["shared_wallet"] = 85
+        await self.view.task
+        paint = self.client.bridge.command.await_args
+        self.assertEqual(paint.args, (guest.PAINT, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER))
+        self.assertIn(b"\t85\t1\t", paint.kwargs["catalog_body"])
+
+    async def test_refuses_only_verified_business_outcome(self):
+        await self.open_view()
+        self.client.gameplay_action.side_effect = ValueError("mutation_unverified_npc_barter_commit")
+        await self.confirmation()
+        await asyncio.sleep(0)
+        self.client.bridge.command.assert_not_awaited()
+        self.client.gameplay_action.side_effect = ValueError("barter_refused_stock_selection")
+        await self.view.task
+        self.client.bridge.command.assert_awaited_once()
+        self.assertEqual(self.client.bridge.command.await_args.args,
+                         (guest.REFUSE, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4"))
+
+    async def test_local_settlement_reply_loss_repaints_from_current_native_status(self):
+        await self.open_view()
+
+        async def settle_without_ack(action, *args, **kwargs):
+            self.assertEqual(action, guest.SETTLE)
+            self.catalog["cash"] = 85
+            self.set_state("opening")
+            raise TimeoutError()
+
+        self.client.bridge.command.side_effect = settle_without_ack
+        await self.confirmation()
+        await self.view.task
+        self.client.bridge.command.side_effect = None
+        self.client.bridge.command.reset_mock()
+        self.client.gameplay_seen = time.monotonic()
+        self.client.gameplay["shared_wallet"] = 85
+        await self.view.sync(self.client, True)
+        await self.view.task
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
+
+
+if __name__ == "__main__":
+    unittest.main()

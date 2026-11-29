@@ -1,4 +1,5 @@
 #include "borough_barter.hpp"
+#include "content_paths.hpp"
 #include "guest_armor.hpp"
 #include "guest_item.hpp"
 #include "guest_sickness.hpp"
@@ -15,12 +16,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <format>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -28,6 +31,7 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/NameTypes.hpp>
 #include <Unreal/Rotator.hpp>
 #include <Unreal/UnrealInitializer.hpp>
@@ -37,6 +41,7 @@
 namespace
 {
     namespace U = RC::Unreal;
+    namespace barter_api = silverfish::borough_barter;
     using Lua = RC::LuaMadeSimple::Lua;
     using Address = std::uintptr_t;
     using Guid = std::array<std::uint32_t, 4>;
@@ -1093,6 +1098,7 @@ namespace
         U::FArrayProperty* inventory{};
         U::FArrayProperty* saved{};
         U::FArrayProperty* saved_inventory{};
+        U::FStructProperty* trader_id_property{};
         U::FStructProperty* saved_id{};
         U::FIntProperty* prior_day{};
         U::FIntProperty* day{};
@@ -1108,17 +1114,11 @@ namespace
 
         Guid trader_id{};
 
-        bool bind(Address pawn, Address save, Address stock, Address trader, const Guid& expected)
+        bool bind(Address pawn, Address save, Address stock, U::UObject* trader, std::optional<Guid> expected)
         {
-            if (!pawn || !save || !stock || save == stock || !trader || expected == Guid{}) return false;
-            auto* cls = silverfish::npc_barter::type(silverfish::npc_barter::trader_class);
-            if (!cls) return false;
-            U::UObjectGlobals::ForEachUObject([&](U::UObject* candidate, int, int) {
-                if (reinterpret_cast<Address>(candidate) != trader) return RC::LoopAction::Continue;
-                if (silverfish::npc_barter::live(candidate) && candidate->GetClassPrivate() == cls) actor = candidate;
-                return RC::LoopAction::Break;
-            });
-            if (!actor) return false;
+            if (!pawn || !save || !stock || save == stock ||
+                !exact(trader, silverfish::npc_barter::trader_class)) return false;
+            actor = trader;
             auto* world = static_cast<U::AActor*>(actor)->GetWorld();
             npc = silverfish::npc_barter::linked_npc(actor, world);
             if (!npc || !silverfish::shared_loot::qualify_escrow_owner_in_world(world, pawn, save, stock, owner)) return false;
@@ -1133,12 +1133,11 @@ namespace
                 !bool_value(owner.pawn, STR("Dead"), owner.pawn, false) || !bool_value(actor, STR("Save"), actor, true) ||
                 object(actor, STR("As Game Instance FP")) != instance || object(instance, STR("SaveSlot_Ref")) != owner.stock ||
                 !wallet.bind(instance) || !layout.bind(owner.save)) return false;
-            trader_id = expected;
             inventory = field<U::FArrayProperty>(actor, STR("Inventory"));
             saved = field<U::FArrayProperty>(owner.stock, STR("BarterInventories"));
             auto* record = find<U::UScriptStruct>(barter_record_path);
             auto* entry = saved ? U::CastField<U::FStructProperty>(saved->GetInner()) : nullptr;
-            auto* id = field<U::FStructProperty>(actor, STR("TraderID"));
+            trader_id_property = field<U::FStructProperty>(actor, STR("TraderID"));
             saved_id = field<U::FStructProperty>(record, STR("TraderID_4_F301FE89472A9E41F27630A20A7CBFF4"));
             day = field<U::FIntProperty>(actor, STR("DayGenerated"));
             prior_day = field<U::FIntProperty>(record, STR("Day_6_C06910BA424639E2002A1ABDB6BE5272"));
@@ -1151,14 +1150,28 @@ namespace
             save_inventory = find<U::UFunction>(STR("/Game/Classes/Actors/Barter_BP.Barter_BP_C:SaveInventory"));
             if (!inventory || !layout.row_is(inventory->GetInner()) || !saved_inventory ||
                 !layout.row_is(saved_inventory->GetInner()) || !entry || !record || entry->GetStruct().Get() != record ||
-                !id || !saved_id || id->GetStruct().Get() != layout.guid->GetStruct().Get() ||
-                saved_id->GetStruct().Get() != id->GetStruct().Get() || identity(id, actor) != trader_id ||
+                !trader_id_property || !saved_id || trader_id_property->GetStruct().Get() != layout.guid->GetStruct().Get() ||
+                saved_id->GetStruct().Get() != trader_id_property->GetStruct().Get() ||
                 !day || !prior_day || !min_weapon || !prior_min_weapon || !layout.row_is(value_row) || !quoted ||
                 value_item->GetOuterPrivate() != actor->GetClassPrivate() || value_item->GetNumParms() != 2 ||
                 value_item->GetParmsSize() != 0x58 || !save_inventory ||
                 save_inventory->GetOuterPrivate() != actor->GetClassPrivate() || save_inventory->GetNumParms() != 0 ||
                 save_inventory->GetParmsSize() != 0) return false;
-            return money() >= 0;
+            trader_id = identity(trader_id_property, actor);
+            return trader_id != Guid{} && (!expected || *expected == trader_id) && money() >= 0;
+        }
+
+        bool current() const
+        {
+            silverfish::shared_loot::EscrowOwner observed;
+            return silverfish::npc_barter::linked_npc(actor, owner.world) == npc &&
+                bool_value(actor, STR("bActorIsBeingDestroyed"), actor, false) &&
+                bool_value(npc, STR("bActorIsBeingDestroyed"), npc, false) &&
+                object(actor, STR("MerchantData")) == data && object(actor, STR("As Game Instance FP")) == instance &&
+                identity(trader_id_property, actor) == trader_id &&
+                silverfish::shared_loot::qualify_escrow_owner_in_world(owner.world,
+                    reinterpret_cast<Address>(owner.pawn), reinterpret_cast<Address>(owner.save),
+                    reinterpret_cast<Address>(owner.stock), observed);
         }
 
         Guid identity(U::FStructProperty* field, const void* row) const
@@ -1174,11 +1187,11 @@ namespace
         {
             alignas(std::max_align_t) std::array<std::byte, 0x58> arguments{};
             value_row->InitializeValue_InContainer(arguments.data());
+            const auto cleanup = [this](std::byte* container) { value_row->DestroyValue_InContainer(container); };
+            std::unique_ptr<std::byte, decltype(cleanup)> guard(arguments.data(), cleanup);
             value_row->CopyCompleteValue(value_row->ContainerPtrToValuePtr<void>(arguments.data()), row);
             actor->ProcessEvent(value_item, arguments.data());
-            const auto result = quoted->GetPropertyValueInContainer(arguments.data());
-            value_row->DestroyValue_InContainer(arguments.data());
-            return result;
+            return quoted->GetPropertyValueInContainer(arguments.data());
         }
 
         bool saved_matches() const
@@ -1200,11 +1213,9 @@ namespace
         }
     };
 
-    struct BarterSelection
-    {
-        Guid id;
-        int units;
-    };
+    using BarterSelection = barter_api::NpcBarterSelection;
+    constexpr std::size_t max_barter_selections = 12;
+    constexpr int max_barter_units = 1000000;
 
     bool selections(std::string_view encoded, std::vector<BarterSelection>& rows)
     {
@@ -1214,16 +1225,29 @@ namespace
             const auto boundary = encoded.find(',');
             const auto piece = encoded.substr(0, boundary);
             const auto id = parse_guid(piece.substr(0, 32));
-            if (rows.size() >= 12 || id == Guid{} || piece.size() < 34 || piece[32] != ':' ||
-                std::ranges::any_of(rows, [&id](const auto& prior) { return prior.id == id; })) return false;
+            if (rows.size() >= max_barter_selections || id == Guid{} || piece.size() < 34 || piece[32] != ':' ||
+                std::ranges::any_of(rows, [&id](const auto& prior) { return prior.guid == id; })) return false;
             int units{};
             const auto parsed = std::from_chars(piece.data() + 33, piece.data() + piece.size(), units);
-            if (parsed.ec != std::errc{} || parsed.ptr != piece.data() + piece.size() || units < 1 || units > 1000000)
+            if (parsed.ec != std::errc{} || parsed.ptr != piece.data() + piece.size() || units < 1 || units > max_barter_units)
                 return false;
             rows.push_back({id, units});
             if (boundary == encoded.npos) return true;
             encoded.remove_prefix(boundary + 1);
             if (encoded.empty()) return false;
+        }
+        return true;
+    }
+
+    bool valid_selections(std::span<const BarterSelection> values)
+    {
+        if (values.size() > max_barter_selections) return false;
+        for (std::size_t index = 0; index < values.size(); ++index)
+        {
+            const auto& row = values[index];
+            if (row.guid == Guid{} || row.units < 1 || row.units > max_barter_units ||
+                std::ranges::find(values.first(index), row.guid, &BarterSelection::guid) != values.first(index).end())
+                return false;
         }
         return true;
     }
@@ -1257,8 +1281,189 @@ namespace
         return false;
     }
 
+    struct BarterEvidence
+    {
+        std::vector<barter_api::NpcBarterTransfer> rows;
+        std::size_t bytes{};
+        bool refused{};
+    };
+
+    bool export_barter_row(const NpcBarter& barter, U::FStructProperty* property, const void* row,
+                           U::UClass* type, const Guid& id, int units, std::string& result)
+    {
+        constexpr std::size_t row_limit = 8192;
+        const auto& layout = barter.layout;
+        if (layout.identity(row) != id || layout.klass(row) != type || barter_units(layout, row) != units) return false;
+        U::FString exported;
+        property->ExportTextItem_Direct(exported, row, nullptr, barter.owner.save, U::PPF_Delimited);
+        if (exported.Len() < 2 || static_cast<std::size_t>(exported.Len()) > row_limit) return false;
+        const std::wstring_view text{*exported, static_cast<std::size_t>(exported.Len())};
+        if (!text.starts_with(L'(') || !text.ends_with(L')')) return false;
+        result = RC::to_utf8_string(text);
+        if (result.size() > row_limit || std::ranges::any_of(result, [](unsigned char byte) {
+                return byte < 32 || byte == 127;
+            })) return false;
+
+        Value decoded(property->AllocateAndInitializeValue(), {property});
+        return decoded && property->ImportText_Direct(text.data(), decoded.get(), barter.owner.save, U::PPF_Delimited,
+                                                      nullptr) == text.data() + text.size() &&
+            property->Identical(row, decoded.get());
+    }
+
+    struct BarterPreferences
+    {
+        U::FMapProperty* property{};
+        U::FClassProperty* classes{};
+        U::FDoubleProperty* weights{};
+        U::UClass* base{};
+        U::FScriptMapLayout layout{};
+
+        bool bind(const NpcBarter& barter)
+        {
+            property = field<U::FMapProperty>(barter.actor, STR("SpecificPreferences"));
+            classes = property ? U::CastField<U::FClassProperty>(property->GetKeyProp()) : nullptr;
+            weights = property ? U::CastField<U::FDoubleProperty>(property->GetValueProp()) : nullptr;
+            base = barter.layout.item->GetMetaClass().Get();
+            if (!classes || !weights || !base || classes->GetMetaClass().Get() != base ||
+                classes->GetArrayDim() != 1 || weights->GetArrayDim() != 1 || classes->GetOffset_Internal() != 0 ||
+                weights->GetSize() != sizeof(double)) return false;
+            layout = U::FScriptMap::GetScriptLayout(classes->GetSize(), classes->GetMinAlignment(),
+                weights->GetSize(), weights->GetMinAlignment());
+            return weights->GetOffset_Internal() == layout.ValueOffset && bounded(*rows(barter.actor));
+        }
+
+        U::FScriptMap* rows(U::UObject* actor) const { return property->ContainerPtrToValuePtr<U::FScriptMap>(actor); }
+
+        static bool bounded(const U::FScriptMap& map)
+        {
+            return map.Num() >= 0 && map.Num() <= 256 && map.GetMaxIndex() >= map.Num() && map.GetMaxIndex() <= 1024;
+        }
+
+        bool read(U::UObject* actor, std::vector<barter_api::NpcBarterPreference>& result) const
+        {
+            const auto* map = rows(actor);
+            if (!bounded(*map)) return false;
+            result.reserve(static_cast<std::size_t>(map->Num()));
+            for (int index = 0; index < map->GetMaxIndex(); ++index)
+            {
+                if (!map->IsValidIndex(index)) continue;
+                const auto* entry = map->GetData(index, layout);
+                auto* type = entry ? U::Cast<U::UClass>(classes->GetObjectPropertyValue(entry)) : nullptr;
+                if (!type || type->IsUnreachable() || !type->IsChildOf(base)) return false;
+                auto path = stock_class(type);
+                const auto weight = weights->GetPropertyValueInContainer(entry);
+                if (!silverfish::content_paths::item_class(std::string_view{path}, 512) || !std::isfinite(weight) ||
+                    weight <= 0.0 || weight > 100.0 ||
+                    std::ranges::find(result, path, &barter_api::NpcBarterPreference::item_class) != result.end()) return false;
+                result.push_back({std::move(path), weight});
+            }
+            return static_cast<int>(result.size()) == map->Num();
+        }
+    };
+
+    barter_api::NpcBarterCatalogResult catalog_bound(const NpcBarter& barter)
+    {
+        constexpr std::size_t catalog_text_limit = 128 * 1024;
+        const auto refuse = [](std::string_view error) { return barter_api::NpcBarterCatalogResult{error, {}}; };
+        auto* inventory = barter.inventory;
+        const auto* live_stock = inventory->ContainerPtrToValuePtr<void>(barter.actor);
+        U::FScriptArrayHelper stock(inventory, live_stock);
+        auto* row = U::CastField<U::FStructProperty>(inventory->GetInner());
+        if (!row || stock.Num() < 0 || stock.Num() > 128) return refuse("barter_refused_catalog");
+        if (stock.Num() == 0 && !barter.saved_matches()) return refuse("barter_refused_missing_stock");
+        auto* accepts = field<U::FBoolProperty>(barter.actor, STR("AcceptCash"));
+        auto* seed = field<U::FIntProperty>(barter.actor, STR("RngSeed"));
+        BarterPreferences preferences;
+        if (!accepts || !seed || !preferences.bind(barter)) return refuse("barter_refused_preferences");
+
+        barter_api::NpcBarterCatalog result;
+        result.stock_id = barter.trader_id;
+        result.cash = barter.money();
+        result.seed = seed->GetPropertyValueInContainer(barter.actor);
+        result.minimum_weapon_value = barter.min_weapon->GetPropertyValueInContainer(barter.actor);
+        result.accepts_cash = accepts->GetPropertyValueInContainer(barter.actor);
+        if (result.cash < 0) return refuse("barter_refused_catalog");
+        if (!std::isfinite(result.minimum_weapon_value) || result.minimum_weapon_value < 0.0 ||
+            result.minimum_weapon_value > 1000000.0) return refuse("barter_refused_minimum_weapon_value");
+        const auto day = barter.day->GetPropertyValueInContainer(barter.actor);
+        auto snapshot = copy(inventory, live_stock);
+        auto original_preferences = copy(preferences.property, preferences.rows(barter.actor));
+        if (!snapshot || !original_preferences) return refuse("barter_refused_catalog_before_image");
+
+        // ValueItem initializes missing deterministic per-class tastes. Preserve the effective
+        // values in the reply and restore this stock cache before returning to the game.
+        struct RestorePreferences
+        {
+            U::FWeakObjectPtr trader;
+            U::FMapProperty* map;
+            const void* before;
+            bool verified{};
+
+            bool restore() noexcept
+            {
+                if (verified) return true;
+                auto* actor = trader.Get();
+                if (!silverfish::npc_barter::live(actor)) return false;
+                try
+                {
+                    auto* actual = map->ContainerPtrToValuePtr<void>(actor);
+                    if (!map->Identical(before, actual)) map->CopyCompleteValue(actual, before);
+                    verified = map->Identical(before, actual);
+                }
+                catch (const std::exception&) {}
+                return verified;
+            }
+
+            ~RestorePreferences() { restore(); }
+        } restore{barter.actor, preferences.property, original_preferences.get()};
+
+        const auto read = [&]() -> std::string_view {
+            U::FScriptArrayHelper rows(inventory, snapshot.get());
+            result.items.reserve(static_cast<std::size_t>(rows.Num()));
+            const auto& layout = barter.layout;
+            std::size_t text_bytes{};
+            for (int index = 0; index < rows.Num(); ++index)
+            {
+                const auto* item = rows.GetRawPtr(index);
+                auto* type = U::Cast<U::UClass>(layout.klass(item));
+                if (!type || type->IsUnreachable() || !type->IsChildOf(preferences.base)) return "barter_refused_catalog_item";
+                auto path = stock_class(type);
+                const auto guid = layout.identity(item);
+                const auto weight = layout.weight->GetPropertyValueInContainer(item);
+                const auto value = layout.value->GetPropertyValueInContainer(item);
+                if (guid == Guid{} || std::ranges::find(result.items, guid, &barter_api::NpcBarterOffer::guid) != result.items.end() ||
+                    !silverfish::content_paths::item_class(std::string_view{path}, 512) || value < 0 ||
+                    !std::isfinite(weight) || weight < 0.0 || weight > 100000.0) return "barter_refused_catalog_item";
+                const auto quote = barter.quote(item);
+                if (!silverfish::npc_barter::live(restore.trader.Get())) return "barter_refused_catalog_changed";
+                if (!std::isfinite(quote) || quote < 0.0 || quote > 1000000.0) return "barter_refused_catalog_value";
+
+                std::string text;
+                const auto count = barter_units(layout, item);
+                if (!export_barter_row(barter, row, item, type, guid, count, text) ||
+                    text_bytes + text.size() > catalog_text_limit) return "barter_refused_catalog_row";
+                text_bytes += text.size();
+                result.items.push_back({guid, std::move(path), layout.units->GetPropertyValueInContainer(item),
+                    value, weight, quote, layout.never->GetPropertyValueInContainer(item), std::move(text)});
+            }
+            if (!preferences.read(barter.actor, result.preferences)) return "barter_refused_preferences";
+            if (!barter.current() || !inventory->Identical(snapshot.get(), live_stock) || barter.money() != result.cash ||
+                seed->GetPropertyValueInContainer(barter.actor) != result.seed ||
+                barter.day->GetPropertyValueInContainer(barter.actor) != day ||
+                barter.min_weapon->GetPropertyValueInContainer(barter.actor) != result.minimum_weapon_value ||
+                accepts->GetPropertyValueInContainer(barter.actor) != result.accepts_cash) return "barter_refused_catalog_changed";
+            return {};
+        };
+        std::string_view error;
+        try { error = read(); }
+        catch (const std::exception&) { error = "barter_refused_catalog_read"; }
+        if (!restore.restore()) return refuse("mutation_unverified_npc_barter_catalog_preferences");
+        return error.empty() ? barter_api::NpcBarterCatalogResult{{}, std::move(result)} : refuse(error);
+    }
+
     bool transfer_selection(const NpcBarter& barter, U::FScriptArrayHelper& source, U::FScriptArrayHelper& destination,
-                            const std::vector<BarterSelection>& selections, bool outbound, double& total, std::string& receipt)
+                            std::span<const BarterSelection> selections, bool outbound, double& total, std::string& receipt,
+                            BarterEvidence* evidence)
     {
         const auto& inventory = barter.layout;
         auto* row = U::CastField<U::FStructProperty>(inventory.backpack->GetInner());
@@ -1280,7 +1485,7 @@ namespace
             int selected = -1;
             for (int index = 0; index < source.Num(); ++index)
             {
-                if (inventory.identity(source.GetRawPtr(index)) != choice.id) continue;
+                if (inventory.identity(source.GetRawPtr(index)) != choice.guid) continue;
                 if (selected != -1) return false;
                 selected = index;
             }
@@ -1291,10 +1496,11 @@ namespace
             const auto available = barter_units(inventory, value);
             if (!item || item->IsUnreachable() || inventory.never->GetPropertyValueInContainer(value) ||
                 available < choice.units || (outbound && item->IsChildOf(weapon)) ||
-                !new_identity(choice.id, !outbound)) return false;
+                !new_identity(choice.guid, !outbound)) return false;
+            const auto source_ammo = inventory.units->GetPropertyValueInContainer(source_row);
             const auto partial = choice.units < available;
             Value portion(nullptr, {row}), remainder(nullptr, {row});
-            auto transferred = choice.id;
+            auto transferred = choice.guid;
             if (partial)
             {
                 portion.reset(row->AllocateAndInitializeValue());
@@ -1303,7 +1509,7 @@ namespace
                     barter.owner.pawn, row, value, choice.units, portion.get(), remainder.get())) return false;
                 transferred = inventory.identity(portion.get());
                 if (inventory.klass(portion.get()) != item || inventory.klass(remainder.get()) != item ||
-                    inventory.identity(remainder.get()) != choice.id || contains(source, transferred) ||
+                    inventory.identity(remainder.get()) != choice.guid || contains(source, transferred) ||
                     !new_identity(transferred, true) || barter_units(inventory, portion.get()) != choice.units ||
                     barter_units(inventory, remainder.get()) != available - choice.units) return false;
                 value = portion.get();
@@ -1313,7 +1519,7 @@ namespace
             total += price;
             const auto type = stock_class(item);
             if (type.empty()) return false;
-            receipt += std::format("{}|{}|", outbound ? "give" : "receive", guid_string(choice.id));
+            receipt += std::format("{}|{}|", outbound ? "give" : "receive", guid_string(choice.guid));
             if (partial) receipt += guid_string(transferred) + "|";
             receipt += std::format("{}|{}\n", type, choice.units);
             auto* target = destination.GetRawPtr(destination.AddValue());
@@ -1325,6 +1531,26 @@ namespace
                 if (!row->Identical(source_row, remainder.get())) return false;
             }
             else source.RemoveValues(selected);
+
+            if (evidence)
+            {
+                constexpr std::size_t evidence_limit = 32 * 1024;
+                using Direction = barter_api::NpcBarterDirection;
+                barter_api::NpcBarterTransfer transfer{outbound ? Direction::from_guest : Direction::to_guest,
+                    choice.guid, transferred, type, choice.units, available, source_ammo, {}};
+                const auto* guest_row = outbound ? (partial ? source_row : nullptr) : target;
+                if (!silverfish::content_paths::item_class(std::string_view{type}, 512) ||
+                    (guest_row && !export_barter_row(barter, row, guest_row, item,
+                        outbound ? choice.guid : transferred, outbound ? available - choice.units : choice.units,
+                        transfer.guest_row)) ||
+                    evidence->bytes + transfer.guest_row.size() > evidence_limit)
+                {
+                    evidence->refused = true;
+                    return false;
+                }
+                evidence->bytes += transfer.guest_row.size();
+                evidence->rows.push_back(std::move(transfer));
+            }
         }
         return true;
     }
@@ -1403,78 +1629,68 @@ namespace
         }
     };
 
-    int npc_barter_execute(const Lua& lua)
+    using BarterChoices = std::pair<std::span<const BarterSelection>, std::span<const BarterSelection>>;
+
+    template <typename Select>
+    barter_api::NpcBarterResult exchange_bound(const NpcBarter& barter, std::int64_t cash, bool export_transfers,
+                                               const Select& select)
     {
-        const auto reply = [&](bool okay, std::string_view status, const std::string& rows = {}, int before = 0, int after = 0) {
-            lua.set_bool(okay);
-            lua.set_string(status);
-            lua.set_string(rows);
-            lua.set_integer(before);
-            lua.set_integer(after);
-            return 5;
+        const auto refuse = [](std::string_view status) {
+            return barter_api::NpcBarterResult{false, status, {}, 0, 0, {}};
         };
-        if (!enabled() || lua.get_stack_size() != 8 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) ||
-            !lua.is_integer(4) || !lua.is_string(5) || !lua.is_string(6) || !lua.is_string(7) || !lua.is_integer(8))
-            return reply(false, "barter_refused_arguments");
-        const auto pawn = lua.get_integer();
-        const auto save = lua.get_integer();
-        const auto stock = lua.get_integer();
-        const auto trader = lua.get_integer();
-        const auto identity = parse_guid(lua.get_string());
-        const auto player_selection = lua.get_string();
-        const auto trader_selection = lua.get_string();
-        const auto cash = lua.get_integer();
-        NpcBarter barter;
-        if (pawn <= 0 || save <= 0 || stock <= 0 || trader <= 0 || !barter.bind(pawn, save, stock, trader, identity))
-            return reply(false, "barter_refused_exact_owner_and_trader");
         const auto funds = barter.money();
         if (cash < 0 || cash > funds || (cash && !bool_value(barter.actor, STR("AcceptCash"), barter.actor, true)))
-            return reply(false, "barter_refused_wallet");
+            return refuse("barter_refused_wallet");
         int psychic_amount{};
         if (cash > 1000)
         {
             int count{}, intensity{};
             if (!npc_barter_passive(barter, STR("Skinflint"), count, intensity))
-                return reply(false, "barter_refused_skinflint_cash_effect");
+                return refuse("barter_refused_skinflint_cash_effect");
             if (count)
             {
                 auto* screen = find<U::UClass>(STR("/Game/Classes/GUI/New/BarterScreen.BarterScreen_C"));
                 auto* defaults = screen ? screen->GetClassDefaultObject().Get() : nullptr;
                 auto* maximum = field<U::FIntProperty>(defaults, STR("Max Skin Flint Psy Dmg"));
                 const auto cap = maximum ? maximum->GetPropertyValueInContainer(defaults) : 0;
-                if (cap < 1 || cap > 100) return reply(false, "barter_refused_skinflint_cash_effect");
+                if (cap < 1 || cap > 100) return refuse("barter_refused_skinflint_cash_effect");
                 psychic_amount = static_cast<int>(std::clamp(static_cast<std::int64_t>(cash / 1000) * intensity,
                     std::int64_t{1}, static_cast<std::int64_t>(cap)));
                 if (!silverfish::native_guest_sickness::barter_psy(
                     barter.owner.pawn, barter.owner.save, barter.owner.stock, psychic_amount, false))
-                    return reply(false, "barter_refused_skinflint_cash_effect");
+                    return refuse("barter_refused_skinflint_cash_effect");
             }
         }
-        std::vector<BarterSelection> give, receive;
-        if (!selections(player_selection, give) || !selections(trader_selection, receive) ||
+        const auto choices = select();
+        if (!choices) return refuse("barter_refused_selection");
+        const auto [give, receive] = *choices;
+        if (!valid_selections(give) || !valid_selections(receive) ||
             (give.empty() && cash == 0) || (give.empty() && receive.empty()))
-            return reply(false, "barter_refused_selection");
+            return refuse("barter_refused_selection");
         auto* bag = barter.layout.backpack;
         void* stock_list = barter.inventory->ContainerPtrToValuePtr<void>(barter.actor);
         void* bag_list = bag->ContainerPtrToValuePtr<void>(barter.owner.save);
         void* records = barter.saved->ContainerPtrToValuePtr<void>(barter.owner.stock);
         auto* flags = field<U::FMapProperty>(barter.owner.stock, STR("Flags"));
-        if (!flags) return reply(false, "barter_refused_wallet_schema");
+        if (!flags) return refuse("barter_refused_wallet_schema");
         void* flag_values = flags->ContainerPtrToValuePtr<void>(barter.owner.stock);
         U::FScriptArrayHelper offer(barter.inventory, stock_list), carry(bag, bag_list);
         if (offer.Num() < 1 || offer.Num() > 128 || carry.Num() < 0 || carry.Num() > capacity)
-            return reply(false, "barter_refused_stock_bounds");
+            return refuse("barter_refused_stock_bounds");
         auto old_bag = copy(bag, bag_list), new_bag = copy(bag, bag_list);
         auto old_stock = copy(barter.inventory, stock_list), new_stock = copy(barter.inventory, stock_list);
         auto old_records = copy(barter.saved, records), old_flags = copy(flags, flag_values);
         if (!old_bag || !new_bag || !old_stock || !new_stock || !old_records || !old_flags)
-            return reply(false, "barter_refused_before_image");
+            return refuse("barter_refused_before_image");
         U::FScriptArrayHelper stock_result(barter.inventory, new_stock.get()), bag_result(bag, new_bag.get());
         double player_value{}, trade_value{};
         std::string receipt;
-        if (!transfer_selection(barter, stock_result, bag_result, receive, false, trade_value, receipt) ||
-            !transfer_selection(barter, bag_result, stock_result, give, true, player_value, receipt) ||
-            !keeps_weapon(barter, stock_result)) return reply(false, "barter_refused_stock_selection");
+        BarterEvidence evidence;
+        auto* proof = export_transfers ? &evidence : nullptr;
+        if (!transfer_selection(barter, stock_result, bag_result, receive, false, trade_value, receipt, proof) ||
+            !transfer_selection(barter, bag_result, stock_result, give, true, player_value, receipt, proof) ||
+            !keeps_weapon(barter, stock_result))
+            return refuse(evidence.refused ? "barter_refused_transfer_evidence" : "barter_refused_stock_selection");
         auto* cash_factor = field<U::FDoubleProperty>(barter.data, STR("CashValueMod"));
         auto* targets = field<U::FStructProperty>(barter.data, STR("TargetBalanceMin/Max"));
         auto* faction = field<U::FByteProperty>(barter.npc, STR("Faction"));
@@ -1482,7 +1698,7 @@ namespace
         auto* best = field<U::FDoubleProperty>(vector, STR("X"));
         auto* neutral = field<U::FDoubleProperty>(vector, STR("Y"));
         if (!cash_factor || !targets || targets->GetStruct().Get() != vector || !best || !neutral || !faction)
-            return reply(false, "barter_refused_quote_schema");
+            return refuse("barter_refused_quote_schema");
         const auto* target = targets->ContainerPtrToValuePtr<void>(barter.data);
         const auto ceiling = neutral->GetPropertyValueInContainer(target);
         auto base_minimum = ceiling;
@@ -1494,7 +1710,7 @@ namespace
             auto* points = parameter<U::FIntProperty>(reputation, STR("Points"), 4, true);
             if (!faction_param || !points || reputation->GetOuterPrivate() != barter.instance->GetClassPrivate() ||
                 reputation->GetNumParms() != 4 || reputation->GetParmsSize() != 8)
-                return reply(false, "barter_refused_reputation_quote");
+                return refuse("barter_refused_reputation_quote");
             alignas(int) std::array<std::byte, 8> arguments{};
             faction_param->SetPropertyValueInContainer(arguments.data(), faction_id);
             barter.instance->ProcessEvent(reputation, arguments.data());
@@ -1504,48 +1720,142 @@ namespace
         }
         int haggler{}, amplitude{};
         if (!npc_barter_passive(barter, STR("Haggler"), haggler, amplitude))
-            return reply(false, "barter_refused_passive_quote");
+            return refuse("barter_refused_passive_quote");
         const auto minimum = haggler ? base_minimum * (0.7 * amplitude) : base_minimum;
         const auto cash_value = cash * cash_factor->GetPropertyValueInContainer(barter.data);
         player_value += cash_value;
         const auto total = player_value + trade_value;
         const auto balance = player_value / total;
         if (!std::isfinite(minimum) || minimum <= 0.0 || minimum > 0.95 || !std::isfinite(balance) ||
-            balance < minimum || balance > 1.0) return reply(false, "barter_refused_native_balance");
+            balance < minimum || balance > 1.0) return refuse("barter_refused_native_balance");
         NpcBarterReputation reputation;
         const auto ideal = minimum + 0.05;
         if (balance > ideal)
         {
             auto* factor = field<U::FDoubleProperty>(barter.data, STR("BarterRepFactor"));
-            if (!factor) return reply(false, "barter_refused_reputation_schema");
+            if (!factor) return refuse("barter_refused_reputation_schema");
             const auto surplus = (balance - ideal) / (1.0 - ideal) * total;
             const auto gain = (surplus - cash_value) * factor->GetPropertyValueInContainer(barter.data);
-            if (!reputation.prepare(barter, faction_id, gain)) return reply(false, "barter_refused_reputation_effect");
+            if (!reputation.prepare(barter, faction_id, gain)) return refuse("barter_refused_reputation_effect");
         }
-        bag->CopyCompleteValue(bag_list, new_bag.get());
-        barter.inventory->CopyCompleteValue(stock_list, new_stock.get());
-        reputation.commit(barter);
-        if (cash) barter.wallet.change(barter.instance, static_cast<int>(cash), true);
-        barter.actor->ProcessEvent(barter.save_inventory, nullptr);
-        if (bag->Identical(bag_list, new_bag.get()) && barter.inventory->Identical(stock_list, new_stock.get()) &&
-            barter.money() == funds - cash && reputation.verified(barter) && barter.saved_matches() &&
-            (!psychic_amount || silverfish::native_guest_sickness::barter_psy(
-                barter.owner.pawn, barter.owner.save, barter.owner.stock, psychic_amount, true)))
-            return reply(true, "exchanged", receipt + reputation.receipt(), funds, barter.money());
-        bag->CopyCompleteValue(bag_list, old_bag.get());
-        barter.inventory->CopyCompleteValue(stock_list, old_stock.get());
-        barter.saved->CopyCompleteValue(records, old_records.get());
-        flags->CopyCompleteValue(flag_values, old_flags.get());
-        const bool restored = bag->Identical(bag_list, old_bag.get()) &&
-            barter.inventory->Identical(stock_list, old_stock.get()) && barter.saved->Identical(records, old_records.get()) &&
-            flags->Identical(flag_values, old_flags.get());
-        return reply(false, restored ? "barter_refused_rolled_back" : "mutation_unverified_npc_barter_commit");
+        receipt += reputation.receipt();
+        const auto unchanged = [&] {
+            return bag->Identical(bag_list, old_bag.get()) && barter.inventory->Identical(stock_list, old_stock.get()) &&
+                barter.saved->Identical(records, old_records.get()) && flags->Identical(flag_values, old_flags.get());
+        };
+        if (!barter.current() || !unchanged()) return refuse("barter_refused_stock_selection");
+        const auto remaining_funds = funds - static_cast<int>(cash);
+        bool effect_started{};
+        try
+        {
+            bag->CopyCompleteValue(bag_list, new_bag.get());
+            barter.inventory->CopyCompleteValue(stock_list, new_stock.get());
+            reputation.commit(barter);
+            if (cash) barter.wallet.change(barter.instance, static_cast<int>(cash), true);
+            barter.actor->ProcessEvent(barter.save_inventory, nullptr);
+            if (barter.current() && bag->Identical(bag_list, new_bag.get()) &&
+                barter.inventory->Identical(stock_list, new_stock.get()) && barter.money() == remaining_funds &&
+                reputation.verified(barter) && barter.saved_matches())
+            {
+                if (!psychic_amount) return {true, "exchanged", std::move(receipt), funds, remaining_funds, std::move(evidence.rows)};
+                effect_started = true;
+                if (silverfish::native_guest_sickness::barter_psy(
+                        barter.owner.pawn, barter.owner.save, barter.owner.stock, psychic_amount, true))
+                    return {true, "exchanged", std::move(receipt), funds, remaining_funds, std::move(evidence.rows)};
+                effect_started = false;
+            }
+        }
+        catch (const std::exception&) {}
+
+        if (!barter.current()) return refuse("mutation_unverified_npc_barter_commit");
+        try
+        {
+            bag->CopyCompleteValue(bag_list, old_bag.get());
+            barter.inventory->CopyCompleteValue(stock_list, old_stock.get());
+            barter.saved->CopyCompleteValue(records, old_records.get());
+            flags->CopyCompleteValue(flag_values, old_flags.get());
+            if (!effect_started && barter.current() && unchanged()) return refuse("barter_refused_rolled_back");
+        }
+        catch (const std::exception&) {}
+        return refuse("mutation_unverified_npc_barter_commit");
+    }
+
+    U::UObject* lua_barter_trader(Address address)
+    {
+        U::UObject* result{};
+        U::UObjectGlobals::ForEachUObject([&](U::UObject* candidate, int, int) {
+            if (reinterpret_cast<Address>(candidate) != address) return RC::LoopAction::Continue;
+            if (exact(candidate, silverfish::npc_barter::trader_class)) result = candidate;
+            return RC::LoopAction::Break;
+        });
+        return result;
+    }
+
+    int npc_barter_execute(const Lua& lua)
+    {
+        const auto reply = [&](const barter_api::NpcBarterResult& result) {
+            lua.set_bool(result.exchanged);
+            lua.set_string(result.message);
+            lua.set_string(result.receipt);
+            lua.set_integer(result.wallet_before);
+            lua.set_integer(result.wallet_after);
+            return 5;
+        };
+        if (!enabled() || lua.get_stack_size() != 8 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) ||
+            !lua.is_integer(4) || !lua.is_string(5) || !lua.is_string(6) || !lua.is_string(7) || !lua.is_integer(8))
+            return reply({false, "barter_refused_arguments", {}, 0, 0, {}});
+        const auto pawn = lua.get_integer();
+        const auto save = lua.get_integer();
+        const auto stock = lua.get_integer();
+        const auto trader = lua.get_integer();
+        const auto identity = parse_guid(lua.get_string());
+        const auto player_selection = lua.get_string();
+        const auto trader_selection = lua.get_string();
+        const auto cash = lua.get_integer();
+        NpcBarter barter;
+        if (pawn <= 0 || save <= 0 || stock <= 0 || trader <= 0 || save == stock || identity == Guid{} ||
+            !barter.bind(pawn, save, stock, lua_barter_trader(trader), identity))
+            return reply({false, "barter_refused_exact_owner_and_trader", {}, 0, 0, {}});
+        std::vector<BarterSelection> give, receive;
+        return reply(exchange_bound(barter, cash, false, [&]() -> std::optional<BarterChoices> {
+            if (!selections(player_selection, give) || !selections(trader_selection, receive)) return {};
+            return BarterChoices{give, receive};
+        }));
     }
 
 }
 
 namespace silverfish::borough_barter
 {
+    std::optional<std::vector<NpcBarterSelection>> parse_npc_barter_selection(std::string_view text)
+    {
+        std::vector<NpcBarterSelection> result;
+        if (!selections(text, result)) return {};
+        return result;
+    }
+
+    NpcBarterCatalogResult read_npc_catalog(const NpcBarterCatalogRequest& request)
+    {
+        if (!enabled()) return {"barter_refused_arguments", {}};
+        NpcBarter barter;
+        if (!barter.bind(reinterpret_cast<Address>(request.pawn), reinterpret_cast<Address>(request.detached_save),
+                reinterpret_cast<Address>(request.canonical_save), request.trader, std::nullopt))
+            return {"barter_refused_exact_owner_and_trader", {}};
+        return catalog_bound(barter);
+    }
+
+    NpcBarterResult exchange_npc(const NpcBarterRequest& request)
+    {
+        if (!enabled()) return {false, "barter_refused_arguments", {}, 0, 0, {}};
+        NpcBarter barter;
+        if (!barter.bind(reinterpret_cast<Address>(request.pawn), reinterpret_cast<Address>(request.detached_save),
+                reinterpret_cast<Address>(request.canonical_save), request.trader, request.stock_id))
+            return {false, "barter_refused_exact_owner_and_trader", {}, 0, 0, {}};
+        return exchange_bound(barter, request.cash, request.export_transfers, [&]() -> std::optional<BarterChoices> {
+            return BarterChoices{request.give, request.receive};
+        });
+    }
+
     void register_lua(RC::LuaMadeSimple::Lua& lua)
     {
         lua.register_function("SilverfishTradeNativeBoroughMama", trade<false>);
