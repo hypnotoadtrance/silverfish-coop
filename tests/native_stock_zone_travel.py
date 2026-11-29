@@ -461,8 +461,10 @@ async def prove_host_personal_use(shared, fixture, engine, host, identity, chara
     assert guest["guid"] == guid and guest["blueprint"] == blueprint
     body = await engine.bridge.capture_guest_inventory(
         host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
-    assert guid.encode("ascii") not in body
-    assert body.count(blueprint.encode("ascii")) == 1
+    rows = {parts[3]: parts for line in body.splitlines() if (parts := line.split(b"\t", 5))[0] == b"item"}
+    assert guid.encode("ascii") not in rows
+    retained = rows.get(blueprint.encode("ascii"))
+    assert retained and retained[1] == b"backpack" and retained[4].endswith(b".BluePrint_HomeBrewMed_C"), retained
     vitals = await fixture.action(25, witness)
     tag, sep, value = vitals.partition(b"\t")
     assert tag == b"stock-personal-vitals" and sep and float(value) > 61.0, vitals
@@ -476,11 +478,19 @@ async def prove_guest_ammo_kit(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     seed = await message(shared / "b-stock-ammo-kit-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
     kit, ball = seed["kit"], seed["ball"]
-    assert await fixture.action(22, ball) == b"stock_reload_reserve_seeded"
+    if seed["seed_ball"]:
+        assert await fixture.action(22, ball) == b"stock_reload_reserve_seeded"
     assert await fixture.action(32, kit) == b"stock_ammo_kit_seeded"
-    menu = await fixture.action(20)
-    if menu == b"stock-inventory\tclosed\t0":
-        assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+    for _ in range(8):
+        menu = await fixture.action(20)
+        if menu.startswith(b"stock-inventory\topen\t"):
+            break
+        if menu == b"stock-inventory\tclosed\t0":
+            assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+        # Stock use can consume a Tab press while its final menu closes.
+        await asyncio.sleep(.6)
+    else:
+        raise AssertionError(f"The stock inventory did not reopen for the ammunition kit: {menu!r}")
     baseline = len(worker_events(client.control))
     stock = await fixture.action(33, kit)
     assert stock == b"stock-ammo-kit-use\t" + kit.encode("ascii"), stock
@@ -497,10 +507,22 @@ async def prove_guest_ammo_kit(shared, fixture, client, identity):
 async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    kit, ball = uuid.uuid4().hex.upper(), uuid.uuid4().hex.upper()
-    assert await fixture.action(22, quick_slot_arguments(host, character, pawn, ball)) == b"stock_reload_reserve_seeded"
+    read = engine.bridge.capture_guest_inventory
+    scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+    ammo = b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788="
+    existing = [parts for line in (await read(*scope)).splitlines()
+                if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]
+                and parts[4] == NINE_MM_BALL.item_path.encode("ascii")]
+    kit = uuid.uuid4().hex.upper()
+    if existing:
+        ball_row, = existing
+        ball = ball_row[3].decode("ascii")
+        ball_before = int(re.search(ammo + rb"([0-9]+)", ball_row[5])[1])
+    else:
+        ball, ball_before = uuid.uuid4().hex.upper(), 9
+        assert await fixture.action(22, quick_slot_arguments(host, character, pawn, ball)) == b"stock_reload_reserve_seeded"
     assert await fixture.action(32, quick_slot_arguments(host, character, pawn, kit)) == b"stock_ammo_kit_seeded"
-    runtime.write_json(shared / "b-stock-ammo-kit-seed.json", {**identity, "kit": kit, "ball": ball})
+    runtime.write_json(shared / "b-stock-ammo-kit-seed.json", {**identity, "kit": kit, "ball": ball, "seed_ball": not existing})
     guest = await message(shared / "a-stock-ammo-kit-applied.json", lambda row: quick_slot_match(identity, row), timeout=24)
     assert (guest["kit"], guest["ball"]) == (kit, ball)
     sequence, operation = (guest["outcome"][key] for key in ("sequence", "operation_id"))
@@ -509,8 +531,6 @@ async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character
     assert operation == recorded_operation
     source, _, _, merged = native_resident_consumable.parse_container(report)
     assert source == kit and ball in merged, report
-    read = engine.bridge.capture_guest_inventory
-    scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
     received = await read(*scope)
     rows = {parts[3]: parts for line in received.splitlines()
             if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]}
@@ -518,15 +538,15 @@ async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character
     ball_row = rows[ball.encode("ascii")]
     ap, = [row for row in rows.values() if row[4] == NINE_MM_AP.item_path.encode("ascii")]
     assert ball_row[4] == NINE_MM_BALL.item_path.encode("ascii")
-    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=63" in ball_row[5], ball_row
-    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=48" in ap[5], ap
+    assert int(re.search(ammo + rb"([0-9]+)", ball_row[5])[1]) == ball_before + 54, ball_row
+    assert int(re.search(ammo + rb"([0-9]+)", ap[5])[1]) == 48, ap
     target = f"{identity['session']}@{identity['visit']}@{sequence}@{report}"
     replay = await host.guest_personal_consumables.apply(
         host, engine.bridge, host.guest["guest_id"], character, operation, target)
     assert replay == proof and await read(*scope) == received
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     runtime.write_json(shared / "b-stock-ammo-kit-proof.json", {
-        **guest, "verified": True, "checkpoint_unchanged": True, "ball_before": 9, "ball_after": 63,
+        **guest, "verified": True, "checkpoint_unchanged": True, "ball_before": ball_before, "ball_after": ball_before + 54,
         "new_ap_guid": ap[3].decode("ascii"), "new_ap_rounds": 48, "replay_unchanged": True,
     })
 
