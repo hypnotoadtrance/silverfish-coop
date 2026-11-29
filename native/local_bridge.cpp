@@ -1405,9 +1405,16 @@ namespace
         std::vector<std::int64_t> isolated_intervals;
         std::int64_t max_resident_us{}, max_dispatch_us{};
         std::int64_t max_crate_roll_us{}, max_crate_receipt_us{};
+        silverfish::shared_loot::ResidentOpenPhases crate_open;
+        bool crate_roll_dispatched_early{};
     };
 
     thread_local EngineTickProfile engine_profile;
+
+    bool sampling_isolated_work()
+    {
+        return engine_profile.active && engine_profile.isolated_deadline != BridgeClock::time_point{};
+    }
 
     class IsolatedWorkTimer
     {
@@ -1417,8 +1424,7 @@ namespace
     public:
         explicit IsolatedWorkTimer(std::int64_t& maximum) : maximum(maximum)
         {
-            if (engine_profile.active && engine_profile.isolated_deadline != BridgeClock::time_point{})
-                started = BridgeClock::now();
+            if (sampling_isolated_work()) started = BridgeClock::now();
         }
 
         ~IsolatedWorkTimer()
@@ -2392,6 +2398,7 @@ namespace
         bool sent{}, delivered{};
     };
     thread_local std::deque<ResidentCrateRoll> resident_crate_rolls;
+    thread_local std::uint64_t resident_early_crate_checked{};
     struct ResidentHostDropView
     {
         std::string session, visit, scope, map;
@@ -2413,6 +2420,7 @@ namespace
         silverfish::native_anomaly_fields::clear_ordinary_mobile_effects();
         silverfish::native_anomaly_fields::clear_ordinary_traps();
         resident_crate_rolls.clear();
+        resident_early_crate_checked = 0;
         resident_ladder::clear_guest();
         silverfish::native_guest_item::retire_inventory_layout();
         personal_use::retire_resident_personal_use();
@@ -2771,6 +2779,68 @@ namespace
         publish_resident_crate_roll(resident_crate_rolls.emplace_back(std::move(stored)), visit, pawn);
     }
 
+    bool try_publish_resident_crate(const door::Seat& seat, const silverfish::native_guest_join::OrdinaryVisit& visit,
+        std::string_view pawn, const door_input::ResidentPress& press, bool early)
+    {
+        if (resident_crate_rolls.size() == 8)
+        {
+            const auto old = std::ranges::find(resident_crate_rolls, true, &ResidentCrateRoll::delivered);
+            if (old == resident_crate_rolls.end()) return false;
+            resident_crate_rolls.erase(old);
+        }
+        const auto roll = [&] {
+            const IsolatedWorkTimer timer{engine_profile.max_crate_roll_us};
+            loot::ResidentOpenPhases phases;
+            const auto opened = loot::open_resident_crate(
+                seat.world, press, seat.save, sampling_isolated_work() ? &phases : nullptr);
+            if (opened && opened->error.empty() && phases.sequence &&
+                (!engine_profile.crate_open.sequence || phases.stock_us > engine_profile.crate_open.stock_us))
+            {
+                engine_profile.crate_open = phases;
+                engine_profile.crate_roll_dispatched_early = early;
+            }
+            return opened;
+        }();
+        if (!roll) return false;
+        {
+            const IsolatedWorkTimer timer{engine_profile.max_crate_receipt_us};
+            cache_resident_roll(seat, visit, pawn, press, *roll);
+        }
+        const auto pending = door_input::peek_resident_interaction();
+        if (pending && pending->sequence == press.sequence) door_input::consume_resident_interaction(press.sequence);
+        return true;
+    }
+
+    void dispatch_early_resident_crate(RC::Unreal::UEngine* engine)
+    {
+        namespace guest = silverfish::native_guest_join;
+        namespace items = silverfish::native_guest_item;
+        namespace lockpick = silverfish::native_loot_crate_input;
+        const auto press = door_input::peek_resident_interaction(resident_early_crate_checked);
+        if (!press) return;
+        resident_early_crate_checked = press->sequence;
+        if (!press->component || press->desired_power || press->revive_candidate || press->placed_loose_pickup ||
+            press->broker_station || !press->broker_offer.empty() || press->pawn != resident_doors.pawn.Get()) return;
+        auto* world = RC::Unreal::Cast<RC::Unreal::UWorld>(resident_doors.world.Get());
+        auto* save = resident_doors.save.Get();
+        if (!world || !save || !loot::is_known_resident_crate_press(world, press->component) ||
+            world != silverfish::native_title_startup::command_world(engine) ||
+            party_view::downed(world, static_cast<RC::Unreal::AActor*>(press->pawn)) ||
+            !items::inventory_bootstrap_ready(save) || items::resident_throwable_pending() ||
+            lockpick::peek_resident_lockpick(press->pawn) ||
+            std::ranges::any_of(resident_crate_rolls, [](const ResidentCrateRoll& roll) { return !roll.sent; })) return;
+        const auto observation = guest::observe_ordinary(world, std::nullopt);
+        if (!observation || observation->phase != observation::Phase::connected || !observation->connection) return;
+        const auto& connection = *observation->connection;
+        const auto visit = guest::ordinary_visit(connection);
+        if (!visit || visit->save != save || connection.world != world ||
+            connection.driver != resident_doors.driver.Get()) return;
+        const auto& pawn = connection.pawns.front();
+        if (pawn.actor != press->pawn) return;
+        const door::Seat seat{world, connection.driver, connection.server_connection, connection.controller, pawn.actor, save};
+        try_publish_resident_crate(seat, *visit, pawn.name, *press, true);
+    }
+
     void publish_resident_stock_presses(const door::Seat& seat,
         const silverfish::session_observation::Snapshot& connection,
         const silverfish::native_guest_join::OrdinaryVisit& visit, std::string& board_event, std::string& shop_event)
@@ -2861,27 +2931,7 @@ namespace
                         !door_input::consume_resident_interaction(press->sequence)) return;
                     continue;
                 }
-                if (resident_crate_rolls.size() == 8)
-                    if (const auto old = std::ranges::find(resident_crate_rolls, true, &ResidentCrateRoll::delivered);
-                        old != resident_crate_rolls.end()) resident_crate_rolls.erase(old);
-                if (resident_crate_rolls.size() < 8)
-                {
-                    const auto roll = [&] {
-                        const IsolatedWorkTimer timer{engine_profile.max_crate_roll_us};
-                        return loot::open_resident_crate(seat.world, *press, seat.save);
-                    }();
-                    if (roll)
-                    {
-                        {
-                            const IsolatedWorkTimer timer{engine_profile.max_crate_receipt_us};
-                            cache_resident_roll(seat, visit, pawn, *press, *roll);
-                        }
-                        const auto pending = door_input::peek_resident_interaction();
-                        if (pending && pending->sequence == press->sequence)
-                            door_input::consume_resident_interaction(press->sequence);
-                        continue;
-                    }
-                }
+                if (try_publish_resident_crate(seat, visit, pawn, *press, false)) continue;
             }
             if (press->broker_station)
             {
@@ -3090,7 +3140,11 @@ namespace
             board_view::clear();
             journal::clear();
         }
-        if (now < native_resident_next_sample) return true;
+        if (now < native_resident_next_sample)
+        {
+            if (!retiring && !reply_frame) dispatch_early_resident_crate(engine);
+            return true;
+        }
         native_resident_next_sample = now + resident_status_period;
         const auto current = startup::command_context(engine);
         auto* world = current ? current->world : startup::command_world(engine);
@@ -9848,7 +9902,7 @@ namespace silverfish::local_bridge
         return IsolatedTickSample{sample.count, percentile(50), percentile(99), sample.longest.micros,
             sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames,
             sample.longest.engine_micros, sample.longest.between_micros, sample.max_resident_us, sample.max_dispatch_us,
-            sample.max_crate_roll_us, sample.max_crate_receipt_us};
+            sample.max_crate_roll_us, sample.max_crate_receipt_us, sample.crate_open, sample.crate_roll_dispatched_early};
     }
 
     void append_status_text(std::string& row, std::string_view text)

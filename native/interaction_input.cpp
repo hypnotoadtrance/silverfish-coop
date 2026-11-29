@@ -3999,7 +3999,12 @@ namespace silverfish::native_interaction_input
 
     std::optional<ResidentPress> peek_resident_interaction()
     {
-        if (!available() || !resident.count) return {};
+        return peek_resident_interaction(0);
+    }
+
+    std::optional<ResidentPress> peek_resident_interaction(std::uint64_t inspected_sequence)
+    {
+        if (!available() || !resident.count || resident.receipts[resident.first].sequence == inspected_sequence) return {};
         const auto now = Clock::now();
         auto* pawn = resident.binding.pawn.Get();
         if (now >= resident.binding.expires || !live_scope(resident.binding) ||

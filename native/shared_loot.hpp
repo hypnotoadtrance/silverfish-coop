@@ -50,11 +50,22 @@ namespace silverfish::shared_loot
         bool invoked{};
     };
 
+    // The isolated fixture requests this for one exact resident press. Spawn
+    // time is part of stock time, and an unreached phase retains its zero value.
+    struct ResidentOpenPhases
+    {
+        std::uint64_t sequence{};
+        std::int64_t admission_us{}, trait_us{}, qualify_us{}, bind_us{}, stock_us{};
+        std::int64_t spawn_us{}, spawn_calls{}, verify_us{};
+    };
+
     const authored_loot::Profile* authored_profile(RC::Unreal::UObject* crate);
+    bool is_known_resident_crate_press(RC::Unreal::UWorld* world, RC::Unreal::UObject* box);
     std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
-        const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save);
+        const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save,
+        ResidentOpenPhases* phases = nullptr);
     bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         RC::Unreal::UObject* pawn);

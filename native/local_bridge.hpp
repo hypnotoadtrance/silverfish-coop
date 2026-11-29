@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shared_loot.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -19,6 +21,8 @@ namespace silverfish::local_bridge
         std::int64_t intervals, p50_us, p99_us, max_us, max_pre_us, max_engine_us, viewport_frames;
         std::int64_t longest_frame_engine_us, longest_frame_between_us, max_resident_us, max_dispatch_us;
         std::int64_t max_crate_roll_us, max_crate_receipt_us;
+        shared_loot::ResidentOpenPhases crate_open;
+        bool crate_roll_dispatched_early;
     };
     bool start_isolated_tick_sample();
     std::optional<IsolatedTickSample> finish_isolated_tick_sample();

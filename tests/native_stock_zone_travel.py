@@ -3134,6 +3134,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", sample_crossroads_transport(shared, fixture, client, identity, "a"),
                                name="crossroads-transport", timeout=44 if CROSSROADS_STATUS_MEMORY_TRIAL else 26)
+        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
+            from . import _native_stock_crate_live_fixture as crates
+
+            await crates.run_optional(shared, identity, "a", crates.guest(
+                shared, fixture, client, identity, crate=crates.CROSSROADS_CRATE, name="crossroads-crate"),
+                name="crossroads-crate", area=CROSSROADS)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -3637,6 +3643,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
             await run_optional(shared, guest, "b", sample_crossroads_transport(shared, fixture, host, guest, "b"),
                                name="crossroads-transport", timeout=44 if CROSSROADS_STATUS_MEMORY_TRIAL else 26)
+        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
+            from . import _native_stock_crate_live_fixture as crates
+
+            await crates.run_optional(shared, guest, "b", crates.host(
+                shared, fixture, engine, host, guest, character, pawn, checkpoint,
+                crate=crates.CROSSROADS_CRATE, name="crossroads-crate"), name="crossroads-crate", area=CROSSROADS)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 

@@ -1597,12 +1597,23 @@ namespace
     std::string finish_frame_sample(std::string_view label)
     {
         if (const auto sample = silverfish::local_bridge::finish_isolated_tick_sample())
-            return std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        {
+            auto row = std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 label, sample->intervals, sample->p50_us, sample->p99_us, sample->max_us,
                 sample->max_pre_us, sample->max_engine_us, sample->viewport_frames,
                 sample->longest_frame_engine_us, sample->longest_frame_between_us,
                 sample->max_resident_us, sample->max_dispatch_us,
                 sample->max_crate_roll_us, sample->max_crate_receipt_us);
+            if (label == "stock-crate-frame-sample")
+            {
+                const auto& phases = sample->crate_open;
+                row += std::format("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", phases.sequence,
+                    phases.admission_us, phases.trait_us, phases.qualify_us, phases.bind_us,
+                    phases.stock_us, phases.spawn_us, phases.spawn_calls, phases.verify_us,
+                    sample->crate_roll_dispatched_early ? 1 : 0);
+            }
+            return row;
+        }
         return "stock_frame_sample_empty";
     }
 
@@ -1639,10 +1650,11 @@ namespace
     }
 
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
-    std::string observatory_crate_frame_fixture(const Seat& seat, unsigned action)
+    std::string stock_crate_frame_fixture(const Seat& seat, unsigned action)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
-        if (!world || session::world_package(world) != stock_overlaps[0].map)
+        const auto map = session::world_package(world);
+        if (map != stock_overlaps[0].map && map != stock_overlaps[1].map)
             return "stock_crate_frame_sample_wrong_world";
         if (action == 178)
             return silverfish::local_bridge::start_isolated_tick_sample()
@@ -1853,8 +1865,9 @@ namespace
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
                 if (request->action >= 178 && request->action <= 179 && lease->role == Role::client &&
                     stock_crate_fixture_enabled() && crossroads_frame_fixture_enabled())
-                    result = observatory_crate_frame_fixture(native_scene->seat, request->action);
-                else if (request->action >= 9 && request->action <= 14 && stock_crate_fixture_enabled())
+                    result = stock_crate_frame_fixture(native_scene->seat, request->action);
+                else if (((request->action >= 9 && request->action <= 14) || request->action == 187) &&
+                    stock_crate_fixture_enabled())
                     result = stock_crate_fixture_run(native_scene->seat, *request, lease->role);
                 else
 #endif
@@ -1890,7 +1903,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action >= 5 && action <= 8 && stock_door_fixture_enabled();
 #endif
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
-    action_enabled |= action >= 9 && action <= 14 && stock_crate_fixture_enabled();
+    action_enabled |= ((action >= 9 && action <= 14) || action == 187) && stock_crate_fixture_enabled();
     action_enabled |= action >= 178 && action <= 179 && stock_crate_fixture_enabled() && crossroads_frame_fixture_enabled();
 #endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
@@ -1931,7 +1944,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
-        strnlen_s(pawn, 513) > 512 || ((action >= 2 && action <= 5 || action == 8 || action == 10 || action == 11) &&
+        strnlen_s(pawn, 513) > 512 || ((action >= 2 && action <= 5 || action == 8 || action == 10 || action == 11 ||
+            action == 187) &&
             !std::string_view{pawn}.starts_with("Player_FP_C ")))
         return 0;
     std::lock_guard lock(zone_fixture_mutex);

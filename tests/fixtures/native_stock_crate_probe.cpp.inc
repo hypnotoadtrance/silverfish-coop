@@ -12,7 +12,19 @@ namespace silverfish::stock_door_fixture
 namespace
 {
     constexpr std::string_view stock_crate_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+    constexpr std::string_view stock_crossroads_crate_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr auto stock_crate_flag = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF";
+
+    bool stock_fixture_publish_guest_pose(const Seat&, U::AActor*);
+    bool stock_fixture_restore_guest_pose(const Seat&, U::AActor*, const U::FVector&, const U::FRotator&);
+
+    struct CrossroadsCrateStage
+    {
+        U::FWeakObjectPtr world, driver, guest, connection;
+        U::FVector original;
+        U::FRotator facing;
+    };
+    CrossroadsCrateStage crossroads_crate_stage;
 
     bool stock_crate_fixture_enabled()
     {
@@ -216,11 +228,48 @@ namespace
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
-        if (session::world_package(world) != stock_crate_map || !bool_field(pawn, STR("Dead"), false))
+        const auto map = session::world_package(world);
+        const bool crossroads = map == stock_crossroads_crate_map;
+        if ((!crossroads && map != stock_crate_map) || !bool_field(pawn, STR("Dead"), false))
             return "crate_fixture_wrong_stock_world";
-        if (role == Role::client && request.action == 13) return stock_crate_pickup(seat, request.pawn);
-        if (role == Role::client && request.action == 14) return stock_crate_inventory(seat, request.pawn);
-        const auto path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
+        if (role == Role::client && !crossroads && request.action == 13) return stock_crate_pickup(seat, request.pawn);
+        if (role == Role::client && !crossroads && request.action == 14) return stock_crate_inventory(seat, request.pawn);
+
+        auto& staged = crossroads_crate_stage;
+        const bool restore = request.action == 187;
+        if (restore && (!crossroads || role != Role::host)) return "crate_fixture_wrong_role";
+        U::AActor* guest{};
+        U::UObject* peer_connection{};
+        U::UObject* driver{};
+        if (role == Role::host && (request.action == 10 || request.action == 11 || restore))
+        {
+            const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), pawn, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "crate_fixture_roster_unavailable";
+            const auto& peer = roster.roster->guests.front();
+            guest = peer.pawn;
+            peer_connection = peer.connection;
+            driver = roster.roster->driver;
+            if (!guest || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
+                !bool_field(guest, STR("Dead"), false)) return "crate_fixture_guest_not_exact";
+            if (crossroads)
+            {
+                if (staged.world.Get() != world) staged = {};
+                if (staged.world.Get() && (staged.driver.Get() != driver || staged.guest.Get() != guest ||
+                    staged.connection.Get() != peer_connection)) return "crate_fixture_stage_owner_changed";
+                if (restore)
+                {
+                    if (!staged.world.Get()) return "stock-crate-stage-restored\tno-stage";
+                    if (!stock_fixture_restore_guest_pose(seat, guest, staged.original, staged.facing))
+                        return "crate_fixture_stage_restore_unverified";
+                    const auto position = staged.original;
+                    staged = {};
+                    return std::format("stock-crate-stage-restored\t{:.6f}\t{:.6f}\t{:.6f}",
+                        position.X(), position.Y(), position.Z());
+                }
+            }
+        }
+        const auto path = world->GetPathName() + (crossroads ? STR(":PersistentLevel.LootCrate_Small_BP_C_3")
+                                                            : STR(":PersistentLevel.LootCrate_Small_BP_C_1"));
         auto* crate = find<U::UObject>(path.c_str());
         if (!live(crate) || silverfish::shared_loot::authored_crate_world(crate) != world ||
             !silverfish::shared_loot::authored_profile(crate) ||
@@ -241,14 +290,14 @@ namespace
         if (!point) return "crate_fixture_stock_center_unavailable";
         if (request.action == 12 && role == Role::client)
             return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
-        if (role != Role::host || (request.action != 10 && request.action != 11))
-            return "crate_fixture_wrong_role";
-        const auto roster = session::observe_host_roster(world, stock_crate_map, seat.controller.Get(), pawn, 1);
-        if (!roster.roster || roster.roster->guests.size() != 1) return "crate_fixture_roster_unavailable";
-        const auto& peer = roster.roster->guests.front();
-        auto* guest = peer.pawn;
-        if (!guest || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
-            !bool_field(guest, STR("Dead"), false)) return "crate_fixture_guest_not_exact";
-        return stock_crate_approach(guest, pawn, crate, box, *point, request.action == 11);
+        if (!guest) return "crate_fixture_wrong_role";
+        if (crossroads && !staged.world.Get())
+            staged = {world, driver, guest, peer_connection, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
+        const auto result = stock_crate_approach(guest, pawn, crate, box, *point, request.action == 11);
+        if (!crossroads || result != "stock_crate_approach_positioned") return result;
+        if (!stock_fixture_publish_guest_pose(seat, guest)) return "crate_fixture_stage_publish_unavailable";
+        const auto position = guest->K2_GetActorLocation();
+        return std::format("stock_crate_approach_positioned\t{:.6f}\t{:.6f}\t{:.6f}",
+            position.X(), position.Y(), position.Z());
     }
 }

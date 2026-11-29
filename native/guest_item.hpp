@@ -75,6 +75,7 @@ namespace silverfish::native_guest_item
     };
 
     std::optional<ThrowableIntent> observe_resident_throwable(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    bool resident_throwable_pending();
     void consume_resident_throwable(std::uint64_t sequence);
     void retire_resident_throwables();
     DetachedThrowable throw_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view guid,

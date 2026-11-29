@@ -7799,6 +7799,11 @@ std::optional<silverfish::native_guest_item::ThrowableIntent> silverfish::native
     return {};
 }
 
+bool silverfish::native_guest_item::resident_throwable_pending()
+{
+    return Unreal::IsInGameThreadRaw() && !resident_throws.empty();
+}
+
 void silverfish::native_guest_item::consume_resident_throwable(std::uint64_t sequence)
 {
     if (Unreal::IsInGameThreadRaw() && !resident_throws.empty() && resident_throws.front().sequence == sequence)

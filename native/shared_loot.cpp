@@ -38,6 +38,8 @@
 
 namespace silverfish::shared_loot
 {
+    static const authored_loot::Profile* known_authored_profile(RC::Unreal::UObject* crate,
+        std::basic_string_view<RC::Unreal::TCHAR> path);
     static RC::Unreal::UWorld* checked_crate_world(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
         RC::Unreal::UWorld* expected_world, std::string_view* failure = nullptr);
     static bool check_crate_settings(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
@@ -185,6 +187,7 @@ namespace
         Unreal::UObject* pawn;
         Unreal::UClass* type;
         const silverfish::authored_loot::Profile* profile;
+        silverfish::shared_loot::ResidentOpenPhases* phases;
     };
 
     struct Context
@@ -720,6 +723,7 @@ namespace
     struct SpawnObservation
     {
         void* output{};
+        std::int64_t timing_started{};
         bool guaranteed{};
         bool finished{};
         bool actor_returned{};
@@ -780,6 +784,7 @@ namespace
     {
         const Context& context;
         const Schema& schema;
+        silverfish::shared_loot::ResidentOpenPhases* phases{};
         std::array<Unreal::FWeakObjectPtr, max_container_slots> items{};
         std::array<bool, max_container_slots> produced{};
         std::array<std::string, max_container_slots> item_classes{};
@@ -1007,10 +1012,12 @@ namespace
         scope.schema.item->SetObjectPropertyValue(out, nullptr);
         prepared.output = out;
         prepared.guaranteed = scope.schema.guaranteed->GetPropertyValueInContainer(locals);
+        if (scope.phases) prepared.timing_started = timing_us();
     }
 
     void capture_item(OpenScope& scope, Iteration& iteration, Unreal::UObject* component, Unreal::FFrame& frame)
     {
+        const auto timing_returned = scope.phases ? timing_us() : 0;
         const auto index = spawner_index(scope.context, component);
         if (index < 0) return;
         auto* out = stock_spawn_output(scope, iteration, component, frame);
@@ -1022,6 +1029,11 @@ namespace
             return;
         }
         spawn.finished = true;
+        if (scope.phases)
+        {
+            scope.phases->spawn_us += timing_returned - spawn.timing_started;
+            ++scope.phases->spawn_calls;
+        }
         auto* actor = scope.schema.item->GetObjectPropertyValue(out);
         if (!actor) return;
         if (!live(actor) || !actor->IsA(scope.schema.actor_type) || !authority(actor, scope.context.world))
@@ -1211,10 +1223,17 @@ namespace
         if (force_nonempty && pried) return open_receipt(false, "stock_loot_pry_fixture_scope_unavailable");
         if (force_nonempty && !seeded_fixture_enabled())
             return open_receipt(false, "stock_loot_fixture_seed_unavailable");
+        auto* phases = resident ? resident->phases : nullptr;
+        GuestOpenTiming native_timing;
         GuestOpenTiming* timing{};
         if constexpr (guest)
         {
-            if (guest_press && guest_open_timing_armed)
+            if (phases)
+            {
+                native_timing.qualify_started = timing_us();
+                timing = &native_timing;
+            }
+            else if (guest_press && guest_open_timing_armed)
             {
                 guest_open_timing_armed = false;
                 guest_open_timing = {guest_press, timing_us()};
@@ -1224,7 +1243,11 @@ namespace
         if (const auto failure = qualify(stock_path, addresses[0], addresses[1], addresses[2],
                                          addresses[3], addresses[4], context, guest, resident); !failure.empty())
             return open_receipt(false, failure);
-        if (timing) timing->qualified = timing_us();
+        if (timing)
+        {
+            timing->qualified = timing_us();
+            if (phases) phases->qualify_us = timing->qualified - timing->qualify_started;
+        }
         Unreal::UClass* key{};
         if (!pried && !powered && context.profile->stock_class->pry_entry && read_bool(context.crate, STR("Locked"), true))
         {
@@ -1266,12 +1289,16 @@ namespace
         OpenParams input;
         schema.opener->SetObjectPropertyValue(schema.opener->ContainerPtrToValuePtr<void>(&input), context.pawn);
         schema.hit_component->SetObjectPropertyValue(schema.hit_component->ContainerPtrToValuePtr<void>(&input), context.box);
-        OpenScope scope{context, schema};
+        OpenScope scope{context, schema, phases};
         if (context.profile->stock_class->armor_first && !scope.armor.predict(context))
             return open_receipt(false, "stock_armor_locker_stream_unavailable");
         if (force_nonempty) scope.fixture = &fixture;
         bool restored = true;
-        if (timing) timing->stock_started = timing_us();
+        if (timing)
+        {
+            timing->stock_started = timing_us();
+            if (phases) phases->bind_us = timing->stock_started - timing->qualified;
+        }
         {
             ActiveOpen guard(scope);
             if (pried || powered)
@@ -1284,7 +1311,11 @@ namespace
             else context.crate->ProcessEvent(schema.open, &input);
             if (force_nonempty) restored = fixture.restore();
         }
-        if (timing) timing->stock_returned = timing_us();
+        if (timing)
+        {
+            timing->stock_returned = timing_us();
+            if (phases) phases->stock_us = timing->stock_returned - timing->stock_started;
+        }
 
         const bool looted = crate_on_seat(context.crate, context.world, guest, context.profile) &&
             read_bool(context.crate, STR("Looted"), true);
@@ -1357,7 +1388,11 @@ namespace
                 latest_roll.resident_profile = resident->profile;
             }
         }
-        if (timing) timing->verified = timing_us();
+        if (timing)
+        {
+            timing->verified = timing_us();
+            if (phases) phases->verify_us = timing->verified - timing->stock_returned;
+        }
         const std::string_view detail = force_nonempty ? "opened_fixture_seeded" : "opened";
         return open_receipt(ok, ok ? detail : scope.problem, looted, items, slots, traits, true);
     }
@@ -1707,9 +1742,11 @@ namespace silverfish::shared_loot
 {
     namespace
     {
-        const authored_loot::Profile* resident_crate_profile(Unreal::UObject* actor, Unreal::UWorld* world)
+        const authored_loot::Profile* resident_crate_profile(Unreal::UObject* actor, Unreal::UWorld* world,
+            bool known_only = false)
         {
-            const auto* profile = authored_profile(actor);
+            if (!live(actor)) return nullptr;
+            const auto* profile = known_only ? known_authored_profile(actor, actor->GetPathName()) : authored_profile(actor);
             if (!profile || profile->discovery_index || profile->runtime_id) return nullptr;
             const auto* type = profile->stock_class;
             const bool ordinary_lock = type == &authored_loot::small_locker || type == &authored_loot::secure_locker ||
@@ -1718,6 +1755,22 @@ namespace silverfish::shared_loot
                 electronic_locker::is_electronic(*profile)) return nullptr;
             return checked_crate_world(actor, profile, world) ? profile : nullptr;
         }
+
+        const authored_loot::Profile* resident_crate_at_box(Unreal::UWorld* world, Unreal::UObject* box,
+            bool known_only = false)
+        {
+            if (!live(box)) return nullptr;
+            auto* actor = box->GetOuterPrivate();
+            const auto* profile = resident_crate_profile(actor, world, known_only);
+            if (!profile || object_field(actor, STR("Box")) != box ||
+                (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false))) return nullptr;
+            return profile;
+        }
+    }
+
+    bool is_known_resident_crate_press(Unreal::UWorld* world, Unreal::UObject* box)
+    {
+        return Unreal::IsInGameThreadRaw() && world && resident_crate_at_box(world, box, true);
     }
 
     std::size_t resident_crate_capacity(Unreal::UWorld* world, Unreal::UObject* crate)
@@ -1739,26 +1792,34 @@ namespace silverfish::shared_loot
     }
 
     std::optional<ResidentRoll> open_resident_crate(Unreal::UWorld* world,
-        const native_interaction_input::ResidentPress& press, Unreal::UObject* save)
+        const native_interaction_input::ResidentPress& press, Unreal::UObject* save, ResidentOpenPhases* phases)
     {
+        const auto admission_started = phases ? timing_us() : 0;
+        if (phases) *phases = {};
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
             opening || !world || !live(press.component) || !live(press.pawn)) return {};
         auto* actor = press.component->GetOuterPrivate();
-        const auto* profile = resident_crate_profile(actor, world);
-        if (!profile || object_field(actor, STR("Box")) != press.component) return {};
-        if (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)) return {};
+        const auto* profile = resident_crate_at_box(world, press.component);
+        if (!profile) return {};
         const auto current = native_interaction_input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
             current->pawn != press.pawn) return {};
         ResidentRoll report{actor, RC::to_utf8_string(actor->GetFullName())};
+        const auto trait_started = phases ? timing_us() : 0;
+        if (phases)
+        {
+            phases->sequence = press.sequence;
+            phases->admission_us = trait_started - admission_started;
+        }
         static const Unreal::FName lucky{STR("LuckyLooter"), Unreal::FNAME_Add};
         report.trait = native_enemy_loot::save_passive_source(save, lucky);
+        if (phases) phases->trait_us = timing_us() - trait_started;
         if (report.trait.empty())
         {
             report.error = "native_loot_trait_schema_unavailable";
             return report;
         }
-        const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile};
+        const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile, phases};
         const auto result = run_open<true>(nullptr,
             {address(actor), address(press.pawn), address(press.component), address(save), address(save)},
             report.trait != "none", static_cast<std::int64_t>(press.sequence), false, false, 0, &resident);
@@ -1890,16 +1951,15 @@ namespace silverfish::shared_loot
         }
     }
 
-    const authored_loot::Profile* authored_profile(Unreal::UObject* crate)
+    static const authored_loot::Profile* known_authored_profile(Unreal::UObject* crate,
+        std::basic_string_view<Unreal::TCHAR> path)
     {
-        if (!live(crate)) return nullptr;
         static const auto profiles_by_path = [] {
             std::unordered_map<std::basic_string_view<Unreal::TCHAR>, const authored_loot::Profile*> index;
             index.reserve(authored_loot::profiles.size());
             for (const auto& profile : authored_loot::profiles) index.emplace(profile.actor, &profile);
             return index;
         }();
-        const auto path = crate->GetPathName();
         const auto match = profiles_by_path.find(path);
         if (match != profiles_by_path.end() &&
             crate->GetClassPrivate() == find<Unreal::UClass>(match->second->stock_class->actor_class))
@@ -1908,6 +1968,14 @@ namespace silverfish::shared_loot
             auto* world = crate_level_world(actor);
             if (world && actor->GetLevel() == object_field(world, STR("PersistentLevel"))) return match->second;
         }
+        return nullptr;
+    }
+
+    const authored_loot::Profile* authored_profile(Unreal::UObject* crate)
+    {
+        if (!live(crate)) return nullptr;
+        auto path = crate->GetPathName();
+        if (const auto* profile = known_authored_profile(crate, path)) return profile;
         if (!Unreal::IsInGameThreadRaw()) return nullptr;
         if (!crate->HasAnyFlags(Unreal::RF_WasLoaded)) return runtime_profile(crate);
         auto* type = crate->GetClassPrivate();

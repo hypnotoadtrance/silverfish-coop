@@ -35,6 +35,7 @@ namespace silverfish::native_interaction_input
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
     bool configure_resident_host_interaction(const session_observation::Snapshot& snapshot, std::string_view scope);
     std::optional<ResidentPress> peek_resident_interaction();
+    std::optional<ResidentPress> peek_resident_interaction(std::uint64_t inspected_sequence);
     std::optional<std::uint64_t> reserve_resident_interaction_sequence();
     bool consume_resident_interaction(std::uint64_t sequence);
 
