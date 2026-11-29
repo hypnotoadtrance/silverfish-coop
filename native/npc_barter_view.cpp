@@ -1,5 +1,6 @@
 #include "npc_barter_view.hpp"
 
+#include "barter_row_text.hpp"
 #include "borough_barter.hpp"
 #include "campaign_npc.hpp"
 #include "content_paths.hpp"
@@ -321,7 +322,7 @@ namespace
         U::FClassProperty* type = field<U::FClassProperty>(schema, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
         U::FIntProperty* ammo = field<U::FIntProperty>(schema, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
         U::FIntProperty* value = field<U::FIntProperty>(schema, STR("Value_15_5D96101F4BADB44D9DC5F0BD5F8A35C9"));
-        U::FDoubleProperty* weight = field<U::FDoubleProperty>(schema, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
+        U::FDoubleProperty* weight = field<U::FDoubleProperty>(schema, silverfish::barter_row_text::weight_name);
         U::FBoolProperty* never_drop = field<U::FBoolProperty>(schema, STR("NeverDrop_21_57B44A714ED0B2B1776A5DA7627B4A8D"));
         U::FStructProperty* payload = field<U::FStructProperty>(schema, STR("DataStruct_30_7A0DD7674F2FE505BF65209B6B2BCA59"));
         std::array<U::FIntProperty*, 4> words{};
@@ -407,13 +408,17 @@ namespace
             if (!expected) return false;
             const auto input = RC::to_wstring(text);
             const auto* end = property->ImportText_Direct(input.c_str(), destination, owner, U::PPF_Delimited, nullptr);
+            const auto exact_weight = weight->GetPropertyValueInContainer(destination);
             if (end != input.data() + input.size() || identity(destination) != id ||
                 type->GetObjectPropertyValue(type->ContainerPtrToValuePtr<void>(destination)) != expected ||
                 ammo->GetPropertyValueInContainer(destination) != ammunition ||
-                !std::isfinite(weight->GetPropertyValueInContainer(destination))) return false;
+                !std::isfinite(exact_weight)) return false;
             U::FString output;
             property->ExportTextItem_Direct(output, destination, nullptr, owner, U::PPF_Delimited);
-            return output.Len() == static_cast<int>(input.size()) && std::wstring_view{*output, input.size()} == input;
+            if (output.Len() < 2 || static_cast<std::size_t>(output.Len()) > max_item_bytes) return false;
+            std::wstring corrected;
+            std::wstring_view canonical{*output, static_cast<std::size_t>(output.Len())};
+            return silverfish::barter_row_text::preserve_weight(canonical, corrected, exact_weight) && canonical == input;
         }
 
         bool import(U::FStructProperty* property, U::UObject* owner, void* destination,

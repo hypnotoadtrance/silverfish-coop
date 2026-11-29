@@ -1,4 +1,5 @@
 #include "borough_barter.hpp"
+#include "barter_row_text.hpp"
 #include "content_paths.hpp"
 #include "guest_armor.hpp"
 #include "guest_item.hpp"
@@ -258,7 +259,7 @@ namespace
         U::FClassProperty* item = field<U::FClassProperty>(type, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
         U::FIntProperty* units = field<U::FIntProperty>(type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
         U::FIntProperty* value = field<U::FIntProperty>(type, STR("Value_15_5D96101F4BADB44D9DC5F0BD5F8A35C9"));
-        U::FDoubleProperty* weight = field<U::FDoubleProperty>(type, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
+        U::FDoubleProperty* weight = field<U::FDoubleProperty>(type, silverfish::barter_row_text::weight_name);
         U::FStructProperty* guid = field<U::FStructProperty>(type, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
         U::FNameProperty* tag = field<U::FNameProperty>(type, STR("DataTag_22_F7E8E22945F4F943ADE1AE85C4A2B99D"));
         U::FStructProperty* data = field<U::FStructProperty>(type, STR("DataStruct_30_7A0DD7674F2FE505BF65209B6B2BCA59"));
@@ -1304,8 +1305,11 @@ namespace
         property->ExportTextItem_Direct(exported, row, nullptr, barter.owner.save, U::PPF_Delimited);
         if (exported.Len() < 2 || static_cast<std::size_t>(exported.Len()) > row_limit)
             return "barter_refused_catalog_row_export_size";
-        const std::wstring_view text{*exported, static_cast<std::size_t>(exported.Len())};
+        std::wstring_view text{*exported, static_cast<std::size_t>(exported.Len())};
         if (!text.starts_with(L'(') || !text.ends_with(L')')) return "barter_refused_catalog_row_export_shape";
+        std::wstring exact;
+        if (!silverfish::barter_row_text::preserve_weight(text, exact, layout.weight->GetPropertyValueInContainer(row)))
+            return "barter_refused_catalog_row_weight_text";
         result = RC::to_utf8_string(text);
         if (result.size() > row_limit) return "barter_refused_catalog_row_wire_size";
         if (std::ranges::any_of(result, [](unsigned char byte) { return byte < 32 || byte == 127; }))
