@@ -167,9 +167,16 @@ namespace
 
     bool stock_party_interact(U::AActor* pawn)
     {
-        return stock_party_input_pair(pawn, STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact"),
+        auto* held = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
+        if (!held || held->GetPropertyValueInContainer(pawn)) return false;
+        const U::FWeakObjectPtr owner{pawn};
+        if (!stock_party_input_pair(pawn, STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact"),
             STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_19"),
-            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21"));
+            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21")) ||
+            owner.Get() != pawn) return false;
+        // Match the private stock Interact fixture's release after the synthetic edges.
+        held->SetPropertyValueInContainer(pawn, false);
+        return true;
     }
 
     constexpr auto stock_party_primary = STR("/Game/Classes/Player/Player_Inputs/IA_Use_Primary.IA_Use_Primary");

@@ -700,6 +700,14 @@ async def prove_stock_guest_clock(shared, worker, identity, side):
     runtime.write_json(path, {**identity, "projection": clock, "widget": widget, "verified": True})
 
 
+async def dismount_stock_ladder(fixture, actor):
+    async with asyncio.timeout(4):
+        while (reply := await fixture.action(128, actor)) == b"zone_fixture_pause_lease_unavailable":
+            await asyncio.sleep(.1)
+    assert reply == b"stock-ladder-dismount-dispatched", reply
+    await observe_stock_ladder(fixture, actor, "released")
+
+
 async def prove_guest_stock_ladder(shared, fixture, client, identity):
     from ._native_stock_guest_prop_proof_fixture import await_stock_guest_prop_approach
 
@@ -726,15 +734,14 @@ async def prove_guest_stock_ladder(shared, fixture, client, identity):
     try:
         await observe_stock_ladder(fixture, actor, "mounted")
         await message(shared / "b-stock-ladder-guest-mounted.json", match, timeout=10)
-        assert await fixture.action(128, actor) == b"stock-ladder-dismounted"
+        await dismount_stock_ladder(fixture, actor)
     except BaseException as error:
         try:
             if await fixture.action(127, actor) == b"stock-ladder-mounted":
-                assert await fixture.action(128, actor) == b"stock-ladder-dismounted"
+                await dismount_stock_ladder(fixture, actor)
         except (AssertionError, RuntimeError, TimeoutError, OSError) as cleanup:
             error.add_note(f"Guest ladder cleanup failed with {cleanup!r}")
         raise
-    await observe_stock_ladder(fixture, actor, "released")
     runtime.write_json(shared / "a-stock-ladder-dismounted.json", {**identity, "actor": actor})
     restored = await message(shared / "b-stock-ladder-restored.json", match, timeout=12)
     await await_stock_guest_prop_approach(client, restored["position"], identity=identity, tolerance=35,

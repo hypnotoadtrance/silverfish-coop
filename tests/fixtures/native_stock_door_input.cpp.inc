@@ -138,9 +138,11 @@ namespace silverfish::stock_door_fixture
 
     template <bool host>
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
-                                        const char* private_flag)
+                                        const char* private_flag, std::string* aimed_focus = nullptr)
     {
-        const bool detail = host && std::string_view{private_flag} == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF";
+        const std::string_view flag{private_flag};
+        const bool detail = host && (flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF" ||
+                                     flag == "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
         const auto unready = [detail](std::string_view reason) -> std::string_view {
             return detail ? reason : "door_fixture_stock_input_not_ready";
         };
@@ -227,8 +229,15 @@ namespace silverfish::stock_door_fixture
         constexpr double degrees = 180. / std::numbers::pi;
         aim.set(camera, {std::atan2(dz, horizontal) * degrees, std::atan2(dy, dx) * degrees, 0.});
         pawn->ProcessEvent(trace, nullptr);
+        auto* component = pressed_focus(pawn, false).Get();
+        if (aimed_focus)
+        {
+            auto* actor = live(component) ? component->GetOuterPrivate() : object_field(pawn, STR("ActorBeingLookedAt"));
+            *aimed_focus = live(actor) ? RC::to_utf8_string(actor->GetFName().ToString()).substr(0, 40) : "none";
+            if (live(component)) aimed_focus->append(".").append(RC::to_utf8_string(component->GetFName().ToString()));
+        }
         std::string_view result = "door_fixture_stock_focus_missed_exact_knob";
-        if (pressed_focus(pawn, false).Get() == knob)
+        if (component == knob)
         {
             const auto before = resident_sequence;
             factory.dispatch(pawn, action, binding.started, true);
@@ -249,6 +258,12 @@ namespace silverfish::stock_door_fixture
                           const char* private_flag)
     {
         return press_stock<false>(pawn, knob, target, private_flag);
+    }
+
+    std::string_view press_with_focus(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                                     const char* private_flag, std::string& focus)
+    {
+        return press_stock<false>(pawn, knob, target, private_flag, &focus);
     }
 
     std::string_view press_host(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,

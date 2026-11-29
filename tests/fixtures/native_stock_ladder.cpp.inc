@@ -143,8 +143,7 @@ namespace
             std::byte args{};
             start->SetPropertyValueInContainer(&args, false);
             target->ProcessEvent(action, &args);
-            return bool_field(pawn, STR("OnLadder"), false) && bool_field(target, STR("Stick"), false)
-                ? "stock-ladder-dismounted" : "stock_ladder_fixture_dismount_unverified";
+            return "stock-ladder-dismount-dispatched";
         }
         return "stock_ladder_fixture_action_unavailable";
     }

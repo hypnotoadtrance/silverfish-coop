@@ -5,6 +5,12 @@
 #include <tuple>
 #include <Unreal/UObjectHashTables.hpp>
 
+namespace silverfish::stock_door_fixture
+{
+    std::string_view press_with_focus(RC::Unreal::UObject*, RC::Unreal::UObject*,
+                                      const std::array<double, 3>&, const char*, std::string&);
+}
+
 namespace
 {
     namespace placed_pickup = silverfish::native_authored_pickup;
@@ -420,9 +426,8 @@ namespace
             }
             if (aligned)
             {
-                result = silverfish::stock_door_fixture::press(pawn, source.box, point, flag);
-                auto* actor = pawn_ref.Get() == pawn ? object_field(pawn, STR("ActorBeingLookedAt")) : nullptr;
-                hit = live(actor) ? RC::to_utf8_string(actor->GetFName().ToString()).substr(0, 40) : "none";
+                hit = "none";
+                result = silverfish::stock_door_fixture::press_with_focus(pawn, source.box, point, flag, hit);
             }
             if (!restore()) return "stock_placed_fixture_aim_restore_unverified";
             if (!aligned) return "stock_placed_fixture_aim_control_unavailable";
