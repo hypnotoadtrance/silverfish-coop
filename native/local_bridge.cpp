@@ -6134,7 +6134,8 @@ namespace
         const auto area = session::world_package(world);
         const auto operation = fields[5], body = fields[4];
         std::string_view outcome = "native_inventory_layout_owner_unavailable";
-        const auto body_limit = body.starts_with("stash|") || body.starts_with("pack|") ? items::resident_stash_report_limit : 699;
+        const auto body_limit = body.starts_with("stash|") || body.starts_with("pack|") || body.starts_with("bench|")
+            ? items::resident_stash_report_limit : 699;
         if (world && sequence && fields[2].size() <= 512 && body.size() <= body_limit &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
@@ -9828,7 +9829,7 @@ namespace silverfish::local_bridge
         const auto layout_body = std::string_view(record).substr(record.rfind('\t') + 1);
         const bool resident_large_layout = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
             record.starts_with("native-resident-inventory-layout\t") &&
-            (layout_body.starts_with("stash|") || layout_body.starts_with("pack|"));
+            (layout_body.starts_with("stash|") || layout_body.starts_with("pack|") || layout_body.starts_with("bench|"));
         const bool resident_drop = !coop_lua_registered &&
             ((native_resident_owner == ResidentOwner::guest && record.starts_with("native-resident-inventory-drop-guest\t")) ||
              (native_resident_owner == ResidentOwner::host && (record.starts_with("native-resident-inventory-drop-host\t") ||

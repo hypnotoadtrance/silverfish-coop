@@ -2,6 +2,7 @@
 #include "guest_drop_projection.hpp"
 #include "authored_pickup.hpp"
 #include "broker_input.hpp"
+#include "borough_barter.hpp"
 #include "guest_item.hpp"
 #include "resident_party_view.hpp"
 #include "stock_board_view.hpp"
@@ -1459,6 +1460,37 @@ namespace
     void intercept_resident_broker_station(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void observe_resident_broker_response(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
 
+    struct WorkbenchConfirm
+    {
+        Unreal::FWeakObjectPtr card, function;
+    };
+    thread_local WorkbenchConfirm workbench_confirm;
+
+    void observe_resident_workbench(Iteration& call, Unreal::UObject* card, Unreal::UFunction* function, const void* args)
+    {
+        if (resident.binding.host || !resident.binding.generation || !function ||
+            call.OriginalFunctionCallPrevented()) return;
+        static const Unreal::FName pressed{STR("BndEvt__TradeOffer_Widget_Button_ConfirmTrade_K2Node_ComponentBoundEvent_0_Pressed__DelegateSignature")};
+        static const Unreal::FName script{STR("ExecuteUbergraph_TradeOffer_Widget")};
+        const auto name = function->GetFName();
+        if (name == script)
+        {
+            auto* entry = input<Unreal::FIntProperty>(function, STR("EntryPoint"), 0);
+            if (!args || !entry || function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(std::int32_t) ||
+                entry->GetPropertyValueInContainer(args) != sewer_confirm_entry) return;
+        }
+        else if (name != pressed || function->GetNumParms() || function->GetParmsSize()) return;
+        if (!live(card) || function->GetOuterPrivate() != card->GetClassPrivate() || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+        auto* pawn = resident.binding.pawn.Get();
+        auto* world = Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get());
+        if (!silverfish::native_interaction_input::resident_loose_pickup_active(pawn) ||
+            object_field(card, STR("ParentWidget")) != top_menu_for(resident.binding.controller.Get()) ||
+            !silverfish::borough_barter::stock_workbench_offer(world, pawn, card)) return;
+        if (silverfish::native_guest_item::begin_resident_workbench(pawn, resident.save.Get()))
+            workbench_confirm = {card, function};
+    }
+
     void route_interaction(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters,
         Unreal::FFrame* frame = nullptr)
     {
@@ -1474,6 +1506,7 @@ namespace
         intercept_stock_board_validation(iteration, actor, function);
         intercept_stock_board(iteration, actor, function);
         silverfish::stock_board_view::intercept(iteration, actor, function);
+        observe_resident_workbench(iteration, actor, function, parameters);
         intercept_sewer_trade(iteration, actor, function, parameters);
         intercept_castaway_response(iteration, actor, function, parameters);
         intercept_sewer_overlap(iteration, actor, function, parameters);
@@ -2047,6 +2080,11 @@ namespace
     void event_post(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, void* parameters)
     {
         if (!available()) return;
+        if (workbench_confirm.card.Get() == pawn && workbench_confirm.function.Get() == function && function)
+        {
+            workbench_confirm = {};
+            silverfish::native_guest_item::finish_resident_workbench(resident.binding.pawn.Get(), resident.save.Get());
+        }
         if (resident.binding.generation && exact_dispatch(pawn, function, resident.binding))
         {
             if (resident.event_depth && --resident.event_depth == 0)

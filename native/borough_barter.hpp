@@ -123,5 +123,6 @@ namespace silverfish::borough_barter
     std::string_view resident_sewer_enter(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* detached, RC::Unreal::UObject* canonical);
     int stock_sewer_offer_ordinal(RC::Unreal::UObject* card);
+    bool stock_workbench_offer(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* card);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
 }

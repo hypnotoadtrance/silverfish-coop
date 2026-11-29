@@ -166,10 +166,13 @@ namespace
         return false;
     }
 
-    U::UObject* crafting_post(U::UObject* pawn, U::UWorld* world)
+    U::UObject* crafting_post(U::UObject* pawn, U::UWorld* world, bool remote_guest = false)
     {
         auto* actor = find<U::UObject>(bench_path);
-        if (!exact(actor, bench_class) || !authority(actor, world) || !near(pawn, actor) ||
+        if (!exact(actor, bench_class) || static_cast<U::AActor*>(actor)->GetWorld() != world ||
+            actor->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
+            !bool_value(actor, STR("bActorIsBeingDestroyed"), actor, false) ||
+            (!remote_guest && !authority(actor, world)) || !near(pawn, actor) ||
             object(actor, STR("As Game Instance FP")) != object(world, STR("OwningGameInstance"))) return nullptr;
         auto location = static_cast<U::AActor*>(actor)->K2_GetActorLocation();
         if (!(std::abs(location.GetX() + 5796.37) < 1.0 && std::abs(location.GetY() - 669.75) < 1.0 &&
@@ -194,7 +197,8 @@ namespace
             bool_value(schema, STR("Stacks_13_4531363945A1C92F2EBF0592D2CFF62F"), row, false);
     }
 
-    bool qualified_recipe(U::UObject* post, U::UClass* payment, U::UClass* reward, const Recipe& profile)
+    bool qualified_recipe(U::UObject* post, U::UClass* payment, U::UClass* reward, const Recipe& profile,
+        U::UObject* card = nullptr)
     {
         auto* row_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Trade_Inventory_Struct.Trade_Inventory_Struct"));
         auto* offer_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Trade_Struct.Trade_Struct"));
@@ -233,6 +237,12 @@ namespace
         U::FScriptArrayHelper live(offers, offers->ContainerPtrToValuePtr<void>(active));
         if (authored.Num() != profile.offers || live.Num() != profile.offers) return false;
         const auto* recipe = authored.GetRawPtr(profile.index);
+        if (card)
+        {
+            auto* offered = field<U::FStructProperty>(card, STR("TradeOffer"));
+            if (!offered || offered->GetStruct().Get() != offer_schema ||
+                !offered->Identical(recipe, offered->ContainerPtrToValuePtr<void>(card))) return false;
+        }
         if (chance->GetPropertyValueInContainer(recipe) != 1.0 || give->GetPropertyValueInContainer(recipe) != 0 ||
             receive->GetPropertyValueInContainer(recipe) != 0 ||
             !bool_value(offer_schema, STR("RemoveAfterTrade_1_B26933FA4BBC62F03E1EE481B5414BA2"), recipe, false) ||
@@ -2049,6 +2059,19 @@ namespace silverfish::borough_barter
                 result = index + 1;
             }
         return result;
+    }
+
+    bool stock_workbench_offer(U::UWorld* world, U::UObject* pawn, U::UObject* card)
+    {
+        if (!enabled() || !world || world->GetPathName() != observatory_path ||
+            !exact(card, STR("/Game/Classes/GUI/SubWidgets/TradeOffer_Widget.TradeOffer_Widget_C"))) return false;
+        auto* screen = object(card, STR("ParentWidget"));
+        auto* post = crafting_post(pawn, world, true);
+        auto* board = find<U::UClass>(board_path);
+        auto* scrap = find<U::UClass>(scrap_path);
+        return exact(screen, STR("/Game/Classes/GUI/Menu_Trade_Widget.Menu_Trade_Widget_C")) &&
+            screen->GetWorld() == world && exact(post, STR("/Game/Classes/Actors/TradePost_BP.TradePost_BP_C")) &&
+            object(screen, STR("Shop")) == post && board && scrap && qualified_recipe(post, board, scrap, bench, card);
     }
 
     void register_lua(RC::LuaMadeSimple::Lua& lua)

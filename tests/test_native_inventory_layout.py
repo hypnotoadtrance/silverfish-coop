@@ -65,6 +65,25 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(layout.parse_input(malformed))
         self.assertIsNone(layout.parse_input(b"\x80"))
 
+    def test_workbench_uses_exact_source_debit_and_one_typed_reward(self):
+        scrap = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScrap_C"
+        typed = "(Ammo=2)".encode().hex().upper()
+        delta = f"bench|{FIRST},1,-1,-,-;{SECOND},1,3,{scrap},{typed}"
+        request = layout.parse_input(record(11, delta))
+        self.assertEqual(request, layout.LayoutInput(SCOPE, 11, delta))
+        self.assertEqual(layout.parse_target(request.target), (SESSION, VISIT, 11, delta))
+        for invalid in (
+            delta.replace(f"{FIRST},1", f"{FIRST},2"),
+            delta.replace(SECOND, FIRST),
+            delta.replace(scrap, AMMO_CLASS),
+            delta + f";{THIRD},1,-1,-,-",
+            delta.replace(f"{SECOND},1,3", f"{SECOND},1,-1"),
+        ):
+            self.assertIsNone(layout.parse_input(record(11, invalid)))
+        away = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        other_pawn = f"Player_FP_C {away}.CrossRoads_P:PersistentLevel.Player_FP_C_2"
+        self.assertIsNone(layout.parse_input(record(11, delta, (*SCOPE[:3], away, other_pawn))))
+
     async def test_backpack_split_and_merge_keep_exact_typed_changes_and_reject_stale_sequence(self):
         source = "(Ammo=6)".encode().hex().upper()
         split_row = "(Ammo=3)".encode().hex().upper()

@@ -12,6 +12,7 @@ import uuid
 from . import native_guest_inventory, native_inventory, party
 from .content_paths import item_class_name, named_actor
 from .local_bridge import INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .travel import OBSERVATORY
 
 
 ACTION = "native-resident-inventory-layout"
@@ -23,6 +24,7 @@ MAX_STASH_BYTES = 16_000
 _STASH_INDEX = re.compile(r"(?:0|[1-9][0-9]{0,3})")
 _PACK_QUANTITY = re.compile(r"(?:0|[1-9][0-9]{0,9})")
 _STASH_TEXT = re.compile(r"(?:[0-9A-F]{2}){1,7000}")
+_WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScrap_C"
 _RESIDENT_GUEST = "native_resident_guest_status"
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
@@ -102,10 +104,19 @@ def valid_stash_delta(value: str) -> bool:
 
 
 def valid_pack_delta(value: str) -> bool:
-    if not value.startswith("pack|") or len(value) > MAX_STASH_BYTES or not value.isascii():
+    kind, separator, body = value.partition("|")
+    if not separator or kind not in {"pack", "bench"} or len(value) > MAX_STASH_BYTES or not value.isascii():
         return False
+    records = body.split(";")
+    if kind == "bench":
+        if len(records) != 2:
+            return False
+        payment, reward = (record.split(",") for record in records)
+        if (len(payment) != 5 or len(reward) != 5 or payment[1:] != ["1", "-1", "-", "-"]
+                or reward[2] == "-1" or reward[3] != _WORKBENCH_SCRAP):
+            return False
     seen, positions = set(), set()
-    for record in value[5:].split(";"):
+    for record in records:
         row = record.split(",")
         if len(row) != 5:
             return False
@@ -128,7 +139,7 @@ def valid_pack_delta(value: str) -> bool:
 def valid_body(value: str) -> bool:
     if value.startswith("stash|"):
         return valid_stash_delta(value)
-    if value.startswith("pack|"):
+    if value.startswith(("pack|", "bench|")):
         return valid_pack_delta(value)
     return valid_delta(value)
 
@@ -193,7 +204,8 @@ def scoped_input(record: bytes, prefix: bytes, *, record_limit=INPUT_LIMIT) -> t
 
 def parse_input(record: bytes) -> LayoutInput | None:
     if (parts := scoped_input(record, INPUT, record_limit=MAX_STASH_BYTES + 1024)) and valid_body(parts[2]):
-        return LayoutInput(*parts)
+        if not parts[2].startswith("bench|") or parts[0][3] == OBSERVATORY:
+            return LayoutInput(*parts)
     return None
 
 
@@ -239,6 +251,8 @@ class HostLayouts:
         visit = view(host, guest_id, character, session, epoch)
         if (not host.resident_native_host or bridge.local_bridge is None or visit is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
+            raise party.RuleError("native_inventory_layout_host_unavailable")
+        if delta.startswith("bench|") and visit.area != OBSERVATORY:
             raise party.RuleError("native_inventory_layout_host_unavailable")
         if prior := self.completed.get(character):
             prior_visit, prior_sequence, prior_operation, prior_delta, result = prior

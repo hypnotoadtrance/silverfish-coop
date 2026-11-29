@@ -95,6 +95,8 @@ namespace silverfish::native_guest_item
     void consume_inventory_layout(std::uint64_t sequence);
     void retire_inventory_layout();
     void begin_resident_backpack(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    bool begin_resident_workbench(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    void finish_resident_workbench(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
     std::optional<InventoryLayoutDelta> observe_resident_backpack(RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, bool (*stable)());
     void consume_resident_backpack(std::uint64_t sequence);

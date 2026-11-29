@@ -6483,6 +6483,14 @@ namespace
         std::optional<silverfish::native_guest_item::InventoryLayoutDelta> pending;
     };
     thread_local ResidentPackObserver pack_observer;
+    struct ResidentWorkbenchObserver
+    {
+        Unreal::FWeakObjectPtr pawn, save;
+        std::optional<StashCapture> before;
+        std::deque<silverfish::native_guest_item::InventoryLayoutDelta> pending;
+    };
+    thread_local ResidentWorkbenchObserver workbench_observer;
+    constexpr std::size_t workbench_backlog = 16;
 
     struct ResidentStashObserver
     {
@@ -6506,29 +6514,60 @@ void silverfish::native_guest_item::begin_resident_backpack(Unreal::UObject* paw
     }
 }
 
+bool silverfish::native_guest_item::begin_resident_workbench(Unreal::UObject* pawn, Unreal::UObject* save)
+{
+    if (!Unreal::IsInGameThreadRaw()) return false;
+    auto& observed = workbench_observer;
+    if (observed.pawn.Get() != pawn || observed.save.Get() != save) observed = {};
+    if (observed.before || observed.pending.size() >= workbench_backlog) return false;
+    auto before = capture_stash(pawn, save, nullptr);
+    if (!before) return false;
+    observed.pawn = pawn;
+    observed.save = save;
+    observed.before = std::move(before);
+    return true;
+}
+
+void silverfish::native_guest_item::finish_resident_workbench(Unreal::UObject* pawn, Unreal::UObject* save)
+{
+    if (!Unreal::IsInGameThreadRaw()) return;
+    auto& observed = workbench_observer;
+    if (observed.pawn.Get() != pawn || observed.save.Get() != save) observed = {};
+    if (!observed.before || inventory_layout_sequence >= (1ULL << 53) - 1) return;
+    if (const auto after = capture_stash(pawn, save, nullptr, &*observed.before))
+        if (auto body = workbench_report(*observed.before, *after))
+            observed.pending.push_back({++inventory_layout_sequence, std::move(*body)});
+    observed.before.reset();
+}
+
 std::optional<silverfish::native_guest_item::InventoryLayoutDelta>
 silverfish::native_guest_item::observe_resident_backpack(Unreal::UObject* pawn, Unreal::UObject* save, bool (*stable)())
 {
     if (!Unreal::IsInGameThreadRaw()) return {};
-    auto& observed = pack_observer;
-    if (observed.pawn.Get() != pawn || observed.save.Get() != save)
+    const auto finish = [&](ResidentPackObserver& observed, auto report)
     {
-        observed = {};
-        return {};
-    }
-    if (observed.pending) return observed.pending;
-    if (!observed.before || !stable || !stable() || inventory_layout_sequence >= (1ULL << 53) - 1) return {};
-    if (auto after = capture_stash(pawn, save, nullptr, &*observed.before))
-        if (auto body = pack_report(*observed.before, *after); body && !body->empty())
-            observed.pending = InventoryLayoutDelta{++inventory_layout_sequence, std::move(*body)};
-    observed.before.reset();
-    return observed.pending;
+        if (observed.pawn.Get() != pawn || observed.save.Get() != save) observed = {};
+        if (observed.pending || !observed.before || !stable || !stable() ||
+            inventory_layout_sequence >= (1ULL << 53) - 1) return;
+        if (auto after = capture_stash(pawn, save, nullptr, &*observed.before))
+            if (auto body = report(*observed.before, *after); body && !body->empty())
+                observed.pending = InventoryLayoutDelta{++inventory_layout_sequence, std::move(*body)};
+        observed.before.reset();
+    };
+    finish(pack_observer, pack_report);
+    finish_resident_workbench(pawn, save);
+    if (!workbench_observer.pending.empty() && (!pack_observer.pending ||
+        workbench_observer.pending.front().sequence < pack_observer.pending->sequence))
+        return workbench_observer.pending.front();
+    return pack_observer.pending;
 }
 
 void silverfish::native_guest_item::consume_resident_backpack(std::uint64_t sequence)
 {
-    if (Unreal::IsInGameThreadRaw() && pack_observer.pending && pack_observer.pending->sequence == sequence)
-        pack_observer.pending.reset();
+    if (!Unreal::IsInGameThreadRaw()) return;
+    if (pack_observer.pending && pack_observer.pending->sequence == sequence) pack_observer.pending.reset();
+    if (!workbench_observer.pending.empty() && workbench_observer.pending.front().sequence == sequence)
+        workbench_observer.pending.pop_front();
 }
 
 void silverfish::native_guest_item::open_resident_stash(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* stash)
@@ -6638,6 +6677,7 @@ void silverfish::native_guest_item::retire_inventory_layout()
         local_inventory_layout = {};
         stash_observer = {};
         pack_observer = {};
+        workbench_observer = {};
     }
 }
 
