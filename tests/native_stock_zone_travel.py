@@ -1121,7 +1121,14 @@ async def prove_guest_board(shared, fixture, client, identity):
         await message(shared / f"b-stock-board-wallet-{operation}.json", lambda row: quick_slot_match(identity, row), timeout=10)
         await wait_for(lambda: client.gameplay.get("shared_wallet") == expected + delta,
                        f"the shared balance after the stock guest {operation}", timeout=8)
-    assert client.last_game.get("native_wallet") == done["wallet"][1], client.last_game.get("native_wallet")
+    async with asyncio.timeout(8):
+        while True:
+            raw_wallet = (await fixture.action(74)).decode("utf-8")
+            tag, cash, debt = raw_wallet.split("\t")
+            assert tag == "stock-board-guest-wallet", raw_wallet
+            if int(cash) == done["wallet"][1] and int(debt) == evidence["completion"]["guest_debt"]:
+                break
+            await asyncio.sleep(.1)
     runtime.write_json(shared / "a-stock-board-proof.json", {**evidence, "guest_wallet_reported": True})
 
 
@@ -1269,11 +1276,26 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
 
 
 async def await_npc_fixture(fixture, action, key, *waiting):
-    timeout = 15 if action in (75, 76) else 10
-    async with asyncio.timeout(timeout):
-        while (row := (await fixture.action(action, key)).decode("utf-8")) in waiting:
-            await asyncio.sleep(.12)
-        return row
+    tag, columns, timeout = {
+        75: ("stock-npc-identity-ready", 4, 15),
+        76: ("stock-npc-identity-observed", 4, 15),
+        77: ("stock-npc-identity-retired", 2, 10),
+        78: ("stock-npc-identity-retired", 2, 10),
+    }[action]
+    row = None
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                row = (await fixture.action(action, key)).decode("utf-8")
+                if row not in waiting and row != "zone_fixture_pause_lease_unavailable":
+                    break
+                await asyncio.sleep(.12)
+    except TimeoutError as error:
+        raise TimeoutError(f"Stock NPC identity action {action} timed out with reply {row!r}") from error
+    fields = row.split("\t")
+    if len(fields) != columns or fields[0] != tag:
+        raise RuntimeError(f"Stock NPC identity action {action} returned {row!r}")
+    return fields
 
 
 async def prove_guest_npc_identity(shared, fixture, identity):
@@ -1281,12 +1303,12 @@ async def prove_guest_npc_identity(shared, fixture, identity):
     ready = await message(shared / "b-stock-npc-identity-ready.json", match, timeout=18)
     key = ready["key"]
     observed = await await_npc_fixture(fixture, 76, key, "stock_npc_identity_waiting_replica")
-    tag, shared_key, item_class, replica = observed.split("\t")
-    assert (tag, shared_key, item_class) == ("stock-npc-identity-observed", key, ready["npc_class"]), observed
+    _, shared_key, item_class, replica = observed
+    assert (shared_key, item_class) == (key, ready["npc_class"]), observed
     runtime.write_json(shared / "a-stock-npc-identity-observed.json", {**identity, "key": key, "actor": replica})
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
-    assert retired == f"stock-npc-identity-retired\t{key}", retired
+    assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "a-stock-npc-identity-proof.json", {
         **identity, "verified": True, "key": key, "class": item_class, "local_actor": replica,
     })
@@ -1297,14 +1319,14 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine)
     baseline = checkpoint(engine)["revision"]
     result = await await_npc_fixture(fixture, 75, "", "stock_npc_identity_waiting_roster",
                                     "stock_npc_identity_waiting_marker")
-    tag, key, item_class, actor = result.split("\t")
-    assert tag == "stock-npc-identity-ready" and re.fullmatch(r"[A-F0-9]{32}", key), result
+    _, key, item_class, actor = result
+    assert re.fullmatch(r"[A-F0-9]{32}", key), result
     ready = {**identity, "key": key, "npc_class": item_class, "actor": actor}
     runtime.write_json(shared / "b-stock-npc-identity-ready.json", ready)
     replica = await message(shared / "a-stock-npc-identity-observed.json", match, timeout=18)
     assert replica["key"] == key, replica
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
-    assert retired == f"stock-npc-identity-retired\t{key}", retired
+    assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
     await message(shared / "a-stock-npc-identity-proof.json", match, timeout=14)
     assert baseline == checkpoint(engine)["revision"]

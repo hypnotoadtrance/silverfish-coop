@@ -7,7 +7,7 @@ namespace
     constexpr std::string_view stock_identity_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr auto stock_identity_template = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:"
         "PersistentLevel.NPC_LoneStalker_C_0");
-    constexpr auto stock_identity_npc_name = STR("NPC_LoneStalker_C");
+    constexpr auto stock_identity_npc_type = STR("/Game/Classes/NPCs/NPC_LoneStalker.NPC_LoneStalker_C");
     constexpr auto stock_identity_marker_type = STR("/Script/Engine.TargetPoint");
     constexpr std::string_view stock_identity_prefix = "5346434F4F504241525445520000";
     constexpr double stock_identity_height = 262144.0;
@@ -16,6 +16,7 @@ namespace
     {
         U::FWeakObjectPtr world, actor;
         std::string key;
+        bool spawned{};
         bool retirement_requested{};
     };
     StockIdentityWitness stock_identity_witness;
@@ -66,7 +67,7 @@ namespace
     bool stock_identity_actor(U::AActor* actor, U::UWorld* world, int role)
     {
         return stock_actor(actor, world, role) && npc_identity::is_spawned_stock_npc(actor) &&
-            actor->GetClassPrivate()->GetFName().ToString() == stock_identity_npc_name;
+            actor->GetClassPrivate()->GetPathName() == stock_identity_npc_type;
     }
 
     U::UFunction* stock_identity_no_args(const U::TCHAR* function_path, const U::TCHAR* outer_path)
@@ -84,16 +85,17 @@ namespace
         if (!roster.roster || roster.roster->guests.size() != 1 ||
             roster.roster->guests.front().state != session::RosterMemberState::ready)
             return "stock_npc_identity_waiting_roster";
-        auto* original = find<U::AActor>(stock_identity_template);
-        if (!stock_actor(original, world, 3) || !original->HasAnyFlags(U::RF_WasLoaded) ||
-            original->GetClassPrivate()->GetFName().ToString() != stock_identity_npc_name ||
-            !bool_field(original, STR("Alive"), true) || !live(object_field(original, STR("BarterRef"))))
-            return "stock_npc_identity_template_unavailable";
+        auto* original = U::Cast<U::AActor>(find<U::UObject>(stock_identity_template));
+        if (!live(original)) return "stock_npc_identity_template_unavailable";
+        if (!stock_actor(original, world, 3) || original->GetPathName() != stock_identity_template ||
+            !original->HasAnyFlags(U::RF_WasLoaded) || original->GetClassPrivate()->GetPathName() != stock_identity_npc_type)
+            return "stock_npc_identity_template_unqualified";
         constexpr auto movement_type = STR("/Script/Engine.CharacterMovementComponent");
         constexpr auto controller_type = STR("/Script/Engine.Controller");
         auto* disable = stock_identity_no_args(STR("/Script/Engine.CharacterMovementComponent:DisableMovement"), movement_type);
         auto* stop = stock_identity_no_args(STR("/Script/Engine.Controller:StopMovement"), controller_type);
-        if (!disable || !stop) return "stock_npc_identity_movement_unavailable";
+        if (!disable) return "stock_npc_identity_movement_function_unavailable";
+        if (!stop) return "stock_npc_identity_controller_function_unavailable";
 
         const auto origin = original->K2_GetActorLocation();
         const auto facing = original->K2_GetActorRotation();
@@ -117,6 +119,7 @@ namespace
         movement->ProcessEvent(disable, nullptr);
         if (controller) controller->ProcessEvent(stop, nullptr);
         stock_identity_witness.actor = actor;
+        stock_identity_witness.spawned = true;
         return "stock_npc_identity_waiting_marker";
     }
 
@@ -140,7 +143,7 @@ namespace
         if (request.action == 75 && role == Role::host)
         {
             if (witness.retirement_requested) return "stock_npc_identity_already_retired";
-            if (!actor && witness.key.empty()) return stock_identity_spawn(seat, world);
+            if (!witness.spawned) return stock_identity_spawn(seat, world);
             if (!stock_identity_actor(actor, world, 3)) return "stock_npc_identity_spawn_lost";
             const auto key = npc_identity::resident_npc_key(world, actor);
             if (key.empty()) return "stock_npc_identity_waiting_marker";
