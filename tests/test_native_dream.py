@@ -1,13 +1,56 @@
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from tools.silverfish import native_blue, native_dream, party
+from tools.silverfish.service import Host
 from tools.silverfish.travel import (
     BLACK_OCEAN, CROSSROADS, DEAD_BRIDGE, EXCHANGE, NOTHING, OBSERVATORY, PYROCLAST, SLATE, THE_ROOK,
 )
 
 
+class ResidentStardustRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_the_settling_dream_can_retry_under_its_checkpoint_guard(self):
+        host = object.__new__(Host)
+        host.party = native_dream.begin(party.new_party(), "AB" * 16, 1, "", OBSERVATORY, "")
+        party.add_player(host.party, "host")
+        trip = native_dream.visit(host.party)
+        host.last_game = {"state": "hosting", "map": CROSSROADS}
+        host.control = SimpleNamespace(event=Mock())
+        host.stopping = host.transitioning = False
+        host.zone_epoch = "e" * 32
+        host.roles = Mock(return_value={"host": "host"})
+        host.travel_refusal = Mock(return_value=None)
+        host.native_checkpoint_unsafe = True
+        host.resident_dream_uncommitted = "unrelated"
+        host.depart_dream = AsyncMock(return_value={"ok": False, "error": "effects_reply_pending", "pending": True})
+        bridge = SimpleNamespace(resident_transport_requests=Mock(return_value=[]))
+        await Host.service_resident_transport(host, bridge, None)
+        host.depart_dream.assert_not_called()
+
+        host.resident_dream_uncommitted = trip["id"]
+        await Host.service_resident_transport(host, bridge, None)
+        host.depart_dream.assert_awaited_once_with(bridge, None, recovery=True)
+        self.assertFalse(host.stopping or host.transitioning)
+        self.assertIsNone(host._resident_travel_source)
+        self.assertTrue(host.native_checkpoint_unsafe)
+        self.assertEqual(native_dream.visit(host.party), trip)
+
+
 class StardustVisitTests(unittest.TestCase):
+    def test_wipe_during_follow_on_only_receipts_a_committed_debit(self):
+        source = native_dream.begin(party.new_party(), "AB" * 16, 3, native_dream.STOCK_PAYLOAD, OBSERVATORY, "")
+        visiting = native_dream.arrived(native_dream.effects_applied(source), 100)
+        pending = native_dream.begin(visiting, "AB" * 16, 2, native_dream.STOCK_PAYLOAD, OBSERVATORY, "", source=EXCHANGE)
+        self.assertIs(native_dream.finish_after_wipe(pending, THE_ROOK, OBSERVATORY), pending)
+        unpaid = native_dream.finish_after_wipe(pending, EXCHANGE, OBSERVATORY)
+        self.assertIsNone(native_dream.visit(unpaid))
+        self.assertNotIn("last_stardust_visit", unpaid)
+        paid = native_dream.finish_after_wipe(native_dream.effects_applied(pending), EXCHANGE, OBSERVATORY)
+        self.assertIsNone(native_dream.visit(paid))
+        self.assertEqual(paid["last_stardust_visit"]["remaining"], 1)
+
     def test_committed_stack_visit_timing_and_early_return_are_durable(self):
         original = party.new_party()
         guid = "AB" * 16

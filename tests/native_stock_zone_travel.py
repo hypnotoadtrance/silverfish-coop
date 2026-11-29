@@ -7,10 +7,12 @@ import math
 import os
 import re
 import uuid
+from unittest.mock import patch
 
 from tools.silverfish import (
-    native_board_contract, native_finite_shop, native_guest_weapon, native_host_save, native_inventory,
+    native_blue, native_board_contract, native_dream, native_finite_shop, native_guest_weapon, native_host_save, native_inventory,
     native_resident_combat, native_resident_consumable,
+    native_resident_transport,
     native_stock_switch, native_storm_ambience,
     native_weather_view, runtime, steam_cloud,
 )
@@ -18,7 +20,7 @@ from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
 from tools.silverfish.local_bridge import _loaded_bridge_library
-from tools.silverfish.travel import CROSSROADS, OBSERVATORY
+from tools.silverfish.travel import CISTERN, CROSSROADS, EXCHANGE, LAB_E206, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
     STARTER_BAG, character_state, fingerprint, message, wait_for, worker_events,
@@ -46,6 +48,7 @@ STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
 STOCK_INVENTORY_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF"
+STOCK_SCRIPTED_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF"
 STOCK_PLACED_PICKUP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PLACED_PICKUP_PROOF"
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
@@ -60,6 +63,10 @@ QUICK_SLOT_PISTOL = b"/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
                     (route.source, route.destination, route.entrance, route.kind) == (*leg, "Obsv_Etr", "overlap"))
                for leg in ((OBSERVATORY, CROSSROADS), (CROSSROADS, OBSERVATORY)))
+SCRIPTED_LEGS = (
+    ("green", OBSERVATORY), ("purple", CISTERN), ("red", LAB_E206), ("red", LAB_E206),
+    ("red", CISTERN), ("blue", OBSERVATORY), ("stardust", EXCHANGE), ("dream-return", OBSERVATORY),
+)
 COMPLETE = "b-stock-travel-complete.json"
 SIMMI_QUEST = "Clt_Brandy"
 SIMMI_BOARD = f"BountyBoard_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.BountyBoard_BP_C_0"
@@ -1935,6 +1942,131 @@ async def wipe_travel_return(shared, identity, side, run, host=None):
     return choice["mode"] == "recovered"
 
 
+async def scripted_stock_guest(shared, fixture, client, identity, name, role_frame):
+    def matches(row):
+        return (row.get("session"), row.get("character")) == (identity["session"], identity["character"])
+
+    for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
+        host = await message(shared / f"b-stock-scripted-{index}.json", matches, timeout=55)
+        assert (host["kind"], host["map"], host["source"]) == (kind, destination, identity["map"]), host
+        if identity["map"] == destination:
+            assert host["visit"] == identity["visit"]
+        else:
+            assert host["visit"] != identity["visit"]
+
+        def ready():
+            frame = client.last_game
+            pawn = frame.get("pawns", {}).get("local", {})
+            location = pawn.get("location", ())
+            if (client.host_session == identity["session"] and client.zone_epoch == host["visit"]
+                    and frame.get("state") == "connected" and frame.get("map") == destination
+                    and frame.get("save_scope") == identity["scope"] and frame.get("server_connection") is True
+                    and frame.get("sequence", 0) > identity["sequence"] and len(location) == 3
+                    and math.dist(location, host["location"]) <= 600):
+                return frame
+            return None
+
+        frame = await wait_for(ready, f"the connected guest at the stock {kind} arrival", timeout=26)
+        pawn = frame["pawns"]["local"]["name"]
+        assert (pawn == identity["pawn"]) == (identity["map"] == destination), (identity, pawn)
+        inventory = await local_inventory(fixture, name)
+        assert inventory == identity["inventory"], inventory
+        identity = {**identity, "map": destination, "visit": host["visit"], "pawn": pawn,
+                    "sequence": role_frame(frame, "guest", client.bridge, area=destination)}
+        runtime.write_json(shared / f"a-stock-scripted-{index}.json", {**identity, "kind": kind, "verified": True})
+    return identity
+
+
+async def scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound):
+    async def stock(action, argument, expected):
+        async with asyncio.timeout(12):
+            while True:
+                reply = await fixture.action(action, argument)
+                if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting"):
+                    assert reply == expected, (action, argument, reply)
+                    return
+                await asyncio.sleep(.08)
+
+    events = []
+    active_guid = None
+    for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
+        before = host.last_game
+        source, prior_visit = before["map"], host.zone_epoch
+        old_driver, old_guest = before["native_roster"]["driver"], bound()
+        old_revision = checkpoint(engine)["revision"]
+        assert old_guest and before["save_scope"] == identity["scope"], before
+        if kind == "dream-return":
+            guid = active_guid
+            await wait_for(lambda: host.last_game.get("native_dream_isolation", {}).get("state") == "ready",
+                           "Exchange's native countdown guard")
+            await stock(136, "", b"stock-scripted-dream-power-pressed")
+        else:
+            guid = uuid.uuid4().hex.upper()
+            argument = f"{kind}|{guid}"
+            await stock(134, argument, b"stock-scripted-travel-seeded")
+
+        async def completion():
+            if kind != "dream-return":
+                await stock(135, argument, b"stock-scripted-travel-use-pressed")
+            name = "stardust_return_completed" if kind == "dream-return" else "native_resident_transport_request"
+            return await wait_for(lambda: next((row for row in worker_events(host.control)
+                if row.get("event") == name and row.get("guid") == guid), None), f"the stock {kind} result", timeout=42)
+
+        if module := native_resident_transport.DRAW_CUBES.get(kind):
+            def choose(options):
+                assert destination in options, (kind, destination, options)
+                return destination
+
+            # Fix only the random choice. Eligibility, the input event, and the stock item are live.
+            with patch.object(module, "choice", side_effect=choose) as draw:
+                event = await completion()
+                draw.assert_called_once()
+        else:
+            event = await completion()
+        result = event if kind == "dream-return" else event["result"]
+        assert result["ok"] and result["map"] == destination, event
+        assert (host.zone_epoch == prior_visit) == (source == destination)
+        assert (host.last_game["native_roster"]["driver"] == old_driver) == (source == destination)
+        pawn = await wait_for(bound, f"the exact reattached guest after {kind}", timeout=18)
+        assert (pawn == old_guest) == (source == destination)
+        current = checkpoint(engine)
+        assert current["revision"] > old_revision and current["world"]["map"] == destination, current
+        saved_party = current["world"]["party"]
+        arrival = host.last_game["native_authored_arrival"]
+        if kind == "stardust":
+            active_guid = guid
+            trip = native_dream.visit(saved_party)
+            assert trip["guid"] == guid and trip["phase"] == "visiting" and trip["return_map"] == OBSERVATORY, trip
+            marker = f"PlayerStart {EXCHANGE}.Exchange_01_P:PersistentLevel.PlayerStart_1"
+            assert (arrival["actor"], arrival["placement"]) == (marker, "player_start"), arrival
+            _, stack = await native_resident_transport.operate(host, engine.bridge, kind, "inspect", guid)
+            assert (stack["state"], stack["quantity"]) == ("present", 1), stack
+        elif kind == "dream-return":
+            assert native_dream.visit(saved_party) is None
+            native_resident_transport.Travel("blue", guid, source, destination, "Bed").verify_arrival(host.last_game)
+        else:
+            module = native_blue if kind == "blue" else native_resident_transport.DRAW_CUBES[kind]
+            assert module.ledger(saved_party)["spent"][guid] == "arrived", current
+            entrance = "Bed" if kind == "blue" else module.ARRIVAL
+            native_resident_transport.Travel(kind, guid, source, destination, entrance).verify_arrival(host.last_game)
+            _, item = await native_resident_transport.operate(host, engine.bridge, kind, "inspect", guid)
+            assert (item["state"], item["quantity"]) == ("absent", 0), item
+        step = {"session": identity["session"], "character": character, "source": source, "map": destination,
+                "visit": host.zone_epoch, "kind": kind, "guid": guid, "location": arrival["location"],
+                "arrival": arrival, "from_driver": old_driver, "to_driver": host.last_game["native_roster"]["driver"],
+                "revision": current["revision"]}
+        runtime.write_json(shared / f"b-stock-scripted-{index}.json", step)
+        guest = await message(shared / f"a-stock-scripted-{index}.json", lambda row:
+                              (row.get("session"), row.get("visit"), row.get("character"), row.get("kind")) ==
+                              (identity["session"], host.zone_epoch, character, kind), timeout=29)
+        assert guest["verified"] and guest["map"] == destination, guest
+        events.append(step)
+    runtime.write_json(shared / "b-stock-scripted-travel-proof.json", {
+        "pid": engine.pid, "guest_pid": guest["pid"], "session": identity["session"], "verified": True, "legs": events,
+    })
+    return pawn
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -2105,6 +2237,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             else:
                 await run_optional(shared, identity, "a", prove_guest_wipe(shared, fixture, client, identity),
                                    name="wipe", area=OBSERVATORY, timeout=85)
+    if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
+        identity = await scripted_stock_guest(shared, fixture, client, identity, name, role_frame)
     return identity
 
 
@@ -2480,4 +2614,6 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     shared, guest, "b", prove_host_wipe(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                     name="wipe", area=OBSERVATORY, timeout=85,
                 )
+    if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
+        pawn = await scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound)
     return pawn

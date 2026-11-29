@@ -76,6 +76,12 @@ namespace silverfish::native_host_travel
         bool inspect_only, std::string_view& diagnostic);
     std::optional<Arrival> warp_stock_party(const session_observation::HostRoster&, const StockMarker&,
         bool inspect_only, std::string_view& diagnostic);
+    // The caller qualifies the persisted Matrix pose for this exact map and trip.
+    std::optional<Arrival> warp_matrix_party(const session_observation::HostRoster&,
+        const std::array<double, 3>& position, const std::array<double, 3>& rotation,
+        bool inspect_only, std::string_view& diagnostic);
+    std::optional<StockMarker> resolve_player_start(const session_observation::HostRoster&,
+        std::string_view name, std::string_view& diagnostic);
     std::optional<Arrival> place_player_start_arrival(const session_observation::HostRoster& roster,
         std::string_view name, std::string_view& diagnostic);
     // The caller verifies its private save and ownership of the outgoing connection.

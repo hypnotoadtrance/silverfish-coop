@@ -4,8 +4,10 @@ from .native_guest_drop_record import valid_id
 from .native_map_preflight import valid_campaign_package
 
 KEY = "native_destructible_roster"
+RESIDENT_COMMAND = "native-resident-breakables-project"
+RESIDENT_REPLY = "native-resident-breakables-reply"
+MAX_ROSTER_BYTES = 30 * 1024
 _MAX_ACTORS = 512
-_MAX_ROSTER_BYTES = 30 * 1024
 _ACTOR_ID = re.compile(r"[A-Za-z0-9_]{1,96}")
 _STREAM_ID = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel(?:\.[A-Za-z0-9_-]+)?")
 
@@ -13,7 +15,7 @@ _STREAM_ID = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel(?:\.[
 def valid_roster(ids):
     if (not isinstance(ids, list) or len(ids) > _MAX_ACTORS
             or any(not isinstance(actor, str) or len(actor) > 384 for actor in ids)
-            or sum(len(actor) + 1 for actor in ids) > _MAX_ROSTER_BYTES + 1
+            or sum(len(actor) + 1 for actor in ids) > MAX_ROSTER_BYTES + 1
             or any(left >= right for left, right in zip(ids, ids[1:]))):
         return False
     scopes = set()
@@ -30,9 +32,37 @@ def valid_roster(ids):
     return True
 
 
+def resident_reply(raw, fields):
+    row = raw.rstrip("\n").split("\t")
+    if len(row) != 6 or row[:5] != [RESIDENT_REPLY, "1", fields[0], fields[2], fields[4]]:
+        raise RuntimeError("The destructible roster reply belongs to another visit")
+    if row[5] != "accepted":
+        raise RuntimeError("The resident destructible roster could not be applied")
+    return {"native_destructible_view": {"map": row[3], "epoch": row[4]}}
+
+
 class Playback:
     def __init__(self):
         self.applied = None
+
+    async def project_resident(self, client, frame, visit):
+        if visit is None or visit != client.stock_interaction_scope() or not isinstance(frame, dict):
+            return
+        session, epoch, area, pawn = visit
+        ids = frame.get("actors")
+        if (frame.get("map"), frame.get("epoch")) != (area, epoch) or not valid_roster(ids):
+            return
+        fingerprint = visit, tuple(ids)
+        if self.applied == fingerprint:
+            return
+        save_scope = client.last_game.get("save_scope")
+        if not valid_id(save_scope):
+            return
+        result = await client.bridge.command(RESIDENT_COMMAND, area, session, epoch, save_scope,
+            pawn, "|".join(ids) or "-", timeout=1.5, update_status=False)
+        if (client.stock_interaction_scope() == visit and
+                result.get("native_destructible_view") == {"map": area, "epoch": epoch}):
+            self.applied = fingerprint
 
     async def project(self, bridge, game, frame, epoch):
         area = game.get("map")

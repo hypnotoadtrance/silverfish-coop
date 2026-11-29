@@ -10,7 +10,7 @@ if(NOT TARGET UE4SS)
 endif()
 
 add_library(SilverfishCoopNative SHARED
-    native_death.cpp anomaly_fields.cpp authored_pickup.cpp bag_projection.cpp black_stone.cpp broker_input.cpp broker_menu.cpp
+    native_death.cpp anomaly_fields.cpp authored_pickup.cpp bag_projection.cpp black_stone.cpp broker_input.cpp broker_menu.cpp dream_travel.cpp
     campaign_npc.cpp enemy_loot.cpp stock_enemy_drops.cpp finite_shop.cpp flood_jammer.cpp lenny_quest.cpp fresh_clock.cpp quest_rewards.cpp borough_barter.cpp
     guest_armor.cpp guest_clock.cpp guest_consumable.cpp guest_health.cpp guest_item.cpp guest_join.cpp guest_lightning.cpp guest_melee.cpp guest_movement.cpp guest_npc.cpp guest_primary_input.cpp guest_regen.cpp guest_reload_input.cpp guest_reload_view.cpp guest_sickness.cpp guest_world_view.cpp
     interaction_input.cpp critter_view.cpp inventory_census.cpp inventory_wipe.cpp local_bridge.cpp loot_catalog.cpp session_observation.cpp

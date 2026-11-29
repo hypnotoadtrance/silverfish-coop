@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -16,7 +17,7 @@ namespace RC::Unreal
     class UWorld;
 }
 
-namespace silverfish::session_observation { struct HostRoster; }
+namespace silverfish::session_observation { struct HostRoster; struct Snapshot; }
 
 namespace silverfish::native_zone
 {
@@ -33,6 +34,27 @@ namespace silverfish::native_zone
     std::optional<ExitRequest> resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
     bool release_resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
     void clear_resident_host();
+
+    struct DreamGuard
+    {
+        bool ready{};
+        std::string actor;
+        std::string_view status;
+        bool early_requested{};
+    };
+
+    std::optional<DreamGuard> observe_resident_dream(const session_observation::Snapshot& snapshot,
+        std::string_view save_scope);
+
+    struct SlateFormation
+    {
+        std::uint64_t adjustments{};
+        std::size_t enrolled{};
+        std::string_view detail;
+    };
+
+    std::optional<SlateFormation> observe_resident_slate(const session_observation::HostRoster& roster,
+        std::string_view save_scope);
 
     // Qualify a campaign destination against the installed cooked Asset Registry on the game thread.
     bool cooked_campaign_world(std::string_view package);

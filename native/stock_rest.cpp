@@ -705,19 +705,32 @@ namespace
         return coordinate(report.distance);
     }
 
+    std::optional<int> faction_reputation(Unreal::UObject* instance, std::uint8_t target,
+        Unreal::FByteProperty* authored, std::uint8_t* rank = nullptr)
+    {
+        auto* function = instance->GetFunctionByNameInChain(Unreal::FName{STR("Find_PlayerReputation"), Unreal::FNAME_Find});
+        auto* faction = field<Unreal::FByteProperty>(function, STR("Faction"));
+        auto* points = output<Unreal::FIntProperty>(function, STR("Points"), 4);
+        auto* relationship = rank ? output<Unreal::FByteProperty>(function, STR("Relationship"), 1) : nullptr;
+        alignas(std::max_align_t) std::array<std::byte, 8> args{};
+        if (!script(function, instance->GetClassPrivate(), 4, args.size()) || !is_input(faction, 0) || !points ||
+            !faction->GetEnum() || (authored && faction->GetEnum().Get() != authored->GetEnum().Get()) ||
+            (rank && !relationship)) return {};
+        faction->SetPropertyValueInContainer(args.data(), target);
+        instance->ProcessEvent(function, args.data());
+        if (rank)
+        {
+            *rank = relationship->GetPropertyValueInContainer(args.data());
+            if (*rank > 6) return {};
+        }
+        return points->GetPropertyValueInContainer(args.data());
+    }
+
     std::optional<int> reputation(Unreal::UObject* instance, Unreal::UObject* bed, const Profile& profile)
     {
         if (!profile.faction) return 0;
-        auto* function = instance->GetFunctionByNameInChain(Unreal::FName{STR("Find_PlayerReputation"), Unreal::FNAME_Find});
-        auto* faction = field<Unreal::FByteProperty>(function, STR("Faction"));
         auto* authored = field<Unreal::FByteProperty>(bed, STR("Faction"));
-        auto* points = output<Unreal::FIntProperty>(function, STR("Points"), 4);
-        alignas(std::max_align_t) std::array<std::byte, 8> args{};
-        if (!script(function, instance->GetClassPrivate(), 4, args.size()) || !is_input(faction, 0) || !points ||
-            !authored || !authored->GetEnum() || faction->GetEnum().Get() != authored->GetEnum().Get()) return {};
-        faction->SetPropertyValueInContainer(args.data(), profile.faction);
-        instance->ProcessEvent(function, args.data());
-        return points->GetPropertyValueInContainer(args.data());
+        return authored ? faction_reputation(instance, profile.faction, authored) : std::nullopt;
     }
 
     std::optional<bool> insomnia_effect(Unreal::UObject* instance)
@@ -1275,6 +1288,46 @@ namespace
     constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
     constexpr double recovery_radius = 260.;
 
+    enum class Cube { green, purple, both };
+    struct CubeArrival
+    {
+        std::string_view map;
+        Cube cube;
+        std::string_view start{};
+    };
+
+    // Blank starts use the placed bed and its stock reputation alternate.
+    constexpr std::array cube_arrivals{
+        CubeArrival{"/Game/Classes/Maps/Maps_SafeZones/Shop_ScavBar_P", Cube::green},
+        CubeArrival{"/Game/Classes/Maps/Maps_SafeZones/Shop_ShopKeep_P", Cube::green, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_SafeZones/Borough", Cube::green},
+        CubeArrival{"/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01", Cube::green, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/Observitory_P", Cube::both},
+        CubeArrival{"/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01", Cube::green, "PlayerStart_2"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/DeadBridge_P", Cube::both},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/Forest_01_P", Cube::both, "PlayerStart_2"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/City_01_P", Cube::purple},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", Cube::purple, "PlayerStart_2"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/RailYard_P", Cube::purple, "PlayerStart_2"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P", Cube::purple},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/Beach_01_P", Cube::purple, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/Docks_01_P", Cube::purple, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/Lake_01_P", Cube::purple},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/NorthEast_Rail_P", Cube::purple, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/Slums_P", Cube::purple, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_OverWorld/TrashPit_P", Cube::purple, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_Dungeons/Cistern_P", Cube::purple, "PlayerStart_1"},
+        CubeArrival{"/Game/Classes/Maps/Maps_Dungeons/Refinery_01_P", Cube::purple, "PlayerStart_1"},
+    };
+
+    const CubeArrival* find_cube_arrival(std::string_view kind, std::string_view map)
+    {
+        if (kind != "green" && kind != "purple") return nullptr;
+        const auto choice = kind == "green" ? Cube::green : Cube::purple;
+        const auto found = std::ranges::find(cube_arrivals, map, &CubeArrival::map);
+        return found != cube_arrivals.end() && (found->cube == choice || found->cube == Cube::both) ? &*found : nullptr;
+    }
+
     bool recovery_listen_seat(const session::HostRoster&, Unreal::UObject* save);
 
     bool recovery_host(const host_resume::OrdinaryObservation& host)
@@ -1528,6 +1581,51 @@ std::optional<silverfish::native_host_travel::Arrival> rest::warp_saved_rest(con
     if (!faction_rest_anchor(roster, canonical, expected.bed, {}, nullptr, &target)) return {};
     target.exact_host_anchor = true;
     return silverfish::native_host_travel::warp_stock_party(roster, target, inspect_only, diagnostic);
+}
+
+std::optional<std::array<std::uint8_t, rest::green_factions.size()>> rest::inspect_green_reputation(
+    const host_resume::OrdinaryObservation& host)
+{
+    if (!recovery_host(host)) return {};
+    const auto& roster = *host.roster;
+    auto* save = host.connection->pawns.front().save;
+    auto* instance = object_field(roster.world, STR("OwningGameInstance"));
+    if (!is_live(instance)) return {};
+    const Unreal::FWeakObjectPtr expected{instance};
+    std::array<std::uint8_t, green_factions.size()> ranks{};
+    for (std::size_t i = 0; i < ranks.size(); ++i)
+    {
+        if (expected.Get() != instance || !faction_reputation(instance, green_factions[i], nullptr, &ranks[i])) return {};
+    }
+    return expected.Get() == instance && recovery_listen_seat(roster, save) ? std::optional{ranks} : std::nullopt;
+}
+
+bool rest::supports_cube_arrival(std::string_view kind, std::string_view destination)
+{
+    return find_cube_arrival(kind, destination) != nullptr;
+}
+
+std::optional<silverfish::native_host_travel::Arrival> rest::warp_cube_arrival(const session::HostRoster& roster,
+    Unreal::UObject* canonical, std::string_view kind, bool inspect_only, std::string_view& diagnostic)
+{
+    namespace travel = silverfish::native_host_travel;
+    const auto* marker = find_cube_arrival(kind, roster.map);
+    diagnostic = "scripted_travel_cube_marker_unavailable";
+    if (!marker || !recovery_listen_seat(roster, canonical)) return {};
+    if (!marker->start.empty())
+    {
+        const auto start = travel::resolve_player_start(roster, marker->start, diagnostic);
+        if (!start)
+        {
+            diagnostic = "scripted_travel_cube_marker_unavailable";
+            return {};
+        }
+        return travel::warp_stock_party(roster, *start, inspect_only, diagnostic);
+    }
+    travel::StockMarker target;
+    if (!faction_rest_anchor(roster, canonical, {}, {}, nullptr, &target)) return {};
+    target.exact_host_anchor = true;
+    return travel::warp_stock_party(roster, target, inspect_only, diagnostic);
 }
 
 bool rest::settle_wipe_retention(const party::Target& target, const RecoveryRules& expected, bool inspect_only)

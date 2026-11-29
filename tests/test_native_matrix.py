@@ -1,7 +1,9 @@
 import json
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_matrix, party
+from tools.silverfish import matrix_service, native_matrix, party
 from tools.silverfish.travel import CROSSROADS, DEAD_BRIDGE, EXCHANGE, OBSERVATORY
 
 
@@ -150,3 +152,140 @@ class RegressionMatrixTests(unittest.TestCase):
         self.assertEqual(native_matrix.debit_status(active, TRIP, exact_noop["after"]), "after")
         self.assertEqual(native_matrix.pending(native_matrix.commit_debit(active, TRIP, exact_noop["after"]))["phase"],
                          "debited")
+
+
+class ResidentMatrixTests(unittest.IsolatedAsyncioTestCase):
+    def setup_seat(self, destination=CROSSROADS):
+        scope = "a" * 32
+        level = CROSSROADS.rsplit("/", 1)[-1]
+        pawn = f"Player_FP_C {CROSSROADS}.{level}:PersistentLevel.Player_FP_C_6"
+        state = party.new_party()
+        party.add_player(state, "host")
+        state = native_matrix.record(state, CUBE, destination, [12, 34, 56], [0, 90, 0])
+        game = {"state": "hosting", "map": CROSSROADS, "sequence": 1, "pawns": {"local": {"name": pawn}},
+                "save_scope": scope}
+        host = SimpleNamespace(last_game=game, native_profile=SimpleNamespace(id=scope), native_zones=True,
+                               resident_native_host=True, matrix_supported=True, party=state, zone_epoch="visit",
+                               transitioning=False, stopping=False, native_checkpoint_unsafe=False,
+                               resident_matrix_mutating=None, item_travel_pending=lambda: False,
+                               travel_refusal=Mock(return_value=None), roles=lambda: {"host": "host"},
+                               checkpoint_native=AsyncMock(return_value=13), control=SimpleNamespace(event=Mock()))
+        bridge = SimpleNamespace(snapshot=Mock(return_value=game), command=AsyncMock())
+        return host, bridge, native_matrix.MatrixRequest(1, CROSSROADS, pawn, CUBE, "activate")
+
+    async def test_record_reads_the_native_pose_and_changes_only_memory(self):
+        host, bridge, request = self.setup_seat()
+        bridge.command.return_value = {"anchor": {"position": [45, 25, 70], "rotation": [0, 40, 0]}}
+        request = native_matrix.MatrixRequest(1, CROSSROADS, request.pawn, CUBE, "record")
+        result = await matrix_service.activate(host, bridge, None, request)
+        self.assertEqual(result["anchor"]["position"], [45, 25, 70])
+        bridge.command.assert_awaited_once_with(native_matrix.STOCK_COMMAND, host.native_profile.id,
+            CROSSROADS, request.pawn, "record", CUBE, "-", timeout=4, update_status=False, catalog_body=None)
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_cross_map_handoff_uses_the_exact_paid_trip_before_departure(self):
+        host, bridge, request = self.setup_seat(DEAD_BRIDGE)
+        anchor = native_matrix.anchor(host.party, CUBE)
+        charge = proof()
+        bridge.command.side_effect = [
+            {"anchor": anchor},
+            {"eather": {"before": charge["before"]},
+             "quote": {"nominal_cost": 100, "charged": 75, "available": 121, "after_remainder": .625}},
+            {"anchor": anchor},
+            {"charge": {"nominal_cost": 100, "charged": 75},
+             "eather": {"before": charge["before"], "after": charge["after"]}},
+        ]
+        async def depart(inbox, transport, destination, entrance, roles, *, matrix_plan):
+            self.assertEqual((inbox, transport, destination, entrance, roles),
+                             (bridge, None, DEAD_BRIDGE, "Matrix", {"host": "host"}))
+            self.assertEqual(matrix_plan, native_matrix.pending(host.party))
+            self.assertEqual(matrix_plan["phase"], "debited")
+            self.assertEqual(matrix_plan["debit"], charge)
+            self.assertEqual(host._resident_travel_source, (host.zone_epoch, CROSSROADS))
+            return {"ok": True, "map": destination}
+
+        host.switch_zone = AsyncMock(side_effect=depart)
+        result = await matrix_service.activate(host, bridge, None, request)
+        self.assertEqual(result, {"ok": True, "map": DEAD_BRIDGE})
+        host.switch_zone.assert_awaited_once()
+        host.checkpoint_native.assert_awaited_once()
+        first = bridge.command.await_args_list[0]
+        self.assertEqual(first.kwargs["catalog_body"].splitlines()[0].decode(), DEAD_BRIDGE)
+        self.assertIsNone(host._resident_travel_source)
+
+    def test_destination_matrix_receipt_requires_trip_and_exact_anchor(self):
+        host, _, _ = self.setup_seat(DEAD_BRIDGE)
+        anchor = native_matrix.anchor(host.party, CUBE)
+        trip = {"id": TRIP, "destination": DEAD_BRIDGE}
+        arrival = {"state": "hosting", "map": DEAD_BRIDGE, native_matrix.STOCK_ARRIVAL: TRIP,
+                   "native_authored_arrival": {"destination": DEAD_BRIDGE, "actor": "Matrix", "placement": "matrix",
+                                               "location": [14, 34, 81]}}
+        native_matrix.verify_stock_arrival(arrival, trip, anchor)
+        with self.assertRaisesRegex(RuntimeError, "exact Matrix trip"):
+            native_matrix.verify_stock_arrival(arrival, dict(trip, id=SECOND_TRIP), anchor)
+        arrival["native_authored_arrival"]["location"] = [15, 34, 81]
+        with self.assertRaisesRegex(RuntimeError, "stock Matrix anchor position"):
+            native_matrix.verify_stock_arrival(arrival, trip, anchor)
+
+    async def test_stock_quote_and_charge_are_verified_before_warp(self):
+        host, bridge, request = self.setup_seat()
+        anchor = native_matrix.anchor(host.party, CUBE)
+        charge = proof()
+        bridge.command.side_effect = [
+            {"anchor": anchor},
+            {"eather": {"before": charge["before"]},
+             "quote": {"nominal_cost": 100, "charged": 75, "available": 121, "after_remainder": .625}},
+            {"anchor": anchor},
+            {"charge": {"nominal_cost": 100, "charged": 75},
+             "eather": {"before": charge["before"], "after": charge["after"]}},
+            {"anchor": anchor},
+        ]
+        result = await matrix_service.activate(host, bridge, None, request)
+        self.assertTrue(result["ok"], result)
+        calls = bridge.command.await_args_list
+        self.assertEqual([call.args[4] for call in calls], ["place-check", "qualify", "place-check", "charge", "place"])
+        ids = [call.args[6] for call in calls if call.args[4] != "qualify"]
+        self.assertEqual(len(set(ids)), 1)
+        self.assertEqual(calls[3].kwargs["catalog_body"], native_matrix.stock_body(charge["before"], charge=75))
+        candidates = [call.args[1] for call in host.checkpoint_native.await_args_list]
+        self.assertEqual([native_matrix.pending(candidate)["phase"] for candidate in candidates[:2]], ["planned", "debited"])
+        self.assertIs(host.party, candidates[2])
+        self.assertIsNone(native_matrix.pending(host.party))
+        self.assertFalse(host.native_checkpoint_unsafe)
+
+    async def test_charge_timeout_reuses_the_exact_trip_and_stays_hosting(self):
+        host, bridge, request = self.setup_seat()
+        anchor = native_matrix.anchor(host.party, CUBE)
+        charge = proof()
+        bridge.command.side_effect = [
+            {"anchor": anchor},
+            {"eather": {"before": charge["before"]},
+             "quote": {"nominal_cost": 100, "charged": 75, "available": 121, "after_remainder": .625}},
+            {"anchor": anchor}, TimeoutError("lost acknowledgement"),
+            {"anchor": anchor},
+            {"charge": {"nominal_cost": 100, "charged": 75},
+             "eather": {"before": charge["before"], "after": charge["after"]}},
+            {"anchor": anchor},
+        ]
+        pending = await matrix_service.activate(host, bridge, None, request)
+        self.assertTrue(pending["pending"], pending)
+        self.assertTrue(host.native_checkpoint_unsafe)
+        self.assertFalse(host.stopping)
+        recovered = await matrix_service.resume(host, bridge, None, recovery=True)
+        self.assertTrue(recovered["ok"], recovered)
+        attempts = [call for call in bridge.command.await_args_list if call.args[4] == "charge"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertFalse(host.native_checkpoint_unsafe)
+
+    def test_native_report_identifies_exact_pose_trip_and_stock_rows(self):
+        _, _, request = self.setup_seat()
+        fields = ("a" * 32, native_matrix.STOCK_COMMAND, "b" * 32, CROSSROADS, request.pawn, "place-check", CUBE, TRIP)
+        header = (native_matrix.STOCK_COMMAND + "-reply", "1", fields[0], *fields[2:], "accepted", "place_ready")
+        raw = "\t".join(header) + "\nnative-matrix-anchor\t12\t34\t56\t0\t90\t0\n"
+        result = native_matrix.parse_stock_reply(raw, fields)
+        self.assertEqual(result["anchor"]["position"], [12, 34, 56])
+        with self.assertRaisesRegex(RuntimeError, "exact host request"):
+            native_matrix.parse_stock_reply(raw.replace(TRIP, SECOND_TRIP), fields)
+        with self.assertRaisesRegex(RuntimeError, "omitted its stock proof"):
+            native_matrix.parse_stock_reply("\t".join(header) + "\n", fields)

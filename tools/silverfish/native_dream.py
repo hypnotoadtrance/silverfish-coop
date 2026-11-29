@@ -178,6 +178,25 @@ def finished(state: dict) -> dict:
     active = visit(state)
     if not active or active["phase"] != "returning":
         raise ValueError("A Stardust return must be committed before its arrival")
+    return _finish_visit(state, active)
+
+
+def finish_after_wipe(state: dict, source: str, destination: str) -> dict:
+    active = visit(state)
+    if not active or source not in PROFILES or destination != active["return_map"]:
+        return state
+    departing = active["phase"] == "departing"
+    if source != active["source" if departing else "destination"]:
+        return state
+    if active["effects"] == "applied":
+        return _finish_visit(state, active)
+    # A wipe can complete before a queued follow-on trip debits its inventory.
+    proposed = party.load_party(state)
+    proposed.pop("stardust_visit")
+    return proposed
+
+
+def _finish_visit(state: dict, active: dict) -> dict:
     proposed = party.load_party(state)
     proposed.pop("stardust_visit")
     proposed["last_stardust_visit"] = {

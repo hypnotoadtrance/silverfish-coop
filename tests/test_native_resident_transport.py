@@ -1,11 +1,12 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_blue, native_gold, native_red, native_resident_transport as transport, party
+from tools.silverfish import native_blue, native_gold, native_green, native_purple, native_red
+from tools.silverfish import native_resident_transport as transport, party
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.service import Host
-from tools.silverfish.travel import CROSSROADS, GOLD_NEXUS, LAB_E206, OBSERVATORY
+from tools.silverfish.travel import BOROUGH, CROSSROADS, DEAD_BRIDGE, FOREST, GOLD_NEXUS, LAB_E206, OBSERVATORY, SCIENTIST_SHOP
 
 
 SCOPE = "1234" * 8
@@ -100,6 +101,38 @@ class ResidentTransportTests(unittest.TestCase):
             **pending, "bed": native_blue.BED_IDS[OBSERVATORY],
         }))
 
+    def test_green_options_require_exact_scope_and_stock_faction_ranks(self):
+        request = ("a" * 32, transport.GREEN_OPTIONS, SCOPE, CROSSROADS, PAWN)
+        fields = (transport.GREEN_OPTIONS + "-reply", "1", request[0], *request[2:], "ready", "1", "4", "2", "0")
+        reply = "\t".join(fields) + "\n"
+        self.assertEqual(transport.parse_green_options(reply, request),
+                         (*native_green.ALWAYS, BOROUGH, SCIENTIST_SHOP, DEAD_BRIDGE, FOREST))
+        for invalid in (reply.replace(SCOPE, "f" * 32), reply.replace("\t4\t", "\t7\t"), "\t".join(fields[:-1]) + "\n"):
+            with self.assertRaises(RuntimeError):
+                transport.parse_green_options(invalid, request)
+
+    def test_green_and_purple_require_the_committed_draw_and_exact_stock_marker(self):
+        examples = (
+            ("green", native_green, DEAD_BRIDGE, "alternate", "LevelExit_Spawn_BP_C", "LevelExit_Spawn_BP_C_4"),
+            ("purple", native_purple, CROSSROADS, "player_start", "PlayerStart", "PlayerStart_2"),
+        )
+        for kind, module, destination, placement, cls, name in examples:
+            with self.subTest(kind=kind):
+                state = module.begin(party.load_party(None), GUID, CROSSROADS, destination)
+                committed = module.ledger(state)["pending"]
+                route = transport.committed_route(state, CROSSROADS, destination, module.ARRIVAL,
+                                                  random_plan=(kind, committed))
+                self.assertEqual(route.arguments(SCOPE, "generation"),
+                                 [SCOPE, CROSSROADS, destination, "Bed", kind, GUID, "generation"])
+                prefix = f"{cls} {destination}.{destination.rsplit('/', 1)[-1]}:PersistentLevel."
+                proof = {"destination": destination, "placement": placement, "location": [1, 2, 3], "actor": prefix + name}
+                game = {"state": "hosting", "map": destination, "native_authored_arrival": proof}
+                route.verify_arrival(game)
+                with self.assertRaises(RuntimeError):
+                    route.verify_arrival({**game, "native_authored_arrival": {**proof, "actor": prefix + name + "9"}})
+                self.assertIsNone(transport.committed_route(state, CROSSROADS, destination, module.ARRIVAL,
+                                                            random_plan=(kind, {**committed, "guid": "AB" * 16})))
+
 
 class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -159,7 +192,7 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_map_preflight_carries_no_committed_generation(self):
         self.bridge.command.return_value = {"ack": {"message": "stock red cube party warp ready"}}
-        await transport.preflight_same_map_red(self.bridge, SCOPE, LAB_E206, GUID)
+        await transport.preflight_same_map(self.bridge, SCOPE, self.route)
         self.bridge.command.assert_awaited_once_with(
             transport.TRAVEL, SCOPE, LAB_E206, LAB_E206, native_red.ARRIVAL, "red", GUID, "-",
             timeout=4, update_status=False)
@@ -195,3 +228,27 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.host.stopping)
         self.assertEqual(native_blue.ledger(self.host.party)["spent"][GUID], "committed")
         self.host.switch_zone.assert_not_awaited()
+
+    async def test_native_green_qualifies_same_map_before_committing_draw(self):
+        self.host.party = party.load_party(None)
+        party.add_player(self.host.party, "host")
+        self.host.native_zones = self.host.resident_native_host = True
+        self.host.allowed_maps = {OBSERVATORY}
+        self.host.stopping = self.host.transitioning = False
+        self.host.item_travel_pending = Mock(return_value=False)
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        self.host.last_game = {**self.last_game, "map": OBSERVATORY, "pawns": {"local": {"name": pawn}}}
+        self.host.checked_cube = AsyncMock(return_value=(self.host.last_game, {"state": "present"}))
+        self.host.resume_random_cube = AsyncMock(return_value={"ok": True})
+        self.bridge.snapshot = Mock(return_value=self.host.last_game)
+        self.bridge.command.side_effect = (native_green.candidates({2: 0, 8: 0, 4: 0, 5: 0}),
+                                           {"ack": {"message": "stock green cube party warp ready"}})
+        intent = native_gold.GoldRequest(12, OBSERVATORY, pawn, GUID, "action_use", (0, 0, 0))
+        with patch.object(native_green, "draw", return_value=OBSERVATORY) as draw:
+            result = await Host.activate_random_cube(self.host, self.bridge, None, intent, "green")
+        self.assertTrue(result["ok"])
+        draw.assert_called_once()
+        self.assertEqual([entry.args[0] for entry in self.bridge.command.await_args_list],
+                         [transport.GREEN_OPTIONS, transport.TRAVEL])
+        self.assertEqual(native_green.ledger(self.host.party)["pending"]["destination"], OBSERVATORY)
+        self.assertFalse(self.host.transitioning)

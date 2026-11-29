@@ -1,5 +1,10 @@
 #include "black_stone.hpp"
 
+#include "guest_join.hpp"
+#include "host_resume.hpp"
+#include "save_scope.hpp"
+#include "session_observation.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -81,7 +86,10 @@ namespace
         Unreal::FWeakObjectPtr player;
         Unreal::FWeakObjectPtr world;
         Unreal::FWeakObjectPtr driver;
+        Unreal::FWeakObjectPtr resident_server;
         Unreal::FWeakObjectPtr instance;
+        std::string resident_scope, resident_visit, resident_guid;
+        std::string_view resident_entry;
         Unreal::FWeakObjectPtr save;
         Unreal::FWeakObjectPtr stone;
         Unreal::UFunction* interaction{};
@@ -202,7 +210,12 @@ namespace
         if (players.Num() != 1 || local_entry->GetObjectPropertyValue(players.GetRawPtr()) != player) return false;
 
         auto* server = object(driver, STR("ServerConnection"));
-        if (!current.host) return live(server);
+        if (!current.host)
+            return live(server) && (current.resident_scope.empty() || (current.resident_server.Get() == server &&
+                silverfish::native_guest_join::ordinary_active() && current.save.Get() &&
+                object(pawn, STR("Save")) == current.save.Get() && object(instance, STR("SaveSlot_Ref")) == current.save.Get()));
+        if (!current.resident_scope.empty() && (!silverfish::native_host_resume::ordinary_active() ||
+            silverfish::native_save_scope::selected_id() != current.resident_scope)) return false;
         auto* save = current.save.Get();
         return !server && authority(pawn) && authority(controller) && live(save) &&
             boolean(pawn, STR("Dead"), false) && boolean(controller, STR("Loading"), false) &&
@@ -216,7 +229,7 @@ namespace
             boolean(stone, STR("IsDisarmed"), true) && boolean(stone, STR("Physics"), false);
     }
 
-    bool configure(Address pawn_address, Address stone_address, bool host, bool accepting)
+    bool configure(Address pawn_address, Address stone_address, bool host, bool accepting, Unreal::UObject* known = nullptr)
     {
         const auto epoch = generation.load(std::memory_order_acquire);
         if (scope.generation == epoch && address(scope.pawn.Get()) == pawn_address && scope.host == host &&
@@ -236,7 +249,12 @@ namespace
             address(stone) != stone_address || !exact_placed_world(stone, world)) return false;
 
         Scope next;
-        Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
+        if (known)
+        {
+            if (address(known) != pawn_address || !live(known) || known->GetClassPrivate() != pawn_type) return false;
+            next.pawn = known;
+        }
+        else Unreal::UObjectGlobals::ForEachUObject([&](Unreal::UObject* candidate, int, int) {
             if (address(candidate) != pawn_address) return RC::LoopAction::Continue;
             if (live(candidate) && candidate->GetClassPrivate() == pawn_type) next.pawn = candidate;
             return RC::LoopAction::Break;
@@ -494,6 +512,17 @@ namespace
             pickup_owner_current() && Clock::now() < scope.expires;
     }
 
+    bool co_op_black_ocean(Unreal::UObject* actor)
+    {
+        auto* world = static_cast<Unreal::AActor*>(actor)->GetWorld();
+        if (!live(world) || world->GetPathName() != world_path) return false;
+        auto* driver = object(world, STR("NetDriver"));
+        if (scope.generation == generation.load(std::memory_order_acquire) && scope.world.Get() == world &&
+            (!driver || scope.driver.Get() == driver)) return true;
+        return live(driver) && object(driver, STR("World")) == world &&
+            (silverfish::native_host_resume::ordinary_active() || silverfish::native_guest_join::ordinary_active());
+    }
+
     void intercept(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, const void* args,
                    Unreal::FFrame* frame)
     {
@@ -508,7 +537,7 @@ namespace
         {
             auto* argument = input<Unreal::FObjectProperty>(function, STR("Item"), 0);
             auto* item = read_object(argument, args);
-            if (!placed_stone(item)) return;
+            if (!placed_stone(item) || !co_op_black_ocean(item)) return;
             auto* stacks = input<Unreal::FBoolProperty>(function, STR("TryStack"), sizeof(void*));
             if (!admitted_stone_call(item) || context != scope.instance.Get() || !stacks || stacks->GetPropertyValueInContainer(args))
             {
@@ -518,7 +547,8 @@ namespace
             scope.saw_add = true;
             return;
         }
-        if ((name != interact_name && name != end_play_name && name != put_name) || !placed_stone(context)) return;
+        if ((name != interact_name && name != end_play_name && name != put_name) || !placed_stone(context) ||
+            !co_op_black_ocean(context)) return;
 
         if (name == put_name && function == find<Unreal::UFunction>(put_path))
         {
@@ -606,29 +636,33 @@ namespace
         return 1;
     }
 
+    std::pair<std::string, std::string_view> consume_receipt()
+    {
+        if (!Unreal::IsInGameThreadRaw()) return {};
+        verify_consumed();
+        const auto receipt = std::exchange(scope.receipt, Entry::None);
+        if (receipt == Entry::None) return {};
+        const auto now = Clock::now();
+        if (!bound() || now >= scope.expires || now >= scope.receipt_expires)
+        {
+            scope.status = "pickup_receipt_expired";
+            return {};
+        }
+        std::string guid(32, '0');
+        constexpr std::string_view digits{"0123456789ABCDEF"};
+        for (std::size_t word = 0; word < scope.guid.size(); ++word)
+            for (std::size_t digit = 0; digit < 8; ++digit)
+                guid[word * 8 + digit] = digits[(scope.guid[word] >> ((7 - digit) * 4)) & 0xF];
+        scope.status = "pickup_taken";
+        return {std::move(guid), receipt == Entry::StockF ? "stock_f" : "fixture"};
+    }
+
     int lua_take_receipt(const Lua& lua)
     {
-        std::array<char, 32> guid{};
-        std::string_view entry;
-        if (Unreal::IsInGameThreadRaw() && lua.get_stack_size() == 0)
-        {
-            verify_consumed();
-            if (scope.receipt != Entry::None)
-            {
-                if (bound() && Clock::now() < scope.expires && Clock::now() < scope.receipt_expires)
-                {
-                    constexpr std::string_view digits{"0123456789ABCDEF"};
-                    for (std::size_t word = 0; word < scope.guid.size(); ++word)
-                        for (std::size_t digit = 0; digit < 8; ++digit)
-                            guid[word * 8 + digit] = digits[(scope.guid[word] >> ((7 - digit) * 4)) & 0xF];
-                    entry = scope.receipt == Entry::StockF ? "stock_f" : "fixture";
-                }
-                scope.receipt = Entry::None;
-                scope.status = entry.empty() ? "pickup_receipt_expired" : "pickup_taken";
-            }
-        }
+        const auto [guid, entry] = lua.get_stack_size() == 0 ? consume_receipt()
+            : std::pair<std::string, std::string_view>{};
         lua.set_bool(!entry.empty());
-        lua.set_string(entry.empty() ? std::string_view{} : std::string_view{guid.data(), guid.size()});
+        lua.set_string(std::string_view{guid});
         lua.set_string(entry);
         return 3;
     }
@@ -683,6 +717,50 @@ namespace
 
 namespace silverfish::native_black_stone
 {
+    std::optional<Observation> observe_resident(const session_observation::Snapshot& snapshot,
+        std::string_view id, bool accepting)
+    {
+        if (!Unreal::IsInGameThreadRaw()) return {};
+        if (snapshot.map != "/Game/Classes/Maps/Dreams/BlackOcean_P" || !live(snapshot.world) ||
+            snapshot.world->GetPathName() != world_path)
+        {
+            if (!scope.resident_scope.empty()) scope = {};
+            return {};
+        }
+        const bool installed_now = installed.load(std::memory_order_acquire);
+        const auto unavailable = Observation{installed_now, false, false, "black_stone_guard_unavailable", {}, {}};
+        if (!installed_now || id.empty() || snapshot.pawns.empty()) return unavailable;
+        const auto& member = snapshot.pawns.front();
+        const bool host = !snapshot.server_connection;
+        const auto guest = host ? std::nullopt : native_guest_join::ordinary_visit(snapshot);
+        auto* save = host ? member.save : guest ? guest->save : nullptr;
+        const auto visit = guest ? guest->visit : std::string_view{};
+        if (!member.actor || member.guest_slot || member.controller != snapshot.controller || !live(save) ||
+            object(member.actor, STR("Save")) != save ||
+            (host ? (!native_host_resume::ordinary_active() || native_save_scope::selected_id() != id)
+                  : (!guest || guest->scope != id))) return unavailable;
+        if (scope.resident_scope != id || scope.host != host || scope.world.Get() != snapshot.world ||
+            scope.pawn.Get() != member.actor || scope.controller.Get() != snapshot.controller ||
+            scope.driver.Get() != snapshot.driver || scope.resident_server.Get() != snapshot.server_connection ||
+            scope.save.Get() != save || scope.resident_visit != visit) scope = {};
+        auto* stone = scope.stone.Get();
+        if (!scope.stone_address) stone = find<Unreal::UObject>(stone_path);
+        if (!configure(address(member.actor), live(stone) ? address(stone) : 0, host, host && accepting, member.actor) ||
+            scope.world.Get() != snapshot.world || scope.pawn.Get() != member.actor ||
+            scope.controller.Get() != snapshot.controller || scope.driver.Get() != snapshot.driver ||
+            scope.save.Get() != save) return unavailable;
+        scope.resident_scope = id;
+        scope.resident_visit = visit;
+        scope.resident_server = snapshot.server_connection;
+        if (!bound()) return unavailable;
+        if (const auto [guid, entry] = consume_receipt(); entry == "stock_f")
+        {
+            scope.resident_guid = guid;
+            scope.resident_entry = entry;
+        }
+        return Observation{true, true, Clock::now() < scope.expires, scope.status, scope.resident_guid, scope.resident_entry};
+    }
+
     void install_hooks()
     {
         if (!enabled() || callbacks[0] != Hook::ERROR_ID) return;

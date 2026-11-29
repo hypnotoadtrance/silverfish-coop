@@ -23,7 +23,7 @@ from . import (direct_ip, link, matrix_service, native_authored_pickup, native_b
                native_dream, native_enemy_loot, native_enemy_shells, native_finite_shop, native_flood_jammer, native_lenny,
                native_gold, native_green, native_guest_armor, native_guest_clock, native_guest_consumable, native_guest_npc, native_guest_stack_drop,
                native_guest_weapon, native_host_save, native_host_stack_drop, native_inventory, native_inventory_death, native_loot, native_matrix, native_meet_broker, native_stash, native_wire_quest,
-               native_purple, native_quest, native_quest_catalog, native_red, native_rest, native_rewards, native_shop_view, native_turret_photo,
+               native_quest, native_quest_catalog, native_rest, native_rewards, native_shop_view, native_turret_photo,
                native_wipe_view, native_wire_board, native_zone_rejoin, party, wipe)
 from .campaign import CampaignError, CampaignFormatError, CampaignStore, DEFAULT_RECONNECT_GRACE, DELETED
 from . import native_npc_barter, native_resident_barter, native_resident_barter_guest, native_spratt, native_spratt_fixture
@@ -42,7 +42,8 @@ from . import native_crate_outcome, native_world_loot, native_zone_lease
 from . import native_guest_melee
 from . import native_guest_inventory, native_guest_ui, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_inventory_layout
-from . import native_resident_bags, native_resident_combat, native_resident_consumable, native_resident_party, native_resident_wipe
+from . import (native_resident_bags, native_resident_combat, native_resident_consumable, native_resident_dream,
+               native_resident_party, native_resident_wipe)
 from . import native_host_dig, native_host_dig_live, native_host_landmine, native_package_handoff_journal
 from . import native_kill_volume
 from .native_roster import RosterEnrollment, _census
@@ -145,7 +146,7 @@ CUBE_RESULTS = {"inspect": ("present", "absent"), "debit": ("removed", "absent")
 STARDUST_RESULTS = {"inspect": ("present", "absent"), "seed": ("seeded", "present"),
                     "debit": ("removed", "decremented", "already_debited"),
                     "restore": ("restored", "present"), "use-probe": ("requested",)}
-DRAW_CUBES = {"red": native_red, "green": native_green, "purple": native_purple}
+DRAW_CUBES = resident_transport.DRAW_CUBES
 
 
 def _identity(directory: Path):
@@ -389,6 +390,8 @@ class Host:
         self.next_zone_heartbeat = 0.0
         self._zone_roster = None
         self.native_checkpoint_unsafe = False
+        self.resident_matrix_mutating = None
+        self.resident_dream_uncommitted = None
         # None means clean. Pending host changes record whether they need typed readback.
         self.pending_host_save: bool | None = None
         self.pending_guest_saves: dict[str, tuple[str, dict]] = {}
@@ -1380,11 +1383,22 @@ class Host:
             if scripted.stays_in_world:
                 return await self.place_resident_scripted_party(bridge, roles, scripted)
             recheck_party = True
+        resident_dream = resident_travel and dream_plan is not None
+        if resident_dream:
+            if dream_plan != native_dream.visit(self.party):
+                return {"ok": False, "error": "native_dream_visit_changed"}
+            recheck_party = True
+        resident_matrix = resident_travel and matrix_plan is not None
+        if resident_matrix:
+            if (matrix_plan != native_matrix.pending(self.party) or matrix_plan["phase"] != "debited"
+                    or matrix_plan["source"] != self.last_game.get("map") or matrix_plan["destination"] != destination):
+                return {"ok": False, "error": "matrix_travel_visit_changed"}
+            recheck_party = True
         if wipe_travel and (not resident_travel or wipe_travel is not self.resident_wipe.travel
                             or not self.resident_wipe.draft or destination != wipe_travel.route.destination
                             or wipe_travel.vitals.keys() != set(roles.values()) or not recheck_party):
             return {"ok": False, "error": "native_wipe_travel_unavailable"}
-        if resident_travel and not wipe_travel and not scripted and (authored_plan is None or authored_plan.kind != "overlap"
+        if resident_travel and not (wipe_travel or scripted or resident_dream or resident_matrix) and (authored_plan is None or authored_plan.kind != "overlap"
                                                    or exit_crossing is None or not recheck_party):
             return {"ok": False, "error": "exit_crossing_unavailable"}
         if self.resident_bags.pending:
@@ -1445,13 +1459,14 @@ class Host:
                     self.resident_wipe.draft.visit[1:]):
                 return {"ok": False, "error": "native_wipe_travel_source_changed"}
             live_roles = self.roles()
-            if (exit_crossing is not None or wipe_travel or scripted) and live_roles != roles:
+            if (exit_crossing is not None or wipe_travel or scripted or resident_dream or resident_matrix) and live_roles != roles:
                 return {"ok": False, "error": "travel_source_changed"}
             roles = live_roles
             if refusal := self.travel_refusal(destination, roles, respawning=bool(wipe_travel), exit_crossing=exit_crossing):
                 return refusal
             guests = self.travelling_guests()
-            if source_frame.get("native_zone_party_guard") or snapshot.get("native_zone_party_guard"):
+            if (resident_dream or resident_matrix or source_frame.get("native_zone_party_guard")
+                    or snapshot.get("native_zone_party_guard")):
                 try:
                     driver, exact_guests, characters = self.travel_party_proof(roles)
                 except (KeyError, ValueError):
@@ -1460,7 +1475,7 @@ class Host:
                 if exit_crossing is not None:
                     step = f"{step}:{exit_crossing}"
                 departure_proof = (current, step, driver, observed_host["name"], observed_host["controller"], *exact_guests)
-            if (exit_crossing is not None or wipe_travel or scripted) and not departure_proof:
+            if (exit_crossing is not None or wipe_travel or scripted or resident_dream or resident_matrix) and not departure_proof:
                 return {"ok": False, "error": "exit_crossing_unavailable"}
         recovery_pending = bool(gold_guid or blue_plan or dream_plan or random_plan or matrix_plan or respawn_plan)
         stock_loading = (not resident_travel and departure_proof is not None and (authored_plan is not None or entrance is not None)
@@ -1480,7 +1495,7 @@ class Host:
                 wipe_travel.generations = committed_guests
 
         def defer_departure(reason: str) -> dict:
-            if scripted:
+            if scripted or resident_dream or resident_matrix:
                 return {"ok": False, "error": reason, "pending": True}
             # Item travel and party respawns can already have a committed source checkpoint.
             if recovery_pending:
@@ -1504,10 +1519,12 @@ class Host:
             returning = dream_plan and dream_plan["phase"] == "returning"
             if dream_plan:
                 authorization = ("stardust-return",) if returning else (dream_plan["kind"], dream_plan["guid"])
-                native_zone_lease.renew(bridge)
+                if not resident_dream:
+                    native_zone_lease.renew(bridge)
             if matrix_plan:
                 authorization = ("matrix", matrix_plan["guid"])
-                native_zone_lease.renew(bridge)
+                if not resident_matrix:
+                    native_zone_lease.renew(bridge)
             if authored_plan:
                 authorization = ("authored", str(authored_plan.travel_time_step or 0))
             cqc_profile = native_enemy_loot.BY_MAP.get(current) if getattr(self, "native_dead_bridge_enemy_loot", False) else None
@@ -1520,6 +1537,14 @@ class Host:
                 elif scripted:
                     command = resident_transport.TRAVEL
                     departure_args = scripted.arguments(self.native_profile.id, host_slot)
+                elif resident_dream:
+                    command = native_resident_dream.TRAVEL
+                    departure_args = native_resident_dream.travel_arguments(
+                        self.native_profile.id, current, destination, host_slot, dream_plan)
+                elif resident_matrix:
+                    command = native_matrix.STOCK_TRAVEL
+                    departure_args = [self.native_profile.id, current, destination, matrix_plan["guid"],
+                                      matrix_plan["id"], host_slot]
                 else:
                     command = "native-resident-host-travel"
                     step = "-" if authored_plan.travel_time_step is None else str(authored_plan.travel_time_step)
@@ -1535,13 +1560,18 @@ class Host:
                 with hold:
                     try:
                         departure = await bridge.command(command, *departure_args)
+                    except LocalCommandNotSubmitted as error:
+                        if resident_travel:
+                            return defer_departure(str(error))
+                        raise
                     except (OSError, RuntimeError, ValueError) as error:
                         if wipe_travel and str(error) == "wipe_recovery_checkpoint_changed":
                             wipe_travel.invalidate_checkpoint()
                         if resident_travel and (str(error) in {"travel_source_changed", "exit_crossing_unavailable"}
                                                 or wipe_travel and str(error).startswith(("native_wipe_", "party_recovery_",
                                                                                         "wipe_recovery_"))
-                                                or scripted and str(error).startswith("scripted_travel_")):
+                                                or (scripted or resident_dream) and str(error).startswith("scripted_travel_")
+                                                or resident_matrix and str(error).startswith("matrix_travel_")):
                             return defer_departure(str(error))
                         self.begin_zone_guests(transport)
                         raise
@@ -1558,6 +1588,10 @@ class Host:
                     if message != native_enemy_loot.PENDING:
                         self.begin_zone_guests(transport)
                         expected = "stock wipe recovery travel requested" if wipe_travel else "zone travel requested"
+                        if resident_dream:
+                            expected = "stock dream return requested" if returning else "stock dream travel requested"
+                        elif resident_matrix:
+                            expected = "stock Matrix travel requested"
                         if message != expected:
                             raise RuntimeError("The game did not verify the checked party departure")
                         break
@@ -1588,12 +1622,20 @@ class Host:
                 self.resident_wipe.confirm_arrival(observed, wipe_travel)
             elif scripted:
                 scripted.verify_arrival(observed)
+            elif resident_dream:
+                if not returning:
+                    observed = await bridge.wait_for(partial(self.dream_isolated, destination=destination), timeout=7)
+                native_resident_dream.verify_arrival(observed, dream_plan)
             elif authored_plan:
                 observed = (self.verify_authored_arrival(observed, authored_plan) if resident_travel
                             else await self.authored_arrival(bridge, authored_plan))
             elif matrix_plan:
                 guid = matrix_plan["guid"]
-                observed = await matrix_service.place(bridge, observed, guid, native_matrix.anchor(self.party, guid))
+                anchor = native_matrix.anchor(self.party, guid)
+                if resident_matrix:
+                    native_matrix.verify_stock_arrival(observed, matrix_plan, anchor)
+                else:
+                    observed = await matrix_service.place(bridge, observed, guid, anchor)
             elif dream_plan and not returning:
                 await bridge.wait_for(partial(self.dream_isolated, destination=destination), timeout=7)
                 observed = await bridge.command("native-dream-arrival", destination, timeout=6)
@@ -1617,6 +1659,8 @@ class Host:
                     raise RuntimeError("The authored arrival was acknowledged in the wrong world")
             self.last_game = observed
             self.last_seen = time.monotonic()
+            if resident_dream:
+                await self.ensure_dream_stack(bridge, dream_plan)
             source_driver = departure_proof[2] if departure_proof else source_frame.get("native_roster", {}).get("driver")
             if resident_travel:
                 # A disconnect while OpenLevel was in flight can queue an already
@@ -1676,7 +1720,7 @@ class Host:
                 self.loading_zone = None
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     await bridge.command("native-zone-loading-clear", destination, timeout=2)
-        arrival = observed.get("native_authored_arrival") if (authored_plan or scripted) else None
+        arrival = observed.get("native_authored_arrival") if (authored_plan or scripted or resident_dream or resident_matrix) else None
         self.control.event("zone_travel_ready", source=current, destination=destination,
                            entrance=entrance, epoch=self.zone_epoch, revision=revision,
                            **({"authored_arrival": arrival} if arrival else {}))
@@ -2085,7 +2129,7 @@ class Host:
                for character in roles.values()):
             return {"ok": False, "error": "scripted_travel_warp_party_readback_waiting", "pending": True}
 
-        module = native_blue if route.kind == "blue" else native_red
+        module = native_blue if route.kind == "blue" else DRAW_CUBES[route.kind]
         candidate = module.arrive(self.party, route.guid, route.destination)
         revision = await self.checkpoint_native(bridge, candidate, require_guest_frames=required)
         self.party = candidate
@@ -2115,14 +2159,16 @@ class Host:
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
         self.transitioning = True
-        if self.resident_native_host and cube in resident_transport.SUPPORTED:
+        if self.resident_native_host:
             self._resident_travel_source = self.zone_epoch, request.source
         try:
             snapshot, item = await self.checked_cube(bridge, cube, "inspect", request.guid)
             if item["state"] != "present":
                 return {"ok": False, "error": f"{cube}_item_unavailable"}
             eligible = ()
-            if cube == "green":
+            if cube == "green" and self.resident_native_host:
+                snapshot, eligible = await resident_transport.green_options(self, bridge)
+            elif cube == "green":
                 snapshot = await bridge.command("native-green-options", request.pawn, timeout=4)
                 proof = snapshot.get("native_green_options", {})
                 if (snapshot.get("state") != "hosting" or snapshot.get("map") != request.source
@@ -2137,18 +2183,22 @@ class Host:
             if refusal := self.travel_refusal(request.source, self.roles(), staying=True):
                 return refusal
             destination = native_green.draw(eligible) if cube == "green" else module.draw()
-            if self.resident_native_host and cube == "red" and destination == request.source:
-                try:
-                    await resident_transport.preflight_same_map_red(
-                        bridge, self.native_profile.id, request.source, request.guid)
-                except (OSError, RuntimeError, TimeoutError) as error:
-                    return {"ok": False, "error": str(error)}
+            if self.resident_native_host:
+                staying = destination == request.source
+                if refusal := self.travel_refusal(destination, self.roles(), staying=staying):
+                    return refusal
+                if staying:
+                    preview = resident_transport.Travel(cube, request.guid, request.source, destination, module.ARRIVAL)
+                    try:
+                        await resident_transport.preflight_same_map(bridge, self.native_profile.id, preview)
+                    except (OSError, RuntimeError, TimeoutError) as error:
+                        return {"ok": False, "error": str(error)}
             candidate = module.begin(self.party, request.guid, request.source, destination)
             await self.checkpoint_native(bridge, candidate)
             self.party = candidate
             return await self.resume_random_cube(bridge, transport, cube, recovery=False)
         finally:
-            if self.resident_native_host and cube in resident_transport.SUPPORTED:
+            if self.resident_native_host:
                 self._resident_travel_source = None
             self.transitioning = False
 
@@ -2166,13 +2216,18 @@ class Host:
                     or pending["destination"] not in self.allowed_maps):
                 raise RuntimeError(f"The committed {cube} cube draw is out of scope")
             guid, destination = pending["guid"], pending["destination"]
-            snapshot, item = await self.checked_cube(bridge, cube, "debit", guid)
+            try:
+                snapshot, item = await self.checked_cube(bridge, cube, "debit", guid)
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+                if not self.resident_native_host:
+                    raise
+                return {"ok": False, "error": str(error), "pending": True}
             if item["state"] != "removed" and not recovery:
                 raise RuntimeError(f"The committed {cube} cube could not be removed from the active inventory")
             self.last_game = snapshot
             self.last_seen = time.monotonic()
             roles = self.roles()
-            if destination != pending["source"] or (self.resident_native_host and cube == "red"):
+            if destination != pending["source"] or self.resident_native_host:
                 result = await self.switch_zone(bridge, transport, destination, module.ARRIVAL, roles,
                                                 random_plan=(cube, pending))
                 if self.resident_native_host and not result["ok"]:
@@ -2224,9 +2279,15 @@ class Host:
                 or kind not in native_dream.BASE_SECONDS or area not in self.allowed_maps or area in PLAYTEST_MAPS
                 or time.monotonic() - self.last_seen > POSITION_MAX_AGE):
             raise ValueError("Stardust requires the active host pawn and an exact stack GUID")
-        native_zone_lease.renew(bridge)
-        snapshot = await bridge.command(f"native-{kind}-{operation}", pawn, guid, *arguments, timeout=4)
-        row = snapshot.get("native_" + kind.replace("-", "_"), {})
+        if self.resident_native_host:
+            quantity = int(arguments[0]) if arguments else 0
+            payload = arguments[1] if len(arguments) == 2 else ""
+            snapshot, row = await resident_transport.operate(
+                self, bridge, kind, operation, guid, quantity=quantity, payload=payload)
+        else:
+            native_zone_lease.renew(bridge)
+            snapshot = await bridge.command(f"native-{kind}-{operation}", pawn, guid, *arguments, timeout=4)
+            row = snapshot.get("native_" + kind.replace("-", "_"), {})
         quantity = row.get("quantity")
         if (snapshot.get("state") != "hosting" or snapshot.get("map") != area
                 or snapshot.get("pawns", {}).get("local", {}).get("name") != pawn
@@ -2271,14 +2332,19 @@ class Host:
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
         self.transitioning = True
+        if self.resident_native_host:
+            self._resident_travel_source = self.zone_epoch, source
         try:
             _, item = await self.stardust_operation(bridge, "inspect", request.guid, kind=kind)
             if item["state"] != "present" or not item["quantity"]:
                 return {"ok": False, "error": "stardust_stack_unavailable"}
             if item["quantity"] > 1 and item["payload"] != native_dream.STACK_PAYLOADS[kind]:
                 return {"ok": False, "error": "unqualified_stardust_stack"}
-            snapshot = await bridge.command("native-dream-route", request.pawn, kind, timeout=5)
-            route = snapshot.get("native_dream_route", {})
+            if self.resident_native_host:
+                snapshot, route = await native_resident_dream.route(self, bridge, kind)
+            else:
+                snapshot = await bridge.command("native-dream-route", request.pawn, kind, timeout=5)
+                route = snapshot.get("native_dream_route", {})
             destination = native_dream.destination_for(source, route.get("tarot"))
             profile = native_dream.PROFILES.get(destination)
             if (snapshot.get("state") != "hosting" or snapshot.get("map") != source
@@ -2307,15 +2373,20 @@ class Host:
             self.party = proposed
             return await self.depart_dream(bridge, transport, recovery=False)
         finally:
+            if self.resident_native_host:
+                self._resident_travel_source = None
             self.transitioning = False
 
     async def depart_dream(self, bridge: Bridge, transport, *, recovery: bool) -> dict:
         trip = native_dream.visit(self.party)
+        resident = self.resident_native_host
         try:
             if not trip or trip["phase"] != "departing" or self.last_game.get("map") != trip["source"]:
                 raise RuntimeError("The committed Stardust departure is out of scope")
             if holds := self.smg_holds:
                 await holds.settle(bridge, stop_all=True)
+            if resident:
+                self.resident_dream_uncommitted = trip["id"]
             self.native_checkpoint_unsafe = True
             guid, kind, destination = trip["guid"], trip["kind"], trip["destination"]
             if recovery and trip["before"] > 1:
@@ -2329,10 +2400,17 @@ class Host:
             if trip["effects"] == "pending":
                 source_flushed = await self.commit_dream_effects(bridge, trip)
                 trip = native_dream.visit(self.party)
+            if resident:
+                # The source checkpoint now includes both the stock debit and effects receipt.
+                self.resident_dream_uncommitted = None
+                self.native_checkpoint_unsafe = False
             result = await self.switch_zone(bridge, transport, destination, native_dream.ARRIVAL, self.roles(),
                                             dream_plan=trip, source_flushed=source_flushed)
             self.native_checkpoint_unsafe = False
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as error:
+            if (resident and not self.stopping and trip and self.last_game.get("map") == trip["source"]
+                    and self.last_game.get("state") == "hosting"):
+                return {"ok": False, "error": str(error), "pending": True}
             self.stopping = True
             raise
         with contextlib.suppress(OSError):
@@ -2344,10 +2422,13 @@ class Host:
         if self.native_profile is None:
             raise RuntimeError("The Stardust effects require an isolated canonical host save")
         pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
-        native_zone_lease.renew(bridge)
-        snapshot = await bridge.command("native-dream-effects", pawn, trip["kind"], trip["destination"],
-                                        trip["tarot"] or "-", timeout=5)
-        proof = snapshot.get("native_dream_effects", {})
+        if self.resident_native_host:
+            snapshot, proof = await native_resident_dream.effects(self, bridge, trip)
+        else:
+            native_zone_lease.renew(bridge)
+            snapshot = await bridge.command("native-dream-effects", pawn, trip["kind"], trip["destination"],
+                                            trip["tarot"] or "-", timeout=5)
+            proof = snapshot.get("native_dream_effects", {})
         if (snapshot.get("state") != "hosting" or snapshot.get("map") != trip["source"] or proof.get("pawn") != pawn
                 or any(proof.get(key) != trip[key] for key in ("source", "kind", "destination", "tarot"))
                 or not -(2**31) <= proof.get("before", 0) < proof.get("after", 0) < 2**31):
@@ -2381,6 +2462,10 @@ class Host:
         stone_status = stone.get("status", "")
         if trip["destination"] == BLACK_OCEAN and (stone_status == "pickup_receipt_expired"
                 or stone_status.startswith("stock_pickup_") and stone_status != "stock_pickup_pending"):
+            if self.resident_native_host:
+                self.native_checkpoint_unsafe = True
+                self.resident_dream_uncommitted = trip["id"]
+                return {"ok": False, "error": stone_status, "pending": True}
             self.native_checkpoint_unsafe = self.stopping = True
             raise RuntimeError(f"The stock Black Stone outcome could not be verified ({stone_status})")
         previously_collected = self.party.get("native_black_stone_pickup", {})
@@ -2395,14 +2480,19 @@ class Host:
                     candidate = party.load_party(self.party)
                 receipt = {"visit_id": trip["id"], "guid": stone["guid"], "entry": stone["entry"]}
                 candidate["native_black_stone_pickup"] = receipt
+                if self.resident_native_host:
+                    self.resident_dream_uncommitted = trip["id"]
                 self.native_checkpoint_unsafe = True
                 revision = await self.checkpoint_native(bridge, candidate)
                 self.party = candidate
                 self.native_checkpoint_unsafe = False
+                if self.resident_native_host:
+                    self.resident_dream_uncommitted = None
                 self.control.event("native_black_stone_pickup_committed", revision=revision, **receipt)
                 self.control.event("stardust_early_return_requested", id=trip["id"], deadline=now)
             elif candidate is not self.party:
-                self.checkpoint(candidate)
+                if not self.resident_native_host:
+                    self.checkpoint(candidate)
                 self.party = candidate
                 self.control.event("stardust_early_return_requested", id=trip["id"], deadline=now)
         if not wiped and not requested and not native_dream.return_due(self.party, now):
@@ -2416,6 +2506,8 @@ class Host:
             return refusal
         self.dream_blockers = None
         self.transitioning = True
+        if self.resident_native_host:
+            self._resident_travel_source = self.zone_epoch, self.last_game.get("map")
         try:
             if trip["phase"] != "returning":
                 candidate = native_dream.returning(self.party)
@@ -2424,9 +2516,12 @@ class Host:
                 trip = native_dream.visit(self.party)
             result = await self.switch_zone(bridge, transport, trip["return_map"], "Bed", roles, dream_plan=trip)
             self.control.event("stardust_return_completed", id=trip["id"], guid=trip["guid"],
-                               arrival=self.last_game.get("native_blue_arrival"), **result)
+                               arrival=self.last_game.get("native_authored_arrival" if self.resident_native_host
+                                                          else "native_blue_arrival"), **result)
             return result
         finally:
+            if self.resident_native_host:
+                self._resident_travel_source = None
             self.transitioning = False
 
     async def terminal_dream_return(self, bridge: Bridge, transport) -> dict:
@@ -5138,14 +5233,55 @@ class Host:
 
     async def service_resident_transport(self, bridge, transport) -> None:
         requests = bridge.resident_transport_requests(self.last_game)
-        pending_trips = (("gold", native_gold.ledger(self.party)["pending"], self.resume_gold),
-                         ("red", native_red.ledger(self.party)["pending"], self.resume_red),
-                         ("blue", native_blue.ledger(self.party)["pending"], self.resume_blue))
-        if self.stopping or self.transitioning or self.native_checkpoint_unsafe or self.party["wipe"]:
+        if self.stopping or self.transitioning or self.party["wipe"]:
             return
-        for kind, pending, resume in pending_trips:
-            if not pending:
-                continue
+        if matrix := native_matrix.pending(self.party):
+            if (self.native_checkpoint_unsafe and self.resident_matrix_mutating != matrix["id"]
+                    or time.monotonic() < getattr(self, "_resident_transport_retry_at", 0)
+                    or self.travel_refusal(matrix["destination"], self.roles(),
+                                           staying=matrix["destination"] == matrix["source"])):
+                return
+            self.transitioning = True
+            try:
+                result = await matrix_service.resume(self, bridge, transport, recovery=True)
+                if not result["ok"]:
+                    self._resident_transport_retry_at = time.monotonic() + 2
+                    self.control.event("native_resident_transport_deferred", item="matrix", result=result)
+            finally:
+                self.transitioning = False
+            return
+        dream = native_dream.visit(self.party)
+        if dream and (not self.native_checkpoint_unsafe or self.resident_dream_uncommitted == dream["id"]):
+            if time.monotonic() < getattr(self, "_resident_transport_retry_at", 0):
+                return
+            if dream["phase"] == "departing":
+                if (self.last_game.get("state") != "hosting" or self.last_game.get("map") != dream["source"]
+                        or self.party["players"]["host"]["downed"]
+                        or self.travel_refusal(dream["destination"], self.roles())):
+                    return
+                self.transitioning = True
+                self._resident_travel_source = self.zone_epoch, dream["source"]
+                try:
+                    result = await self.depart_dream(bridge, transport, recovery=True)
+                finally:
+                    self._resident_travel_source = None
+                    self.transitioning = False
+            else:
+                try:
+                    result = await self.advance_dream(bridge, transport)
+                except (OSError, RuntimeError, ValueError) as error:
+                    if self.stopping:
+                        raise
+                    result = {"ok": False, "error": str(error), "pending": True}
+            if result is not None:
+                if not result["ok"]:
+                    self._resident_transport_retry_at = time.monotonic() + 2
+                    self.control.event("native_resident_transport_deferred", item=dream["kind"], result=result)
+                return
+        if self.native_checkpoint_unsafe:
+            return
+        if trip := pending_cube(self.party):
+            kind, pending = trip
             if (self.last_game.get("state") != "hosting" or self.last_game.get("map") != pending["source"]
                     or self.party["players"]["host"]["downed"]
                     or time.monotonic() < getattr(self, "_resident_transport_retry_at", 0)
@@ -5154,6 +5290,9 @@ class Host:
                 return
             self.transitioning = True
             self._resident_travel_source = self.zone_epoch, pending["source"]
+            resume = {"gold": self.resume_gold, "blue": self.resume_blue}.get(kind)
+            if resume is None:
+                resume = partial(self.resume_random_cube, cube=kind)
             try:
                 result = await resume(bridge, transport, recovery=True)
                 if not result["ok"]:
@@ -5164,7 +5303,15 @@ class Host:
                 self.transitioning = False
             return
         for kind, request in requests:
-            handle = {"gold": self.activate_gold, "red": self.activate_red, "blue": self.activate_blue}.get(kind)
+            handle = {"gold": self.activate_gold, "blue": self.activate_blue}.get(kind)
+            if kind in native_dream.BASE_SECONDS:
+                handle = partial(self.activate_stardust, kind=kind)
+            if kind == "matrix":
+                handle = partial(matrix_service.activate, self)
+                request = native_matrix.MatrixRequest(request.sequence, request.source, request.pawn,
+                                                      request.guid, request.entry)
+            if kind in DRAW_CUBES:
+                handle = partial(self.activate_random_cube, cube=kind)
             if handle is None:
                 continue
             try:
@@ -5174,7 +5321,8 @@ class Host:
                     raise
                 result = {"ok": False, "error": str(error)}
             self.control.event("native_resident_transport_request", item=kind, sequence=request.sequence,
-                               source=request.source, guid=request.guid, entry=request.entry, result=result)
+                               source=request.source, guid=request.guid,
+                               entry=request.action if kind == "matrix" else request.entry, result=result)
             if result.get("pending"):
                 self._resident_transport_retry_at = time.monotonic() + 2
                 break
@@ -5866,9 +6014,10 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         pending = pending_cube(saved_party)
         dream = native_dream.visit(saved_party)
         matrix = native_matrix.pending(saved_party)
-        if resident_native and ((pending and pending[0] not in resident_transport.SUPPORTED) or dream or matrix):
+        if resident_native and pending and pending[0] not in resident_transport.SUPPORTED:
             raise ValueError("The native Host worker cannot yet resume a pending scripted transfer")
-        matrix_supported = authored and staged_script(work, "native_matrix.lua") and staged_script(work, "native_matrix_eather.lua")
+        matrix_supported = authored and (resident_native or staged_script(work, "native_matrix.lua")
+                                         and staged_script(work, "native_matrix_eather.lua"))
         if matrix and (pending or dream or not matrix_supported or not native_profile or not native_record
                        or entry_map != matrix["source"]):
             raise ValueError("The committed Matrix trip does not match its paired stock host save")
@@ -6071,15 +6220,15 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 methods = {"gold": controller.resume_gold, "blue": controller.resume_blue}
                 resume = methods.get(pending[0]) or partial(controller.resume_random_cube, cube=pending[0])
                 await resume(bridge, None, recovery=True)
-            if dream and dream["phase"] == "departing":
+            if not resident_native and dream and dream["phase"] == "departing":
                 await controller.depart_dream(bridge, None, recovery=True)
-            elif dream:
+            elif not resident_native and dream:
                 controller.last_game = await bridge.wait_for(
                     partial(controller.dream_isolated, destination=dream["destination"]), timeout=7)
                 controller.last_seen = time.monotonic()
                 await controller.ensure_dream_stack(bridge, dream)
                 await controller.advance_dream(bridge, None)
-            elif matrix:
+            elif matrix and not resident_native:
                 await matrix_service.resume(controller, bridge, None, recovery=True)
             if (not resident_native and host_dig_live and controller.last_game.get("map") == CROSSROADS
                     and native_host_dig_live.escrow_frames(controller.party)):
@@ -6313,6 +6462,7 @@ class Client:
         self.anomaly_playback = native_anomaly_effects.Playback()
         self.acid_pool_playback = native_anomaly_effects.AcidPoolPlayback()
         self.destructible_playback = native_destructibles.Playback()
+        self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
         self.loot_motion_playback = native_stock_enemy_drops.MotionPlayback()
         self.snapshot_request: asyncio.Task[tuple[dict, float]] | None = None
@@ -7730,6 +7880,14 @@ class Client:
             visit = self.stock_interaction_scope()
             if placed := self.gameplay.get(native_resident_placed_pickup.FRAME):
                 await self.resident_placed_pickup_view.project(self, placed)
+            if rubble := self.gameplay.get(native_destructibles.KEY):
+                if now >= self.next_resident_destructible_projection:
+                    try:
+                        await self.destructible_playback.project_resident(self, rubble, visit)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        if self.stock_interaction_scope() == visit:
+                            self.next_resident_destructible_projection = now + .5
+                            self.control.event("native_destructible_projection_deferred", reason=str(error))
             if now >= self.next_resident_door_projection:
                 await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)
             switches = self.gameplay.get(native_stock_switch.KEY)

@@ -569,13 +569,15 @@ std::optional<travel::Arrival> travel::warp_entrance_party(const session::HostRo
         anchor->name, anchor->placement}, inspect_only, diagnostic);
 }
 
-std::optional<travel::Arrival> travel::warp_stock_party(const session::HostRoster& roster, const StockMarker& anchor,
-    bool inspect_only, std::string_view& diagnostic)
+static std::optional<travel::Arrival> warp_qualified_party(const session::HostRoster& roster,
+    const travel::StockMarker& anchor, bool inspect_only, bool matrix, std::string_view& diagnostic)
 {
+    using travel::Arrival;
     diagnostic = "scripted_travel_warp_roster_unavailable";
     if (!available() || !current_stock_host(roster.world, roster.controller, roster.driver) ||
         roster.guests.size() > 3) return {};
     const auto marker_current = [&] {
+        if (matrix) return current_stock_host(roster.world, roster.controller, roster.driver).has_value();
         auto* actor = U::Cast<U::AActor>(anchor.actor.Get());
         return live(actor) && live(anchor.anchor.Get()) && actor->GetWorld() == roster.world;
     };
@@ -726,6 +728,14 @@ std::optional<travel::Arrival> travel::warp_stock_party(const session::HostRoste
                 const auto at = component_transform(member.pawn.Get(), location, vector);
                 if (!at || !member_current(member)) return rollback(index + 1);
                 if (distance_squared(*at, point) > 55. * 55. || !separated(*at)) continue;
+                if (matrix && index == 0)
+                {
+                    const auto look = component_transform(member.controller.Get(), control_read, rotator);
+                    for (std::size_t axis = 0; axis < 3; ++axis)
+                        if (!look || std::abs((*at)[axis] - point[axis]) > (axis == 2 ? 25. : 2.) ||
+                            std::abs(std::remainder((*look)[axis] - anchor.rotation[axis], 360.)) > .05)
+                            return rollback(index + 1);
+                }
                 member.placed = *at;
                 placed = true;
                 break;
@@ -762,7 +772,27 @@ std::optional<travel::Arrival> travel::warp_stock_party(const session::HostRoste
     return Arrival{anchor.name, std::string{anchor.placement}, members.front().placed};
 }
 
-std::optional<travel::Arrival> travel::place_player_start_arrival(const session::HostRoster& roster,
+std::optional<travel::Arrival> travel::warp_stock_party(const session::HostRoster& roster, const StockMarker& anchor,
+    bool inspect_only, std::string_view& diagnostic)
+{
+    return warp_qualified_party(roster, anchor, inspect_only, false, diagnostic);
+}
+
+std::optional<travel::Arrival> travel::warp_matrix_party(const session::HostRoster& roster,
+    const std::array<double, 3>& position, const std::array<double, 3>& rotation,
+    bool inspect_only, std::string_view& diagnostic)
+{
+    if (!std::ranges::all_of(position, [](double value) { return std::isfinite(value) && std::abs(value) <= 1.e8; }) ||
+        !std::ranges::all_of(rotation, [](double value) { return std::isfinite(value) && std::abs(value) <= 360.; }))
+    {
+        diagnostic = "matrix_anchor_transform_invalid";
+        return {};
+    }
+    return warp_qualified_party(roster, {{}, {}, position, rotation, "Matrix", "matrix", true},
+        inspect_only, true, diagnostic);
+}
+
+std::optional<travel::StockMarker> travel::resolve_player_start(const session::HostRoster& roster,
     std::string_view name, std::string_view& diagnostic)
 {
     constexpr std::string_view prefix = "PlayerStart_";
@@ -787,14 +817,26 @@ std::optional<travel::Arrival> travel::place_player_start_arrival(const session:
     if (!position || !rotation || marker_ref.Get() != marker ||
         object_property(roster.controller, STR("Pawn")) != roster.pawn) return {};
     const auto full_name = RC::to_utf8_string(marker->GetFullName());
-    if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos ||
-        !teleport_arrival(roster.world, roster.pawn, roster.controller, *position, *rotation, vector, rotator, diagnostic)) return {};
+    if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos) return {};
+    return StockMarker{marker_ref, marker_ref, *position, *rotation, full_name, "player_start", true};
+}
+
+std::optional<travel::Arrival> travel::place_player_start_arrival(const session::HostRoster& roster,
+    std::string_view name, std::string_view& diagnostic)
+{
+    const auto marker = resolve_player_start(roster, name, diagnostic);
+    if (!marker) return {};
+    static U::FWeakObjectPtr vector_cache, rotator_cache;
+    auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
+    auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
+    if (!teleport_arrival(roster.world, roster.pawn, roster.controller, marker->position, marker->rotation,
+        vector, rotator, diagnostic)) return {};
     diagnostic = "stock_player_start_placement_unverified";
     session::Pawn local;
     if (!session::read_pawn(roster.world, roster.pawn, false, local)) return {};
-    const double x = local.x - (*position)[0], y = local.y - (*position)[1], z = local.z - (*position)[2];
+    const double x = local.x - marker->position[0], y = local.y - marker->position[1], z = local.z - marker->position[2];
     if (x * x + y * y + z * z > 200.0 * 200.0) return {};
-    return Arrival{full_name, "player_start", {local.x, local.y, local.z}};
+    return Arrival{marker->name, std::string{marker->placement}, {local.x, local.y, local.z}};
 }
 
 bool travel::request_guest_source_title(U::UWorld* world, U::UObject* instance)

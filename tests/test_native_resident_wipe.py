@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 from tools.silverfish import native_resident_party as recovery
 from tools.silverfish import native_resident_wipe as wipe
-from tools.silverfish import party
+from tools.silverfish import native_dream, party
+from tools.silverfish.travel import EXCHANGE, OBSERVATORY
 from tools.silverfish.service import Host
 
 from tests.test_native_resident_party import (
@@ -85,6 +86,20 @@ class WipeDraftTests(unittest.TestCase):
 
 
 class HostWipeTests(unittest.IsolatedAsyncioTestCase):
+    def test_dream_wipe_keeps_recoverable_source_until_the_stock_rest_arrival(self):
+        pending = native_dream.begin(party.new_party(), HOST_ITEM, 1, "", OBSERVATORY, "")
+        pool = native_dream.arrived(native_dream.effects_applied(pending), 300)
+        party.add_player(pool, "host")
+        worker = wipe.HostWipe()
+        worker.draft = SimpleNamespace(visit=(EXCHANGE,), publish_bags=Mock())
+        travel = SimpleNamespace(route=SimpleNamespace(destination=OBSERVATORY), vitals={"host": 100})
+        host = SimpleNamespace(party=pool, last_game={"map": EXCHANGE})
+        self.assertEqual(native_dream.visit(worker.checkpoint_party(host, travel)), native_dream.visit(pool))
+        host.last_game["map"] = OBSERVATORY
+        arrived = worker.checkpoint_party(host, travel)
+        self.assertIsNone(native_dream.visit(arrived))
+        self.assertEqual(arrived["last_stardust_visit"]["return_map"], OBSERVATORY)
+
     def test_cross_map_arrival_verifies_the_single_stock_retention_debit(self):
         worker = wipe.HostWipe()
         worker.draft = SimpleNamespace(identifier=IDENTIFIER)

@@ -1,4 +1,5 @@
 #include "host_resume.hpp"
+#include "dream_travel.hpp"
 #include "stock_creator.hpp"
 #include "fresh_clock.hpp"
 #include "host_travel.hpp"
@@ -13,6 +14,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -105,6 +107,12 @@ namespace
         rest::RecoveryRoute route;
         std::optional<rest::RecoveryAnchor> anchor;
     };
+    struct OrdinaryMatrix
+    {
+        std::string trip;
+        silverfish::native_transport::MatrixPose pose;
+        bool placement_uncertain{};
+    };
     enum class TravelArrival { overlap, exact_entrance, player_start };
     struct OrdinaryTravel
     {
@@ -117,7 +125,9 @@ namespace
         std::optional<travel::Arrival> placement;
         std::optional<OrdinaryRecovery> recovery;
         std::optional<rest::SavedRestRoute> saved_rest;
+        std::string drawn_cube;
         TravelArrival arrival{TravelArrival::overlap};
+        std::optional<OrdinaryMatrix> matrix;
     };
     struct ScriptedWarp
     {
@@ -145,6 +155,7 @@ namespace
         std::optional<ScriptedWarp> warp;
         std::string recovery_wipe;
         std::optional<rest::RecoveryAnchor> recovery_anchor;
+        std::string matrix_trip;
     };
     thread_local std::optional<OrdinaryHost> ordinary;
 
@@ -406,7 +417,8 @@ namespace
 
     save::TitleResult start_ordinary_travel(const session::HostRoster& roster, std::string_view destination,
         std::string entrance, double step, std::optional<OrdinaryRecovery> recovery = {},
-        TravelArrival arrival = TravelArrival::overlap, std::optional<rest::SavedRestRoute> saved_rest = {})
+        TravelArrival arrival = TravelArrival::overlap, std::optional<rest::SavedRestRoute> saved_rest = {},
+        std::string_view drawn_cube = {}, std::optional<OrdinaryMatrix> matrix = {})
     {
         const bool recovering = recovery.has_value();
         const std::string_view refusal = recovering ? "wipe_recovery_travel_unavailable" : "travel_source_changed";
@@ -426,6 +438,8 @@ namespace
         change.requested_time = step;
         change.recovery = std::move(recovery);
         change.saved_rest = std::move(saved_rest);
+        change.drawn_cube = drawn_cube;
+        change.matrix = std::move(matrix);
         change.arrival = arrival;
         ordinary->source = roster.world;
         ordinary->travel.emplace(std::move(change));
@@ -733,7 +747,9 @@ save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string
     const bool to_start = kind == "gold" && destination == nexus && entrance == "PlayerStart_1";
     const bool to_entrance = kind == "red" && entrance == "Red_Tes";
     const bool to_rest = kind == "blue";
-    if ((!to_start && !to_entrance && !to_rest) || ((staying || inspect) && !to_entrance && !to_rest) ||
+    const bool to_draw = entrance == "Bed" && rest::supports_cube_arrival(kind, destination);
+    const bool can_warp = to_entrance || to_rest || to_draw;
+    if ((!to_start && !can_warp) || ((staying || inspect) && !can_warp) ||
         (inspect && (!staying || !members.empty()))) return refused("scripted_travel_route_unavailable");
     const auto seat = observe_ordinary_host(world, source);
     if (!seat) return refused("scripted_travel_scope_unavailable");
@@ -752,11 +768,18 @@ save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string
             return refused("scripted_travel_rest_route_changed");
     }
     const auto warp_party = [&](bool inspect_only) {
-        return saved_rest ? rest::warp_saved_rest(seat->roster, ordinary->save.Get(), *saved_rest, inspect_only, status)
-                          : travel::warp_entrance_party(seat->roster, entrance, inspect_only, status);
+        if (saved_rest) return rest::warp_saved_rest(seat->roster, ordinary->save.Get(), *saved_rest, inspect_only, status);
+        if (to_draw) return rest::warp_cube_arrival(seat->roster, ordinary->save.Get(), kind, inspect_only, status);
+        return travel::warp_entrance_party(seat->roster, entrance, inspect_only, status);
     };
-    const auto warp_ready = to_rest ? "stock blue cube party warp ready" : "stock red cube party warp ready";
-    const auto warped = to_rest ? "stock blue cube party warped" : "stock red cube party warped";
+    struct WarpAcknowledgment { std::string_view kind, ready, placed; };
+    constexpr std::array warp_ack{
+        WarpAcknowledgment{"red", "stock red cube party warp ready", "stock red cube party warped"},
+        WarpAcknowledgment{"blue", "stock blue cube party warp ready", "stock blue cube party warped"},
+        WarpAcknowledgment{"green", "stock green cube party warp ready", "stock green cube party warped"},
+        WarpAcknowledgment{"purple", "stock purple cube party warp ready", "stock purple cube party warped"},
+    };
+    const auto warp_reply = std::ranges::find(warp_ack, kind, &WarpAcknowledgment::kind);
     const auto item = silverfish::native_transport::operate_resident_transport(
         seat->connection, ordinary->save.Get(), id, kind, "inspect", guid);
     if (inspect)
@@ -764,7 +787,7 @@ save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string
         if (!item.accepted || item.status != "present") return refused("scripted_travel_item_unverified");
         if (guests::live_guests(seat->roster, ordinary->save.Get(), id).size() != seat->roster.guests.size())
             return refused("scripted_travel_warp_roster_unavailable");
-        return warp_party(true) ? save::TitleResult{true, false, warp_ready} : refused(status);
+        return warp_party(true) ? save::TitleResult{true, false, warp_reply->ready} : refused(status);
     }
     if (!ordinary_travel_checkpoint(seat->roster, host_generation, members))
         return refused("scripted_travel_checkpoint_changed");
@@ -780,7 +803,7 @@ save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string
                 std::ranges::all_of(roster.guests, [&](const auto& member) {
                     return std::ranges::any_of(prior->guest_pawns, [&](const auto& pawn) { return pawn.Get() == member.pawn; });
                 });
-            return same_party && ordinary->arrival ? save::TitleResult{true, false, warped}
+            return same_party && ordinary->arrival ? save::TitleResult{true, false, warp_reply->placed}
                 : refused("scripted_travel_warp_roster_changed");
         }
         // Reserve the exact retry identity before attempting to move any pawn.
@@ -794,10 +817,81 @@ save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string
             return {false, true, "mutation_unverified_scripted_travel_warp"};
         ordinary->arrival = std::move(*arrived);
         ordinary->warp = std::move(warp);
-        return {true, true, warped};
+        return {true, true, warp_reply->placed};
     }
     return start_ordinary_travel(seat->roster, destination, std::string{entrance}, 0.0, {},
-        to_start ? TravelArrival::player_start : TravelArrival::exact_entrance, std::move(saved_rest));
+        to_start ? TravelArrival::player_start : TravelArrival::exact_entrance, std::move(saved_rest),
+        to_draw ? kind : std::string_view{});
+}
+
+save::TitleResult resume::change_ordinary_dream(U::UWorld* world, std::string_view id,
+    std::string_view direction, std::string_view source, std::string_view destination, std::string_view bed,
+    std::string_view kind, std::string_view guid, std::optional<std::int32_t> remaining,
+    std::string_view host_generation, std::span<const guests::TravelSave> members)
+{
+    namespace dream = silverfish::native_dream_travel;
+    if (!ordinary_travel_scope(world, id, source)) return refused("scripted_travel_dream_scope_unavailable");
+    if ((kind != "stardust" && kind != "fruiting-stardust") || guid.size() != 32 ||
+        guid.find_first_not_of('0') == guid.npos || !std::ranges::all_of(guid, [](char digit) {
+            return (digit >= '0' && digit <= '9') || (digit >= 'A' && digit <= 'F');
+        })) return refused("scripted_travel_dream_item_unavailable");
+    const bool outbound = direction == "outbound";
+    if (source == destination || !silverfish::native_zone::cooked_campaign_world(destination) ||
+        (outbound && (!dream::is_dream_map(destination) || !bed.empty() || !remaining || *remaining < 0 ||
+                      *remaining == std::numeric_limits<std::int32_t>::max())) ||
+        (!outbound && (direction != "return" || !dream::is_dream_map(source) || remaining)))
+        return refused("scripted_travel_dream_route_unavailable");
+
+    auto seat = observe_ordinary_host(world, source);
+    if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members))
+        return refused("scripted_travel_dream_checkpoint_changed");
+    OrdinaryObservation departure{session::Phase::hosting, ordinary->id, ordinary->generation,
+        std::string{source}, ordinary->port};
+    departure.connection = std::move(seat->connection);
+    departure.roster = std::move(seat->roster);
+    if (outbound)
+    {
+        const auto item = silverfish::native_transport::operate_resident_transport(
+            *departure.connection, ordinary->save.Get(), id, kind, "inspect", guid);
+        const auto status = *remaining ? "present" : "absent";
+        const std::string_view stock_stack = kind == "stardust" ? "stock-default-v1" : "stock-fruiting-default-v1";
+        if (!item.accepted || item.status != status || item.quantity != *remaining ||
+            (*remaining && item.payload != stock_stack))
+            return refused("scripted_travel_dream_debit_unverified");
+        if (!ordinary_travel_scope(world, id, source) ||
+            !ordinary_travel_checkpoint(*departure.roster, host_generation, members) || !dream::prepare_duration(departure, kind))
+            return refused("scripted_travel_dream_duration_unavailable");
+        auto result = start_ordinary_travel(*departure.roster, destination, "PlayerStart_1", 0.0, {}, TravelArrival::player_start);
+        if (result.accepted) result.message = "stock dream travel requested";
+        return result;
+    }
+
+    std::string_view diagnostic;
+    auto rest_route = rest::inspect_saved_rest(departure, diagnostic);
+    if (!rest_route || rest_route->source != source || rest_route->destination != destination || rest_route->bed != bed)
+        return refused("scripted_travel_dream_rest_changed");
+    auto result = start_ordinary_travel(*departure.roster, destination, {}, 0.0, {}, TravelArrival::exact_entrance,
+        std::move(rest_route));
+    if (result.accepted) result.message = "stock dream return requested";
+    return result;
+}
+
+save::TitleResult resume::change_ordinary_matrix(U::UWorld* world, std::string_view id,
+    std::string_view source, std::string_view destination, std::string_view guid, std::string_view trip,
+    std::string_view host_generation, std::span<const guests::TravelSave> members)
+{
+    if (!ordinary_travel_scope(world, id, source) || source == destination ||
+        !silverfish::native_zone::cooked_campaign_world(destination)) return refused("matrix_travel_scope_unavailable");
+    const auto seat = observe_ordinary_host(world, source);
+    if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members))
+        return refused("matrix_travel_checkpoint_changed");
+    const auto pose = silverfish::native_transport::resident_matrix_departure(seat->connection, ordinary->save.Get(),
+        id, destination, guid, trip);
+    if (!pose) return refused("matrix_travel_payment_unverified");
+    auto result = start_ordinary_travel(seat->roster, destination, {}, 0., {}, TravelArrival::exact_entrance,
+        {}, {}, OrdinaryMatrix{std::string{trip}, *pose});
+    if (result.accepted) result.message = "stock Matrix travel requested";
+    return result;
 }
 
 save::TitleResult resume::change_ordinary_recovery(U::UWorld* world, std::string_view id, std::string_view wipe_id,
@@ -945,8 +1039,21 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                         recovery->route, &ordinary->diagnostic, &anchor);
                     if (change.placement) recovery->anchor.emplace(std::move(anchor));
                 }
+                else if (auto& matrix = change.matrix; matrix)
+                {
+                    if (!matrix->placement_uncertain)
+                    {
+                        change.placement = travel::warp_matrix_party(observed->roster, matrix->pose.position,
+                            matrix->pose.rotation, false, ordinary->diagnostic);
+                        matrix->placement_uncertain = ordinary->diagnostic.starts_with("mutation_unverified_");
+                    }
+                    else ordinary->diagnostic = "mutation_unverified_matrix_party_arrival";
+                }
                 else if (change.saved_rest)
                     change.placement = rest::warp_saved_rest(observed->roster, ordinary->save.Get(), *change.saved_rest,
+                        false, ordinary->diagnostic);
+                else if (!change.drawn_cube.empty())
+                    change.placement = rest::warp_cube_arrival(observed->roster, ordinary->save.Get(), change.drawn_cube,
                         false, ordinary->diagnostic);
                 else if (change.arrival == TravelArrival::player_start)
                     change.placement = travel::place_player_start_arrival(observed->roster, change.entrance,
@@ -968,6 +1075,7 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                     ordinary->warp.reset();
                     ordinary->recovery_wipe = change.recovery ? std::move(change.recovery->wipe) : std::string{};
                     ordinary->recovery_anchor = change.recovery ? std::move(change.recovery->anchor) : std::nullopt;
+                    ordinary->matrix_trip = change.matrix ? std::move(change.matrix->trip) : std::string{};
                     ordinary->map = result.map;
                     ordinary->package = std::move(change.destination.package);
                     ordinary->arrival_world = world;
@@ -1003,6 +1111,7 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
             if (world == ordinary->arrival_world.Get() && ordinary->arrival)
             {
                 result.arrival = &*ordinary->arrival;
+                if (ordinary->arrival->placement == "matrix") result.matrix_trip = ordinary->matrix_trip;
                 if (ordinary->recovery_anchor)
                 {
                     result.recovery_wipe = ordinary->recovery_wipe;

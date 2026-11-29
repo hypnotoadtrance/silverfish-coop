@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string_view>
+#include <vector>
 #include <unordered_map>
 
 #include <Helpers/String.hpp>
@@ -25,6 +26,7 @@
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FURL.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Transform.hpp>
 #include <Unreal/UnrealInitializer.hpp>
@@ -952,6 +954,256 @@ namespace
         return guest_session && guest_network_world(world);
     }
 
+    constexpr std::size_t breakable_roster_count = 512, breakable_roster_bytes = 30 * 1024;
+
+    struct Breakable
+    {
+        U::FWeakObjectPtr actor;
+        std::string id, level;
+        U::FBoolProperty* destroying{};
+        bool present{true};
+        bool hidden{}, collision{}, ticking{}, intact_seen{}, retired{};
+    };
+
+    struct BreakableView
+    {
+        U::FWeakObjectPtr world;
+        std::vector<U::FWeakObjectPtr> levels;
+        std::vector<Breakable> actors;
+        std::vector<std::string> intact;
+        std::string roster;
+        Clock::time_point next_levels{}, next_pulse{};
+        bool complete{}, dirty{true}, applied{};
+    };
+
+    thread_local BreakableView host_breakables, guest_breakables;
+    thread_local U::FWeakObjectPtr ordinary_breakable_guest_world;
+
+    bool breakable_object(U::UObject* value)
+    {
+        constexpr auto excluded = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
+        return value && !value->IsUnreachable() && !value->HasAnyFlags(excluded);
+    }
+
+    bool breakable_alive(U::UObject* actor, U::FBoolProperty* destroying)
+    {
+        return breakable_object(actor) && destroying && !destroying->GetPropertyValueInContainer(actor);
+    }
+
+    bool breakable_token(std::string_view id, bool dash = false)
+    {
+        return !id.empty() && std::ranges::all_of(id, [dash](char value) {
+            return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+                (value >= '0' && value <= '9') || value == '_' || (dash && value == '-');
+        });
+    }
+
+    bool breakable_level_id(std::string_view id)
+    {
+        constexpr std::string_view suffix = ":PersistentLevel";
+        const auto dot = id.find('.');
+        if (dot == id.npos || !id.ends_with(suffix) || id.size() > 384 || dot + 1 + suffix.size() >= id.size())
+            return false;
+        return silverfish::world_path::package(id.substr(0, dot)) &&
+            breakable_token(id.substr(dot + 1, id.size() - dot - 1 - suffix.size()));
+    }
+
+    bool read_breakable_roster(std::string_view raw, std::vector<std::string>& intact)
+    {
+        if (raw == "-") return true;
+        if (raw.empty() || raw.size() > breakable_roster_bytes) return false;
+        while (!raw.empty())
+        {
+            const auto pipe = raw.find('|');
+            const auto id = raw.substr(0, pipe);
+            const auto dot = id.rfind('.');
+            if (id.empty() || id.size() > 384 || intact.size() == breakable_roster_count ||
+                (!intact.empty() && intact.back() >= id)) return false;
+            if (!breakable_level_id(id) && !(id.size() <= 96 && breakable_token(id)) &&
+                !(dot != id.npos && breakable_token(id.substr(dot + 1), true) &&
+                  std::ranges::binary_search(intact, id.substr(0, dot)))) return false;
+            intact.emplace_back(id);
+            if (pipe == raw.npos) return true;
+            raw.remove_prefix(pipe + 1);
+        }
+        return false;
+    }
+
+    bool breakable_level_visible(U::UObject* level, U::UWorld* world)
+    {
+        if (!breakable_object(level)) return false;
+        if (object(world, STR("PersistentLevel")) == level) return true;
+        auto* visible = property<U::FBoolProperty>(level, STR("bIsVisible"));
+        return visible && visible->GetPropertyValueInContainer(level) && object(level, STR("OwningWorld")) == world;
+    }
+
+    std::optional<std::vector<U::FWeakObjectPtr>> breakable_levels(U::UWorld* world)
+    {
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!breakable_object(level)) return {};
+        std::vector<U::FWeakObjectPtr> result{level};
+        auto* levels = property<U::FArrayProperty>(world, STR("Levels"));
+        auto* entry = levels ? U::CastField<U::FObjectProperty>(levels->GetInner()) : nullptr;
+        if (!entry) return result;
+        U::FScriptArrayHelper rows(levels, levels->ContainerPtrToValuePtr<void>(world));
+        if (rows.Num() > static_cast<int>(breakable_roster_count)) return {};
+        for (int index = 0; index < rows.Num(); ++index)
+        {
+            auto* streamed = entry->GetObjectPropertyValue(rows.GetRawPtr(index));
+            if (streamed != level && breakable_level_visible(streamed, world)) result.emplace_back(streamed);
+        }
+        std::ranges::sort(result.begin() + 1, result.end(), {}, [](const auto& candidate) { return candidate.Get(); });
+        return result;
+    }
+
+    void show_breakable(Breakable& entry, bool show)
+    {
+        auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+        if (!breakable_alive(actor, entry.destroying)) return;
+        actor->SetActorHiddenInGame(!show || entry.hidden);
+        if (!breakable_alive(entry.actor.Get(), entry.destroying)) return;
+        actor->SetActorEnableCollision(show && entry.collision);
+        if (!breakable_alive(entry.actor.Get(), entry.destroying)) return;
+        actor->SetActorTickEnabled(show && entry.ticking);
+        entry.retired = !show;
+    }
+
+    void clear_breakables(BreakableView& view)
+    {
+        auto* world = static_cast<U::UWorld*>(view.world.Get());
+        if (breakable_object(world))
+            for (auto& entry : view.actors)
+                if (auto* actor = static_cast<U::AActor*>(entry.actor.Get()); entry.retired && breakable_alive(actor, entry.destroying) &&
+                    breakable_level_visible(actor->GetLevel(), world)) show_breakable(entry, true);
+        view = {};
+    }
+
+    void refresh_breakables(BreakableView& view, U::UWorld* world, bool guest)
+    {
+        if (view.world.Get() != world)
+        {
+            clear_breakables(view);
+            view.world = world;
+        }
+        const auto now = Clock::now();
+        if (now < view.next_levels) return;
+        view.next_levels = now + std::chrono::milliseconds(250);
+        auto levels = breakable_levels(world);
+        if (!levels)
+        {
+            view.complete = false;
+            return;
+        }
+        if (view.complete && std::ranges::equal(view.levels, *levels, [](const auto& before, const auto& after) {
+            return before.Get() == after.Get();
+        })) return;
+
+        std::vector<Breakable> actors;
+        const auto collect = [&](const U::TCHAR* path, bool exact) {
+            auto* family = U::UObjectGlobals::StaticFindObject<U::UClass*>(nullptr, nullptr, path);
+            if (!family) return true;
+            std::vector<U::AActor*> found;
+            U::UGameplayStatics::GetAllActorsOfClass(world, family, found);
+            for (auto* actor : found)
+            {
+                if (!breakable_object(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+                    (exact && actor->GetClassPrivate() != family)) continue;
+                auto* destroying = property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+                if (!breakable_alive(actor, destroying)) continue;
+                auto* level = actor->GetLevel();
+                if (actor->GetOuterPrivate() != level || std::ranges::none_of(*levels,
+                    [level](const auto& entry) { return entry.Get() == level; })) continue;
+                auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
+                auto* hidden = property<U::FBoolProperty>(actor, STR("bHidden"));
+                auto* role = property<U::FByteProperty>(actor, STR("Role"));
+                if (!replicates || replicates->GetPropertyValueInContainer(actor) || !hidden ||
+                    (!guest && (!role || role->GetPropertyValueInContainer(actor) != 3))) continue;
+                std::string scope;
+                if (level != levels->front().Get())
+                {
+                    scope = RC::to_utf8_string(level->GetPathName());
+                    if (!breakable_level_id(scope)) continue;
+                }
+                auto id = RC::to_utf8_string(actor->GetName());
+                if (id.size() > 96 || !breakable_token(id, !scope.empty())) continue;
+                if (!scope.empty()) id = scope + '.' + id;
+                if (id.size() > 384 || actors.size() + levels->size() - 1 >= breakable_roster_count) return false;
+                const auto old = std::ranges::find_if(view.actors,
+                    [&](const auto& candidate) { return candidate.id == id && candidate.actor.Get() == actor; });
+                if (old != view.actors.end()) actors.push_back(*old);
+                else actors.push_back({actor, std::move(id), std::move(scope), destroying, true,
+                    hidden->GetPropertyValueInContainer(actor), actor->GetActorEnableCollision(), actor->IsActorTickEnabled()});
+            }
+            return true;
+        };
+
+        if (!collect(destructible, false) || !collect(landmine_class, true))
+        {
+            view.complete = false;
+            view.next_levels = now + std::chrono::seconds(2);
+            return;
+        }
+        if (guest)
+            for (auto& entry : view.actors)
+                if (auto* actor = static_cast<U::AActor*>(entry.actor.Get()); entry.retired && breakable_alive(actor, entry.destroying) &&
+                    breakable_level_visible(actor->GetLevel(), world) && std::ranges::none_of(actors,
+                        [&](const auto& current) { return current.actor.Get() == actor; })) show_breakable(entry, true);
+
+        view.levels = std::move(*levels);
+        view.actors = std::move(actors);
+        view.complete = true;
+        view.dirty = true;
+    }
+
+    void play_breakable_sound(U::AActor* actor, U::UWorld* world)
+    {
+        auto* sound = object(actor, STR("Sound_Break"));
+        auto* statics = U::UObjectGlobals::StaticFindObject<U::UObject*>(
+            nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
+        auto* play = U::UObjectGlobals::StaticFindObject<U::UFunction*>(
+            nullptr, nullptr, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"));
+        auto* location = property<U::FStructProperty>(play, STR("Location"));
+        auto* context = property<U::FObjectProperty>(play, STR("WorldContextObject"));
+        auto* sample = property<U::FObjectProperty>(play, STR("Sound"));
+        auto* volume = property<U::FFloatProperty>(play, STR("VolumeMultiplier"));
+        auto* pitch = property<U::FFloatProperty>(play, STR("PitchMultiplier"));
+        alignas(std::max_align_t) std::array<std::byte, 192> args{};
+        if (!breakable_object(sound) || !statics || !play || play->GetOuterPrivate() != statics->GetClassPrivate() ||
+            play->HasAnyFunctionFlags(U::FUNC_Net) || !play->HasAnyFunctionFlags(U::FUNC_Native) ||
+            play->GetReturnProperty() || play->GetParmsSize() > args.size() || !context || !sample || !volume || !pitch ||
+            !location || location->GetSize() != sizeof(double) * 3 || !sample->GetPropertyClass().Get() ||
+            !sound->IsA(sample->GetPropertyClass().Get())) return;
+        auto position = actor->K2_GetActorLocation();
+        const std::array xyz{position.GetX(), position.GetY(), position.GetZ()};
+        if (!std::ranges::all_of(xyz, [](double axis) { return std::isfinite(axis); })) return;
+        std::memcpy(location->ContainerPtrToValuePtr<void>(args.data()), xyz.data(), sizeof(xyz));
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(args.data()), world);
+        sample->SetObjectPropertyValue(sample->ContainerPtrToValuePtr<void>(args.data()), sound);
+        volume->SetPropertyValueInContainer(args.data(), 1.0f);
+        pitch->SetPropertyValueInContainer(args.data(), 1.0f);
+        statics->ProcessEvent(play, args.data());
+    }
+
+    void present_breakables(BreakableView& view, U::UWorld* world)
+    {
+        if (!view.applied || !view.complete || !view.dirty) return;
+        view.dirty = false;
+        for (auto& entry : view.actors)
+        {
+            auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            if (!breakable_alive(actor, entry.destroying) || !breakable_level_visible(actor->GetLevel(), world)) continue;
+            const bool covered = entry.level.empty() || std::ranges::binary_search(view.intact, entry.level);
+            const bool intact = covered && std::ranges::binary_search(view.intact, entry.id);
+            const bool show = !covered || intact;
+            if (entry.retired == show)
+            {
+                show_breakable(entry, show);
+                if (!show && entry.intact_seen && breakable_alive(entry.actor.Get(), entry.destroying)) play_breakable_sound(actor, world);
+            }
+            entry.intact_seen = intact;
+        }
+    }
+
     bool placed_day_controller(U::UObject* actor, U::UWorld* world)
     {
         constexpr auto destroyed = static_cast<U::EObjectFlags>(U::RF_BeginDestroyed | U::RF_FinishDestroyed);
@@ -1683,8 +1935,9 @@ namespace
         if ((stock_destructible || stock_placed_mine) && actor->HasAnyFlags(U::RF_WasLoaded))
         {
             auto* replicates = property<U::FBoolProperty>(actor, STR("bReplicates"));
+            auto* world = destructible_world(static_cast<U::AActor*>(actor));
             if (replicates && !replicates->GetPropertyValueInContainer(actor) &&
-                guest_world(destructible_world(static_cast<U::AActor*>(actor))))
+                (guest_world(world) || (ordinary_breakable_guest_world.Get() == world && guest_network_world(world))))
                 call.PreventOriginalFunctionCall();
             return;
         }
@@ -1798,6 +2051,85 @@ namespace
 
 namespace silverfish::native_anomaly_fields
 {
+    std::optional<std::string_view> ordinary_breakable_roster(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !breakable_object(world)) return {};
+        auto& view = host_breakables;
+        refresh_breakables(view, world, false);
+        if (!view.complete) return {};
+        const auto now = Clock::now();
+        if (now >= view.next_pulse)
+        {
+            view.next_pulse = now + std::chrono::milliseconds(50);
+            for (auto& entry : view.actors)
+                if (entry.present && !breakable_alive(entry.actor.Get(), entry.destroying))
+                {
+                    entry.present = false;
+                    view.dirty = true;
+                }
+        }
+        if (!view.dirty) return view.roster.empty() ? std::nullopt : std::optional<std::string_view>{view.roster};
+        view.dirty = false;
+        std::vector<std::string_view> ids;
+        std::vector<std::string> markers;
+        markers.reserve(view.levels.size());
+        for (std::size_t index = 1; index < view.levels.size(); ++index)
+        {
+            auto* level = view.levels[index].Get();
+            if (!breakable_level_visible(level, world)) continue;
+            auto id = RC::to_utf8_string(level->GetPathName());
+            if (breakable_level_id(id)) markers.push_back(std::move(id));
+        }
+        for (const auto& marker : markers) ids.push_back(marker);
+        for (const auto& entry : view.actors)
+            if (entry.present && (entry.level.empty() || std::ranges::find(markers, entry.level) != markers.end()))
+                ids.push_back(entry.id);
+        std::ranges::sort(ids);
+        view.roster.clear();
+        if (std::ranges::adjacent_find(ids) != ids.end()) return {};
+        for (const auto id : ids)
+        {
+            if (view.roster.size() + id.size() + 1 > breakable_roster_bytes)
+            {
+                view.roster.clear();
+                return {};
+            }
+            if (!view.roster.empty()) view.roster.push_back('|');
+            view.roster.append(id);
+        }
+        if (view.roster.empty()) view.roster = "-";
+        return view.roster;
+    }
+
+    bool apply_ordinary_breakables(U::UWorld* world, std::string_view roster)
+    {
+        if (!U::IsInGameThreadRaw() || !guest_network_world(world)) return false;
+        std::vector<std::string> intact;
+        if (!read_breakable_roster(roster, intact)) return false;
+        auto& view = guest_breakables;
+        refresh_breakables(view, world, true);
+        if (!view.complete) return false;
+        view.intact = std::move(intact);
+        view.applied = view.dirty = true;
+        present_breakables(view, world);
+        return true;
+    }
+
+    void maintain_ordinary_breakables(U::UWorld* world)
+    {
+        ordinary_breakable_guest_world = world;
+        if (!guest_breakables.applied) return;
+        refresh_breakables(guest_breakables, world, true);
+        present_breakables(guest_breakables, world);
+    }
+
+    void clear_ordinary_breakables()
+    {
+        ordinary_breakable_guest_world.Reset();
+        clear_breakables(guest_breakables);
+        host_breakables = {};
+    }
+
     bool exact_observer_gaze(U::UObject* actor, U::UObject* pawn)
     {
         return observer_enabled && checking_observer.frame && checking_observer.actor.Get() == actor &&

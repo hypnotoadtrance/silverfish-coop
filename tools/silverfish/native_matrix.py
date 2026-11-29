@@ -12,6 +12,12 @@ from .travel import AUTHORED_MAPS, DREAM_MAPS
 
 
 STATE_KEY = "matrix_transport"
+STOCK_COMMAND = "native-resident-matrix-stock"
+STOCK_TRAVEL = "native-resident-host-matrix-travel"
+STOCK_ARRIVAL = "native-resident-matrix-arrival"
+STOCK_BODY_LIMIT = 256 * 1024
+STOCK_REPLY_LIMIT = 1024 * 1024
+STOCK_BODY_OPERATIONS = {"charge", "restore-remainder", "place-check"}
 NOMINAL_COST = 100
 MAPS = (AUTHORED_MAPS | EXPANDED_MAPS) - DREAM_MAPS
 MAX_POSITION = 100_000_000
@@ -32,6 +38,10 @@ class MatrixRequest:
     pawn: str
     guid: str
     action: str
+
+
+class MatrixStockRefused(RuntimeError):
+    """The native Matrix returned a scoped reason for declining a command."""
 
 
 def parse_request(fields: list[str]) -> MatrixRequest | None:
@@ -89,6 +99,66 @@ def parse_report(rows: list[list[str]]) -> dict | None:
             raise ValueError("The native Matrix report contains an invalid row")
     data["eather"] = {phase: stock_eather(frame) for phase, frame in snapshots.items()}
     return data
+
+
+def parse_stock_reply(raw: str, request: tuple[str, ...]) -> dict:
+    lines = raw[:-1].split("\n") if raw.endswith("\n") and len(raw) <= STOCK_REPLY_LIMIT else []
+    header = lines[0].split("\t") if lines else []
+    if len(request) != 8 or len(header) != 11 or tuple(header[:9]) != (STOCK_COMMAND + "-reply", "1", request[0], *request[2:]):
+        raise RuntimeError("The Matrix receipt did not match its exact host request")
+    status, reason = header[-2:]
+    if status == "error" and len(lines) == 1 and re.fullmatch(r"[a-z][a-z0-9_]{0,95}", reason):
+        raise MatrixStockRefused(reason)
+    _, _, _, _, area, pawn, operation, guid, _ = header[:9]
+    shapes = {
+        "record": ("recorded", {"anchor"}, set()),
+        "inspect": ("present", set(), {"current"}),
+        "qualify": ("qualified", {"quote"}, {"before"}),
+        "charge": ("charged", {"charge"}, {"before", "after"}),
+        "restore-remainder": ("restored", set(), {"current"}),
+        "place-check": ("place_ready", {"anchor"}, set()),
+        "place": ("placed", {"anchor"}, set()),
+    }
+    shape = shapes.get(operation)
+    if status != "accepted" or not shape or reason != shape[0]:
+        raise RuntimeError("The Matrix receipt did not verify the requested operation")
+    owner = ["host", area, pawn, guid]
+    rows = [[_REPORT_PREFIX, *owner, operation, reason]]
+    for line in lines[1:]:
+        tag, *values = line.split("\t")
+        if tag not in _REPORT_DETAILS:
+            raise RuntimeError("The Matrix receipt includes an unknown stock row")
+        rows.append([tag, *owner, *values])
+    try:
+        proof = parse_report(rows)
+    except (ValueError, OverflowError) as error:
+        raise RuntimeError("The Matrix receipt includes invalid stock data") from error
+    if (set(proof).intersection({"anchor", "quote", "charge"}) != shape[1]
+            or set(proof["eather"]) != shape[2]):
+        raise RuntimeError("The Matrix receipt omitted its stock proof")
+    return proof
+
+
+def stock_body(before: dict, *, charge: int | None = None) -> bytes:
+    exact = stock_eather(before)
+    if len(exact["canisters"]) > 4096 or charge is not None and not _int32(charge, 0, NOMINAL_COST):
+        raise ValueError("Invalid stock Matrix charge input")
+    carry = format(exact["remainder"], ".17g")
+    rows = [carry if charge is None else f"{carry}\t{charge}"]
+    rows.extend(f"{guid}\t{item['ammo']}\t{item['value']}" for guid, item in exact["canisters"].items())
+    return ("\n".join(rows) + "\n").encode("ascii")
+
+
+def verify_stock_arrival(game: dict, trip: dict, anchor: dict) -> None:
+    arrival = game.get("native_authored_arrival", {})
+    if (game.get(STOCK_ARRIVAL) != trip["id"] or game.get("state") != "hosting"
+            or game.get("map") != trip["destination"] or arrival.get("destination") != trip["destination"]
+            or arrival.get("actor") != "Matrix" or arrival.get("placement") != "matrix"):
+        raise RuntimeError("The destination did not verify the exact Matrix trip")
+    point = _vector(arrival.get("location"), MAX_POSITION)
+    if any(abs(actual - expected) > tolerance
+           for actual, expected, tolerance in zip(point, anchor["position"], (2, 2, 25), strict=True)):
+        raise RuntimeError("The destination did not verify the stock Matrix anchor position")
 
 
 def _qualified_map(value: object) -> bool:

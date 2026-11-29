@@ -48,6 +48,7 @@ namespace silverfish::native_host_resume
         const native_host_travel::Arrival* arrival{};
         std::string_view recovery_wipe;
         const native_stock_rest::RecoveryAnchor* recovery_anchor{};
+        std::string_view matrix_trip;
     };
 
     bool ordinary_active();
@@ -63,6 +64,15 @@ namespace silverfish::native_host_resume
         std::string_view kind, std::string_view guid, std::string_view source, std::string_view destination,
         std::string_view entrance, std::string_view host_generation,
         std::span<const native_host_guest_save::TravelSave> guests);
+    // A remaining stack is required for departure. Return uses the committed stock bed.
+    native_save_scope::TitleResult change_ordinary_dream(RC::Unreal::UWorld* world, std::string_view id,
+        std::string_view direction, std::string_view source, std::string_view destination, std::string_view bed,
+        std::string_view kind, std::string_view guid, std::optional<std::int32_t> remaining,
+        std::string_view host_generation, std::span<const native_host_guest_save::TravelSave> guests);
+    // Matrix departure consumes a verified payment and its committed destination pose.
+    native_save_scope::TitleResult change_ordinary_matrix(RC::Unreal::UWorld* world, std::string_view id,
+        std::string_view source, std::string_view destination, std::string_view guid, std::string_view trip,
+        std::string_view host_generation, std::span<const native_host_guest_save::TravelSave> guests);
     // The wipe owner has verified its downed roster and settled stock recovery inventory.
     native_save_scope::TitleResult change_ordinary_recovery(RC::Unreal::UWorld* world, std::string_view id,
         std::string_view wipe_id, const native_stock_rest::RecoveryRoute& route, std::string_view host_generation,

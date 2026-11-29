@@ -4,10 +4,11 @@ from dataclasses import dataclass
 import math
 import re
 
-from . import native_blue, native_gold, native_red
+from . import native_blue, native_gold, native_green, native_purple, native_red
 from .content_paths import named_actor
 from .native_map_preflight import valid_campaign_package
-from .travel import GOLD_NEXUS, RED_DESTINATIONS
+from .travel import (BEACH, BLACK_MARKET, BOROUGH, CISTERN, CROSSROADS, DEAD_BRIDGE, DOCKS, FOREST, GOLD_NEXUS,
+                     NORTHEAST_RAIL, OBSERVATORY, RAIL_YARD, REFINERY, SCIENTIST_SHOP, SHOPKEEP, SLUMS, TRASH_PIT)
 
 
 INPUT = b"native-resident-transport-input\t"
@@ -15,13 +16,26 @@ STOCK = "native-resident-transport-stock"
 REPLY = STOCK + "-reply"
 TRAVEL = "native-resident-host-scripted-travel"
 REST_ROUTE = "native-resident-host-rest-travel"
-SUPPORTED = frozenset(("gold", "red", "blue"))
+GREEN_OPTIONS = "native-resident-green-options"
+DRAW_CUBES = {"red": native_red, "green": native_green, "purple": native_purple}
+SUPPORTED = frozenset(("gold", "blue", *DRAW_CUBES))
 KINDS = frozenset(("gold", "red", "blue", "green", "purple", "stardust", "fruiting-stardust", "matrix"))
 STACK_PAYLOADS = {"stardust": "stock-default-v1", "fruiting-stardust": "stock-fruiting-default-v1"}
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _COUNT = re.compile(r"0|[1-9][0-9]{0,9}")
 _STATUS = re.compile(r"[a-z][a-z0-9_]{0,95}")
+_GREEN_FACTIONS = (2, 8, 4, 5)
+_DRAW_STARTS = {
+    **dict.fromkeys((SHOPKEEP, BLACK_MARKET, BEACH, DOCKS, NORTHEAST_RAIL, SLUMS, TRASH_PIT, CISTERN, REFINERY),
+                    "PlayerStart_1"),
+    **dict.fromkeys((SCIENTIST_SHOP, FOREST, CROSSROADS, RAIL_YARD), "PlayerStart_2"),
+}
+_REST_ALTERNATE = {
+    BOROUGH: "LevelExit_Spawn_BP_C_1",
+    OBSERVATORY: "LevelExit_Spawn_BP_C_1",
+    DEAD_BRIDGE: "LevelExit_Spawn_BP_C_4",
+}
 
 
 def _token(text):
@@ -132,6 +146,25 @@ async def saved_rest(host, bridge):
     return _observed_host(bridge, scope, area, pawn, before), outcome
 
 
+def parse_green_options(raw, request):
+    fields = raw[:-1].split("\t") if len(raw) <= 1536 and raw.endswith("\n") and "\n" not in raw[:-1] else ()
+    if (len(request) != 5 or len(fields) != 11
+            or tuple(fields[:6]) != (GREEN_OPTIONS + "-reply", "1", request[0], *request[2:])):
+        raise RuntimeError("The Green Cube reputation receipt did not match its exact host request")
+    if fields[6] == "scripted_travel_green_reputation_unavailable" and fields[7:] == ["-"] * 4:
+        raise RuntimeError(fields[6])
+    if fields[6] != "ready" or any(rank not in "0123456" or len(rank) != 1 for rank in fields[7:]):
+        raise RuntimeError("The Green Cube did not receive stock faction ranks")
+    return native_green.candidates(dict(zip(_GREEN_FACTIONS, map(int, fields[7:]), strict=True)))
+
+
+async def green_options(host, bridge):
+    before = host.last_game
+    scope, area, pawn = _host_scope(host, before)
+    receipt = await bridge.command(GREEN_OPTIONS, scope, area, pawn, timeout=4, update_status=False)
+    return _observed_host(bridge, scope, area, pawn, before), receipt
+
+
 @dataclass(frozen=True)
 class Travel:
     kind: str
@@ -159,17 +192,23 @@ class Travel:
         if (len(coordinates) != 3 or any(type(axis) not in (int, float) or not math.isfinite(axis) for axis in coordinates)
                 or not isinstance(actor, str) or len(actor) > 512):
             raise RuntimeError("The scripted stock arrival did not include a verified position")
-        if self.kind == "gold":
+        if self.kind in ("gold", "dream"):
             level = self.destination.rsplit("/", 1)[-1]
             if placement != "player_start" or actor != f"PlayerStart {self.destination}.{level}:PersistentLevel.{self.entrance}":
-                raise RuntimeError("The Golden Cube did not arrive at the stock Player Start")
-        elif self.kind == "blue":
+                raise RuntimeError("The scripted stock arrival did not use the exact Player Start")
+        elif self.kind in ("blue", "green", "purple"):
             level = self.destination.rsplit("/", 1)[-1]
-            bed = native_blue.BED_IDS[self.destination].split("-", 1)[0]
-            expected = f"SavePoint_BP_C {self.destination}.{level}:PersistentLevel.{bed}"
-            if not (placement == "arrow" and actor == expected
-                    or placement == "alternate" and named_actor(self.destination, actor, "LevelExit_Spawn_BP_C")):
-                raise RuntimeError("The Blue Cube did not arrive at its exact stock rest marker")
+            prefix = f"{self.destination}.{level}:PersistentLevel."
+            start = _DRAW_STARTS.get(self.destination) if self.kind != "blue" else None
+            bed = native_blue.BED_IDS.get(self.destination, "").split("-", 1)[0]
+            alternate = _REST_ALTERNATE.get(self.destination)
+            if start:
+                valid = placement == "player_start" and actor == f"PlayerStart {prefix}{start}"
+            else:
+                valid = ((bed and placement == "arrow" and actor == f"SavePoint_BP_C {prefix}{bed}")
+                         or (alternate and placement == "alternate" and actor == f"LevelExit_Spawn_BP_C {prefix}{alternate}"))
+            if not valid:
+                raise RuntimeError(f"The {self.kind.title()} Cube did not arrive at its exact stock marker")
         elif placement not in ("arrow", "streamed-arrow") or not actor.startswith("LevelExit_Spawn_BP_C "):
             raise RuntimeError("The Red Cube did not arrive at its exact stock entrance")
 
@@ -178,10 +217,6 @@ async def preflight_same_map(bridge, scope, route):
     checked = await bridge.command(TRAVEL, *route.arguments(scope, "-"), timeout=4, update_status=False)
     if checked.get("ack", {}).get("message") != f"stock {route.kind} cube party warp ready":
         raise RuntimeError(f"The game did not verify the same-map {route.kind.title()} Cube route")
-
-
-async def preflight_same_map_red(bridge, scope, source, guid):
-    await preflight_same_map(bridge, scope, Travel("red", guid, source, source, native_red.ARRIVAL))
 
 
 def committed_route(state, source, destination, entrance, *, gold_guid=None, blue_plan=None, random_plan=None):
@@ -195,9 +230,9 @@ def committed_route(state, source, destination, entrance, *, gold_guid=None, blu
         if (entry and entry == blue_plan and source == entry["source"] and destination == entry["destination"]
                 and entrance == "Bed"):
             return Travel("blue", entry["guid"], source, destination, entrance, entry["bed"])
-    if random_plan and random_plan[0] == "red":
-        entry = native_red.ledger(state)["pending"]
-        if (entry and entry == random_plan[1] and source == entry["source"] and destination in RED_DESTINATIONS
-                and destination == entry["destination"] and entrance == native_red.ARRIVAL):
-            return Travel("red", entry["guid"], source, destination, entrance)
+    if random_plan and (module := DRAW_CUBES.get(random_plan[0])):
+        entry = module.ledger(state)["pending"]
+        if (entry and entry == random_plan[1] and source == entry["source"]
+                and destination == entry["destination"] and entrance == module.ARRIVAL):
+            return Travel(random_plan[0], entry["guid"], source, destination, entrance)
     return None

@@ -12,7 +12,7 @@ namespace RC::LuaMadeSimple
 }
 
 namespace RC::Unreal { class UObject; class UWorld; }
-namespace silverfish::session_observation { struct Snapshot; }
+namespace silverfish::session_observation { struct Snapshot; struct HostRoster; }
 
 namespace silverfish::native_transport
 {
@@ -72,6 +72,24 @@ namespace silverfish::native_transport
     TransportResult operate_resident_transport(const session_observation::Snapshot&, RC::Unreal::UObject* save,
         std::string_view host_scope, std::string_view kind, std::string_view operation, std::string_view guid,
         std::int32_t quantity = 0, std::string_view payload = {});
+
+    struct MatrixResult
+    {
+        bool accepted{};
+        std::string_view status;
+        std::string rows;
+    };
+
+    MatrixResult operate_resident_matrix(const session_observation::Snapshot&, const session_observation::HostRoster&,
+        RC::Unreal::UObject* save,
+        std::string_view host_scope, std::string_view operation, std::string_view guid,
+        std::string_view trip, std::string_view payload);
+    struct MatrixPose
+    {
+        std::array<double, 3> position, rotation;
+    };
+    std::optional<MatrixPose> resident_matrix_departure(const session_observation::Snapshot&, RC::Unreal::UObject* save,
+        std::string_view campaign, std::string_view destination, std::string_view guid, std::string_view trip);
 
     struct ResidentShopMove
     {

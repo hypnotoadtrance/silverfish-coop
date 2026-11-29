@@ -1,8 +1,12 @@
 #include "zone_exit.hpp"
 #include "authored_exit_registry.hpp"
+#include "guest_join.hpp"
+#include "host_resume.hpp"
+#include "save_scope.hpp"
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
 #include "world_path.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -96,15 +102,16 @@ namespace
         const RC::CharType* actor;
         bool accepts_world_power;
         bool accepts_host_power;
+        int time_multiplier;
     };
 
     constexpr auto countdown_routes = std::array{
         CountdownRoute{exchange_world,
-            STR("/Game/Classes/Maps/Maps_Dungeons/Exchange_01_P.Exchange_01_P:PersistentLevel.Dream_CountDown_BP_C_1"), true, true},
+            STR("/Game/Classes/Maps/Maps_Dungeons/Exchange_01_P.Exchange_01_P:PersistentLevel.Dream_CountDown_BP_C_1"), true, true, 1},
         CountdownRoute{rook_world, STR("/Game/Classes/Maps/Dreams/TheRook_P.TheRook_P:PersistentLevel.Dream_CountDown_BP_C_1"),
-            false, true},
+            false, true, 2},
         CountdownRoute{pyroclast_world, STR("/Game/Classes/Maps/Dreams/Pyroclast_P.Pyroclast_P:PersistentLevel.Dream_CountDown_BP_C_1"),
-            false, false},
+            false, false, 3},
     };
 
     struct ScriptedDreamRoute
@@ -287,8 +294,8 @@ namespace
         bool accepting{};
         bool request_latched{};
         Unreal::FWeakObjectPtr local;
-        Unreal::FWeakObjectPtr resident_controller;
-        std::string resident_id;
+        Unreal::FWeakObjectPtr resident_controller, resident_dream_server, resident_dream_save;
+        std::string resident_id, resident_dream_visit;
         GameRoster roster;
         Unreal::FWeakObjectPtr fixture;
         Unreal::FWeakObjectPtr world;
@@ -894,6 +901,51 @@ namespace
         return true;
     }
 
+    bool bind_countdown(Scope& next, const CountdownRoute& route, Unreal::UWorld* world)
+    {
+        auto* dream = find<Unreal::UObject>(route.actor);
+        next.load_save = find<Unreal::UFunction>(load_save_path);
+        next.dream_power = find<Unreal::UFunction>(dream_power_path);
+        next.dream_script = find<Unreal::UFunction>(dream_script_path);
+        next.dream_powered = field<Unreal::FBoolProperty>(next.dream_power, STR("Powered"));
+        next.dream_instigator = field<Unreal::FObjectProperty>(next.dream_power, STR("Instigator"));
+        next.dream_entry = field<Unreal::FIntProperty>(next.dream_script, STR("EntryPoint"));
+        if (!live_object(dream) || !next.load_save || !next.dream_power || !next.dream_script || !next.dream_powered ||
+            !next.dream_instigator || !next.dream_entry || dream->GetClassPrivate() != next.dream_power->GetOuterPrivate() ||
+            dream->GetClassPrivate() != next.dream_script->GetOuterPrivate() || actor_world(dream) != world ||
+            !in_persistent_level(dream, world)) return false;
+        const auto matches_multiplier = [&]<class Property>() {
+            auto* value = field<Property>(dream, STR("Time_Mod"));
+            return value && value->GetPropertyValueInContainer(dream) == route.time_multiplier;
+        };
+        if (!matches_multiplier.template operator()<Unreal::FDoubleProperty>() &&
+            !matches_multiplier.template operator()<Unreal::FFloatProperty>() &&
+            !matches_multiplier.template operator()<Unreal::FIntProperty>()) return false;
+
+        std::vector<Unreal::AActor*> countdowns;
+        Unreal::UGameplayStatics::GetAllActorsOfClass(world, dream->GetClassPrivate(), countdowns);
+        if (countdowns.size() != 1 || countdowns.front() != dream) return false;
+        next.countdown = &route;
+        next.dream = dream;
+        return true;
+    }
+
+    bool resident_dream_guest_current(const Scope& current)
+    {
+        auto* world = current.world.Get();
+        auto* driver = current.roster.driver.Get();
+        auto* server = current.resident_dream_server.Get();
+        auto* local = current.local.Get();
+        auto* save = current.resident_dream_save.Get();
+        auto* instance = current.instance.Get();
+        return world && driver && server && live_object(local) && live_object(save) && live_object(instance) &&
+            silverfish::native_guest_join::ordinary_active() && actor_world(local) == world &&
+            read_object(current.roster.world_driver, world) == driver &&
+            read_object(current.roster.server_connection, driver) == server &&
+            owns_local_pawn(current, local) && read_object(field<Unreal::FObjectProperty>(local, STR("Save")), local) == save &&
+            read_object(field<Unreal::FObjectProperty>(instance, STR("SaveSlot_Ref")), instance) == save;
+    }
+
     void revoke_crossing()
     {
         if (!scope.crossing.ticket) return;
@@ -1039,20 +1091,9 @@ namespace
             [&](const CountdownRoute& candidate) { return map == candidate.world; });
         if (countdown != countdown_routes.end())
         {
-            auto* dream = find<Unreal::UObject>(countdown->actor);
-            next.countdown = &*countdown;
-            next.load_save = find<Unreal::UFunction>(load_save_path);
-            next.dream_power = find<Unreal::UFunction>(dream_power_path);
-            next.dream_script = find<Unreal::UFunction>(dream_script_path);
-            next.dream_powered = field<Unreal::FBoolProperty>(next.dream_power, STR("Powered"));
-            next.dream_instigator = field<Unreal::FObjectProperty>(next.dream_power, STR("Instigator"));
-            next.dream_entry = field<Unreal::FIntProperty>(next.dream_script, STR("EntryPoint"));
-            if (!dream || !next.load_save || !next.dream_power || !next.dream_script || !next.dream_powered || !next.dream_instigator ||
-                !next.dream_entry || dream->GetClassPrivate() != next.dream_power->GetOuterPrivate() ||
-                dream->GetClassPrivate() != next.dream_script->GetOuterPrivate() || actor_world(dream) != world ||
-                !in_persistent_level(dream, world)) return "The placed dream return is unavailable";
-            next.dream = dream;
-            next.dream_return_requested = scope.dream.Get() == dream && scope.dream_return_requested;
+            if (!bind_countdown(next, *countdown, world)) return "The placed dream return is unavailable";
+            next.dream_return_requested = scope.generation == current_generation && scope.local.Get() == local &&
+                scope.dream.Get() == next.dream.Get() && scope.dream_return_requested;
         }
         else
         {
@@ -1072,6 +1113,191 @@ namespace
         next.accepting = accepting;
         scope = std::move(next);
         return nullptr;
+    }
+
+    namespace reflection = silverfish::weather_reflection;
+
+    constexpr auto slate_package = "/Game/Classes/Maps/Dreams/Slate_P";
+    constexpr auto slate_vector = STR("/Script/CoreUObject.Vector");
+    constexpr auto slate_rotator = STR("/Script/CoreUObject.Rotator");
+    constexpr std::uint8_t slate_falling = 3;
+    constexpr double slate_min_depth = -1500., slate_return_plane = -18785.228689655527;
+    constexpr double slate_descent_sample = 25., slate_vertical_gap = 240., slate_horizontal_range = 1450.;
+
+    struct SlateMember
+    {
+        Unreal::FWeakObjectPtr pawn, controller, connection, save;
+        double z{};
+    };
+
+    struct SlateParty
+    {
+        Unreal::FWeakObjectPtr world, host, driver, save;
+        std::string id;
+        std::vector<SlateMember> guests;
+        std::optional<double> previous_z;
+        Clock::time_point next_poll{}, next_enrollment{};
+        std::uint64_t adjustments{};
+        std::string detail{"waiting"};
+    };
+
+    thread_local SlateParty slate_party;
+
+    bool slate_finite(const Point& value)
+    {
+        return value.finite() && std::abs(value.x) <= 1e8 && std::abs(value.y) <= 1e8 && std::abs(value.z) <= 1e8;
+    }
+
+    bool slate_authority(Unreal::UObject* pawn)
+    {
+        return live_object(pawn) && pawn->GetClassPrivate() == scope.pawn_class && scope.role &&
+            scope.role->GetPropertyValueInContainer(pawn) == 3 && reflection::flag(pawn, STR("Dead")) == false &&
+            reflection::flag(pawn, STR("bActorIsBeingDestroyed")) == false;
+    }
+
+    bool slate_member_current(const SlateMember& member, const Session::HostRoster& roster)
+    {
+        auto* pawn = member.pawn.Get();
+        auto* controller = member.controller.Get();
+        auto* connection = member.connection.Get();
+        auto* save = member.save.Get();
+        return slate_authority(pawn) && live_object(controller) && live_object(connection) && live_object(save) &&
+            actor_world(pawn) == roster.world && actor_world(controller) == roster.world &&
+            reflection::object_field(pawn, STR("Controller")) == controller &&
+            reflection::object_field(pawn, STR("Save")) == save &&
+            reflection::object_field(controller, STR("Pawn")) == pawn &&
+            reflection::object_field(controller, STR("Player")) == connection &&
+            reflection::object_field(connection, STR("Driver")) == roster.driver &&
+            reflection::object_field(connection, STR("PlayerController")) == controller &&
+            reflection::object_field(roster.world, STR("NetDriver")) == roster.driver &&
+            std::ranges::any_of(roster.guests, [&](const auto& candidate) {
+                return candidate.state == Session::RosterMemberState::ready && candidate.pawn == pawn &&
+                    candidate.controller == controller && candidate.connection == connection;
+            });
+    }
+
+    struct SlateMovement
+    {
+        Unreal::UObject* component{};
+        Unreal::FStructProperty* velocity{};
+        Unreal::FByteProperty* mode{};
+
+        Point read_velocity() const
+        {
+            Point value;
+            std::memcpy(&value, velocity->ContainerPtrToValuePtr<void>(component), sizeof(value));
+            return value;
+        }
+
+        bool falling() const { return mode->GetPropertyValueInContainer(component) == slate_falling; }
+
+        void write_velocity(const Point& value) const
+        {
+            std::memcpy(velocity->ContainerPtrToValuePtr<void>(component), &value, sizeof(value));
+        }
+    };
+
+    std::optional<SlateMovement> slate_movement(Unreal::UObject* pawn)
+    {
+        auto* movement = reflection::object_field(pawn, STR("CharacterMovement"));
+        auto* base = find<Unreal::UClass>(STR("/Script/Engine.CharacterMovementComponent"));
+        auto* vector = find<Unreal::UScriptStruct>(slate_vector);
+        if (!live_object(movement) || !base || !movement->IsA(base) ||
+            movement->GetOuterPrivate() != pawn || !vector) return {};
+        auto* velocity = field<Unreal::FStructProperty>(movement, STR("Velocity"));
+        auto* mode = field<Unreal::FByteProperty>(movement, STR("MovementMode"));
+        static_assert(sizeof(Point) == 3 * sizeof(double));
+        if (!velocity || velocity->GetStruct().Get() != vector || velocity->GetSize() != sizeof(Point) || !mode) return {};
+        return SlateMovement{movement, velocity, mode};
+    }
+
+    bool place_slate_guest(SlateMember& guest, const Session::HostRoster& roster, const Point& lead,
+        const SlateMovement& host_movement, const Point& stock_velocity)
+    {
+        if (!slate_member_current(guest, roster) || !slate_finite(stock_velocity)) return false;
+        auto* pawn = static_cast<Unreal::AActor*>(guest.pawn.Get());
+        auto* controller = guest.controller.Get();
+        const auto movement = slate_movement(pawn);
+        if (!movement) return false;
+        const Unreal::FWeakObjectPtr component{movement->component};
+        const auto current = [&] {
+            return slate_member_current(guest, roster) && component.Get() == movement->component &&
+                reflection::object_field(pawn, STR("CharacterMovement")) == movement->component;
+        };
+        auto rotation = roster.pawn->K2_GetActorRotation();
+        const Point aim{rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()};
+        if (!slate_finite(aim) || !current()) return false;
+        reflection::Call face{controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, sizeof(Point)};
+        reflection::Call update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        if (!face.structure(STR("NewRotation"), 0, sizeof(Point), slate_rotator) || !update.target) return false;
+        const bool falling = host_movement.falling();
+        reflection::Call fall{movement->component, STR("/Script/Engine.CharacterMovementComponent:SetMovementMode"), 2, 2};
+        if (falling && (!fall.param<Unreal::FByteProperty>(STR("NewMovementMode"), 0, 1) ||
+                        !fall.param<Unreal::FByteProperty>(STR("NewCustomMode"), 1, 1))) return false;
+
+        constexpr std::array offsets{Point{110., 0., 0.}, Point{-110., 0., 0.},
+                                     Point{0., 110., 0.}, Point{0., -110., 0.}};
+        for (const auto& offset : offsets)
+        {
+            if (!current()) return false;
+            if (!pawn->K2_TeleportTo({lead.x + offset.x, lead.y + offset.y, lead.z}, rotation)) continue;
+            if (!current()) return false;
+            if (falling)
+            {
+                fall.copy_at(0, slate_falling);
+                fall.invoke(movement->component);
+                if (!current() || !movement->falling()) return false;
+                movement->write_velocity(stock_velocity);
+                const auto velocity = movement->read_velocity();
+                if (!slate_finite(velocity) || std::abs(velocity.z - stock_velocity.z) > 1.) return false;
+            }
+            face.copy_at(0, aim);
+            face.invoke(controller);
+            if (!current()) return false;
+            update.invoke(pawn);
+            if (!current()) return false;
+            guest.z = lead.z;
+            return true;
+        }
+        return false;
+    }
+
+    void follow_slate_host(SlateMember& guest, const Session::HostRoster& roster, const Point& host, bool host_falling,
+                           const Point& stock_velocity)
+    {
+        auto* pawn = static_cast<Unreal::AActor*>(guest.pawn.Get());
+        if (!slate_member_current(guest, roster)) return;
+        const auto at = actor_position(pawn);
+        if (!slate_finite(at)) return;
+        const bool guest_falling = at.z < guest.z - slate_descent_sample;
+        guest.z = at.z;
+        const auto delta = at - host;
+        slate_party.detail = std::format("{} {} dx={:.1f} dy={:.1f} dz={:.1f}",
+            host_falling ? "host_descending" : "host_stationary",
+            guest_falling ? "guest_descending" : "guest_stationary", delta.x, delta.y, delta.z);
+        const bool past_return = at.z <= slate_return_plane && host.z <= slate_return_plane;
+        if ((!past_return && (!host_falling || !guest_falling)) || at.z > slate_min_depth ||
+            std::abs(delta.z) <= slate_vertical_gap || delta.x * delta.x + delta.y * delta.y >
+                slate_horizontal_range * slate_horizontal_range) return;
+        const auto movement = slate_movement(pawn);
+        if (!movement) return;
+        const Unreal::FWeakObjectPtr component{movement->component};
+        reflection::Call update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        if (!update.target || !pawn->K2_TeleportTo({at.x, at.y, host.z}, pawn->K2_GetActorRotation()) ||
+            !slate_member_current(guest, roster) || component.Get() != movement->component ||
+            reflection::object_field(pawn, STR("CharacterMovement")) != movement->component) return;
+        if (slate_finite(stock_velocity) && stock_velocity.z < 0.)
+        {
+            auto velocity = movement->read_velocity();
+            if (slate_finite(velocity))
+            {
+                velocity.z = stock_velocity.z;
+                movement->write_velocity(velocity);
+            }
+        }
+        update.invoke(pawn);
+        guest.z = host.z;
+        ++slate_party.adjustments;
     }
 
     bool active_host(Unreal::UObject* local)
@@ -1711,6 +1937,14 @@ namespace
     {
         if (!Unreal::IsInGameThreadRaw() || !context || !callee || !installed.load(std::memory_order_acquire) ||
             scope.generation != generation.load(std::memory_order_acquire)) return;
+        if (!scope.resident_dream_visit.empty())
+        {
+            const bool stock_return = callee == scope.dream_power || callee == scope.dream_script ||
+                callee == scope.dream_early_event || callee == scope.prep || callee == scope.load || callee == scope.load_save;
+            const bool stock_exit = callee == scope.overlap || callee == scope.activate || callee == scope.door ||
+                callee == scope.exit_power || callee == scope.door_power;
+            if ((!stock_return && !stock_exit) || !resident_dream_guest_current(scope)) return;
+        }
         if (scope.scripted_dream && scope.dream.Get() == context &&
             (callee == scope.dream_script || callee == scope.dream_early_event))
         {
@@ -2143,6 +2377,127 @@ namespace silverfish::native_zone
         return !configure_stock(next, world, current_generation, complete, complete) && complete;
     }
 
+    std::optional<DreamGuard> observe_resident_dream(const Session::Snapshot& snapshot, std::string_view id)
+    {
+        if (!Unreal::IsInGameThreadRaw()) return {};
+        auto* world = snapshot.world;
+        const bool supported = snapshot.map.starts_with("/Game/Classes/Maps/Dreams/") ||
+            snapshot.map == "/Game/Classes/Maps/Maps_Dungeons/Exchange_01_P";
+        const auto map = supported && live_object(world) ? world->GetPathName() : RC::StringType{};
+        const auto countdown = std::ranges::find(countdown_routes, map, &CountdownRoute::world);
+        const auto scripted = std::ranges::find(scripted_dream_routes, map, &ScriptedDreamRoute::world);
+        if (countdown == countdown_routes.end() && scripted == scripted_dream_routes.end())
+        {
+            if (!scope.resident_dream_visit.empty()) scope = {};
+            return {};
+        }
+        const auto blocked = DreamGuard{false, {}, "native_countdown_guard_unavailable"};
+        if (id.empty() || !installed.load(std::memory_order_acquire) || snapshot.pawns.empty()) return blocked;
+        const auto& local = snapshot.pawns.front();
+        const bool host = !snapshot.server_connection;
+        const auto current_generation = generation.load(std::memory_order_acquire);
+        if (!live_object(local.actor) || local.guest_slot || local.controller != snapshot.controller)
+            return blocked;
+        const auto same_seat = scope.generation == current_generation && scope.host == host && scope.resident_id == id &&
+            scope.world.Get() == world && scope.local.Get() == local.actor && scope.resident_controller.Get() == snapshot.controller &&
+            scope.roster.driver.Get() == snapshot.driver;
+        if (host)
+        {
+            if (!same_seat || !live_object(local.save) || !native_host_resume::ordinary_active() ||
+                native_save_scope::selected_id() != id ||
+                read_object(field<Unreal::FObjectProperty>(scope.instance.Get(), STR("SaveSlot_Ref")), scope.instance.Get()) != local.save)
+                return blocked;
+        }
+        else
+        {
+            const auto visit = native_guest_join::ordinary_visit(snapshot);
+            if (!visit || visit->scope != id || !live_object(visit->save)) return blocked;
+            if (!same_seat || scope.resident_dream_visit != visit->visit ||
+                scope.resident_dream_server.Get() != snapshot.server_connection || scope.resident_dream_save.Get() != visit->save)
+            {
+                Scope next;
+                next.pawn_class = find<Unreal::UClass>(pawn_path);
+                next.exit_class = find<Unreal::UClass>(exit_path);
+                if (!next.pawn_class || local.actor->GetClassPrivate() != next.pawn_class) return blocked;
+                next.local = local.actor;
+                next.resident_controller = snapshot.controller;
+                next.resident_id = id;
+                next.resident_dream_visit = visit->visit;
+                next.resident_dream_server = snapshot.server_connection;
+                next.resident_dream_save = visit->save;
+                next.roster.driver = snapshot.driver;
+                if (configure_stock(next, world, current_generation, false, true)) return blocked;
+            }
+            if (!resident_dream_guest_current(scope)) return blocked;
+            scope.expires = Clock::now() + ttl;
+        }
+        auto* actor = scope.dream.Get();
+        if (!live_object(actor) || Clock::now() >= scope.expires ||
+            (scope.actor_overlap && !live_object(scope.dream_trigger.Get()))) return blocked;
+        return DreamGuard{true, RC::to_utf8_string(actor->GetName()), "native_countdown_guard_ready",
+            host && scope.dream_return_requested && host_is_ready(local.actor)};
+    }
+
+    std::optional<SlateFormation> observe_resident_slate(const Session::HostRoster& roster, std::string_view id)
+    {
+        if (!Unreal::IsInGameThreadRaw()) return {};
+        if (roster.map != slate_package || !live_object(roster.world) || roster.world->GetPathName() != slate_world)
+        {
+            if (!slate_party.id.empty()) slate_party = {};
+            return {};
+        }
+        auto* save = reflection::object_field(roster.pawn, STR("Save"));
+        const bool ready = !id.empty() && native_host_resume::ordinary_active() && native_save_scope::selected_id() == id &&
+            scope.generation == generation.load(std::memory_order_acquire) && scope.host && scope.resident_id == id &&
+            scope.world.Get() == roster.world && scope.local.Get() == roster.pawn && scope.resident_controller.Get() == roster.controller &&
+            scope.roster.driver.Get() == roster.driver && Clock::now() < scope.expires && live_object(scope.dream.Get()) &&
+            scope.scripted_dream && scope.scripted_dream->world == slate_world && slate_authority(roster.pawn) &&
+            owns_local_pawn(scope, roster.pawn) && live_object(save) &&
+            reflection::object_field(scope.instance.Get(), STR("SaveSlot_Ref")) == save;
+        if (!ready) return {};
+        if (slate_party.world.Get() != roster.world || slate_party.host.Get() != roster.pawn ||
+            slate_party.driver.Get() != roster.driver || slate_party.save.Get() != save || slate_party.id != id)
+        {
+            slate_party = {};
+            slate_party.world = roster.world;
+            slate_party.host = roster.pawn;
+            slate_party.driver = roster.driver;
+            slate_party.save = save;
+            slate_party.id = id;
+        }
+        const auto result = [] {
+            return SlateFormation{slate_party.adjustments, slate_party.guests.size(), slate_party.detail};
+        };
+        const auto now = Clock::now();
+        if (now < slate_party.next_poll) return result();
+        slate_party.next_poll = now + std::chrono::milliseconds(50);
+        std::erase_if(slate_party.guests, [&](const auto& member) { return !slate_member_current(member, roster); });
+
+        const auto movement = slate_movement(roster.pawn);
+        const auto at = actor_position(roster.pawn);
+        if (!movement || !slate_finite(at)) return result();
+        const auto velocity = movement->read_velocity();
+        const bool falling = slate_party.previous_z && at.z < *slate_party.previous_z - slate_descent_sample;
+        slate_party.previous_z = at.z;
+        slate_party.detail = falling ? "host_descending" : "host_stationary";
+        if (at.z <= slate_min_depth)
+            for (auto& enrolled : slate_party.guests) follow_slate_host(enrolled, roster, at, falling, velocity);
+
+        if (now >= slate_party.next_enrollment && roster.guests.size() > slate_party.guests.size())
+        {
+            slate_party.next_enrollment = now + std::chrono::milliseconds(250);
+            for (const auto& guest : native_host_guest_save::live_guests(roster, save, id))
+            {
+                if (std::ranges::any_of(slate_party.guests, [&](const auto& member) { return member.pawn.Get() == guest.pawn; }))
+                    continue;
+                SlateMember enrolled{guest.pawn, guest.controller, guest.connection, guest.save};
+                if (place_slate_guest(enrolled, roster, at, *movement, velocity))
+                    slate_party.guests.push_back(enrolled);
+            }
+        }
+        return result();
+    }
+
     bool publish_resident_request()
     {
         if (!Unreal::IsInGameThreadRaw() || scope.resident_id.empty() ||
@@ -2315,6 +2670,7 @@ namespace silverfish::native_zone
         {
             scope = {};
             authored_wall_storage = {};
+            slate_party = {};
         }
     }
 }

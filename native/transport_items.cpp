@@ -7,11 +7,13 @@
 #include "guest_item.hpp"
 #include "guest_drop_projection.hpp"
 #include "host_resume.hpp"
+#include "host_travel.hpp"
 #include "loot_escrow.hpp"
 #include "guest_join.hpp"
 #include "guest_meal_profiles.hpp"
 #include "guest_weapon_registry.hpp"
 #include "weather_reflection.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -5399,6 +5401,8 @@ namespace
         return probe_result(lua, denied, denied ? "stock_held_use_denied" : "stock_held_use_did_not_report_expected_denial");
     }
 }
+
+#include "transport_matrix.inc"
 
 std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::native_transport::observe_resident_personal_use(
     const session_observation::Snapshot& snapshot, Unreal::UObject* save, Unreal::UObject* screen)

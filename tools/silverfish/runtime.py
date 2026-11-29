@@ -77,7 +77,11 @@ from .native_host_landmine import parse as parse_host_landmine
 from .authored_routes import AUTHORED_ROUTES, AuthoredRoute
 from .authored_loot import (CRATES as AUTHORED_CRATES, CRATE_NAMES_BY_INDEX, crate_area, loot_capacity, random_lid, runtime_crate,
                             valid_item_transform, valid_lid_angle, lockable_container)
-from .native_matrix import MatrixRequest, parse_report as parse_matrix_report, parse_request as parse_matrix_request
+from .native_matrix import (MatrixRequest, STOCK_BODY_LIMIT as MATRIX_BODY_LIMIT,
+                            STOCK_BODY_OPERATIONS as MATRIX_BODY_OPERATIONS, STOCK_COMMAND as MATRIX_STOCK,
+                            STOCK_TRAVEL as MATRIX_TRAVEL, STOCK_ARRIVAL as MATRIX_ARRIVAL,
+                            parse_report as parse_matrix_report, parse_request as parse_matrix_request,
+                            parse_stock_reply as parse_matrix_stock_reply)
 from .native_quest_catalog import parse as parse_quest_catalog
 from .native_roster import Assignment
 from .travel import CROSSROADS, SCIENTIST_SHOP
@@ -127,7 +131,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
     "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
-    "native-resident-host-scripted-travel",
+    "native-resident-host-scripted-travel", "native-resident-host-dream-travel", MATRIX_TRAVEL,
 }
 _NATIVE_HOST_GUEST_SAVE_ACTIONS = {
     "native-guest-bind-exact", "native-guest-save-retain", "native-guest-save-capture",
@@ -2235,6 +2239,11 @@ class Bridge:
                             or not native_resident_wipe.valid_anchor(anchor := ["rest", *fields[3:]])):
                         raise ValueError("Invalid native wipe arrival")
                     data[fields[0]] = {"id": fields[1], "map": fields[2], "anchor": anchor}
+                elif fields[0] == MATRIX_ARRIVAL:
+                    if (len(fields) != 2 or fields[0] in data or data.get("state") != "hosting"
+                            or not re.fullmatch(r"[0-9A-F]{32}", fields[1]) or fields[1] == "0" * 32):
+                        raise ValueError("Invalid native Matrix arrival")
+                    data[fields[0]] = fields[1]
                 elif fields[0] == "native-blue-arrival" and len(fields) == 10:
                     data["native_blue_arrival"] = {
                         "destination": fields[1], "bed": fields[2], "actor": fields[3], "placement": fields[4],
@@ -4711,8 +4720,13 @@ class Bridge:
                        and self.local_bridge is not None else
                        (12,) if action == native_shop_view.PROJECT_ITEM and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
-        if any(len(value) > (8192 if index in long_fields else 1024)
-               or "\t" in value or "\r" in value or "\n" in value for index, value in enumerate(fields)):
+        def field_limit(index):
+            if index == 7 and action == native_destructibles.RESIDENT_COMMAND:
+                return native_destructibles.MAX_ROSTER_BYTES
+            return 8192 if index in long_fields else 1024
+
+        if any(len(value) > field_limit(index) or "\t" in value or "\r" in value or "\n" in value
+               for index, value in enumerate(fields)):
             raise ValueError("Invalid game bridge command value")
         request = "\t".join(fields) + "\n"
         header = request.encode("utf-8")
@@ -4730,6 +4744,14 @@ class Bridge:
                                                      else native_resident_bags.BAG_BODY_LIMIT)
                     or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body):
                 raise ValueError("Invalid resident bone bag payload")
+            limits = None
+        elif action == MATRIX_STOCK:
+            has_snapshot = len(arguments) == 6 and arguments[3] in MATRIX_BODY_OPERATIONS
+            if (self.local_bridge is None or len(arguments) != 6 or len(header) > 1536
+                    or has_snapshot != (catalog_body is not None)
+                    or has_snapshot and (not isinstance(catalog_body, bytes) or not 0 < len(catalog_body) <= MATRIX_BODY_LIMIT
+                                         or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body)):
+                raise ValueError("Invalid resident Matrix stock command")
             limits = None
         elif action == native_stock_reputation.PROJECT:
             if self.local_bridge is None:
@@ -4749,9 +4771,11 @@ class Bridge:
                     or catalog_body and (not catalog_body.endswith(b"\n") or not _GUEST_UI_BYTES.fullmatch(catalog_body))):
                 raise ValueError("Invalid resident stash view payload" if action == native_stash.RENDER_MEMORY
                                  else "Invalid stock merchant catalog")
-        elif catalog_body is not None and not barter_view and action not in native_resident_bags.BODY_COMMANDS:
+        elif catalog_body is not None and not barter_view and action not in native_resident_bags.BODY_COMMANDS and action != MATRIX_STOCK:
             raise ValueError("This command does not accept a catalog body")
         if self.local_bridge is None:
+            if action == native_destructibles.RESIDENT_COMMAND:
+                raise RuntimeError("Resident destructibles require the in-memory bridge")
             if action == native_guest_weapon.RELOAD_PROJECT:
                 raise RuntimeError("Native reload projection requires the resident in-memory bridge")
             if action in native_resident_bags.COMMANDS:
@@ -4762,7 +4786,9 @@ class Bridge:
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
                           "native-resident-transport-stock", "native-resident-host-scripted-travel",
-                          "native-resident-host-rest-travel",
+                          "native-resident-host-dream-travel",
+                          MATRIX_TRAVEL,
+                          "native-resident-host-rest-travel", "native-resident-green-options", "native-resident-dream-stock",
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
                           *native_resident_combat.ACTIONS,
                           *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS):
@@ -4789,8 +4815,18 @@ class Bridge:
                 from .native_resident_transport import parse_rest_reply
 
                 return parse_rest_reply(raw, fields)
+            if action == "native-resident-green-options":
+                from .native_resident_transport import parse_green_options
+
+                return parse_green_options(raw, fields)
+            if action == "native-resident-dream-stock":
+                from .native_resident_dream import parse_reply
+
+                return parse_reply(raw, fields)
             if action in native_resident_bags.COMMANDS:
                 return native_resident_bags.parse_reply(raw, fields)
+            if action == MATRIX_STOCK:
+                return parse_matrix_stock_reply(raw, fields)
             if action == native_resident_inventory_drop.COMMAND:
                 return native_resident_inventory_drop.parse_reply(raw, fields)
             if action in (native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW):
@@ -4885,6 +4921,8 @@ class Bridge:
                 return self._local_guest_health_reply(raw, fields)
             if action == native_guest_weapon.RELOAD_PROJECT:
                 return native_guest_weapon.parse_reload_projection(raw, fields)
+            if action == native_destructibles.RESIDENT_COMMAND:
+                return native_destructibles.resident_reply(raw, fields)
             if action == native_player_avatar.PROJECT and raw.startswith(native_player_avatar.REPLY + "\t"):
                 return self._local_avatar_outfit_reply(raw, fields)
             if (action in (native_player_avatar.HOST_AIM, native_player_avatar.GUEST_SPRINTS)

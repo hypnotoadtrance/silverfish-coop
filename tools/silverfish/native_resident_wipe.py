@@ -8,7 +8,7 @@ import time
 import uuid
 from math import cos, pi, radians, sin
 
-from . import native_inventory_wipe, native_resident_party, party
+from . import native_dream, native_inventory_wipe, native_resident_party, party
 from .native_gold import valid_guid
 
 
@@ -578,6 +578,8 @@ class HostWipe:
             candidate["players"][member].update(health=maximum, max_health=maximum, downed=False)
         candidate["wipe"] = None
         self.draft.publish_bags(candidate)
+        if native_dream.visit(candidate) and host.last_game.get("map") == travel.route.destination:
+            candidate = native_dream.finish_after_wipe(candidate, self.draft.visit[0], travel.route.destination)
         return candidate
 
     def confirm_arrival(self, observed, travel):

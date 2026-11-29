@@ -310,4 +310,118 @@ namespace
         if (!guid || !stock_drop_menu(seat, menu)) return "stock_drop_waiting_inventory_view";
         return stock_drop_press(menu, save, items, *kind, *guid);
     }
+
+    bool stock_scripted_travel_fixture_enabled()
+    {
+        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF");
+    }
+
+    struct ScriptedItem
+    {
+        std::string_view name;
+        const U::TCHAR* path;
+    };
+
+    constexpr std::array scripted_items{
+        ScriptedItem{"red", STR("/Game/Classes/Items/Artifacts/Art_Tesseract_Red.Art_Tesseract_Red_C")},
+        ScriptedItem{"blue", STR("/Game/Classes/Items/Artifacts/Art_Tesseract_Blue.Art_Tesseract_Blue_C")},
+        ScriptedItem{"green", STR("/Game/Classes/Items/Artifacts/Art_Tesseract_Green.Art_Tesseract_Green_C")},
+        ScriptedItem{"purple", STR("/Game/Classes/Items/Artifacts/Art_Tesseract_Purple.Art_Tesseract_Purple_C")},
+        ScriptedItem{"stardust", STR("/Game/Classes/Items/Artifacts/Art_DreamDust.Art_DreamDust_C")},
+    };
+
+    bool seed_scripted_item(U::AActor* pawn, U::UObject* save, U::UClass* type, const MerchantItems& items,
+        const MerchantGuid& guid, int units)
+    {
+        auto* backpack = items.array(save, STR("PlayerBackpack"));
+        auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* weight = field<U::FDoubleProperty>(items.row, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
+        auto* stock_weight = field<U::FDoubleProperty>(defaults, STR("Weight"));
+        auto* stock_value = field<U::FIntProperty>(defaults, STR("Value"));
+        auto* stock_data = field<U::FStructProperty>(defaults, STR("DataStruct"));
+        if (!row || !live(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            !weight || !stock_weight || !stock_value || !stock_data ||
+            stock_data->GetStruct().Get() != items.payload->GetStruct().Get() ||
+            (units > 1 && !bool_field(defaults, STR("Stacks"), true))) return false;
+        const auto total_weight = stock_weight->GetPropertyValueInContainer(defaults) * units;
+        const auto value = stock_value->GetPropertyValueInContainer(defaults);
+        if (!std::isfinite(total_weight) || total_weight < 0. || value < 0 || value > INT32_MAX / units) return false;
+        U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        if (rows.Num() < 0 || rows.Num() >= stock_merchant_row_limit) return false;
+        for (int index = 0; index < rows.Num(); ++index)
+            if (items.identity(rows.GetRawPtr(index)) == guid) return false;
+        const auto destroy = [row](void* value) { row->DestroyAndFreeValue(value); };
+        const std::unique_ptr<void, decltype(destroy)> data(row->AllocateAndInitializeValue(), destroy);
+        if (!data || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, data.get()) ||
+            items.type(data.get()) != type || object_field(pawn, STR("Save")) != save) return false;
+        std::memcpy(items.guid->ContainerPtrToValuePtr<void>(data.get()), guid.data(), sizeof(guid));
+        if (units > 1) items.rounds->SetPropertyValueInContainer(data.get(), units);
+        items.value->SetPropertyValueInContainer(data.get(), value * units);
+        weight->SetPropertyValueInContainer(data.get(), total_weight);
+        items.payload->CopyCompleteValue(items.payload->ContainerPtrToValuePtr<void>(data.get()),
+            stock_data->ContainerPtrToValuePtr<void>(defaults));
+        const int index = rows.AddValue();
+        row->CopyCompleteValue(rows.GetRawPtr(index), data.get());
+        if (row->Identical(rows.GetRawPtr(index), data.get())) return true;
+        rows.RemoveValues(index, 1);
+        return false;
+    }
+
+    std::string stock_scripted_travel_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
+    {
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* save = object_field(pawn, STR("Save"));
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        if (!live(pawn) || !live(save) || pawn->GetWorld() != world ||
+            object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save)
+            return "stock_scripted_fixture_host_unavailable";
+        if (request.action == 136)
+        {
+            constexpr auto type = STR("/Game/Classes/Actors/Dream_CountDown_BP.Dream_CountDown_BP_C");
+            constexpr auto path = STR("/Game/Classes/Maps/Maps_Dungeons/Exchange_01_P.Exchange_01_P:"
+                "PersistentLevel.Dream_CountDown_BP_C_1");
+            auto* actor = U::Cast<U::AActor>(find<U::UObject>(path));
+            auto* power = actor ? stock_merchant_method(actor, STR("Send_PowerSignal"), 2, 16) : nullptr;
+            auto* powered = field<U::FBoolProperty>(power, STR("Powered"));
+            auto* instigator = field<U::FObjectProperty>(power, STR("Instigator"));
+            if (!request.pawn.empty() || !exact(actor, type) || actor->GetWorld() != world || !powered || !instigator ||
+                powered->GetOffset_Internal() != 0 || instigator->GetOffset_Internal() != 8 || !instigator->GetPropertyClass().Get() ||
+                !pawn->IsA(instigator->GetPropertyClass().Get())) return "stock_scripted_fixture_power_unavailable";
+            alignas(void*) std::array<std::byte, 16> args{};
+            powered->SetPropertyValueInContainer(args.data(), true);
+            instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args.data()), pawn);
+            actor->ProcessEvent(power, args.data());
+            return "stock-scripted-dream-power-pressed";
+        }
+
+        const auto input = std::string_view{request.pawn};
+        const auto separator = input.find('|');
+        if (separator == input.npos) return "stock_scripted_fixture_arguments";
+        const auto spec = std::ranges::find(scripted_items, input.substr(0, separator), &ScriptedItem::name);
+        const auto guid = stock_merchant_identity(input.substr(separator + 1));
+        const MerchantItems items;
+        if (spec == scripted_items.end() || !guid || !items.valid()) return "stock_scripted_fixture_arguments";
+        RC::StringType asset{spec->path};
+        asset.resize(asset.size() - 2);
+        auto* type = load_fixture_item_class(spec->path, asset.c_str());
+        if (!type) return "stock_scripted_fixture_class_unavailable";
+        const int units = spec->name == "stardust" ? 2 : 1;
+        if (request.action == 134)
+        {
+            if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0 ||
+                !seed_scripted_item(pawn, save, type, items, *guid, units))
+                return "stock_scripted_fixture_seed_unverified";
+            return "stock-scripted-travel-seeded";
+        }
+        if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() == 0 &&
+            silverfish::stock_door_fixture::press_stock_inventory_tab(pawn) != "stock_inventory_tab_invoked")
+            return "stock_scripted_fixture_menu_unavailable";
+        MerchantMenu menu;
+        if (!stock_drop_menu(seat, menu)) return "stock_scripted_fixture_card_waiting";
+        auto* card = stock_drop_card(menu, menu.backpack, items, *guid, type, units > 1 ? units : -1);
+        if (!card) return "stock_scripted_fixture_card_waiting";
+        return stock_drop_context(menu, card, STR("ActionUse")) ? "stock-scripted-travel-use-pressed"
+            : "stock_scripted_fixture_context_unavailable";
+    }
 }

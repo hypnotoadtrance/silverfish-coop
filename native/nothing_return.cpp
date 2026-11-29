@@ -1,11 +1,17 @@
 #include "nothing_return.hpp"
 
+#include "guest_join.hpp"
+#include "host_resume.hpp"
+#include "save_scope.hpp"
+#include "session_observation.hpp"
+
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -55,11 +61,13 @@ namespace
         Unreal::FWeakObjectPtr local_player;
         Unreal::FWeakObjectPtr controller;
         Unreal::FWeakObjectPtr driver;
+        Unreal::FWeakObjectPtr resident_server;
         Unreal::FWeakObjectPtr instance;
+        std::string resident_scope, resident_visit;
         Unreal::FWeakObjectPtr save;
         bool host{};
         bool accepting{};
-        bool pending{};
+        bool pending{}, resident_requested{};
         std::string_view status{"unbound"};
     };
 
@@ -185,7 +193,12 @@ namespace
             !field<Unreal::FObjectProperty>(driver, STR("ServerConnection"))) return false;
 
         auto* server = object(driver, STR("ServerConnection"));
-        if (!value.host) return live(server);
+        if (!value.host)
+            return live(server) && (value.resident_scope.empty() || (value.resident_server.Get() == server &&
+                silverfish::native_guest_join::ordinary_active() && value.save.Get() &&
+                object(pawn, STR("Save")) == value.save.Get() && object(instance, STR("SaveSlot_Ref")) == value.save.Get()));
+        if (!value.resident_scope.empty() && (!silverfish::native_host_resume::ordinary_active() ||
+            silverfish::native_save_scope::selected_id() != value.resident_scope)) return false;
         auto* save = value.save.Get();
         return !server && authority(pawn) && authority(controller) && authority(volume) && exact(save, save_class) &&
             is_false(pawn, STR("Dead")) && is_false(controller, STR("Loading")) &&
@@ -253,6 +266,26 @@ namespace
         return installed.load(std::memory_order_acquire) && scope.generation == generation.load(std::memory_order_acquire) && qualified(scope);
     }
 
+    bool co_op_nothing(Unreal::UWorld* world)
+    {
+        if (!is_nothing(world)) return false;
+        auto* driver = object(world, STR("NetDriver"));
+        if (scope.generation == generation.load(std::memory_order_acquire) && scope.world.Get() == world &&
+            (!driver || scope.driver.Get() == driver)) return true;
+        return live(driver) && object(driver, STR("World")) == world &&
+            (silverfish::native_host_resume::ordinary_active() || silverfish::native_guest_join::ordinary_active());
+    }
+
+    bool consume_return()
+    {
+        if (!Unreal::IsInGameThreadRaw() || !scope.pending) return false;
+        const auto now = Clock::now();
+        const bool accepted = bound() && scope.host && scope.accepting && now < scope.expires && now < scope.intent_expires;
+        scope.pending = false;
+        scope.status = accepted ? "host_overlap_taken" : "host_overlap_expired";
+        return accepted;
+    }
+
     void intercept(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, const void* args)
     {
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) || !context || !function ||
@@ -262,7 +295,7 @@ namespace
         const auto name = function->GetFName();
         if (name != overlap && name != load) return;
         auto* world = context->GetWorld();
-        if (!is_nothing(world)) return;
+        if (!co_op_nothing(world)) return;
 
         if (name == load)
         {
@@ -288,7 +321,7 @@ namespace
             if (!scope.pending) scope.status = "guest_overlap_denied";
             return;
         }
-        if (scope.pending) return;
+        if (scope.pending || scope.resident_requested) return;
         auto* overlapped = argument(function, STR("OverlappedComponent"), 0);
         auto* component = argument(function, STR("OtherComp"), sizeof(void*) * 2);
         auto* capsule = object(pawn, STR("CapsuleComponent"));
@@ -325,14 +358,7 @@ namespace
 
     int take_intent(const Lua& lua)
     {
-        bool accepted = false;
-        if (Unreal::IsInGameThreadRaw() && lua.get_stack_size() == 0 && scope.pending)
-        {
-            const auto now = Clock::now();
-            accepted = bound() && scope.host && scope.accepting && now < scope.expires && now < scope.intent_expires;
-            scope.pending = false;
-            scope.status = accepted ? "host_overlap_taken" : "host_overlap_expired";
-        }
+        const bool accepted = lua.get_stack_size() == 0 && consume_return();
         lua.set_bool(accepted);
         lua.set_integer(accepted ? static_cast<std::int64_t>(address(scope.pawn.Get())) : 0);
         lua.set_integer(accepted ? static_cast<std::int64_t>(address(scope.volume.Get())) : 0);
@@ -358,6 +384,45 @@ namespace
 
 namespace silverfish::native_nothing_return
 {
+    std::optional<Observation> observe_resident(const session_observation::Snapshot& snapshot,
+        std::string_view id, bool accepting)
+    {
+        if (!Unreal::IsInGameThreadRaw()) return {};
+        if (snapshot.map != "/Game/Classes/Maps/Dreams/Nothing_P" || !is_nothing(snapshot.world))
+        {
+            if (!scope.resident_scope.empty()) scope = {};
+            return {};
+        }
+        const bool installed_now = installed.load(std::memory_order_acquire);
+        const auto unavailable = Observation{installed_now, false, false, false, "nothing_guard_unavailable"};
+        if (!installed_now || id.empty() || snapshot.pawns.empty()) return unavailable;
+        const auto& member = snapshot.pawns.front();
+        const bool host = !snapshot.server_connection;
+        const auto guest = host ? std::nullopt : native_guest_join::ordinary_visit(snapshot);
+        auto* save = host ? member.save : guest ? guest->save : nullptr;
+        const auto visit = guest ? guest->visit : std::string_view{};
+        if (!member.actor || member.guest_slot || member.controller != snapshot.controller || !live(save) ||
+            object(member.actor, STR("Save")) != save ||
+            (host ? (!native_host_resume::ordinary_active() || native_save_scope::selected_id() != id)
+                  : (!guest || guest->scope != id))) return unavailable;
+        if (scope.resident_scope != id || scope.host != host || scope.world.Get() != snapshot.world ||
+            scope.pawn.Get() != member.actor || scope.controller.Get() != snapshot.controller ||
+            scope.driver.Get() != snapshot.driver || scope.resident_server.Get() != snapshot.server_connection ||
+            scope.save.Get() != save || scope.resident_visit != visit) scope = {};
+        auto* volume = scope.volume.Get();
+        if (!volume) volume = find<Unreal::UObject>(volume_path);
+        if (!configure(address(member.actor), address(volume), host, host && accepting) ||
+            scope.world.Get() != snapshot.world || scope.pawn.Get() != member.actor ||
+            scope.controller.Get() != snapshot.controller || scope.driver.Get() != snapshot.driver ||
+            scope.save.Get() != save) return unavailable;
+        scope.resident_scope = id;
+        scope.resident_visit = visit;
+        scope.resident_server = snapshot.server_connection;
+        if (!bound()) return unavailable;
+        if (consume_return()) scope.resident_requested = true;
+        return Observation{true, true, Clock::now() < scope.expires, scope.resident_requested, scope.status};
+    }
+
     void install_hooks()
     {
         if (!enabled() || hooks[0] != Hook::ERROR_ID) return;
