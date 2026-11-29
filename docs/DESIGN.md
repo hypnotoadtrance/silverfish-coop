@@ -82,6 +82,8 @@ UE4SS still supplies access to the shipped game's reflected objects and function
 
 ## Gameplay path audit
 
+The private native bounty board path uses the stock Interact and quest widgets. The host supplies offers from the selected board and settles shared acceptance and turn-in. The guest's menu waits for the host's offer catalog before displaying those rows. The host samples stock journal progress once per second, and the guest applies each changed view in memory for the current visit. Ordinary stock data rows share a path. Custom turn-in callbacks and runtime-only journal templates need additional support. [Board handling](../native/stock_board_contract.cpp) · [Menu](../native/stock_board_view.cpp) · [Journal](../native/stock_quest_journal.cpp)
+
 Use the normal player input and stock result as the starting points for evaluating a gameplay integration. These are the current edges where the actor's experience and party settlement meet.
 
 On the native development path, a guest's stock door press still waits for the host to settle the hinge before projection. A supported guest crate rolls immediately on the acting seat. Its shared pickups appear after host adoption and a pickup still waits for the host's claim receipt and exact inventory row. These waits are part of the interaction latency budget. [Native bridge](../native/local_bridge.cpp)
