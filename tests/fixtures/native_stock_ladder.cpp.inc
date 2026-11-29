@@ -133,7 +133,7 @@ namespace
         }
         if (request.action == 128 && role == Role::client && mounted)
         {
-            const auto* can_dismount = field<U::FBoolProperty>(target, STR("CanDismount"));
+            auto* can_dismount = field<U::FBoolProperty>(target, STR("CanDismount"));
             if (!can_dismount) return "stock_ladder_fixture_dismount_unavailable";
             if (!can_dismount->GetPropertyValueInContainer(target))
                 return "stock_ladder_fixture_waiting_for_snap";
