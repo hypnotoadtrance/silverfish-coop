@@ -540,9 +540,11 @@ async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character
     assert ball_row[4] == NINE_MM_BALL.item_path.encode("ascii")
     assert int(re.search(ammo + rb"([0-9]+)", ball_row[5])[1]) == ball_before + 54, ball_row
     assert int(re.search(ammo + rb"([0-9]+)", ap[5])[1]) == 48, ap
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     target = f"{identity['session']}@{identity['visit']}@{sequence}@{report}"
+    member, = (member for member in host.members.members if member.character_id == character)
     replay = await host.guest_personal_consumables.apply(
-        host, engine.bridge, host.guest["guest_id"], character, operation, target)
+        host, engine.bridge, member.guest_id, character, operation, target)
     assert replay == proof and await read(*scope) == received
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     runtime.write_json(shared / "b-stock-ammo-kit-proof.json", {
