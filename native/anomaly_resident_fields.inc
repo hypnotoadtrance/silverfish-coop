@@ -1,6 +1,6 @@
-    constexpr std::array<std::wstring_view, 11> resident_trap_classes{
+    constexpr std::array<std::wstring_view, 12> resident_trap_classes{
         replicated_classes[0], replicated_classes[1], vortex_class, gravity_class, roaming_teleport_class, spinning_class,
-        electrode_class, glass_web_class, pyrogeist_class, angler_class, observer_class,
+        electrode_class, glass_web_class, pyrogeist_class, angler_class, observer_class, shadow_class,
     };
     std::array<U::FName, resident_trap_classes.size()> resident_trap_names;
     U::FName resident_anomaly_tag;
@@ -30,7 +30,7 @@
     {
         return path == gravity_class || path == spinning_class || path == vortex_class || path == electrode_class ||
             path == starburst_class || path == burner_class || path == roaming_teleport_class ||
-            path == pyrogeist_class || path == angler_class || path == observer_class;
+            path == pyrogeist_class || path == angler_class || path == observer_class || path == shadow_class;
     }
 
     bool resident_trap_allowed(std::wstring_view path, U::UWorld* world)
@@ -41,6 +41,7 @@
 
     void remember_resident_angler(U::AActor* actor, U::UWorld* world, bool host);
     void remember_resident_observer(U::AActor* actor, U::UWorld* world, bool host);
+    void remember_resident_shadow(U::AActor* actor, U::UWorld* world);
 
     bool resident_field_child(U::AActor* actor)
     {
@@ -91,6 +92,7 @@
         suppress_resident_trap(actor, path);
         if (!before && path == observer_class) remember_resident_observer(actor, world, false);
         if (!before && path == angler_class) remember_resident_angler(actor, world, false);
+        if (!before && path == shadow_class) remember_resident_shadow(actor, world);
         if (before || (path != electrode_class && path != vortex_class)) return;
         scope_trap_view(resident_guest_traps, world);
         if (path == electrode_class && std::ranges::none_of(resident_guest_traps.actors,
@@ -214,7 +216,7 @@
         }
         // Recover actors whose BeginPlay preceded driver publication or seat admission.
         constexpr std::array recovery{gravity_class, vortex_class, spinning_class, electrode_class,
-            starburst_class, burner_class, roaming_teleport_class, pyrogeist_class, angler_class, observer_class};
+            starburst_class, burner_class, roaming_teleport_class, pyrogeist_class, angler_class, observer_class, shadow_class};
         if (resident_recover_trap < recovery.size())
         {
             const auto family_path = recovery[resident_recover_trap++];
@@ -226,7 +228,8 @@
                     if (actor && actor->GetClassPrivate() == family &&
                         (actor->HasAnyFlags(U::RF_WasLoaded) ||
                             (!host && resident_trap_replica(actor)) ||
-                            (host && family_path == observer_class && resident_field_child(actor)) ||
+                            (host && (family_path == observer_class || family_path == shadow_class) &&
+                                resident_field_child(actor)) ||
                             (host && family_path == electrode_class && reflected::flag(actor, STR("bReplicates")) == true &&
                                 resident_field_child(actor))))
                         resident_pending_traps.emplace_back(actor);

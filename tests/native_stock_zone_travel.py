@@ -2560,13 +2560,17 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
 
 async def scripted_stock_host(shared, fixture, engine, host, identity, character, checkpoint, bound):
     async def stock(action, argument, expected):
-        async with asyncio.timeout(12):
-            while True:
-                reply = await fixture.action(action, argument)
-                if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting"):
-                    assert reply == expected, (action, argument, reply)
-                    return
-                await asyncio.sleep(.08)
+        reply = b""
+        try:
+            async with asyncio.timeout(12):
+                while True:
+                    reply = await fixture.action(action, argument)
+                    if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting"):
+                        assert reply == expected, (action, argument, reply)
+                        return
+                    await asyncio.sleep(.08)
+        except TimeoutError as error:
+            raise TimeoutError(f"Stock travel action {action} in {host.last_game.get('map')} returned {reply!r}") from error
 
     events = []
     active_guid = None
