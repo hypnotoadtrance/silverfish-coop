@@ -167,7 +167,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         return {"recovered", "-", wipe_recovery_receipt(wipe)};
     }
 
-    WipeReply recover_resident_guest_wipe(const party_view::Target& target, std::string_view argument)
+    WipeReply recover_resident_guest_wipe(const party_view::Target& target, std::string_view owner,
+        std::string_view argument)
     {
         auto& wipe = *resident_wipe;
         if (!wipe.guest_receipt.empty())
@@ -177,7 +178,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto& f = *fields;
         const auto slots = unsigned_field(f[12]);
         const auto bit = [](std::string_view text) { return text == "1" || text == "0"; };
-        if (!bit(f[9]) || !bit(f[10]) || !bit(f[11]) || !slots || *slots > 10)
+        if (!bit(f[9]) || !bit(f[10]) || !bit(f[11]) || !slots || *slots > 10 || f[13] != owner)
             return wipe_error("native_wipe_recovery_arguments");
         std::array<double, 6> anchor{};
         std::array<double, 4> vitals{};
@@ -243,7 +244,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (verb == "recover")
         {
             if (target.seat == party_view::Seat::host && argument == "-") return recover_resident_host_wipe(target);
-            if (target.seat == party_view::Seat::guest) return recover_resident_guest_wipe(target, argument);
+            if (target.seat == party_view::Seat::guest) return recover_resident_guest_wipe(target, owner, argument);
             return wipe_error("native_wipe_recovery_owner_unavailable");
         }
         if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
@@ -342,7 +343,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             auto* world = silverfish::native_title_startup::command_world(engine);
             const auto target = world ? (host ? resident_party_host_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]) :
                 resident_party_guest_target(world, fields[2], fields[3], fields[4], fields[5], fields[6])) : std::nullopt;
-            if (target)
+            if (target && (host || native_scope_id(target->scope)))
             {
                 const std::string guest_owner = host ? std::string{} :
                     std::string{target->scope.substr(0, 8)} + '-' + std::string{target->scope.substr(8, 4)} + '-' +
