@@ -1,8 +1,14 @@
 // Included only in the private stock party recovery verification translation unit.
 #include "guest_melee.hpp"
 #include "host_guest_save.hpp"
+#include "host_resume.hpp"
+#include "loot_escrow.hpp"
 #include "resident_party_view.hpp"
+#include "stock_rest.hpp"
 #include "weather_reflection.hpp"
+
+#include <set>
+#include <span>
 
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
@@ -149,6 +155,275 @@ namespace
         return true;
     }
 
+    constexpr auto stock_party_wipe_screen = STR("/Game/Classes/GUI/GameOver_RespawnPenalties_Widget.GameOver_RespawnPenalties_Widget_C");
+    constexpr auto stock_party_wipe_continue = STR("BndEvt__GameOver_RespawnPenalties_Widget_Button_Continue_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature");
+    constexpr auto stock_party_bandage = STR("/Game/Classes/Items/Item_Bandage.Item_Bandage_C");
+    constexpr auto stock_party_bandage_asset = STR("/Game/Classes/Items/Item_Bandage.Item_Bandage");
+    namespace wipe_test = silverfish::native_stock_rest;
+
+    struct StockPartyWipeRules
+    {
+        U::FStructProperty* rules{};
+        U::FBoolProperty *extraction{}, *bone_pile{}, *slot_loss{};
+        U::FIntProperty* slots{};
+
+        bool bind(U::UObject* save)
+        {
+            auto* type = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/GameMode_Rules_Struct.GameMode_Rules_Struct"));
+            rules = field<U::FStructProperty>(save, STR("GameRules"));
+            extraction = field<U::FBoolProperty>(type, STR("ExtractionMode_45_FC0B60E8470417127E7367B262395F41"));
+            bone_pile = field<U::FBoolProperty>(type, STR("Drop_BonePile_43_877E5A2C4F77E5E91CB0ED82EBC3738D"));
+            slot_loss = field<U::FBoolProperty>(type, STR("LoseSlot_PerDeath_41_60DB8A134132D666D7FD9E9714F51A77"));
+            slots = field<U::FIntProperty>(type, STR("Items_KeptOnDeath_14_9602AB054254974168B43BB0C2924307"));
+            return rules && type && rules->GetStruct().Get() == type && extraction && bone_pile && slot_loss && slots;
+        }
+
+        void write(U::UObject* save, const wipe_test::RecoveryRules& value) const
+        {
+            auto* data = rules->ContainerPtrToValuePtr<void>(save);
+            extraction->SetPropertyValueInContainer(data, value.extraction);
+            bone_pile->SetPropertyValueInContainer(data, value.drop_bone_pile);
+            slot_loss->SetPropertyValueInContainer(data, value.lose_slot_per_death);
+            slots->SetPropertyValueInContainer(data, value.keep_slots);
+        }
+    };
+
+    struct StockPartyWipeWitness
+    {
+        U::FWeakObjectPtr world, save;
+        std::optional<wipe_test::RecoveryRules> original;
+    };
+    StockPartyWipeWitness stock_party_wipe_witness;
+
+    bool stock_party_wipe_seed(U::AActor* pawn, U::UObject* save, std::span<const std::string_view, 2> expected)
+    {
+        MerchantItems items;
+        auto* backpack = items.array(save, STR("PlayerBackpack"));
+        auto* storage = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
+        auto* type = load_fixture_item_class(stock_party_bandage, stock_party_bandage_asset);
+        auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
+        if (!items.valid() || !storage || !defaults || defaults->GetClassPrivate() != type ||
+            !defaults->HasAnyFlags(U::RF_ClassDefaultObject)) return false;
+        const std::array ids{stock_merchant_identity(expected[0]), stock_merchant_identity(expected[1])};
+        if (!ids[0] || !ids[1] || ids[0] == ids[1]) return false;
+        U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        const int initial = rows.Num();
+        if (initial < 0 || initial + 2 > 96) return false;
+        for (int index = 0; index < initial; ++index)
+            if (items.identity(rows.GetRawPtr(index)) == *ids[0] || items.identity(rows.GetRawPtr(index)) == *ids[1])
+                return false;
+
+        const auto destroy = [storage](void* entry) { storage->DestroyAndFreeValue(entry); };
+        std::unique_ptr<void, decltype(destroy)> item(storage->AllocateAndInitializeValue(), destroy);
+        if (!item || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, item.get()) || items.type(item.get()) != type ||
+            !live(save) || object_field(pawn, STR("Save")) != save || rows.Num() != initial) return false;
+        for (const auto& guid : ids)
+        {
+            std::memcpy(items.guid->ContainerPtrToValuePtr<void>(item.get()), guid->data(), sizeof(MerchantGuid));
+            auto* destination = rows.GetRawPtr(rows.AddValue());
+            storage->CopyCompleteValue(destination, item.get());
+            if (items.identity(destination) != *guid || !storage->Identical(destination, item.get()))
+            {
+                rows.RemoveValues(initial, rows.Num() - initial);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::string stock_party_wipe_setup(const Seat& seat, U::UWorld* world, U::AActor* pawn, U::UObject* save,
+                                       std::string_view argument, bool host)
+    {
+        if (!host)
+        {
+            const auto split = argument.find('|');
+            if (split == argument.npos) return "stock_party_wipe_guest_seed_arguments";
+            const std::array ids{argument.substr(0, split), argument.substr(split + 1)};
+            return stock_party_wipe_seed(pawn, save, ids) ? "stock-party-wipe-guest-seeded" : "stock_party_wipe_guest_seed_unverified";
+        }
+
+        namespace host_resume = silverfish::native_host_resume;
+        const auto observation = host_resume::observe_ordinary(world, std::nullopt);
+        const auto anchor = observation ? wipe_test::inspect_recovery(*observation) : std::nullopt;
+        StockPartyWipeRules schema;
+        if (!anchor || !schema.bind(save) || anchor->placement != "arrow" || anchor->bed.empty())
+            return "stock_party_wipe_last_observatory_rest_unavailable";
+        auto& witness = stock_party_wipe_witness;
+        if (argument == "restore")
+        {
+            if (witness.world.Get() != world || witness.save.Get() != save || !witness.original)
+                return "stock_party_wipe_restore_owner_unavailable";
+            schema.write(save, *witness.original);
+            const auto restored = wipe_test::inspect_recovery(*observation);
+            if (!restored || restored->rules != *witness.original) return "stock_party_wipe_rule_restore_unverified";
+            witness = {};
+            return "stock-party-wipe-rules-restored";
+        }
+
+        std::array<std::string_view, 6> fields;
+        for (auto& field : fields)
+        {
+            const auto split = argument.find('|');
+            if ((split == argument.npos) != (&field == &fields.back())) return "stock_party_wipe_host_seed_arguments";
+            field = argument.substr(0, split);
+            if (split != argument.npos) argument.remove_prefix(split + 1);
+        }
+        const bool extraction = fields[0] == "extract";
+        if (!extraction && fields[0] != "preserve") return "stock_party_wipe_host_mode_unavailable";
+        auto* remote = stock_merchant_remote(seat, fields[1]);
+        auto* detached = object_field(remote, STR("Save"));
+        if (!remote || !live(detached) || detached == save || party_fixture::downed(world, pawn) ||
+            party_fixture::downed(world, remote)) return "stock_party_wipe_seed_owners_unavailable";
+        if (witness.original && (witness.world.Get() != world || witness.save.Get() != save))
+            return "stock_party_wipe_seed_owners_changed";
+        if (!stock_party_wipe_seed(pawn, save, std::span{fields}.subspan<2, 2>()) ||
+            !stock_party_wipe_seed(remote, detached, std::span{fields}.subspan<4, 2>()))
+            return "stock_party_wipe_host_seed_unverified";
+        if (!witness.original) witness = {world, save, anchor->rules};
+        const wipe_test::RecoveryRules rules{extraction, false, false, extraction ? 1 : 0};
+        schema.write(save, rules);
+        const auto staged = wipe_test::inspect_recovery(*observation);
+        if (!staged || staged->rules != rules || staged->bed != anchor->bed || staged->actor != anchor->actor)
+            return "stock_party_wipe_rule_stage_unverified";
+        return std::format("stock-party-wipe-staged\t{}\t{}\t{}\t{}\t{}\t{}", fields[0], staged->actor, staged->bed,
+            staged->position[0], staged->position[1], staged->position[2]);
+    }
+
+    std::optional<std::string> stock_party_wipe_selected(U::UObject* screen, const MerchantItems& items)
+    {
+        auto* list = items.array(screen, STR("ItemsToKeep"));
+        if (!list) return {};
+        U::FScriptArrayHelper rows(list, list->ContainerPtrToValuePtr<void>(screen));
+        if (rows.Num() < 0 || rows.Num() > 1) return {};
+        if (rows.Num() == 0) return "-";
+        const auto* row = rows.GetRawPtr(0);
+        const auto id = items.identity(row);
+        if (id == MerchantGuid{} && !items.type(row)) return "-";
+        if (id == MerchantGuid{} || items.type(row) != find<U::UClass>(stock_party_bandage)) return {};
+        return stock_merchant_identity(id);
+    }
+
+    std::string stock_party_wipe_menu(const Seat& seat, unsigned action, std::string_view argument)
+    {
+        auto* controller = seat.controller.Get();
+        ObjectArray stack(controller, STR("MenuStack"));
+        if (stack.size() == 0) return "stock_party_wipe_waiting_screen";
+        auto* screen = stack.size() == 1 ? stack.at(0) : nullptr;
+        if (!exact(screen, stock_party_wipe_screen) || screen->GetWorld() != seat.world.Get()) return "stock_party_wipe_screen_conflict";
+        party_calls::Call owner{screen, STR("/Script/UMG.UserWidget:GetOwningPlayer"), 1, sizeof(void*)};
+        if (!owner.object(STR("ReturnValue"), 0, STR("/Script/Engine.PlayerController"), true) ||
+            party_calls::read_bool(screen, STR("/Script/UMG.UserWidget:IsInViewport")) != true)
+            return "stock_party_wipe_screen_unverified";
+        owner.invoke(screen);
+        if (owner.output(0) != controller) return "stock_party_wipe_screen_owner_changed";
+        auto* button = object_field(screen, STR("Button_Continue"));
+        auto* panel = object_field(screen, STR("InventoryPanel"));
+        auto* manager = object_field(screen, STR("ItemManager"));
+        if (!exact(button, stock_merchant_button) || !exact(panel, stock_merchant_backpack) ||
+            !exact(manager, stock_merchant_manager) || object_field(manager, STR("ParentScreen")) != screen ||
+            object_field(panel, STR("ItemManager")) != manager) return "stock_party_wipe_screen_widgets_unverified";
+        constexpr auto enabled_path = STR("/Script/UMG.Widget:GetIsEnabled");
+        const auto button_enabled = party_calls::read_bool(button, enabled_path);
+        const auto panel_enabled = party_calls::read_bool(panel, enabled_path);
+        const auto manager_enabled = party_calls::read_bool(manager, enabled_path);
+        MerchantItems items;
+        const auto chosen = items.valid() ? stock_party_wipe_selected(screen, items) : std::nullopt;
+        if (!button_enabled || !panel_enabled || !manager_enabled || !chosen) return "stock_party_wipe_screen_state_unverified";
+        if (action == 106)
+            return std::format("stock-party-wipe-screen\t{}\t{}\t{}\t{}\t{}", RC::to_utf8_string(screen->GetFullName()),
+                *chosen, *button_enabled ? 1 : 0, *panel_enabled ? 1 : 0, *manager_enabled ? 1 : 0);
+        if (!*button_enabled || !*panel_enabled || !*manager_enabled) return "stock_party_wipe_screen_disabled";
+        if (argument == "continue")
+        {
+            auto* submit = stock_merchant_method(screen, stock_party_wipe_continue, 0, 0);
+            if (!submit) return "stock_party_wipe_continue_unverified";
+            screen->ProcessEvent(submit, nullptr);
+            return "stock-party-wipe-continue\t" + *chosen;
+        }
+
+        const auto wanted = stock_merchant_identity(argument);
+        auto* hover = field<U::FObjectProperty>(manager, STR("HoveredCard"));
+        auto* move = stock_merchant_method(manager, STR("QuickMove"), 0, 0);
+        ObjectArray cards(panel, STR("Cards"));
+        if (!wanted || !hover || hover->GetPropertyClass().Get() != find<U::UClass>(stock_merchant_card) ||
+            !move || cards.size() < 1 || cards.size() > 96 || *chosen != "-" ||
+            object_field(manager, STR("HoveredCard"))) return "stock_party_wipe_keep_unavailable";
+        for (int index = 0; index < cards.size(); ++index)
+        {
+            auto* card = cards.at(index);
+            auto* row = field<U::FStructProperty>(card, STR("Item"));
+            if (!exact(card, stock_merchant_card) || !row || row->GetStruct().Get() != items.row ||
+                object_field(card, STR("InventoryWidget")) != panel || object_field(card, STR("ItemManager")) != manager) continue;
+            const auto* item = row->ContainerPtrToValuePtr<void>(card);
+            if (items.identity(item) != *wanted || items.type(item) != find<U::UClass>(stock_party_bandage)) continue;
+            const U::FWeakObjectPtr visible{screen}, manager_identity{manager};
+            auto* hovered = hover->ContainerPtrToValuePtr<void>(manager);
+            hover->SetObjectPropertyValue(hovered, card);
+            manager->ProcessEvent(move, nullptr);
+            if (visible.Get() != screen || manager_identity.Get() != manager) return "stock_party_wipe_keep_scope_changed";
+            const auto first = stock_party_wipe_selected(screen, items);
+            if (first && *first != argument) manager->ProcessEvent(move, nullptr);
+            if (manager_identity.Get() == manager) hover->SetObjectPropertyValue(hovered, nullptr);
+            const auto selected = visible.Get() == screen ? stock_party_wipe_selected(screen, items) : std::nullopt;
+            return selected && *selected == argument ? "stock-party-wipe-selected\t" + *selected : "stock_party_wipe_keep_unverified";
+        }
+        return "stock_party_wipe_keep_card_unavailable";
+    }
+
+    std::string stock_party_wipe_state(U::AActor* pawn, U::UObject* save)
+    {
+        MerchantItems items;
+        auto* hp = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
+        auto* regen = field<U::FDoubleProperty>(save, STR("PlayerRegen"));
+        auto* maxhp = field<U::FDoubleProperty>(pawn, STR("MaxHealth"));
+        auto* jump = field<U::FIntProperty>(pawn, STR("JumpMaxCount"));
+        auto* slot_index = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        if (!items.valid() || !hp || !regen || !maxhp || !jump || !slot_index || !live(handle) ||
+            !field<U::FObjectProperty>(handle, STR("GrabbedComponent")) || !field<U::FObjectProperty>(pawn, STR("HeldObject")) ||
+            !field<U::FObjectProperty>(pawn, STR("EquipedItem")) || !field<U::FBoolProperty>(pawn, STR("Dead")) ||
+            !field<U::FBoolProperty>(pawn, STR("bIsCrouched")) || !field<U::FBoolProperty>(pawn, STR("IsWeaponBlocked")) ||
+            !field<U::FBoolProperty>(pawn, STR("Aiming"))) return "stock_party_wipe_state_unverified";
+        std::string inventory, selected{"-"};
+        std::set<MerchantGuid> seen;
+        const auto append = [&](const void* row, char source, int index) {
+            const auto id = items.identity(row);
+            auto* type = items.type(row);
+            if (!type || id == MerchantGuid{}) return !type && id == MerchantGuid{};
+            if (!seen.insert(id).second || seen.size() > 96) return false;
+            const auto guid = stock_merchant_identity(id);
+            inventory.append(inventory.empty() ? "" : ",").push_back(source);
+            inventory.append(std::to_string(index)).append(":").append(guid);
+            if (source == 'E' && index == slot_index->GetPropertyValueInContainer(save)) selected = guid;
+            return true;
+        };
+        for (const auto& [name, tag] : {std::pair{STR("PlayerBackpack"), 'B'}, std::pair{STR("PlayerEquipment"), 'E'}})
+        {
+            auto* property = items.array(save, name);
+            if (!property) return "stock_party_wipe_state_unverified";
+            U::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(save));
+            if (rows.Num() < 0 || rows.Num() > 96) return "stock_party_wipe_state_unverified";
+            for (int index = 0; index < rows.Num(); ++index)
+                if (!append(rows.GetRawPtr(index), tag, index)) return "stock_party_wipe_state_duplicate_item";
+        }
+        for (const auto& [name, tag] : {std::pair{STR("PlayerArmor"), 'A'}, std::pair{STR("PlayerHelmet"), 'H'}})
+        {
+            auto* property = field<U::FStructProperty>(save, name);
+            if (!property || property->GetStruct().Get() != items.row || !append(property->ContainerPtrToValuePtr<void>(save), tag, 0))
+                return "stock_party_wipe_state_unverified";
+        }
+        auto* equipped = object_field(pawn, STR("EquipedItem"));
+        const auto pos = pawn->K2_GetActorLocation();
+        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            RC::to_utf8_string(pawn->GetFullName()), hp->GetPropertyValueInContainer(save), regen->GetPropertyValueInContainer(save),
+            maxhp->GetPropertyValueInContainer(pawn), pos.X(), pos.Y(), pos.Z(), bool_field(pawn, STR("Dead"), false) ? 0 : 1,
+            bool_field(pawn, STR("bIsCrouched"), true) ? 1 : 0, bool_field(pawn, STR("IsWeaponBlocked"), true) ? 1 : 0,
+            jump->GetPropertyValueInContainer(pawn), bool_field(pawn, STR("Aiming"), true) ? 1 : 0,
+            live(object_field(pawn, STR("HeldObject"))) ? 1 : 0, live(object_field(handle, STR("GrabbedComponent"))) ? 1 : 0,
+            live(equipped) ? RC::to_utf8_string(equipped->GetClassPrivate()->GetPathName()) : "-", selected,
+            inventory.empty() ? "-" : inventory);
+    }
+
     std::string stock_party_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -160,6 +435,14 @@ namespace
             !exact(local, stock_party_pawn) || !stock_actor(local, world, host ? 3 : 2) ||
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";
+
+        if (request.action >= 104)
+        {
+            if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
+            if (request.action == 104) return stock_party_wipe_setup(seat, world, local, canonical, request.pawn, host);
+            if (request.action == 106 || request.action == 107)
+                return stock_party_wipe_menu(seat, request.action, request.pawn);
+        }
 
         auto* pawn = local;
         auto* save = canonical;
@@ -187,6 +470,15 @@ namespace
         const auto before = health->GetPropertyValueInContainer(save);
         if (!std::isfinite(before)) return "stock_party_fixture_health_invalid";
         const auto name = RC::to_utf8_string(pawn->GetFullName());
+        if (request.action == 108) return stock_party_wipe_state(pawn, save);
+        if (request.action == 105)
+        {
+            if (!host || pawn != local || before <= 0 || before > 5000 || party_fixture::downed(world, local) ||
+                !bool_field(local, STR("Dead"), false) || ObjectArray(controller, STR("MenuStack")).size() != 0 ||
+                !stock_party_damage(local, local, before + 1.) || object_field(local, STR("Save")) != canonical ||
+                !bool_field(local, STR("Dead"), false)) return "stock_party_wipe_host_fatal_unverified";
+            return "stock-party-wipe-host-fatal\t" + name;
+        }
         if (request.action == 102)
         {
             auto* crouch = field<U::FBoolProperty>(pawn, STR("bIsCrouched"));

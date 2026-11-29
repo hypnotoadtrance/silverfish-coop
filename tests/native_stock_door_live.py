@@ -34,7 +34,7 @@ def same_visit(row, identity):
         identity["session"], identity["visit"], CROSSROADS)
 
 
-async def run_optional(shared, identity, side, run, *, name="door", area=CROSSROADS):
+async def run_optional(shared, identity, side, run, *, name="door", area=CROSSROADS, timeout=57):
     """Record an independent result, then let both seats resume the zone proof."""
     other = {"a": "b", "b": "a"}[side]
     path = shared / f"{side}-stock-{name}-outcome.json"
@@ -45,9 +45,9 @@ async def run_optional(shared, identity, side, run, *, name="door", area=CROSSRO
             identity["session"], identity["visit"], area)
 
     own = asyncio.create_task(run)
-    peer = asyncio.create_task(message(peer_path, lambda row: matches(row) and not row["verified"], timeout=65))
+    peer = asyncio.create_task(message(peer_path, lambda row: matches(row) and not row["verified"], timeout=timeout + 8))
     try:
-        async with asyncio.timeout(57):
+        async with asyncio.timeout(timeout):
             done, _ = await asyncio.wait((own, peer), return_when=asyncio.FIRST_COMPLETED)
             if own in done:
                 own.result()

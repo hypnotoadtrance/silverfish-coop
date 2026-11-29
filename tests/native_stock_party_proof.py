@@ -1,11 +1,16 @@
-"""Exercise a lethal stock hit and a teammate's stock Interact in the private pair."""
+"""Exercise stock lethal hits, teammate Interact, and the stock wipe chooser in the private pair."""
 
 import asyncio
 import math
+import uuid
 
-from tools.silverfish import runtime
+from tools.silverfish import native_resident_wipe, native_rest, runtime
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+
+
+WIPE_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF"
+WIPE_CASES = ("preserve", "extract")
 
 
 def _matches(expected, row):
@@ -112,3 +117,200 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     _write(shared, "b-stock-party-proof", identity, verified=True, host_mirror=pawn, downed=downed,
            standing=standing, host_health_unchanged=True, campaign_unchanged=True)
+
+
+async def _wipe_action(fixture, action, argument, tag, size):
+    raw = await _action(fixture, action, argument)
+    assert len(raw) == size and raw[0] == tag, (action, raw)
+    return raw[1:]
+
+
+async def _wipe_screen(fixture, *, selected="-", enabled=True):
+    raw = None
+    try:
+        async with asyncio.timeout(12):
+            while True:
+                raw = await _action(fixture, 106, "local")
+                if raw == ["stock_party_wipe_waiting_screen"]:
+                    await asyncio.sleep(.1)
+                    continue
+                assert len(raw) == 6 and raw[0] == "stock-party-wipe-screen", raw
+                _, widget, choice, *controls = raw
+                assert widget.startswith("GameOver_RespawnPenalties_Widget_C "), raw
+                if choice == selected and controls == [str(int(enabled))] * 3:
+                    return {"widget": widget, "selected": choice, "enabled": enabled}
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"The stock chooser did not settle to {selected=}, {enabled=}: {raw!r}") from error
+
+
+async def _wipe_state(fixture, pawn):
+    fields = await _wipe_action(fixture, 108, pawn, "stock-party-wipe-state", 18)
+    name, hp, regen, maximum, x, y, z, dead, crouched, blocked, jump, aim, held, grip, equipped, selected, items = fields
+    numbers = list(map(float, (hp, regen, maximum, x, y, z)))
+    assert all(map(math.isfinite, numbers)) and numbers[2] > 0, fields
+    bits = (dead, crouched, blocked, aim, held, grip)
+    assert all(bit in {"0", "1"} for bit in bits), fields
+    return {"name": name, "health": numbers[0], "regen": numbers[1], "maximum": numbers[2],
+            "position": numbers[3:], "dead": dead == "1", "crouched": crouched == "1", "blocked": blocked == "1",
+            "jump": int(jump), "aiming": aim == "1", "held_prop": held == "1", "grip": grip == "1",
+            "equipped": equipped, "selected": selected, "inventory": items.split(",") if items != "-" else []}
+
+
+def _wipe_guid_set(state):
+    return {row.split(":", 1)[1] for row in state["inventory"]}
+
+
+def _wipe_recovered(state, before, staging, keep):
+    assert state["name"] == before["name"] and not state["dead"] and state["maximum"] == before["maximum"], state
+    assert state["health"] == state["regen"] == state["maximum"], state
+    assert math.dist(state["position"], staging["position"]) <= 260, (state, staging)
+    assert state["jump"] == before["jump"] > 0 and state["blocked"] == before["blocked"], (state, before)
+    assert state["crouched"] == before["crouched"], (state, before)
+    assert not state["aiming"] and not state["held_prop"] and not state["grip"], state
+    if staging["mode"] == "preserve":
+        assert (state["inventory"], state["selected"], state["equipped"]) == (
+            before["inventory"], before["selected"], before["equipped"],
+        ), (state, before)
+    else:
+        assert state["inventory"] == [f"B0:{keep}"] and state["selected"] == state["equipped"] == "-", state
+
+
+async def prove_guest_wipe(shared, fixture, client, identity):
+    before_files = fingerprint(client.bridge.process.profile)
+    assert client.last_game.get(native_resident_wipe.CAPABILITY) is True, client.last_game.get("diagnostic")
+    cases = {}
+    for mode in WIPE_CASES:
+        names = f"stock-wipe-{mode}"
+        staging = await _read(shared, f"b-{names}-staged", identity)
+        own = staging["guest_items"]
+        assert staging["mode"] == mode and len(own) == 2 and own[0] != own[1], staging
+        await _wipe_action(fixture, 104, "|".join(own), "stock-party-wipe-guest-seeded", 1)
+        before = await _wipe_state(fixture, "local")
+        assert set(own) <= _wipe_guid_set(before), before
+        _write(shared, f"a-{names}-seeded", identity, before=before)
+
+        initial = await _wipe_screen(fixture)
+        selection = own[0] if mode == "extract" else "-"
+        if mode == "extract":
+            assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
+        sent = await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
+        assert sent == [selection], sent
+
+        def acknowledged():
+            frame = client.gameplay.get(native_resident_wipe.FRAME, {})
+            if ((frame.get("session"), frame.get("epoch"), frame.get("map")) ==
+                    (identity["session"], identity["visit"], identity["map"]) and frame.get("awaiting") == 1
+                    and frame.get("confirmed") == ([] if selection == "-" else [selection])):
+                return frame
+            return None
+
+        accepted = await wait_for(acknowledged, f"guest's {mode} stock Continue acknowledged", timeout=14)
+        waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
+        assert waiting["widget"] == initial["widget"], (waiting, initial)
+        _write(shared, f"a-{names}-waiting", identity, wipe=accepted["id"], waiting=waiting)
+        done = await _read(shared, f"b-{names}-recovered", identity, timeout=20)
+        assert done["wipe"] == accepted["id"], (done, accepted)
+        current = await _wipe_state(fixture, "local")
+        _wipe_recovered(current, before, staging, own[0])
+        assert (client.host_session, client.zone_epoch, client.last_game.get("map"), client.last_game.get("state"),
+                client.last_game.get("save_scope"), client.last_game.get("server_connection")) == (
+                    identity["session"], identity["visit"], identity["map"], "connected", identity["scope"], True,
+                ), client.last_game
+        assert fingerprint(client.bridge.process.profile) == before_files
+        _write(shared, f"a-{names}-proof", identity, verified=True, wipe=done["wipe"],
+               before=before, after=current, stock_continue=True, no_guest_save=True)
+        cases[mode] = {"wipe": done["wipe"], "selected": selection, "health": current["health"],
+                       "regen": current["regen"], "position": current["position"]}
+    _write(shared, "a-stock-wipe-proof", identity, verified=True, cases=cases, stock_continue=True,
+           no_guest_save=True)
+
+
+async def prove_host_wipe(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    assert identity["map"] == native_rest.OBSERVATORY and host.last_game.get(native_resident_wipe.CAPABILITY) is True
+    revision = checkpoint(engine)["revision"]
+    before_files = fingerprint(engine.profile, engine.session_directory)
+    scope = host.last_game["save_scope"]
+    driver = host.last_game["native_roster"]["driver"]
+
+    def same_world():
+        return (host.last_game.get("state"), host.last_game.get("map"), host.last_game.get("save_scope"),
+                host.last_game.get("native_roster", {}).get("driver"), host.zone_epoch) == (
+                    "hosting", identity["map"], scope, driver, identity["visit"],
+                ) and not host.transitioning
+
+    assert same_world()
+    cases = {}
+    for mode in WIPE_CASES:
+        names = f"stock-wipe-{mode}"
+        host_items = [uuid.uuid4().hex.upper() for _ in range(2)]
+        guest_items = [uuid.uuid4().hex.upper() for _ in range(2)]
+        args = "|".join((mode, pawn, *host_items, *guest_items))
+        staged = await _wipe_action(fixture, 104, args, "stock-party-wipe-staged", 7)
+        actual_mode, actor, bed, *position = staged
+        assert (actual_mode, actor, bed) == (mode, native_rest.ACTOR, native_rest.BED), staged
+        staging = {"mode": mode, "rest": actor, "bed": bed, "position": list(map(float, position)),
+                   "host_items": host_items, "guest_items": guest_items}
+        assert all(map(math.isfinite, staging["position"]))
+        host_before = await _wipe_state(fixture, "local")
+        guest_before = await _wipe_state(fixture, pawn)
+        assert set(host_items) <= _wipe_guid_set(host_before) and set(guest_items) <= _wipe_guid_set(guest_before)
+        assert not ({*host_items} & _wipe_guid_set(guest_before) or {*guest_items} & _wipe_guid_set(host_before))
+        _write(shared, f"b-{names}-staged", identity, **staging)
+        await _read(shared, f"a-{names}-seeded", identity)
+
+        hit = await _wipe_action(fixture, 101, pawn, "stock-party-fatal-fired", 5)
+        assert hit[0] == pawn and hit[-1] == "0", hit
+        await _await_posture(fixture, pawn, lambda row: _down(row, guest_before))
+        assert not host.party["players"]["host"]["downed"] and host.party["wipe"] is None
+        assert await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2) == [host_before["name"]]
+        initial = await _wipe_screen(fixture)
+
+        first = await _read(shared, f"a-{names}-waiting", identity, timeout=18)
+        draft = host.resident_wipe.draft
+        expected_limit = 1 if mode == "extract" else None
+        expected_choice = tuple(guest_items[:1]) if mode == "extract" else ()
+        assert draft and draft.identifier == first["wipe"] and draft.members.keys() == {"host", character}
+        assert draft.rules.keep_slots == expected_limit and not draft.rules.drop_bone_pile and not draft.rules.lose_slot_per_death
+        assert draft.choices.keys() == {character} and draft.choices[character][1] == expected_choice
+        assert not draft.can_commit and host.resident_wipe.recovery is None and not host.party["pending_spawns"] and same_world()
+        assert await _wipe_screen(fixture) == initial
+        waiting = await _wipe_state(fixture, "local")
+        assert _down(waiting, host_before) and waiting["inventory"] == host_before["inventory"]
+        assert checkpoint(engine)["revision"] == revision
+
+        selection = host_items[0] if mode == "extract" else "-"
+        if mode == "extract":
+            assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
+        assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
+
+        def recovered():
+            if host.party["wipe"] is not None or host.resident_wipe.draft is not None or not same_world():
+                return None
+            return next((row for row in worker_events(host.control) if row.get("event") == "native_resident_wipe_recovered"
+                         and row.get("wipe_id") == first["wipe"]), None)
+
+        receipt = await wait_for(recovered, f"same-map {mode} wipe placement and both Continue receipts", timeout=18)
+        assert receipt["map"] == identity["map"] and receipt["confirmed"] == 2, receipt
+        local = await _wipe_state(fixture, "local")
+        remote = await _wipe_state(fixture, pawn)
+        _wipe_recovered(local, host_before, staging, host_items[0])
+        _wipe_recovered(remote, guest_before, staging, guest_items[0])
+        assert math.dist(local["position"], remote["position"]) >= 90, (local, remote)
+        assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before_files
+        _write(shared, f"b-{names}-recovered", identity, wipe=first["wipe"], receipt=receipt)
+        guest = await _read(shared, f"a-{names}-proof", identity)
+        assert guest["verified"] and guest["wipe"] == first["wipe"]
+        assert math.dist(remote["position"], guest["after"]["position"]) <= 55, (remote, guest)
+        _write(shared, f"b-{names}-proof", identity, verified=True, wipe=first["wipe"],
+               guest_first=True, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
+               rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True)
+        cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["waiting"]["selected"],
+                       "rest": actor, "health": [local["health"], remote["health"]],
+                       "regen": [local["regen"], remote["regen"]], "guest_first": True}
+
+    await _wipe_action(fixture, 104, "restore", "stock-party-wipe-rules-restored", 1)
+    assert same_world() and checkpoint(engine)["revision"] == revision
+    assert fingerprint(engine.profile, engine.session_directory) == before_files
+    _write(shared, "b-stock-wipe-proof", identity, verified=True, cases=cases, stock_continue=True,
+           rules_restored=True, driver_unchanged=True, campaign_unchanged=True)
