@@ -77,38 +77,45 @@ namespace
             !call->GetParmsSize() && !call->GetReturnProperty() ? call : nullptr;
     }
 
-    std::optional<U::FVector> stock_identity_spawn_point(U::UWorld* world, U::UClass* type, U::AActor* host,
+    std::vector<U::FVector> stock_identity_spawn_points(U::UWorld* world, U::UClass* type, U::AActor* host,
                                                         U::AActor* guest)
     {
-        const auto host_position = host->K2_GetActorLocation();
-        const auto guest_position = guest->K2_GetActorLocation();
-        const auto near_players = [&](const U::FVector& point) {
-            const auto suitable = [&point](const U::FVector& player) {
-                const double distance = std::hypot(point.X() - player.X(), point.Y() - player.Y());
-                return distance >= 250. && distance <= 5000. && std::abs(point.Z() - player.Z()) <= 500.;
-            };
-            return suitable(host_position) && suitable(guest_position);
+        std::vector<U::FVector> positions;
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+        auto* fire = stock_cook_pot(world);
+        const auto target = fire ? stock_cook_target(fire) : std::nullopt;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* capsule_type = find<U::UClass>(STR("/Script/Engine.CapsuleComponent"));
+        auto* capsule = object_field(defaults, STR("CapsuleComponent"));
+        if (!cook_calls::valid(capsule) || capsule->GetClassPrivate() != capsule_type)
+            capsule = object_field(guest, STR("CapsuleComponent"));
+        cook_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
+        auto* result = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
+        CrateFixtureFloor floor;
+        if (!target || !capsule_type || !capsule || capsule->GetClassPrivate() != capsule_type || !result || !floor.qualified())
+            return positions;
+        height.invoke(capsule);
+        const auto half_height = result->GetPropertyValueInContainer(height.data.data());
+        if (!std::isfinite(half_height) || half_height < 20 || half_height > 150) return positions;
+
+        // Use the same authored outdoor campfire and local floor ray as Eat All.
+        // Keep the cook approach positions available for the subsequent barter test.
+        const auto& point = target->center;
+        constexpr std::array offsets{
+            std::array{0., -240.}, std::array{-240., 0.}, std::array{0., 240.}, std::array{240., 0.},
+            std::array{-205., -205.}, std::array{-205., 205.}, std::array{205., -205.}, std::array{205., 205.},
+            std::array{0., -145.}, std::array{-145., 0.}, std::array{0., 145.}, std::array{145., 0.},
         };
-
-        // Observatory can spawn the roaming NPC under a runtime name. Use a
-        // nearby exact-class instance only as a location reference.
-        std::vector<U::AActor*> actors;
-        U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
-        for (auto* existing : actors)
+        for (const auto& offset : offsets)
         {
-            if (!stock_actor(existing, world, 3) || existing->GetClassPrivate() != type ||
-                !bool_field(existing, STR("Alive"), true)) continue;
-            const auto origin = existing->K2_GetActorLocation();
-            const U::FVector point{origin.X() + 120, origin.Y() + 50, origin.Z() + 15};
-            if (near_players(point)) return point;
+            const auto x = point[0] + offset[0], y = point[1] + offset[1];
+            const auto ground = floor.ground(guest, host, fire, x, y, point[2] + 250., point[2] - 380.);
+            if (!ground) continue;
+            const auto z = *ground + half_height + 2.;
+            if (std::abs(z - point[2]) <= 190.) positions.emplace_back(x, y, z);
         }
-
-        if (const auto surface = stock_weather_fixture_impact(host, guest))
-        {
-            const U::FVector point{(*surface)[0], (*surface)[1], (*surface)[2] + 110.};
-            if (near_players(point)) return point;
-        }
-        return {};
+#endif
+        return positions;
     }
 
     std::string stock_identity_spawn(const Seat& seat, U::UWorld* world)
@@ -123,8 +130,8 @@ namespace
             return "stock_npc_identity_waiting_roster";
         auto* local = roster.roster->pawn;
         auto* peer = roster.roster->guests.front().pawn;
-        const auto position = stock_identity_spawn_point(world, type, local, peer);
-        if (!position) return "stock_npc_identity_spawn_floor_unavailable";
+        const auto positions = stock_identity_spawn_points(world, type, local, peer);
+        if (positions.empty()) return "stock_npc_identity_spawn_floor_unavailable";
         constexpr auto movement_type = STR("/Script/Engine.CharacterMovementComponent");
         constexpr auto controller_type = STR("/Script/Engine.Controller");
         auto* disable = stock_identity_no_args(STR("/Script/Engine.CharacterMovementComponent:DisableMovement"), movement_type);
@@ -134,8 +141,13 @@ namespace
 
         // ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButDontSpawnIfColliding.
         constexpr std::uint8_t safe_spawn = 3;
-        auto* actor = stock_weather_spawn(world, local, type, *position, safe_spawn, [](U::AActor*) { return true; });
-        if (!live(actor)) return "stock_npc_identity_spawn_failed";
+        U::AActor* actor{};
+        for (const auto& position : positions)
+        {
+            actor = stock_weather_spawn(world, local, type, position, safe_spawn, [](U::AActor*) { return true; });
+            if (actor) break;
+        }
+        if (!live(actor)) return "stock_npc_identity_spawn_collision_unavailable";
         if (!stock_identity_actor(actor, world, 3) || !bool_field(actor, STR("Alive"), true))
         {
             if (stock_actor(actor, world, 3)) actor->K2_DestroyActor();
