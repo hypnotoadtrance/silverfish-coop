@@ -46,6 +46,7 @@ STOCK_STORM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STORM_PROOF"
 STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
 STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
 STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
+STOCK_WORKBENCH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WORKBENCH_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
@@ -2697,6 +2698,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="dialogue-shop", area=OBSERVATORY, timeout=50)
         await run_optional(shared, identity, "a", prove_guest_merchant(shared, fixture, client, identity),
                            name="merchant", area=OBSERVATORY)
+        if os.environ.get(STOCK_WORKBENCH_FLAG) == "1":
+            from ._native_stock_workbench_proof_fixture import prove_guest_stock_workbench
+
+            await run_optional(shared, identity, "a", prove_guest_stock_workbench(shared, fixture, client, identity),
+                               name="workbench", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -3064,6 +3070,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_merchant(shared, fixture, host, guest, character, pawn,
                                                                    checkpoint, engine),
                            name="merchant", area=OBSERVATORY)
+        if os.environ.get(STOCK_WORKBENCH_FLAG) == "1":
+            from ._native_stock_workbench_proof_fixture import prove_host_stock_workbench
+
+            await run_optional(shared, guest, "b",
+                               prove_host_stock_workbench(shared, fixture, engine, guest, pawn, checkpoint),
+                               name="workbench", area=OBSERVATORY)
     if os.environ.get(STOCK_BOARD_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 

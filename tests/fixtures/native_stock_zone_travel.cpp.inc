@@ -1506,6 +1506,8 @@ namespace
     }
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
+    bool stock_workbench_fixture_enabled();
+    std::string stock_workbench_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     std::string stock_dialogue_shop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_lockpick_fixture_enabled();
     std::string stock_lockpick_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
@@ -1712,6 +1714,8 @@ namespace
                     result = stock_mushroom_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 125 && request->action <= 129 && stock_ladder_fixture_enabled())
                     result = stock_ladder_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 180 && request->action <= 183 && stock_workbench_fixture_enabled())
+                    result = stock_workbench_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 170 && request->action <= 173 && stock_stash_fixture_enabled())
                     result = stock_stash_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action == 174 && stock_personal_use_fixture_enabled())
@@ -1798,6 +1802,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= ((action >= 70 && action <= 72) || action == 74) && stock_board_turnin_fixture_enabled();
     action_enabled |= (action >= 54 && action <= 56) && stock_cooked_meal_fixture_enabled();
     action_enabled |= ((action >= 57 && action <= 65) || (action >= 120 && action <= 124)) && stock_merchant_fixture_enabled();
+    action_enabled |= (action >= 180 && action <= 183) && stock_workbench_fixture_enabled();
     action_enabled |= (action >= 75 && action <= 78) && stock_npc_identity_fixture_enabled();
     action_enabled |= (action >= 79 && action <= 83) && stock_npc_barter_fixture_enabled();
     action_enabled |= (action >= 84 && action <= 87) && stock_rest_fixture_enabled();
