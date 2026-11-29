@@ -67,6 +67,21 @@ class HostFootstepsTests(unittest.TestCase):
         self.assertTrue(allowed("sender"))
         self.transport.send_footstep.assert_called_once()
 
+    def test_native_host_uses_stock_player_ids_and_preserves_serial_in_local_playback(self):
+        binding = "2" * 32
+        self.host.last_game.update({"save_scope": binding, feet.PLAYER_ROWS: {"host pawn": 9, "guest pawn": 14}})
+        steps = feet.HostFootsteps(self.host, self.bridge, self.transport, resident=True)
+        steps.local(f"{AREA}\n12|dry|1|2|3\n"
+                    f"step|5|Sand|499|890|host pawn|{VISIT}\nstep|7|Wood|400|900|host pawn|{binding}\n")
+        steps.receive("sender", self.upload(serial=22))
+        steps.receive("sender", self.upload(serial=23, cue=b"CameraShutter"))
+        sent = [feet._decode(call.args[0], feet._DOWNLOAD) for call in self.transport.send_footstep.call_args_list]
+        self.assertEqual(sent, [((VISIT_BYTES, 9, 7, 400, 900), "Wood"),
+                                ((VISIT_BYTES, 14, 22, 800, 940), "Stone")])
+        steps.flush()
+        self.bridge.local_bridge.publish_footsteps.assert_called_once_with(
+            f"native-footsteps-v2\n{AREA}\n{binding}\nhost pawn\n14|22|Stone|800|940\n".encode("ascii"))
+
     def test_shutter_and_footstep_relay_in_same_tick_without_echo_or_replay(self):
         self.steps.receive("sender", self.upload())
         shutter = self.upload(serial=2, cue=b"CameraShutter")

@@ -1,0 +1,180 @@
+"""Relay stock avatar appearance by an admitted engine PlayerState identity."""
+
+from collections import Counter
+from functools import lru_cache
+import re
+
+from . import native_footsteps
+from .content_paths import named_actor
+from .local_bridge import spatial_cue_matches
+from .party import REQUEST_ID
+
+
+STATUS_TAG = "native-resident-avatar-look"
+LOCAL = "native_resident_avatar_local"
+FRAME = "native_resident_avatar_view"
+REPORT = "resident_avatar_look"
+ACK = "resident_avatar_look_ack"
+PROJECT = "native-resident-avatar-project"
+LIMIT = 16
+ROW_LIMIT = 2496
+BODY_LIMIT = LIMIT * (ROW_LIMIT + 1)
+_SIGNED = re.compile(r"-1|0|[1-9][0-9]{0,9}")
+_REVISION = re.compile(r"[1-9][0-9]{0,15}")
+_ASSET = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1")
+_CLASS = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1_C")
+_COLOR = re.compile(r"[0-8]\.[0-9]{5}(?:,[0-8]\.[0-9]{5}){3}")
+
+
+def _path(value, pattern):
+    return value == "-" or len(value) <= 256 and pattern.fullmatch(value) is not None
+
+
+@lru_cache(maxsize=64)
+def _decode_row(row):
+    parts = row.split("|")
+    if len(parts) != 17:
+        return None
+    player, revision, eyes, tail, held, *fields = parts
+    if (not _SIGNED.fullmatch(player) or not 0 <= int(player) <= 2147483647
+            or not _REVISION.fullmatch(revision) or not _SIGNED.fullmatch(eyes) or not -1 <= int(eyes) <= 20
+            or tail not in {"0", "1", "2"} or held not in {"0", "1", "2", "3", "4"}):
+        return None
+    colors, assets, gear = fields[:3], fields[3:9], fields[9:]
+    for color in colors:
+        if color == "-":
+            continue
+        if not _COLOR.fullmatch(color) or any(float(channel) > 8 for channel in color.split(",")):
+            return None
+    if not all(_path(path, _ASSET) for path in assets) or not all(_path(path, _CLASS) for path in gear):
+        return None
+    expected_tail = "1" if assets[3] != "-" else "2" if assets[4] != "-" else "0"
+    if tail != expected_tail or (held == "0") != (gear[2] == "-"):
+        return None
+    return int(player), int(revision)
+
+
+def decode_row(row):
+    return _decode_row(row) if isinstance(row, str) and 0 < len(row) <= ROW_LIMIT and row.isascii() else None
+
+
+def parse_local(fields, area):
+    if len(fields) != 7 or fields[0] != STATUS_TAG:
+        return None
+    _, session, visit, save, level, pawn, row = fields
+    if (level != area or not named_actor(area, pawn, "Player_FP_C")
+            or not all(REQUEST_ID.fullmatch(token) and token != "0" * 32 for token in (session, visit, save))
+            or not decode_row(row)):
+        return None
+    return {"scope": (session, visit, save, level, pawn), "row": row}
+
+
+def local_row(game, *, guest_scope=None):
+    local = game.get(LOCAL)
+    if not local:
+        return None
+    session, visit, save, level, pawn = local["scope"]
+    if (save, level, pawn) != (game.get("save_scope"), game.get("map"),
+                               game.get("pawns", {}).get("local", {}).get("name")):
+        return None
+    if guest_scope is not None and guest_scope != (session, visit, level, pawn):
+        return None
+    return local["row"]
+
+
+class HostLooks:
+    def __init__(self):
+        self.scope = None
+        self.guests = {}
+
+    def _current(self, host):
+        game = host.last_game
+        scope = game.get("map"), host.zone_epoch
+        if scope != self.scope:
+            self.scope = scope
+            self.guests.clear()
+        if host.transitioning or host.stopping or game.get("state") != "hosting":
+            return None, {}
+        return scope, host.native_recipients()
+
+    @staticmethod
+    def _owner(host, character, member):
+        if not member or not member["connected"]:
+            return None
+        pawn = member["pawn"]
+        player = host.last_game.get(native_footsteps.PLAYER_ROWS, {}).get(pawn)
+        lease = host.guest_lease_ids().get(character)
+        return (lease, pawn, player) if lease and type(player) is int else None
+
+    def receive(self, host, character, row):
+        scope, members = self._current(host)
+        identity = decode_row(row)
+        owner = self._owner(host, character, members.get(character))
+        if scope is None or not identity or not owner or identity[0] != owner[2]:
+            return
+        previous = self.guests.get(character)
+        if previous is None or previous[0] != owner or identity[1] > previous[1]:
+            self.guests[character] = owner, identity[1], row
+            return identity[1]
+        if row == previous[2]:
+            return identity[1]
+
+    def rows(self, host, *, host_look, exclude=None):
+        scope, members = self._current(host)
+        if scope is None:
+            return ()
+        rows = []
+        if host_look and (local := local_row(host.last_game)) is not None:
+            rows.append(local)
+        for character, (owner, _, row) in tuple(self.guests.items()):
+            if owner != self._owner(host, character, members.get(character)):
+                del self.guests[character]
+            elif character != exclude:
+                rows.append(row)
+        ids = Counter(decode_row(row)[0] for row in rows)
+        return tuple(sorted(row for row in rows if ids[decode_row(row)[0]] == 1))[:LIMIT]
+
+    def frame(self, host, exclude):
+        rows = self.rows(host, host_look=True, exclude=exclude)
+        return {"map": self.scope[0], "epoch": self.scope[1], "rows": list(rows)} if rows else None
+
+
+def guest_rows(frame, area, epoch):
+    if frame is None:
+        return ()
+    if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
+            or not isinstance((rows := frame.get("rows")), list) or len(rows) > LIMIT):
+        return None
+    identities = [decode_row(row) for row in rows]
+    if any(identity is None for identity in identities) or len({item[0] for item in identities}) != len(rows):
+        return None
+    return tuple(rows)
+
+
+class View:
+    def __init__(self):
+        self.applied = None
+
+    async def sync(self, bridge, game, session, epoch, rows):
+        if rows is None or not isinstance(session, str) or not REQUEST_ID.fullmatch(session):
+            return
+        area, save = game.get("map"), game.get("save_scope")
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        if (not isinstance(epoch, str) or not REQUEST_ID.fullmatch(epoch)
+                or not isinstance(save, str) or not REQUEST_ID.fullmatch(save)
+                or not named_actor(area, pawn, "Player_FP_C")):
+            return
+        scope = session, epoch, area, save, pawn
+        if self.applied is None or self.applied[0] != scope:
+            self.applied = scope, ()
+        if self.applied[1] == rows:
+            return
+        body = ("\n".join(rows) + "\n").encode("ascii") if rows else b"-\n"
+        identity = "@".join((session, save, pawn))
+        try:
+            reply = await bridge.command(PROJECT, area, epoch, identity, catalog_body=body,
+                                         timeout=.18, update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError):
+            return
+        if self.applied[0] == scope and spatial_cue_matches(game, reply) and reply.get("ack", {}).get("message") == "staged":
+            self.applied = scope, rows

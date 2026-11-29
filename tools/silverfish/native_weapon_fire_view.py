@@ -277,10 +277,12 @@ def _resident_capture(bridge):
         try:
             frame = mailbox.take_local_weapon_cues()
             if frame:
-                return _captured(frame.decode("ascii"), resident=True)
+                data = frame.decode("ascii")
+                area, cues = _captured(data, resident=True)
+                return area, cues, data
         except (OSError, UnicodeError):
             pass
-    return None, ()
+    return None, (), None
 
 
 def _resident_decode(packet, scope):
@@ -297,7 +299,7 @@ def _resident_packet(area, epoch, cue):
     return json.dumps([area, epoch, cue], separators=(",", ":")).encode("ascii")
 
 
-async def relay_resident_host(host, bridge, transport):
+async def relay_resident_host(host, bridge, transport, *, footsteps=None):
     pending = deque(maxlen=LIMIT)
     playback = Playback()
     scope, emitted, last_remote = None, 0, {}
@@ -317,7 +319,11 @@ async def relay_resident_host(host, bridge, transport):
             current_scope = [area, epoch]
             if current_scope != scope or host.transitioning:
                 scope, emitted, last_remote = current_scope, 0, {}
-            captured_area, captures = _resident_capture(bridge)
+            captured_area, captures, frame = _resident_capture(bridge)
+            if footsteps is not None:
+                if frame:
+                    footsteps.local(frame)
+                footsteps.flush()
             arrivals = tuple(pending)
             pending.clear()
             if host.transitioning or game.get("state") != "hosting" or not valid_id(epoch):
@@ -353,10 +359,14 @@ async def relay_resident_host(host, bridge, transport):
 
 
 async def relay_resident_guest(client):
+    from . import native_footsteps
+    footsteps = native_footsteps.GuestFootsteps(client, resident=True) if native_footsteps.enabled(client.bridge) else None
     async for _ in network_ticks():
         if client.stopping:
             return
-        area, cues = _resident_capture(client.bridge)
+        area, cues, frame = _resident_capture(client.bridge)
+        if footsteps is not None:
+            footsteps.tick(frame)
         visit = client.stock_interaction_scope()
         if visit and visit[2] == area:
             for cue in cues:

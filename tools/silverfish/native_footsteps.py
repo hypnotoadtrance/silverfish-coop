@@ -9,6 +9,9 @@ from .native_player_avatar import KEY as OUTFITS, valid_id as valid_player_id
 from .party import REQUEST_ID
 
 
+PLAYER_ROWS = "native_footstep_players"
+PLAYER_ROW = "native-footstep-player"
+_NATIVE_MAILBOX = "native-footsteps-v2"
 _CUES = frozenset({
     "Brush", "Carpet", "ChainLink", "Default", "Dirt", "Glass", "Goop", "Grass", "Metal",
     "MetalLadder", "Sand", "Stone", "Water_Deep", "Water_Shallow", "Wood", "Trash", "CameraShutter",
@@ -36,15 +39,18 @@ def _valid(serial, cue, volume, pitch):
     return 0 < serial < 2**32 and cue in _CUES and 0 < volume <= 4000 and 0 < pitch <= 1000
 
 
-def _local(data, area, pawn):
+def _local(data, area, pawn, binding=None):
     lines = data.splitlines()
     if not lines or lines[0] != area:
         return
+    tail = [pawn, binding] if binding is not None else [pawn]
     for row in lines[1:]:
-        fields = row.split("|", 5)
-        if len(fields) != 6 or fields[0] != "step" or fields[5] != pawn:
+        if not row.startswith("step|"):
             continue
-        _, serial, cue, volume, pitch, _ = fields
+        fields = row.split("|", 7)
+        if fields[5:] != tail:
+            continue
+        serial, cue, volume, pitch = fields[1:5]
         ints = (serial, volume, pitch)
         if not all(field and field.isascii() and field.isdecimal() and len(field) <= 10 for field in ints):
             continue
@@ -63,33 +69,49 @@ def _decode(packet, header):
     return header.unpack_from(packet), cue
 
 
-def _player_id(game, pawn):
+def _player_id(game, pawn, *, resident=False):
+    if resident:
+        player = game.get(PLAYER_ROWS, {}).get(pawn)
+        return player if type(player) is int and 0 <= player <= 2147483647 else None
     ids = [int(key) for key, row in game.get(OUTFITS, {}).items() if row.get("pawn") == pawn and valid_player_id(key)]
     return ids[0] if len(ids) == 1 else None
 
 
-def _project(mailbox, scope, steps):
+def _project(mailbox, scope, steps, *, resident=False, binding=None):
     if not steps:
         return
     _, area, pawn = scope
-    body = "".join(f"{player}|{cue}|{volume}|{pitch}\n" for player, cue, volume, pitch in steps)
-    mailbox.publish_footsteps(f"{area}\n{pawn}\n{body}".encode("ascii", "replace"))
+    if resident:
+        if not isinstance(binding, str) or not REQUEST_ID.fullmatch(binding):
+            return
+        body = "".join(f"{player}|{serial}|{cue}|{volume}|{pitch}\n"
+                       for player, serial, cue, volume, pitch in steps if cue != "CameraShutter")
+        if body:
+            mailbox.publish_footsteps(f"{_NATIVE_MAILBOX}\n{area}\n{binding}\n{pawn}\n{body}".encode("ascii", "replace"))
+    else:
+        body = "".join(f"{player}|{cue}|{volume}|{pitch}\n" for player, _, cue, volume, pitch in steps)
+        mailbox.publish_footsteps(f"{area}\n{pawn}\n{body}".encode("ascii", "replace"))
 
 
 class HostFootsteps:
-    def __init__(self, host, bridge, transport):
+    def __init__(self, host, bridge, transport, *, resident=False):
         self.host, self.mailbox, self.transport = host, bridge.local_bridge, transport
+        self.resident = resident
         self.scope = None
         self.recent = {}
         self.pending = deque(maxlen=_MAX_BATCH)
 
     def _current(self):
         game, now = self.host.last_game, time.monotonic()
-        same_visit = not self.host.transitioning or self.host.stock_photo_in_progress
+        same_visit = not self.host.transitioning or (not self.resident and self.host.stock_photo_in_progress)
         scope = _scope(self.host, game) if (game.get("state") == "hosting" and same_visit
                                             and not self.host.stopping and now - self.host.last_seen < 1.5) else None
-        if scope != self.scope:
-            self.scope = scope
+        binding = game.get("save_scope") if self.resident else None
+        if self.resident and (not isinstance(binding, str) or not REQUEST_ID.fullmatch(binding)):
+            scope = None
+        current = scope, binding
+        if current != self.scope:
+            self.scope = current
             self.recent.clear()
             self.pending.clear()
         return scope
@@ -112,9 +134,10 @@ class HostFootsteps:
         if scope is None:
             return
         visit, area, pawn = scope
-        player = _player_id(self.host.last_game, pawn)
+        player = _player_id(self.host.last_game, pawn, resident=self.resident)
         if player is not None:
-            for step in _local(data, area, pawn):
+            binding = self.host.last_game.get("save_scope") if self.resident else None
+            for step in _local(data, area, pawn, binding):
                 self._send(visit, player, step)
 
     def receive(self, guest, packet):
@@ -123,11 +146,11 @@ class HostFootsteps:
             return
         (visit, serial, volume, pitch), cue = received
         step = serial, cue, volume, pitch
-        if visit != scope[0] or not _valid(*step):
+        if visit != scope[0] or not _valid(*step) or self.resident and cue == "CameraShutter":
             return
         pawn = self._peer(guest)
-        player = _player_id(self.host.last_game, pawn) if pawn else None
-        if player is None or player == _player_id(self.host.last_game, scope[2]):
+        player = _player_id(self.host.last_game, pawn, resident=self.resident) if pawn else None
+        if player is None or player == _player_id(self.host.last_game, scope[2], resident=self.resident):
             return
         now = time.monotonic()
         shutter = cue == "CameraShutter"
@@ -141,7 +164,7 @@ class HostFootsteps:
             if serial <= previous[1] or now - previous[2] < _MIN_INTERVAL:
                 return
         self.recent[key] = pawn, serial, now
-        self.pending.append((now, player, cue, volume, pitch))
+        self.pending.append((now, player, serial, cue, volume, pitch))
         self._send(visit, player, step, excluded=guest)
 
     def flush(self):
@@ -149,53 +172,70 @@ class HostFootsteps:
         if scope is None or not self.pending:
             return
         now = time.monotonic()
-        _project(self.mailbox, scope, [entry[1:] for entry in self.pending if now - entry[0] <= _MAX_AGE])
+        _project(self.mailbox, scope, [entry[1:] for entry in self.pending if now - entry[0] <= _MAX_AGE],
+                 resident=self.resident, binding=self.host.last_game.get("save_scope"))
         self.pending.clear()
 
 
-async def follow(client):
-    mailbox, transport = client.bridge.local_bridge, client.transport
-    previous, latest = None, {}
-    while not client.stopping:
+class GuestFootsteps:
+    def __init__(self, client, *, resident=False):
+        self.client, self.resident = client, resident
+        self.previous, self.latest = None, {}
+
+    def tick(self, frame):
+        client = self.client
+        mailbox, transport = client.bridge.local_bridge, client.transport
         game = client.last_game
+        resident_scope = client.stock_interaction_scope() if self.resident else None
         scope = _scope(client, game) if (transport.game_access and game.get("state") == "connected"
-                                         and game.get("map") == client.expected_zone and not client.needs_travel) else None
-        frame, packets = mailbox.take_local_weapon_cues(), transport.take_footsteps()
-        if scope != previous:
-            previous = scope
-            latest.clear()
+                                         and game.get("map") == client.expected_zone and not client.needs_travel
+                                         and (not self.resident or resident_scope is not None)) else None
+        packets = transport.take_footsteps()
+        if scope != self.previous:
+            self.previous = scope
+            self.latest.clear()
             frame, packets = None, ()
         if scope is not None:
             visit, area, pawn = scope
+            binding = resident_scope[1] if resident_scope else None
             if frame:
-                try:
-                    local = frame.decode("ascii")
-                except UnicodeError:
-                    local = ""
-                for serial, cue, volume, pitch in _local(local, area, pawn):
+                for serial, cue, volume, pitch in _local(frame, area, pawn, binding):
                     if client.server_transitioning and cue != "CameraShutter":
                         continue
                     transport.send_footstep(_UPLOAD.pack(visit, serial, volume, pitch) + cue.encode("ascii"))
             steps, now = [], time.monotonic()
-            local_player = _player_id(game, pawn)
+            local_player = _player_id(game, pawn, resident=self.resident)
             for packet in packets:
                 decoded = _decode(packet, _DOWNLOAD)
                 if decoded is None:
                     continue
                 (epoch, player, serial, volume, pitch), cue = decoded
                 if (epoch != visit or player > 2147483647 or player == local_player
+                        or self.resident and cue == "CameraShutter"
                         or (client.server_transitioning and cue != "CameraShutter")
                         or not _valid(serial, cue, volume, pitch)):
                     continue
                 key = player, cue == "CameraShutter"
-                sequence, last = latest.get(key, (0, 0.))
+                sequence, last = self.latest.get(key, (0, 0.))
                 if serial <= sequence and now - last < 1.5:
                     continue
-                if key not in latest and len(latest) >= 2 * _MAX_BATCH:
-                    latest = {key: record for key, record in latest.items() if now - record[1] < 1.5}
-                    if len(latest) >= 2 * _MAX_BATCH:
+                if key not in self.latest and len(self.latest) >= 2 * _MAX_BATCH:
+                    self.latest = {key: record for key, record in self.latest.items() if now - record[1] < 1.5}
+                    if len(self.latest) >= 2 * _MAX_BATCH:
                         continue
-                latest[key] = serial, now
-                steps.append((player, cue, volume, pitch))
-            _project(mailbox, scope, steps)
+                self.latest[key] = serial, now
+                steps.append((player, serial, cue, volume, pitch))
+            _project(mailbox, scope, steps[-_MAX_BATCH:], resident=self.resident,
+                     binding=binding)
+
+
+async def follow(client):
+    playback = GuestFootsteps(client)
+    while not client.stopping:
+        raw = client.bridge.local_bridge.take_local_weapon_cues()
+        try:
+            frame = raw.decode("ascii") if raw else None
+        except UnicodeError:
+            frame = None
+        playback.tick(frame)
         await asyncio.sleep(_INTERVAL)

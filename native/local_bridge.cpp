@@ -9,6 +9,10 @@
 #include "guest_consumable.hpp"
 #include "guest_health.hpp"
 #include "guest_hurt.hpp"
+#include "player_callouts.hpp"
+#include "resident_avatar_appearance.hpp"
+#include "resident_avatar_equipment.hpp"
+#include "resident_avatar_view.hpp"
 #include "guest_drop_projection.hpp"
 #include "authored_pickup.hpp"
 #include "guest_item.hpp"
@@ -47,6 +51,7 @@
 #include "broker_input.hpp"
 #include "stock_board_view.hpp"
 #include "stock_door.hpp"
+#include "stock_footsteps.hpp"
 #include "stock_power.hpp"
 #include "datasilo_lift.hpp"
 #include "stock_quest_journal.hpp"
@@ -223,7 +228,7 @@ namespace
         resident_bag_frame, resident_bag_claim, resident_bag_read, resident_bag_apply, resident_bag_receipt,
         resident_matrix_stock, resident_host_matrix_travel,
         campaign_map_package,
-        resident_world_view, resident_lightning, resident_siren, resident_storm, resident_weapon_cues,
+        resident_world_view, resident_lightning, resident_siren, resident_storm, resident_weapon_cues, resident_voice, resident_avatar,
         resident_board_catalog, resident_board_contract, resident_broker_station, resident_broker_offer, resident_board_view, resident_quest_capture,
         resident_quest_project, resident_quest_photo, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
@@ -555,6 +560,8 @@ namespace
         if (owner != ResidentOwner::none && resident_status_enabled && !coop_lua_registered)
         {
             if (action == "native-resident-weapon-cues-play") return NativeCommand::resident_weapon_cues;
+            if (action == "native-resident-voice-play") return NativeCommand::resident_voice;
+            if (action == "native-resident-avatar-project") return NativeCommand::resident_avatar;
             if (action == board_open_action || action == board_result_action)
                 return NativeCommand::resident_board_view;
             if (owner == ResidentOwner::guest)
@@ -2033,6 +2040,9 @@ namespace
         }
     }
 
+#include "resident_footsteps_bridge.cpp.inc"
+#include "resident_avatar_wire.cpp.inc"
+
     bool resident_title_unowned(const std::optional<silverfish::native_title_entry::Input>& title)
     {
         return title && !silverfish::native_save_scope::active() &&
@@ -2302,6 +2312,7 @@ namespace
 
     void clear_resident_stock_interactions()
     {
+        clear_resident_footsteps();
         resident_doors = {};
         resident_power.clear();
         power::clear_scope();
@@ -2933,8 +2944,13 @@ namespace
                 if (stock_visit)
                 {
                     journal::observe_guest_photo(connection);
+                    silverfish::native_player_callouts::observe_guest(connection, visit->save, visit->visit);
+                    silverfish::native_player_callouts::append_status(frame);
+                    append_resident_avatar(frame, appearance::capture_guest(connection, *visit), observation::Seat::guest);
+                    advance_resident_avatar(connection, visit->scope, visit->visit);
                     publish_resident_terminal_power(seat, *visit, pawn.name);
                     silverfish::native_guest_primary_input::observe_weapon_cues(pawn.actor, visit->map);
+                    append_resident_footsteps(frame, connection, visit->visit);
                     if (const auto sprint = silverfish::native_guest_movement::sprinting(pawn.actor))
                         frame.append("player-local-sprint\t").append(*sprint ? "1\n" : "0\n");
                     silverfish::campaign_npc::observe_resident_identities(connection, session::Seat::guest, visit->visit);
@@ -3142,6 +3158,9 @@ namespace
         // Gameplay input belongs to the active visit, which can outlive an individual Pause offer.
         if (!stock_visit)
         {
+            silverfish::native_player_callouts::retire();
+            appearance::clear(observation::Seat::guest);
+            clear_resident_avatar_projection();
             silverfish::native_guest_primary_input::observe_weapon_cues(nullptr, {});
             silverfish::campaign_npc::clear_resident_identities();
             silverfish::native_npc_barter_view::clear_ordinary();
@@ -3508,6 +3527,9 @@ namespace
         if (!hosting)
         {
             silverfish::campaign_npc::clear_resident_identities();
+            silverfish::native_player_callouts::retire();
+            appearance::clear(observation::Seat::host);
+            clear_resident_avatar_projection();
             board_view::clear();
         }
         std::string frame = "schema\t1\nseq\t" + std::to_string(sequence) + '\n';
@@ -3567,6 +3589,7 @@ namespace
         else
         {
             silverfish::native_guest_primary_input::observe_weapon_cues(nullptr, {});
+            clear_resident_footsteps();
             pause::clear_host();
         }
         if (pause_offer) append_pause_offer(frame, "host", *pause_offer);
@@ -3603,11 +3626,20 @@ namespace
             append_native_pawn_rows(frame, connection);
             if (const auto visit = journal::observe_host_photo(connection))
                 frame.append("native-stock-photo-visit\t").append(std::to_string(visit)).push_back('\n');
+            if (!scope.empty() && scope == observation->scope)
+            {
+                append_resident_avatar(frame, appearance::capture_host(*observation, scope), observation::Seat::host);
+                advance_resident_avatar(connection, scope);
+            }
+            else clear_resident_avatar_projection();
             silverfish::native_host_weather::append_resident(frame, connection);
             if (!connection.pawns.empty())
             {
                 auto* save = connection.pawns.front().save;
                 const auto seat = resident_door_seat(connection, save);
+                if (connection.clients && observation->roster && !scope.empty() && scope == observation->scope)
+                    append_resident_footsteps(frame, connection, scope);
+                else clear_resident_footsteps();
                 if (observation->roster && !scope.empty() && scope == observation->scope)
                 {
                     frame.append("native-resident-stock-inventory-drops\t1\n");
@@ -6240,36 +6272,124 @@ namespace
         return result;
     }
 
-    void dispatch_resident_weapon_cues(std::int64_t ticket, std::span<const std::string_view> fields,
-        std::string_view snapshot, RC::Unreal::UEngine* engine, ResidentOwner owner)
+    struct ResidentSpatialListener
+    {
+        RC::Unreal::AActor* pawn{};
+        std::string_view native_binding;
+    };
+
+    ResidentSpatialListener resident_spatial_listener(RC::Unreal::UWorld* world, std::string_view area,
+        std::string_view requested_area, std::string_view epoch, std::string_view identity,
+        std::string_view snapshot, ResidentOwner owner)
     {
         namespace guest = silverfish::native_guest_join;
         namespace host = silverfish::native_host_resume;
         namespace session = silverfish::session_observation;
+        const auto scope = split_fixed_fields<3>(identity, '@');
+        if (!world || !scope || area != requested_area || !native_scope_id(epoch) ||
+            !resident_status_sequence(snapshot)) return {};
+        if (owner == ResidentOwner::host)
+        {
+            const auto current = host::observe_ordinary(world, std::nullopt);
+            if (current && current->phase == session::Phase::hosting && current->connection &&
+                !current->connection->server_connection && !current->connection->pawns.empty() &&
+                current->scope == (*scope)[1] && current->connection->pawns.front().name == (*scope)[2])
+                return {current->connection->pawns.front().actor, (*scope)[1]};
+        }
+        else if (owner == ResidentOwner::guest && guest::ordinary_visit_matches(world, (*scope)[0], epoch, area, (*scope)[1]))
+        {
+            const auto current = guest::clock_seat(world, epoch, area);
+            if (current && RC::to_utf8_string(current->pawn->GetFullName()) == (*scope)[2])
+                return {current->pawn, epoch};
+        }
+        return {};
+    }
+
+    void dispatch_resident_voice(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view snapshot, RC::Unreal::UEngine* engine, ResidentOwner owner)
+    {
+        namespace voice = silverfish::native_player_callouts;
+        if (!claim_native_command(ticket, NativeCommand::resident_voice, fields.size() >= 6)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto area = silverfish::session_observation::world_package(world);
+        const auto epoch = fields[3];
+        const auto listener = resident_spatial_listener(world, area, fields[2], epoch, fields[4], snapshot, owner);
+        std::string played;
+        if (listener.pawn)
+            for (const auto field : fields.subspan(5))
+            {
+                const auto cue = split_fixed_fields<7>(field, '|');
+                if (!cue || !native_scope_id((*cue)[0])) continue;
+                const auto kind = voice::parse_kind((*cue)[1]);
+                const auto pitch = title_number<double>((*cue)[3]);
+                const auto origin = weather_axes(std::span{*cue}.subspan<4, 3>(), 1.0e7);
+                if (!kind || !pitch || !std::isfinite(*pitch) || *pitch <= 0 || *pitch > 3 || !origin) continue;
+                if (voice::play(world, listener.pawn, listener.native_binding,
+                    {(*cue)[0], *kind, (*cue)[2], *pitch, *origin}) == voice::Playback::unavailable) continue;
+                if (!played.empty()) played.push_back(',');
+                played.append((*cue)[0]);
+            }
+        std::string reply;
+        const auto name = listener.pawn ? RC::to_utf8_string(listener.pawn->GetFullName()) : std::string{};
+        append_loot_columns(reply, {"native-spatial-cue-reply", "1", fields[0], fields[1],
+            owner == ResidentOwner::host ? "hosting" : "connected", area, name, epoch,
+            listener.pawn ? "accepted" : "error",
+            listener.pawn ? (played.empty() ? "-" : played) : "stock_voice_scope_unavailable"});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
+    void dispatch_resident_avatar(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view snapshot, RC::Unreal::UEngine* engine, ResidentOwner owner,
+        const std::shared_ptr<const std::string>& body)
+    {
+        if (!claim_native_command(ticket, NativeCommand::resident_avatar, fields.size() == 5)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto area = observation::world_package(world);
+        const auto epoch = fields[3];
+        const auto identity = split_fixed_fields<3>(fields[4], '@');
+        const auto listener = resident_spatial_listener(world, area, fields[2], epoch, fields[4], snapshot, owner);
+        bool applied{};
+        if (identity && listener.pawn && native_scope_id((*identity)[0]) && body &&
+            !body->empty() && body->size() <= avatar_body_limit && body->back() == '\n')
+        {
+            ResidentAvatarProjection next{world, listener.pawn, std::string{(*identity)[0]}, std::string{epoch},
+                std::string{(*identity)[1]}, area, {}};
+            std::string_view lines{*body};
+            if (lines == "-\n") lines = {};
+            while (!lines.empty() && next.peers.size() < avatar_peer_limit)
+            {
+                const auto end = lines.find('\n');
+                auto row = resident_avatar_row(lines.substr(0, end), next.session, epoch, area);
+                if (!row || end == lines.npos ||
+                    std::ranges::find(next.peers, row->player_id, &appearance::Descriptor::player_id) != next.peers.end())
+                    break;
+                next.peers.push_back(std::move(*row));
+                lines.remove_prefix(end + 1);
+            }
+            if (lines.empty())
+            {
+                avatar_projection = std::move(next);
+                applied = true;
+            }
+        }
+        std::string reply;
+        const auto name = listener.pawn ? RC::to_utf8_string(listener.pawn->GetFullName()) : std::string{"-"};
+        append_loot_columns(reply, {"native-spatial-cue-reply", "1", fields[0], fields[1],
+            owner == ResidentOwner::host ? "hosting" : "connected", area, name, epoch,
+            applied ? "accepted" : "error", applied ? "staged" : "stock_avatar_scope_unavailable"});
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
+    }
+
+    void dispatch_resident_weapon_cues(std::int64_t ticket, std::span<const std::string_view> fields,
+        std::string_view snapshot, RC::Unreal::UEngine* engine, ResidentOwner owner)
+    {
         namespace effects = silverfish::native_weapon_cues;
         if (!claim_native_command(ticket, NativeCommand::resident_weapon_cues, fields.size() >= 6)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
-        const auto area = session::world_package(world);
+        const auto area = silverfish::session_observation::world_package(world);
         const auto epoch = fields[3];
-        const auto scope = split_fixed_fields<3>(fields[4], '@');
-        auto* pawn = static_cast<RC::Unreal::AActor*>(nullptr);
         const bool hosting = owner == ResidentOwner::host;
-        if (world && scope && area == fields[2] && native_scope_id(epoch) && resident_status_sequence(snapshot))
-        {
-            if (hosting)
-            {
-                const auto current = host::observe_ordinary(world, std::nullopt);
-                if (current && current->phase == session::Phase::hosting && current->connection &&
-                    !current->connection->server_connection && !current->connection->pawns.empty() &&
-                    current->scope == (*scope)[1] && current->connection->pawns.front().name == (*scope)[2])
-                    pawn = current->connection->pawns.front().actor;
-            }
-            else if (guest::ordinary_visit_matches(world, (*scope)[0], epoch, area, (*scope)[1]))
-            {
-                const auto current = guest::clock_seat(world, epoch, area);
-                if (current && RC::to_utf8_string(current->pawn->GetFullName()) == (*scope)[2]) pawn = current->pawn;
-            }
-        }
+        auto* pawn = resident_spatial_listener(world, area, fields[2], epoch, fields[4], snapshot, owner).pawn;
         std::string message;
         if (pawn)
             for (const auto text : fields.subspan(5))
@@ -6304,8 +6424,9 @@ namespace
                 message.append(receipt);
             }
         std::string reply;
+        const auto pawn_name = pawn ? RC::to_utf8_string(pawn->GetFullName()) : std::string{"-"};
         append_loot_columns(reply, {"native-spatial-cue-reply", "1", fields[0], fields[1], hosting ? "hosting" : "connected",
-            area, pawn ? (*scope)[2] : "-", epoch, pawn ? "accepted" : "error",
+            area, pawn_name, epoch, pawn ? "accepted" : "error",
             pawn ? std::string_view{message} : "weapon_cue_scope_unavailable"});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
@@ -6717,6 +6838,8 @@ namespace
             return {};
         }
         health::append_resident_host_vitals(frame, connection, live);
+        silverfish::native_player_callouts::observe_host(connection, live, host.scope);
+        silverfish::native_player_callouts::append_status(frame);
         silverfish::native_guest_hurt::append_host(frame, connection.world);
         if (!party_enabled) return {};
         std::array<RC::Unreal::AActor*, observation::host_roster_limit + 1> pawns;
@@ -7337,7 +7460,7 @@ namespace
             if (action == NativeCommand::inventory_apply || action == NativeCommand::resident_shop_view ||
                 action == NativeCommand::resident_barter_view || action == NativeCommand::resident_reputation_project ||
                 action == NativeCommand::resident_bag_frame || action == NativeCommand::resident_bag_apply ||
-                action == NativeCommand::resident_matrix_stock)
+                action == NativeCommand::resident_matrix_stock || action == NativeCommand::resident_avatar)
                 typed_body = typed_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
@@ -7391,6 +7514,10 @@ namespace
             dispatch_resident_weather(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_weapon_cues)
             dispatch_resident_weapon_cues(ticket, fields, *snapshot, engine, native_owner);
+        else if (action == NativeCommand::resident_voice)
+            dispatch_resident_voice(ticket, fields, *snapshot, engine, native_owner);
+        else if (action == NativeCommand::resident_avatar)
+            dispatch_resident_avatar(ticket, fields, *snapshot, engine, native_owner, typed_body);
         else if (resident_quest_command(action))
             dispatch_resident_quest(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_rest_inspect || action == NativeCommand::resident_rest_apply)
@@ -8200,17 +8327,19 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     };
     const bool barter_ticket = has_verb(barter::paint_action) || has_verb(barter::settle_action);
     const bool reputation_ticket = has_verb(reputation_project_action);
+    const bool avatar_ticket = has_verb("native-resident-avatar-project");
     const bool bag_frame_ticket = has_verb(bag_frame_action);
     const bool bag_apply_ticket = has_verb(bag_apply_action);
     const bool bag_ticket = bag_frame_ticket || bag_apply_ticket;
     const bool matrix_body = has_verb(matrix_stock_action) && request.size() > header.size();
     std::shared_ptr<const std::string> typed_body;
     std::string large_catalog;
-    if (inventory_ticket || barter_ticket || reputation_ticket || bag_ticket || matrix_body)
+    if (inventory_ticket || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body)
     {
         namespace items = silverfish::native_guest_item;
         const auto body = request.substr(header.size());
         const auto limit = matrix_body ? matrix_body_limit : reputation_ticket ? reputation_body_limit :
+            avatar_ticket ? avatar_body_limit :
             barter_ticket ? 512 * 1024 : bag_frame_ticket ? 20 * 1024 : items::inventory_bootstrap_max_bytes;
         if (line_end == request.npos || body.empty() || body.back() != '\n' || body.size() > limit) return 0;
         try { typed_body = std::make_shared<const std::string>(body); }
@@ -8228,7 +8357,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_title_attached && !title_command(native_title_action)) return 0;
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
     const auto native_action = native_title_attached ? native_title_action :
-        classify_native_command(inventory_ticket || barter_ticket || reputation_ticket || bag_ticket || matrix_body ||
+        classify_native_command(inventory_ticket || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
             (resident_guest && shop_ticket) ? header : request,
             native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
@@ -8261,7 +8390,10 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool guest_carry_arm = native_action == NativeCommand::resident_prop_arm;
     const bool guest_carry_refuse = native_action == NativeCommand::resident_prop_refuse;
     const bool resident_weather = resident_weather_command(native_action);
-    const bool resident_weapon_cues = native_action == NativeCommand::resident_weapon_cues;
+    const bool resident_spatial_cues = native_action == NativeCommand::resident_weapon_cues ||
+        native_action == NativeCommand::resident_voice;
+    const bool resident_avatar = native_action == NativeCommand::resident_avatar;
+    if (avatar_ticket != resident_avatar) return 0;
     const bool resident_quest = resident_quest_command(native_action);
     const bool resident_shop_view = native_action == NativeCommand::resident_shop_view;
     const bool resident_shop_item = native_action == NativeCommand::resident_shop_item;
@@ -8294,19 +8426,20 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_action != NativeCommand::campaign_map_package &&
         ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_loot
-                          && !power_project && !power_release && !world_roster_project && !resident_weather && !resident_weapon_cues &&
+                          && !power_project && !power_release && !world_roster_project && !resident_weather && !resident_spatial_cues &&
+                          !resident_avatar &&
                           !resident_quest && !resident_shop_view &&
                           !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_barter_view &&
                           !resident_reputation && !guest_carry_arm && !guest_carry_refuse && !party_guest && !resident_hurt && !wipe_guest) ||
         (native_resident_owner == ResidentOwner::host && !resident_host_command(native_action) &&
             !host_guest_command(native_action) && !inventory_capture && !door_dispatch && !resident_loot && !resident_select &&
             !resident_reload && !resident_layout && !resident_consumable && !resident_combat && !power_report &&
-            !resident_quest && !resident_weapon_cues && !resident_merchant && !resident_ammo_host && !resident_wallet_report &&
+            !resident_quest && !resident_spatial_cues && !resident_avatar && !resident_merchant && !resident_ammo_host && !resident_wallet_report &&
             !resident_barter_catalog && !resident_barter_exchange && !rest_inspect && !rest_apply && !host_carry && !ladder_apply && !party_host && !wipe_host))) return 0;
     if (native_resident_owner == ResidentOwner::none && resident_host_command(native_action)) return 0;
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
-        const bool header_only = inventory_apply || barter_ticket || reputation_ticket || bag_ticket || matrix_body ||
+        const bool header_only = inventory_apply || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
             (resident_shop_view && shop_ticket);
         const auto parsed = parse_native_command(header_only ? header : request,
             native_field_limit(native_action));
@@ -8328,7 +8461,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (guest_carry_arm && parsed->count != 6) || (guest_carry_refuse && parsed->count != 3) ||
             (power_project && (parsed->count < 6 || parsed->count > 5 + resident_power_project_limit)) ||
             (resident_weather && !resident_weather_field_count(native_action, parsed->count)) ||
-            (resident_weapon_cues && parsed->count < 6) || (resident_hurt && parsed->count != 14) ||
+            (resident_spatial_cues && parsed->count < 6) || (resident_hurt && parsed->count != 14) ||
+            (resident_avatar && parsed->count != 5) ||
             (resident_quest && !resident_quest_field_count(native_action, parsed->count)) ||
             (resident_shop_view && !shop_view_field_count(parsed->values[1], parsed->count)) ||
             (resident_shop_item && !shop_item_field_count({parsed->values.data(), parsed->count})) ||
@@ -8342,7 +8476,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             ((resident_ammo_host || resident_ammo_guest) && parsed->count != 9) ||
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
-    if (inventory_apply || barter_ticket || reputation_ticket || bag_ticket || matrix_body || (resident_shop_view && shop_ticket))
+    if (inventory_apply || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
+        (resident_shop_view && shop_ticket))
     {
         if (resident_shop_view && shop_ticket)
         {
@@ -8615,6 +8750,7 @@ namespace silverfish::local_bridge
             {false, false, STR("SilverfishCoopNative"), STR("Dispatch qualified local gameplay commands")});
         native_dispatch_installed.store(native_dispatch_hook != Hooks::ERROR_ID, std::memory_order_release);
         if (native_dispatch_hook != Hooks::ERROR_ID) native_host_weather::install_hooks();
+        if (native_dispatch_hook != Hooks::ERROR_ID) native_player_callouts::install_hooks();
         if (native_dispatch_hook != Hooks::ERROR_ID) native_guest_hurt::install_hooks();
         if (native_dispatch_hook != Hooks::ERROR_ID) journal::install_photo_hooks();
     }
@@ -8630,6 +8766,9 @@ namespace silverfish::local_bridge
         native_dispatch_hook = Hooks::ERROR_ID;
         native_host_weather::uninstall_hooks();
         native_guest_hurt::uninstall_hooks();
+        native_player_callouts::uninstall_hooks();
+        native_stock_footsteps::uninstall_hooks();
+        clear_resident_avatar_projection();
         journal::uninstall_photo_hooks();
         native_guest_world_view::clear();
         native_guest_lightning::clear_ordinary(nullptr);

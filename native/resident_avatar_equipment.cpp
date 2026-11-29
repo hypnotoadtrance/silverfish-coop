@@ -1,0 +1,719 @@
+#include "resident_avatar_equipment.hpp"
+#include "weather_reflection.hpp"
+
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Transform.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
+#include <Unreal/World.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <ranges>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+    namespace U = RC::Unreal;
+    namespace reflect = silverfish::weather_reflection;
+    namespace equipment = silverfish::resident_avatar_equipment;
+    namespace appearance = silverfish::resident_avatar_appearance;
+    using Vector = std::array<double, 3>;
+    using Transform = U::FTransform_As500Plus;
+    using Clock = std::chrono::steady_clock;
+    constexpr auto scene_class = STR("/Script/Engine.SceneComponent");
+    constexpr auto static_component = STR("/Script/Engine.StaticMeshComponent");
+    constexpr auto skeletal_component = STR("/Script/Engine.SkeletalMeshComponent");
+    constexpr auto vector_struct = STR("/Script/CoreUObject.Vector");
+    constexpr auto rotator_struct = STR("/Script/CoreUObject.Rotator");
+    constexpr auto transform_struct = STR("/Script/CoreUObject.Transform");
+    constexpr auto equipment_class = STR("/Game/Classes/Equipment/Equipment_Master_BP.Equipment_Master_BP_C");
+    constexpr int max_nodes = 96;
+
+    template<typename T> T* property(U::UObject* object, const U::TCHAR* name)
+    {
+        return reflect::valid(object) ? reflect::field<T>(object->GetClassPrivate(), name) : nullptr;
+    }
+
+    U::UObject* read_object(U::FObjectProperty* field, const void* value)
+    {
+        return field && field->GetSize() == sizeof(void*) && value
+            ? field->GetObjectPropertyValue(field->ContainerPtrToValuePtr<void>(value)) : nullptr;
+    }
+
+    U::UObject* object(U::UObject* source, const U::TCHAR* name)
+    {
+        return read_object(property<U::FObjectProperty>(source, name), source);
+    }
+
+    U::FName read_name(U::FNameProperty* field, const void* source)
+    {
+        return field && field->GetSize() == sizeof(U::FName)
+            ? *field->ContainerPtrToValuePtr<U::FName>(source) : U::FName{};
+    }
+
+    U::FName name(U::UObject* source, const U::TCHAR* field)
+    {
+        return read_name(property<U::FNameProperty>(source, field), source);
+    }
+
+    U::FName literal(const U::TCHAR* value) { return U::FName{value, U::FNAME_Find}; }
+
+    bool is_a(U::UObject* source, const U::TCHAR* path)
+    {
+        auto* type = reflect::find<U::UClass>(path);
+        return reflect::valid(source) && type && source->IsA(type);
+    }
+
+    template<typename Visit> bool each_object(U::UObject* source, const U::TCHAR* name, int limit, Visit visit)
+    {
+        auto* field = property<U::FArrayProperty>(source, name);
+        auto* inner = field ? U::CastField<U::FObjectProperty>(field->GetInner()) : nullptr;
+        if (!inner || inner->GetSize() != sizeof(void*)) return false;
+        U::FScriptArrayHelper values(field, field->ContainerPtrToValuePtr<void>(source));
+        if (values.Num() < 0 || values.Num() > limit) return false;
+        for (int index = 0; index < values.Num(); ++index)
+            visit(inner->GetObjectPropertyValue(values.GetRawPtr(index)), index);
+        return true;
+    }
+
+    class Call
+    {
+        U::UObject* receiver_{};
+        U::UFunction* function_{};
+        alignas(16) std::array<std::byte, 336> frame_{};
+
+        template<typename T> T* parameter(const U::TCHAR* name, int size, bool result = false)
+        {
+            auto* arg = reflect::field<T>(function_, name);
+            if (!arg || (size && arg->GetSize() != size) || arg->GetSize() <= 0 || arg->GetOffset_Internal() < 0 ||
+                arg->GetOffset_Internal() + arg->GetSize() > function_->GetParmsSize() ||
+                !arg->HasAnyPropertyFlags(U::CPF_Parm) || arg->HasAnyPropertyFlags(U::CPF_ReturnParm) != result ||
+                (result && arg != function_->GetReturnProperty())) return nullptr;
+            return arg;
+        }
+
+        template<typename T> void write(U::FProperty* field, const T& value)
+        {
+            std::memcpy(frame_.data() + field->GetOffset_Internal(), &value, sizeof(value));
+        }
+
+    public:
+        Call(U::UObject* receiver, const U::TCHAR* path, int arity) : receiver_(receiver)
+        {
+            auto* function = reflect::live(receiver) ? reflect::find<U::UFunction>(path) : nullptr;
+            auto* owner = function ? U::Cast<U::UClass>(function->GetOuterPrivate()) : nullptr;
+            if (owner && receiver->IsA(owner) && function->HasAnyFunctionFlags(U::FUNC_Native) &&
+                !function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Static) && function->GetNumParms() == arity &&
+                function->GetParmsSize() <= frame_.size()) function_ = function;
+        }
+
+        bool boolean(const U::TCHAR* key, bool value)
+        {
+            auto* arg = parameter<U::FBoolProperty>(key, 1);
+            if (!arg) return false;
+            arg->SetPropertyValueInContainer(frame_.data(), value);
+            return true;
+        }
+
+        bool byte(const U::TCHAR* key, std::uint8_t value)
+        {
+            auto* arg = parameter<U::FProperty>(key, 1);
+            if (!arg || (!U::CastField<U::FByteProperty>(arg) && !U::CastField<U::FEnumProperty>(arg))) return false;
+            write(arg, value);
+            return true;
+        }
+
+        bool integer(const U::TCHAR* key, std::int32_t value)
+        {
+            auto* arg = parameter<U::FIntProperty>(key, sizeof(value));
+            if (!arg) return false;
+            write(arg, value);
+            return true;
+        }
+
+        bool fname(const U::TCHAR* key, U::FName value)
+        {
+            auto* arg = parameter<U::FNameProperty>(key, sizeof(value));
+            if (!arg) return false;
+            write(arg, value);
+            return true;
+        }
+
+        bool reference(const U::TCHAR* key, U::UObject* value)
+        {
+            auto* arg = parameter<U::FObjectProperty>(key, sizeof(void*));
+            auto* expected = arg ? arg->GetPropertyClass().Get() : nullptr;
+            if (!expected || !reflect::valid(value) || !value->IsA(expected)) return false;
+            arg->SetObjectPropertyValue(arg->ContainerPtrToValuePtr<void>(frame_.data()), value);
+            return true;
+        }
+
+        bool component_type(U::UClass* type)
+        {
+            auto* arg = parameter<U::FClassProperty>(STR("Class"), sizeof(void*));
+            auto* expected = arg ? arg->GetMetaClass().Get() : nullptr;
+            if (!expected || !type || !type->IsChildOf(expected)) return false;
+            arg->SetObjectPropertyValue(arg->ContainerPtrToValuePtr<void>(frame_.data()), type);
+            return true;
+        }
+
+        template<typename T> bool structure(const U::TCHAR* key, const U::TCHAR* type, const T& value)
+        {
+            auto* arg = parameter<U::FStructProperty>(key, sizeof(value));
+            if (!arg || !arg->GetStruct().Get() || arg->GetStruct().Get() != reflect::find<U::UScriptStruct>(type)) return false;
+            write(arg, value);
+            return true;
+        }
+
+        bool run()
+        {
+            if (!function_) return false;
+            receiver_->ProcessEvent(function_, frame_.data());
+            return true;
+        }
+
+        U::UObject* object_result()
+        {
+            auto* arg = parameter<U::FObjectProperty>(STR("ReturnValue"), sizeof(void*), true);
+            return arg && run() ? read_object(arg, frame_.data()) : nullptr;
+        }
+
+        bool bool_result()
+        {
+            auto* arg = parameter<U::FBoolProperty>(STR("ReturnValue"), 1, true);
+            return arg && run() && arg->GetPropertyValueInContainer(frame_.data());
+        }
+
+        template<typename Visit> void attached_actors(Visit visit)
+        {
+            auto* output = parameter<U::FArrayProperty>(STR("OutActors"), sizeof(void*) + 8);
+            auto* inner = output ? U::CastField<U::FObjectProperty>(output->GetInner()) : nullptr;
+            if (!inner || inner->GetSize() != sizeof(void*) || !output->HasAnyPropertyFlags(U::CPF_OutParm) ||
+                !boolean(STR("bResetArray"), true) || !boolean(STR("bRecursivelyIncludeAttachedActors"), false))
+                return;
+            output->InitializeValue_InContainer(frame_.data());
+            if (run())
+            {
+                U::FScriptArrayHelper values(output, output->ContainerPtrToValuePtr<void>(frame_.data()));
+                if (values.Num() > 0 && values.Num() <= 24)
+                    for (int i = 0; i < values.Num(); ++i) visit(inner->GetObjectPropertyValue(values.GetRawPtr(i)));
+            }
+            output->DestroyValue_InContainer(frame_.data());
+        }
+
+        template<typename T> std::optional<T> structure_result(const U::TCHAR* type)
+        {
+            auto* arg = parameter<U::FStructProperty>(STR("ReturnValue"), sizeof(T), true);
+            if (!arg || !arg->GetStruct().Get() || arg->GetStruct().Get() != reflect::find<U::UScriptStruct>(type) || !run())
+                return {};
+            return *arg->ContainerPtrToValuePtr<T>(frame_.data());
+        }
+    };
+
+    struct Pose
+    {
+        Vector location{}, rotation{}, scale{1, 1, 1};
+    };
+
+    std::optional<Pose> template_pose(U::UObject* source)
+    {
+        const auto read = [&](const U::TCHAR* key, const U::TCHAR* type, double limit) -> std::optional<Vector>
+        {
+            auto* value = property<U::FStructProperty>(source, key);
+            if (!value || value->GetSize() != sizeof(Vector) || !value->GetStruct().Get() ||
+                value->GetStruct().Get() != reflect::find<U::UScriptStruct>(type)) return {};
+            const auto& vector = *value->ContainerPtrToValuePtr<Vector>(source);
+            return std::ranges::all_of(vector, [limit](double v) { return std::isfinite(v) && std::abs(v) <= limit; })
+                ? std::optional{vector} : std::nullopt;
+        };
+        auto location = read(STR("RelativeLocation"), vector_struct, 1000);
+        auto rotation = read(STR("RelativeRotation"), rotator_struct, 10000);
+        auto scale = read(STR("RelativeScale3D"), vector_struct, 50);
+        if (!location || !rotation || !scale || std::ranges::any_of(*scale, [](double v) { return std::abs(v) < 0.0001; }))
+            return {};
+        return Pose{*location, *rotation, *scale};
+    }
+
+    bool move(U::UObject* component, const Pose& pose)
+    {
+        Call placement{component, STR("/Script/Engine.SceneComponent:K2_SetRelativeLocationAndRotation"), 5};
+        Call scale{component, STR("/Script/Engine.SceneComponent:SetRelativeScale3D"), 1};
+        return placement.structure(STR("NewLocation"), vector_struct, pose.location) &&
+            placement.structure(STR("NewRotation"), rotator_struct, pose.rotation) &&
+            placement.boolean(STR("bSweep"), false) && placement.boolean(STR("bTeleport"), true) &&
+            scale.structure(STR("NewScale3D"), vector_struct, pose.scale) && placement.run() && scale.run();
+    }
+
+    bool has_socket(U::UObject* parent, U::FName socket)
+    {
+        if (socket.IsNone()) return true;
+        Call query{parent, STR("/Script/Engine.SceneComponent:DoesSocketExist"), 2};
+        return query.fname(STR("InSocketName"), socket) && query.bool_result();
+    }
+
+    bool center_grip(U::UObject* rig, Pose& pose)
+    {
+        const auto grip = literal(STR("Wep_Root"));
+        if (grip.IsNone() || !has_socket(rig, grip)) return false;
+        Call query{rig, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
+        if (!query.fname(STR("InSocketName"), grip) || !query.byte(STR("TransformSpace"), 2)) return false;
+        const auto transform = query.structure_result<Transform>(transform_struct);
+        if (!transform) return false;
+        const auto& origin = transform->Translation;
+        const Vector point{origin.X * pose.scale[0], origin.Y * pose.scale[1], origin.Z * pose.scale[2]};
+        if (!std::ranges::all_of(point, [](double v) { return std::isfinite(v) && std::abs(v) <= 200; })) return false;
+        const auto rotation = U::FRotator{pose.rotation[0], pose.rotation[1], pose.rotation[2]}.Quaternion();
+        const Vector axis{rotation.GetX(), rotation.GetY(), rotation.GetZ()};
+        const auto cross = [](const Vector& a, const Vector& b) {
+            return Vector{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+        };
+        const auto once = cross(axis, point);
+        const auto twice = cross(axis, once);
+        for (std::size_t i = 0; i < point.size(); ++i)
+            pose.location[i] = -(point[i] + 2 * (rotation.GetW() * once[i] + twice[i]));
+        return true;
+    }
+
+    void destroy(U::UObject* component, U::AActor* pawn)
+    {
+        if (reflect::owner(component) != pawn || component->GetOuterPrivate() != pawn) return;
+        reflect::set_visible(component, false);
+        Call destroy{component, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1};
+        if (destroy.reference(STR("Object"), pawn)) destroy.run();
+    }
+
+    U::UObject* add_component(U::AActor* pawn, U::UObject* parent, U::FName socket,
+        const U::TCHAR* type, bool mesh)
+    {
+        auto* component_class = reflect::find<U::UClass>(type);
+        if (!component_class || reflect::owner(parent) != pawn || !has_socket(parent, socket)) return nullptr;
+        Transform identity;
+        identity = U::FTransform{};
+        Call begin{pawn, STR("/Script/Engine.Actor:AddComponentByClass"), 5};
+        Call finish{pawn, STR("/Script/Engine.Actor:FinishAddComponent"), 3};
+        if (!begin.component_type(component_class) || !begin.boolean(STR("bManualAttachment"), true) ||
+            !begin.structure(STR("RelativeTransform"), transform_struct, identity) ||
+            !begin.boolean(STR("bDeferredFinish"), true) || !finish.boolean(STR("bManualAttachment"), true) ||
+            !finish.structure(STR("RelativeTransform"), transform_struct, identity)) return nullptr;
+        auto* component = begin.object_result();
+        if (!reflect::live(component) || component->GetClassPrivate() != component_class ||
+            component->GetOuterPrivate() != pawn || reflect::owner(component) != pawn) return nullptr;
+        const auto fail = [&]() -> U::UObject* { destroy(component, pawn); return nullptr; };
+        Call mobility{component, STR("/Script/Engine.SceneComponent:SetMobility"), 1};
+        if (!mobility.byte(STR("NewMobility"), 2) || !mobility.run()) return fail();
+        if (mesh)
+        {
+            Call collision{component, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1};
+            Call overlap{component, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1};
+            if (!collision.byte(STR("NewType"), 0) || !collision.run() ||
+                !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !overlap.run() ||
+                !reflect::set_visible(component, false)) return fail();
+        }
+        if (!finish.reference(STR("Component"), component) || !finish.run()) return fail();
+        Call tick{component, STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"), 1};
+        Call attach{component, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
+        if (!tick.boolean(STR("bEnabled"), false) || !tick.run() ||
+            !attach.reference(STR("Parent"), parent) || !attach.fname(STR("SocketName"), socket) ||
+            !attach.byte(STR("LocationRule"), 2) || !attach.byte(STR("RotationRule"), 2) ||
+            !attach.byte(STR("ScaleRule"), 0) || !attach.boolean(STR("bWeldSimulatedBodies"), false) ||
+            !attach.bool_result() || object(component, STR("AttachParent")) != parent)
+            return fail();
+        return component;
+    }
+
+    bool mesh_asset(U::UObject* component, U::UObject* template_mesh, bool skeletal)
+    {
+        const auto* field = skeletal ? STR("SkinnedAsset") : STR("StaticMesh");
+        auto* asset = object(template_mesh, field);
+        if (!reflect::valid(asset)) return false;
+        if (skeletal)
+        {
+            Call set{component, STR("/Script/Engine.SkeletalMeshComponent:SetSkeletalMeshAsset"), 1};
+            if (!set.reference(STR("NewMesh"), asset) || !set.run()) return false;
+        }
+        else
+        {
+            Call set{component, STR("/Script/Engine.StaticMeshComponent:SetStaticMesh"), 2};
+            if (!set.reference(STR("NewMesh"), asset) || !set.bool_result()) return false;
+        }
+        if (object(component, field) != asset) return false;
+        bool material_ok = true;
+        each_object(template_mesh, STR("OverrideMaterials"), 32, [&](U::UObject* material, int index)
+        {
+            if (!material) return;
+            Call set{component, STR("/Script/Engine.PrimitiveComponent:SetMaterial"), 2};
+            material_ok &= set.integer(STR("ElementIndex"), index) && set.reference(STR("Material"), material) && set.run();
+        });
+        return material_ok;
+    }
+
+    using Guid = std::array<std::uint32_t, 4>;
+    struct Node
+    {
+        U::UObject* component{};
+        U::FName variable{}, parent{}, socket{};
+        U::UStruct* defining_class{};
+        Guid id{};
+        bool visible{}, skeletal{}, needed{};
+    };
+
+    using Nodes = std::vector<Node>;
+
+    Guid guid(U::FStructProperty* field, const void* source)
+    {
+        return field && field->GetSize() == sizeof(Guid) &&
+            field->GetStruct().Get() == reflect::find<U::UScriptStruct>(STR("/Script/CoreUObject.Guid"))
+            ? *field->ContainerPtrToValuePtr<Guid>(source) : Guid{};
+    }
+
+    void apply_overrides(U::UStruct* type, Nodes& nodes)
+    {
+        auto* handler = object(type, STR("InheritableComponentHandler"));
+        auto* field = property<U::FArrayProperty>(handler, STR("Records"));
+        auto* inner = field ? U::CastField<U::FStructProperty>(field->GetInner()) : nullptr;
+        auto* record = inner ? inner->GetStruct().Get() : nullptr;
+        if (!record || record != reflect::find<U::UScriptStruct>(STR("/Script/Engine.ComponentOverrideRecord"))) return;
+        auto* entry_key = reflect::field<U::FStructProperty>(record, STR("ComponentKey"));
+        auto* entry_template = reflect::field<U::FObjectProperty>(record, STR("ComponentTemplate"));
+        auto* key = entry_key ? entry_key->GetStruct().Get() : nullptr;
+        if (!entry_template || !key || key != reflect::find<U::UScriptStruct>(STR("/Script/Engine.ComponentKey"))) return;
+        auto* owner = reflect::field<U::FClassProperty>(key, STR("OwnerClass"));
+        auto* variable = reflect::field<U::FNameProperty>(key, STR("SCSVariableName"));
+        auto* identity = reflect::field<U::FStructProperty>(key, STR("AssociatedGuid"));
+        if (!owner || !variable || !identity) return;
+        U::FScriptArrayHelper values(field, field->ContainerPtrToValuePtr<void>(handler));
+        if (values.Num() < 0 || values.Num() > max_nodes) return;
+        for (int i = 0; i < values.Num(); ++i)
+        {
+            auto* entry = values.GetRawPtr(i);
+            auto* component = read_object(entry_template, entry);
+            auto* key_value = entry_key->ContainerPtrToValuePtr<void>(entry);
+            auto* origin = read_object(owner, key_value);
+            const auto alias = read_name(variable, key_value);
+            const auto id = guid(identity, key_value);
+            if (!is_a(component, scene_class) || id == Guid{}) continue;
+            const auto node = std::ranges::find_if(nodes, [&](const Node& row) {
+                return row.defining_class == origin && row.variable == alias && row.id == id;
+            });
+            if (node != nodes.end()) node->component = component;
+        }
+    }
+
+    bool add_nodes(U::UObject* scs, U::UStruct* type, Nodes& nodes)
+    {
+        std::vector<U::UObject*> script_nodes;
+        if (!each_object(scs, STR("AllNodes"), max_nodes, [&](U::UObject* node, int) { script_nodes.push_back(node); }))
+            return false;
+        std::vector<std::pair<U::UObject*, U::FName>> parents;
+        for (auto* node : script_nodes)
+        {
+            if (!is_a(node, STR("/Script/Engine.SCS_Node"))) return false;
+            const auto alias = name(node, STR("InternalVariableName"));
+            if (alias.IsNone() || !each_object(node, STR("ChildNodes"), max_nodes,
+                [&](U::UObject* child, int) { parents.emplace_back(child, alias); })) return false;
+        }
+        for (auto* node : script_nodes)
+        {
+            auto* component = object(node, STR("ComponentTemplate"));
+            if (!is_a(component, scene_class)) continue;
+            auto alias = name(node, STR("InternalVariableName"));
+            auto parent = name(node, STR("ParentComponentOrVariableName"));
+            auto edge = std::ranges::find(parents, node, &std::pair<U::UObject*, U::FName>::first);
+            if (parent.IsNone() && edge != parents.end()) parent = edge->second;
+            if (alias == literal(STR("DefaultSceneRoot"))) continue;
+            if (nodes.size() >= max_nodes || std::ranges::find(nodes, alias, &Node::variable) != nodes.end()) return false;
+            nodes.push_back({component, alias, parent, name(node, STR("AttachToName")),
+                type, guid(property<U::FStructProperty>(node, STR("VariableGuid")), node)});
+        }
+        return true;
+    }
+
+    Nodes authored_model(U::UClass* type)
+    {
+        auto* stock = reflect::find<U::UClass>(equipment_class);
+        if (!stock || !type || type == stock || !type->IsChildOf(stock)) return {};
+        std::vector<U::UStruct*> hierarchy;
+        for (U::UStruct* inherited = type; inherited && hierarchy.size() < 32; inherited = inherited->GetSuperStruct())
+        {
+            hierarchy.push_back(inherited);
+            if (inherited == stock) break;
+        }
+        if (hierarchy.empty() || hierarchy.back() != stock) return {};
+        Nodes nodes;
+        for (auto* layer : hierarchy | std::views::reverse)
+        {
+            apply_overrides(layer, nodes);
+            auto* scs = object(layer, STR("SimpleConstructionScript"));
+            if (scs && !add_nodes(scs, layer, nodes)) return {};
+        }
+        const auto rig_name = literal(STR("Wep_Skeli"));
+        const auto melee_socket = literal(STR("Melee_Socket"));
+        const auto rig = std::ranges::find(nodes, rig_name, &Node::variable);
+        if (rig == nodes.end() || !is_a(rig->component, skeletal_component)) return {};
+        for (auto& node : nodes) node.skeletal = is_a(node.component, skeletal_component);
+        for (auto& node : nodes)
+        {
+            if (node.variable == rig_name || (!node.skeletal && !is_a(node.component, static_component)) ||
+                !reflect::valid(object(node.component, node.skeletal ? STR("SkinnedAsset") : STR("StaticMesh")))) continue;
+            std::vector<Node*> ancestry;
+            auto* branch = &node;
+            // Only keep the stock held mesh branch. Inventory displays, effects,
+            // first-person-only actors and collision components stay uncreated.
+            while (branch->variable != rig_name && ancestry.size() < nodes.size())
+            {
+                ancestry.push_back(branch);
+                auto next = std::ranges::find(nodes, branch->parent, &Node::variable);
+                if (next == nodes.end()) break;
+                branch = &*next;
+            }
+            if (branch->variable != rig_name) continue;
+            auto* hidden = property<U::FBoolProperty>(node.component, STR("bHiddenInGame"));
+            auto* visible = property<U::FBoolProperty>(node.component, STR("bVisible"));
+            if (!hidden || !visible || !visible->GetPropertyValueInContainer(node.component) ||
+                (hidden->GetPropertyValueInContainer(node.component) && node.socket != melee_socket)) continue;
+            node.visible = true;
+            for (auto* ancestor : ancestry) ancestor->needed = true;
+            rig->needed = true;
+        }
+        // Some authored equipment uses a visible skeletal asset as its entire
+        // model. The inherited linear rig is a helper, even when visible.
+        if (!rig->needed)
+        {
+            auto* mesh = object(rig->component, STR("SkinnedAsset"));
+            auto* hidden = property<U::FBoolProperty>(rig->component, STR("bHiddenInGame"));
+            if (!reflect::valid(mesh) || mesh->GetFName() == literal(STR("SK_Wep_Liniar_01")) || !hidden ||
+                hidden->GetPropertyValueInContainer(rig->component)) return {};
+            rig->visible = rig->needed = true;
+        }
+        return nodes;
+    }
+
+    U::UClass* resolve_class(std::string_view input, bool allow_load)
+    {
+        const auto slash = input.rfind('/');
+        const auto dot = input.find('.');
+        if (input.size() > 256 || !input.starts_with('/') || input.contains("//") || slash == input.npos ||
+            dot == input.npos || dot <= slash + 1 || !input.ends_with("_C") ||
+            input.substr(slash + 1, dot - slash - 1) != input.substr(dot + 1, input.size() - dot - 3) ||
+            !std::ranges::all_of(input.substr(0, dot), [](char ch) {
+                return ch == '/' || ch == '_' || ch == '-' || (ch >= '0' && ch <= '9') ||
+                    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+            })) return nullptr;
+        const RC::StringType path(input.begin(), input.end());
+        if (auto* type = reflect::find<U::UClass>(path.c_str())) return type;
+        if (!allow_load) return nullptr;
+        auto* registry = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        if (!reflect::exact(registry, STR("/Script/AssetRegistry.AssetRegistryImpl"))) return nullptr;
+        const auto blueprint = path.substr(0, path.size() - 2);
+        auto asset = static_cast<U::UAssetRegistry*>(registry)->GetAssetByObjectPath(U::FName{blueprint.c_str(), U::FNAME_Add});
+        if (!asset.PackageName().IsNone()) U::UAssetRegistryHelpers::GetAsset(asset);
+        return reflect::find<U::UClass>(path.c_str());
+    }
+
+    struct View
+    {
+        U::FWeakObjectPtr world, pawn, body, stock_actor;
+        std::string session, visit, held;
+        std::vector<U::FWeakObjectPtr> components, masks;
+        std::vector<U::FName> mesh_fields;
+        appearance::Held stance{};
+        Clock::time_point next_check{};
+        bool tried_load{};
+    };
+    std::unordered_map<std::int32_t, View> views;
+
+    bool only_owner(U::UObject* component, bool value)
+    {
+        Call call{component, STR("/Script/Engine.PrimitiveComponent:SetOnlyOwnerSee"), 1};
+        return call.boolean(STR("bNewOnlyOwnerSee"), value) && call.run();
+    }
+
+    void restore_masks(View& view)
+    {
+        auto* stock = view.stock_actor.Get();
+        auto* world = U::Cast<U::UWorld>(view.world.Get());
+        if (world && reflect::live_actor(stock, world))
+            for (auto& weak : view.masks)
+                if (auto* component = weak.Get(); component && reflect::owner(component) == stock)
+                    only_owner(component, false);
+        view.masks.clear();
+        view.stock_actor = U::FWeakObjectPtr{};
+    }
+
+    void retire(View& view)
+    {
+        restore_masks(view);
+        auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
+        if (reflect::live(pawn))
+            for (auto& weak : view.components | std::views::reverse)
+                if (auto* component = weak.Get()) destroy(component, pawn);
+        view.components.clear();
+        view.mesh_fields.clear();
+    }
+
+    U::UObject* equipped(const View& view, U::UClass* type)
+    {
+        auto* pawn = view.pawn.Get();
+        auto* world = U::Cast<U::UWorld>(view.world.Get());
+        if (!reflect::live_actor(pawn, world)) return nullptr;
+        const auto matches = [&](U::UObject* actor) {
+            return reflect::live_actor(actor, world) && actor->GetClassPrivate() == type &&
+                (object(actor, STR("User")) == pawn || object(actor, STR("Owner")) == pawn) &&
+                Call{actor, STR("/Script/Engine.Actor:GetAttachParentActor"), 1}.object_result() == pawn;
+        };
+        if (auto* actor = object(pawn, STR("EquipedItem")); matches(actor)) return actor;
+        // The equipment actor can replicate its attachment before the pawn
+        // receives EquipedItem. Ambiguous witnesses leave the stock view alone.
+        U::UObject* result{};
+        bool ambiguous{};
+        Call{pawn, STR("/Script/Engine.Actor:GetAttachedActors"), 3}.attached_actors([&](U::UObject* actor)
+        {
+            if (!matches(actor)) return;
+            if (result && result != actor) ambiguous = true;
+            result = actor;
+        });
+        return ambiguous ? nullptr : result;
+    }
+
+    void mask_stock(View& view, U::UClass* type)
+    {
+        auto* stock = equipped(view, type);
+        if (stock != view.stock_actor.Get()) restore_masks(view);
+        if (!stock) return;
+        view.stock_actor = stock;
+        for (const auto field : view.mesh_fields)
+        {
+            const auto key = field.ToString();
+            auto* component = object(stock, key.c_str());
+            if (reflect::owner(component) != stock || reflect::flag(component, STR("bOnlyOwnerSee")) != false) continue;
+            if (only_owner(component, true) && std::ranges::none_of(view.masks, [&](auto& weak) { return weak.Get() == component; }))
+                view.masks.emplace_back(component);
+        }
+    }
+
+    bool mount(View& view, U::UClass* type)
+    {
+        auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
+        auto* body = view.body.Get();
+        auto nodes = authored_model(type);
+        if (nodes.empty()) return false;
+        const auto rig_name = literal(STR("Wep_Skeli"));
+        const auto melee_socket = literal(STR("Melee_Socket"));
+        const auto melee = std::ranges::any_of(nodes, [&](const auto& node) {
+            return node.visible && !melee_socket.IsNone() && node.socket == melee_socket;
+        });
+        const auto hand = literal(STR("Weapon_Socket01"));
+        if (hand.IsNone() || !has_socket(body, hand)) return false;
+        std::vector<U::UObject*> mounted(nodes.size());
+        std::vector<U::UObject*> visible;
+        const auto attach_node = [&](auto&& self, std::size_t index) -> U::UObject*
+        {
+            if (mounted[index]) return mounted[index];
+            const auto& node = nodes[index];
+            const bool rig = node.variable == rig_name;
+            auto* parent = body;
+            if (!rig)
+            {
+                const auto found = std::ranges::find(nodes, node.parent, &Node::variable);
+                if (found == nodes.end()) return nullptr;
+                parent = self(self, static_cast<std::size_t>(found - nodes.begin()));
+            }
+            if (!parent) return nullptr;
+            auto pose = template_pose(node.component);
+            if (!pose) return nullptr;
+            if (rig && (view.stance == appearance::Held::handgun || view.stance == appearance::Held::long_gun))
+            {
+                pose->location = {};
+                pose->rotation = {0, -90, 0};
+            }
+            const bool mesh = node.visible || node.skeletal;
+            const auto* kind = node.skeletal ? skeletal_component : mesh ? static_component : scene_class;
+            auto* component = add_component(pawn, parent, rig ? hand : node.socket, kind, mesh);
+            if (!component) return nullptr;
+            view.components.emplace_back(component);
+            if ((mesh && !mesh_asset(component, node.component, node.skeletal)) ||
+                (rig && melee && !center_grip(component, *pose)) || !move(component, *pose)) return nullptr;
+            if (mesh) view.mesh_fields.push_back(node.variable);
+            if (node.visible) visible.push_back(component);
+            return mounted[index] = component;
+        };
+
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+            if (nodes[i].visible && !attach_node(attach_node, i)) return false;
+        if (visible.empty()) return false;
+        mask_stock(view, type);
+        return std::ranges::all_of(visible, [](auto* component) { return reflect::set_visible(component, true); });
+    }
+}
+
+void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
+    const resident_avatar_view::Components& avatar)
+{
+    if (!reflect::live(world) || !reflect::live_actor(avatar.pawn, world) || !reflect::live(avatar.body) ||
+        reflect::owner(avatar.body) != avatar.pawn || descriptor.player_id < 0 || descriptor.visit.empty()) return;
+    if (descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none)
+    {
+        if (auto old = views.find(descriptor.player_id); old != views.end())
+        {
+            retire(old->second);
+            views.erase(old);
+        }
+        return;
+    }
+    auto& view = views[descriptor.player_id];
+    if (view.world.Get() != world || view.pawn.Get() != avatar.pawn || view.body.Get() != avatar.body ||
+        view.session != descriptor.session || view.visit != descriptor.visit || view.held != descriptor.look.held_class ||
+        view.stance != descriptor.look.held_kind)
+    {
+        retire(view);
+        view = {};
+        view.world = world;
+        view.pawn = avatar.pawn;
+        view.body = avatar.body;
+        view.session = descriptor.session;
+        view.visit = descriptor.visit;
+        view.held = descriptor.look.held_class;
+        view.stance = descriptor.look.held_kind;
+    }
+    const auto now = Clock::now();
+    if (now < view.next_check) return;
+    view.next_check = now + std::chrono::milliseconds(500);
+    auto* type = resolve_class(view.held, !view.tried_load);
+    view.tried_load = true;
+    if (!type) return;
+    if (!view.components.empty() && std::ranges::all_of(view.components, [](auto& component) { return component.Get(); }))
+    {
+        mask_stock(view, type);
+        return;
+    }
+    retire(view);
+    if (!mount(view, type))
+    {
+        retire(view);
+        view.next_check = now + std::chrono::seconds(2);
+    }
+}
+
+void equipment::retain(U::UWorld* world, std::string_view visit, std::span<const appearance::Descriptor> peers)
+{
+    std::erase_if(views, [&](auto& entry)
+    {
+        auto& view = entry.second;
+        const bool current = view.world.Get() == world && view.visit == visit &&
+            std::ranges::any_of(peers, [&](const auto& peer) {
+                return peer.player_id == entry.first && peer.session == view.session && peer.visit == view.visit;
+            });
+        if (!current) retire(view);
+        return !current;
+    });
+}
+
+void equipment::clear()
+{
+    for (auto& [id, view] : views) retire(view);
+    views.clear();
+}

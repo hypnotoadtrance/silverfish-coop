@@ -57,6 +57,7 @@ from . import native_pickup_audio
 from . import native_damage_feedback, native_storm_ambience, native_weather_view
 from . import native_voice
 from . import native_footsteps
+from . import resident_avatar
 from . import native_anomaly_effects
 from . import native_destructibles
 from . import native_drum_fire
@@ -344,6 +345,8 @@ class Host:
         self.stock_drop_input = native_host_stack_drop.HostDropInput()
         self.pickup_audio, self.pickup_playback = native_pickup_audio.PickupAudio(), native_pickup_audio.Playback()
         self.voice_audio, self.voice_playback = native_voice.VoiceQueue(), native_voice.Playback()
+        self.avatar_looks = resident_avatar.HostLooks()
+        self.resident_avatar_view = resident_avatar.View()
         self.guest_avatar_aims = {}
         self.guest_avatar_lighters = {}
         self.guest_avatar_visors = {}
@@ -2639,6 +2642,8 @@ class Host:
                 gameplay[native_stock_reputation.FRAME] = reputation
             if self.resident_native_host and (quest_xp := self.resident_quest_rewards.frame(self, character)):
                 gameplay[native_rewards.FRAME] = quest_xp
+            if self.resident_native_host and (looks := self.avatar_looks.frame(self, character)):
+                gameplay[resident_avatar.FRAME] = looks
             if revision := self.guest_pickup_revisions.get(character):
                 gameplay[native_inventory_grant.PICKUP_REVISION] = revision
             gameplay[native_flashlight.GUEST_SUPPORT] = True
@@ -2650,7 +2655,7 @@ class Host:
                 if self.resident_native_host:
                     health["sequence"] = self.last_game.get("sequence", 0)
                 gameplay[native_guest_ui.HEALTH] = health
-            self.voice_audio.observed(self.last_game, self.zone_epoch)
+            self.voice_audio.observed(self.last_game, self.zone_epoch, resident=self.resident_native_host)
             if voice_frame := self.voice_audio.frame(self.last_game, self.zone_epoch, pawn):
                 gameplay[native_voice.KEY] = voice_frame
             if hurt_frame := native_damage_feedback.frame(self.last_game, self.zone_epoch, pawn):
@@ -2804,18 +2809,22 @@ class Host:
         role, character = identity
         if request.get("action") == "snapshot" and request.keys() <= {
             "action", "voice_events", "avatar_aim", "sprinting", "zone_epoch", native_guest_clock.WORLD_START,
+            resident_avatar.REPORT,
             native_flashlight.GUEST_SOURCE, native_player_avatar.GUEST_LIGHTER, native_player_avatar.GUEST_VISOR,
             gameplay_snapshot.BASE, gameplay_snapshot.ROW_UPDATES, gameplay_snapshot.WORLD_UPDATES,
             gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.FIELD_UPDATES, native_map_preflight.VOTE,
         }:
             if self.map_preflight:
                 self.map_preflight.receive(character, request.get("zone_epoch"), request.get(native_map_preflight.VOTE))
+            look_ack = None
             if request.get("zone_epoch") == self.zone_epoch and not self.transitioning:
                 member = self.native_recipients().get(character) if self.native_guest else None
                 if member and member["connected"] and time.monotonic() - self.last_seen < 2:
                     if "voice_events" in request:
-                        self.voice_audio.observed(self.last_game, self.zone_epoch)
+                        self.voice_audio.observed(self.last_game, self.zone_epoch, resident=self.resident_native_host)
                         self.voice_audio.received(self.last_game, self.zone_epoch, member["pawn"], request["voice_events"])
+                    if self.resident_native_host and resident_avatar.REPORT in request:
+                        look_ack = self.avatar_looks.receive(self, character, request[resident_avatar.REPORT])
                     if type(request.get("avatar_aim")) is bool:
                         native_player_avatar.guest_aim(self, character, member, request["avatar_aim"])
                     if native_player_avatar.GUEST_LIGHTER in request:
@@ -2832,6 +2841,8 @@ class Host:
                         if self.resident_native_host and (not prior or prior[:3] != self.guest_sprints[character][:3]):
                             self.native_request_ready.set()
             reply = self.snapshot_for_guest(guest_id, role)
+            if look_ack is not None:
+                reply[resident_avatar.ACK] = look_ack
             if (request.get(native_guest_clock.WORLD_START) is True and reply.get("travel_in_progress") is False
                     and (start := self.guest_world_start_frame(request.get("zone_epoch"))) is not None):
                 reply[native_guest_clock.WORLD_START] = start
@@ -5129,8 +5140,13 @@ class Host:
             if pose_link:
                 transport.set_prop_pose_handler(self.receive_prop_pose)
                 transport.set_drop_pose_handler(self.receive_drop_pose)
+            footstep_io = (native_footsteps.HostFootsteps(self, bridge, transport, resident=True)
+                           if pose_link and native_footsteps.enabled(bridge) else None)
+            if footstep_io is not None:
+                transport.set_footstep_handler(footstep_io.receive)
             world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
-            weapon_cues = (asyncio.create_task(native_weapon_fire_view.relay_resident_host(self, bridge, transport))
+            weapon_cues = (asyncio.create_task(native_weapon_fire_view.relay_resident_host(
+                self, bridge, transport, footsteps=footstep_io))
                            if pose_link else None)
             try:
                 await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
@@ -5139,6 +5155,8 @@ class Host:
                 if pose_link:
                     transport.set_prop_pose_handler(None)
                     transport.set_drop_pose_handler(None)
+                if footstep_io is not None:
+                    transport.set_footstep_handler(None)
                 self.stock_doors.close()
                 for task in (world_updates, weapon_cues):
                     if task is not None:
@@ -5461,6 +5479,14 @@ class Host:
                     await board.sync(self.last_game, self.zone_epoch,
                                      not self.transitioning and not self.party["wipe"], board_action)
                     await self.stock_quest_journal.refresh(self, bridge)
+            if not self.stopping and not self.transitioning:
+                self.voice_audio.observed(self.last_game, self.zone_epoch, resident=True)
+                listener = self.last_game.get("pawns", {}).get("local", {}).get("name")
+                frame = self.voice_audio.frame(self.last_game, self.zone_epoch, listener, host=True)
+                await self.voice_playback.sync(bridge, self.control, self.last_game, frame, self.zone_epoch,
+                                               resident_session=self.control.generation)
+                await self.resident_avatar_view.sync(bridge, self.last_game, self.control.generation,
+                    self.zone_epoch, self.avatar_looks.rows(self, host_look=False))
             self.publish_host_status(transport, bridge)
             if not self.stopping:
                 await bridge.wait_for_interaction(.25, wake_event=self.native_request_ready)
@@ -5759,11 +5785,16 @@ class Host:
         visible_drops = frozenset(drop_id for drop_id, row in self.party.get(native_guest_drop_record.STATE, {}).items()
                                   if row["map"] == scope[0] and row["claim_id"] is None)
         journal = self.stock_quest_journal.frame(*scope) if self.resident_native_host else None
+        if self.resident_native_host:
+            self.voice_audio.observed(game, epoch, resident=True)
+        voice_revision = self.voice_audio.revision if self.resident_native_host else 0
+        avatar_rows = self.avatar_looks.rows(self, host_look=True) if self.resident_native_host else ()
         wipe_state = self.resident_wipe.signature() if game.get(native_resident_wipe.CAPABILITY) else None
         state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal, wipe_state,
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
-                 game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops)
+                 game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
+                 voice_revision, avatar_rows)
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
             character: (tuple(self.guest_wallet_receipts.get(character, ())),
@@ -6534,6 +6565,7 @@ class Client:
         self.quest_placement_view = native_loose_pickup.QuestPlacementView()
         self.pickup_playback = native_pickup_audio.Playback()
         self.voice_playback = native_voice.Playback()
+        self.resident_avatar_view = resident_avatar.View()
         self.hurt_playback = native_damage_feedback.Playback()
         self.weather_sirens = native_weather_view.SirenPlayback()
         self.weather_lightning = native_weather_view.LightningPlayback()
@@ -6555,6 +6587,9 @@ class Client:
         self.last_snapshot_started = float("-inf")
         self.last_sprint_sent = None
         self.last_aim_sent = None
+        self.last_voice_sent = None
+        self.last_avatar_sent = None
+        self.next_avatar_attempt = 0.
         self.last_lighter_sent = None
         self.last_visor_sent = None
         self.last_flashlight_sent = None
@@ -6689,6 +6724,9 @@ class Client:
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
         self.last_sprint_sent = self.last_aim_sent = self.last_lighter_sent = self.last_visor_sent = None
+        self.last_voice_sent = None
+        self.last_avatar_sent = None
+        self.next_avatar_attempt = 0.
         self.last_flashlight_sent = None
         self.stack_drop_projection.rebind()
         self.crate_lids.reset()
@@ -7796,6 +7834,11 @@ class Client:
     async def _request_gameplay_snapshot(self, request: dict) -> tuple[dict, float]:
         try:
             reply = await self.transport.request(request, timeout=2)
+            row = request.get(resident_avatar.REPORT)
+            epoch = request.get("zone_epoch")
+            if (row is not None and reply.get("ok") and reply.get("zone_epoch") == epoch == self.zone_epoch
+                    and reply.get(resident_avatar.ACK) == resident_avatar.decode_row(row)[1]):
+                self.last_avatar_sent = epoch, row
             return reply, time.monotonic()
         finally:
             self.bridge.wake_guest_update()
@@ -7826,7 +7869,18 @@ class Client:
         flashlight_changed = flashlight_ready and native_flashlight.guest_edge(flashlight_update) != native_flashlight.guest_edge(
             self.last_flashlight_sent)
         voting = self.map_package_vote
-        if not (sprint_changed or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting) and (
+        events = native_voice.client_events(self.last_game) if active else []
+        resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        voice_edge = (self.zone_epoch, max(event for event, _ in events)) if resident and events else None
+        voice_changed = voice_edge is not None and voice_edge != self.last_voice_sent
+        avatar = None
+        if (resident and active and self.last_game.get(resident_avatar.LOCAL) and now >= self.next_avatar_attempt
+                and (avatar_scope := self.stock_interaction_scope())):
+            avatar = resident_avatar.local_row(self.last_game, guest_scope=avatar_scope)
+            if (self.zone_epoch, avatar) == self.last_avatar_sent:
+                avatar = None
+        if not (sprint_changed or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
+                or voice_changed or avatar) and (
                 edges_only or now < self.next_snapshot):
             if not self.gameplay_change_ready():
                 return
@@ -7851,8 +7905,12 @@ class Client:
             if self.gameplay_snapshots.field_updates:
                 request[gameplay_snapshot.FIELD_UPDATES] = True
         if active:
-            if events := native_voice.client_events(self.last_game):
+            if events and (not resident or voice_changed):
                 request.update(voice_events=events, zone_epoch=self.zone_epoch)
+                self.last_voice_sent = voice_edge
+            if avatar:
+                request.update({resident_avatar.REPORT: avatar, "zone_epoch": self.zone_epoch})
+                self.next_avatar_attempt = now + .25
             if aim_update is not None:
                 request.update(avatar_aim=aim, zone_epoch=self.zone_epoch)
             if sprint_update is not None:
@@ -8003,6 +8061,12 @@ class Client:
                     if self.stock_interaction_scope() == visit:
                         self.next_resident_weather_projection = time.monotonic() + 0.5
                         self.control.event("native_weather_projection_deferred", reason=str(error))
+            if visit is not None and self.stock_interaction_scope() == visit and time.monotonic() - self.gameplay_seen < 3:
+                await self.voice_playback.sync(self.bridge, self.control, self.last_game,
+                    self.gameplay.get(native_voice.KEY), visit[1], resident_session=visit[0])
+                if self.stock_interaction_scope() == visit:
+                    await self.resident_avatar_view.sync(self.bridge, self.last_game, visit[0], visit[1],
+                        resident_avatar.guest_rows(self.gameplay.get(resident_avatar.FRAME), visit[2], visit[1]))
             return
 
         if (now >= self.next_projection and not self.needs_travel and not self.server_transitioning
@@ -9250,7 +9314,8 @@ class Client:
         held = asyncio.create_task(self.guest_held_input.run()) if self.guest_held_input else None
         lean = (asyncio.create_task(native_avatar_lean.follow(self))
                 if native_avatar_lean.enabled(self.bridge) else None)
-        footstep_io = asyncio.create_task(native_footsteps.follow(self)) if native_footsteps.enabled(self.bridge) else None
+        footstep_io = (asyncio.create_task(native_footsteps.follow(self))
+                       if not self.bridge.resident_guest_native_status and native_footsteps.enabled(self.bridge) else None)
         resident = self.bridge.local_bridge is not None
         interact = asyncio.create_task(self.run_stock_interactions()) if resident else None
         crates = (asyncio.create_task(self.run_stock_crates())

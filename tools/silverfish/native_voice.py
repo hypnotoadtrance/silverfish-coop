@@ -12,6 +12,7 @@ from .native_guest_drop_record import valid_id, valid_position
 
 KEY = "native_voice"
 COMMAND = "native-sound-voice"
+RESIDENT_PLAY = "native-resident-voice-play"
 EVENTS = {"hurt", "cough", "gasp", "drown", "death", "stunned"}
 _PERSONALITY = re.compile(r"[A-Za-z0-9_]{1,30}")
 RANGE = 5030  # Stock Vocal_Attenuation inner radius plus falloff.
@@ -36,6 +37,7 @@ class VoiceQueue:
         self.events = deque(maxlen=LIMIT)
         self.seen = deque(maxlen=256)
         self.previous = {}
+        self.revision = 0
 
     def _qualify(self, game, epoch):
         if game.get("state") != "hosting" or not valid_id(epoch):
@@ -48,22 +50,24 @@ class VoiceQueue:
             self.previous.clear()
         return True
 
-    def observed(self, game, epoch):
+    def observed(self, game, epoch, *, resident=False):
         if self._qualify(game, epoch):
+            host = game.get("pawns", {}).get("local", {}).get("name")
             for event, kind, pawn in game.get("native_voice_events", []):
-                self._add(game, pawn, event, kind, local=True)
+                routed_hurt = resident and host is not None and pawn != host and kind == "hurt"
+                self._add(game, pawn, event, kind, reported=False, replay_on_host=routed_hurt)
 
     def received(self, game, epoch, pawn, events):
         if not self._qualify(game, epoch) or type(events) is not list or len(events) > LIMIT:
             return
         for entry in events:
             if type(entry) is list and len(entry) == 2:
-                self._add(game, pawn, *entry, local=False)
+                self._add(game, pawn, *entry, reported=True, replay_on_host=True)
 
-    def _add(self, game, pawn, event, kind, *, local):
+    def _add(self, game, pawn, event, kind, *, reported, replay_on_host):
         if type(event) is not int or not 0 < event < 2**53 or not isinstance(kind, str) or kind not in EVENTS:
             return
-        key = pawn, local, event
+        key = pawn, reported, event
         if key in self.seen:
             return
         voice = game.get("native_voice_speakers", {}).get(pawn)
@@ -79,7 +83,8 @@ class VoiceQueue:
             return
         self.previous = {key: seen for key, seen in self.previous.items() if now - seen < 3}
         self.previous[pawn, kind] = now
-        self.events.append((now + 2.5, pawn, local, [uuid.uuid4().hex, kind, *voice[:2], origin]))
+        self.events.append((now + 2.5, pawn, replay_on_host, [uuid.uuid4().hex, kind, *voice[:2], origin]))
+        self.revision += 1
 
     def frame(self, game, epoch, listener, *, host=False):
         if not listener or not self._qualify(game, epoch):
@@ -87,7 +92,7 @@ class VoiceQueue:
         now = time.monotonic()
         while self.events and self.events[0][0] <= now:
             self.events.popleft()
-        cues = [cue for _, pawn, local, cue in self.events if pawn != listener and not (host and local)]
+        cues = [cue for _, pawn, replay_on_host, cue in self.events if pawn != listener and (not host or replay_on_host)]
         return {"map": game["map"], "epoch": epoch, "cues": cues} if cues else None
 
 
@@ -96,7 +101,7 @@ class Playback:
         self.scope = None
         self.seen = deque(maxlen=64)
 
-    async def sync(self, bridge, control, game, frame, epoch):
+    async def sync(self, bridge, control, game, frame, epoch, *, resident_session=None):
         if not frame or not valid_id(epoch) or (frame.get("map"), frame.get("epoch")) != (game.get("map"), epoch):
             return game
         origin = game.get("pawns", {}).get("local", {}).get("location")
@@ -122,7 +127,18 @@ class Playback:
         if not arguments:
             return game
         try:
-            result = await bridge.command(COMMAND, game["map"], epoch, *arguments, timeout=1.5)
+            if resident_session is not None:
+                pawn = game.get("pawns", {}).get("local", {}).get("name")
+                save = game.get("save_scope")
+                if not pawn or "@" in pawn or not valid_id(save) or not valid_id(resident_session):
+                    return game
+                identity = "@".join((resident_session, save, pawn))
+                result = await bridge.command(RESIDENT_PLAY, game["map"], epoch, identity, *arguments,
+                                              timeout=.18, update_status=False, skip_if_busy=True)
+                if not spatial_cue_matches(game, result):
+                    return game
+            else:
+                result = await bridge.command(COMMAND, game["map"], epoch, *arguments, timeout=1.5)
         except (OSError, RuntimeError, TimeoutError):
             return game
         compact = SPATIAL_CUE_RECEIPT_BYTES in result

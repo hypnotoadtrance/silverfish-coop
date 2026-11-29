@@ -1,0 +1,564 @@
+#include "resident_avatar_view.hpp"
+
+#include "session_observation.hpp"
+#include "weather_reflection.hpp"
+
+#include <Helpers/String.hpp>
+#include <Unreal/FSoftObjectPath.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Rotator.hpp>
+#include <Unreal/Transform.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/World.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace
+{
+    namespace appearance = silverfish::resident_avatar_appearance;
+    namespace census = silverfish::session_observation;
+    namespace view = silverfish::resident_avatar_view;
+    namespace reflect = silverfish::weather_reflection;
+    namespace U = RC::Unreal;
+    using Clock = std::chrono::steady_clock;
+    using Asset = const U::TCHAR*;
+
+#include "resident_avatar_view_engine.inc"
+
+    constexpr auto pawn_path = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
+    constexpr auto armor_type = STR("/Game/Classes/Armor_Items/Item_ArmorMaster_BP.Item_ArmorMaster_BP_C");
+    constexpr auto helmet_type = STR("/Game/Classes/Armor_Items/Item_HelmetMaster_BP.Item_HelmetMaster_BP_C");
+    constexpr auto tracker_path =
+        "/Game/Classes/NPCs/NPC_Assets/NPM_EyeTracker_BP.NPM_EyeTracker_BP_C";
+    constexpr auto body_path = "/Game/Classes/NPCs/NPC_Assets/CharacterModels/Player_NoArmor.Player_NoArmor";
+    constexpr auto head_path = "/Game/Classes/Player/PlayerAssets/HelmetMeshes/SM_Head_UV_01.SM_Head_UV_01";
+    constexpr auto idle_path = "/Game/Classes/NPCs/NPC_Assets/Animations/Idle_Unarmed.Idle_Unarmed";
+    constexpr auto long_tail = "/Game/Classes/NPCs/NPC_Assets/NPC_Tails/SK_Tail_01.SK_Tail_01";
+
+    struct Assets
+    {
+        U::UObject *body{}, *head{}, *plumage{}, *tail{}, *helmet{}, *armor_material{}, *scale{}, *eye_outline{}, *idle{};
+        bool skeletal_tail{}, hide_plumage{}, long_tail{};
+    };
+
+    struct Peer
+    {
+        U::FWeakObjectPtr pawn, movement, body, head, plumage, tail, helmet;
+        std::int32_t id{};
+        std::uint64_t revision{};
+        std::optional<appearance::Appearance> applied;
+        Clock::time_point next_attempt{};
+        bool seen{}, owns_body{};
+    };
+
+    struct Resource
+    {
+        U::FWeakObjectPtr object;
+        bool unavailable{};
+    };
+
+    struct Frame
+    {
+        U::FWeakObjectPtr world, driver;
+        std::string session, visit, map;
+        std::vector<Peer> peers;
+        std::unordered_map<std::string, Resource> resources;
+        Clock::time_point now{}, next_load{};
+        bool pending_load{};
+    } frame;
+
+    bool path_valid(std::string_view path)
+    {
+        const auto dot = path.find('.');
+        return path.size() >= 5 && path.size() <= 256 && path.front() == '/' &&
+            dot != path.npos && dot > 1 && dot + 1 < path.size() && !path.contains("//") &&
+            path.find('.', dot + 1) == path.npos && std::ranges::all_of(path, [](char ch) {
+                return ch == '_' || ch == '-' || ch == '/' || ch == '.' ||
+                    (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+            });
+    }
+
+    U::UObject* load(const std::string& path)
+    {
+        if (!path_valid(path)) return nullptr;
+        if (const auto previous = frame.resources.find(path); previous != frame.resources.end())
+        {
+            if (auto* cached = previous->second.object.Get()) return cached;
+            if (previous->second.unavailable) return nullptr;
+        }
+        const auto name = RC::to_wstring(path);
+        auto* asset = reflect::find(name.c_str());
+        if (!asset)
+        {
+            if (frame.now < frame.next_load)
+            {
+                frame.pending_load = true;
+                return nullptr;
+            }
+            // Loading an authored asset is a cold path. Limit missing package
+            // loads across the whole observation when several peers appear.
+            frame.next_load = frame.now + std::chrono::milliseconds{100};
+            asset = U::FSoftObjectPath{U::FString{name.c_str()}}.TryLoad();
+        }
+        if (frame.resources.size() < 192) frame.resources.insert_or_assign(path, Resource{asset, !reflect::live(asset)});
+        return reflect::live(asset) ? asset : nullptr;
+    }
+
+    U::UObject* load(const std::string& path, Asset expected)
+    {
+        auto* asset = load(path);
+        auto* type = asset ? reflect::find<U::UClass>(expected) : nullptr;
+        return type && asset->IsA(type) ? asset : nullptr;
+    }
+
+    U::UObject* defaults(const std::string& path, Asset ancestor)
+    {
+        auto* type = U::Cast<U::UClass>(load(path));
+        auto* base = type ? reflect::find<U::UClass>(ancestor) : nullptr;
+        if (!base || !type->IsChildOf(base) || type == base) return nullptr;
+        auto* object = type->GetClassDefaultObject().Get();
+        return reflect::valid(object) && object->GetClassPrivate() == type &&
+            object->HasAnyFlags(U::RF_ClassDefaultObject) ? object : nullptr;
+    }
+
+    U::UObject* reference(U::UObject* object, const U::TCHAR* field)
+    {
+        // Stock default objects are valid here and have the qualified class
+        // established by defaults(). Other appearance reads use live actors.
+        auto* value = reflect::valid(object) ? reflect::field<U::FObjectProperty>(object->GetClassPrivate(), field) : nullptr;
+        auto* target = value ? value->GetObjectPropertyValue(value->ContainerPtrToValuePtr<void>(object)) : nullptr;
+        return reflect::live(target) ? target : nullptr;
+    }
+
+    U::UObject* outline(std::optional<std::int32_t> style)
+    {
+        if (!style || *style < 0 || *style > 20) return nullptr;
+        auto* type = U::Cast<U::UClass>(load(tracker_path));
+        auto* object = type ? type->GetClassDefaultObject().Get() : nullptr;
+        auto* list = reflect::valid(object) ? reflect::field<U::FArrayProperty>(type, STR("Eye_Outlines")) : nullptr;
+        auto* item = list ? U::CastField<U::FObjectProperty>(list->GetInner()) : nullptr;
+        if (!item) return nullptr;
+        U::FScriptArrayHelper choices(list, list->ContainerPtrToValuePtr<void>(object));
+        if (choices.Num() > 32 || *style >= choices.Num()) return nullptr;
+        auto* target = item->GetObjectPropertyValue(choices.GetRawPtr(*style));
+        auto* base = reflect::find<U::UClass>(texture);
+        return reflect::live(target) && base && target->IsA(base) ? target : nullptr;
+    }
+
+    const std::string& part(const appearance::Appearance& profile, appearance::Part index)
+    {
+        return profile.parts[static_cast<std::size_t>(index)];
+    }
+
+    std::optional<appearance::Color> color(const appearance::Appearance& profile, appearance::Tint index)
+    {
+        const auto& value = profile.tints[static_cast<std::size_t>(index)];
+        return value && std::ranges::all_of(*value, [](float ch) { return ch >= 0 && ch <= 8; }) ? value : std::nullopt;
+    }
+
+    bool same_look(const appearance::Appearance& a, const appearance::Appearance& b)
+    {
+        return a.parts == b.parts && a.tints == b.tints && a.eye_style == b.eye_style &&
+            a.armor == b.armor && a.helmet == b.helmet;
+    }
+
+    std::optional<Assets> select_assets(const appearance::Appearance& profile, U::UObject* current_body)
+    {
+        frame.pending_load = false;
+        auto* stock_body = load(body_path, skeletal_mesh);
+        auto* skeleton = stock_body ? reference(stock_body, STR("Skeleton")) : nullptr;
+        if (!skeleton) return {};
+        Assets assets;
+        auto* suit = defaults(profile.armor, armor_type);
+        auto* suit_mesh = reference(suit, STR("SkeliMesh"));
+        if (suit_mesh && reference(suit_mesh, STR("Skeleton")) == skeleton)
+        {
+            assets.body = suit_mesh;
+            assets.armor_material = reference(suit, STR("Default_Material"));
+        }
+        else
+        {
+            auto* nude = load(part(profile, appearance::Part::nude_body), skeletal_mesh);
+            assets.body = nude && reference(nude, STR("Skeleton")) == skeleton ? nude : stock_body;
+        }
+        assets.head = load(part(profile, appearance::Part::face), static_mesh);
+        if (!assets.head) assets.head = load(head_path, static_mesh);
+        assets.plumage = load(part(profile, appearance::Part::plumage), static_mesh);
+        assets.scale = load(part(profile, appearance::Part::scale_pattern), texture);
+        assets.eye_outline = outline(profile.eye_style);
+        assets.tail = load(part(profile, appearance::Part::static_tail), static_mesh);
+        if (!assets.tail)
+        {
+            assets.tail = load(part(profile, appearance::Part::skeletal_tail), skeletal_mesh);
+            assets.skeletal_tail = assets.tail != nullptr;
+            assets.long_tail = assets.skeletal_tail && part(profile, appearance::Part::skeletal_tail) == long_tail;
+        }
+        if (auto* helm = defaults(profile.helmet, helmet_type))
+        {
+            assets.helmet = reference(helm, STR("HelmMesh"));
+            auto* field = reflect::field<U::FBoolProperty>(helm->GetClassPrivate(), STR("HideHair"));
+            assets.hide_plumage = field && field->GetPropertyValueInContainer(helm);
+        }
+        if (reference(current_body, STR("SkinnedAsset")) != assets.body)
+            assets.idle = load(idle_path, STR("/Script/Engine.AnimationAsset"));
+        return assets.head && !frame.pending_load ? std::optional{assets} : std::nullopt;
+    }
+
+    bool play_stock_idle(U::UObject* body, U::UObject* anchor, const Assets& assets)
+    {
+        auto* skeleton = reference(assets.body, STR("Skeleton"));
+        if (!skeleton) return false;
+        if (assets.idle && reference(assets.idle, STR("Skeleton")) == skeleton)
+        {
+            Call call{body, STR("/Script/Engine.SkeletalMeshComponent:PlayAnimation"), 2};
+            if (call.object(STR("NewAnimToPlay"), assets.idle) && call.boolean(STR("bLooping"), true) && call.run()) return true;
+        }
+        auto* anim = reference(anchor, STR("AnimClass"));
+        if (!anim || reference(anim, STR("TargetSkeleton")) != skeleton) return false;
+        Call call{body, STR("/Script/Engine.SkeletalMeshComponent:SetAnimInstanceClass"), 1};
+        return call.object(STR("NewClass"), anim) && call.run();
+    }
+
+    void reset_materials(U::UObject* component)
+    {
+        const int count = material_count(component);
+        for (int i = 0; i < count; ++i) set_material(component, i, nullptr);
+    }
+
+    void tint_mesh(U::UObject* component, const appearance::Appearance& profile)
+    {
+        const auto hide = color(profile, appearance::Tint::skin);
+        const auto plumage = color(profile, appearance::Tint::plumage);
+        if (!hide && !plumage) return;
+        const auto scales = U::FName{STR("M_NPC_Scales_Master"), U::FNAME_Find};
+        const auto feathers = U::FName{STR("M_NPC_Feathers_Master"), U::FNAME_Find};
+        const int count = material_count(component);
+        for (int i = 0; i < count; ++i)
+        {
+            auto* before = material_at(component, i);
+            const auto base = base_material(before);
+            if (base.IsNone()) continue;
+            const auto value = base == scales ? hide : base == feathers ? plumage : std::nullopt;
+            if (value) tint_material(dynamic_material(component, i, before), STR("Color"), value);
+        }
+    }
+
+    int eye_slot(U::UObject* head)
+    {
+        auto* mesh = reference(head, STR("StaticMesh"));
+        auto* materials = reflect::member<U::FArrayProperty>(mesh, STR("StaticMaterials"));
+        auto* element = materials ? U::CastField<U::FStructProperty>(materials->GetInner()) : nullptr;
+        auto* type = element ? element->GetStruct().Get() : nullptr;
+        auto* name = reflect::field<U::FNameProperty>(type, STR("MaterialSlotName"));
+        const U::FName eyes{STR("Eyes"), U::FNAME_Find};
+        if (eyes.IsNone() || !name || type != reflect::find<U::UScriptStruct>(STR("/Script/Engine.StaticMaterial")))
+            return -1;
+        U::FScriptArrayHelper rows(materials, materials->ContainerPtrToValuePtr<void>(mesh));
+        if (rows.Num() > 24) return -1;
+        for (int index = 0; index < rows.Num(); ++index)
+            if (name->GetPropertyValueInContainer(rows.GetRawPtr(index)) == eyes) return index;
+        return -1;
+    }
+
+    void tint_head(U::UObject* component, const Assets& assets, const appearance::Appearance& profile)
+    {
+        const auto hide = color(profile, appearance::Tint::skin);
+        const U::FName face{STR("M_NPC_Face_Master"), U::FNAME_Find};
+        if (auto* before = material_at(component, 0);
+            (hide || assets.scale) && !face.IsNone() && base_material(before) == face)
+        {
+            auto* material = dynamic_material(component, 0, before);
+            tint_material(material, STR("Color"), hide);
+            texture_material(material, STR("ScalePattern"), assets.scale);
+        }
+        const int index = eye_slot(component);
+        if (index < 0 || index >= material_count(component)) return;
+        auto* before = material_at(component, index);
+        const auto base = base_material(before);
+        if (base.IsNone() || base != U::FName{STR("M_NPC_Eyes_Master"), U::FNAME_Find}) return;
+        auto* material = dynamic_material(component, index, before);
+        tint_material(material, STR("IrisColor"), color(profile, appearance::Tint::eyes));
+        texture_material(material, STR("Eye_Outline"), assets.eye_outline);
+        Call forward{component, STR("/Script/Engine.SceneComponent:GetForwardVector"), 1};
+        if (const auto axes = forward.structure_result<Vector>(vector_type))
+            tint_material(material, STR("LookVector"), appearance::Color{static_cast<float>((*axes)[0]),
+                static_cast<float>((*axes)[1]), static_cast<float>((*axes)[2]), 1});
+    }
+
+    void retire(Peer& entry)
+    {
+        auto* pawn = U::Cast<U::AActor>(entry.pawn.Get());
+        destroy(entry.tail, pawn);
+        destroy(entry.helmet, pawn);
+        destroy(entry.plumage, pawn);
+        destroy(entry.head, pawn);
+        if (entry.owns_body) destroy(entry.body, pawn);
+        else entry.body = U::FWeakObjectPtr{};
+        entry.applied.reset();
+        entry.owns_body = false;
+        entry.revision = 0;
+    }
+
+    bool set_part(U::FWeakObjectPtr& slot, U::AActor* pawn, U::UObject* parent, U::FName socket,
+        U::UObject* asset, bool skeletal)
+    {
+        if (!asset)
+        {
+            destroy(slot, pawn);
+            return true;
+        }
+        const auto* kind = skeletal ? skeletal_component : static_component;
+        auto* existing = slot.Get();
+        auto* attach = reflect::member<U::FNameProperty>(existing, STR("AttachSocketName"));
+        if (existing && (!reflect::exact(existing, kind) || reflect::object_field(existing, STR("AttachParent")) != parent ||
+            !attach || attach->GetPropertyValueInContainer(existing) != socket))
+            destroy(slot, pawn);
+        existing = slot.Get();
+        if (!existing) slot = existing = bind_component(pawn, parent, kind, socket);
+        if (existing && set_mesh(existing, asset, skeletal)) return true;
+        destroy(slot, pawn);
+        return false;
+    }
+
+    bool apply(Peer& entry, U::AActor* pawn, U::UObject* movement,
+        const Assets& selected, const appearance::Appearance& profile)
+    {
+        auto* body = entry.body.Get();
+        const bool new_body = !body;
+        if (new_body)
+        {
+            entry.body = body = bind_component(pawn, movement, skeletal_component, U::FName{});
+            entry.owns_body = body != nullptr;
+            if (!body || !center_body(pawn, movement, body)) return false;
+        }
+        const bool body_changed = reference(body, STR("SkinnedAsset")) != selected.body;
+        if (!set_mesh(body, selected.body, true) || (body_changed && !play_stock_idle(body, movement, selected)))
+            return false;
+        const U::FName helmet_socket{STR("HelmetSocket"), U::FNAME_Find};
+        const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
+        if (helmet_socket.IsNone() || !set_part(entry.head, pawn, body, helmet_socket, selected.head, false)) return false;
+        auto* head = entry.head.Get();
+        set_part(entry.plumage, pawn, head, U::FName{}, selected.plumage, false);
+        set_part(entry.helmet, pawn, head, U::FName{}, selected.helmet, false);
+        if (selected.tail && tail_socket.IsNone()) destroy(entry.tail, pawn);
+        else set_part(entry.tail, pawn, body, tail_socket, selected.tail, selected.skeletal_tail);
+
+        auto* tail = entry.tail.Get();
+        if (tail && selected.skeletal_tail)
+        {
+            if (selected.long_tail ? !set_relative(tail, {32, 91, 0}, {0, 0, -90}) : !center_tail(tail))
+            {
+                destroy(entry.tail, pawn);
+                tail = nullptr;
+            }
+        }
+        reset_materials(body);
+        if (selected.armor_material) set_material(body, 0, selected.armor_material);
+        tint_mesh(body, profile);
+        reset_materials(head);
+        tint_head(head, selected, profile);
+        if (auto* plume = entry.plumage.Get())
+        {
+            reset_materials(plume);
+            tint_mesh(plume, profile);
+            visibility(plume, !selected.hide_plumage);
+        }
+        if (auto* helmet = entry.helmet.Get()) visibility(helmet, true);
+        if (tail)
+        {
+            reset_materials(tail);
+            tint_mesh(tail, profile);
+            visibility(tail, true);
+        }
+        return visibility(head, true) && visibility(body, true);
+    }
+
+    struct LiveReader
+    {
+        U::FWeakObjectPtr player, state, mesh;
+        U::FObjectProperty *player_state{}, *pawn_mesh{}, *state_pawn{}, *skin{};
+        U::FIntProperty* state_id{};
+        U::FBoolProperty *destroying{}, *visible{}, *hidden{}, *owner_only{};
+
+        bool ready()
+        {
+            if (player.Get() && state.Get() && mesh.Get()) return player_state && pawn_mesh && state_id && state_pawn &&
+                skin && destroying && visible && hidden && owner_only;
+            auto* pawn_type = reflect::find<U::UClass>(pawn_path);
+            auto* state_type = reflect::find<U::UClass>(STR("/Script/Engine.PlayerState"));
+            auto* mesh_type = reflect::find<U::UClass>(skeletal_component);
+            if (!pawn_type || !state_type || !mesh_type) return false;
+            player = pawn_type;
+            state = state_type;
+            mesh = mesh_type;
+            player_state = reflect::field<U::FObjectProperty>(pawn_type, STR("PlayerState"));
+            pawn_mesh = reflect::field<U::FObjectProperty>(pawn_type, STR("Mesh"));
+            state_pawn = reflect::field<U::FObjectProperty>(state_type, STR("PawnPrivate"));
+            state_id = reflect::field<U::FIntProperty>(state_type, STR("PlayerId"));
+            skin = reflect::field<U::FObjectProperty>(mesh_type, STR("SkinnedAsset"));
+            destroying = reflect::field<U::FBoolProperty>(pawn_type, STR("bActorIsBeingDestroyed"));
+            visible = reflect::field<U::FBoolProperty>(mesh_type, STR("bVisible"));
+            hidden = reflect::field<U::FBoolProperty>(mesh_type, STR("bHiddenInGame"));
+            owner_only = reflect::field<U::FBoolProperty>(mesh_type, STR("bOnlyOwnerSee"));
+            return ready();
+        }
+    } live;
+
+    U::UObject* read(U::FObjectProperty* field, U::UObject* owner)
+    {
+        return field->GetObjectPropertyValue(field->ContainerPtrToValuePtr<void>(owner));
+    }
+
+    std::optional<std::int32_t> id(U::AActor* pawn, const census::Snapshot& snapshot)
+    {
+        if (!reflect::live(pawn) || pawn->GetClassPrivate() != live.player.Get() ||
+            pawn->GetWorld() != snapshot.world || live.destroying->GetPropertyValueInContainer(pawn)) return {};
+        auto* state = read(live.player_state, pawn);
+        if (!reflect::live(state) || !state->IsA(static_cast<U::UClass*>(live.state.Get())) ||
+            static_cast<U::AActor*>(state)->GetWorld() != snapshot.world) return {};
+        auto* possessed = read(live.state_pawn, state);
+        if (possessed && possessed != pawn) return {};
+        const auto number = live.state_id->GetPropertyValueInContainer(state);
+        return number >= 0 ? std::optional{number} : std::nullopt;
+    }
+
+    void update(Peer& entry, U::AActor* pawn, const appearance::Descriptor& target)
+    {
+        auto* movement = read(live.pawn_mesh, pawn);
+        if (!reflect::live(movement) || !movement->IsA(static_cast<U::UClass*>(live.mesh.Get())) ||
+            movement->GetOuterPrivate() != pawn) return;
+        if (entry.movement.Get() != movement)
+        {
+            retire(entry);
+            entry.movement = movement;
+        }
+        const bool visible_stock = reflect::live(read(live.skin, movement)) &&
+            live.visible->GetPropertyValueInContainer(movement) && !live.hidden->GetPropertyValueInContainer(movement) &&
+            !live.owner_only->GetPropertyValueInContainer(movement);
+        if (visible_stock)
+        {
+            if (entry.owns_body) retire(entry);
+            entry.body = movement;
+            entry.revision = target.revision;
+            return;
+        }
+        if (!entry.owns_body) entry.body = U::FWeakObjectPtr{};
+        if (entry.owns_body && entry.body.Get() && entry.head.Get() && entry.applied)
+        {
+            if (entry.revision == target.revision || same_look(*entry.applied, target.look))
+            {
+                entry.revision = target.revision;
+                return;
+            }
+        }
+        if (frame.now < entry.next_attempt) return;
+        const auto selected = select_assets(target.look, entry.body.Get());
+        if (!selected)
+        {
+            entry.next_attempt = frame.now + std::chrono::milliseconds{125};
+            return;
+        }
+        if (!apply(entry, pawn, movement, *selected, target.look))
+        {
+            retire(entry);
+            entry.next_attempt = frame.now + std::chrono::seconds{1};
+            return;
+        }
+        entry.applied = target.look;
+        entry.revision = target.revision;
+        entry.next_attempt = {};
+    }
+}
+
+void view::sync(const census::Snapshot& snapshot, std::string_view session, std::string_view visit,
+    std::span<const appearance::Descriptor> peers)
+{
+    if (!U::IsInGameThreadRaw()) return;
+    if (!reflect::live(snapshot.world) || !reflect::live(snapshot.driver) || snapshot.map.empty() ||
+        snapshot.pawns.empty() || snapshot.pawns.size() > census::host_roster_limit + 1 ||
+        peers.size() > census::host_roster_limit || session.empty() || visit.empty() || !live.ready())
+    {
+        clear();
+        return;
+    }
+    if (frame.world.Get() != snapshot.world || frame.driver.Get() != snapshot.driver ||
+        frame.session != session || frame.visit != visit || frame.map != snapshot.map)
+    {
+        clear();
+        frame.world = snapshot.world;
+        frame.driver = snapshot.driver;
+        frame.session = session;
+        frame.visit = visit;
+        frame.map = snapshot.map;
+        frame.peers.reserve(census::host_roster_limit);
+    }
+    const auto& local = snapshot.pawns.front();
+    const auto local_id = id(local.actor, snapshot);
+    if (!local_id || local.guest_slot != 0 || local.controller != snapshot.controller)
+    {
+        clear();
+        return;
+    }
+    frame.now = Clock::now();
+    for (auto& current : frame.peers) current.seen = false;
+    for (const auto& peer : peers)
+    {
+        if (peer.session != session || peer.visit != visit || peer.map != snapshot.map || !peer.revision ||
+            peer.player_id < 0 || peer.player_id == *local_id ||
+            std::ranges::count(peers, peer.player_id, &appearance::Descriptor::player_id) != 1) continue;
+        U::AActor* target{};
+        bool duplicate{};
+        for (const auto& other : std::span{snapshot.pawns}.subspan(1))
+        {
+            if (other.actor == local.actor || other.controller == local.controller || id(other.actor, snapshot) != peer.player_id)
+                continue;
+            if (target) { duplicate = true; break; }
+            target = other.actor;
+        }
+        if (!target || duplicate) continue;
+        auto current = std::ranges::find(frame.peers, peer.player_id, &Peer::id);
+        if (current == frame.peers.end())
+        {
+            frame.peers.push_back(Peer{target, {}, {}, {}, {}, {}, {}, peer.player_id});
+            current = std::prev(frame.peers.end());
+        }
+        else if (current->pawn.Get() != target)
+        {
+            retire(*current);
+            *current = Peer{target, {}, {}, {}, {}, {}, {}, peer.player_id};
+        }
+        current->seen = true;
+        update(*current, target, peer);
+    }
+    std::erase_if(frame.peers, [](Peer& peer) {
+        if (peer.seen) return false;
+        retire(peer);
+        return true;
+    });
+}
+
+void view::clear()
+{
+    if (!U::IsInGameThreadRaw()) return;
+    for (auto& entry : frame.peers) retire(entry);
+    frame = {};
+}
+
+std::optional<view::Components> view::components(U::UWorld* world, std::int32_t player_id)
+{
+    if (!U::IsInGameThreadRaw() || !world || frame.world.Get() != world) return {};
+    const auto entry = std::ranges::find(frame.peers, player_id, &Peer::id);
+    if (entry == frame.peers.end() || !entry->seen) return {};
+    auto* pawn = U::Cast<U::AActor>(entry->pawn.Get());
+    auto* body = entry->body.Get();
+    return reflect::live(pawn) && pawn->GetWorld() == world && reflect::live(body) ?
+        std::optional{Components{pawn, body, entry->head.Get(), entry->owns_body}} : std::nullopt;
+}

@@ -42,7 +42,8 @@ from . import native_flashlight, native_lantern, native_stock_door, native_stock
 from . import native_player_avatar, native_wallet, native_inventory_grant, native_stock_reputation
 from . import native_weapon_fire_view
 from . import native_damage_feedback, native_guest_clock, native_storm_ambience, native_weather_view
-from . import native_voice
+from . import native_footsteps, native_voice
+from . import resident_avatar
 from . import native_anomaly_effects
 from . import native_destructibles
 from . import native_drum_fire
@@ -4282,6 +4283,19 @@ class Bridge:
                         data.setdefault("native_avatar_cycle", {})[pawn] = {
                             "serial": int(serial), "weapon": weapon, "clip": clip, "count": int(count),
                             "travel_cm": motion, "active": active == "1"}
+                elif (fields[0] == native_footsteps.PLAYER_ROW and len(fields) == 3
+                        and (data.get(NATIVE_RESIDENT_HOST_STATUS) or data.get(NATIVE_RESIDENT_GUEST_STATUS))
+                        and data.get("state") in {"hosting", "connected"}):
+                    player, pawn = fields[1:]
+                    players = data.setdefault(native_footsteps.PLAYER_ROWS, {})
+                    if (native_player_avatar.valid_id(player) and pawn.startswith("Player_FP_C ")
+                            and native_player_avatar.actor_map(pawn) == data.get("map")
+                            and len(players) < 17 and pawn not in players and int(player) not in players.values()):
+                        players[pawn] = int(player)
+                elif (fields[0] == resident_avatar.STATUS_TAG and data.get("state") in {"hosting", "connected"}
+                      and (data.get(NATIVE_RESIDENT_HOST_STATUS) or data.get(NATIVE_RESIDENT_GUEST_STATUS))):
+                    if look := resident_avatar.parse_local(fields, data.get("map")):
+                        data[resident_avatar.LOCAL] = look
                 elif fields[0] == native_player_avatar.TAG:
                     player_id, outfit = native_player_avatar.parse(fields, data.get("state"), data.get("map"))
                     outfits = data.setdefault(native_player_avatar.KEY, {})
@@ -4831,7 +4845,8 @@ class Bridge:
             raise RuntimeError("The spatial cue receipt did not match the request")
         _, _, nonce, _, phase, area, pawn, epoch, status, message = rows[0]
         expected_phase = ({"hosting", "connected"}
-                          if fields[1] in {native_voice.COMMAND, native_weapon_fire_view.RESIDENT_PLAY}
+                          if fields[1] in {native_voice.COMMAND, native_voice.RESIDENT_PLAY,
+                                           native_weapon_fire_view.RESIDENT_PLAY, resident_avatar.PROJECT}
                           else {"connected"})
         if (phase not in expected_phase or not valid_campaign_package(area) or not 0 < len(pawn) <= 512
                 or not pawn.startswith("Player_FP_C ") or not native_guest_drop_record.valid_id(epoch)
@@ -4916,6 +4931,10 @@ class Bridge:
             if self.local_bridge is None:
                 raise RuntimeError("Native reputation requires the resident in-memory bridge")
             limits = 1536, native_stock_reputation.MAX_BODY
+        elif action == resident_avatar.PROJECT:
+            if self.local_bridge is None:
+                raise RuntimeError("Native avatar projection requires the resident in-memory bridge")
+            limits = 1536, resident_avatar.BODY_LIMIT
         elif action == native_stash.RENDER_MEMORY:
             if self.local_bridge is None:
                 raise ValueError("Invalid resident stash view payload")
@@ -4951,7 +4970,7 @@ class Bridge:
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
-                          native_stock_quest_journal.PHOTO,
+                          native_stock_quest_journal.PHOTO, native_voice.RESIDENT_PLAY,
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
                           native_resident_placed_pickup.RESPAWNS,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
@@ -5026,8 +5045,9 @@ class Bridge:
                 return _parse_crate_outcome(raw, fields)
             if action in {"travel", "travel-party"} and raw.startswith("native-travel-reply\t"):
                 return self._local_travel_reply(raw, fields)
-            if action in {native_voice.COMMAND, native_anomaly_effects.PLAY_CUES, native_weather_view.LIGHTNING_PLAY,
-                          native_weapon_fire_view.RESIDENT_PLAY}:
+            if action in {native_voice.COMMAND, native_voice.RESIDENT_PLAY, native_anomaly_effects.PLAY_CUES,
+                          native_weather_view.LIGHTNING_PLAY,
+                          native_weapon_fire_view.RESIDENT_PLAY, resident_avatar.PROJECT}:
                 if raw.startswith("native-spatial-cue-reply\t"):
                     return self._local_spatial_cue_reply(raw, fields)
             if action == native_stash.RENDER_MEMORY and _GUEST_UI_REPLY in raw:

@@ -2,6 +2,7 @@
 
 #include "guest_health.hpp"
 #include "native_death.hpp"
+#include "player_callouts.hpp"
 #include "weather_reflection.hpp"
 
 #include <Unreal/FFrame.hpp>
@@ -303,7 +304,10 @@ namespace
         auto* type = find<U::UClass>(sound_type);
         if (live(source) && type && source->IsA(type) && script(speak, player_class, 1, sizeof(void*)) &&
             argument && argument->GetPropertyClass().Get() == type)
+        {
+            const silverfish::native_player_callouts::SuppressCapture quiet;
             pawn->ProcessEvent(speak, &source);
+        }
     }
 }
 

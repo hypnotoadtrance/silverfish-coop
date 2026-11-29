@@ -1,0 +1,31 @@
+#pragma once
+
+#include "resident_avatar_appearance.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace RC::Unreal { class AActor; class UObject; class UWorld; }
+namespace silverfish::session_observation { struct Snapshot; }
+
+namespace silverfish::resident_avatar_view
+{
+    // The worker supplies the complete admitted appearance frame for the live
+    // visit. Each descriptor is matched to exactly one possessed remote pawn.
+    void sync(const session_observation::Snapshot& snapshot, std::string_view session, std::string_view visit,
+        std::span<const resident_avatar_appearance::Descriptor> peers);
+    void clear();
+
+    struct Components
+    {
+        RC::Unreal::AActor* pawn{};
+        RC::Unreal::UObject* body{};
+        RC::Unreal::UObject* head{};
+        bool owns_body{};
+    };
+
+    // These components are borrowed for the synchronous game-thread caller.
+    std::optional<Components> components(RC::Unreal::UWorld* world, std::int32_t player_id);
+}

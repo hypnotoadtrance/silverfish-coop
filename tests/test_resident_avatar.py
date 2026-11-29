@@ -1,0 +1,181 @@
+from pathlib import Path
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from tools.silverfish import native_footsteps, resident_avatar as avatar, runtime, service
+from tools.silverfish.travel import OBSERVATORY
+
+
+SESSION, VISIT, SAVE = "a" * 32, "b" * 32, "c" * 32
+OTHER_VISIT = "d" * 32
+OTHER_MAP = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+PAWN_PREFIX = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_"
+HOST_PAWN, GUEST_PAWN = PAWN_PREFIX + "1", PAWN_PREFIX + "2"
+
+
+def look_row(player, revision):
+    return "|".join((
+        str(player), str(revision), "3", "1", "2",
+        "1.00000,0.00000,0.25000,1.00000", "-", "-",
+        "/CritterPack/Looks/SK_Head.SK_Head", "-", "-", "/CritterPack/Looks/SM_Tail.SM_Tail", "-", "-",
+        "/CritterPack/Gear/BP_Coat.BP_Coat_C", "-", "/CritterPack/Gear/BP_Utility.BP_Utility_C",
+    ))
+
+
+class ResidentAvatarRowsTests(unittest.TestCase):
+    def test_stock_status_preserves_mounted_mod_assets_and_filters_malformed_looks(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        row = look_row(23, 9)
+        self.assertEqual(avatar.decode_row(row), (23, 9))
+        status = (f"schema\t1\nseq\t8\nsession\tclient\tconnected\t{OBSERVATORY}\t1\t0\n"
+                  f"native-save-scope\t{SAVE}\nnative-resident-guest-status\t1\n"
+                  f"pawn\tlocal\t{GUEST_PAWN}\t100\t0\t0\t0\tController\t250\n")
+        scoped = f"{avatar.STATUS_TAG}\t{SESSION}\t{VISIT}\t{SAVE}\t{OBSERVATORY}\t{GUEST_PAWN}\t"
+        parsed = bridge._parse_status(status + scoped + row + "\n")
+        scope = (SESSION, VISIT, OBSERVATORY, GUEST_PAWN)
+        self.assertEqual(avatar.local_row(parsed, guest_scope=scope), row)
+        self.assertIsNone(avatar.local_row(parsed, guest_scope=(SESSION, OTHER_VISIT, OBSERVATORY, GUEST_PAWN)))
+        self.assertIsNone(avatar.local_row({**parsed, "save_scope": OTHER_VISIT}, guest_scope=scope))
+        self.assertNotIn(avatar.LOCAL, bridge._parse_status(status + scoped.replace(OBSERVATORY, OTHER_MAP) + row + "\n"))
+
+        invalid = {0: "-1", 1: "0", 2: "21", 3: "2", 4: "0", 5: "8.10000,0.00000,0.00000,1.00000",
+                   8: "/CritterPack/Looks/SK_Head.Other", 14: "/CritterPack/Gear/BP_Coat.BP_Coat"}
+        for index, value in invalid.items():
+            with self.subTest(column=index, value=value):
+                fields = row.split("|")
+                fields[index] = value
+                malformed = "|".join(fields)
+                self.assertIsNone(avatar.decode_row(malformed))
+                self.assertNotIn(avatar.LOCAL, bridge._parse_status(status + scoped + malformed + "\n"))
+
+    def test_guest_view_rejects_duplicate_engine_players_and_other_visits(self):
+        row = look_row(12, 3)
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": [row]}
+        self.assertEqual(avatar.guest_rows(frame, OBSERVATORY, VISIT), (row,))
+        self.assertIsNone(avatar.guest_rows(frame, OBSERVATORY, OTHER_VISIT))
+        self.assertIsNone(avatar.guest_rows(frame, OTHER_MAP, VISIT))
+        frame["rows"].append(look_row(12, 4))
+        self.assertIsNone(avatar.guest_rows(frame, OBSERVATORY, VISIT))
+
+    def test_host_admits_the_reported_playerstate_only_for_the_current_lease(self):
+        member = {"pawn": GUEST_PAWN, "connected": True}
+        leases = {"guest-character": "original-lease"}
+        bridge = runtime.Bridge(Path("unused"), None)
+        status = (f"schema\t1\nseq\t8\nsession\thost\thosting\t{OBSERVATORY}\t0\t1\n"
+                  f"native-save-scope\t{SAVE}\nnative-resident-host-status\t1\n"
+                  f"pawn\tlocal\t{HOST_PAWN}\t100\t0\t0\t0\tController\t250\n"
+                  f"{native_footsteps.PLAYER_ROW}\t12\t{HOST_PAWN}\n"
+                  f"{native_footsteps.PLAYER_ROW}\t23\t{GUEST_PAWN}\n"
+                  f"{avatar.STATUS_TAG}\t{SESSION}\t{SAVE}\t{SAVE}\t{OBSERVATORY}\t{HOST_PAWN}\t{look_row(12, 1)}\n")
+        host = SimpleNamespace(
+            zone_epoch=VISIT, stopping=False, transitioning=False, native_guest=True, resident_native_host=True,
+            last_seen=time.monotonic(), map_preflight=None, avatar_looks=avatar.HostLooks(),
+            authenticated_guest=lambda link: ("guest", "guest-character") if link == "guest-link" else None,
+            snapshot_for_guest=lambda *_: {"ok": True},
+            native_recipients=lambda: {"guest-character": member}, guest_lease_ids=lambda: leases,
+            last_game=bridge._parse_status(status),
+        )
+        guest_look = look_row(23, 5)
+        report = {"action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: guest_look}
+        self.assertEqual(service.Host.guest_request(host, "unadmitted", report)["error"], "guest_not_active")
+        self.assertNotIn(avatar.ACK, service.Host.guest_request(host, "guest-link",
+                                                               {**report, avatar.REPORT: look_row(12, 5)}))
+        self.assertNotIn(avatar.ACK, service.Host.guest_request(host, "guest-link", {**report, "zone_epoch": OTHER_VISIT}))
+        for _ in range(2):
+            self.assertEqual(service.Host.guest_request(host, "guest-link", report)[avatar.ACK], 5)
+        self.assertNotIn(avatar.ACK, service.Host.guest_request(host, "guest-link",
+                                                               {**report, avatar.REPORT: look_row(23, 4)}))
+        self.assertEqual(host.avatar_looks.rows(host, host_look=False), (guest_look,))
+        self.assertEqual(host.avatar_looks.frame(host, "guest-character")["rows"], [look_row(12, 1)])
+        leases["guest-character"] = "replacement-lease"
+        self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+        self.assertEqual(service.Host.guest_request(host, "guest-link", report)[avatar.ACK], 5)
+        host.last_game["map"], host.zone_epoch = OTHER_MAP, OTHER_VISIT
+        self.assertIsNone(host.avatar_looks.frame(host, None))
+
+
+class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_avatar_projection_stages_typed_roster_for_the_exact_listener_and_visit(self):
+        row = look_row(12, 3)
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE,
+                "pawns": {"local": {"name": GUEST_PAWN}}}
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge._local_status = game
+        view = avatar.View()
+        expected = iter([
+            (VISIT, row, OTHER_VISIT, GUEST_PAWN),
+            (VISIT, row, VISIT, HOST_PAWN),
+            (VISIT, row, VISIT, GUEST_PAWN),
+            (VISIT, "-", VISIT, GUEST_PAWN),
+            (OTHER_VISIT, row, OTHER_VISIT, GUEST_PAWN),
+        ])
+
+        async def reply(payload, timeout, *, skip_if_busy, timing):
+            header, body = payload.split(b"\n", 1)
+            request, *command = header.decode("ascii").split("\t")
+            visit, roster, reply_visit, reply_pawn = next(expected)
+            self.assertEqual(command, [avatar.PROJECT, OBSERVATORY, visit, f"{SESSION}@{SAVE}@{GUEST_PAWN}"])
+            self.assertEqual(body, f"{roster}\n".encode("ascii"))
+            self.assertEqual(timeout, .18)
+            self.assertTrue(skip_if_busy)
+            self.assertIsNone(timing)
+            return (f"native-spatial-cue-reply\t1\t{request}\t{avatar.PROJECT}\tconnected\t{OBSERVATORY}"
+                    f"\t{reply_pawn}\t{reply_visit}\taccepted\tstaged\n")
+
+        bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply))
+        for _ in range(2):
+            await view.sync(bridge, game, SESSION, VISIT, (row,))
+            self.assertEqual(view.applied[1], ())
+        await view.sync(bridge, game, SESSION, VISIT, (row,))
+        self.assertEqual(view.applied[1], (row,))
+        await view.sync(bridge, game, SESSION, VISIT, (row,))
+        self.assertEqual(bridge.local_bridge.command.await_count, 3)
+
+        await view.sync(bridge, game, SESSION, VISIT, ())
+        self.assertEqual(view.applied[1], ())
+        await view.sync(bridge, game, SESSION, OTHER_VISIT, (row,))
+        self.assertEqual(view.applied, ((SESSION, OTHER_VISIT, OBSERVATORY, SAVE, GUEST_PAWN), (row,)))
+        self.assertIs(bridge._local_status, game)
+        self.assertEqual(bridge.local_bridge.command.await_count, 5)
+
+    async def test_bridge_requires_native_memory_and_a_framed_roster_body(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        args = (avatar.PROJECT, OBSERVATORY, VISIT, f"{SESSION}@{SAVE}@{GUEST_PAWN}")
+        with self.assertRaisesRegex(RuntimeError, "resident in-memory bridge"):
+            await bridge.command(*args, catalog_body=b"-\n")
+        bridge.local_bridge = Mock(command=AsyncMock())
+        for invalid in (b"-", b"-\x00\n", b"x" * avatar.BODY_LIMIT + b"\n"):
+            with self.subTest(size=len(invalid)):
+                with self.assertRaises(ValueError):
+                    await bridge.command(*args, catalog_body=invalid)
+        bridge.local_bridge.command.assert_not_awaited()
+
+    async def test_guest_snapshot_retries_until_an_ack_matches_its_visit_and_revision(self):
+        row = look_row(23, 5)
+        request = AsyncMock(side_effect=[
+            {"ok": True, "zone_epoch": OTHER_VISIT, avatar.ACK: 5},
+            {"ok": True, "zone_epoch": VISIT, avatar.ACK: 4},
+            {"ok": True, "zone_epoch": VISIT, avatar.ACK: 5},
+        ])
+        connection = SimpleNamespace(address=("127.0.0.1", 7777), connected=True, request=request, session_end=None)
+        client = service.Client(Mock(), connection, {"character_id": "guest"}, Mock())
+        self.addAsyncCleanup(client.cancel_gameplay_snapshot)
+        client.host_session, client.zone_epoch, client.expected_zone = SESSION, VISIT, OBSERVATORY
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE,
+                            runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": GUEST_PAWN}},
+                            avatar.LOCAL: {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, GUEST_PAWN), "row": row}}
+        for expected in (None, None, (VISIT, row)):
+            client.next_avatar_attempt = 0.
+            client._schedule_gameplay_snapshot(edges_only=True)
+            self.assertIsNotNone(client.snapshot_request)
+            await client.snapshot_request
+            self.assertEqual(client.last_avatar_sent, expected)
+            request.assert_awaited_with({"action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: row}, timeout=2)
+            await client.cancel_gameplay_snapshot()
+        client.next_avatar_attempt = 0.
+        client._schedule_gameplay_snapshot(edges_only=True)
+        self.assertIsNone(client.snapshot_request)
+        self.assertEqual(request.await_count, 3)
