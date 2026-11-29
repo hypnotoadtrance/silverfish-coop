@@ -98,7 +98,7 @@ namespace
 
     bool actor_here(U::UObject* object, U::UWorld* world)
     {
-        return live(world) && live(object) && object->GetWorld() == world &&
+        return live(world) && live(object) && static_cast<U::AActor*>(object)->GetWorld() == world &&
             flag(object, STR("bActorIsBeingDestroyed")) == false;
     }
 
@@ -130,42 +130,51 @@ namespace
         return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value < (1ULL << 53);
     }
 
-    bool qualified(const party::Target& target)
+    std::string_view qualification_error(const party::Target& target)
     {
         const auto& [world, driver, server, pawn, controller, save, canonical, scope, visit, map, seat] = target;
-        if (!available() || !live(world) || !live(driver) || scope.empty() || visit.empty() || map.empty() || map == title ||
-            object_field(world, STR("NetDriver")) != driver || object_field(driver, STR("World")) != world ||
-            object_field(driver, STR("ServerConnection")) != server || !exact_class(pawn, player_path) ||
-            !actor_here(pawn, world) || !read_role(pawn, expected_role(seat))) return false;
+        if (!available() || !live(world) || scope.empty() || visit.empty() || map.empty() || map == title)
+            return "party_projection_world_unavailable";
+        if (!live(driver) || object_field(world, STR("NetDriver")) != driver || object_field(driver, STR("World")) != world ||
+            object_field(driver, STR("ServerConnection")) != server)
+            return "party_projection_driver_changed";
 
         if (seat == party::Seat::guest)
         {
             if (!live(server) || object_field(server, STR("Driver")) != driver ||
-                !guest::clock_visit_matches(world, visit, map) || save_scope::selected_id() != scope) return false;
+                !guest::clock_visit_matches(world, visit, map) || save_scope::selected_id() != scope)
+                return "party_projection_guest_visit_changed";
         }
         else if (server || !host_visit(visit) || !host::ordinary_active() || save_scope::selected_id() != scope ||
-            session::world_package(world) != map) return false;
+            session::world_package(world) != map)
+            return "party_projection_host_visit_changed";
 
+        if (!exact_class(pawn, player_path) || !actor_here(pawn, world) ||
+            !read_role(pawn, expected_role(seat)) || flag(pawn, STR("Dead")) != false)
+            return "party_projection_pawn_unavailable";
         if (!exact_class(controller, controller_path) || !actor_here(controller, world) ||
-            !read_role(controller, expected_role(seat)) || flag(controller, STR("Loading")) != false ||
-            object_field(pawn, STR("Controller")) != controller || object_field(controller, STR("Pawn")) != pawn ||
-            flag(pawn, STR("Dead")) != false || !exact_class(save, save_path) ||
-            object_field(pawn, STR("Save")) != save) return false;
+            !read_role(controller, expected_role(seat)) || object_field(pawn, STR("Controller")) != controller ||
+            object_field(controller, STR("Pawn")) != pawn)
+            return "party_projection_possession_changed";
+        if (!exact_class(save, save_path) || object_field(pawn, STR("Save")) != save)
+            return "party_projection_pawn_save_changed";
 
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* view = object_field(instance, STR("SaveSlot_Ref"));
-        if (!exact_class(instance, instance_path) || !exact_class(view, save_path)) return false;
-        switch (seat)
+        if (!exact_class(instance, instance_path) || !exact_class(view, save_path))
+            return "party_projection_game_save_unavailable";
+        if (seat == party::Seat::host_guest)
         {
-        case party::Seat::host:
-            return canonical == view && save == view && local_owner(controller);
-        case party::Seat::host_guest:
-            return canonical == view && save != view && selected_connection(controller, driver);
-        case party::Seat::guest:
-            return save == view && (!canonical || canonical == view) && local_owner(controller);
-        default:
-            return false;
+            // The authenticated detached roster already established possession
+            // and network readiness. Loading is meaningful on the local UI.
+            if (!selected_connection(controller, driver)) return "party_projection_detached_connection_changed";
+            return canonical == view && save != view ? std::string_view{} : "party_projection_detached_save_changed";
         }
+        if (!local_owner(controller)) return "party_projection_local_owner_changed";
+        if (flag(controller, STR("Loading")) != false) return "party_projection_local_controller_loading";
+        if (save != view || (seat == party::Seat::host ? canonical != view : canonical && canonical != view))
+            return "party_projection_local_save_changed";
+        return {};
     }
 
     U::UFunction* method(U::UObject* owner, const U::TCHAR* path, int parameters, int size, bool native)
@@ -545,7 +554,7 @@ namespace
 
 party::Result party::project(const Target& target, State state, std::optional<double> health)
 {
-    if (!qualified(target)) return {{}, "party_projection_scope_unavailable"};
+    if (const auto error = qualification_error(target); !error.empty()) return {{}, error};
     if (health && (!std::isfinite(*health) || (state == State::standing ? *health <= 0 : *health != 0)))
         return {{}, "party_projection_health_invalid"};
     if (state == State::downed) health.reset();
@@ -571,7 +580,7 @@ party::Result party::project(const Target& target, State state, std::optional<do
             !read_view(target, state)) return {{}, "party_revive_health_unavailable"};
         auto* net_update = applied_down ? (*bound)->physiology.net_update : nullptr;
         if (applied_down) discard(*bound);
-        if (!qualified(target)) return {{}, "party_revive_owner_changed"};
+        if (const auto error = qualification_error(target); !error.empty()) return {{}, error};
         const double before = hp->GetPropertyValueInContainer(target.save);
         hp->SetPropertyValueInContainer(target.save, next);
         const auto after = read_view(target, state, true);
