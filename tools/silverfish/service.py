@@ -3133,7 +3133,7 @@ class Host:
     def guest_features(self) -> dict:
         if self.resident_native_host:
             return {"native_zones": self.native_zones, "expanded_zones": self.expanded_zones,
-                    "native_loot_input": self.native_loot_input}
+                    "native_loot_input": self.native_loot_input, "native_wire_board": self.wire_board_enabled}
         return {
             "native_zones": self.native_zones, "native_zone_walls": self.native_zone_walls,
             "native_guest_controls": self.native_guest_controls,

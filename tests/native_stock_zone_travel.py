@@ -892,6 +892,7 @@ async def verify_guest_quest_row(client, quest, expected):
 
 
 async def prove_guest_board(shared, fixture, client, identity):
+    assert client.wire_board is not None, "The host did not advertise stock board support to the guest"
     await message(shared / "b-stock-board-ready.json",
                   lambda row: quick_slot_match(identity, row), timeout=10)
     menu, interaction = await open_stock_board(fixture, client, identity)
