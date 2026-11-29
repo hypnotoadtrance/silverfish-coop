@@ -264,12 +264,13 @@
         if (slot != explosion_calls.end()) *slot = {&call, source, world, media, blast, kind};
     }
 
-    void begin_explosion_actor(Iteration& call, U::UObject* actor, U::UFunction* function)
+    void begin_explosion_actor(Iteration& call, U::UObject* actor, U::UFunction* function, void* arguments)
     {
         if (!function) return;
         const auto name = function->GetFName();
         const auto graph = std::ranges::find(explosion_prop_graphs, name);
-        if ((name != stock_detonate && name != prop_broken && graph == explosion_prop_graphs.end()) ||
+        const bool mine_graph = name == stock_mine_graph;
+        if ((name != stock_detonate && name != prop_broken && !mine_graph && graph == explosion_prop_graphs.end()) ||
             !U::IsInGameThreadRaw() || guest_session || call.OriginalFunctionCallPrevented() ||
             !breakable_object(actor) || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             function->GetReturnProperty()) return;
@@ -278,30 +279,32 @@
         if (!type || !owner || actor->GetFunctionByNameInChain(name) != function) return;
         const blast_media::Media* media{};
         ExplosionSource kind{};
-        if (name == stock_detonate)
+        if (mine_graph)
         {
-            if (function->GetNumParms() || function->GetParmsSize()) return;
-            if (placed_landmine_class(type))
-            {
-                if (owner != type || !actor->HasAnyFlags(U::RF_WasLoaded) ||
-                    reflected::flag(actor, STR("bReplicates")) != false) return;
-                // The stock mine spawns the same frag particles and grenade sound.
-                media = blast_media::find("blast");
-                kind = ExplosionSource::placed_mine;
-            }
-            else
-            {
-                if (actor->HasAnyFlags(U::RF_WasLoaded) ||
-                    (owner != type && owner->GetPathName() != grenade_projectile_class)) return;
-                const auto path = type->GetPathName();
-                auto* base = reflected::find<U::UClass>(grenade_projectile_class);
-                if (!base || type == base || !type->IsChildOf(base)) return;
-                // All derived projectiles can use the stock blast if their actual
-                // explosion advertises the same authored particles and sound.
-                media = blast_media::find(path == flash_bang_class ? "flashbang" : "pipebomb");
-                kind = ExplosionSource::grenade;
-            }
+            // Detonate returns at the fuse delay. The stock latent continuation spawns the blast.
+            constexpr std::int32_t mine_blast_entry = 0xA6;
+            auto* entry = reflected::field<U::FIntProperty>(function, STR("EntryPoint"));
+            if (owner != type || !placed_landmine_class(type) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+                reflected::flag(actor, STR("bReplicates")) != false || !arguments ||
+                function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(mine_blast_entry) ||
+                !entry || entry->GetOffset_Internal() != 0 || !entry->HasAnyPropertyFlags(U::CPF_Parm) ||
+                entry->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
+                entry->GetPropertyValueInContainer(arguments) != mine_blast_entry) return;
+            media = blast_media::find("blast");
+            kind = ExplosionSource::placed_mine;
+        }
+        else if (name == stock_detonate)
+        {
+            if (function->GetNumParms() || function->GetParmsSize() || actor->HasAnyFlags(U::RF_WasLoaded) ||
+                (owner != type && owner->GetPathName() != grenade_projectile_class)) return;
+            const auto path = type->GetPathName();
+            auto* base = reflected::find<U::UClass>(grenade_projectile_class);
+            if (!base || type == base || !type->IsChildOf(base)) return;
+            // All derived projectiles can use the stock blast if their actual
+            // explosion advertises the same authored particles and sound.
+            media = blast_media::find(path == flash_bang_class ? "flashbang" : "pipebomb");
             if (!media) return;
+            kind = ExplosionSource::grenade;
         }
         else
         {
@@ -442,7 +445,7 @@
     {
         if (!function) return;
         const auto name = function->GetFName();
-        if ((name != stock_detonate && name != prop_broken && name != stock_spawn_explosion &&
+        if ((name != stock_detonate && name != prop_broken && name != stock_spawn_explosion && name != stock_mine_graph &&
             std::ranges::find(explosion_prop_graphs, name) == explosion_prop_graphs.end()) || !U::IsInGameThreadRaw())
             return;
         const auto slot = std::ranges::find_if(explosion_calls, [&call](const auto& pending) { return pending.call == &call; });

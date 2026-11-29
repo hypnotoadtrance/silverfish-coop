@@ -709,7 +709,8 @@ async def prove_stock_guest_clock(shared, worker, identity, side):
 
 async def dismount_stock_ladder(fixture, actor):
     async with asyncio.timeout(4):
-        while (reply := await fixture.action(128, actor)) == b"zone_fixture_pause_lease_unavailable":
+        while (reply := await fixture.action(128, actor)) in (
+                b"zone_fixture_pause_lease_unavailable", b"stock_ladder_fixture_waiting_for_snap"):
             await asyncio.sleep(.1)
     assert reply == b"stock-ladder-dismount-dispatched", reply
     await observe_stock_ladder(fixture, actor, "released")

@@ -133,6 +133,10 @@ namespace
         }
         if (request.action == 128 && role == Role::client && mounted)
         {
+            const auto* can_dismount = field<U::FBoolProperty>(target, STR("CanDismount"));
+            if (!can_dismount) return "stock_ladder_fixture_dismount_unavailable";
+            if (!can_dismount->GetPropertyValueInContainer(target))
+                return "stock_ladder_fixture_waiting_for_snap";
             auto* action = find<U::UFunction>(STR("/Game/Classes/Actors/Ladder_BP.Ladder_BP_C:Start/Stop_Climbing"));
             auto* start = field<U::FBoolProperty>(action, STR("Start"));
             if (!start || action->GetOuterPrivate() != target->GetClassPrivate() || action->GetNumParms() != 1 ||

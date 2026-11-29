@@ -187,11 +187,13 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
         grip = _stock_target(client, serial)
         assert grip is not None, "The stock typewriter grip changed before the guest reported its settled body"
         _write(shared, "a-stock-guest-prop-held", identity, pose=held, grip=grip)
-        await _read_host_grip(shared, "b-stock-guest-prop-held", identity)
+        host_hold = await _read_host_grip(shared, "b-stock-guest-prop-held", identity)
+        assert host_hold["serial"] == serial, host_hold
         before_turn = await _observe_stable(fixture, "local",
                                             lambda pose: _held(pose) and pose["role"] == 1
-                                            and _stock_target(client, serial) and _body_converged(pose, held, distance=20),
-                                            "the same guest stock grip before camera motion")
+                                            and _stock_target(client, serial)
+                                            and _body_converged(pose, host_hold["pose"], distance=20),
+                                            f"the same guest stock grip near host hold {host_hold['pose']['position']}")
 
         assert await _fixture(fixture, 99) == f"stock-guest-prop-turned\t{ACTOR}"
         turned_target = await wait_for(lambda: _stock_target(client, grip["grab"], grip["pose"][:3]),

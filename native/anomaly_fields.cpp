@@ -142,7 +142,7 @@ namespace
     std::array<U::FName, canister_classes.size()> canister_names;
     std::array<U::FName, 16> canister_events;
     U::FName fuel_drum, fuel_drum_graph, prop_broken, receive_tick, drum_fire_name, drum_explosion_name, standing_tank_name;
-    U::FName stock_detonate, stock_spawn_explosion;
+    U::FName stock_detonate, stock_spawn_explosion, stock_mine_graph;
     std::array<U::FName, 3> explosion_prop_graphs;
     U::FName user_construction_script, scrap_wood_post_name;
     std::array<U::FName, 5> fixed_prop_events;
@@ -2986,6 +2986,7 @@ namespace silverfish::native_anomaly_fields
         drum_fire_name = U::FName{STR("Fire_Molotov_C"), U::FNAME_Add};
         drum_explosion_name = U::FName{STR("ExplosionActor_BP_C"), U::FNAME_Add};
         stock_detonate = U::FName{STR("Detonate"), U::FNAME_Add};
+        stock_mine_graph = U::FName{STR("ExecuteUbergraph_Eqp_LandMine"), U::FNAME_Add};
         stock_spawn_explosion = U::FName{STR("SpawnExplosion"), U::FNAME_Add};
         explosion_prop_graphs = {
             U::FName{STR("ExecuteUbergraph_Prop_PropaneTank_Small"), U::FNAME_Add},
@@ -3062,7 +3063,7 @@ namespace silverfish::native_anomaly_fields
                 {
                     begin_resident_trap_contact(call, actor, function);
                     begin_drum_break(call, actor, function);
-                    begin_explosion_actor(call, actor, function);
+                    begin_explosion_actor(call, actor, function, locals);
                     begin_fixed_explosion(call, actor, function, locals);
                 }
                 if (stock_event_post != H::ERROR_ID)
@@ -3081,7 +3082,7 @@ namespace silverfish::native_anomaly_fields
                 {
                     begin_resident_trap_contact(call, actor, frame.Node());
                     begin_drum_break(call, actor, frame.Node());
-                    begin_explosion_actor(call, actor, frame.Node());
+                    begin_explosion_actor(call, actor, frame.Node(), frame.Locals());
                     begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
                 }
                 if (stock_script_post != H::ERROR_ID)
@@ -3100,7 +3101,7 @@ namespace silverfish::native_anomaly_fields
                 {
                     begin_resident_trap_contact(call, actor, frame.Node());
                     begin_drum_break(call, actor, frame.Node());
-                    begin_explosion_actor(call, actor, frame.Node());
+                    begin_explosion_actor(call, actor, frame.Node(), frame.Locals());
                     begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
                 }
                 if (stock_internal_post != H::ERROR_ID)
