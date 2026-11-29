@@ -264,7 +264,12 @@ namespace
         if (role == Role::client)
         {
             if (request.action == 55) return stock_cook_eat(seat, pot, ready, local, request.pawn == "empty");
-            if (request.action == 56) return std::format("stock-cook-state\t{}\t-\t{:.6f}", local.read(), remaining);
+            if (request.action == 56)
+            {
+                if (request.pawn == "seed" && (remaining != 0. || !local.seed()))
+                    return "stock_cook_fixture_local_seed_unverified";
+                return std::format("stock-cook-state\t{}\t-\t{:.6f}", local.read(), remaining);
+            }
             return "stock_cook_guest_action_unavailable";
         }
 

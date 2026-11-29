@@ -871,9 +871,8 @@ def cook_state(raw):
 
 async def prove_guest_cooked_meal(shared, fixture, client, identity):
     await message(shared / "b-stock-cooked-meal-staged.json", lambda row: quick_slot_match(identity, row), timeout=12)
-    async with asyncio.timeout(8):
-        while abs(cook_state(await fixture.action(56))[0][0] - 55) > .6:
-            await asyncio.sleep(.1)
+    local, _, ready = cook_state(await fixture.action(56, "seed"))
+    assert local[0] == 55 and local[1] == 50 and ready == 0, (local, ready)
     baseline = len(worker_events(client.control))
     retry = {b"stock_cook_approach_not_arrived", b"zone_fixture_pause_lease_unavailable"}
     async with asyncio.timeout(8):
