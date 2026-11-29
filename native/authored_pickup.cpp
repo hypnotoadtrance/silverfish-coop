@@ -1549,12 +1549,17 @@ namespace
     U::UObject* cabinet_client_pawn(U::UObject* actor, U::UFunction* function, const void* args)
     {
         if (!args || !live(actor)) return nullptr;
+        static const U::FName small_cabinet{STR("LootCabnet_Small_BP_C")};
+        static const U::FName large_cabinet{STR("LootCabnet_Large_BP_C")};
+        auto* type = actor->GetClassPrivate();
+        if (!type || function->GetOuterPrivate() != type ||
+            (type->GetFName() != small_cabinet && type->GetFName() != large_cabinet)) return nullptr;
         const auto path = actor->GetPathName();
         const auto entry = std::ranges::find_if(cabinet_inputs, [&](const CabinetInput& value) {
             return path == value.actor;
         });
         if (entry == cabinet_inputs.end() || !env("SILVERFISH_COOP_NATIVE_INTERACT_INPUT") || !exact(actor, entry->actor_class) ||
-            function != find<U::UFunction>(entry->callback) || function->GetOuterPrivate() != actor->GetClassPrivate() ||
+            function != find<U::UFunction>(entry->callback) ||
             function->GetNumParms() != 2 || function->GetParmsSize() != 2 * sizeof(void*) ||
             function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             !actor->HasAnyFlags(U::RF_WasLoaded) || !boolean(actor, STR("bReplicates"), false) ||
@@ -1601,7 +1606,9 @@ namespace
         if (name != interact_name && name != put_name && name != pickup_name && name != add_name) return;
         if (name == interact_name)
         {
-            if (function == interaction(false) && args)
+            static const U::FName item_owner{STR("Item_Master_BP_C")};
+            auto* function_owner = function->GetOuterPrivate();
+            if (args && function_owner && function_owner->GetFName() == item_owner && function == interaction(false))
             {
                 auto* pawn = read(field<U::FObjectProperty>(function, STR("Player")), args);
                 auto* hit = read(field<U::FObjectProperty>(function, STR("HitComponent")), args);
@@ -1616,17 +1623,19 @@ namespace
                 if (call.OriginalFunctionCallPrevented()) silverfish::native_interaction_input::consume_current_press(pawn);
                 return;
             }
-        }
-        if (name == interact_name && function == find<U::UFunction>(secure_locker_input) &&
-            exact(context, secure_locker_class) && context->GetPathName() == trench_savlo_locker)
-        {
-            for (const auto& scope : scopes)
+            static const U::FName locker_owner{STR("LootLocker_Secure_BP_C")};
+            if (function_owner && function_owner == context->GetClassPrivate() && function_owner->GetFName() == locker_owner &&
+                context->GetPathName() == trench_savlo_locker && exact(context, secure_locker_class) &&
+                function == find<U::UFunction>(secure_locker_input))
             {
-                if (scope.profile && scope.profile->source == "trench-savlo-keycard" && !scope.host && local_scope(scope) &&
-                    static_cast<U::AActor*>(context)->GetWorld() == scope.world.Get())
+                for (const auto& scope : scopes)
                 {
-                    call.PreventOriginalFunctionCall();
-                    return;
+                    if (scope.profile && scope.profile->source == "trench-savlo-keycard" && !scope.host && local_scope(scope) &&
+                        static_cast<U::AActor*>(context)->GetWorld() == scope.world.Get())
+                    {
+                        call.PreventOriginalFunctionCall();
+                        return;
+                    }
                 }
             }
         }

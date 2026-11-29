@@ -170,7 +170,10 @@ namespace
 
         bool bind(U::UObject* lift)
         {
-            if (!exact(lift, lift_type) || lift->GetPathName() != lift_path) return false;
+            static const U::FName lift_name{STR("RailLift_BP_C")};
+            auto* type = lift ? lift->GetClassPrivate() : nullptr;
+            if (!type || type->GetFName() != lift_name || !exact(lift, lift_type) || lift->GetPathName() != lift_path)
+                return false;
             world = static_cast<U::AActor*>(lift)->GetWorld();
             if (!live(world) || world->GetPathName() != world_path || !stock_actor(lift, world) ||
                 static_cast<U::AActor*>(lift)->GetLevel() != object(world, STR("PersistentLevel"))) return false;

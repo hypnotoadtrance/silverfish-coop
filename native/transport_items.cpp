@@ -185,6 +185,7 @@ namespace
         Unreal::FName backpack_quick_split{STR("QuickSplitStack")};
         Unreal::FName backpack_quick_stack{STR("QuickStack")};
         Unreal::FName interact_stash{STR("SendInteractionToActor")};
+        Unreal::FName stash_owner{STR("Stash_Master_BP_C")};
         Unreal::FName save_stash{STR("Save_StashToGI")};
         Unreal::FName save_shop{STR("SaveInventory")};
         Unreal::FName begin_take{STR("InitiateItemTake")};
@@ -2995,7 +2996,8 @@ namespace
         }
         const auto name = function->GetNamePrivate();
         if (!scope.host && !resident_transport.scope.empty() &&
-            (name == entries->save_stash || name == entries->interact_stash))
+            (name == entries->save_stash || name == entries->interact_stash) &&
+            function->GetOuterPrivate() && function->GetOuterPrivate()->GetFName() == entries->stash_owner)
         {
             namespace items = silverfish::native_guest_item;
             auto* owner = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, stash_actor_path);
