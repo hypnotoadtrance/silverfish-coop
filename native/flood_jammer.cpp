@@ -1,15 +1,21 @@
 #include "flood_jammer.hpp"
+#include "guest_drop_projection.hpp"
 #include "interaction_input.hpp"
+#include "session_observation.hpp"
 #include "shared_loot.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <format>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -140,6 +146,7 @@ namespace
     {
         const U::TCHAR *world, *jammer, *trigger, *quest;
         int salt, faction, advantage;
+        std::string_view objective_row;
     };
 
     constexpr std::array jammer_profiles{
@@ -147,18 +154,20 @@ namespace
             STR("/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P.RuinFeilds_P"),
             STR("/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P.RuinFeilds_P:PersistentLevel.SignalJammer_BP_C_1"),
             STR("/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P.RuinFeilds_P:PersistentLevel.Quest_Trigger_BP_C_1"),
-            STR("Jmr_FloodPlains"), 112725360, 2, 75},
+            STR("Jmr_FloodPlains"), 112725360, 2, 75, "native-flood-jammer-objective"},
         JammerProfile{
             STR("/Game/Classes/Maps/Maps_OverWorld/Lake_01_P.Lake_01_P"),
             STR("/Game/Classes/Maps/Maps_OverWorld/Lake_01_P.Lake_01_P:PersistentLevel.SignalJammer_BP_C_1"),
             STR("/Game/Classes/Maps/Maps_OverWorld/Lake_01_P.Lake_01_P:PersistentLevel.Quest_Trigger_BP_C_1"),
-            STR("Jmr_Lake"), 343288032, 8, 50},
+            STR("Jmr_Lake"), 343288032, 8, 50, "native-lake-jammer-objective"},
         JammerProfile{
             STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P"),
             STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.SignalJammer_BP_C_1"),
             STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.Quest_Trigger_BP_C_1"),
-            STR("Jmr_CrossRoads"), 524500608, 8, 50},
+            STR("Jmr_CrossRoads"), 524500608, 8, 50, "native-crossroads-jammer-objective"},
     };
+
+    using TransformValues = std::array<double, 9>;
 
     struct ProjectionReader
     {
@@ -168,9 +177,153 @@ namespace
         U::FBoolProperty *destroying{}, *hidden{};
         U::FByteProperty* role{};
         Clock::time_point retry{};
+        bool observed{};
+        TransformValues last_pose{};
+        bool last_collision{};
+        std::string pose_row;
     };
 
     thread_local ProjectionReader projection;
+
+    U::AActor* qualified_jammer(U::UWorld* world, const JammerProfile& profile, bool immediate = false)
+    {
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!live(level)) return nullptr;
+        if (projection.world.Get() != world || projection.level.Get() != level || projection.profile != &profile)
+        {
+            if (level->GetPathName() != std::wstring{profile.world} + STR(":PersistentLevel")) return nullptr;
+            projection = {};
+            projection.profile = &profile;
+            projection.world = world;
+            projection.level = level;
+        }
+        auto* actor = projection.actor.Get();
+        if (!actor)
+        {
+            const auto now = Clock::now();
+            if (!immediate && now < projection.retry) return nullptr;
+            projection.retry = now + std::chrono::milliseconds(750);
+            actor = silverfish::weather_reflection::find(profile.jammer);
+            if (!exact(actor, jammer_type) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+                static_cast<U::AActor*>(actor)->GetWorld() != world || static_cast<U::AActor*>(actor)->GetLevel() != level)
+                return nullptr;
+            projection.capsule = field<U::FObjectProperty>(actor, STR("Capsule"));
+            projection.root = field<U::FObjectProperty>(actor, STR("RootComponent"));
+            projection.destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+            projection.hidden = field<U::FBoolProperty>(actor, STR("bHidden"));
+            projection.role = field<U::FByteProperty>(actor, STR("Role"));
+            if (!projection.capsule || !projection.root || !projection.destroying ||
+                !projection.hidden || !projection.role) return nullptr;
+            projection.actor = actor;
+        }
+        auto* jammer = static_cast<U::AActor*>(actor);
+        if (!live(actor) || projection.destroying->GetPropertyValueInContainer(actor) ||
+            jammer->GetWorld() != world || jammer->GetLevel() != level)
+        {
+            projection.actor.Reset();
+            return nullptr;
+        }
+        const auto component = [actor](U::FObjectProperty* property) {
+            return property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(actor));
+        };
+        auto* capsule = component(projection.capsule);
+        if (!projection.capsule_type.Get())
+            projection.capsule_type = find<U::UClass>(STR("/Script/Engine.CapsuleComponent"));
+        if (!live(capsule) || capsule != component(projection.root) || capsule->GetOuterPrivate() != actor ||
+            !projection.capsule_type.Get() || capsule->GetClassPrivate() != projection.capsule_type.Get()) return nullptr;
+        projection.observed = true;
+        return jammer;
+    }
+
+    bool valid_pose(const TransformValues& values)
+    {
+        for (std::size_t index = 0; index < values.size(); ++index)
+        {
+            const auto value = values[index];
+            const double limit = index < 3 ? 1e7 : index < 6 ? 360. : 100.;
+            if (!std::isfinite(value) || std::abs(value) > limit || (index >= 6 && value == 0.)) return false;
+        }
+        return true;
+    }
+
+    TransformValues jammer_pose(U::AActor* jammer)
+    {
+        const auto location = jammer->K2_GetActorLocation();
+        const auto rotation = jammer->K2_GetActorRotation();
+        const auto scale = jammer->GetActorScale3D();
+        return {location.X(), location.Y(), location.Z(),
+            rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll(), scale.X(), scale.Y(), scale.Z()};
+    }
+
+    bool hidden_jammer(U::AActor* jammer)
+    {
+        return projection.hidden->GetPropertyValueInContainer(jammer) && !jammer->GetActorEnableCollision();
+    }
+
+    struct MutedJammer
+    {
+        U::FWeakObjectPtr actor, audio;
+        float volume{};
+    };
+    thread_local MutedJammer muted_jammer;
+
+    const JammerProfile* profile_in_world(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world)) return nullptr;
+        static thread_local U::FWeakObjectPtr last_world;
+        static thread_local const JammerProfile* cached{};
+        if (last_world.Get() == world) return cached;
+        const auto path = world->GetPathName();
+        const auto profile = std::ranges::find(jammer_profiles, path, &JammerProfile::world);
+        cached = profile == jammer_profiles.end() ? nullptr : &*profile;
+        last_world = world;
+        return cached;
+    }
+
+    void set_jammer_audio(U::AActor* jammer, bool mute)
+    {
+        namespace reflect = silverfish::weather_reflection;
+        auto* actor = muted_jammer.actor.Get();
+        auto* audio = object(jammer, STR("Audio"));
+        if (actor != jammer || muted_jammer.audio.Get() != audio) muted_jammer = {};
+        if (!reflect::exact(audio, STR("/Script/Engine.AudioComponent")) || audio->GetOuterPrivate() != jammer ||
+            object(audio, STR("AttachParent")) != object(jammer, STR("RootComponent"))) return;
+        auto* sound = object(audio, STR("Sound"));
+        auto* volume = field<U::FFloatProperty>(audio, STR("VolumeMultiplier"));
+        if (!live(sound) || sound->GetPathName() !=
+                STR("/Game/Assets/Sounds/WAVs/Ambiant_Wav/sw_Amb_PhoneBox_LP.sw_Amb_PhoneBox_LP") || !volume) return;
+        constexpr auto setter = STR("/Script/Engine.AudioComponent:SetVolumeMultiplier");
+        if (mute && muted_jammer.actor.Get() != jammer)
+        {
+            const auto old = volume->GetPropertyValueInContainer(audio);
+            if (std::isfinite(old) && reflect::set_float(audio, setter, STR("NewVolumeMultiplier"), 0.))
+                muted_jammer = {jammer, audio, old};
+        }
+        else if (!mute && muted_jammer.actor.Get() == jammer &&
+                 reflect::set_float(audio, setter, STR("NewVolumeMultiplier"), muted_jammer.volume))
+            muted_jammer = {};
+    }
+
+    bool poses_match(const TransformValues& local, const TransformValues& desired)
+    {
+        if (!valid_pose(local)) return false;
+        for (std::size_t index = 0; index < local.size(); ++index)
+        {
+            auto delta = local[index] - desired[index];
+            if (index >= 3 && index < 6) delta = std::remainder(delta, 360.);
+            if (std::abs(delta) > (index < 6 ? .1 : .005)) return false;
+        }
+        return true;
+    }
+
+    bool place_jammer(U::AActor* jammer, const TransformValues& values)
+    {
+        if (poses_match(jammer_pose(jammer), values)) return true;
+        if (!silverfish::native_actor_pose::set_location_rotation(jammer,
+            {values[0], values[1], values[2]}, {values[3], values[4], values[5]})) return false;
+        jammer->SetActorScale3D(U::FVector{values[6], values[7], values[8]});
+        return poses_match(jammer_pose(jammer), values);
+    }
 
     int read_projection(const Lua& lua)
     {
@@ -187,26 +340,10 @@ namespace
         const auto profile = std::ranges::find(jammer_profiles, requested_world, &JammerProfile::world);
         if (profile == jammer_profiles.end()) return 0;
 
-        auto* world = projection.world.Get();
+        auto* world = U::Cast<U::UWorld>(projection.world.Get());
         if (projection.profile != &*profile || reinterpret_cast<Address>(world) != requested_address)
-        {
-            world = find<U::UWorld>(profile->world);
-            if (!live(world) || reinterpret_cast<Address>(world) != requested_address) return 0;
-            projection = {};
-            projection.profile = &*profile;
-            projection.world = world;
-        }
-        if (!live(world)) return 0;
-
-        auto* level = object(world, STR("PersistentLevel"));
-        if (!live(level)) return 0;
-        if (projection.level.Get() != level)
-        {
-            if (level->GetPathName() != requested_world + STR(":PersistentLevel")) return 0;
-            projection.level = level;
-            projection.actor.Reset();
-            projection.retry = {};
-        }
+            world = silverfish::weather_reflection::find<U::UWorld>(profile->world);
+        if (!live(world) || reinterpret_cast<Address>(world) != requested_address) return 0;
         if (qualified)
         {
             const auto requested_pawn = static_cast<Address>(lua.get_integer());
@@ -223,62 +360,16 @@ namespace
                 return 0;
         }
 
-        auto* actor = projection.actor.Get();
-        if (!actor)
-        {
-            const auto now = Clock::now();
-            if (now < projection.retry) return 0;
-            projection.retry = now + std::chrono::milliseconds(750);
-            actor = find<U::UObject>(profile->jammer);
-            if (!exact(actor, jammer_type) || static_cast<U::AActor*>(actor)->GetWorld() != world ||
-                static_cast<U::AActor*>(actor)->GetLevel() != level) return 0;
-            projection.capsule = field<U::FObjectProperty>(actor, STR("Capsule"));
-            projection.root = field<U::FObjectProperty>(actor, STR("RootComponent"));
-            projection.destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-            projection.hidden = field<U::FBoolProperty>(actor, STR("bHidden"));
-            projection.role = field<U::FByteProperty>(actor, STR("Role"));
-            if (!projection.capsule || !projection.root || !projection.destroying ||
-                !projection.hidden || !projection.role) return 0;
-            projection.actor = actor;
-        }
-        auto* jammer = static_cast<U::AActor*>(actor);
-        if (!live(actor) || projection.destroying->GetPropertyValueInContainer(actor) ||
-            jammer->GetWorld() != world || jammer->GetLevel() != level)
-        {
-            projection.actor.Reset();
-            return 0;
-        }
-        const auto component = [actor](U::FObjectProperty* property) {
-            return property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(actor));
-        };
-        auto* capsule = component(projection.capsule);
-        auto* capsule_type = projection.capsule_type.Get();
-        if (!capsule_type)
-        {
-            capsule_type = find<U::UClass>(STR("/Script/Engine.CapsuleComponent"));
-            projection.capsule_type = capsule_type;
-        }
-        if (!live(capsule) || capsule != component(projection.root) ||
-            capsule->GetOuterPrivate() != actor || !capsule_type || capsule->GetClassPrivate() != capsule_type) return 0;
-
-        if (hosting && (projection.role->GetPropertyValueInContainer(actor) != 3 ||
-            (projection.hidden->GetPropertyValueInContainer(actor) && !jammer->GetActorEnableCollision())))
+        auto* jammer = qualified_jammer(world, *profile);
+        if (!jammer) return 0;
+        if (hosting && (projection.role->GetPropertyValueInContainer(jammer) != 3 || hidden_jammer(jammer)))
         {
             lua.set_string("omit");
             return 1;
         }
 
-        const auto location = jammer->K2_GetActorLocation();
-        const auto rotation = jammer->K2_GetActorRotation();
-        const auto scale = jammer->GetActorScale3D();
-        const std::array values{location.X(), location.Y(), location.Z(),
-            rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll(), scale.X(), scale.Y(), scale.Z()};
-        for (std::size_t index = 0; index < values.size(); ++index)
-        {
-            const auto value = values[index];
-            const double limit = index < 3 ? 1e7 : index < 6 ? 360.0 : 100.0;
-            if (!std::isfinite(value) || std::abs(value) > limit || (index >= 6 && value == 0)) return 0;
-        }
+        const auto values = jammer_pose(jammer);
+        if (!valid_pose(values)) return 0;
         lua.set_string("pose");
         for (const auto value : values) lua.set_number(value);
         return 10;
@@ -309,6 +400,7 @@ namespace
         std::array<Guest, 4> guests{};
         Clock::time_point until{};
         Proof proof{};
+        std::string resident_objective;
     };
 
     Scope scope;
@@ -570,6 +662,19 @@ namespace
         return 2;
     }
 
+    std::string_view prepare_watch(Address host, Address save, U::UWorld* expected_world = nullptr)
+    {
+        if (address(scope.host.Get()) == host && address(scope.save.Get()) == save &&
+            (!expected_world || scope.world.Get() == expected_world) && current(scope)) return {};
+        scope = {};
+        Scope next;
+        if (!bind(host, save, next) || (expected_world && next.world.Get() != expected_world))
+            return "stock_jammer_authority_unqualified";
+        if (const auto reason = actors(next); !reason.empty()) return reason;
+        scope = std::move(next);
+        return {};
+    }
+
     int watch(const Lua& lua)
     {
         if (!available()) return reply(lua, false, "stock_jammer_observer_unavailable");
@@ -583,14 +688,8 @@ namespace
             if (value <= 0) return reply(lua, false, "stock_jammer_scope_arguments");
             addresses[static_cast<std::size_t>(index)] = static_cast<Address>(value);
         }
-        if (address(scope.host.Get()) != addresses[0] || address(scope.save.Get()) != addresses[1] || !current(scope))
-        {
-            scope = {};
-            Scope next;
-            if (!bind(addresses[0], addresses[1], next)) return reply(lua, false, "stock_jammer_authority_unqualified");
-            if (const auto reason = actors(next); !reason.empty()) return reply(lua, false, reason);
-            scope = std::move(next);
-        }
+        if (const auto reason = prepare_watch(addresses[0], addresses[1]); !reason.empty())
+            return reply(lua, false, reason);
         scope.guests = {};
         for (int index = 2; index < argc; index += 2)
             scope.guests[static_cast<std::size_t>((index - 2) / 2)] = {addresses[index], addresses[index + 1]};
@@ -628,6 +727,118 @@ namespace
 
 namespace silverfish::native_flood_jammer
 {
+    void append_ordinary_objective(std::string& frame, const session_observation::Snapshot& connection)
+    {
+        if (!available() || connection.server_connection || connection.pawns.empty()) return;
+        const auto* profile = profile_in_world(connection.world);
+        if (!profile)
+        {
+            if (scope.profile) scope = {};
+            return;
+        }
+        const auto& host = connection.pawns.front();
+        if (!host.actor || !host.save) return;
+        static thread_local U::FWeakObjectPtr failed_host, failed_world;
+        static thread_local Clock::time_point retry;
+        const auto now = Clock::now();
+        if (now < retry && failed_host.Get() == host.actor && failed_world.Get() == connection.world) return;
+        if (!prepare_watch(address(host.actor), address(host.save), connection.world).empty())
+        {
+            failed_host = host.actor;
+            failed_world = connection.world;
+            retry = now + std::chrono::milliseconds(750);
+            return;
+        }
+        scope.guests = {};
+        std::size_t guest_count = 0;
+        for (const auto& guest : std::span{connection.pawns}.subspan(1))
+        {
+            if (guest_count == scope.guests.size()) break;
+            if (!guest.actor || !guest.save || guest.save == host.save) continue;
+            scope.guests[guest_count++] = {address(guest.actor), address(guest.save)};
+        }
+        scope.until = now + lease;
+        const auto& proof = scope.proof;
+        if (!proof.observed) return;
+        if (scope.resident_objective.empty())
+        {
+            const auto step = [](int value) { return value == absent ? std::string("-") : std::to_string(value); };
+            scope.resident_objective = std::format("{}\t{}\tSignalJammer_BP_C {}\tQuest_Trigger_BP_C {}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                profile->objective_row, connection.map, RC::to_utf8_string(profile->jammer),
+                RC::to_utf8_string(profile->trigger), proof.state, step(proof.before.step), step(proof.after.step),
+                proof.before.xp, proof.after.xp, proof.role,
+                proof.pawn.empty() ? "-" : proof.pawn, proof.projectile.empty() ? "-" : proof.projectile);
+        }
+        frame.append(scope.resident_objective);
+    }
+
+    std::string_view observe_ordinary_projection(U::UWorld* world)
+    {
+        const auto* profile = profile_in_world(world);
+        if (!profile) return {};
+        auto* jammer = qualified_jammer(world, *profile);
+        if (!jammer)
+        {
+            if (projection.world.Get() == world && projection.observed && !projection.actor.Get())
+                return "hidden";
+            return {};
+        }
+        if (projection.role->GetPropertyValueInContainer(jammer) != 3) return {};
+        if (hidden_jammer(jammer)) return "hidden";
+        const auto pose = jammer_pose(jammer);
+        if (!valid_pose(pose) || projection.hidden->GetPropertyValueInContainer(jammer)) return {};
+        const bool collision = jammer->GetActorEnableCollision();
+        if (projection.pose_row.empty() || projection.last_collision != collision || projection.last_pose != pose)
+        {
+            projection.last_pose = pose;
+            projection.last_collision = collision;
+            projection.pose_row = std::format("pose,{},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.6f},{:.6f},{:.6f}",
+                collision ? 1 : 0, pose[0], pose[1], pose[2], pose[3], pose[4], pose[5], pose[6], pose[7], pose[8]);
+        }
+        return projection.pose_row;
+    }
+
+    bool apply_ordinary_projection(U::UWorld* world, std::string_view state)
+    {
+        const auto* profile = profile_in_world(world);
+        if (!profile) return false;
+        auto* jammer = qualified_jammer(world, *profile, true);
+        if (state == "hidden")
+        {
+            if (!jammer) return !silverfish::weather_reflection::find(profile->jammer);
+            jammer->SetActorEnableCollision(false);
+            jammer->SetActorHiddenInGame(true);
+            set_jammer_audio(jammer, true);
+            return hidden_jammer(jammer);
+        }
+        if (!jammer || (!state.starts_with("pose,0,") && !state.starts_with("pose,1,"))) return false;
+        const bool collision = state[5] == '1';
+        state.remove_prefix(7);
+        TransformValues values{};
+        for (std::size_t index = 0; index < values.size(); ++index)
+        {
+            const auto separator = state.find(',');
+            const auto field = state.substr(0, separator);
+            if (field.empty() || (separator == state.npos) != (index + 1 == values.size())) return false;
+            const auto* end = field.data() + field.size();
+            const auto parsed = std::from_chars(field.data(), end, values[index]);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+            if (separator != state.npos) state.remove_prefix(separator + 1);
+        }
+        if (!valid_pose(values)) return false;
+        const auto previous = jammer_pose(jammer);
+        if (!valid_pose(previous)) return false;
+        if (!place_jammer(jammer, values))
+        {
+            place_jammer(jammer, previous);
+            return false;
+        }
+        if (projection.hidden->GetPropertyValueInContainer(jammer)) jammer->SetActorHiddenInGame(false);
+        if (jammer->GetActorEnableCollision() != collision) jammer->SetActorEnableCollision(collision);
+        set_jammer_audio(jammer, false);
+        return !projection.hidden->GetPropertyValueInContainer(jammer) && jammer->GetActorEnableCollision() == collision;
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
@@ -643,7 +854,12 @@ namespace silverfish::native_flood_jammer
     void uninstall_hooks()
     {
         installed.store(false, std::memory_order_release);
-        if (U::IsInGameThreadRaw()) scope = {};
+        if (U::IsInGameThreadRaw())
+        {
+            scope = {};
+            projection = {};
+            muted_jammer = {};
+        }
         for (auto& callback : callbacks)
         {
             if (callback != H::ERROR_ID) H::UnregisterCallback(callback);

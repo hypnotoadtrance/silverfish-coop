@@ -297,6 +297,8 @@ async def catalog(host, bridge, actor, selected_board=None, *, specialized=(), e
 
 
 async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None):
+    from . import native_resident_scientist
+
     if verb not in {"start", "turnin"} or not quest_id(quest):
         raise party.RuleError("native_board_contract_arguments")
     require_visit(host, visit)
@@ -304,7 +306,11 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
     turning_in = verb == "turnin"
     prior = host.party.get("native_quests", {}).get(quest, {})
     if turning_in and prior.get("step") == COMPLETE:
-        return {"effect": "native_quest_already_settled", **prior}
+        result = {"effect": "native_quest_already_settled", **prior}
+        projection = getattr(host, "scientist_awards", {}).get((actor, quest))
+        if projection and projection[0] == (host.zone_epoch, pawn, board):
+            result[native_resident_scientist.AWARD_KEY] = projection[1]
+        return result
 
     host.transitioning = True
     try:
@@ -352,7 +358,13 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
         host.native_checkpoint_unsafe = False
         host.control.event("native_board_contract_applied", board=board, **record,
                            bridge_reply_bytes=result.get("bridge_reply_bytes"))
-        return {"effect": "native_quest_changed", **record}
+        answer = {"effect": "native_quest_changed", **record}
+        if award := result.get(native_resident_scientist.AWARD_KEY):
+            if not hasattr(host, "scientist_awards"):
+                host.scientist_awards = {}
+            host.scientist_awards[(actor, quest)] = ((host.zone_epoch, pawn, board), award)
+            answer[native_resident_scientist.AWARD_KEY] = award
+        return answer
     except (OSError, RuntimeError, ValueError, KeyError):
         if host.native_checkpoint_unsafe:
             host.stopping = True

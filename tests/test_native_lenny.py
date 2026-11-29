@@ -50,6 +50,15 @@ class LennyObjectiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(host.pending_host_save, False)
         self.assertFalse(host.native_checkpoint_unsafe)
 
+    async def test_resident_stock_receipt_can_recover_missing_sidecar_without_a_save(self):
+        proof = self.proof()
+        host = self.host(proof)
+        del host.party["native_quests"]
+        await lenny.observe(host, object(), resident=True)
+        self.assertEqual(host.party["native_quests"][lenny.SPEC.quest]["actor"], "guest-character")
+        self.assertTrue(host.pending_host_save)
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_target_alias_and_wrong_death_flag_do_not_commit(self):
         proof = self.proof()
         host = self.host(proof)

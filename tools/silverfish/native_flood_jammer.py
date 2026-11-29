@@ -5,6 +5,7 @@ import time
 
 from . import native_loot, native_rewards, native_spratt, native_wire_quest, party
 from .authored_loot import same_pose, valid_item_transform
+from .native_anomaly_effects import _current_roster, _project_resident_roster, _resident_roster_reply
 from .native_gold import valid_guid
 from .travel import BLACK_MARKET, BOROUGH, CROSSROADS, LAKE, OBSERVATORY, RAIL_YARD
 
@@ -76,6 +77,40 @@ QUEST_ID, JAMMER, TRIGGER = FLOOD.quest, FLOOD.jammer, FLOOD.trigger
 PREFLIGHT, APPROACH, AIM, START, TURN_IN = map(FLOOD.command, ("preflight", "approach", "aim", "start", "turn-in"))
 STEPS = {None, -10, -7, 1, 2}
 POSE = "native_jammer_pose"
+RESIDENT = "native-resident-jammer-project"
+RESIDENT_STATE = "native_resident_jammer_state"
+RESIDENT_VIEW = "native_resident_jammer_view"
+
+
+def valid_resident_state(state):
+    if type(state) is not str or not state.isascii() or len(state) > 220 or any(ch in state for ch in "\t\r\n"):
+        return False
+    if state == "hidden":
+        return True
+    fields = state.split(",")
+    if len(fields) != 11 or fields[0] != "pose" or fields[1] not in {"0", "1"}:
+        return False
+    try:
+        axes = [float(axis) for axis in fields[2:]]
+    except ValueError:
+        return False
+    return valid_item_transform({"position": axes[:3], "rotation": axes[3:6], "scale": axes[6:]})
+
+
+def resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-jammer-reply", RESIDENT_VIEW)
+
+
+class JammerPlayback:
+    def __init__(self):
+        self.applied = None
+        self.retry = None
+
+    async def project(self, client, frame, visit):
+        if not _current_roster(client, frame, visit) or visit[2] not in OBJECTIVES:
+            return
+        if valid_resident_state(state := frame.get("state")):
+            await _project_resident_roster(self, client, visit, RESIDENT, RESIDENT_VIEW, [state])
 
 
 def _pawn(host, actor, spec):
@@ -268,7 +303,7 @@ async def act(host, bridge, actor, action, *, selected_board=None):
         host.transitioning = False
 
 
-async def observe(host, bridge):
+async def observe(host, bridge, *, resident=False):
     snapshot = host.last_game
     spec = OBJECTIVES.get(snapshot.get("map"))
     if (not spec or not host.native_guest or not host.native_zones or not host.native_profile or host.stopping
@@ -279,6 +314,12 @@ async def observe(host, bridge):
     if (proof.get("map"), proof.get("jammer"), proof.get("trigger")) != (spec.objective_map, spec.jammer, spec.trigger):
         return
     if proof.get("state", "").startswith("mutation_unverified_"):
+        if resident:
+            witness = (host.zone_epoch, proof["state"])
+            if getattr(host, "_resident_jammer_failed_witness", None) != witness:
+                host._resident_jammer_failed_witness = witness
+                host.control.event("native_jammer_observation_unverified", map=spec.objective_map, reason=proof["state"])
+            return
         host.native_checkpoint_unsafe = host.stopping = True
         raise RuntimeError("The stock jammer changed game state without a verified objective readback")
     expected = {"stock_objective_verified": (1, 2, 0), "stock_force_complete_verified": (None, -7, 1)}.get(proof.get("state"))

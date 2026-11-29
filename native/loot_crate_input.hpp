@@ -1,16 +1,39 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace RC::LuaMadeSimple
 {
     class Lua;
 }
 
-namespace RC::Unreal { class UObject; }
+namespace RC::Unreal { class UObject; class UWorld; }
 
 namespace silverfish::native_loot_crate_input
 {
+    struct ResidentLockpick
+    {
+        std::uint64_t sequence{};
+        std::string actor, guid;
+        int before{}, spent{};
+        bool unlocked{}, hinged{};
+    };
+
+    std::optional<ResidentLockpick> peek_resident_lockpick(RC::Unreal::UObject* pawn);
+    void consume_resident_lockpick(std::uint64_t sequence);
+
+    // The caller verifies the host seat and exact admitted guest save.
+    std::string settle_resident_lockpick(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, std::string_view operation, std::string_view actor, std::string_view guid,
+        bool unlocked, int before, bool spent, bool hinged);
+
+    void append_host_crate_unlocks(std::string& frame, RC::Unreal::UWorld* world, std::string_view area);
+    bool project_resident_crate_unlock(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        std::string_view identity);
+
     void observe_hinged_pick(RC::Unreal::UObject* actor);
     bool consume_vehicle_pry(RC::Unreal::UObject* crate, RC::Unreal::UObject* pawn);
     bool consume_guest_open(RC::Unreal::UObject* crate, RC::Unreal::UObject* pawn, std::uint64_t sequence);

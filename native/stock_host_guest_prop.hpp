@@ -71,5 +71,6 @@ namespace silverfish::native_stock_host_guest_prop
     bool queue_pose(std::string_view lease, const Pose& pose);
     void tick(RC::Unreal::UWorld* current_world);
     std::string held_rows(RC::Unreal::UWorld* current_world);
+    bool ordinary_guest_holds_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, RC::Unreal::UObject* canonical);
     void clear();
 }

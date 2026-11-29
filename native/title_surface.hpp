@@ -37,6 +37,14 @@ namespace silverfish::native_title_surface
     bool is_stock_button_press(RC::Unreal::UObject* widget, RC::Unreal::UFunction* function,
         RC::Unreal::UObject* controller, RC::Unreal::UObject* anchor);
     void remove_stock_button(RC::Unreal::UObject* widget, RC::Unreal::UObject* anchor);
+    RC::Unreal::UObject* show_stock_notice(RC::Unreal::UObject* controller, std::string_view message);
+    void remove_stock_notice(RC::Unreal::UObject* widget);
+    RC::Unreal::UObject* show_stock_actions(RC::Unreal::UObject* controller, std::string_view message,
+        std::span<const std::string_view> labels, std::span<RC::Unreal::UObject*> buttons);
+    bool is_stock_action_press(RC::Unreal::UObject* view, RC::Unreal::UObject* controller,
+        RC::Unreal::UObject* button, RC::Unreal::UFunction* function);
+    bool press_stock_action_fixture(RC::Unreal::UObject* view, RC::Unreal::UObject* controller,
+        RC::Unreal::UObject* button);
 
     // Operations and destruction of the mounted view belong to the game thread.
     // The caller owns navigation and dispatches the key after the event unwinds.

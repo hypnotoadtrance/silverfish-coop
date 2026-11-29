@@ -63,6 +63,48 @@ class StockFlareReceiptTests(unittest.TestCase):
             native_flare.parse(row, "hosting", "/Game/AnotherMap")
 
 
+class ResidentThrowableReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.session, self.epoch, self.scope, self.operation, self.owner = (char * 32 for char in "12345")
+        self.pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        self.guid = "A" * 32
+
+    def request(self, item, fuse_ms):
+        return "|".join((self.guid, item, "2", "0", str(fuse_ms)))
+
+    def test_typed_local_result_carries_current_seat_and_stock_fuse(self):
+        item = native_flare.PIPE_BOMB
+        body = self.request(item, 150)
+        line = "\t".join((native_flare.RESIDENT, self.session, self.epoch, self.scope, OBSERVATORY,
+                          self.pawn, "14", body)).encode("ascii")
+        parsed = native_flare.parse_resident_input(line)
+        self.assertIsInstance(parsed, native_flare.ThrowableInput)
+        self.assertEqual((parsed.sequence, parsed.body), (14, body))
+        self.assertEqual(parsed.target, f"{self.session}@{self.epoch}@14@{body}")
+        self.assertIsNone(native_flare.parse_resident_input(line.replace(b"|150", b"|60001")))
+        self.assertIsNone(native_flare.parse_resident_input(line.replace(b"|150", b"|-1")))
+
+    def test_exact_debit_and_known_projectile_are_verified_on_both_replies(self):
+        for item, projectile_class in native_flare.CLASSES.items():
+            with self.subTest(item=item):
+                fuse = 1100 if item == native_flare.PIPE_BOMB else -1
+                body = self.request(item, fuse)
+                op = f"op:{self.operation}"
+                fields = ("ticket", native_flare.RESIDENT, self.scope, OBSERVATORY, self.owner, self.pawn,
+                          "14", body, op)
+                header = "\t".join((native_flare.RESIDENT + "-reply", "1", "ticket", OBSERVATORY, self.pawn,
+                                    self.owner, "14", op, "accepted")) + "\n"
+                projectile = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{projectile_class}_44"
+                row = "\t".join(("throw", self.guid, "2", "1", item, projectile, str(fuse), "0")) + "\n"
+                proof = native_flare.parse_resident_reply(header + row, fields)
+                self.assertEqual((proof["before"], proof["after"], proof["projectile"]), (2, 1, projectile))
+                for forged in (row.replace("\t2\t1\t", "\t2\t0\t"),
+                               row.replace(self.guid, "B" * 32),
+                               row.replace(projectile_class, "WrongProjectile_C")):
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        native_flare.parse_resident_reply(header + forged, fields)
+
+
 class StockFlareRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_committed_retry_reuses_projectile_and_does_not_throw_again(self):
         operation, epoch, guid = "a" * 32, "b" * 32, "C" * 32

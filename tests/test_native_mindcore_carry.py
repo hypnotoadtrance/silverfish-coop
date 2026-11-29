@@ -129,6 +129,51 @@ class AuthorityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 parse([*fields, "714.350", "-1205.600", "nan"])
 
+    async def test_native_carry_uses_live_commands_without_legacy_file_or_snapshot_replacement(self):
+        self.host.resident_native_host = True
+        self.host.last_game.pop(core.REPLICATION)
+        self.host.last_game["save_scope"] = scope = "7" * 32
+        frame = self.host.last_game
+
+        def command(_verb, _scope, _area, _character, pawn, _epoch, lease, number, edge, *_look, **_kwargs):
+            return {"state": "hosting", "map": core.MAP, carry.AUTHORITY: {
+                "pawn": pawn, "lease": lease, "sequence": int(number),
+                "state": "released" if edge == "release" else "held", "reason": "stock_core_verified"}}
+
+        self.authority.bridge.command.side_effect = command
+        await self.authority.operate(CHARACTER, carry.Request(EPOCH, LEASE, "grab", 1, (3, 24)))
+        self.authority.bridge.command.assert_awaited_with(
+            carry.RESIDENT, scope, core.MAP, CHARACTER, PAWN, EPOCH, LEASE, "1", "grab", "3.000", "24.000",
+            timeout=2, update_status=False, skip_if_busy=False)
+        result = await self.authority.aim(CHARACTER, carry.Request(EPOCH, LEASE, "aim", 2, (3, 24), (101, -70, 42)))
+        self.assertTrue(result["ok"])
+        stale = carry.Request("d" * 32, LEASE, "drop", 3)
+        with self.assertRaisesRegex(party.RuleError, "scope_changed"):
+            await self.authority.operate(CHARACTER, stale)
+        await self.authority.operate(CHARACTER, carry.Request(EPOCH, LEASE, "drop", 3))
+        self.assertFalse(self.aim_path.exists())
+        self.assertIs(frame, self.host.last_game)
+
+    def test_resident_press_and_receipt_require_scoped_exact_actor_and_sequence(self):
+        session, save = "c" * 32, "7" * 32
+        row = "\t".join((carry.RESIDENT_INPUT.decode().rstrip("\t"), session, EPOCH, save,
+                         core.MAP, PAWN, "3", "grab|interact|3.0|24.0"))
+        self.assertEqual(carry.parse_resident_input(row.encode()),
+                         ((session, EPOCH, save, core.MAP, PAWN), (3, (PAWN, session, EPOCH), "grab", "interact", (3, 24))))
+        for bad in (row.replace("grab|interact|3.0|24.0", "grab"), row.replace("24.0", "nan"),
+                    row.replace("Player_FP_C ", "NPC_C ")):
+            self.assertIsNone(carry.parse_resident_input(bad.encode()))
+        request = ("ticket", carry.RESIDENT, save, core.MAP, CHARACTER, PAWN, EPOCH, LEASE, "3", "grab", "3.0", "24.0")
+        header = (carry.RESIDENT + "-reply", "1", request[0], *request[2:10], "accepted", "stock_core_grabbed")
+        proof = (carry.AUTHORITY_TAG, core.MAP, core.CORE, PAWN, LEASE, "held", "3", "stock_core_grabbed", "3.0", "24.0")
+        render = lambda header, proof: "\t".join(header) + "\n" + "\t".join(proof) + "\n"
+        self.assertEqual(carry.parse_resident_reply(render(header, proof), request)[carry.AUTHORITY]["sequence"], 3)
+        for bad in (header[:5] + (OTHER,) + header[6:], header[:7] + ("d" * 32,) + header[8:]):
+            with self.assertRaises(RuntimeError):
+                carry.parse_resident_reply(render(bad, proof), request)
+        with self.assertRaises(RuntimeError):
+            carry.parse_resident_reply(render(header, proof[:6] + ("4",) + proof[7:]), request)
+
 
 class GuestInputTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

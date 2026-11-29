@@ -8,10 +8,12 @@ from itertools import islice
 import re
 import time
 
-from . import native_inventory_grant, native_loose_pickup, native_loot, native_pickup_audio, party
+from . import native_dead_drop, native_inventory_grant, native_loose_pickup, native_loot, native_mushrooms, native_pickup_audio, party
+from .authored_loot import same_pose, valid_item_transform
 from .content_paths import actor_source_map, item_class_name, named_actor
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
+from .native_map_preflight import valid_campaign_package
 
 
 ACTION = "native-resident-placed-pickup"
@@ -23,9 +25,15 @@ GUEST_INPUT = b"native-resident-placed-pickup-guest\t"
 PENDING = "native_placed_pickup_reply_pending"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
-_VIEW_RESULTS = {"apply": {"added", "present", "merged"}, "retire": {"retired"}, "restore": {"restored"}}
+_VIEW_RESULTS = {"apply": {"added", "present", "merged"}, "retire": {"retired"}, "restore": {"restored"},
+                 "place": {"placed"}}
+_VIEW_LENGTHS = {"apply": 13, "retire": 10, "restore": 10, "place": 11}
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
 _QUANTITY = re.compile(r"[1-9][0-9]{0,9}")
+_COUNTER = re.compile(r"0|[1-9][0-9]{0,15}")
+_CRITTER = re.compile(r"critter:([^#]{1,180})#([1-9][0-9]{0,4})")
+_CRITTER_ITEMS = frozenset(f"/Game/Classes/Items/Item_{item}.Item_{item}_C"
+                           for item in ("LiveFrog", "LiveWeta", "DeadBeetle"))
 _MAX_REPLAYS = 4 * party.RECENT_ACTIONS
 _VIEW_BATCH = 8
 _VIEW_RETRY_SECONDS = .5
@@ -45,11 +53,19 @@ def _token(value):
     return isinstance(value, str) and value != "0" * 32 and party.REQUEST_ID.fullmatch(value) is not None
 
 
-def _source(source, class_path):
-    # Placed loot uses the same actor occurrence and item class bounds as the campaign ledger.
-    if (not isinstance(source, str) or "|" in source or not item_class_name(class_path)
-            or class_path in native_loot.CASH_RANGES):
+def source_map(source, class_path):
+    # A critter marker identifies a live native actor for the current visit.
+    if not isinstance(source, str) or "|" in source or not item_class_name(class_path):
         return None
+    if source in native_dead_drop.BY_OCCURRENCE or class_path in native_dead_drop.ITEM_CLASSES:
+        drop = native_dead_drop.BY_OCCURRENCE.get(source)
+        return drop.map if drop and class_path == drop.class_path else None
+    if source.startswith("critter:"):
+        match = _CRITTER.fullmatch(source)
+        return (match[1] if match and valid_campaign_package(match[1]) and int(match[2]) <= 65535
+                and class_path in _CRITTER_ITEMS else None)
+    if source.startswith(native_mushrooms.SOURCE_PREFIX):
+        return None if class_path in native_loot.CASH_RANGES else native_mushrooms.placed_source_map(source)
     return actor_source_map(source)
 
 
@@ -58,7 +74,7 @@ def parse_target(value):
     if not isinstance(value, str) or len(value) > 858:
         raise party.RuleError("native_placed_pickup_invalid_target")
     fields = value.split("@", 2)
-    if len(fields) != 3 or not _token(fields[0]) or not _source(*fields[1:]):
+    if len(fields) != 3 or not _token(fields[0]) or not source_map(*fields[1:]):
         raise party.RuleError("native_placed_pickup_invalid_target")
     return tuple(fields)
 
@@ -89,6 +105,17 @@ def _merge(fields):
     return {"amount": amount, "before": before, "after": after}
 
 
+def verified_cash(class_path, credit):
+    if not isinstance(credit, dict) or credit.keys() != {"amount", "before", "after"}:
+        raise PickupReplyError("Missing native placed cash credit")
+    amount, before, after = (credit[key] for key in ("amount", "before", "after"))
+    if (not native_pickup_audio.stock_cash_amount(class_path, amount)
+            or type(before) is not int or type(after) is not int
+            or not 0 <= before < after < 2**31 or after - before != amount):
+        raise PickupReplyError("Invalid native placed cash credit")
+    return credit
+
+
 def parse_reply(raw, request):
     """Verify a compact reply without changing the caller's current world snapshot."""
     if (not isinstance(raw, str) or len(raw) > native_inventory_grant.MAX_ITEM_BYTES + 512
@@ -101,11 +128,9 @@ def parse_reply(raw, request):
         raise PickupReplyError("Unmatched native placed pickup reply")
     status, reason = header[4:]
     if action == ACTION and len(request) == 9:
-        expected = {"claimed", "merged"}
-    elif action == VIEW and len(request) in (10, 13):
-        expected = _VIEW_RESULTS.get(request[9], set())
-        if (request[9] == "apply") != (len(request) == 13):
-            raise PickupReplyError("Invalid native placed pickup request")
+        expected = {"cash_credited"} if request[8] in native_loot.CASH_RANGES else {"claimed", "merged"}
+    elif action == VIEW and len(request) >= 10 and len(request) == _VIEW_LENGTHS.get(request[9]):
+        expected = _VIEW_RESULTS[request[9]]
     else:
         raise PickupReplyError("Invalid native placed pickup request")
     if not expected:
@@ -119,6 +144,14 @@ def parse_reply(raw, request):
     if action != ACTION or len(rows) != (3 if status == "merged" else 2):
         raise PickupReplyError("Incomplete native placed pickup outcome")
     item = rows[1]
+    if status == "cash_credited":
+        if len(item) != 6 or item[:2] != ["cash", "2"] or not all(map(_COUNTER.fullmatch, item[2:])):
+            raise PickupReplyError("Invalid native placed cash row")
+        amount, before, after, sequence = map(int, item[2:])
+        credit = verified_cash(request[8], {"amount": amount, "before": before, "after": after})
+        if not 0 < sequence < 2**53:
+            raise PickupReplyError("Invalid native placed cash status sequence")
+        return {"status": status, "mode": 2, "cash": credit, "sequence": sequence}
     if len(item) != 4 or item[0] != "item" or not valid_guid(item[1]) or item[2] not in ("0", "1", "2"):
         raise PickupReplyError("Invalid native placed pickup row")
     _item(item[1], request[8], item[3])
@@ -151,7 +184,8 @@ def parse_respawns(raw, request):
         if len(fields) != 4:
             raise PickupReplyError("Invalid stock respawn occurrence")
         kind, source, class_path, availability = fields
-        if (kind != "stock" or source in stock or _source(source, class_path) != request[3]
+        if (kind != "stock" or source in stock or actor_source_map(source) != request[3]
+                or source_map(source, class_path) != request[3]
                 or availability not in ("available", "hidden")):
             raise PickupReplyError("Unmatched stock respawn occurrence")
         stock[source] = class_path, availability == "available"
@@ -248,7 +282,7 @@ class HostClaims:
         items = ({source: class_path for source, (class_path, available) in self._stock_respawns.items() if not available}
                  if self._stock_visit == visit else {})
         for source, row in ledger.items():
-            if row["map"] != area or _source(source, row["class_path"]) != area:
+            if row["map"] != area or source_map(source, row["class_path"]) != area:
                 continue
             if (row["mode"] in (0, 1) and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident")):
                 items[source] = row["class_path"]
@@ -261,7 +295,7 @@ class HostClaims:
             epoch, source, class_path = parse_target(value)
             visit = _host_visit(host)
             player = host.party["players"].get(owner)
-            if (not visit or epoch != visit[1] or actor_source_map(source) != visit[2] or not _token(operation)
+            if (not visit or epoch != visit[1] or source_map(source, class_path) != visit[2] or not _token(operation)
                     or not bridge.local_bridge or host.transitioning or host.native_checkpoint_unsafe or not player):
                 raise party.RuleError("native_placed_pickup_visit_unavailable")
             pawn = native_loot._scope(host, owner)
@@ -320,6 +354,12 @@ class HostClaims:
                                            claim.operation, claim.source, claim.class_path,
                                            timeout=2, update_status=False)
             row = self._read_receipt(receipt, claim.class_path)
+            mushroom = claim.source.startswith(native_mushrooms.SOURCE_PREFIX)
+            dynamic = mushroom or claim.source.startswith("critter:")
+            if dynamic and row["mode"] != 0:
+                raise PickupReplyError("Invalid native runtime pickup persistence mode")
+            if claim.source in native_dead_drop.BY_OCCURRENCE and (row["mode"], row["status"]) != (2, "claimed"):
+                raise PickupReplyError("Invalid native single-claim quest placement receipt")
         except PickupRefused as error:
             if not str(error).startswith("mutation_unverified_"):
                 self.pending = None
@@ -340,38 +380,64 @@ class HostClaims:
 
         owner = claim.owner
         record = {"actor": claim.source, "class_path": claim.class_path, "map": area, "epoch": epoch,
-                  "owner": owner, "mode": row["mode"], "guid": row["guid"], "resident": True}
+                  "owner": owner, "mode": row["mode"], "resident": True}
+        credit = row.get("cash")
+        if credit is None:
+            record["guid"] = row["guid"]
+        else:
+            record["wallet_credit"] = credit
         proof = record.copy()
         if row["status"] == "merged":
             # The game reply uses the existing stack's GUID. Legacy ledger merge
             # fields require distinct source and destination GUIDs.
             proof.update(inventory_guid=row["guid"], stack_merge=row["merge"])
         result = {native_loose_pickup.PROOF: proof}
-        candidate = native_loot.copy_pending_loot(host.party, native_loose_pickup.STATE, character=owner)
-        candidate.setdefault(native_loose_pickup.STATE, {})[claim.source] = record
-        receipts = candidate["receipts"][owner]
-        receipts.append({"id": claim.operation, "request": claim.fingerprint, "result": result})
-        del receipts[:-party.RECENT_ACTIONS]
-        result = native_inventory_grant.with_pickup_row(
-            host, {native_inventory_grant.PICKUP: {"guid": row["guid"], "text": row["text"]}},
-            result, owner, area, row["guid"])
-        if owner == "host" or row["mode"] != 0:
+        candidate = None
+        if not dynamic:
+            candidate = native_loot.copy_pending_loot(host.party, native_loose_pickup.STATE, character=owner,
+                                                       cash=credit is not None)
+            candidate.setdefault(native_loose_pickup.STATE, {})[claim.source] = record
+            receipts = candidate["receipts"][owner]
+            receipts.append({"id": claim.operation, "request": claim.fingerprint, "result": result})
+            del receipts[:-party.RECENT_ACTIONS]
+        if credit is None:
+            result = native_inventory_grant.with_pickup_row(
+                host, {native_inventory_grant.PICKUP: {"guid": row["guid"], "text": row["text"]}},
+                result, owner, area, row["guid"])
+        else:
+            sequence, balance = row["sequence"], credit["after"]
+            if host.last_game.get("sequence", 0) <= sequence:
+                host.last_game = bridge.remember_local_wallet(host.last_game, {
+                    "map": area, "native_wallet": balance, "sequence": sequence,
+                })
+            elif type(current := host.last_game.get("native_wallet")) is int:
+                balance = current
+            candidate["economy"].update(wallet=balance, native_wallet_active=True)
+        if owner == "host" or mushroom or row["mode"] != 0:
             host.pending_host_save = True
-        if owner != "host":
+        if owner != "host" and credit is None:
             host.queue_guest_save(owner, claim.pawn, game=claim.game)
-        host.party = candidate
+        if candidate is not None:
+            host.party = candidate
         self._replays[claim.key] = claim.owner_source, result
         if len(self._replays) > _MAX_REPLAYS:
             self._replays.popitem(last=False)
         self.pending = None
-        native_pickup_audio.committed(host, claim.pawn, claim.operation, claim.class_path)
+        native_pickup_audio.committed(host, claim.pawn, claim.operation, claim.class_path, credit=credit)
         with contextlib.suppress(OSError, RuntimeError):
-            host.control.event("native_resident_placed_pickup_claimed", operation_id=claim.operation, status=row["status"],
-                               **record)
+            event = "native_resident_mushroom_claimed" if mushroom else "native_resident_placed_pickup_claimed"
+            host.control.event(event, operation_id=claim.operation, status=row["status"], **record)
         return result
 
     @staticmethod
     def _read_receipt(row, class_path):
+        if isinstance(row, dict) and class_path in native_loot.CASH_RANGES:
+            sequence = row.get("sequence")
+            if (row.get("status") != "cash_credited" or row.get("mode") != 2 or "guid" in row
+                    or type(sequence) is not int or not 0 < sequence < 2**53):
+                raise PickupReplyError("Invalid native placed cash receipt")
+            verified_cash(class_path, row.get("cash"))
+            return row
         if (not isinstance(row, dict) or row.get("status") not in ("claimed", "merged")
                 or not valid_guid(row.get("guid")) or type(row.get("mode")) is not int or row["mode"] not in (0, 1, 2)):
             raise PickupReplyError("Invalid native placed pickup receipt")
@@ -405,6 +471,7 @@ class GuestView:
         self.pending = OrderedDict()
         self.retry_at = {}
         self._frame = None
+        self._quest_view = None
 
     def _observe(self, client, scope):
         if not scope or client.stock_interaction_scope() != scope:
@@ -420,6 +487,7 @@ class GuestView:
             self.pending.clear()
             self.retry_at.clear()
             self._frame = None
+            self._quest_view = None
         return True
 
     @staticmethod
@@ -427,10 +495,10 @@ class GuestView:
         if (not isinstance(frame, dict) or (frame.get("session"), frame.get("epoch"), frame.get("map")) != scope[:3]
                 or not isinstance(rows := frame.get("items"), dict) or len(rows) > 4096):
             return {}
-        return {source: item for source, item in rows.items() if _source(source, item) == scope[2]}
+        return {source: item for source, item in rows.items() if source_map(source, item) == scope[2]}
 
     async def _command(self, client, scope, source, class_path, verb, *args):
-        if _source(source, class_path) != scope[2] or not self._observe(client, scope):
+        if source_map(source, class_path) != scope[2] or not self._observe(client, scope):
             raise party.RuleError("native_placed_pickup_guest_scope_unavailable")
         session, epoch, area, pawn, save = self.scope
         reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, source, class_path, verb,
@@ -464,8 +532,30 @@ class GuestView:
                     self.retry_at[source] = time.monotonic() + _VIEW_RETRY_SECONDS
                     self.pending.move_to_end(source)
 
+    async def project_quest(self, client, frame, scope):
+        if not self._observe(client, scope) or not isinstance(frame, dict):
+            return
+        drop = native_dead_drop.BY_MAP.get(scope[2])
+        transform = frame.get("transform")
+        now = time.monotonic()
+        if (not drop or drop.occurrence in self.confirmed or now - client.gameplay_seen >= native_dead_drop.FRAME_MAX_AGE
+                or not valid_item_transform(transform) or type(frame.get("step")) is not int
+                or frame != drop.frame(scope[1], transform)):
+            return
+        prior = self._quest_view
+        if prior and now - prior[0] < native_dead_drop.REFRESH_SECONDS and same_pose(prior[1], transform):
+            return
+        self._quest_view = now, transform
+        axes = (*transform["position"], *transform["rotation"], *transform["scale"])
+        try:
+            await self._command(client, scope, drop.occurrence, drop.class_path, "place",
+                                ",".join(f"{axis:.6f}" for axis in axes))
+        except (OSError, RuntimeError, ValueError):
+            # A missing stock copy can still initialize while the visit is loading.
+            return
+
     async def retire(self, client, scope, source, class_path):
-        if not self._observe(client, scope) or _source(source, class_path) != scope[2]:
+        if not self._observe(client, scope) or source_map(source, class_path) != scope[2]:
             return False
         self.confirmed[source] = class_path
         self.pending[source] = class_path
@@ -479,7 +569,7 @@ class GuestView:
     async def present_claim(self, client, scope, claim, *, inventory):
         source, class_path = claim.get("actor"), claim.get("class_path")
         if (not self._observe(client, scope) or len(inventory) != 4
-                or _source(source, class_path) != scope[2] or inventory[1] != class_path
+                or source_map(source, class_path) != scope[2] or inventory[1] != class_path
                 or (claim.get("map"), claim.get("epoch"), claim.get("owner")) !=
                    (scope[2], scope[1], client.invite.get("character_id"))):
             return None
@@ -492,7 +582,7 @@ class GuestView:
         return {"pickup_inventory_result": status}
 
     async def restore(self, client, scope, source, class_path):
-        if (not self._observe(client, scope) or _source(source, class_path) != scope[2]
+        if (not self._observe(client, scope) or source_map(source, class_path) != scope[2]
                 or source in self.confirmed or source in self._published(scope, client.gameplay.get(FRAME))):
             return False
         await self._command(client, scope, source, class_path, "restore")

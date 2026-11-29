@@ -7,6 +7,7 @@
 #include "session_observation.hpp"
 #include "stock_explosion_cue.hpp"
 #include "title_startup.hpp"
+#include "weather_reflection.hpp"
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaAActor.hpp>
@@ -487,7 +488,7 @@ namespace
     }
 
     U::UObject* add_effect(U::AActor* pawn, U::UObject* effect, const Vector& position,
-        const Vector& rotation = {}, const Vector& scale = {1, 1, 1})
+        const Vector& rotation = {}, const Vector& scale = {1, 1, 1}, bool auto_activate = true)
     {
         auto* library = find(STR("/Script/Niagara.Default__NiagaraFunctionLibrary"));
         const Call call{library, STR("/Script/Niagara.NiagaraFunctionLibrary:SpawnSystemAtLocation"), 10, 0x68, true};
@@ -508,6 +509,8 @@ namespace
             U::UObject* result{};
         } args{pawn, effect, position, rotation, scale};
         static_assert(sizeof(Args) == 0x68 && offsetof(Args, result) == 0x60);
+        args.active = auto_activate;
+        args.cull = auto_activate;
         library->ProcessEvent(call.function, &args);
         return exact(args.result, niagara_class) ? args.result : nullptr;
     }
@@ -788,20 +791,118 @@ namespace
     }
 }
 
+namespace
+{
+    struct StarburstCharge
+    {
+        U::FWeakObjectPtr world, component;
+        Vector point{};
+        Clock::time_point expires{};
+    };
+
+    thread_local std::array<StarburstCharge, 12> starburst_charges;
+
+    void retire_charge(StarburstCharge& charge)
+    {
+        auto* component = charge.component.Get();
+        if (exact(component, niagara_class) && component->GetWorld() == charge.world.Get())
+        {
+            no_arg(component, STR("/Script/Engine.ActorComponent:Deactivate"));
+            if (charge.component.Get() == component) destroy(component, owner(component));
+        }
+        charge = {};
+    }
+}
+
+void silverfish::stock_explosion_cue::maintain_charges(U::UWorld* world)
+{
+    if (!U::IsInGameThreadRaw()) return;
+    const auto now = Clock::now();
+    for (auto& charge : starburst_charges)
+        if (charge.world.Get() != world || charge.expires <= now) retire_charge(charge);
+}
+
 unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& media, const Vector& point, double scale, double volume)
 {
     if (!U::IsInGameThreadRaw() || !live(pawn)) return {};
     const U::FWeakObjectPtr seat{pawn};
     const U::FWeakObjectPtr visual{asset(media.particle, system_class)};
-    const U::FWeakObjectPtr sound_asset{asset(media.sound, meta_sound)};
-    auto* falloff = asset(attenuation, STR("/Script/Engine.SoundAttenuation"));
+    const U::FWeakObjectPtr sound_asset{asset(media.sound, media.sound_class)};
+    auto* falloff = media.falloff ? asset(media.falloff, STR("/Script/Engine.SoundAttenuation")) : nullptr;
     if (seat.Get() != pawn) return {};
+    auto* world = pawn->GetWorld();
+    if (media.kind == "charge" || media.kind == "blast")
+    {
+        maintain_charges(world);
+        for (auto& charge : starburst_charges)
+            if (charge.world.Get() == world &&
+                std::hypot(charge.point[0] - point[0], charge.point[1] - point[1], charge.point[2] - point[2]) < 3)
+                retire_charge(charge);
+    }
     unsigned played{};
-    if (auto* effect = visual.Get(); effect && add_effect(pawn, effect, point, {}, {scale, scale, scale}))
-        played |= native_weapon_cues::Effect::particles;
+    if (auto* effect = visual.Get())
+        if (auto* result = add_effect(pawn, effect, point, {}, {scale, scale, scale}))
+        {
+            played |= native_weapon_cues::Effect::particles;
+            if (media.kind == "charge")
+            {
+                const auto oldest = std::ranges::min_element(starburst_charges, {}, &StarburstCharge::expires);
+                retire_charge(*oldest);
+                *oldest = {world, result, point, Clock::now() + std::chrono::seconds{3}};
+            }
+        }
     if (seat.Get() != pawn) return played;
-    if (auto* source = sound_asset.Get(); source && falloff && volume > 0)
+    if (auto* source = sound_asset.Get(); source && (!media.falloff || falloff) && volume > 0)
         if (auto* audio = add_sound(pawn, source, point, {}, static_cast<float>(volume), falloff))
+        {
+            if (media.falloff) set_distance(audio, pawn, point);
+            played |= native_weapon_cues::Effect::audio;
+        }
+    return played;
+}
+
+unsigned silverfish::stock_explosion_cue::play_glass(U::AActor* pawn, const Media& media, const Vector& point,
+    const GlassShape& shape)
+{
+    if (!U::IsInGameThreadRaw() || !live(pawn) || media.kind != "glassthread") return 0;
+    namespace engine = silverfish::weather_reflection;
+    const U::FWeakObjectPtr seat{pawn};
+    const U::FWeakObjectPtr visual{asset(media.particle, system_class)};
+    const U::FWeakObjectPtr sound{asset(media.sound, media.sound_class)};
+    auto* falloff = asset(media.falloff, STR("/Script/Engine.SoundAttenuation"));
+    if (seat.Get() != pawn) return 0;
+    unsigned played{};
+    if (auto* system = visual.Get())
+        if (auto* component = add_effect(pawn, system, point, shape.rotation, {1, 1, 1}, false))
+        {
+            constexpr std::size_t value_offset = sizeof(U::FName);
+            engine::Call length{component, STR("/Script/Engine.FXSystemComponent:SetFloatParameter"), 2,
+                value_offset + sizeof(float)};
+            engine::Call break_point{component, STR("/Script/Engine.FXSystemComponent:SetVectorParameter"), 2,
+                value_offset + sizeof(Vector)};
+            engine::Call activate{component, STR("/Script/Engine.ActorComponent:Activate"), 1, 1};
+            const U::FName length_name{STR("User.Length"), U::FNAME_Find};
+            const U::FName break_name{STR("User.BreakPoint"), U::FNAME_Find};
+            if (!length_name.IsNone() && !break_name.IsNone() &&
+                length.param<U::FNameProperty>(STR("ParameterName"), 0, value_offset) &&
+                length.param<U::FFloatProperty>(STR("Param"), value_offset, sizeof(float)) &&
+                break_point.param<U::FNameProperty>(STR("ParameterName"), 0, value_offset) &&
+                break_point.structure(STR("Param"), value_offset, sizeof(Vector), vector_type) &&
+                activate.set_bool(STR("bReset"), 0, true))
+            {
+                length.copy_at(0, length_name);
+                length.copy_at(value_offset, static_cast<float>(shape.length));
+                break_point.copy_at(0, break_name);
+                break_point.copy_at(value_offset, shape.break_point);
+                length.invoke(component);
+                break_point.invoke(component);
+                activate.invoke(component);
+                played |= native_weapon_cues::Effect::particles;
+            }
+            else destroy(component, owner(component));
+        }
+    if (seat.Get() == pawn && sound.Get() && falloff)
+        if (auto* audio = add_sound(pawn, sound.Get(), point, {}, 1.f, falloff))
         {
             set_distance(audio, pawn, point);
             played |= native_weapon_cues::Effect::audio;
@@ -826,7 +927,10 @@ unsigned silverfish::native_weapon_cues::play(U::AActor* pawn, std::string_view 
     if (!content_paths::item_class(weapon, 160)) return {};
     auto* type = find<U::UClass>(RC::to_wstring(weapon).c_str());
     auto* root = find<U::UClass>(STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C"));
-    auto* defaults = live(type) && root && type->IsChildOf(root) ? type->GetClassDefaultObject().Get() : nullptr;
+    auto* turret_root = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/Turret_Master_BP.Turret_Master_BP_C"));
+    const bool turret = live(type) && turret_root && type->IsChildOf(turret_root);
+    if (!turret && (!live(type) || !root || !type->IsChildOf(root))) return {};
+    auto* defaults = type->GetClassDefaultObject().Get();
     if (!valid(defaults)) return {};
     const auto member = [defaults](const U::TCHAR* name) {
         auto* property = field<U::FObjectProperty>(defaults->GetClassPrivate(), name);
@@ -844,6 +948,9 @@ unsigned silverfish::native_weapon_cues::play(U::AActor* pawn, std::string_view 
         auto* attenuation = asset(STR("/Game/Assets/Sounds/SoundClasses/Weapon_Attenuation.Weapon_Attenuation"),
             attenuation_type);
         auto* concurrency = member(STR("Concurrency Settings"));
+        if (turret)
+            concurrency = asset(STR("/Game/Assets/Sounds/SoundClasses/Weapons_SoundConcurrency.Weapons_SoundConcurrency"),
+                STR("/Script/Engine.SoundConcurrency"));
         if (!exact(concurrency, STR("/Script/Engine.SoundConcurrency"))) concurrency = nullptr;
         if (attenuation)
             if (auto* audio = add_sound(pawn, sound, point, rotation, static_cast<float>(volume), attenuation, concurrency))
@@ -854,6 +961,30 @@ unsigned silverfish::native_weapon_cues::play(U::AActor* pawn, std::string_view 
             }
     }
     return (particles ? Effect::particles : 0u) | (heard ? Effect::audio : 0u) | (has_sound ? Effect::sound : 0u);
+}
+
+bool silverfish::native_weapon_cues::play_impact(U::AActor* pawn, std::string_view path, const Vector& point, bool npc)
+{
+    if (!U::IsInGameThreadRaw() || !live(pawn) || !path.starts_with("/Game/Assets/Sounds/") ||
+        !content_paths::asset(path, 192)) return false;
+    const auto exact_path = RC::to_wstring(path);
+    const U::FWeakObjectPtr seat{pawn};
+    auto* sound = find(exact_path.c_str());
+    if (!sound)
+    {
+        asset(exact_path.c_str(), sound_cue_class);
+        sound = find(exact_path.c_str());
+    }
+    if (!exact(sound, sound_cue_class) && !exact(sound, STR("/Script/Engine.SoundWave")) &&
+        !exact(sound, STR("/Script/MetasoundEngine.MetaSoundSource"))) return false;
+    const U::FWeakObjectPtr source{sound};
+    auto* attenuation = npc ? asset(STR("/Game/Assets/Sounds/SoundClasses/Default_Attenuation.Default_Attenuation"),
+                                    STR("/Script/Engine.SoundAttenuation")) : nullptr;
+    if (seat.Get() != pawn || source.Get() != sound || (npc && !attenuation)) return false;
+    auto* audio = add_sound(pawn, sound, point, {}, 1.0f, attenuation);
+    if (!audio) return false;
+    set_distance(audio, pawn, point);
+    return true;
 }
 
 light::Playback light::play_ordinary(U::UWorld* world, std::string_view visit, std::string_view map,

@@ -18,6 +18,6 @@ namespace silverfish::native_subway_valve
     // The shared switch value represents whether Flood Control has closed.
     std::optional<bool> observe_host(const Seat&);
     bool close(const Seat&, RC::Unreal::UObject* pawn);
-    bool project_closed(const Seat&);
+    bool project(const Seat&, bool closed);
     void clear();
 }

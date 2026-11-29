@@ -37,7 +37,7 @@ class GuestClockView:
         self.sequence = 0
         self.next_refresh = 0.0
 
-    async def sync(self, client):
+    async def sync(self, client, *, resident=False):
         now = time.monotonic()
         if (now < self.next_refresh or now - client.gameplay_seen >= 1.5
                 or not client.zone_epoch or not client.host_session):
@@ -45,6 +45,10 @@ class GuestClockView:
         game = client.last_game
         area = game.get("map")
         pawn = game.get("pawns", {}).get("local", {}).get("name")
+        epoch = client.zone_epoch
+        visit = client.stock_interaction_scope() if resident else None
+        if resident and visit != (client.host_session, epoch, area, pawn):
+            return
         scene = client.gameplay.get("host_world", {}).get("native_scene", {})
         seconds = scene.get("game_seconds")
         if (game.get("state") != "connected" or not pawn or not area or area != scene.get("active_map")
@@ -56,12 +60,14 @@ class GuestClockView:
             return
         self.sequence += 1
         self.next_refresh = now + .65
-        snapshot = await client.bridge.command(APPLY, client.zone_epoch, str(self.sequence),
-                                               area, str(milliseconds), timeout=2)
+        options = {"timeout": .35, "update_status": False, "skip_if_busy": True} if resident else {"timeout": 2}
+        snapshot = await client.bridge.command(APPLY, epoch, str(self.sequence), area, str(milliseconds), **options)
+        if resident and client.stock_interaction_scope() != visit:
+            return
         proof = snapshot.get(KEY, {})
         fields = ("map", "pawn", "epoch", "sequence", "milliseconds")
         if (snapshot.get("state") != "connected" or snapshot.get("map") != area
-                or tuple(proof.get(key) for key in fields) != (area, pawn, client.zone_epoch, self.sequence, milliseconds)):
+                or tuple(proof.get(key) for key in fields) != (area, pawn, epoch, self.sequence, milliseconds)):
             raise RuntimeError("The guest's stock clock did not verify the fresh host time")
         if (sequence := snapshot.get("native_guest_clock_snapshot_sequence")) is None:
             client.last_game = snapshot

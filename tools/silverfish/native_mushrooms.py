@@ -6,6 +6,7 @@ import uuid
 
 from . import native_inventory, native_loot, native_pickup_audio, party
 from .authored_loot import valid_item_transform
+from .content_paths import actor_source_map, item_class_name
 from .native_gold import valid_guid
 
 ROW = "native-mushroom"
@@ -18,8 +19,7 @@ APPROACH = "native-mushroom-approach-fixture"
 HARVEST = "native-mushroom-harvest-fixture"
 LOCATE = "native-mushroom-locate-fixture"
 LIMIT = 128
-_AREA = re.compile(r"/Game/Classes/Maps/[A-Za-z0-9_/]+/([A-Za-z0-9_-]+)\Z")
-_ITEM = re.compile(r"/Game/Classes/Items/[A-Za-z0-9_/]+\.([A-Za-z0-9_]+_C)\Z")
+SOURCE_PREFIX = "mushroom:"
 
 
 def identity(patch, guid):
@@ -27,23 +27,34 @@ def identity(patch, guid):
 
 
 def _actor(area, path, class_name):
-    match = _AREA.fullmatch(area) if isinstance(area, str) else None
-    if not match or not isinstance(path, str) or len(path) > 256:
+    if not area or not isinstance(path, str) or len(path) > 256 or actor_source_map(path) != area:
         return False
-    prefix = f"{area}.{match[1]}:PersistentLevel.{class_name}_"
+    prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel.{class_name}_"
     return path.startswith(prefix) and re.fullmatch(r"[0-9]{1,10}", path[len(prefix):]) is not None
+
+
+def placed_source(patch, guid):
+    return f"{SOURCE_PREFIX}{patch}#{guid}"
+
+
+def placed_source_map(source):
+    if not isinstance(source, str) or not source.startswith(SOURCE_PREFIX):
+        return None
+    patch, separator, guid = source[len(SOURCE_PREFIX):].partition("#")
+    area = actor_source_map(patch)
+    return area if separator and valid_guid(guid) and _actor(area, patch, "MushroomPatch_BP_C") else None
 
 
 def parse(fields, phase, area):
     if len(fields) != 16 or fields[1] != area or phase != "hosting":
         raise ValueError("Unexpected stock mushroom report")
     _, _, patch, guid, actor, item, raw_units, *pose = fields
-    match = _ITEM.fullmatch(item)
+    class_name = item_class_name(item)
     transform_values = [float(axis) for axis in pose]
     transform = dict(position=transform_values[:3], rotation=transform_values[3:6], scale=transform_values[6:])
     units = int(raw_units)
-    if (not valid_guid(guid) or not _actor(area, patch, "MushroomPatch_BP_C") or not match
-            or len(item) > 256 or not _actor(area, actor, match[1]) or not -1 <= units < 2**31
+    if (not valid_guid(guid) or not _actor(area, patch, "MushroomPatch_BP_C") or not class_name
+            or not _actor(area, actor, class_name) or not -1 <= units < 2**31
             or not valid_item_transform(transform)):
         raise ValueError("Invalid stock mushroom source")
     return dict(map=area, id=identity(patch, guid), patch=patch, patch_guid=guid, actor=actor,

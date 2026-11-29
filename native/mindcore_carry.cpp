@@ -1,7 +1,9 @@
 #include "mindcore_carry.hpp"
 #include "guest_regen.hpp"
 #include "interaction_input.hpp"
+#include "mindcore.hpp"
 #include "stock_wallet.hpp"
+#include "weather_reflection.hpp"
 
 #include <array>
 #include <atomic>
@@ -14,6 +16,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,6 +37,8 @@
 namespace
 {
     namespace U = RC::Unreal;
+    namespace native = silverfish::native_mindcore_carry;
+    namespace stock = silverfish::weather_reflection;
     namespace Hooks = U::Hook;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hooks::TCallbackIterationData<void>;
@@ -56,6 +61,8 @@ namespace
     constexpr auto vector_rotation = STR("/Script/CoreUObject.Rotator");
     constexpr auto pickup_action = STR("/Game/Classes/Player/Player_Inputs/IA_PickUp.IA_PickUp");
     constexpr auto pickup_event = STR("InpActEvt_IA_PickUp_K2Node_EnhancedInputActionEvent_6");
+    constexpr auto interact_action = STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact");
+    constexpr auto interact_event = STR("InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_19");
     constexpr auto overlap_event =
         STR("BndEvt__MindCore_Cradle_BP_Capsule_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature");
     constexpr auto timeout = std::chrono::milliseconds(950);
@@ -427,12 +434,13 @@ namespace
 
     struct GuestInput
     {
-        U::FWeakObjectPtr pawn{}, core{};
+        U::FWeakObjectPtr pawn{}, core{}, resident_world{}, resident_save{};
         Clock::time_point expires{};
         bool holder{};
         std::uint64_t pending{};
         Input input{};
         Action intent{};
+        Rotator aim{};
     };
     GuestInput guest;
     std::uint64_t sequence{};
@@ -465,15 +473,23 @@ namespace
         }
     };
     std::optional<Holder> holder;
+    struct ResidentAuthority
+    {
+        U::FWeakObjectPtr world, pawn, save;
+        std::string lease;
+        std::uint64_t sequence{};
+        Rotator look{};
+    };
+    ResidentAuthority resident;
     U::FWeakObjectPtr managed_core{}, guarded_host{}, guarded_cradle{};
     Clock::time_point mount_fence{};
     std::string_view latest_state{"idle"}, latest_reason{"none"};
     Address receipt_pawn{};
-    U::UObject *bracket_pawn{}, *pickup_pawn{};
+    U::UObject *bracket_pawn{}, *pickup_pawn{}, *interact_pawn{};
     bool inside_overlap{};
     std::atomic<bool> installed{};
     std::array<Hooks::GlobalCallbackId, 4> hooks{Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID};
-    U::FName grab_name{}, hold_name{}, stats_name{}, overlap_name{}, pickup_name{}, hit_name{};
+    U::FName grab_name{}, hold_name{}, stats_name{}, overlap_name{}, pickup_name{}, interact_name{}, hit_name{};
 
     bool trace_enabled()
     {
@@ -723,46 +739,175 @@ namespace
         return function && frame && frame->Object() == key && frame->Node() == function;
     }
 
-    bool pickup_source(U::UFunction* event, const void* args)
+    bool input_source(U::UFunction* event, const void* args, const U::TCHAR* event_name, const U::TCHAR* action_path)
     {
-        if (!event || event != script(pawn_class, pickup_event) || event->GetNumParms() != 4) return false;
+        if (!event || event != script(pawn_class, event_name) || event->GetNumParms() != 4) return false;
         auto* source = parameter<U::FObjectProperty>(event, STR("SourceAction"), 0x28);
-        auto* action = find<U::UObject>(pickup_action);
+        auto* action = find<U::UObject>(action_path);
         return live(action) && source && source->GetPropertyClass().Get() == find<U::UClass>(STR("/Script/EnhancedInput.InputAction")) &&
             object(source, args) == action;
     }
 
-    bool mapped_pickup(U::UObject* pawn, U::FFrame* frame)
+    bool mapped_input(U::UObject* pawn, U::FFrame* frame, bool pickup)
     {
-        if (pickup_pawn == pawn) return true;
-        auto* graph = frame ? frame->PreviousFrame() : nullptr;
-        auto* wrapper = graph ? graph->PreviousFrame() : nullptr;
-        return frame_matches(graph, pawn, script(pawn_class, STR("ExecuteUbergraph_Player_FP"))) &&
-            wrapper && wrapper->Object() == pawn && pickup_source(wrapper->Node(), wrapper->Locals());
+        if ((pickup ? pickup_pawn : interact_pawn) == pawn) return true;
+        for (int depth = 0; frame && depth < 6; ++depth)
+        {
+            frame = frame->PreviousFrame();
+            if (!frame || frame->Object() != pawn) break;
+            if (input_source(frame->Node(), frame->Locals(), pickup ? pickup_event : interact_event,
+                    pickup ? pickup_action : interact_action)) return true;
+        }
+        return false;
+    }
+
+    bool owned_guest(U::UObject* pawn)
+    {
+        namespace input = silverfish::native_interaction_input;
+        if (!guest.resident_world.Get()) return input::current_guest_pawn(address(pawn)) == pawn;
+        return pawn && object(pawn, STR("Save")) == guest.resident_save.Get() &&
+            static_cast<U::AActor*>(pawn)->GetWorld() == guest.resident_world.Get() && input::resident_loose_pickup_active(pawn);
+    }
+
+    std::optional<Rotator> stock_aim(U::UObject* pawn)
+    {
+        auto* camera = object(pawn, STR("Camera"));
+        if (!component(camera, pawn, STR("/Script/Engine.CameraComponent"))) return {};
+        auto aim = rotation(camera, false);
+        if (aim)
+        {
+            (*aim)[0] = std::remainder((*aim)[0], 360.);
+            (*aim)[1] = std::remainder((*aim)[1], 360.);
+            if (std::abs((*aim)[0]) > 89.9) return {};
+        }
+        return aim;
+    }
+
+    std::optional<Point> eye_position(U::UObject* pawn)
+    {
+        auto* camera = object(pawn, STR("Camera"));
+        if (!component(camera, pawn, STR("/Script/Engine.CameraComponent"))) return {};
+        stock::Call call{camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, sizeof(Point)};
+        auto* value = call.param<U::FStructProperty>(STR("ReturnValue"), 0, sizeof(Point), true);
+        if (!value || value->GetStruct().Get() != find<U::UScriptStruct>(vector_location)) return {};
+        call.invoke(camera);
+        Point result{};
+        std::memcpy(result.data(), call.data.data(), sizeof(result));
+        for (const auto axis : result)
+            if (!std::isfinite(axis) || std::abs(axis) > 1e7) return {};
+        return result;
+    }
+
+    Point forward(double pitch, double yaw)
+    {
+        const double p = pitch * std::numbers::pi / 180.;
+        const double y = yaw * std::numbers::pi / 180.;
+        return {std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), std::sin(p)};
+    }
+
+    std::optional<double> stock_sight(const Scene& scene, U::UObject* pawn, const Rotator& look)
+    {
+        const auto eye = eye_position(pawn);
+        auto* reach = field<U::FDoubleProperty>(pawn, STR("InteractionRange"));
+        if (!eye || !reach) return {};
+        auto body = static_cast<U::AActor*>(pawn)->K2_GetActorLocation();
+        const double offset = std::hypot((*eye)[0] - body.GetX(), (*eye)[1] - body.GetY(), (*eye)[2] - body.GetZ());
+        const double limit = reach->GetPropertyValueInContainer(pawn);
+        if (!std::isfinite(offset) || offset > 150. || !std::isfinite(limit) || limit <= 1. || limit > 1000.) return {};
+        const auto ahead = forward(look[0], look[1]);
+        const Point end{(*eye)[0] + limit * ahead[0], (*eye)[1] + limit * ahead[1], (*eye)[2] + limit * ahead[2]};
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        auto* trace = find<U::UFunction>(STR("/Script/Engine.KismetSystemLibrary:LineTraceSingle"));
+        if (!library || !trace || trace->GetOuterPrivate() != library->GetClassPrivate() ||
+            !trace->HasAnyFunctionFlags(U::FUNC_Native) || trace->GetNumParms() != 13 || trace->GetParmsSize() > 512) return {};
+        auto* context = parameter<U::FObjectProperty>(trace, STR("WorldContextObject"), 0);
+        auto* start = parameter<U::FStructProperty>(trace, STR("Start"), 8);
+        auto* finish = parameter<U::FStructProperty>(trace, STR("End"), 0x20);
+        auto* vector = find<U::UScriptStruct>(vector_location);
+        auto* channel = parameter<U::FByteProperty>(trace, STR("TraceChannel"), 0x38);
+        auto* complex = parameter<U::FBoolProperty>(trace, STR("bTraceComplex"), 0x39);
+        auto* ignore = field<U::FArrayProperty>(trace, STR("ActorsToIgnore"));
+        auto* hit = field<U::FStructProperty>(trace, STR("OutHit"));
+        auto* self = field<U::FBoolProperty>(trace, STR("bIgnoreSelf"));
+        auto* found = U::CastField<U::FBoolProperty>(trace->GetReturnProperty());
+        auto* hit_type = find<U::UScriptStruct>(STR("/Script/Engine.HitResult"));
+        auto* contact = field<U::FWeakObjectProperty>(hit_type, STR("Component"));
+        auto* impact = field<U::FStructProperty>(hit_type, STR("ImpactPoint"));
+        if (!context || !start || !finish || !vector || start->GetStruct().Get() != vector || finish->GetStruct().Get() != vector ||
+            start->GetSize() != sizeof(Point) || finish->GetSize() != sizeof(Point) || !channel || !complex || !ignore ||
+            !hit || !hit_type || hit->GetStruct().Get() != hit_type || !self || !found || !contact || !impact ||
+            impact->GetSize() != sizeof(Point) ||
+            impact->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/Engine.Vector_NetQuantize"))) return {};
+        struct Storage
+        {
+            alignas(16) std::array<std::byte, 512> data{};
+            U::FArrayProperty* ignore;
+            U::FStructProperty* hit;
+            ~Storage()
+            {
+                hit->DestroyValue_InContainer(data.data());
+                ignore->DestroyValue_InContainer(data.data());
+            }
+        } args{{}, ignore, hit};
+        auto* data = args.data.data();
+        ignore->InitializeValue_InContainer(data);
+        hit->InitializeValue_InContainer(data);
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), pawn);
+        std::memcpy(start->ContainerPtrToValuePtr<void>(data), eye->data(), sizeof(Point));
+        std::memcpy(finish->ContainerPtrToValuePtr<void>(data), end.data(), sizeof(Point));
+        channel->SetPropertyValueInContainer(data, 1); // Complex stock Visibility trace used by LookTrace.
+        complex->SetPropertyValueInContainer(data, true);
+        self->SetPropertyValueInContainer(data, true);
+        library->ProcessEvent(trace, data);
+        if (!found->GetPropertyValueInContainer(data)) return {};
+        const auto* output = hit->ContainerPtrToValuePtr<void>(data);
+        const auto* part = contact->GetPropertyValueInContainer(output).Get();
+        if (!part || part->GetOuterPrivate() != scene.core) return {};
+        Point point{};
+        std::memcpy(point.data(), impact->ContainerPtrToValuePtr<void>(output), sizeof(point));
+        const auto distance = std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1], (*eye)[2] - point[2]);
+        return std::isfinite(distance) && distance > 1. && distance < limit ? std::optional{distance} : std::nullopt;
     }
 
     void local_input(Iteration& call, U::UObject* pawn, const Functions& functions, const void* args, U::FFrame* frame)
     {
-        if (!args || !frame || !guest.pawn.Get() || guest.pawn.Get() != pawn || Clock::now() >= guest.expires ||
+        if (!args || (!frame && !guest.resident_world.Get()) || !guest.pawn.Get() || guest.pawn.Get() != pawn ||
+            Clock::now() >= guest.expires ||
             functions.throwing->GetPropertyValueInContainer(args) || functions.dropping->GetPropertyValueInContainer(args) ||
-            silverfish::native_interaction_input::current_guest_pawn(address(pawn)) != pawn) return;
+            !owned_guest(pawn)) return;
         Scene scene;
         if (!guest_scene(scene, pawn) || scene.core != guest.core.Get() || !free_hands(pawn) ||
             (!guest.holder && !focus(pawn, scene.core))) return;
         const bool pickup = functions.pickup->GetPropertyValueInContainer(args);
-        if (pickup ? !mapped_pickup(pawn, frame) : !silverfish::native_interaction_input::consume_current_press(pawn))
-            return;
+        const bool native_input = guest.resident_world.Get() != nullptr;
+        if (pickup || native_input)
+        {
+            if (!mapped_input(pawn, frame, pickup)) return;
+        }
+        else if (!silverfish::native_interaction_input::consume_current_press(pawn)) return;
+        const auto aim = native_input && !guest.holder ? stock_aim(pawn) : std::optional{Rotator{}};
+        if (!aim) return;
         call.PreventOriginalFunctionCall();
         if (call.OriginalFunctionCallPrevented() && !guest.pending && sequence < max_serial)
         {
             guest.pending = ++sequence;
             guest.input = pickup ? Input::pickup : Input::interact;
             guest.intent = guest.holder ? Action::release : Action::grab;
+            guest.aim = *aim;
         }
     }
 
     void capsule_overlap(Iteration& call, U::UObject* value, U::UFunction* function, const void* args)
     {
+        if (args && exact(value, cradle_class) && function == script(cradle_class, overlap_event) &&
+            function->GetNumParms() == 6 &&
+            silverfish::native_mindcore::guard_resident_guest_overlap(static_cast<U::AActor*>(value)->GetWorld(), value,
+                object(parameter<U::FObjectProperty>(function, STR("OverlappedComponent"), 0), args),
+                object(parameter<U::FObjectProperty>(function, STR("OtherActor"), 8), args)))
+        {
+            call.PreventOriginalFunctionCall();
+            return;
+        }
         // Only an exact, already managed Core can authorize the stock Player0 protection.
         if (!args || (!holder && !managed_core.Get())) return;
         Scene scene;
@@ -830,9 +975,15 @@ namespace
             function == find<U::UFunction>(STR("/Script/Engine.PhysicsHandleComponent:ReleaseComponent")))
             trace_release(*holder, "handle_release", bracket_pawn ? "mod_dispatch" : "stock_call", frame);
         if (name == pickup_name && !frame && guest.pawn.Get() == value &&
-            Clock::now() < guest.expires && pickup_source(function, args))
+            Clock::now() < guest.expires && input_source(function, args, pickup_event, pickup_action))
         {
             pickup_pawn = value;
+            return;
+        }
+        if (name == interact_name && !frame && guest.resident_world.Get() && guest.pawn.Get() == value && Clock::now() < guest.expires &&
+            function == script(pawn_class, interact_event) && input_source(function, args, interact_event, interact_action))
+        {
+            interact_pawn = value;
             return;
         }
         if (name == overlap_name)
@@ -954,6 +1105,84 @@ namespace
         return 3;
     }
 
+    native::CarryResult run_carry(const Scene& scene, U::UObject* pawn, U::UObject* detached, U::UObject* canonical,
+        Action action, const Rotator& look, const std::optional<Point>& target)
+    {
+        const auto report = [](bool ok, std::string_view reason) { return native::CarryResult{ok, latest_state, reason}; };
+        if (action == Action::release)
+        {
+            if (!holder || !holder->same_scene(scene) || holder->pawn.Get() != pawn || holder->save.Get() != detached ||
+                holder->canonical.Get() != canonical) return report(false, "stock_core_carry_owner");
+            const bool released = release(scene, "stock_core_released");
+            return report(released, released ? "stock_core_released" : latest_reason);
+        }
+        if (!scene.dormant() || !flag(scene.core, STR("bReplicates"), true) || !flag(scene.core, STR("bReplicateMovement"), true))
+            return report(false, "stock_core_carry_not_dormant_or_replicating");
+        if (!standing(pawn) || !living_save(detached) ||
+            !silverfish::native_guest_regen::qualifies_detached_guest(pawn, detached, canonical))
+            return report(false, "stock_core_carry_owner");
+        if (action == Action::hold)
+        {
+            if (!holder || holder->pawn.Get() != pawn || !holder->held(scene)) return report(false, "stock_core_carry_owner");
+            if (target && !carrier_target_in_range(pawn, *target))
+            {
+                release(scene, "stock_core_carrier_target_out_of_range");
+                return report(false, latest_reason);
+            }
+            if (target)
+            {
+                if (!enable_carrier_collision(scene) || !holder || !holder->held(scene) ||
+                    !set_carrier_target(holder->handle.Get(), *target, look[1]))
+                {
+                    if (holder && free_hands(pawn)) forget_holder(pawn, "released", "stock_core_released_by_engine");
+                    else if (holder) release(scene, "stock_core_carrier_target_unavailable");
+                    return report(false, latest_reason);
+                }
+                if (!holder || !holder->held(scene)) return report(false, latest_reason);
+            }
+            else if (holder->collision)
+            {
+                release(scene, "stock_core_carrier_target_missing");
+                return report(false, latest_reason);
+            }
+            holder->look = look;
+            holder->expires = Clock::now() + authority_timeout;
+            status(pawn, "held", "stock_core_renewed");
+            return report(true, "stock_core_renewed");
+        }
+        auto* host = host_pawn(scene);
+        auto* host_handle = object(host, STR("PhysicsHandle"));
+        if (holder || !host || !component(host_handle, host, handle_class))
+            return report(false, "stock_core_carry_grab_unqualified");
+        const auto host_held = grabbed(host_handle);
+        const silverfish::stock_wallet::Wallet flags;
+        if (!host_held || *host_held == scene.mesh || object(host, STR("HeldObject")) == scene.core ||
+            !focus(pawn, scene.core) || !free_hands(pawn) || !flags.bind(scene.game) ||
+            flags.flag_value(scene.game, STR("MC_007_Console")).first != 0)
+            return report(false, "stock_core_carry_grab_unqualified");
+        Holder next{pawn, detached, canonical, scene.core, scene.cradle, object(pawn, STR("PhysicsHandle")),
+            object(pawn, STR("Camera")), Clock::now() + authority_timeout, look};
+        Functions functions;
+        if (!next.exact_seat(scene) || !functions.bind()) return report(false, "stock_core_carry_schema");
+        const bool invoked = run_stock(functions, next, Action::grab);
+        if (!next.held(scene))
+        {
+            if (free_hands(pawn)) return report(false, invoked ? "stock_core_grab_refused" : "stock_core_carry_pose");
+            status(pawn, "fault", "mutation_unverified_stock_core_grab");
+            return report(false, latest_reason);
+        }
+        holder = next;
+        managed_core = scene.core;
+        if (!invoked)
+        {
+            release(scene, "stock_core_watchdog_release");
+            status(pawn, "fault", "mutation_unverified_stock_core_grab_pose");
+            return report(false, latest_reason);
+        }
+        status(pawn, "held", "stock_core_grabbed");
+        return report(true, "stock_core_grabbed");
+    }
+
     int run_authority(const Lua& lua)
     {
         const auto report = [&](bool ok, std::string_view reason) { lua.set_bool(ok); lua.set_string(reason); return 2; };
@@ -990,17 +1219,6 @@ namespace
         Scene scene;
         if (!scene.bind() || !scene.authority() || address(scene.core) != addresses[3] || address(scene.cradle) != addresses[4])
             return report(false, "stock_core_carry_scene");
-        if (verb == "release")
-        {
-            if (!holder || !holder->same_scene(scene) || address(holder->pawn.Get()) != addresses[0] ||
-                address(holder->save.Get()) != addresses[1] || address(holder->canonical.Get()) != addresses[2])
-                return report(false, "stock_core_carry_owner");
-            const bool released = release(scene, "stock_core_released");
-            return report(released, released ? "stock_core_released" : latest_reason);
-        }
-        if (!scene.dormant() || !flag(scene.core, STR("bReplicates"), true) ||
-            !flag(scene.core, STR("bReplicateMovement"), true))
-            return report(false, "stock_core_carry_not_dormant_or_replicating");
         U::UObject* pawn{};
         if (holder && address(holder->pawn.Get()) == addresses[0]) pawn = holder->pawn.Get();
         else if (!holder && verb == "grab")
@@ -1013,70 +1231,12 @@ namespace
         }
         auto* detached = object(pawn, STR("Save"));
         auto* canonical = object(scene.game, STR("SaveSlot_Ref"));
-        if (!pawn || address(detached) != addresses[1] || address(canonical) != addresses[2] ||
-            !standing(pawn) || !living_save(detached) ||
-            !silverfish::native_guest_regen::qualifies_detached_guest(pawn, detached, canonical))
+        if (!pawn || address(detached) != addresses[1] || address(canonical) != addresses[2])
             return report(false, "stock_core_carry_owner");
-        const Rotator look{pitch, yaw, 0.0};
-        if (verb == "hold")
-        {
-            if (!holder || !holder->held(scene)) return report(false, "stock_core_carry_owner");
-            if (posed && !carrier_target_in_range(pawn, target))
-            {
-                release(scene, "stock_core_carrier_target_out_of_range");
-                return report(false, latest_reason);
-            }
-            if (posed)
-            {
-                if (!enable_carrier_collision(scene) || !holder || !holder->held(scene) ||
-                    !set_carrier_target(holder->handle.Get(), target, yaw))
-                {
-                    if (holder && free_hands(pawn)) forget_holder(pawn, "released", "stock_core_released_by_engine");
-                    else if (holder) release(scene, "stock_core_carrier_target_unavailable");
-                    return report(false, latest_reason);
-                }
-                if (!holder || !holder->held(scene)) return report(false, latest_reason);
-            }
-            else if (holder->collision)
-            {
-                release(scene, "stock_core_carrier_target_missing");
-                return report(false, latest_reason);
-            }
-            holder->look = look;
-            holder->expires = Clock::now() + authority_timeout;
-            status(pawn, "held", "stock_core_renewed");
-            return report(true, "stock_core_renewed");
-        }
-        auto* host = host_pawn(scene);
-        auto* host_handle = object(host, STR("PhysicsHandle"));
-        if (holder || !host || !component(host_handle, host, handle_class))
-            return report(false, "stock_core_carry_grab_unqualified");
-        const auto host_held = grabbed(host_handle);
-        const silverfish::stock_wallet::Wallet flags;
-        if (!host_held || *host_held == scene.mesh || object(host, STR("HeldObject")) == scene.core || !focus(pawn, scene.core) ||
-            !free_hands(pawn) || !flags.bind(scene.game) || flags.flag_value(scene.game, STR("MC_007_Console")).first != 0)
-            return report(false, "stock_core_carry_grab_unqualified");
-        Holder next{pawn, detached, canonical, scene.core, scene.cradle, object(pawn, STR("PhysicsHandle")),
-            object(pawn, STR("Camera")), Clock::now() + authority_timeout, look};
-        Functions functions;
-        if (!next.exact_seat(scene) || !functions.bind()) return report(false, "stock_core_carry_schema");
-        const bool invoked = run_stock(functions, next, Action::grab);
-        if (!next.held(scene))
-        {
-            if (free_hands(pawn)) return report(false, invoked ? "stock_core_grab_refused" : "stock_core_carry_pose");
-            status(pawn, "fault", "mutation_unverified_stock_core_grab");
-            return report(false, latest_reason);
-        }
-        holder = next;
-        managed_core = scene.core;
-        if (!invoked)
-        {
-            release(scene, "stock_core_watchdog_release");
-            status(pawn, "fault", "mutation_unverified_stock_core_grab_pose");
-            return report(false, latest_reason);
-        }
-        status(pawn, "held", "stock_core_grabbed");
-        return report(true, "stock_core_grabbed");
+        const auto action = verb == "grab" ? Action::grab : verb == "hold" ? Action::hold : Action::release;
+        const auto result = run_carry(scene, pawn, detached, canonical, action, {pitch, yaw, 0.},
+            posed ? std::optional{target} : std::nullopt);
+        return report(result.accepted, result.reason);
     }
 
     int read_authority(const Lua& lua)
@@ -1091,6 +1251,144 @@ namespace
 
 namespace silverfish::native_mindcore_carry
 {
+    bool observe_resident_guest(const Seat& seat, bool owns_core)
+    {
+        namespace mindcore = silverfish::native_mindcore;
+        if (!available() || !mindcore::observe_resident_guest(seat))
+        {
+            clear_resident_guest();
+            return false;
+        }
+        Scene current;
+        if (!guest_scene(current, seat.pawn) || current.world != seat.world)
+        {
+            clear_resident_guest();
+            return false;
+        }
+        const auto now = Clock::now();
+        if (guest.resident_world.Get() != seat.world || guest.resident_save.Get() != seat.save ||
+            guest.pawn.Get() != seat.pawn || guest.core.Get() != current.core || now >= guest.expires)
+            guest = {};
+        guest.resident_world = seat.world;
+        guest.resident_save = seat.save;
+        guest.pawn = seat.pawn;
+        guest.core = current.core;
+        guest.expires = now + timeout;
+        guest.holder = owns_core;
+        return true;
+    }
+
+    std::optional<GuestEdge> peek_resident_input(U::UWorld* world)
+    {
+        if (!available() || !world || guest.resident_world.Get() != world || !guest.pending ||
+            Clock::now() >= guest.expires || !owned_guest(guest.pawn.Get())) return {};
+        return GuestEdge{guest.pending, guest.intent == Action::grab, guest.input == Input::pickup,
+            guest.aim[0], guest.aim[1]};
+    }
+
+    bool consume_resident_input(U::UWorld* world, std::uint64_t serial)
+    {
+        const auto current = peek_resident_input(world);
+        if (!current || current->sequence != serial) return false;
+        guest.pending = 0;
+        return true;
+    }
+
+    std::optional<GuestAim> resident_aim(U::UWorld* world)
+    {
+        auto* pawn = guest.pawn.Get();
+        if (!available() || !world || guest.resident_world.Get() != world || !guest.holder ||
+            Clock::now() >= guest.expires || !owned_guest(pawn)) return {};
+        const auto aim = stock_aim(pawn);
+        const auto eye = eye_position(pawn);
+        if (!aim || !eye) return {};
+        const auto look = forward((*aim)[0], (*aim)[1]);
+        auto body = static_cast<U::AActor*>(pawn)->K2_GetActorRotation();
+        const auto horizontal = look[2] > 0. ? look : forward(body.GetPitch(), body.GetYaw());
+        constexpr double stock_hold_distance = 110.;
+        const Point grip{(*eye)[0] + stock_hold_distance * horizontal[0],
+            (*eye)[1] + stock_hold_distance * horizontal[1], (*eye)[2] + stock_hold_distance * look[2]};
+        for (const auto axis : grip) if (!std::isfinite(axis) || std::abs(axis) > 1e7) return {};
+        return GuestAim{(*aim)[0], (*aim)[1], grip};
+    }
+
+    void clear_resident_guest()
+    {
+        if (!U::IsInGameThreadRaw() || !guest.resident_world.Get()) return;
+        pickup_pawn = interact_pawn = nullptr;
+        guest = {};
+    }
+
+    CarryResult resident_authority(const Seat& seat, U::UObject* pawn, U::UObject* detached,
+        std::string_view lease, std::uint64_t serial, Edge edge, double pitch, double yaw,
+        const std::optional<Point>& grip)
+    {
+        const auto refused = [](std::string_view reason) { return CarryResult{false, "refused", reason}; };
+        if (!available() || bracket_pawn || lease.size() != 32 || lease.find_first_not_of("0123456789abcdef") != lease.npos ||
+            lease.find_first_not_of('0') == lease.npos || !serial || serial > max_serial ||
+            !native_stock_door::qualified_guest(seat, pawn, detached) ||
+            !std::isfinite(pitch) || std::abs(pitch) > 89.9 || !std::isfinite(yaw) || std::abs(yaw) > 180. ||
+            ((edge == Edge::hold) != grip.has_value())) return refused("stock_core_carry_arguments");
+        Scene scene;
+        if (!scene.bind() || scene.world != seat.world || !scene.authority() || host_pawn(scene) != seat.pawn)
+            return refused("stock_core_carry_scene");
+        if (resident.world.Get() != seat.world) resident = {};
+        const Rotator look{pitch, yaw, 0.};
+        if (edge != Edge::grab)
+        {
+            if (lease != resident.lease || serial <= resident.sequence || resident.pawn.Get() != pawn ||
+                resident.save.Get() != detached || receipt_pawn != address(pawn))
+                return refused("stock_core_carry_owner");
+            if (!holder && edge == Edge::release && latest_state == "released")
+            {
+                resident.sequence = serial;
+                return {true, latest_state, latest_reason};
+            }
+            const auto result = run_carry(scene, pawn, detached, seat.save, edge == Edge::hold ? Action::hold : Action::release,
+                look, grip);
+            if (result.accepted)
+            {
+                resident.sequence = serial;
+                resident.look = look;
+            }
+            return result;
+        }
+        if (holder || lease == resident.lease || !free_hands(pawn) || object(pawn, STR("InteractionTarget_Component")))
+            return refused("stock_core_carry_grab_unqualified");
+        auto* looked_at = field<U::FObjectProperty>(pawn, STR("ActorBeingLookedAt"));
+        auto* range = field<U::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
+        const auto hit = stock_sight(scene, pawn, look);
+        if (!looked_at || !range || !hit) return refused("stock_core_not_first_visible_hit");
+        const auto before = range->GetPropertyValueInContainer(pawn);
+        if (!std::isfinite(before)) return refused("stock_core_focus_unavailable");
+        U::FWeakObjectPtr previous{object(looked_at, pawn)}, owner{pawn};
+        const auto write_focus = [&](U::UObject* actor, double distance) {
+            looked_at->SetObjectPropertyValue(looked_at->ContainerPtrToValuePtr<void>(pawn), actor);
+            range->SetPropertyValueInContainer(pawn, distance);
+        };
+        write_focus(scene.core, *hit);
+        const auto result = run_carry(scene, pawn, detached, seat.save, Action::grab, look, {});
+        if (owner.Get() != pawn) return refused("stock_core_focus_owner_changed");
+        write_focus(previous.Get(), before);
+        if (result.accepted || result.state == "fault")
+            resident = {seat.world, pawn, detached, std::string{lease}, serial, look};
+        return result;
+    }
+
+    std::string resident_authority_row(const Seat& seat)
+    {
+        if (!available() || !seat.world || resident.world.Get() != seat.world || !resident.sequence) return {};
+        auto* pawn = resident.pawn.Get();
+        if (!pawn || address(pawn) != receipt_pawn || !native_stock_door::qualified_guest(seat, pawn, resident.save.Get()))
+            return {};
+        const auto state = latest_state == "fault" ? "failure" :
+            latest_state == "released" && latest_reason == "stock_core_capsule_release" ? "mount_released" : latest_state;
+        if (state != "held" && state != "released" && state != "mount_released" && state != "failure") return {};
+        return std::format("native-mindcore-authority-carry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{:.3f}\n",
+            native_mindcore::map, actor_name, RC::to_utf8_string(pawn->GetFullName()), resident.lease, state,
+            resident.sequence, latest_reason, resident.look[0], resident.look[1]);
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
@@ -1099,6 +1397,7 @@ namespace silverfish::native_mindcore_carry
         stats_name = U::FName{STR("ApplyDynamicStats"), U::FNAME_Add};
         overlap_name = U::FName{overlap_event, U::FNAME_Add};
         pickup_name = U::FName{pickup_event, U::FNAME_Add};
+        interact_name = U::FName{interact_event, U::FNAME_Add};
         hit_name = U::FName{STR("ReceiveHit"), U::FNAME_Add};
         hooks[0] = Hooks::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* object, U::UFunction* function, void* args) {
@@ -1115,6 +1414,8 @@ namespace silverfish::native_mindcore_carry
             [](Iteration&, U::UObject* object, U::UFunction* function, void*) {
                 if (available() && pickup_pawn == object && function && function->GetFName() == pickup_name)
                     pickup_pawn = nullptr;
+                if (available() && interact_pawn == object && function && function->GetFName() == interact_name)
+                    interact_pawn = nullptr;
             }, {false, false, owner, STR("Clear exact mapped MindCore pickup context")});
         for (const auto hook : hooks)
         {

@@ -5,6 +5,7 @@
 #include "guest_drop_projection.hpp"
 #include "guest_consumable.hpp"
 #include "host_dig.hpp"
+#include "host_resume.hpp"
 #include "interaction_input.hpp"
 #include "loot_escrow.hpp"
 #include "resident_wallet.hpp"
@@ -857,9 +858,11 @@ namespace silverfish::stock_enemy_drops
         if (!available() || !type || type->GetPathName() != STR("/Game/Classes/Anomalies/Observers_BP.Observers_BP_C"))
             return false;
         auto* world = source_world(static_cast<U::AActor*>(observer));
-        if (!world ||
-            !item_in_world(reward, world) || !begin_roll(world)) return false;
-        record_drop(reward, RC::to_utf8_string(observer->GetFullName()), {});
+        if (!world || !item_in_world(reward, world)) return false;
+        if (already_observed(world, reward)) return true;
+        if (!begin_roll(world)) return false;
+        const auto origin = native_host_resume::ordinary_active() ? std::optional{OrdinaryOrigin::reward} : std::nullopt;
+        record_drop(reward, RC::to_utf8_string(observer->GetFullName()), {}, false, origin);
         return true;
     }
 

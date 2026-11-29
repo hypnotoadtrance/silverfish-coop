@@ -21,6 +21,8 @@ namespace RC::Unreal
     class UWorld;
 }
 
+namespace silverfish::borough_barter { struct SewerInventoryChange; }
+
 namespace silverfish::native_guest_item
 {
     using ShotVector = std::array<double, 3>;
@@ -56,6 +58,28 @@ namespace silverfish::native_guest_item
     DetachedEquipmentSelection select_detached_equipment(RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, std::string_view guid);
 
+    struct ThrowableIntent
+    {
+        std::uint64_t sequence{};
+        std::string guid, item_class;
+        int before{}, fuse_ms{-1};
+        bool toss{};
+    };
+
+    struct DetachedThrowable
+    {
+        bool accepted{};
+        std::string_view status;
+        int before{}, after{}, fuse_ms{-1};
+        std::string item_class, projectile;
+    };
+
+    std::optional<ThrowableIntent> observe_resident_throwable(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    void consume_resident_throwable(std::uint64_t sequence);
+    void retire_resident_throwables();
+    DetachedThrowable throw_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view guid,
+        std::string_view item_class, int before, bool toss, int fuse_ms);
+
     bool still_equipped(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, RC::Unreal::UObject* actor);
 
     struct InventoryLayoutDelta
@@ -70,6 +94,16 @@ namespace silverfish::native_guest_item
         RC::Unreal::UObject* save, bool inventory_open);
     void consume_inventory_layout(std::uint64_t sequence);
     void retire_inventory_layout();
+    void begin_resident_backpack(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    std::optional<InventoryLayoutDelta> observe_resident_backpack(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, bool (*stable)());
+    void consume_resident_backpack(std::uint64_t sequence);
+    void open_resident_stash(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, RC::Unreal::UObject* stash);
+    void note_resident_stash_save(RC::Unreal::UObject* stash);
+    std::optional<InventoryLayoutDelta> observe_resident_stash(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, bool (*stable)());
+    void consume_resident_stash(std::uint64_t sequence);
+    inline constexpr std::size_t resident_stash_report_limit = 16000;
     // Moves typed host-owned item rows between fixed slots and the backpack.
     std::string_view apply_detached_inventory_layout(RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, std::string_view body);
@@ -102,10 +136,23 @@ namespace silverfish::native_guest_item
     // Remove one settled merchant sale from the current private backpack. Empty means applied or already absent.
     std::string_view apply_ordinary_shop_transfer(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::string_view guid, std::string_view item_class, int quantity, std::optional<int> expected_ammo = {});
+    // Apply the stock barter debits and reward to the local backpack atomically.
+    std::string_view apply_ordinary_sewer_exchange(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
+        std::span<const borough_barter::SewerInventoryChange> changes);
     bool inventory_bootstrap_ready(const RC::Unreal::UObject* save);
     // Restore the selected stock item only for an already hydrated local save.
     std::string_view restore_inventory_selection(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
     std::string_view refresh_inventory_bootstrap_stats(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+
+    struct LockpickAccounting
+    {
+        bool accepted{};
+        std::string_view status;
+        int remaining{-1};
+    };
+
+    LockpickAccounting settle_detached_lockpick(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, std::string_view guid, int before, bool spent);
 
     struct DetachedReload
     {

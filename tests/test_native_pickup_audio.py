@@ -3,11 +3,43 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish import native_world_loot as loot
-from tools.silverfish.native_pickup_audio import COMMAND, PickupAudio, Playback
+from tools.silverfish.native_pickup_audio import COMMAND, RESIDENT_CASH, PickupAudio, Playback
 from tools.silverfish.travel import OBSERVATORY
 
 
 class NativePickupAudioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_cash_coalesces_commit_reply_and_world_snapshot(self):
+        from tools.silverfish.authored_cash import SMALL_STACK
+
+        epoch, operation, session, save = (letter * 32 for letter in "abcd")
+        path, pawn = SMALL_STACK.class_path, "Player_FP_C exact-local-guest"
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": save,
+                "native_resident_guest_status": True, "pawns": {"local": {"name": pawn}}}
+        frame = {"map": OBSERVATORY, "epoch": epoch, "cues": [[operation, path, None]], "cash": {operation: 45}}
+        dispatched, accepted = asyncio.Event(), asyncio.Event()
+
+        async def local_command(*args, **kwargs):
+            dispatched.set()
+            await accepted.wait()
+            return {"state": "connected", "map": OBSERVATORY, "pawn": pawn, "ack": {"message": operation}}
+
+        bridge, control, playback = Mock(command=AsyncMock(side_effect=local_command)), Mock(), Playback()
+        await playback.sync(bridge, control, game, {**frame, "cash": {operation: 200}}, epoch, session)
+        bridge.command.assert_not_awaited()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(playback.sync(bridge, control, game, frame, epoch, session))
+            await dispatched.wait()
+            duplicate = tasks.create_task(playback.sync(bridge, control, game, frame, epoch, session))
+            await asyncio.sleep(0)
+            accepted.set()
+        self.assertIs(duplicate.result(), game)
+        await playback.sync(bridge, control, game, frame, epoch, session)
+        bridge.command.assert_awaited_once_with(
+            RESIDENT_CASH, OBSERVATORY, epoch, f"{session}@{save}@{pawn}", f"{operation}|{path}|45",
+            timeout=.18, update_status=False, skip_if_busy=True)
+        control.event.assert_called_once_with("native_cash_popup_queued", operation_id=operation,
+                                              map=OBSERVATORY, amount=45)
+
     async def test_claim_reply_and_snapshot_share_one_in_flight_cash_notice(self):
         from tools.silverfish.authored_cash import SMALL_STACK
 

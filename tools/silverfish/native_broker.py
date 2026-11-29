@@ -26,7 +26,7 @@ OFFER_INPUT = b"native-resident-broker-offer-input"
 MOSBY = f"NPC_DrMosby_C {SCIENTIST_SHOP}.Shop_Scientist_01:PersistentLevel.NPC_DrMosby_C_1"
 OFFER_ORIGINS = {
     BROKER: (BLACK_MARKET, frozenset(QUESTS)),
-    MOSBY: (SCIENTIST_SHOP, frozenset({"Clt_Tape_StoneMaze_01", "Clt_DrillHead"})),
+    MOSBY: (SCIENTIST_SHOP, frozenset({"Clt_Tape_StoneMaze_01", "Clt_DrillHead", "Reverse_Drill"})),
 }
 
 

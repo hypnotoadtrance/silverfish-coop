@@ -1,5 +1,8 @@
 #pragma once
 
+#include "resident_lighter.hpp"
+#include "resident_flashlight.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +32,8 @@ namespace silverfish::resident_avatar_appearance
         Tail tail{};
         std::string armor, helmet, held_class;
         Held held_kind{};
+        resident_lighter::Mode lighter{};
+        resident_flashlight::State flashlight{};
     };
 
     struct Descriptor

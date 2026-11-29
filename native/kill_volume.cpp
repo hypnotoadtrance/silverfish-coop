@@ -1,6 +1,16 @@
 #include "kill_volume.hpp"
 
+#include "native_death.hpp"
+#include "resident_party_view.hpp"
+#include "save_scope.hpp"
+#include "weather_reflection.hpp"
+
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <optional>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -42,9 +52,10 @@ namespace
     struct Crossing
     {
         std::int64_t sequence{};
-        Clock::time_point expires{};
+        Clock::time_point expires{}, retry{};
         Unreal::FWeakObjectPtr pawn;
         Unreal::FWeakObjectPtr controller;
+        Unreal::FWeakObjectPtr save;
     };
 
     struct Visit
@@ -54,6 +65,7 @@ namespace
         Unreal::FWeakObjectPtr volume;
         std::int64_t overlaps{};
         std::int64_t reloads{};
+        bool resident_owned{};
         std::array<Crossing, 5> active;
     };
 
@@ -188,6 +200,7 @@ namespace
         empty->expires = Clock::now() + intent_lease;
         empty->pawn = pawn;
         empty->controller = controller;
+        empty->save = object(pawn, STR("Save"));
     }
 
     void intercept(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, const void* args)
@@ -287,7 +300,8 @@ namespace
         {
             auto* world = static_cast<Unreal::UWorld*>(visit.world.Get());
             volume = visit.volume.Get();
-            if (live(volume) && volume->GetWorld() == world && visit.driver.Get() == listen_or_client_driver(world))
+            if (live(volume) && volume->GetWorld() == world && !visit.resident_owned &&
+                visit.driver.Get() == listen_or_client_driver(world))
             {
                 const auto after = lua.get_integer();
                 for (const auto& event : visit.active)
@@ -306,7 +320,8 @@ namespace
     int finish_crossing(const Lua& lua)
     {
         bool finished = false;
-        if (Unreal::IsInGameThreadRaw() && installed() && lua.get_stack_size() == 2 && lua.is_integer(1) && lua.is_integer(2))
+        if (Unreal::IsInGameThreadRaw() && installed() && !visit.resident_owned &&
+            lua.get_stack_size() == 2 && lua.is_integer(1) && lua.is_integer(2))
         {
             const auto id = lua.get_integer();
             const auto pawn = static_cast<std::uintptr_t>(lua.get_integer());
@@ -324,6 +339,8 @@ namespace
         return 1;
     }
 }
+
+#include "resident_kill_volume.inc"
 
 namespace silverfish::native_kill_volume
 {

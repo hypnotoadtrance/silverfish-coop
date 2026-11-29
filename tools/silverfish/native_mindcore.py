@@ -97,14 +97,17 @@ def valid_receipt(state: dict, characters: dict) -> bool:
     if LEDGER not in state:
         return True
     row = state[LEDGER]
-    return (isinstance(row, dict) and set(row) == {
+    fields = {
         "owner", "guid", "operation_id", "map", "cradle", "uploader", "class_path", "flag", "stock_status",
-    } and isinstance(row["owner"], str) and row["owner"] in characters and valid_guid(row["guid"])
+    }
+    native = isinstance(row, dict) and row.get("authority") == "stock"
+    return (isinstance(row, dict) and set(row) == (fields | {"authority"} if native else fields)
+        and isinstance(row["owner"], str) and row["owner"] in characters and valid_guid(row["guid"])
         and isinstance(row["operation_id"], str) and party.REQUEST_ID.fullmatch(row["operation_id"]) is not None
         and type(row["stock_status"]) is int
         and (row["map"], row["cradle"], row["uploader"], row["class_path"], row["flag"], row["stock_status"]) ==
         (MAP, CRADLE, UPLOADER, DRILL.product, FLAG, 2)
-        and _conversion(state, row["owner"], row["guid"]))
+        and (native or _conversion(state, row["owner"], row["guid"])))
 
 
 def _ready(snapshot, status):
@@ -115,6 +118,10 @@ def _ready(snapshot, status):
 
 def _target(host, owner, guid):
     pawn = _scope(host, owner, MAP, guest_only=True)
+    if getattr(host, "resident_native_host", False):
+        if guid is not None and not valid_guid(guid):
+            raise party.RuleError("native_mindcore_refused_durable_results_owner")
+        return pawn, guid or "-"
     if guid is None:
         rows = host.party.get(DRILL.ledger, {})
         eligible = [record["filled_guid"] for record in rows.values()
@@ -126,6 +133,10 @@ def _target(host, owner, guid):
 
 
 async def _command(host, bridge, verb, pawn, guid):
+    if getattr(host, "resident_native_host", False):
+        from . import native_resident_tape
+
+        return await native_resident_tape.stock(host, bridge, pawn, "mindcore", verb.rsplit("-", 1)[-1], guid)
     snapshot = await bridge.command(verb, pawn, guid, timeout=7)
     proof = snapshot.get(PROOF, {})
     if (snapshot.get("state"), snapshot.get("map"), proof.get("operation"), proof.get("pawn"), proof.get("guid")) != (
@@ -157,6 +168,8 @@ async def upload(host, bridge, owner, guid, operation):
         raise party.RuleError("native_mindcore_already_compiled")
     if not _ready(host.last_game, 1):
         raise party.RuleError(LOCKED)
+    if getattr(host, "resident_native_host", False):
+        return await _resident_upload(host, bridge, owner, pawn, guid, operation)
     host.transitioning = True
     try:
         before = await _command(host, bridge, PREFLIGHT, pawn, guid)
@@ -193,3 +206,32 @@ async def upload(host, bridge, owner, guid, operation):
         raise
     finally:
         host.transitioning = False
+
+
+async def _resident_upload(host, bridge, owner, pawn, guid, operation):
+    epoch, scope = host.zone_epoch, host.last_game.get("save_scope")
+    if getattr(host, "_resident_mindcore_uploading", False):
+        raise party.RuleError("native_mindcore_upload_pending")
+    host._resident_mindcore_uploading = True
+    try:
+        before = await _command(host, bridge, PREFLIGHT, pawn, guid)
+        if (before["status"], before["proof"]) != (1, "owned"):
+            raise party.RuleError("native_mindcore_already_compiled")
+        dispatched = await _command(host, bridge, UPLOAD, pawn, guid)
+        if (dispatched["status"], dispatched["proof"]) != (1, "dispatched"):
+            raise RuntimeError("The stock uploader did not dispatch stage one")
+        host.pending_host_save = True
+        snapshot = await bridge.wait_for(lambda frame: _ready(frame, 2) and frame.get("save_scope") == scope, timeout=18)
+        if host.zone_epoch != epoch:
+            raise RuntimeError("native_mindcore_refused_visit_changed")
+        host.last_game, host.last_seen = snapshot, time.monotonic()
+        await _command(host, bridge, VERIFY, pawn, guid)
+        record = dict(owner=owner, guid=guid, operation_id=operation, map=MAP, cradle=CRADLE, uploader=UPLOADER,
+                      class_path=DRILL.product, flag=FLAG, stock_status=2, authority="stock")
+        proposed = party.load_party(host.party)
+        proposed[LEDGER] = record
+        host.party = proposed
+        host.control.event("native_mindcore_results_committed", revision=None, **record)
+        return {"effect": "native_mindcore_results_compiled", **record}
+    finally:
+        host._resident_mindcore_uploading = False

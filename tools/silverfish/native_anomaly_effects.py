@@ -15,7 +15,14 @@ RESIDENT_STOCK_EXPLOSION = "native-resident-stock-explosion-play"
 STOCK_EXPLOSION_VIEW = "native_stock_explosion_view"
 VORTEX_SENSORS = "native_vortex_sensors"
 ELECTRODE_PHASES = "native_electrode_phases"
+ELECTRODE_ROSTER = "native_resident_electrodes"
+ELECTRODE_VIEW = "native_resident_electrode_view"
+RESIDENT_ELECTRODES = "native-resident-electrodes-project"
+MAX_ELECTRODE_ROSTER_BYTES = 24 * 1024
 ANGLER_COLORS = "native_angler_colors"
+ANGLER_VIEW = "native_resident_angler_view"
+RESIDENT_ANGLER = "native-resident-angler-project"
+MAX_ANGLER_BODY = 4096
 ANGLER_MAP = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
 OBSERVER_OPACITY = "native_observer_opacity"
 CANISTERS = "native_explosive_canisters"
@@ -32,11 +39,12 @@ RESIDENT_FIXED = "native-resident-fixed-explosives-project"
 FIXED_EXPLOSIVE_VIEW = "native_fixed_explosive_view"
 MAX_FIXED_ROSTER_BYTES = 28 * 1024
 FIXED_CUES = ("powerbox", "fixedtank", "fixedfire")
-STOCK_EXPLOSION_CUES = frozenset(("fueldrum", "canister", "pipebomb", "flashbang", *FIXED_CUES))
+GLASS_THREAD = "glassthread"
 OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue", "observerpurple", "observergold")
+STOCK_EXPLOSION_CUES = frozenset(("fueldrum", "canister", "pipebomb", "flashbang", "electrode", "vortex",
+                                 "charge", "blast", "wandering", GLASS_THREAD, *FIXED_CUES, *OBSERVER_CUES))
 OTHER_PROP_BREAKS = ("ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips", "woodsplinters")
 PROP_BREAK_CUES = ("bottle", *OTHER_PROP_BREAKS)
-GLASS_THREAD = "glassthread"
 FIXED_BREAK_CUES = (*PROP_BREAK_CUES, GLASS_THREAD)
 KINDS = {"charge": 4000, "blast": 500100, "vortex": 500100, "electrode": 8100, "canister": 500100, "wandering": 500100,
          **dict.fromkeys(FIXED_BREAK_CUES, 8000),
@@ -92,6 +100,41 @@ def _resident_roster_reply(raw, fields, tag, view):
     if row[5] != "accepted":
         raise RuntimeError("The resident world roster could not be applied")
     return {view: {"map": row[3], "epoch": row[4]}}
+
+
+def angler_resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-angler-reply", ANGLER_VIEW)
+
+
+def electrode_resident_reply(raw, fields):
+    return _resident_roster_reply(raw, fields, "native-resident-electrodes-reply", ELECTRODE_VIEW)
+
+
+def valid_electrode_roster(states):
+    if type(states) is not list or not 1 <= len(states) <= 128:
+        return False
+    previous = ""
+    size = len(states) - 1
+    for row in states:
+        if type(row) is not str or not 5 <= len(row) <= 223 or row[-2] != ":":
+            return False
+        identity, mode = row[:-2], row[-1]
+        position = identity[1:]
+        if identity <= previous:
+            return False
+        if identity[0] == "p":
+            if (mode not in "012" or not 1 <= len(position) <= 220 or ":PersistentLevel." not in position
+                    or re.fullmatch(r"/[A-Za-z0-9_/.:]+", position) is None):
+                return False
+        elif identity[0] == "r":
+            if (mode not in "01" or _ACID_VECTOR.fullmatch(position) is None
+                    or any(abs(float(axis)) > 1e7 for axis in position.split(","))):
+                return False
+        else:
+            return False
+        previous = identity
+        size += len(row)
+    return size <= MAX_ELECTRODE_ROSTER_BYTES
 
 
 def acid_resident_reply(raw, fields):
@@ -193,6 +236,36 @@ class AcidPoolPlayback:
         return game
 
 
+class AnglerPlayback:
+    def __init__(self):
+        self.applied = None
+        self.retry = None
+
+    async def project(self, client, frame, visit):
+        if not _current_roster(client, frame, visit) or visit[2] != ANGLER_MAP:
+            return
+        lights = frame.get("actors")
+        if type(lights) is not list or not 0 < len(lights) <= MAX_ANGLER_LAMPS:
+            return
+        if not all(valid_angler_colors(row) and all(abs(axis) <= 1e6 for axis in row[0]) for row in lights):
+            return
+        states = [",".join(f"{value:.5f}" for value in (*point, *color)) for point, color in lights]
+        await _project_resident_roster(self, client, visit, RESIDENT_ANGLER, ANGLER_VIEW, states)
+
+
+class ElectrodePlayback:
+    def __init__(self):
+        self.applied = None
+        self.retry = None
+
+    async def project(self, client, frame, visit):
+        if not _current_roster(client, frame, visit):
+            return
+        actors = frame.get("actors")
+        if valid_electrode_roster(actors):
+            await _project_resident_roster(self, client, visit, RESIDENT_ELECTRODES, ELECTRODE_VIEW, actors)
+
+
 class MobileCanisterPlayback:
     def __init__(self):
         self.applied = None
@@ -225,18 +298,31 @@ class ResidentStockExplosionPlayback:
             self.played.clear()
             self.retry = None
         for row in cues:
-            if type(row) is not list or len(row) != 5:
+            if type(row) is not list or len(row) not in (5, 6):
                 continue
-            serial, kind, position, scale, volume = row
+            serial, kind, position, scale, volume = row[:5]
+            shape = row[5] if len(row) == 6 else None
             if (type(kind) is not str or kind not in STOCK_EXPLOSION_CUES
                     or type(serial) is not int or not 0 < serial < 2**31 or serial in self.played
                     or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
                     or type(volume) not in (int, float) or not 0 <= volume <= 10):
                 continue
+            if (kind == "charge" and (scale, volume) != (1, 1)
+                    or kind == "wandering" and (scale, volume) != (1, .6)
+                    or kind in OBSERVER_CUES and scale != 2):
+                continue
+            if kind == GLASS_THREAD:
+                if (not valid_glass_shape(shape) or (scale, volume) != (1, 1)
+                        or math.dist(position, shape[4:]) > shape[3] + 2):
+                    continue
+            elif len(row) != 5:
+                continue
             if self.retry and self.retry[0] == serial and time.monotonic() < self.retry[1]:
                 continue
             location = "|".join(f"{axis:.3f}" for axis in position)
             payload = f"{serial}|{kind}|{location}|{scale:.5f}|{volume:.5f}"
+            if shape:
+                payload += "|" + "|".join(f"{value:.3f}" for value in shape)
             try:
                 result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                     timeout=.35, update_status=False, skip_if_busy=True)

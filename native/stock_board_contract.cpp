@@ -524,10 +524,14 @@ namespace
                 })))) return {};
         if (broker)
         {
-            auto* objective = find<U::UClass>(broker->objective);
+            auto* objective = broker->objective ? find<U::UClass>(broker->objective) : nullptr;
             auto* prerequisites = field<U::FArrayProperty>(fields.schema, STR("PreReq_Flags_105_3FA9C82A48BE1675F41E15A54570DBAD"));
-            if (final != 2 || cash != broker->cash || xp != 1 || signal != broker->ping || !objective ||
-                objectives->size() != 1 || objectives->front().type != objective ||
+            const bool expected_signal = broker->scientist ? signal.empty() || signal == STR("None") : signal == broker->ping;
+            const bool expected_objective = broker->objective
+                ? objective && objectives->size() == 1 && objectives->front().type == objective
+                : objectives->empty() && !consumed;
+            if (final != 2 || cash != broker->cash || xp != (broker->scientist && broker->objective ? 3 : 1) ||
+                !expected_signal || !expected_objective ||
                 items->size() != (broker->reward ? 1u : 0u) || !prerequisites ||
                 U::FScriptArrayHelper(prerequisites, prerequisites->ContainerPtrToValuePtr<void>(row)).Num() != 0) return {};
             if (broker->reward)
@@ -535,16 +539,24 @@ namespace
                 auto* reward = find<U::UClass>(broker->reward);
                 auto* defaults = reward ? reward->GetClassDefaultObject().Get() : nullptr;
                 auto* units = field<U::FIntProperty>(defaults, STR("Ammo"));
-                if (!reward || items->front().type != reward || !units ||
-                    units->GetPropertyValueInContainer(defaults) != broker->debt) return {};
+                if (!reward || items->front().type != reward ||
+                    (!broker->scientist && (!units || units->GetPropertyValueInContainer(defaults) != broker->debt))) return {};
             }
+            if (broker->scientist && fields.kind->GetPropertyValueInContainer(row) != 1) return {};
         }
         for (const auto& reward : *items)
             if (std::ranges::find(*objectives, reward.type, &Item::type) != objectives->end()) return {};
         auto chain = followups(fields, active, key, row);
         if (!chain) return {};
         return Recipe{final, cash, xp, fields.tracked(flags, row), empty && consumed,
-            std::move(*objectives), std::move(*items), std::move(*chain), broker && broker->reward};
+            std::move(*objectives), std::move(*items), std::move(*chain), broker && broker->reward && !broker->scientist};
+    }
+
+    const broker_input::Quest* scientist_recipe(const Context& room, std::string_view id)
+    {
+        if (room.board.turn_in != 4 || !room.board.authored_turn_in) return nullptr;
+        const auto* quest = broker_input::quest(id);
+        return quest && quest->scientist && rewards::scientist_board_qualified(room.world, room.board.actor) ? quest : nullptr;
     }
 
     struct Owned
@@ -782,6 +794,20 @@ namespace
     {
         const auto objectives = item_classes(fields.objectives, row, 1, true);
         const auto rewards = item_classes(fields.items, row, 1, true);
+        if (offer.id == "Reverse_Drill")
+        {
+            const U::FName prerequisite{offer.predecessor, U::FNAME_Find};
+            const U::FName tested{STR("Mosby_DrillTest"), U::FNAME_Find};
+            const U::FName topic{STR("Topic_DrillReverseOrder"), U::FNAME_Find};
+            const auto* parent = prerequisite.IsNone() ? nullptr : active.get(prerequisite);
+            const auto tested_stage = flag_value(flags, tested).value_or(0);
+            if (!parent || fields.step->GetPropertyValueInContainer(parent) != complete || tested.IsNone() || topic.IsNone() ||
+                tested_stage < 1 || tested_stage > 3 || !objectives || !objectives->empty() || !rewards || !rewards->empty() ||
+                fields.kind->GetPropertyValueInContainer(row) != 1 || fields.final->GetPropertyValueInContainer(row) != 2 ||
+                fields.cash->GetPropertyValueInContainer(row) != offer.cash || fields.xp->GetPropertyValueInContainer(row) != 1 ||
+                fields.consumed->GetPropertyValueInContainer(row)) return {};
+            return std::vector<Effect>{{tested, std::max(2, tested_stage)}, {topic, 1}};
+        }
         if (fields.final->GetPropertyValueInContainer(row) != 2 || fields.kind->GetPropertyValueInContainer(row) != 1 ||
             fields.cash->GetPropertyValueInContainer(row) != offer.cash || fields.xp->GetPropertyValueInContainer(row) != 3 ||
             !fields.consumed->GetPropertyValueInContainer(row) || !objectives || objectives->size() != 1 ||
@@ -944,6 +970,7 @@ namespace
         int cash_before{}, cash_after{}, xp_before{}, xp_after{}, cash{}, xp{};
         std::vector<Deposit> deposits;
         std::string rewards = "-", followups = "-";
+        std::optional<silverfish::loot_escrow::StockRow> scientist_award;
 
         std::string additional(bool include_consumed) const
         {
@@ -989,8 +1016,9 @@ namespace
     }
 
     std::optional<std::string_view> payout(const Context& context, const QuestFields& fields, const Map& active,
-        const Recipe& recipe, U::FName key, std::vector<Deposit>& deposits)
+        const Recipe& recipe, U::FName key, Outcome& proof, bool scientist)
     {
+        auto& deposits = proof.deposits;
         if (recipe.empty_consumption)
         {
             auto* row = active.get(key);
@@ -1014,12 +1042,14 @@ namespace
                 for (const auto& part : deposits) requested.push_back({part.item.type, part.item.guid, part.item.units});
                 for (const auto& item : recipe.rewards) items.push_back(item.type);
                 const auto name = key.ToString();
-                const auto result = rewards::redeem_board_objectives({context.world, context.participant, context.receiving,
-                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, recipe.immediate_voucher});
+                auto result = rewards::redeem_board_objectives({context.world, context.participant, context.receiving,
+                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, recipe.immediate_voucher, scientist});
                 if (!result.redeemed) error = result.message;
                 else if (result.consumed.size() != deposits.size()) error = "mutation_unverified_stock_board_objective_guids";
+                else if (scientist && result.awards.size() != 1) error = "mutation_unverified_scientist_stock_award";
                 else
                 {
+                    if (scientist) proof.scientist_award = std::move(result.awards.front());
                     for (std::size_t index = 0; index < deposits.size(); ++index)
                     {
                         auto& part = deposits[index];
@@ -1093,8 +1123,9 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
                 }).value_or(false)) ready.push_back(std::move(id));
             return true;
         }
-        const auto qualified = recipe(fields, active, flags, key, row);
-        if (room->board.authored_turn_in || !qualified || qualified->step <= 0) return true;
+        const auto* scientist = scientist_recipe(*room, id);
+        const auto qualified = recipe(fields, active, flags, key, row, scientist);
+        if ((room->board.authored_turn_in && !scientist) || !qualified || qualified->step <= 0) return true;
         if (!qualified->objectives.empty())
         {
             if (!inventory_ready) return true;
@@ -1129,13 +1160,22 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     const auto room = context(host, pawn, board, source);
     const auto key = quest_name(quest);
     if (!room || !key) return refusal("interaction_unqualified");
+    const auto* scientist = source == Source::board && !start ? scientist_recipe(*room, quest) : nullptr;
     QuestFields fields;
     Map active, flags;
     if (!fields.bind(room->board) || !quest_map(active, room->save, STR("ActiveQuests"), max_journal, fields.schema) ||
         !flags.bind<U::FNameProperty, U::FIntProperty>(room->save, room->save, STR("Flags"), max_journal)) return refusal("interaction_unqualified");
 
     const auto result = [&](const Outcome& proof, std::string message) {
-        return Result{true, std::move(message), proof.wire(host.map, pawn, board, quest, verb, mode)};
+        auto rows = proof.wire(host.map, pawn, board, quest, verb, mode);
+        if (proof.scientist_award && proof.deposits.size() == 1)
+        {
+            const auto& award = *proof.scientist_award;
+            const auto& deposit = proof.deposits.front();
+            rows.append(std::format("native-board-scientist-award\t{}\t{}\t{}\t{}\t{}\t{}\n", quest,
+                guid_text(deposit.item.guid), deposit.item.units, award.guid, award.class_path, award.text));
+        }
+        return Result{true, std::move(message), std::move(rows)};
     };
     auto* quest_row = active.get(*key);
     Outcome proof;
@@ -1196,12 +1236,12 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     }
     else
     {
-        if (room->board.authored_turn_in) return refusal("specialized_recipe");
+        if (room->board.authored_turn_in && !scientist) return refusal("specialized_recipe");
         if (!quest_row || !proof.before || *proof.before <= 0 ||
             (broker ? fields.redeem->GetPropertyValueInContainer(quest_row) != room->board.turn_in
                     : !accepts(room->board, fields, *key, quest_row)))
             return refusal("wrong_turnin");
-        qualifying = recipe(fields, active, flags, *key, quest_row, broker);
+        qualifying = recipe(fields, active, flags, *key, quest_row, scientist ? scientist : broker);
         if (!qualifying) return refusal("specialized_recipe");
         if (qualifying->step <= 0) return refusal("objective_not_complete");
         if ((!qualifying->objectives.empty() || !qualifying->rewards.empty()) && !inventory.bind(room->receiving))
@@ -1266,7 +1306,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         }
         else
         {
-            if (const auto error = payout(*room, fields, active, *qualifying, *key, proof.deposits))
+            if (const auto error = payout(*room, fields, active, *qualifying, *key, proof,
+                scientist && !qualifying->rewards.empty()))
                 return error->starts_with("mutation_unverified_") ? unverified(*error) : refusal(*error);
             if (!previous_rewards.empty())
             {
@@ -1292,6 +1333,9 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 if (next.step ? !row || fields.step->GetPropertyValueInContainer(row) != *next.step : row != nullptr)
                     return unverified();
             }
+            if (scientist && (!configure(room->board) ||
+                !rewards::scientist_board_turn_in(room->world, room->board.actor, room->save, quest)))
+                return unverified("mutation_unverified_scientist_drive_update");
         }
         if (!unchanged(*room, host, pawn, board, source)) return unverified();
         for (const auto& effect : expected_effects)

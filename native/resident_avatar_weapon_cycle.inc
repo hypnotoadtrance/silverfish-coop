@@ -1,0 +1,204 @@
+    constexpr auto cycle_animation_path = STR("/Script/Engine.AnimSequence");
+    constexpr auto cycle_sound_type = STR("/Script/Engine.SoundBase");
+    constexpr auto cycle_attenuation_type = STR("/Script/Engine.SoundAttenuation");
+    constexpr auto cycle_attenuation_path =
+        STR("/Game/Assets/Sounds/SoundClasses/SmallSound_Attenuation.SmallSound_Attenuation");
+
+    struct CycleSound
+    {
+        U::FWeakObjectPtr sound;
+        float time{}, volume{}, pitch{};
+    };
+
+    struct WeaponCycle
+    {
+        U::FWeakObjectPtr listener, asset, attenuation;
+        Clock::time_point started{};
+        float length{};
+        std::vector<CycleSound> sounds;
+        std::size_t next_sound{};
+        std::uint8_t previous_tick{};
+    };
+
+    U::FEnumProperty* cycle_tick_option(U::UObject* rig)
+    {
+        auto* option = property<U::FEnumProperty>(rig, STR("VisibilityBasedAnimTickOption"));
+        return option && option->GetSize() == 1 &&
+            option->GetEnum().Get() == reflect::find<U::UEnum>(STR("/Script/Engine.EVisibilityBasedAnimTickOption")) &&
+            U::CastField<U::FByteProperty>(option->GetUnderlyingProperty()) ? option : nullptr;
+    }
+
+    bool cycle_tick(U::UObject* rig, bool enabled)
+    {
+        Call call{rig, STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"), 1};
+        return call.boolean(STR("bEnabled"), enabled) && call.run();
+    }
+
+    bool cycle_seek(U::UObject* rig, float time)
+    {
+        reflect::Call call{rig, STR("/Script/Engine.SkeletalMeshComponent:SetPosition"), 2, sizeof(float) + 1};
+        if (!call.param<U::FFloatProperty>(STR("InPos"), 0, sizeof(float)) ||
+            !call.set_bool(STR("bFireNotifies"), sizeof(float), false)) return false;
+        call.copy_at(0, time);
+        call.invoke(rig);
+        return true;
+    }
+
+    U::UObject* cycle_current(U::UObject* rig)
+    {
+        auto* node = object(rig, STR("AnimScriptInstance"));
+        return reflect::exact(node, STR("/Script/Engine.AnimSingleNodeInstance")) &&
+            node->GetOuterPrivate() == rig ? object(node, STR("CurrentAsset")) : nullptr;
+    }
+
+    void stop_weapon_cycle(U::UObject* rig, WeaponCycle& cycle)
+    {
+        if (cycle.length && reflect::live(rig))
+        {
+            if (auto* option = cycle_tick_option(rig))
+                *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = cycle.previous_tick;
+            cycle_tick(rig, false);
+        }
+        cycle = {};
+    }
+
+    std::vector<CycleSound> reload_sounds(U::UObject* sequence, float length)
+    {
+        constexpr auto notify_class = STR("/Script/Engine.AnimNotify_PlaySound");
+        auto* events = property<U::FArrayProperty>(sequence, STR("Notifies"));
+        auto* inner = events ? U::CastField<U::FStructProperty>(events->GetInner()) : nullptr;
+        auto* type = inner ? inner->GetStruct().Get() : nullptr;
+        if (!type || type != reflect::find<U::UScriptStruct>(STR("/Script/Engine.AnimNotifyEvent"))) return {};
+        auto* notify = reflect::field<U::FObjectProperty>(type, STR("Notify"));
+        auto* time = reflect::field<U::FFloatProperty>(type, STR("LinkValue"));
+        auto* method = reflect::field<U::FProperty>(type, STR("LinkMethod"));
+        auto* method_enum = method ? U::CastField<U::FEnumProperty>(method) : nullptr;
+        if (!notify || !time || !method || method->GetSize() != 1 ||
+            (!U::CastField<U::FByteProperty>(method) &&
+                (!method_enum || !U::CastField<U::FByteProperty>(method_enum->GetUnderlyingProperty()))))
+            return {};
+        U::FScriptArrayHelper rows(events, events->ContainerPtrToValuePtr<void>(sequence));
+        if (rows.Num() < 0 || rows.Num() > 64) return {};
+        std::vector<CycleSound> result;
+        for (int index = 0; index < rows.Num(); ++index)
+        {
+            const auto* row = rows.GetRawPtr(index);
+            const auto at = time->GetPropertyValueInContainer(row);
+            auto* effect = read_object(notify, row);
+            if (effect == nullptr || !reflect::exact(effect, notify_class) ||
+                *method->ContainerPtrToValuePtr<std::uint8_t>(row) != 0 ||
+                !std::isfinite(at) || at < 0.f || at > length) continue;
+            auto* sound = object(effect, STR("Sound"));
+            auto* volume = property<U::FFloatProperty>(effect, STR("VolumeMultiplier"));
+            auto* pitch = property<U::FFloatProperty>(effect, STR("PitchMultiplier"));
+            if (!is_a(sound, cycle_sound_type) || !volume || !pitch) continue;
+            const auto loud = volume->GetPropertyValueInContainer(effect);
+            const auto tone = pitch->GetPropertyValueInContainer(effect);
+            if (std::isfinite(loud) && loud >= 0.f && loud <= 10.f &&
+                std::isfinite(tone) && tone > 0.f && tone <= 10.f)
+                result.push_back({sound, at, loud, tone});
+        }
+        std::ranges::stable_sort(result, {}, &CycleSound::time);
+        return result;
+    }
+
+    void play_reload_sound(U::UObject* rig, U::UObject* source, U::UObject* listener,
+        U::UObject* attenuation, const CycleSound& media)
+    {
+        auto* sound = media.sound.Get();
+        if (!sound || !attenuation) return;
+        Call locate{rig, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1};
+        const auto point = locate.structure_result<Vector>(vector_struct);
+        if (!point || !std::ranges::all_of(*point, [](double axis) {
+            return std::isfinite(axis) && std::abs(axis) <= 1.e7;
+        })) return;
+        auto* statics = reflect::find(STR("/Script/Engine.Default__GameplayStatics"));
+        reflect::Call play{statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
+        if (!play.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !play.object(STR("Sound"), 8, cycle_sound_type) ||
+            !play.structure(STR("Location"), 0x10, sizeof(Vector), vector_struct) ||
+            !play.structure(STR("Rotation"), 0x28, sizeof(Vector), rotator_struct) ||
+            !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
+            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float)) ||
+            !play.object(STR("AttenuationSettings"), 0x50, cycle_attenuation_type) ||
+            !play.object(STR("OwningActor"), 0x60, STR("/Script/Engine.Actor"))) return;
+        play.copy_at(0, listener);
+        play.copy_at(8, sound);
+        play.copy_at(0x10, *point);
+        play.copy_at(0x40, media.volume);
+        play.copy_at(0x44, media.pitch);
+        play.copy_at(0x50, attenuation);
+        play.copy_at(0x60, source);
+        play.invoke(statics);
+    }
+
+    void advance_weapon_cycle(U::UWorld* world, U::AActor* pawn, U::UObject* rig, WeaponCycle& cycle, Clock::time_point now)
+    {
+        if (!cycle.length) return;
+        auto* clip = cycle.asset.Get();
+        auto* listener = cycle.listener.Get();
+        const auto elapsed = std::clamp(std::chrono::duration<float>(now - cycle.started).count(), 0.f, cycle.length);
+        if (!clip || !reflect::live_actor(listener, world) || reflect::flag(pawn, STR("Dead")) != false ||
+            reflect::owner(rig) != pawn || cycle_current(rig) != clip || !cycle_seek(rig, elapsed))
+        {
+            stop_weapon_cycle(rig, cycle);
+            return;
+        }
+        auto* attenuation = cycle.attenuation.Get();
+        while (cycle.next_sound < cycle.sounds.size() && cycle.sounds[cycle.next_sound].time <= elapsed)
+        {
+            const auto& media = cycle.sounds[cycle.next_sound++];
+            if (elapsed - media.time <= .25f) play_reload_sound(rig, pawn, listener, attenuation, media);
+        }
+        // Give the component one additional engine tick to present the final pose.
+        if (now - cycle.started > std::chrono::duration<float>{cycle.length + .04f}) stop_weapon_cycle(rig, cycle);
+    }
+
+    bool start_weapon_cycle(U::AActor* listener, U::UObject* rig, U::UClass* weapon,
+        std::string_view clip_path, WeaponCycle& cycle)
+    {
+        constexpr auto weapon_base = STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C");
+        auto* base = reflect::find<U::UClass>(weapon_base);
+        if (!reflect::live(rig) || !base || !weapon || !weapon->IsChildOf(base)) return false;
+        auto* defaults = weapon->GetClassDefaultObject().Get();
+        U::UObject* clip{};
+        bool reload{};
+        for (const auto* field : {STR("Reload_Wet_Anim"), STR("Reload_Dry_Anim"), STR("Anim_Primary")})
+        {
+            auto* authored = object(defaults, field);
+            if (is_a(authored, cycle_animation_path) && RC::to_utf8_string(authored->GetPathName()) == clip_path)
+            {
+                clip = authored;
+                reload = std::wstring_view{field} != STR("Anim_Primary");
+                break;
+            }
+        }
+        auto* skeleton = object(clip, STR("Skeleton"));
+        auto* skin = object(rig, STR("SkinnedAsset"));
+        if (!skeleton || !is_a(skin, STR("/Script/Engine.SkeletalMesh")) ||
+            object(skin, STR("Skeleton")) != skeleton) return false;
+        reflect::Call length_query{clip, STR("/Script/Engine.AnimationAsset:GetPlayLength"), 1, sizeof(float)};
+        auto* length_out = length_query.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+        auto* option = cycle_tick_option(rig);
+        Call mode{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimationMode"), 2};
+        Call set{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimation"), 1};
+        if (!length_out || !option || !mode.byte(STR("InAnimationMode"), 1) ||
+            !mode.boolean(STR("bForceInitAnimScriptInstance"), false) || !set.reference(STR("NewAnimToPlay"), clip))
+            return false;
+        length_query.invoke(clip);
+        const auto length = length_out->GetPropertyValueInContainer(length_query.data.data());
+        if (!std::isfinite(length) || length <= 0.f || length > 5.f) return false;
+        auto sounds = reload ? reload_sounds(clip, length) : std::vector<CycleSound>{};
+        auto* attenuation = sounds.empty() ? nullptr : reflect::find(cycle_attenuation_path);
+        if (!sounds.empty() && !attenuation)
+            attenuation = U::FSoftObjectPath{U::FString{cycle_attenuation_path}}.TryLoad();
+        stop_weapon_cycle(rig, cycle);
+        if (!mode.run() || !set.run() || !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
+            cycle_current(rig) != clip || !cycle_seek(rig, 0.f)) return false;
+        cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr, Clock::now(),
+            length, std::move(sounds), 0, *option->ContainerPtrToValuePtr<std::uint8_t>(rig)};
+        *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = 0;
+        if (cycle_tick(rig, true)) return true;
+        stop_weapon_cycle(rig, cycle);
+        return false;
+    }

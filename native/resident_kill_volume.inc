@@ -1,0 +1,438 @@
+namespace
+{
+    namespace stock = silverfish::weather_reflection;
+    namespace death = silverfish::native_death;
+    namespace party = silverfish::native_resident_party_view;
+    using Point = std::array<double, 3>;
+    using namespace std::chrono_literals;
+    constexpr auto crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr auto start_path = STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.PlayerStart_2");
+    constexpr auto movement_class = STR("/Script/Engine.CharacterMovementComponent");
+    constexpr auto save_class = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto instance_class = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
+
+    struct SafeGround
+    {
+        Unreal::FWeakObjectPtr pawn, save;
+        Clock::time_point sampled{};
+        Point at{};
+    };
+
+    struct Rescue
+    {
+        Unreal::FWeakObjectPtr pawn, save;
+        std::int64_t sequence{};
+        std::string_view method;
+        Point at{};
+        bool health_zero{};
+    };
+
+    struct Resident
+    {
+        Unreal::FWeakObjectPtr world, driver, canonical, volume;
+        std::uint64_t party_visit{};
+        bool armed{};
+        Clock::time_point next_sample{}, warning_until{};
+        const char* warning{};
+        std::array<SafeGround, 5> ground;
+        std::array<Rescue, 5> recovered;
+    };
+
+    thread_local Resident resident;
+
+    struct Geometry
+    {
+        Unreal::AActor* volume{};
+        Unreal::UObject* box{};
+        Point center{};
+        double top{};
+    };
+
+    struct Member
+    {
+        Unreal::AActor* pawn{};
+        Unreal::UObject *save{}, *movement{};
+        Point at{};
+        double radius{}, height{};
+        bool grounded{}, downed{};
+    };
+
+    bool finite(const Point& at)
+    {
+        return std::ranges::all_of(at, [](double axis) { return std::isfinite(axis) && std::abs(axis) < 1e8; });
+    }
+
+    double square(double v) { return v * v; }
+
+    double distance_squared(const Point& a, const Point& b)
+    {
+        return square(a[0]-b[0]) + square(a[1]-b[1]) + square(a[2]-b[2]);
+    }
+
+    Point position(Unreal::AActor* actor)
+    {
+        const auto at = actor->K2_GetActorLocation();
+        return {at.X(), at.Y(), at.Z()};
+    }
+
+    std::optional<Point> component_point(Unreal::UObject* object, const Unreal::TCHAR* method)
+    {
+        stock::Call call{object, method, 1, sizeof(Point)};
+        auto* result = call.param<Unreal::FStructProperty>(STR("ReturnValue"), 0, sizeof(Point), true);
+        if (!result || result->GetStruct().Get() != stock::find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Vector")))
+            return {};
+        call.invoke(object);
+        Point at{};
+        std::memcpy(at.data(), call.data.data(), sizeof(at));
+        return finite(at) ? std::optional{at} : std::nullopt;
+    }
+
+    std::optional<double> capsule_size(Unreal::UObject* capsule, const Unreal::TCHAR* method)
+    {
+        stock::Call call{capsule, method, 1, sizeof(float)};
+        auto* result = call.param<Unreal::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+        if (!result) return {};
+        call.invoke(capsule);
+        return result->GetPropertyValueInContainer(call.data.data());
+    }
+
+    std::optional<Geometry> geometry(Unreal::UWorld* world, Resident& scope)
+    {
+        auto* volume = scope.volume.Get();
+        if (!volume && Unreal::UnrealInitializer::ShouldUseHashTables())
+        {
+            volume = stock::find(volume_path);
+            if (exact(volume, volume_class) && stock::live_actor(volume, world)) scope.volume = volume;
+        }
+        if (!exact(volume, volume_class) || !stock::live_actor(volume, world) || !authority(volume) ||
+            static_cast<Unreal::AActor*>(volume)->GetLevel() != object(world, STR("PersistentLevel"))) return {};
+        auto* box = object(volume, STR("Box"));
+        if (!exact(box, box_class) || box->GetOuterPrivate() != volume || stock::owner(box) != volume) return {};
+        const auto center = component_point(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        const auto extent = component_point(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+        if (!center || !extent || std::abs((*center)[2] + 22574.027039) > 1. ||
+            (*extent)[2] <= 0. || (*extent)[2] > 1000. || std::min((*extent)[0], (*extent)[1]) < 1000.) return {};
+        return Geometry{static_cast<Unreal::AActor*>(volume), box, *center, (*center)[2] + (*extent)[2]};
+    }
+
+    std::optional<Member> member(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save)
+    {
+        if (!exact(pawn, pawn_class) || !authority(pawn) || pawn->GetWorld() != world ||
+            !exact(save, save_class) || object(pawn, STR("Save")) != save || stock::flag(pawn, STR("Dead")) != false)
+            return {};
+        auto* capsule = object(pawn, STR("CapsuleComponent"));
+        auto* movement = object(pawn, STR("CharacterMovement"));
+        if (!exact(capsule, capsule_class) || capsule->GetOuterPrivate() != pawn ||
+            !exact(movement, movement_class) || movement->GetOuterPrivate() != pawn) return {};
+        const auto radius = capsule_size(capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleRadius"));
+        const auto height = capsule_size(capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"));
+        const auto location = position(static_cast<Unreal::AActor*>(pawn));
+        auto* mode = field<Unreal::FByteProperty>(movement, STR("MovementMode"));
+        if (!mode || !radius || !height || !(*radius > 0 && *radius <= 100 && *height >= *radius && *height <= 200) ||
+            !finite(location)) return {};
+        const auto walking = mode->GetPropertyValueInContainer(movement);
+        return Member{static_cast<Unreal::AActor*>(pawn), save, movement, location, *radius, *height,
+            walking == 1 || walking == 2, party::downed(world, static_cast<Unreal::AActor*>(pawn))}; // Walking or NavWalking
+    }
+
+    struct Trace
+    {
+        Unreal::UObject* library = stock::find(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        Unreal::UFunction* function{};
+        Unreal::FObjectProperty *context{}, *ignored{};
+        Unreal::FStructProperty *start{}, *end{}, *hit{}, *impact{}, *normal{};
+        Unreal::FArrayProperty* ignore{};
+        Unreal::FBoolProperty *self{}, *result{};
+        Unreal::FByteProperty* channel{};
+        Unreal::FFloatProperty *radius{}, *half_height{};
+
+        bool bind(bool capsule)
+        {
+            function = stock::find<Unreal::UFunction>(capsule ?
+                STR("/Script/Engine.KismetSystemLibrary:CapsuleTraceSingle") :
+                STR("/Script/Engine.KismetSystemLibrary:LineTraceSingle"));
+            if (!library || !function || function->GetOuterPrivate() != library->GetClassPrivate() ||
+                !function->HasAnyFunctionFlags(Unreal::FUNC_Native) || function->HasAnyFunctionFlags(Unreal::FUNC_Net) ||
+                function->GetNumParms() != (capsule ? 15 : 13) || function->GetParmsSize() > 512) return false;
+            context = argument(function, STR("WorldContextObject"), 0);
+            start = field<Unreal::FStructProperty>(function, STR("Start"));
+            end = field<Unreal::FStructProperty>(function, STR("End"));
+            hit = field<Unreal::FStructProperty>(function, STR("OutHit"));
+            ignore = field<Unreal::FArrayProperty>(function, STR("ActorsToIgnore"));
+            ignored = ignore ? Unreal::CastField<Unreal::FObjectProperty>(ignore->GetInner()) : nullptr;
+            self = field<Unreal::FBoolProperty>(function, STR("bIgnoreSelf"));
+            result = Unreal::CastField<Unreal::FBoolProperty>(function->GetReturnProperty());
+            channel = field<Unreal::FByteProperty>(function, STR("TraceChannel"));
+            auto* hit_type = stock::find<Unreal::UScriptStruct>(STR("/Script/Engine.HitResult"));
+            auto* vector = stock::find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+            auto* normal_type = stock::find<Unreal::UScriptStruct>(STR("/Script/Engine.Vector_NetQuantizeNormal"));
+            auto* point_type = stock::find<Unreal::UScriptStruct>(STR("/Script/Engine.Vector_NetQuantize"));
+            impact = field<Unreal::FStructProperty>(hit_type, STR("ImpactPoint"));
+            normal = field<Unreal::FStructProperty>(hit_type, STR("ImpactNormal"));
+            const auto vec = [](Unreal::FStructProperty* value, Unreal::UScriptStruct* type) {
+                return value && type && value->GetStruct().Get() == type && value->GetSize() == sizeof(Point);
+            };
+            if (capsule)
+            {
+                radius = field<Unreal::FFloatProperty>(function, STR("Radius"));
+                half_height = field<Unreal::FFloatProperty>(function, STR("HalfHeight"));
+                if (!radius || !half_height) return false;
+            }
+            return context && vec(start, vector) && vec(end, vector) && hit && hit_type && hit->GetStruct().Get() == hit_type &&
+                ignore && ignored && ignored->GetPropertyClass().Get() == stock::find<Unreal::UClass>(STR("/Script/Engine.Actor")) &&
+                self && result && channel && vec(impact, point_type) && vec(normal, normal_type);
+        }
+
+        bool query(const Member& victim, const Geometry& ground, std::span<const Member> others, const Point& from,
+            const Point& to, Point* hit_at = nullptr, Point* hit_normal = nullptr) const
+        {
+            struct Arguments
+            {
+                Unreal::FArrayProperty* ignored;
+                Unreal::FStructProperty* hit;
+                alignas(16) std::array<std::byte, 512> data{};
+                ~Arguments()
+                {
+                    hit->DestroyValue_InContainer(data.data());
+                    ignored->DestroyValue_InContainer(data.data());
+                }
+            } args{ignore, hit};
+            auto* data = args.data.data();
+            ignore->InitializeValue_InContainer(data);
+            hit->InitializeValue_InContainer(data);
+            context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), victim.pawn);
+            std::memcpy(start->ContainerPtrToValuePtr<void>(data), from.data(), sizeof(from));
+            std::memcpy(end->ContainerPtrToValuePtr<void>(data), to.data(), sizeof(to));
+            channel->SetPropertyValueInContainer(data, 0); // Stock simple recovery trace
+            self->SetPropertyValueInContainer(data, true);
+            if (radius)
+            {
+                radius->SetPropertyValueInContainer(data, static_cast<float>(victim.radius));
+                half_height->SetPropertyValueInContainer(data, static_cast<float>(victim.height));
+            }
+            Unreal::FScriptArrayHelper rows(ignore, ignore->ContainerPtrToValuePtr<void>(data));
+            ignored->SetObjectPropertyValue(rows.GetRawPtr(rows.AddValue()), ground.volume);
+            for (const auto& person : others)
+                ignored->SetObjectPropertyValue(rows.GetRawPtr(rows.AddValue()), person.pawn);
+            library->ProcessEvent(function, data);
+            if (!result->GetPropertyValueInContainer(data)) return false;
+            const auto* result_hit = hit->ContainerPtrToValuePtr<void>(data);
+            if (hit_at) std::memcpy(hit_at->data(), impact->ContainerPtrToValuePtr<void>(result_hit), sizeof(Point));
+            if (hit_normal) std::memcpy(hit_normal->data(), normal->ContainerPtrToValuePtr<void>(result_hit), sizeof(Point));
+            return true;
+        }
+    };
+
+    using Offset = std::array<int, 2>;
+    constexpr std::array near_offsets{Offset{110, 0}, Offset{-110, 0}, Offset{0, 110}, Offset{0, -110},
+        Offset{115, 115}, Offset{115, -115}, Offset{-115, 115}, Offset{-115, -115}};
+    constexpr std::array fallback_offsets{Offset{0, 0}, near_offsets[0], near_offsets[1], near_offsets[2], near_offsets[3]};
+
+    std::optional<Point> verified_floor(const Member& victim, const Geometry& ground, std::span<const Member> people,
+        const Trace& line, const Trace& capsule, const Point& anchor, std::span<const Offset> offsets, double reach)
+    {
+        for (const auto& [dx, dy] : offsets)
+        {
+            const Point from{anchor[0] + dx, anchor[1] + dy, anchor[2] + 140.};
+            const Point to{from[0], from[1], anchor[2] - 380.};
+            Point at{}, normal{};
+            if (!line.query(victim, ground, people, from, to, &at, &normal) || !finite(at) || !finite(normal) ||
+                normal[2] < .7 || at[2] <= ground.top + 400. || at[2] > from[2] - 1. || at[2] < to[2]) continue;
+            const Point target{from[0], from[1], at[2] + victim.height + 4.};
+            if ((reach > 0. && distance_squared(target, anchor) > square(reach)) ||
+                std::ranges::any_of(people, [&](const Member& other) {
+                    return other.pawn != victim.pawn && std::abs(target[2] - other.at[2]) < victim.height + other.height &&
+                        square(target[0] - other.at[0]) + square(target[1] - other.at[1]) <
+                            square(victim.radius + other.radius + 16.);
+                })) continue;
+            const Point up{target[0], target[1], target[2] + 2.};
+            if (!capsule.query(victim, ground, people, target, up)) return target;
+        }
+        return {};
+    }
+
+    struct Placement { Point at; std::string_view method; };
+    std::optional<Placement> safe_spot(Unreal::UWorld* world, const Member& victim, const Geometry& ground,
+        std::span<const Member> people, Clock::time_point now)
+    {
+        Trace line, capsule;
+        if (!line.bind(false) || !capsule.bind(true)) return {};
+        for (const auto& other : people)
+            if (other.pawn != victim.pawn && other.grounded && !other.downed)
+                if (const auto spot = verified_floor(victim, ground, people, line, capsule, other.at, near_offsets, 220.))
+                    return Placement{*spot, "teammate"};
+        for (const auto& prior : resident.ground)
+            if (prior.pawn.Get() == victim.pawn && prior.save.Get() == victim.save && prior.sampled + 30s >= now)
+                if (const auto spot = verified_floor(victim, ground, people, line, capsule, prior.at, fallback_offsets, 0.))
+                    return Placement{*spot, "last-ground"};
+        auto* start = stock::find(start_path);
+        if (!exact(start, STR("/Script/Engine.PlayerStart")) || !stock::live_actor(start, world) ||
+            static_cast<Unreal::AActor*>(start)->GetLevel() != object(world, STR("PersistentLevel"))) return {};
+        const auto at = position(static_cast<Unreal::AActor*>(start));
+        if (distance_squared(at, {-15907.666949, 18404.667169, 617.030527}) > 1.) return {};
+        const auto spot = verified_floor(victim, ground, people, line, capsule, at, fallback_offsets, 0.);
+        return spot ? std::optional{Placement{*spot, "player-start"}} : std::nullopt;
+    }
+
+    bool relocate(Unreal::UWorld* world, Member& victim, const Geometry& ground, const Placement& target)
+    {
+        auto* pawn = victim.pawn;
+        auto* health = field<Unreal::FDoubleProperty>(victim.save, STR("PlayerHealth"));
+        const auto previous = health ? health->GetPropertyValueInContainer(victim.save) : -1.;
+        if (!victim.downed && (!health || !std::isfinite(previous) ||
+                !death::resident_passive_fatal(world, pawn, victim.save, false))) return false;
+        const auto facing = pawn->K2_GetActorRotation();
+        if (!finite({facing.GetPitch(), facing.GetYaw(), facing.GetRoll()})) return false;
+        stock::Call stop{victim.movement, STR("/Script/Engine.MovementComponent:StopMovementImmediately"), 0, 0};
+        stock::Call update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        if (!stop.target || !update.target || !pawn->K2_TeleportTo({target.at[0], target.at[1], target.at[2]}, facing))
+            return false;
+        const auto current = member(world, pawn, victim.save);
+        if (!current || current->movement != victim.movement ||
+            distance_squared(current->at, target.at) > 100. || is_overlap(ground.box, pawn)) return false;
+        stop.invoke(victim.movement);
+        if (!victim.downed)
+        {
+            health->SetPropertyValueInContainer(victim.save, 0.);
+            if (health->GetPropertyValueInContainer(victim.save) != 0. ||
+                !death::resident_passive_fatal(world, pawn, victim.save, true))
+            {
+                health->SetPropertyValueInContainer(victim.save, previous);
+                return false;
+            }
+        }
+        update.invoke(pawn);
+        victim.at = current->at;
+        victim.downed = true;
+        return true;
+    }
+}
+
+namespace silverfish::native_kill_volume
+{
+    void append_resident_host(std::string& frame, const death::ResidentHost& host,
+        std::span<const death::ResidentGuest> guests, std::uint64_t party_visit)
+    {
+        if (!Unreal::IsInGameThreadRaw()) return;
+        auto* world = host.world;
+        auto* driver = listen_or_client_driver(world);
+        if (!installed() || !authority_enabled || !party_visit || !host.intercept_fatal ||
+            !driver || driver != host.driver || object(driver, STR("ServerConnection")) ||
+            host.save_scope.empty() || native_save_scope::selected_id() != host.save_scope ||
+            guests.size() + 1 > resident.ground.size())
+        {
+            resident = {};
+            return;
+        }
+        auto* instance = object(world, STR("OwningGameInstance"));
+        if (!exact(instance, instance_class) || object(instance, STR("SaveSlot_Ref")) != host.canonical ||
+            object(instance, STR("As Player FP")) != host.pawn || object(host.pawn, STR("Controller")) != host.controller)
+            return;
+
+        reset_visit(world, driver);
+        visit.resident_owned = true;
+        if (resident.world.Get() != world || resident.driver.Get() != driver || resident.canonical.Get() != host.canonical ||
+            resident.party_visit != party_visit)
+        {
+            resident = {};
+            resident.world = world;
+            resident.driver = driver;
+            resident.canonical = host.canonical;
+            resident.party_visit = party_visit;
+        }
+
+        const auto now = Clock::now();
+        bool pending{};
+        const bool sampling = now >= resident.next_sample;
+        const bool service_due = std::ranges::any_of(visit.active,
+            [now](const Crossing& event) { return event.sequence > 0 && now >= event.retry; });
+        const auto ground = sampling || service_due ? geometry(world, resident) : std::nullopt;
+        if (sampling)
+        {
+            resident.armed = ground.has_value();
+            resident.next_sample = now + 750ms;
+        }
+        if (ground)
+        {
+            std::array<Member, 5> people{};
+            std::size_t count{};
+            const auto add = [&](Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* controller) {
+                if (object(pawn, STR("Controller")) != controller || object(controller, STR("Pawn")) != pawn) return;
+                if (const auto current = member(world, pawn, save); current &&
+                    std::ranges::none_of(std::span{people}.first(count), [pawn](const auto& prior) { return prior.pawn == pawn; }))
+                    people[count++] = *current;
+            };
+            add(host.pawn, host.canonical, host.controller);
+            for (const auto& guest : guests) add(guest.pawn, guest.detached, guest.controller);
+            auto members = std::span{people}.first(count);
+            if (sampling)
+            {
+                for (const auto& person : members)
+                {
+                    if (!person.grounded || person.downed || person.at[2] <= ground->top + 400.) continue;
+                    auto row = std::ranges::find_if(resident.ground, [&](const SafeGround& prior) {
+                        return prior.pawn.Get() == person.pawn;
+                    });
+                    if (row == resident.ground.end()) row = std::ranges::find_if(resident.ground, [&](const SafeGround& prior) {
+                        return std::ranges::none_of(members, [&](const Member& live) { return live.pawn == prior.pawn.Get(); });
+                    });
+                    if (row != resident.ground.end()) *row = {person.pawn, person.save, now, person.at};
+                }
+            }
+            for (auto& event : visit.active)
+            {
+                if (!event.sequence) continue;
+                if (!live_crossing(event, world)) { event = {}; continue; }
+                auto victim = std::ranges::find_if(members, [&](const auto& person) { return person.pawn == event.pawn.Get(); });
+                if (victim != members.end() && victim->save != event.save.Get())
+                {
+                    event = {};
+                    continue;
+                }
+                if (now >= event.retry && victim != members.end() && visit.volume.Get() == ground->volume)
+                {
+                    event.retry = now + 750ms;
+                    if (const auto placement = safe_spot(world, *victim, *ground, members, now))
+                    {
+                        const bool already_down = victim->downed;
+                        if (relocate(world, *victim, *ground, *placement))
+                        {
+                            auto record = std::ranges::find_if(resident.recovered, [&](const Rescue& prior) {
+                                return prior.pawn.Get() == victim->pawn;
+                            });
+                            if (record == resident.recovered.end())
+                                record = std::ranges::min_element(resident.recovered, {}, &Rescue::sequence);
+                            *record = {victim->pawn, victim->save, event.sequence, placement->method, placement->at, !already_down};
+                            event = {};
+                            continue;
+                        }
+                    }
+                }
+                }
+        }
+        for (auto& event : visit.active)
+        {
+            if (!event.sequence) continue;
+            if (!live_crossing(event, world)) { event = {}; continue; }
+            pending = true;
+            if (service_due && now >= event.retry) event.retry = now + 750ms;
+            if (now >= event.expires && event.expires != Clock::time_point::min())
+            {
+                event.expires = Clock::time_point::min();
+                resident.warning = "Crossroads fall recovery is waiting for a verified pawn and safe floor";
+                resident.warning_until = now + 4s;
+            }
+        }
+        const auto state = pending ? "pending" : resident.armed ? "armed" : "arming";
+        std::format_to(std::back_inserter(frame), "native-kill-volume\t{}\tKillVolume_BP_C {}\t{}\t{}\t{}\t-\n",
+            crossroads, RC::to_utf8_string(volume_path), state, visit.overlaps, visit.reloads);
+        if (resident.warning && now < resident.warning_until)
+            std::format_to(std::back_inserter(frame), "diagnostic\t{}\n", resident.warning);
+        for (const auto& result : resident.recovered)
+            if (auto* pawn = result.pawn.Get(); result.sequence && stock::live_actor(pawn, world) &&
+                result.save.Get() && object(pawn, STR("Save")) == result.save.Get())
+                std::format_to(std::back_inserter(frame), "native-kill-volume-recovered\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{}\n",
+                    RC::to_utf8_string(pawn->GetFullName()), result.sequence, result.method,
+                    result.at[0], result.at[1], result.at[2], result.health_zero ? "0" : "-");
+    }
+}

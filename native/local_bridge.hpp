@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -12,6 +14,12 @@ namespace silverfish::local_bridge
     bool publish_weapon_cue(std::string_view area, std::string_view record, int remaining_ms = 250);
     void append_status_text(std::string& row, std::string_view text);
     void append_status_number(std::string& row, double value);
+    struct IsolatedTickSample
+    {
+        std::int64_t intervals, p50_us, p99_us, max_us, max_pre_us, max_engine_us, viewport_frames;
+    };
+    bool start_isolated_tick_sample();
+    std::optional<IsolatedTickSample> finish_isolated_tick_sample();
     void initialize();
     void install_native_dispatch();
     void uninstall_native_dispatch();

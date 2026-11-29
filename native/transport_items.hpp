@@ -27,6 +27,10 @@ namespace silverfish::native_transport
         RC::Unreal::UObject* save, RC::Unreal::UObject* inventory_screen);
     void consume_resident_personal_use(std::uint64_t sequence);
     void retire_resident_personal_use();
+    std::optional<ResidentPersonalUse> peek_resident_sealed_use();
+    void consume_resident_sealed_use(std::uint64_t sequence);
+    bool resident_stash_stable();
+    bool resident_backpack_stable();
 
     struct ResidentInventoryDrop
     {

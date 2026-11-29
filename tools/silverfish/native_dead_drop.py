@@ -29,6 +29,10 @@ class DeadDrop:
         name = self.class_path.rsplit(".", 1)[1]
         return f"{name} {self.world}:PersistentLevel.{name}_1"
 
+    @property
+    def occurrence(self):
+        return self.actor.split(" ", 1)[1]
+
     def matches_pawn(self, pawn: str) -> bool:
         return isinstance(pawn, str) and re.fullmatch(
             re.escape(f"Player_FP_C {self.world}:PersistentLevel.Player_FP_C_") + r"[0-9]+", pawn) is not None
@@ -43,6 +47,8 @@ METRO_DROP = DeadDrop(CITY, "DeadDrop_Metro", "metro-dead-drop-bag")
 FLOOD_TOWN_DROP = DeadDrop(RUIN_FIELDS, "DeadDrop_FloodTown", "flood-town-dead-drop-bag", "Bag_DeadDrop_FloodVillage")
 BY_MAP = {drop.map: drop for drop in (CROSSROADS_DROP, METRO_DROP, FLOOD_TOWN_DROP)}
 BY_SOURCE = {drop.source: drop for drop in BY_MAP.values()}
+BY_OCCURRENCE = {drop.occurrence: drop for drop in BY_MAP.values()}
+ITEM_CLASSES = frozenset(drop.class_path for drop in BY_MAP.values())
 MAP, QUEST, SOURCE = CROSSROADS_DROP.map, CROSSROADS_DROP.quest, CROSSROADS_DROP.source
 CLASS, WORLD, ACTOR = CROSSROADS_DROP.class_path, CROSSROADS_DROP.world, CROSSROADS_DROP.actor
 TAG = "native-dead-drop"
@@ -130,10 +136,16 @@ def frame(host) -> dict:
     drop = BY_MAP.get(host.last_game.get("map"))
     report = observed(host.last_game, "stock-active")
     transform = report.get("transform")
-    if (not host.native_guest or not host.native_zones or not host.native_profile or host.stopping or host.transitioning
-            or host.native_checkpoint_unsafe or not drop or not active(host.party, drop) or not valid_epoch(host.zone_epoch)
-            or time.monotonic() - host.last_seen >= FRAME_MAX_AGE or host.last_game.get("state") != "hosting"
-            or not valid_item_transform(transform)):
+    if (host.stopping or host.transitioning or host.native_checkpoint_unsafe or not drop
+            or not valid_epoch(host.zone_epoch) or time.monotonic() - host.last_seen >= FRAME_MAX_AGE
+            or host.last_game.get("state") != "hosting" or not valid_item_transform(transform)):
+        return {}
+    if getattr(host, "resident_native_host", False):
+        # Native status already qualifies the canonical stock quest, placement and save.
+        from . import native_loose_pickup
+        if drop.occurrence in host.party.get(native_loose_pickup.STATE, {}):
+            return {}
+    elif not host.native_guest or not host.native_zones or not host.native_profile or not active(host.party, drop):
         return {}
     return drop.frame(host.zone_epoch, transform)
 

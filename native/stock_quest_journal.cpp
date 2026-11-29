@@ -2,6 +2,7 @@
 
 #include "guest_join.hpp"
 #include "local_bridge.hpp"
+#include "quest_rewards.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
@@ -352,6 +353,57 @@ namespace
     };
     using PropertyValue = std::unique_ptr<void, PropertyDeleter>;
 
+    constexpr std::array scientist_topics{STR("Topic_PostHuman"), STR("Topic_Threshold"), STR("Topic_EatherDrill"),
+        STR("Topic_DrillData"), STR("Topic_MicroDrill"), STR("Topic_DrillLab"), STR("Topic_DrillReverseOrder")};
+    constexpr std::array scientist_milestones{STR("Mosby_SM_Readings"), STR("Mosby_DrillTest")};
+
+    struct ScientistFlags
+    {
+        NameMap map;
+        U::FIntProperty* value{};
+        U::FScriptMap* data{};
+
+        explicit ScientistFlags(U::UObject* save)
+        {
+            if (!exact(save, save_path)) return;
+            auto* property = field<U::FMapProperty>(save, STR("Flags"));
+            value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+            if (value && value->GetSize() == sizeof(int) && map.bind(save, STR("Flags"), value, flag_limit))
+                data = map.data(save);
+        }
+
+        int read(const U::TCHAR* name) const
+        {
+            const U::FName key{name, U::FNAME_Find};
+            const auto* entry = key.IsNone() ? nullptr : map.find_value(data, key);
+            return entry ? value->GetPropertyValue(entry) : 0;
+        }
+
+        bool raise(const U::TCHAR* name, int wanted) const
+        {
+            if (wanted <= read(name)) return true;
+            const U::FName key{name, U::FNAME_Find};
+            if (key.IsNone()) return false;
+            auto* entry = map.find_value(data, key);
+            if (!entry && data->GetMaxIndex() < flag_limit) entry = map.add(data, key, value);
+            if (!entry) return false;
+            value->SetPropertyValue(entry, wanted);
+            return value->GetPropertyValue(entry) == wanted;
+        }
+
+        std::optional<journal::ScientistProgress> read() const
+        {
+            if (!data) return {};
+            journal::ScientistProgress state;
+            for (std::size_t i = 0; i < scientist_topics.size(); ++i)
+                if (read(scientist_topics[i]) > 0) state.topics |= 1u << i;
+            state.readings = read(scientist_milestones[0]);
+            state.drill = read(scientist_milestones[1]);
+            return state.readings >= 0 && state.readings <= 2 && state.drill >= 0 && state.drill <= 3 ?
+                std::optional{state} : std::nullopt;
+        }
+    };
+
     bool sync_mosby_progress(U::UObject* save, std::span<const Row> rows)
     {
         const auto completed = [&](std::string_view quest) {
@@ -457,9 +509,12 @@ namespace
                 return {"native_quest_journal_readback_mismatch"};
             }
         }
-        if (map == "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01" &&
-            (guest_save(world, visit, map) != save || !sync_mosby_progress(save, next.rows)))
-            return {"native_quest_journal_mosby_unavailable"};
+        if (map == "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01")
+        {
+            if (guest_save(world, visit, map) != save || !sync_mosby_progress(save, next.rows))
+                return {"native_quest_journal_mosby_unavailable"};
+            silverfish::native_quest_rewards::update_scientist_guest_drives(world, save);
+        }
         last = std::move(next);
         return {"applied", last.rows.size()};
     }
@@ -496,6 +551,83 @@ std::optional<int> journal::save_flag(U::UObject* canonical, std::string_view na
     const U::FName key{RC::to_wstring(name).c_str(), U::FNAME_Find};
     const auto* entry = key.IsNone() ? nullptr : flags.find_value(flags.data(canonical), key);
     return entry ? value->GetPropertyValue(entry) : 0;
+}
+
+std::optional<journal::MissingContactState> journal::missing_contact_state(U::UObject* save)
+{
+    if (!U::IsInGameThreadRaw()) return {};
+    QuestMap quests;
+    if (!quests.bind(save)) return {};
+    auto* penalty = field<U::FIntProperty>(quests.type, STR("FailPenalty_36_53777B2F407AD61DE139B3815A07F47F"));
+    const auto wallet = save_flag(save, "Player_Cash");
+    const auto reputation = save_flag(save, "Rep_Freelancer");
+    const auto experience = save_flag(save, "Player_Xp");
+    if (!penalty || !wallet || !reputation || !experience) return {};
+    const U::FName key{STR("Note_Farmhouse"), U::FNAME_Find};
+    const auto* row = key.IsNone() ? nullptr : quests.entries.find_value(quests.entries.data(save), key);
+    const auto cost = row ? penalty->GetPropertyValueInContainer(row) : 0;
+    if (cost < 0) return {};
+    return MissingContactState{row ? std::optional{quests.step->GetPropertyValueInContainer(row)} : std::nullopt,
+        cost, *wallet, *reputation, *experience};
+}
+
+std::optional<journal::ScientistProgress> journal::scientist_progress(U::UObject* save)
+{
+    return U::IsInGameThreadRaw() ? ScientistFlags{save}.read() : std::nullopt;
+}
+
+std::optional<journal::ScientistProgress> journal::merge_scientist_progress(U::UWorld* world, U::UObject* save,
+    ScientistProgress incoming, bool host)
+{
+    constexpr unsigned allowed_topics = (1u << scientist_topics.size()) - 1;
+    if (!U::IsInGameThreadRaw() || !world || census::world_package(world) != scientist_map ||
+        incoming.topics > allowed_topics || incoming.readings < 0 || incoming.readings > 2 ||
+        incoming.drill < 0 || incoming.drill > 3) return {};
+    auto* driver = object(world, STR("NetDriver"));
+    auto* instance = object(world, STR("OwningGameInstance"));
+    if (!driver || object(driver, STR("World")) != world || (object(driver, STR("ServerConnection")) == nullptr) != host ||
+        object(instance, STR("SaveSlot_Ref")) != save) return {};
+    ScientistFlags flags{save};
+    const auto before = flags.read();
+    if (!before) return {};
+    auto topics = incoming.topics | before->topics;
+    const bool drill_quest = active_step(save, "Clt_DrillHead") == -10;
+    bool close_quinn = false;
+    if (host)
+    {
+        const bool read_quest = active_step(save, "Clt_Tape_StoneMaze_01") == -10;
+        if (!read_quest || before->readings == 0)
+        {
+            incoming.readings = 0;
+            topics &= ~(1u << 4);
+            topics &= ~(1u << 5);
+        }
+        if (!drill_quest || before->drill == 0)
+        {
+            incoming.drill = 0;
+            topics &= ~(1u << 6);
+        }
+        if (!(topics & (1u << 0))) topics &= ~(1u << 1);
+        if (!(topics & (1u << 2))) topics &= ~(1u << 3);
+        if (!(topics & (1u << 4))) topics &= ~(1u << 5);
+        close_quinn = incoming.drill == 3 && before->drill < 3 && (topics & (1u << 6));
+        incoming.drill = std::min(incoming.drill, 2);
+    }
+    else
+    {
+        // Let each seat see the stock follow-up once. A shared turn-in unlocks it locally.
+        incoming.readings = std::min(incoming.readings, 1);
+        close_quinn = drill_quest && incoming.drill == 3 && before->drill < 3 && (topics & (1u << 6));
+        incoming.drill = std::min(incoming.drill, close_quinn ? 2 : 1);
+    }
+    if (!flags.raise(scientist_milestones[0], incoming.readings) ||
+        !flags.raise(scientist_milestones[1], incoming.drill)) return {};
+    for (std::size_t i = 0; i < scientist_topics.size(); ++i)
+        if ((topics & (1u << i)) && !flags.raise(scientist_topics[i], 1)) return {};
+    if (!host) silverfish::native_quest_rewards::update_scientist_guest_drives(world, save);
+    // The stock shop-close callback owns the final stage, notice and personal note.
+    if (close_quinn && !silverfish::native_quest_rewards::close_scientist_quinn_shop(world, save)) return {};
+    return flags.read();
 }
 
 std::string journal::canonical_rows(const census::Snapshot& host)

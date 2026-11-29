@@ -24,6 +24,8 @@ _REVISION = re.compile(r"[1-9][0-9]{0,15}")
 _ASSET = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1")
 _CLASS = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1_C")
 _COLOR = re.compile(r"[0-8]\.[0-9]{5}(?:,[0-8]\.[0-9]{5}){3}")
+_LIGHTER = "/Game/Classes/Equipment/Eqp_Lighter.Eqp_Lighter_C"
+_FLASHLIGHTS = re.compile(r"(0|[1-9]|10),(0|5|6),(0|[1-9]|10)")
 
 
 def _path(value, pattern):
@@ -33,12 +35,14 @@ def _path(value, pattern):
 @lru_cache(maxsize=64)
 def _decode_row(row):
     parts = row.split("|")
-    if len(parts) != 17:
+    if len(parts) != 19:
         return None
-    player, revision, eyes, tail, held, *fields = parts
+    player, revision, eyes, tail, held, *fields, lighter, flashlights = parts
+    lights = _FLASHLIGHTS.fullmatch(flashlights)
     if (not _SIGNED.fullmatch(player) or not 0 <= int(player) <= 2147483647
             or not _REVISION.fullmatch(revision) or not _SIGNED.fullmatch(eyes) or not -1 <= int(eyes) <= 20
-            or tail not in {"0", "1", "2"} or held not in {"0", "1", "2", "3", "4"}):
+            or tail not in {"0", "1", "2"} or held not in {"0", "1", "2", "3", "4"} or lighter not in {"0", "1", "2", "3"}
+            or not lights or held == "0" and lights.group(1, 2) != ("0", "0")):
         return None
     colors, assets, gear = fields[:3], fields[3:9], fields[9:]
     for color in colors:
@@ -49,7 +53,9 @@ def _decode_row(row):
     if not all(_path(path, _ASSET) for path in assets) or not all(_path(path, _CLASS) for path in gear):
         return None
     expected_tail = "1" if assets[3] != "-" else "2" if assets[4] != "-" else "0"
-    if tail != expected_tail or (held == "0") != (gear[2] == "-"):
+    if (tail != expected_tail or (held == "0") != (gear[2] == "-")
+            or lighter != "0" and (held != "1" or gear[2] != _LIGHTER)
+            or lights.group(3) != "0" and gear[1] == "-"):
         return None
     return int(player), int(revision)
 

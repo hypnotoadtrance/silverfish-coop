@@ -1147,6 +1147,89 @@ bool surface::is_stock_button_press(U::UObject* widget, U::UFunction* function, 
     return exact(panel, vertical_class) && Button{{}, widget, object(widget, STR("Button_63")), panel}.enabled(controller);
 }
 
+U::UObject* surface::show_stock_notice(U::UObject* controller, std::string_view message)
+{
+    if (!ready_thread() || !valid_text(message, 200, true) || message.empty()) return nullptr;
+    std::string_view failure;
+    auto* view = create_widget(controller, load_wrapper(failure), failure);
+    if (!view) return nullptr;
+    auto* label = object(view, STR("TextBlock_Notes"));
+    if (!exact(label, text_class) ||
+        !text(label, native_function(label, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), message, true) ||
+        !scalar_set<U::FBoolProperty>(label, STR("/Script/UMG.TextBlock:SetAutoWrapText"), STR("InAutoTextWrap"), true) ||
+        !show(view, Visibility::hit_test_invisible) ||
+        !plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"), vector_struct, Vec{560, 172}) ||
+        !position_in_viewport(view, Vec{42, 138}) ||
+        !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{31}))
+        return nullptr;
+    if (widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) == true) return view;
+    remove_stock_notice(view);
+    return nullptr;
+}
+
+U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view message,
+    std::span<const std::string_view> labels, std::span<U::UObject*> buttons)
+{
+    if (!ready_thread() || labels.size() != buttons.size() || labels.empty() || labels.size() > 3 ||
+        !valid_text(message, 128, true) ||
+        !std::ranges::all_of(labels, [](std::string_view text) { return !text.empty() && valid_text(text, 128); }))
+        return nullptr;
+    std::string_view failure;
+    auto* view = create_widget(controller, load_wrapper(failure), failure);
+    auto* canvas = root(view);
+    auto* placeholder = object(view, STR("TextBlock_Notes"));
+    if (!exact(canvas, canvas_class) || !exact(placeholder, text_class)) return nullptr;
+    const double top = message.empty() ? 0 : 48;
+    const double height = top + padding + labels.size() * (row_height + row_gap);
+    const auto fail = [&]() -> U::UObject* {
+        remove_stock_notice(view);
+        std::ranges::fill(buttons, nullptr);
+        return nullptr;
+    };
+    if (!plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"),
+            vector_struct, Vec{content_width + 2 * padding, height}) ||
+        !position_in_viewport(view, Vec{42, 138}) ||
+        !show(placeholder, message.empty() ? Visibility::collapsed : Visibility::hit_test_invisible))
+        return fail();
+    if (!message.empty() &&
+        (!text(placeholder, native_function(placeholder, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), message, true) ||
+            !place(object(placeholder, STR("Slot")), {padding, 6}, {content_width, top}, 1))) return fail();
+    std::array<U::UObject*, 3> navigation{};
+    for (std::size_t i = 0; i < labels.size(); ++i)
+    {
+        const auto button = mount_button(controller, canvas, nullptr, {"", labels[i]},
+            top + i * (row_height + row_gap), failure);
+        if (!button) return fail();
+        buttons[i] = button->widget.Get();
+        navigation[i] = button->inner.Get();
+    }
+    if (!show(view, Visibility::self_hit_test_invisible) ||
+        !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{31}) ||
+        widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) != true) return fail();
+    link_navigation(std::span{navigation}.first(labels.size()));
+    return view;
+}
+
+bool surface::is_stock_action_press(U::UObject* view, U::UObject* controller, U::UObject* button, U::UFunction* function)
+{
+    if (!ready_thread() || !exact(view, wrapper_class) || owning_player(view) != controller ||
+        widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) != true || !function || function != pressed_function(button))
+        return false;
+    return Button{{}, button, object(button, STR("Button_63")), root(view)}.enabled(controller);
+}
+
+bool surface::press_stock_action_fixture(U::UObject* view, U::UObject* controller, U::UObject* button)
+{
+    return is_stock_action_press(view, controller, button, pressed_function(button)) &&
+        broadcast_pressed(button, object(button, STR("Button_63")));
+}
+
+void surface::remove_stock_notice(U::UObject* widget)
+{
+    if (ready_thread() && exact(widget, wrapper_class))
+        no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
+}
+
 void surface::remove_stock_button(U::UObject* widget, U::UObject* anchor)
 {
     auto* panel = ready_thread() && live(anchor) ? parent(anchor) : nullptr;

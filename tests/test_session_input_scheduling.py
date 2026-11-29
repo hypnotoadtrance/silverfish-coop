@@ -1484,6 +1484,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.bridge.interactions.return_value = [(operation, native_stock_door.TARGET_PREFIX + door)]
         client.bridge.native_inventory_view_requests.return_value = []
         client.bridge.native_cooked_meals.return_value = []
+        client.bridge.resident_tape_inputs.return_value = []
         client.control.requests.return_value = []
         client.control.gameplay_status_due.return_value = False
         client.world_loot.sync = AsyncMock(return_value=state)
@@ -1623,6 +1624,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.host_session, client.zone_epoch = session, epoch
         client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
         client.stock_interaction_scope = Mock(return_value=None)
+        client.bridge.native_crate_inputs.return_value = []
         client.bridge.resident_crate_presses.return_value = [
             (session, "d" * 32, selected, OBSERVATORY, pawn, 1, crate),
             (session, epoch, selected, OBSERVATORY, pawn, 2, crate),

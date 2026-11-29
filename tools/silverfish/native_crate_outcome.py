@@ -5,7 +5,7 @@ import time
 from hashlib import sha256
 
 from . import native_host_save, native_inventory_grant, native_loot, party
-from .authored_loot import crate_area, valid_item_transform
+from .authored_loot import KEYED_LOCK_CLASSES, crate_area, valid_item_transform
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted
 
@@ -25,7 +25,9 @@ class Refused(RuntimeError):
 def supported(crate, area, *, resident=False):
     return (isinstance(crate, str) and isinstance(area, str) and crate_area(crate) == area
             and (not resident or crate in native_loot.CRATES)
-            and not native_loot.lockable_container(crate, area) and not native_loot.random_lid(crate)
+            and (not native_loot.lockable_container(crate, area)
+                 or resident and crate.partition(" ")[0] in KEYED_LOCK_CLASSES)
+            and not native_loot.random_lid(crate)
             and not crate.startswith("ElectronicLocker_01_BP_C "))
 
 
@@ -34,7 +36,7 @@ def report_body(epoch, crate, outcome):
                       separators=(",", ":"), allow_nan=False)
 
 
-def decode_report(target, area):
+def decode_report(target, area, *, resident=False):
     if not isinstance(target, str) or len(target.encode("utf-8")) > MAX_REPORT_BYTES:
         raise party.RuleError("native_loot_outcome_size")
     try:
@@ -44,7 +46,7 @@ def decode_report(target, area):
         }:
             raise ValueError("Unexpected stock crate result")
         crate, epoch = report["crate"], report["epoch"]
-        if not supported(crate, area) or not isinstance(epoch, str) or not party.REQUEST_ID.fullmatch(epoch):
+        if not supported(crate, area, resident=resident) or not isinstance(epoch, str) or not party.REQUEST_ID.fullmatch(epoch):
             raise ValueError("Unqualified stock crate result")
         lucky, source, calls = report["lucky_looter"], report["trait_source"], report["trait_calls"]
         if (type(lucky) is not bool or not isinstance(source, str) or (source not in TRAITS if lucky else source != "none")
@@ -83,11 +85,10 @@ def observed_roll(crate, area, character, operation, outcome):
 
 async def accept(host, bridge, character, target, operation, *, resident=False):
     area = host.last_game.get("map")
-    outcome = decode_report(target, area)
+    outcome = decode_report(target, area, resident=resident)
     crate = outcome["crate"]
     pawn = native_loot._scope(host, character)
     if (outcome["epoch"] != host.zone_epoch or character == "host" or not pawn or not host.native_loot_input
-            or resident and not supported(crate, area, resident=True)
             or bridge.local_bridge is None or not host.native_profile or host.last_game.get("state") != "hosting"
             or not isinstance(operation, str) or not party.REQUEST_ID.fullmatch(operation) or host.stopping or host.transitioning
             or host.native_checkpoint_unsafe or host.party["wipe"] or character in host.party["pending_spawns"]

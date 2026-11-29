@@ -29,8 +29,11 @@ from . import native_board_contract, native_broker, native_stock_quest_journal
 from . import native_authored_pickup, native_borough_barter, native_dead_drop, native_ladder, native_dialogue, native_downed_markers, native_enemy_shells, native_flood_jammer, native_mosby_station_view, native_mosby_tape
 from . import native_npc_barter
 from . import native_cistern_lockpick, native_datasilo_door, native_datasilo_lift, native_mindcore, native_mindcore_carry, native_mindcore_fixture, native_mindcore_view
+from . import native_resident_scientist, native_resident_tape
+from . import native_sealed_package
 from . import native_dust_cabinet, native_savlo_locker
 from . import native_guest_weapon, native_inventory, native_inventory_layout, native_sewer_barter, native_stash
+from . import native_resident_sewer
 from . import native_guest_drop_projection, native_guest_drop_record, native_guest_stack_drop
 from . import native_crate_outcome, native_loot, native_pickup_audio, native_world_loot
 from . import native_loose_pickup, native_resident_inventory_drop, native_resident_placed_pickup
@@ -356,6 +359,8 @@ PRIVATE_NATIVE_PROOFS = frozenset(
         "STOCK_HOST_PROP", "STOCK_GUEST_PROP", "STOCK_PLACED_PICKUP", "PARTY_RECOVERY", "PARTY_WIPE", "PARTY_WIPE_TRAVEL",
         "STOCK_WEATHER", "STOCK_STORM", "STOCK_BOARD", "STOCK_COOKED_MEAL", "STOCK_MERCHANT", "STOCK_NPC_IDENTITY",
         "STOCK_NPC_BARTER", "STOCK_REST", "STOCK_INVENTORY_DROP",
+        "STOCK_MUSHROOM", "STOCK_LOCKPICK", "STOCK_STASH", "STOCK_JAMMER", "STOCK_GUEST_CLOCK",
+        "STOCK_SCRIPTED_TRAVEL", "CROSSROADS_TRANSPORT",
     )
 )
 PRIVATE_NATIVE_LAUNCH_FLAGS = frozenset(("-silverfishcoopisolated", "-renderoffscreen", "-nosteam"))
@@ -1250,6 +1255,7 @@ class Bridge:
                                    (b"wire-board", b"dialogue-input", b"inventory-view", b"shop-view",
                                     native_resident_barter_guest.EVENT_ROW.encode(), native_resident_barter_guest.CONFIRM_ROW.encode(),
                                     native_broker.GUEST_INPUT, native_broker.HOST_INPUT, native_broker.OFFER_INPUT,
+                                    native_resident_sewer.INPUT,
                                     native_rest.SELECTION.encode())}
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
@@ -1264,6 +1270,9 @@ class Bridge:
         self._local_door_confirmations: deque[bytes] = deque()
         self._local_door_presses: deque[bytes] = deque()
         self._local_resident_power_presses: deque[bytes] = deque()
+        self._local_resident_mindcore_presses: deque[bytes] = deque()
+        self._local_resident_tape_presses: deque[bytes] = deque()
+        self._local_resident_sealed_host: deque[bytes] = deque()
         self._local_resident_ladder_records: deque[bytes] = deque()
         self._local_death_records = deque(maxlen=64)
         self._local_resident_party_fatals = deque()
@@ -1355,6 +1364,9 @@ class Bridge:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
         room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
                         len(self._local_door_presses), len(self._local_resident_power_presses),
+                        len(self._local_resident_mindcore_presses),
+                        len(self._local_resident_tape_presses),
+                        len(self._local_resident_sealed_host),
                         len(self._local_resident_ladder_records),
                         len(self._local_resident_crate_presses),
                         len(self._local_resident_loot_presses), len(self._local_resident_placed_presses),
@@ -1373,7 +1385,7 @@ class Bridge:
                 if menu_inputs is not None:
                     menu_inputs.append(record)
                     self.wake_guest_update()
-                elif record.startswith((b"loot-crate-open\t", b"loot-lockpick\t")):
+                elif record.startswith((b"loot-crate-open\t", b"loot-lockpick\t", native_loot.LOCKPICK_RESIDENT_INPUT)):
                     self._local_crate_records.append(record)
                 elif record.startswith(native_ladder.INPUT):
                     self._local_resident_ladder_records.append(record)
@@ -1392,9 +1404,11 @@ class Bridge:
                     self._local_resident_transport_inputs.append(record)
                 elif record.startswith((native_resident_placed_pickup.HOST_INPUT, native_resident_placed_pickup.GUEST_INPUT)):
                     self._local_resident_placed_presses.append(record)
-                elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT,
+                elif record.startswith(native_sealed_package.HOST_INPUT):
+                    self._local_resident_sealed_host.append(record)
+                elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT, native_sealed_package.INPUT,
                                         native_resident_passives.INPUT,
-                                        native_stock_quest_journal.PHOTO_INPUT,
+                                        native_stock_quest_journal.PHOTO_INPUT, native_flare.RESIDENT_INPUT,
                                         *native_resident_combat.INPUTS)):
                     self._local_personal_inventory_records.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
@@ -1403,6 +1417,12 @@ class Bridge:
                     self._local_door_presses.append(record)
                 elif record.startswith(native_stock_switch.RESIDENT_INPUT):
                     self._local_resident_power_presses.append(record)
+                elif record.startswith(native_mindcore_carry.RESIDENT_INPUT):
+                    self._local_resident_mindcore_presses.append(record)
+                    self.wake_guest_update()
+                elif record.startswith(native_resident_tape.INPUT):
+                    self._local_resident_tape_presses.append(record)
+                    self.wake_guest_update()
                 elif record.startswith(b"downed\t"):
                     self._local_death_records.append(record)
                 elif record.startswith(native_resident_party.FATAL):
@@ -1470,6 +1490,14 @@ class Bridge:
                 presses.append((session, visit, scope, area, pawn, press, target))
         return presses
 
+    def resident_mindcore_inputs(self) -> list[tuple]:
+        return [event for raw in self._take_local_inputs(self._local_resident_mindcore_presses)
+                if (event := native_mindcore_carry.parse_resident_input(raw)) is not None]
+
+    def resident_tape_inputs(self) -> list[tuple]:
+        return [event for raw in self._take_local_inputs(self._local_resident_tape_presses)
+                if (event := native_resident_tape.parse_press(raw)) is not None]
+
     def resident_power_presses(self) -> list[tuple]:
         results = []
         for raw in self._take_local_inputs(self._local_resident_power_presses):
@@ -1485,14 +1513,20 @@ class Bridge:
         records = []
         for record in self._take_local_inputs(self._local_personal_inventory_records):
             if entry := (native_inventory_layout.parse_input(record) or native_resident_consumable.parse_input(record)
+                         or native_sealed_package.parse_input(record)
                          or native_resident_passives.parse_input(record)
                          or native_stock_quest_journal.parse_photo_input(record)
+                         or native_flare.parse_resident_input(record)
                          or native_resident_combat.parse_input(record)):
                 records.append(entry)
         return records
 
     def resident_personal_input_pending(self) -> bool:
         return bool(self._local_personal_inventory_records)
+
+    def resident_sealed_host_inputs(self):
+        return [row for raw in self._take_local_inputs(self._local_resident_sealed_host)
+                if (row := native_sealed_package.parse_host_input(raw)) is not None]
 
     @staticmethod
     def _resident_loot_press(raw: bytes, count: int) -> tuple[str, ...] | None:
@@ -1576,7 +1610,7 @@ class Bridge:
             if len(fields) != (6 if host else 8):
                 continue
             *identity, source, class_path, serial = fields
-            if (sequence := _held_input_sequence(serial)) and native_loose_pickup.actor_map(source) == identity[-2]:
+            if (sequence := _held_input_sequence(serial)) and native_resident_placed_pickup.source_map(source, class_path) == identity[-2]:
                 presses.append((*identity, source, class_path, sequence))
         return presses
 
@@ -1803,6 +1837,13 @@ class Bridge:
                     and len(fields[1]) <= 16 and 0 < (sequence := int(fields[1])) < 2**53
                     and len(fields[2]) <= 256 and all(len(value) <= 512 for value in fields[3:])):
                 events.append((sequence, *fields[2:]))
+        return events
+
+    def resident_sewer_events(self):
+        events = []
+        for raw in self._take_local_inputs(self._local_menu_inputs[native_resident_sewer.INPUT]):
+            with contextlib.suppress(UnicodeError, ValueError):
+                events.append(native_resident_sewer.parse_input(raw))
         return events
 
     def resident_barter_events(self):
@@ -2640,6 +2681,8 @@ class Bridge:
                             or native_cistern_lockpick.KEY in data):
                         raise ValueError("Invalid stock Cistern lockpick frame scope")
                     data[native_cistern_lockpick.KEY] = native_cistern_lockpick.parse(fields)
+                elif fields[0] == native_resident_scientist.ACTION and data.get("map") == native_resident_scientist.SCIENTIST_SHOP:
+                    data[native_resident_scientist.KEY] = native_resident_scientist.parse_progress(fields[1:])
                 elif fields[0] in native_mindcore_carry.STATUS_ROWS:
                     key, state, parse = native_mindcore_carry.STATUS_ROWS[fields[0]]
                     if key in data or (data.get("state"), data.get("map")) != (state, native_mindcore.MAP):
@@ -2671,6 +2714,8 @@ class Bridge:
                     data["native_host_invite_journal"] = fields[2]
                 elif fields[0] in (native_package_handoff_journal.JOURNAL_ROW, native_package_handoff_journal.INTENT_ROW):
                     native_package_handoff_journal.parse(fields, data)
+                elif fields[0] in (native_package_handoff_journal.RESIDENT_JOURNAL, native_package_handoff_journal.RESIDENT_INTENT):
+                    native_package_handoff_journal.parse_resident(fields, data)
                 elif fields[0] == "native-mosby-station-view":
                     data[native_mosby_station_view.KEY] = native_mosby_station_view.parse(fields)
                 elif fields[0] == "native-mosby-readings":
@@ -3221,6 +3266,12 @@ class Bridge:
                 elif (fields[0] == "native-loot-crate-input" and len(fields) in (4, 5)
                       and AUTHORED_CRATES.get(fields[2]) == fields[1] and fields[3] in ("ready", "exhausted")):
                     _store_crate_state(data, *fields[1:])
+                elif (fields[0] == "native-resident-crate-unlocked" and len(fields) == 3
+                      and data.get("state") == "hosting" and fields[1] == data.get("map")
+                      and native_loot.resident_lockpick_actor(fields[2], fields[1], "crate")):
+                    unlocked = data.setdefault(native_loot.CRATE_UNLOCKS, [])
+                    if len(unlocked) < 128 and fields[2] not in unlocked:
+                        unlocked.append(fields[2])
                 elif fields[0] == "loot-lockpick" and len(fields) == 9 and data.get("state") == "connected":
                     data.setdefault(native_loot.LOCKPICK_INPUTS, []).append(native_loot.parse_lockpick(fields))
                 elif (fields[0] == "native-loot-vehicle-lock" and len(fields) == 4
@@ -3794,6 +3845,16 @@ class Bridge:
                 elif fields[0] == "native-drum-fire-host" and 2 <= len(fields) <= 2 + native_drum_fire.MAX_FIELDS:
                     if data.get("state") == "hosting" and (frame := native_drum_fire.parse_host(fields[1], fields[2:])):
                         data[native_drum_fire.KEY] = frame
+                elif (fields[0] == "native-resident-jammer-state" and len(fields) == 2
+                      and data.get("state") == "hosting" and data.get(NATIVE_RESIDENT_HOST_STATUS)
+                      and data.get("map") in native_flood_jammer.OBJECTIVES
+                      and native_flood_jammer.valid_resident_state(fields[1])):
+                    data[native_flood_jammer.RESIDENT_STATE] = fields[1]
+                elif (fields[0] == "native-resident-electrodes-roster" and len(fields) == 2
+                      and data.get("state") == "hosting" and data.get(NATIVE_RESIDENT_HOST_STATUS)):
+                    if (len(fields[1]) <= native_anomaly_effects.MAX_ELECTRODE_ROSTER_BYTES
+                            and native_anomaly_effects.valid_electrode_roster(roster := fields[1].split("|"))):
+                        data[native_anomaly_effects.ELECTRODE_ROSTER] = roster
                 elif (fields[0] == "native-mobile-canisters-roster" and len(fields) == 2
                         and data.get("state") == "hosting" and data.get(NATIVE_RESIDENT_HOST_STATUS)):
                     if (len(fields[1]) <= native_anomaly_effects.MAX_MOBILE_CANISTER_BYTES
@@ -4667,7 +4728,7 @@ class Bridge:
         _, _, nonce, phase, area, result, message = rows[0]
         if result != "accepted":
             raise RuntimeError(message or "The stock board command was refused")
-        if len(rows) != 2:
+        if len(rows) not in (2, 3):
             raise RuntimeError("The stock board receipt did not verify the requested menu")
         row = rows[1]
         reply = {"state": phase, "map": area, tag: True, "ack": {"id": nonce, "result": result, "message": message}}
@@ -4683,10 +4744,14 @@ class Bridge:
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
                 proof = native_board_contract.parse(row)
+                if len(rows) == 3:
+                    proof[native_resident_scientist.AWARD_KEY] = native_resident_scientist.parse_award(rows[2], proof)
             except ValueError as error:
                 raise RuntimeError("The stock board action receipt was malformed") from error
             reply[native_board_contract.KEY] = {**proof, "bridge_reply_bytes": len(raw.encode("utf-8"))}
             return reply
+        if len(rows) != 2:
+            raise RuntimeError("A non-settlement board receipt returned an unexpected award")
         if fields[1] == native_board_contract.CATALOG and len(fields) in (4, 5, 6):
             if (phase != "hosting" or not native_board_contract.board_matches_map(fields[3], area)
                     or row[:4] != [fields[1], area, *fields[2:4]]):
@@ -4746,10 +4811,16 @@ class Bridge:
                 or len(fields) < 3):
             raise RuntimeError("The stock interaction receipt did not match the request")
         _, _, nonce, phase, area, sequence, pawn, status, message = rows[0]
-        projection = fields[1] in (native_stock_switch.PROJECT, native_stock_door.PROJECT)
+        projection = fields[1] in (native_stock_switch.PROJECT, native_stock_door.PROJECT, native_loot.LOCKPICK_PROJECT)
         expected_phase = "connected" if projection else "hosting"
         if fields[1] == native_stock_door.DISPATCH:
             target_in_area = native_stock_door.matches_area(fields[2], area)
+        elif fields[1] == native_loot.LOCKPICK_PROJECT:
+            target_in_area = (5 <= len(fields) <= 7 and fields[2] == area
+                              and all(native_loot.resident_lockpick_actor(actor, area, "crate") for actor in fields[4:]))
+        elif fields[1] == native_loot.LOCKPICK_RESIDENT:
+            target_in_area = (len(fields) == 12 and fields[6] == area
+                              and native_loot.resident_lockpick_actor(fields[2], area, fields[11]))
         elif fields[1] == native_host_dig_live.GUEST_ACTION:
             target_in_area = valid_campaign_package(area) and fields[2].startswith(f"Player_FP_C {area}.")
         elif fields[1] == native_stock_door.PROJECT:
@@ -4767,6 +4838,22 @@ class Bridge:
             raise RuntimeError(message or "The stock interaction was refused")
         reply = {"state": phase, "map": area, "sequence": local_sequence, native_stock_door.LOCAL_SCOPE: pawn,
                  "ack": {"id": nonce, "result": status, "message": message}}
+        if fields[1] == native_loot.LOCKPICK_PROJECT:
+            applied = [row[0] for row in rows[1:] if len(row) == 1 and row[0] in fields[4:]]
+            if message != "unlocked" or len(set(applied)) != len(rows) - 1:
+                raise RuntimeError("The stock locker projection contained an invalid actor")
+            reply[native_loot.CRATE_UNLOCKS] = applied
+            return reply
+        if fields[1] == native_loot.LOCKPICK_RESIDENT:
+            if len(rows) == 1:
+                return reply
+            if len(rows) != 2 or fields[11] != "door" or rows[1][:3] != [native_stock_door.TAG, area, fields[2]]:
+                raise RuntimeError("The stock lockpick receipt did not verify the requested actor")
+            try:
+                reply[native_stock_door.KEY] = {fields[2]: native_stock_door.parse(rows[1], phase, area)}
+            except ValueError as error:
+                raise RuntimeError("The stock lockpick receipt contained an invalid door state") from error
+            return reply
         if fields[1] == native_stock_door.DISPATCH:
             if len(rows) == 1 and message != native_stock_door.UNCHANGED:
                 return reply
@@ -4895,6 +4982,10 @@ class Bridge:
                 return native_anomaly_effects.MAX_FIXED_ROSTER_BYTES
             if index == 7 and action == native_drum_fire.RESIDENT:
                 return native_drum_fire.MAX_RESIDENT_BYTES
+            if index == 7 and action == native_anomaly_effects.RESIDENT_ANGLER:
+                return native_anomaly_effects.MAX_ANGLER_BODY
+            if index == 7 and action == native_anomaly_effects.RESIDENT_ELECTRODES:
+                return native_anomaly_effects.MAX_ELECTRODE_ROSTER_BYTES
             if index == 7 and action == native_anomaly_effects.RESIDENT_MOBILE_CANISTERS:
                 return native_anomaly_effects.MAX_MOBILE_CANISTER_BYTES
             return 8192 if index in long_fields else 1024
@@ -4904,10 +4995,12 @@ class Bridge:
             raise ValueError("Invalid game bridge command value")
         request = "\t".join(fields) + "\n"
         header = request.encode("utf-8")
-        barter_view = action in (native_resident_barter_guest.PAINT, native_resident_barter_guest.SETTLE)
+        barter_view = action in (native_resident_barter_guest.PAINT, native_resident_barter_guest.SETTLE,
+                                native_resident_sewer.SETTLE)
         if barter_view:
+            body_limit = native_resident_sewer.MAX_BODY if action == native_resident_sewer.SETTLE else native_resident_barter_guest.MAX_BODY
             if (self.local_bridge is None or not isinstance(catalog_body, bytes)
-                    or not 0 < len(catalog_body) <= native_resident_barter_guest.MAX_BODY
+                    or not 0 < len(catalog_body) <= body_limit
                     or len(header) > min(1536, native_resident_barter_guest.MAX_HEADER)
                     or not catalog_body.endswith(b"\n") or b"\x00" in catalog_body or b"\r" in catalog_body):
                 raise ValueError("Invalid resident NPC barter view payload")
@@ -4957,7 +5050,9 @@ class Bridge:
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
             if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED,
-                          native_anomaly_effects.RESIDENT_MOBILE_CANISTERS, native_anomaly_effects.RESIDENT_STOCK_EXPLOSION):
+                          native_anomaly_effects.RESIDENT_MOBILE_CANISTERS, native_anomaly_effects.RESIDENT_STOCK_EXPLOSION,
+                          native_anomaly_effects.RESIDENT_ELECTRODES, native_anomaly_effects.RESIDENT_ANGLER,
+                          native_flood_jammer.RESIDENT):
                 raise RuntimeError("Resident world rosters require the in-memory bridge")
             if action == native_drum_fire.RESIDENT:
                 raise RuntimeError("Resident ground fire requires the in-memory bridge")
@@ -4970,7 +5065,13 @@ class Bridge:
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
-                          native_stock_quest_journal.PHOTO, native_voice.RESIDENT_PLAY,
+                          native_stock_quest_journal.PHOTO, native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
+                          native_flare.RESIDENT,
+                          native_mindcore_carry.RESIDENT, native_mindcore_carry.RESIDENT_LEASE,
+                          native_resident_tape.AUTHORITY, native_resident_tape.PROJECT, native_resident_tape.NOTICE,
+                          native_resident_scientist.ACTION,
+                          native_package_handoff_journal.RESIDENT,
+                          native_sealed_package.ACTION,
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
                           native_resident_placed_pickup.RESPAWNS,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
@@ -4980,7 +5081,8 @@ class Bridge:
                           "native-resident-host-rest-travel", "native-resident-green-options", "native-resident-dream-stock",
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
                           *native_resident_combat.ACTIONS,
-                          *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS):
+                          *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS,
+                          native_resident_sewer.AUTHORITY, native_resident_sewer.VIEW, native_resident_sewer.SETTLE):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
                 write_text(self.directory / "command.tsv", request + (catalog_body or b"").decode("ascii"))
@@ -4994,6 +5096,8 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
+            if action == native_flare.RESIDENT:
+                return native_flare.parse_resident_reply(raw, fields)
             if action == native_inventory_layout.ACTION:
                 return native_inventory_layout.parse_reply(raw, fields)
             if action == "native-resident-transport-stock":
@@ -5045,7 +5149,19 @@ class Bridge:
                 return _parse_crate_outcome(raw, fields)
             if action in {"travel", "travel-party"} and raw.startswith("native-travel-reply\t"):
                 return self._local_travel_reply(raw, fields)
+            if action == native_mindcore_carry.RESIDENT:
+                return native_mindcore_carry.parse_resident_reply(raw, fields)
+            if action in (native_resident_tape.AUTHORITY, native_resident_tape.PROJECT, native_resident_tape.NOTICE):
+                return native_resident_tape.parse_reply(raw, fields)
+            if action == native_resident_scientist.ACTION:
+                return native_resident_scientist.parse_reply(raw, fields)
+            if action == native_package_handoff_journal.RESIDENT:
+                return native_package_handoff_journal.parse_reply(raw, fields)
+            if action == native_sealed_package.ACTION:
+                return native_sealed_package.parse_reply(raw, fields)
             if action in {native_voice.COMMAND, native_voice.RESIDENT_PLAY, native_anomaly_effects.PLAY_CUES,
+                          native_pickup_audio.RESIDENT_CASH,
+                          native_mindcore_carry.RESIDENT_LEASE,
                           native_weather_view.LIGHTNING_PLAY,
                           native_weapon_fire_view.RESIDENT_PLAY, resident_avatar.PROJECT}:
                 if raw.startswith("native-spatial-cue-reply\t"):
@@ -5128,6 +5244,12 @@ class Bridge:
                 return native_anomaly_effects.fixed_resident_reply(raw, fields)
             if action == native_drum_fire.RESIDENT:
                 return native_drum_fire.resident_reply(raw, fields)
+            if action == native_anomaly_effects.RESIDENT_ANGLER:
+                return native_anomaly_effects.angler_resident_reply(raw, fields)
+            if action == native_anomaly_effects.RESIDENT_ELECTRODES:
+                return native_anomaly_effects.electrode_resident_reply(raw, fields)
+            if action == native_flood_jammer.RESIDENT:
+                return native_flood_jammer.resident_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_MOBILE_CANISTERS:
                 return native_anomaly_effects.mobile_canister_resident_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_STOCK_EXPLOSION:
@@ -5142,7 +5264,8 @@ class Bridge:
             if action == native_weather_view.SIREN_PLAY and raw.startswith(native_weather_view.SIREN_REPLY + "\t"):
                 return self._local_siren_reply(raw, fields)
             if (action in (native_stock_door.DISPATCH, native_stock_door.PROJECT,
-                           native_stock_switch.PROJECT, native_host_dig_live.GUEST_ACTION,
+                           native_stock_switch.PROJECT, native_host_dig_live.GUEST_ACTION, native_loot.LOCKPICK_RESIDENT,
+                           native_loot.LOCKPICK_PROJECT,
                            *native_stock_switch.ACTIONS)
                     and raw.startswith("native-stock-interaction-reply\t")):
                 return self._local_stock_interaction_reply(raw, fields)
@@ -5163,6 +5286,8 @@ class Bridge:
                 return native_resident_barter.parse_reply(raw, fields)
             if action in native_resident_barter_guest.ACTIONS:
                 return native_resident_barter_guest.parse_reply(raw, fields)
+            if action in (native_resident_sewer.AUTHORITY, native_resident_sewer.VIEW, native_resident_sewer.SETTLE):
+                return native_resident_sewer.parse_reply(raw, fields)
             if action == native_rewards.RESIDENT:
                 return native_rewards.parse_resident_reply(raw, fields)
             if action == native_rewards.PROJECT:

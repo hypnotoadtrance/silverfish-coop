@@ -12,6 +12,10 @@ from .native_mindcore_view import valid_pawn
 
 
 ACTION = "native-mindcore-carry"
+RESIDENT = "native-resident-mindcore-carry"
+RESIDENT_LEASE = "native-resident-mindcore-guest-lease"
+RESIDENT_INPUT = b"native-resident-mindcore-carry-toggle\t"
+_AIM_DEFERRED = "native_mindcore_carry_aim_deferred"
 FIXTURE = "native-mindcore-guest-carry-fixture"
 APPROACH_FIXTURE = "native-mindcore-carry-guest-approach"
 AUTHORITY_TAG = "native-mindcore-authority-carry"
@@ -129,6 +133,44 @@ def parse_input(fields):
     return (serial(fields[1]), (pawn, session, epoch), fields[7], fields[8], angles(*fields[9:11]))
 
 
+def parse_resident_input(record):
+    from .native_inventory_layout import scoped_input
+
+    if not (fields := scoped_input(record, RESIDENT_INPUT)):
+        return None
+    scope, number, body = fields
+    parts = body.split("|")
+    if (len(parts) != 4 or scope[3] != core.MAP or parts[0] not in ("grab", "release")
+            or parts[1] not in ("interact", "pickup")):
+        return None
+    edge, source, *look = parts
+    try:
+        return scope, (number, (scope[4], scope[0], scope[1]), edge, source, angles(*look))
+    except ValueError:
+        return None
+
+
+def parse_resident_reply(raw, request):
+    rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= 2048 and raw.endswith("\n") else []
+    if (len(request) not in (12, 13) or not rows or len(rows[0]) != 13
+            or tuple(rows[0][:11]) != (RESIDENT + "-reply", "1", request[0], *request[2:10])
+            or request[3] != core.MAP or not all(map(token, (request[2], request[6], request[7])))
+            or not valid_pawn(request[5]) or not _REASON.fullmatch(rows[0][-1])):
+        raise RuntimeError("The Core carry receipt did not match the requested stock seat")
+    status, reason = rows[0][-2:]
+    if status == "error" and len(rows) == 1:
+        raise RuntimeError(reason)
+    try:
+        proof = parse_authority(rows[1]) if status == "accepted" and len(rows) == 2 else {}
+        expected_state = {"grab": {"held"}, "hold": {"held"}, "release": {"released", "mount_released"}}
+        if ((proof.get("pawn"), proof.get("lease"), proof.get("sequence")) == (request[5], request[7], serial(request[8]))
+                and proof.get("state") in expected_state.get(request[9], ())):
+            return {"state": "hosting", "map": core.MAP, AUTHORITY: proof}
+    except ValueError:
+        pass
+    raise RuntimeError("The Core carry receipt did not verify the requested stock state")
+
+
 def parse_capability(fields):
     if fields != [CAPABILITY_TAG, core.MAP, core.CORE]:
         raise ValueError("Invalid stock Core carry capability")
@@ -220,9 +262,13 @@ class Authority:
         return (self.bridge is not None and not (host.stopping or host.transitioning or host.native_checkpoint_unsafe
                                                  or host.party.get("wipe"))
                 and (game.get("state"), game.get("map"), game.get(CAPABILITY)) == ("hosting", core.MAP, core.CORE)
-                and game.get(core.REPLICATION, {}).get("state") == "active"
+                and (self.resident or game.get(core.REPLICATION, {}).get("state") == "active")
                 and (scene.get("status"), scene.get("installed")) == (0, False)
                 and time.monotonic() - host.last_seen < 2)
+
+    @property
+    def resident(self):
+        return getattr(self.host, "resident_native_host", False)
 
     def _pawn(self, character):
         if not self._available():
@@ -242,7 +288,7 @@ class Authority:
                 "holder": holder.character if holder else None}
 
     def _remove_aim(self):
-        if self.bridge is not None:
+        if self.bridge is not None and not self.resident:
             with suppress(OSError):
                 (self.bridge.directory / AUTHORITY_AIM).unlink(missing_ok=True)
 
@@ -257,6 +303,11 @@ class Authority:
         holder = self.holder
         row = self.host.last_game.get(AUTHORITY, {})
         if row.get("state") == "failure":
+            if self.resident:
+                if holder:
+                    self.host.control.event("native_mindcore_carry_release_warning", reason=row["reason"])
+                    self._forget()
+                return
             self.host.native_checkpoint_unsafe = self.host.stopping = True
             raise RuntimeError("The stock Core carry could not be released safely")
         if not holder or self.closing:
@@ -266,6 +317,8 @@ class Authority:
                                     state=row["state"], reason=row["reason"])
             self._forget()
         elif self.host.zone_epoch != holder.epoch or self.host.last_game.get("map") != core.MAP:
+            self._forget()
+        elif self.resident and time.monotonic() - holder.renewed_at >= _NATIVE_HOLD_FOR:
             self._forget()
         elif self._pawn(holder.character) != holder.pawn and not holder.revoked:
             holder.revoked = True
@@ -289,6 +342,10 @@ class Authority:
             if (pawn.get("name") != holder.pawn or not _valid_position(origin) or not _valid_position(grip)
                     or math.dist(origin, grip) > _GRIP_RANGE):
                 return {"ok": False, "error": _GRIP_OUT_OF_RANGE}
+        if self.resident:
+            if grip is None:
+                return {"ok": False, "error": _GRIP_OUT_OF_RANGE}
+            return self._resident_aim(holder, request)
         payload = "\t".join(f"{value:.3f}" for value in (*request.aim, *(grip or ())))
         try:
             write_text(self.bridge.directory / AUTHORITY_AIM,
@@ -298,7 +355,35 @@ class Authority:
         holder.sequence, holder.renewed_at = request.sequence, time.monotonic()
         return {"ok": True}
 
+    async def _resident_command(self, holder, request, edge, *, replaceable=False):
+        scope = self.host.last_game.get("save_scope")
+        if not token(scope) or self.host.zone_epoch != holder.epoch or self.host.last_game.get("map") != core.MAP:
+            raise RuntimeError("native_mindcore_carry_scope_changed")
+        pitch, yaw = request.aim or (0., 0.)
+        grip = (",".join(f"{value:.3f}" for value in request.grip_position),) if request.grip_position else ()
+        return await self.bridge.command(RESIDENT, scope, core.MAP, holder.character, holder.pawn,
+                                         holder.epoch, holder.token, str(request.sequence), edge,
+                                         f"{pitch:.3f}", f"{yaw:.3f}", *grip, timeout=.18 if replaceable else 2,
+                                         update_status=False, skip_if_busy=replaceable)
+
+    async def _resident_aim(self, holder, request):
+        from .local_bridge import LocalCommandNotSubmitted
+
+        try:
+            frame = await self._resident_command(holder, request, "hold", replaceable=True)
+            self._receipt(frame, holder, request, {"held"})
+        except (LocalCommandNotSubmitted, TimeoutError):
+            return {"ok": False, "error": _AIM_DEFERRED}
+        except (OSError, ValueError, RuntimeError) as error:
+            return {"ok": False, "error": str(error)}
+        if self.holder is holder and holder.sequence < request.sequence:
+            holder.sequence, holder.renewed_at = request.sequence, time.monotonic()
+        return {"ok": True}
+
     async def _grab(self, holder, request):
+        if self.resident:
+            frame = await self._resident_command(holder, request, "grab")
+            return self._receipt(frame, holder, request, {"held"})
         aim = tuple(f"{value:.3f}" for value in request.aim)
         try:
             frame = await self.bridge.command(ACTION, holder.pawn, holder.token, "grab", str(request.sequence), *aim,
@@ -321,6 +406,9 @@ class Authority:
     async def _drop(self, holder, request):
         from .runtime import write_text
 
+        if self.resident:
+            frame = await self._resident_command(holder, request, "release")
+            return self._receipt(frame, holder, request, {"released", "mount_released"})
         write_text(self.bridge.directory / AUTHORITY_AIM,
                    f"1\t{holder.token}\t{request.sequence}\tdrop\n", newline="\n")
         frame = await self.bridge.wait_for(
@@ -379,15 +467,27 @@ class GuestInput:
         self.heartbeat_at = self.aim_at = 0.0
         self.held_since = self.last_renewal_at = 0.0
         self.holder_seen = False
+        self.heartbeat_state = "ready"
+
+    @property
+    def resident(self):
+        return getattr(self.client.bridge, "resident_guest_native_status", False)
 
     def close(self):
-        if self.scope:
+        if self.scope and not self.resident:
             with suppress(OSError):
                 (self.client.bridge.directory / VIEW_LEASE).unlink(missing_ok=True)
         self.scope = self.lease = None
         self.heartbeat_at = self.last_renewal_at = 0.0
+        self.heartbeat_state = "ready"
 
     def _events(self):
+        if self.resident:
+            game = self.client.last_game
+            for scope, event in self.client.bridge.resident_mindcore_inputs():
+                if scope[2] == game.get("save_scope") and event[1] == self.scope:
+                    yield event
+            return
         try:
             with (self.client.bridge.directory / INPUT).open("rb") as stream:
                 stream.seek(self.offset)
@@ -420,11 +520,30 @@ class GuestInput:
             return pawn, client.host_session, client.zone_epoch
         return None
 
-    def _heartbeat(self, now):
+    async def _heartbeat(self, now):
         from .runtime import write_text
 
         pawn, session, epoch = self.scope
         state = "held" if self.lease else "ready"
+        if self.resident:
+            from .local_bridge import LocalCommandNotSubmitted
+
+            if state == self.heartbeat_state == "ready":
+                return
+            save = self.client.last_game.get("save_scope")
+            if not token(save) or self.client.stock_interaction_scope() != (session, epoch, core.MAP, pawn):
+                raise RuntimeError("The Core carry heartbeat belongs to a prior visit")
+            try:
+                result = await self.client.bridge.command(RESIDENT_LEASE, core.MAP, epoch, f"{session}@{save}@{pawn}",
+                                                          state, timeout=.18, update_status=False, skip_if_busy=True)
+            except (LocalCommandNotSubmitted, TimeoutError):
+                self.heartbeat_at = now + .05
+                return
+            if result.get("pawn") != pawn or result.get("ack", {}).get("message") != state:
+                raise RuntimeError("The Core carry heartbeat did not match the local pawn")
+            self.heartbeat_state = state
+            self.heartbeat_at = now + .4
+            return
         write_text(self.client.bridge.directory / VIEW_LEASE,
                    f"1\t{int(time.time())}\t{session}\t{epoch}\t{pawn}\t{state}\n", newline="\n")
         self.heartbeat_at = now + .65
@@ -498,7 +617,7 @@ class GuestInput:
                 self.holder_seen = True
         try:
             if self.scope and self.heartbeat_at <= now:
-                self._heartbeat(now)
+                await self._heartbeat(now)
             for event in self._events():
                 await self._input(event)
             if (self.lease and self.scope == aim_scope
@@ -511,13 +630,13 @@ class GuestInput:
                 try:
                     await self.client.gameplay_action(ACTION, operation, request.target())
                 except ValueError as error:
-                    if str(error) != _GRIP_OUT_OF_RANGE:
+                    if str(error) not in (_GRIP_OUT_OF_RANGE, _AIM_DEFERRED):
                         raise
                     # Let a fresh local sample retry without renewing the rejected pose.
                 else:
                     self.last_renewal_at = time.monotonic()
             if self.scope and self.heartbeat_at <= now:
-                self._heartbeat(now)
+                await self._heartbeat(now)
         except (OSError, ValueError, RuntimeError) as error:
             self.client.control.event("native_mindcore_guest_carry_link_lost", reason=str(error))
             self.close()

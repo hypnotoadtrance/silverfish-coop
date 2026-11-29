@@ -1,9 +1,13 @@
 #include "campaign_npc.hpp"
+#include "content_paths.hpp"
 #include "stock_actor_reference.hpp"
 #include "guest_item.hpp"
 #include "guest_drop_projection.hpp"
+#include "guest_join.hpp"
+#include "guest_primary_input.hpp"
 #include "guest_sickness.hpp"
 #include "guest_regen.hpp"
+#include "host_resume.hpp"
 #include "session_observation.hpp"
 #include "stock_prop_motion.hpp"
 #include "world_path.hpp"
@@ -1219,6 +1223,8 @@ namespace
         identities.corpse_cursor = (first + visited) % size;
     }
 
+    #include "resident_npc_melee.inc"
+
     void work_identities(const Network& active)
     {
         const auto start = Clock::now(), deadline = start + std::chrono::milliseconds{1};
@@ -1262,6 +1268,7 @@ namespace
         }
         census_identities(active.world);
         sample_corpse_markers(active, start);
+        maintain_npc_melee(active.world, active.seat);
     }
 
     void install_resident_identity_hooks()
@@ -1274,8 +1281,9 @@ namespace
             [](Iteration&, U::AActor* actor) { enqueue_identity(actor); },
             {false, false, owner, STR("Queue scoped native NPC identities after stock BeginPlay")});
         identity_hooks[1] = Hook::RegisterProcessEventPreCallback(
-            [](Iteration&, U::UObject* receiver, U::UFunction* function, void*) {
+            [](Iteration& call, U::UObject* receiver, U::UFunction* function, void*) {
                 if (!U::IsInGameThreadRaw() || identities.seat != Seat::Client || !function || !receiver) return;
+                if (guard_npc_melee_notify(call, receiver, function)) return;
                 static const U::FName owner_notice{STR("OnRep_Owner")};
                 if (function->GetFName() == owner_notice && identity_marker(receiver) &&
                     function->GetPathName() == STR("/Script/Engine.Actor:OnRep_Owner"))
@@ -2543,6 +2551,7 @@ namespace
     void on_post(Iteration& call, U::UObject* receiver, U::FFrame& frame, void*)
     {
         if (!hook_ready()) return;
+        if (identities.seat == Seat::Host) capture_npc_swing(call, receiver, frame);
         if (watch_director)
             for (auto& phase : director_diagnostic.phases)
                 if (phase.director_frame == &frame) phase.director_frame = nullptr;
@@ -3267,6 +3276,7 @@ namespace silverfish::campaign_npc
         if (!U::IsInGameThreadRaw() || identities.seat == Seat::Inactive ||
             (world && identities.world.Get() != world)) return;
         auto* prior_world = U::Cast<U::UWorld>(identities.world.Get());
+        clear_npc_melee();
         const bool remove_owned_markers = identities.seat == Seat::Host && identity_current(prior_world);
         auto retired = std::move(identities);
         identities = {};
@@ -3324,6 +3334,22 @@ namespace silverfish::campaign_npc
         const auto found = identities.numbers.find(number);
         auto* actor = found == identities.numbers.end() ? nullptr : found->second;
         return actor && resident_corpse_number(world, actor) == number ? static_cast<U::AActor*>(actor) : nullptr;
+    }
+
+    bool offer_resident_melee(U::UWorld* world, std::string_view visit, unsigned number,
+        std::string_view path, double rate, double blend_in, double blend_out)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
+            identities.seat != Seat::Client || identities.visit != visit || !identity_current(world) ||
+            !number || number > identity_id_limit || !valid_npc_swing(path, rate, blend_in, blend_out)) return false;
+        const auto now = Clock::now();
+        NpcSwing cue{{}, {}, number, std::string{path}, rate, blend_in, blend_out, now};
+        std::erase_if(guest_swing_cues, [number](const auto& pending) { return pending.number == number; });
+        const auto result = start_npc_swing(world, cue, now);
+        if (result != NpcSwingResult::wait) return result == NpcSwingResult::shown;
+        if (guest_swing_cues.size() >= npc_swing_limit) return false;
+        guest_swing_cues.push_back(std::move(cue));
+        return true;
     }
 
     void install_hooks()

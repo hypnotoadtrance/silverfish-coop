@@ -18,6 +18,10 @@ BODY = b"inventory-layout\t1\t8\t-1\t1\nitem\tbackpack\t0\t" + (
 CHARACTER_TEXT = '(Character_Name="Sølv\tScout\n雪",VoxRef=Scout,Traits=(Bounty))'.encode("utf-8")
 CHARACTER_ROW = b"character-profile\t1\t" + CHARACTER_TEXT.hex().upper().encode("ascii") + b"\n"
 BODY_WITH_CHARACTER = BODY.replace(b"\n", b"\n" + CHARACTER_ROW, 1)
+BODY_WITH_STASH = BODY_WITH_CHARACTER + (
+    b"stash-layout\t1\t0\t1\nstash\t" + b"A" * 32 + b"\t1\nstash-item\t" + b"B" * 32 +
+    b"\t/Game/Classes/Items/Item_Example.Item_Example_C\t(Ammo=2)\n"
+)
 
 
 class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
@@ -51,7 +55,7 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chunked_snapshot_is_captured_once_and_preserved_on_rejoin(self):
         client, boot = self.client(self.request), inventory.GuestBootstrap()
-        self.host_bridge.capture_guest_inventory.return_value = BODY_WITH_CHARACTER
+        self.host_bridge.capture_guest_inventory.return_value = BODY_WITH_STASH
         with patch.object(inventory, "CHUNK_BYTES", 256):
             self.assertFalse(boot.ready(client))
             await boot.sync(client)
@@ -60,7 +64,7 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(client.transport.request.await_count, 1)
         self.host_bridge.capture_guest_inventory.assert_awaited_once_with(SESSION, EPOCH, AREA, OWNER, PAWN)
         client.bridge.project_guest_inventory.assert_awaited_once_with(
-            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 1, BODY_WITH_CHARACTER)
+            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 1, BODY_WITH_STASH)
 
         client.last_game["pawns"]["local"]["name"] = PAWN + "3"
         await boot.sync(client)

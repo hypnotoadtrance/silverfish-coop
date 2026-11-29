@@ -1,17 +1,22 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class AActor; class UObject; class UFunction; }
+namespace RC::Unreal { class AActor; class UObject; class UFunction; class UWorld; }
 
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_guest_primary_input
 {
     void observe_weapon_cues(RC::Unreal::AActor* local_pawn, std::string_view map);
+    bool publish_resident_weapon_cue(std::string_view map, std::string_view cue);
+    bool play_resident_decal(RC::Unreal::UWorld* world, std::string_view material, std::string_view surface,
+        const std::array<double, 3>& point, const std::array<double, 3>& rotation, const std::array<double, 3>& size);
+    void observe_weapon_cycle(RC::Unreal::UObject* rig, RC::Unreal::UObject* animation);
 
     struct ResidentShot
     {

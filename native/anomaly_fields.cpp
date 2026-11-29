@@ -2,10 +2,14 @@
 
 #include "guest_drop_projection.hpp"
 #include "guest_join.hpp"
+#include "guest_primary_input.hpp"
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
+#include "session_observation.hpp"
+#include "stock_actor_reference.hpp"
 #include "stock_enemy_drops.hpp"
 #include "stock_explosion_cue.hpp"
+#include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
@@ -18,7 +22,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <cstdlib>
+#include <numbers>
+#include <span>
 #include <string_view>
 #include <vector>
 #include <unordered_map>
@@ -60,6 +67,8 @@ namespace
     constexpr auto glass_web_class = STR("/Game/Classes/Anomalies/GlassWeb_BP.GlassWeb_BP_C");
     constexpr auto glass_thread_class = STR("/Game/Classes/Anomalies/GlassThread_BP.GlassThread_BP_C");
     constexpr auto electrode_class = STR("/Game/Classes/Anomalies/Electrode_BP.Electrode_BP_C");
+    constexpr auto starburst_class = STR("/Game/Classes/Anomalies/Starburst_BP.Starburst_BP_C");
+    constexpr auto burner_class = STR("/Game/Classes/Anomalies/BurnerTrap_BP.BurnerTrap_BP_C");
     constexpr auto acid_pool_class = STR("/Game/Classes/Anomalies/AcidPool_BP.AcidPool_BP_C");
     constexpr auto player_pawn_class = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto acid_dot_class = STR("/Game/Classes/Actors/StatusEffect_Actors/DotVolume.DotVolume_C");
@@ -95,8 +104,8 @@ namespace
         standing_tank_class,
     };
     constexpr std::array<std::wstring_view, 8> replicated_classes{
-        STR("/Game/Classes/Anomalies/Starburst_BP.Starburst_BP_C"),
-        STR("/Game/Classes/Anomalies/BurnerTrap_BP.BurnerTrap_BP_C"),
+        starburst_class,
+        burner_class,
         vortex_class,
         gravity_class,
         electrode_class,
@@ -121,7 +130,8 @@ namespace
     bool observer_fixture{};
     bool observer_reward_replication_fixture{};
     H::GlobalCallbackId stock_script_post = H::ERROR_ID, stock_internal_post = H::ERROR_ID;
-    H::GlobalCallbackId stock_event_post = H::ERROR_ID, stock_actor_begin = H::ERROR_ID;
+    H::GlobalCallbackId stock_event_post = H::ERROR_ID, stock_actor_begin = H::ERROR_ID, throwable_actor_begin = H::ERROR_ID;
+    H::GlobalCallbackId short_bolt_end = H::ERROR_ID;
     U::FName patch_name;
     std::array<U::FName, 3> patch_events;
     std::array<U::FName, 6> electrode_events;
@@ -169,8 +179,8 @@ namespace
     struct ObserverOffering
     {
         U::FFrame* frame{};
-        U::FObjectProperty* deferred{};
-        U::FWeakObjectPtr world, reward;
+        U::FObjectProperty *deferred{}, *blast{};
+        U::FWeakObjectPtr world, source, reward;
     };
     thread_local ObserverOffering observer_offering;
     thread_local std::array<U::FWeakObjectPtr, 32> observer_rewards;
@@ -307,15 +317,17 @@ namespace
         ++observer_offers;
 
         // Follow only the stock artifact spawn. The unsuffixed local is the damaging burst.
+        U::FObjectProperty *reward{}, *blast{};
         for (auto* member : U::TFieldRange<U::FProperty>(method, U::EFieldIterationFlags::None))
         {
-            if (member->GetFName().ToString() != STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue_1")) continue;
             auto* deferred = U::CastField<U::FObjectProperty>(member);
-            if (deferred && deferred->GetArrayDim() == 1 &&
-                !deferred->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm))
-                observer_offering = {&frame, deferred, world, {}};
-            break;
+            if (!deferred || deferred->GetArrayDim() != 1 ||
+                deferred->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm)) continue;
+            const auto name = member->GetFName().ToString();
+            if (name == STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue_1")) reward = deferred;
+            else if (name == STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue")) blast = deferred;
         }
+        if (reward && blast) observer_offering = {&frame, reward, blast, world, actor, {}};
     }
 
     void capture_observer_reward(Iteration& call, U::AActor* actor)
@@ -639,6 +651,7 @@ namespace
         std::array<double, 3> point;
         double scale, volume;
         const silverfish::stock_explosion_cue::Media* media{};
+        std::optional<silverfish::stock_explosion_cue::GlassShape> glass;
     };
 
     void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast);
@@ -1553,6 +1566,15 @@ namespace
 #include "anomaly_mobile_props.inc"
 #include "anomaly_drum_fire.inc"
 #include "anomaly_stock_explosion.inc"
+#include "anomaly_throwable_projection.inc"
+#include "anomaly_short_bolt.inc"
+#include "anomaly_resident_trap_view.inc"
+#include "anomaly_resident_fields.inc"
+#include "anomaly_observer_view.inc"
+#include "anomaly_resident_glass.inc"
+#include "anomaly_resident_trap_contact.inc"
+#include "anomaly_resident_pyrogeist.inc"
+#include "anomaly_resident_angler.inc"
 
     struct TravelSpawn
     {
@@ -1848,8 +1870,10 @@ namespace
             input->GetOffset_Internal() != 0 || input->GetSize() != sizeof(point) ||
             function->GetParmsSize() != sizeof(point)) return;
         std::memcpy(point.data(), frame.Locals(), sizeof(point));
-        if (std::ranges::all_of(point, [](double axis) { return std::isfinite(axis) && std::abs(axis) <= 1e7; }))
-            queue_spatial_cue(world, point, "wandering");
+        if (!std::ranges::all_of(point, [](double axis) { return std::isfinite(axis) && std::abs(axis) <= 1e7; })) return;
+        if (name == roaming_teleport && silverfish::native_host_resume::ordinary_active())
+            queue_stock_explosion(world, {point, 1, .6, blast_media::find("wandering")});
+        else queue_spatial_cue(world, point, "wandering");
     }
 
     int take_spatial_cue(const Lua& lua)
@@ -1921,8 +1945,12 @@ namespace
                 type->GetPathName() == glass_thread_class && function->GetNumParms() == (name == glass_break ? 0 : 6);
             if (generator || strand)
             {
-                auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-                if (!guest_world(world)) return;
+                auto* trap = static_cast<U::AActor*>(actor);
+                auto* world = trap->GetWorld();
+                if (strand && name == glass_break) observe_resident_glass_break(trap, world);
+                const bool resident = silverfish::native_guest_join::ordinary_active() && guest_network_world(world) &&
+                    (generator || actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
+                if (!guest_world(world) && !resident) return;
                 call.PreventOriginalFunctionCall();
                 if (!call.OriginalFunctionCallPrevented()) return;
                 if (observed_world.Get() != world)
@@ -1937,6 +1965,7 @@ namespace
                 return;
             }
         }
+        if (suppress_resident_burner_damage(call, actor, function)) return;
         const bool field = name == spawn_field;
         const bool trap = name == overlap ||
             std::find(electrode_events.begin(), electrode_events.end(), name) != electrode_events.end();
@@ -1946,7 +1975,7 @@ namespace
         const bool pyrogeist_event = name == pyrogeist_graph;
         const bool fire_event = name == fire_graph || name == fire_damage;
         const bool shadow_event = shadow_replication && name == shadow_graph;
-        const bool angler_event = angler_replication && std::ranges::find(angler_events, name) != angler_events.end();
+        const bool angler_event = (angler_replication || !guest_session) && std::ranges::find(angler_events, name) != angler_events.end();
         const bool observer_event = observer_enabled && std::ranges::find(observer_events, name) != observer_events.end();
         const bool prop_event = name == receive_tick || std::ranges::find(canister_events, name) != canister_events.end();
         const bool fixed_event = !field && std::find(fixed_prop_events.begin(), fixed_prop_events.end(), name) != fixed_prop_events.end();
@@ -2030,7 +2059,18 @@ namespace
         }
         else if (!canister && !fixed && !roaming && !gravity_well && !shadow_sphere && !ball_radiation &&
                  (function->GetNumParms() != 6 || !trap_class(type))) return;
-        if (!guest_world(world)) return;
+        const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+        const auto trap_path = resident_guest ? resident_trap_path(type) : std::wstring_view{};
+        const bool resident_observer = observing && trap_path == observer_class &&
+            (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
+        const bool resident_trap = (trap_path == electrode_class ||
+            (name == overlap && (trap_path == vortex_class || trap_path == starburst_class || trap_path == burner_class)) ||
+            (roaming_event && trap_path == roaming_teleport_class)) &&
+            (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
+        const bool resident_special = resident_guest && stock_crossroads(world) &&
+            (pyrogeist_body || pyrogeist_jet || angler_lamp) &&
+            (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
+        if (!guest_world(world) && !resident_trap && !resident_observer && !resident_special) return;
 
         if (observed_world.Get() != world)
         {
@@ -2108,6 +2148,79 @@ namespace
 
 namespace silverfish::native_anomaly_fields
 {
+    void maintain_ordinary_traps(U::UWorld* world, bool host)
+    {
+        maintain_resident_traps(world, host);
+        if (host) maintain_resident_glass(world);
+        maintain_resident_pyro_jets(world, host);
+    }
+
+    const std::string& ordinary_angler_rows(U::UWorld* world)
+    {
+        static const std::string empty;
+        return U::IsInGameThreadRaw() && stock_crossroads(world) && resident_listen_world(world) &&
+            silverfish::native_host_resume::ordinary_active() ? sample_angler_colors(world) : empty;
+    }
+
+    bool apply_ordinary_angler(U::UWorld* world, std::string_view frame)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !stock_crossroads(world) ||
+            !guest_network_world(world) || frame.empty() || frame.size() > 4096 || frame.back() == '|') return false;
+        std::vector<AnglerColorRow> rows;
+        while (!frame.empty())
+        {
+            auto fields = drum_column(frame, '|');
+            if (rows.size() >= 32 || fields.empty() || fields.back() == ',') return false;
+            AnglerColorRow row;
+            for (auto& axis : row.point)
+                if (!parse_drum_number(drum_column(fields, ','), axis) || !(std::abs(axis) <= 1e6)) return false;
+            for (auto& channel : row.channels)
+                if (!parse_drum_number(drum_column(fields, ','), channel) || !(channel >= 0 && channel <= 1)) return false;
+            if (!fields.empty()) return false;
+            rows.push_back(row);
+        }
+        auto& view = angler_scope(world, false);
+        view.colors = std::move(rows);
+        view.wanted = view.colors;
+        project_angler_colors(view);
+        return true;
+    }
+
+    const std::string& ordinary_electrode_roster(U::UWorld* world)
+    {
+        static const std::string empty;
+        return U::IsInGameThreadRaw() && resident_listen_world(world) &&
+            silverfish::native_host_resume::ordinary_active() ? sample_resident_electrodes(world) : empty;
+    }
+
+    bool apply_ordinary_electrodes(U::UWorld* world, std::string_view frame)
+    {
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
+            !guest_network_world(world) || frame.empty() || frame.size() > resident_electrode_bytes || frame.back() == '|') return false;
+        std::vector<ElectrodePhase> phases;
+        while (!frame.empty())
+        {
+            const auto row = parse_electrode_phase(drum_column(frame, '|'));
+            if (!row || phases.size() >= resident_electrode_limit ||
+                (!phases.empty() && row->identity <= phases.back().identity)) return false;
+            phases.push_back(*row);
+        }
+        scope_trap_view(resident_guest_traps, world);
+        resident_guest_traps.phases = std::move(phases);
+        resident_guest_traps.next_sample = {};
+        maintain_resident_trap_view(world);
+        return true;
+    }
+
+    void clear_ordinary_traps()
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        resident_guest_traps = {};
+        clear_angler_screen(guest_anglers);
+        guest_anglers = {};
+        resident_recover_trap = 0;
+    }
+
     std::optional<std::string_view> ordinary_breakable_roster(U::UWorld* world)
     {
         if (!U::IsInGameThreadRaw() || !breakable_object(world)) return {};
@@ -2429,6 +2542,7 @@ namespace silverfish::native_anomaly_fields
 
     std::string ordinary_stock_explosion_rows(U::UWorld* world)
     {
+        if (U::IsInGameThreadRaw()) retire_finished_flares(world);
         if (!U::IsInGameThreadRaw() || !resident_listen_world(world)) return {};
         std::string rows;
         const auto now = Clock::now();
@@ -2449,15 +2563,30 @@ namespace silverfish::native_anomaly_fields
         cue.media = blast_media::find(drum_column(frame, '|'));
         for (auto& axis : cue.point)
             if (!parse_drum_number(drum_column(frame, '|'), axis) || std::abs(axis) > 1e7) return false;
-        if (!parse_drum_number(drum_column(frame, '|'), cue.scale) || !parse_drum_number(frame, cue.volume) ||
-            !valid_stock_explosion(cue)) return false;
+        if (!parse_drum_number(drum_column(frame, '|'), cue.scale) ||
+            !parse_drum_number(drum_column(frame, '|'), cue.volume)) return false;
+        if (cue.media && cue.media->kind == "glassthread")
+        {
+            auto& shape = cue.glass.emplace();
+            for (auto& angle : shape.rotation)
+                if (!parse_drum_number(drum_column(frame, '|'), angle)) return false;
+            if (!parse_drum_number(drum_column(frame, '|'), shape.length)) return false;
+            for (auto& axis : shape.break_point)
+                if (!parse_drum_number(drum_column(frame, '|'), axis)) return false;
+        }
+        if (!frame.empty() || !valid_stock_explosion(cue)) return false;
         auto& state = guest_stock_explosion;
         if (state.world.Get() != world || state.pawn.Get() != pawn || state.visit != visit)
             state = {world, pawn, std::string{visit}};
         if (std::ranges::find(state.played, serial) != state.played.end()) return true;
         const auto origin = actor->K2_GetActorLocation();
-        if (std::hypot(cue.point[0] - origin.X(), cue.point[1] - origin.Y(), cue.point[2] - origin.Z()) <= 500100 &&
-            !blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume)) return false;
+        if (std::hypot(cue.point[0] - origin.X(), cue.point[1] - origin.Y(), cue.point[2] - origin.Z()) <= cue.media->range)
+        {
+            const auto played = cue.glass ? blast_media::play_glass(actor, *cue.media, cue.point, *cue.glass)
+                                         : blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume);
+            if (!played) return false;
+            if (cue.media->kind == "vortex") animate_resident_vortex(world, cue.point);
+        }
         state.played[state.next++ % state.played.size()] = serial;
         return true;
     }
@@ -2489,23 +2618,142 @@ namespace silverfish::native_anomaly_fields
         return true;
     }
 
+    bool play_ordinary_short_bolt(U::UWorld* world, U::UObject* pawn, const BoltVector& origin, const BoltVector& impact,
+                                  const BoltVector& rotation)
+    {
+        auto* viewer = U::Cast<U::AActor>(pawn);
+        if (!U::IsInGameThreadRaw() || !reflected::live(viewer) || viewer->GetWorld() != world ||
+            !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world) ||
+            !valid_bolt_point(origin) || !valid_bolt_point(impact) || bolt_distance(origin, impact) > 600. ||
+            bolt_distance(bolt_position(viewer), origin) > 5000. ||
+            !std::ranges::all_of(rotation, [](double angle) { return std::abs(angle) <= 180.; })) return false;
+        const auto now = Clock::now();
+        const auto replicated = std::ranges::find_if(bolt_births, [&](const auto& entry) {
+                return entry.replica && entry.observed && entry.world.Get() == world &&
+                    now - entry.started <= std::chrono::milliseconds{750} &&
+                    std::min(bolt_distance(origin, entry.origin), bolt_distance(impact, entry.origin)) <= 35.;
+            });
+        if (replicated != bolt_births.end())
+        {
+            *replicated = {};
+            return false;
+        }
+        const auto visual = std::ranges::find_if(bolt_visuals, [](const auto& row) { return !row.component.Get(); });
+        if (visual == bolt_visuals.end()) return false;
+        *visual = {viewer, {}, world, origin, impact, rotation, now};
+        if (attach_bolt_visual(*visual, viewer, origin, rotation)) return true;
+        clear_bolt_component(*visual);
+        return false;
+    }
+
+    U::UObject* ordinary_flare_capsule(U::UWorld* world, U::UObject* actor, bool host)
+    {
+        if (!U::IsInGameThreadRaw() || !world) return nullptr;
+        auto* value = U::Cast<U::AActor>(actor);
+        if (!value || value->GetWorld() != world || !stock_throwable_actor(value)) return nullptr;
+        return (host ? authoritative_throwable(value) : replicated_guest_throwable(value))
+            ? flare_capsule(value) : nullptr;
+    }
+
     std::string maintain_ordinary_mobile_effects(U::UWorld* world, U::UObject* pawn)
     {
         if (!U::IsInGameThreadRaw()) return {};
+        maintain_short_bolts(world, pawn);
+        maintain_replica_flares(world);
+        maintain_resident_observer_guest(world);
         maintain_guest_canisters(world);
         maintain_guest_drum_fire(world, pawn);
+        blast_media::maintain_charges(world);
+        maintain_angler_view(world, pawn);
         const auto& state = guest_ground_fire;
         if (!state.revision) return {};
         return "native-drum-fire-view\t" + state.visit + "\t" + std::to_string(state.revision) + "\t" +
             std::to_string(state.wanted.size()) + "\t" + std::to_string(state.rendered.size()) + "\n";
     }
 
+    void observe_ordinary_observer_host(const session_observation::Snapshot& snapshot)
+    {
+        auto* world = snapshot.world;
+        if (!U::IsInGameThreadRaw() || !snapshot.clients || snapshot.server_connection || snapshot.pawns.empty() ||
+            snapshot.pawns.front().guest_slot != 0 || snapshot.pawns.front().controller != snapshot.controller ||
+            snapshot.driver != object(world, STR("NetDriver")) || !resident_observer_world(world, true) ||
+            stock_script_post == H::ERROR_ID || stock_internal_post == H::ERROR_ID) return;
+        qualify_observer_scope(world, true);
+        const auto now = Clock::now();
+        if (now < resident_observers.sampled) return;
+        resident_observers.sampled = now + std::chrono::milliseconds{250};
+        auto* local = snapshot.pawns.front().actor;
+        for (auto& entry : resident_observers.actors)
+        {
+            auto* actor = U::Cast<U::AActor>(entry.actor.Get());
+            if (!reflected::live_actor(actor, world) || !explosion_authority(actor, world))
+            {
+                if (entry.marker.Get()) retire_observer(entry);
+                continue;
+            }
+            publish_observer_opacity(entry, actor, world);
+            const auto at = actor->K2_GetActorLocation();
+            const ObserverPoint point{at.X(), at.Y(), at.Z()};
+            auto nearest = observer_gaze(actor, local, world, point, 2001.).value_or(2001.);
+            U::AActor* selected{};
+            for (const auto& member : std::span{snapshot.pawns}.subspan(1))
+                if (member.guest_slot > 0 && qualifies_observer_target(actor, member.actor))
+                    if (const auto distance = observer_gaze(actor, member.actor, world, point, nearest))
+                    {
+                        nearest = *distance;
+                        selected = member.actor;
+                    }
+            auto target = std::ranges::find_if(observer_targets,
+                [actor](const auto& known) { return known.actor.Get() == actor; });
+            if (target == observer_targets.end() && selected)
+                target = std::ranges::find_if(observer_targets,
+                    [now](const auto& known) { return !known.actor.Get() || known.expires <= now; });
+            if (target != observer_targets.end())
+                *target = selected ? ObserverTarget{actor, selected, now + std::chrono::milliseconds{750}} : ObserverTarget{};
+        }
+    }
+
+    void offer_ordinary_observer(U::UWorld* world, U::UObject* pawn, U::UObject* item, double pitch, double yaw)
+    {
+        if (!U::IsInGameThreadRaw() || resident_observers.world.Get() != world || !resident_observers.host ||
+            !resident_observer_world(world, true) || !std::isfinite(pitch) || !std::isfinite(yaw)) return;
+        auto* canonical = object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref"));
+        if (!native_guest_regen::qualifies_detached_guest(pawn, object(pawn, STR("Save")), canonical) ||
+            pawn->GetWorld() != world || object(pawn, STR("HeldObject")) == item) return;
+        auto* box = native_stock_prop_motion::authored_item_body(world, item, true);
+        if (!box || object(object(pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == box) return;
+
+        constexpr auto radians = std::numbers::pi / 180.;
+        const auto p = pitch * radians, y = yaw * radians;
+        const ObserverPoint direction{std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), std::sin(p)};
+        offer_to_resident_observer(world, static_cast<U::AActor*>(item), box, direction);
+    }
+
+    bool ordinary_observer_holds_item(U::UWorld* world, U::UObject* box)
+    {
+        return U::IsInGameThreadRaw() && resident_observers.world.Get() == world && resident_observers.host &&
+            resident_observer_world(world, true) && reflected::live(box) &&
+            std::ranges::any_of(resident_observers.actors, [world, box](const auto& entry) {
+                auto* observer = entry.actor.Get();
+                return reflected::live_actor(observer, world) && object(observer, STR("GrabbedComponent")) == box;
+            });
+    }
+
     void clear_ordinary_mobile_effects()
     {
+        if (U::IsInGameThreadRaw())
+        {
+            maintain_replica_flares(nullptr);
+            maintain_short_bolts(nullptr, nullptr);
+            bolt_births = {};
+            resident_burning_flares = {};
+        }
         if (!U::IsInGameThreadRaw()) return;
+        clear_resident_observer_state();
         clear_guest_drum_fire();
         clear_resident_canisters();
         clear_resident_stock_explosions();
+        blast_media::maintain_charges(nullptr);
         host_ground_fire = {};
         drum_fires = {};
     }
@@ -2520,6 +2768,12 @@ namespace silverfish::native_anomaly_fields
     {
         if (installed()) return;
         spawn_field = U::FName{STR("SpawnField"), U::FNAME_Add};
+        resident_anomaly_tag = U::FName{STR("Anomaly"), U::FNAME_Add};
+        for (std::size_t index = 0; index < resident_trap_classes.size(); ++index)
+        {
+            const auto path = resident_trap_classes[index];
+            resident_trap_names[index] = U::FName{path.data() + path.rfind(L'.') + 1, U::FNAME_Add};
+        }
         update_storm_track = U::FName{STR("UpdateStormTrack"), U::FNAME_Add};
         rain_lightning_strike = U::FName{STR("Lightning Strike"), U::FNAME_Add};
         glass_web = U::FName{STR("GlassWeb_BP_C"), U::FNAME_Add};
@@ -2572,6 +2826,9 @@ namespace silverfish::native_anomaly_fields
         radiation_graph = U::FName{STR("ExecuteUbergraph_RadSource_BP"), U::FNAME_Add};
         radiation_damage = U::FName{STR("FireDmg_Actor"), U::FNAME_Add};
         electrode = U::FName{STR("Electrode_BP_C"), U::FNAME_Add};
+        burner_jet_name = U::FName{STR("Fire_Jet_BP_C"), U::FNAME_Add};
+        burner_jet_overlap = U::FName{STR(
+            "BndEvt__Fire_BP_Capsule_K2Node_ComponentBoundEvent_1_ComponentBeginOverlapSignature__DelegateSignature"), U::FNAME_Add};
         roaming_teleport = U::FName{STR("Wandering_Teleport_BP_C"), U::FNAME_Add};
         lingering_teleport = U::FName{STR("Lingering_Teleport_BP1_C"), U::FNAME_Add};
         artifact_spawner = U::FName{STR("Artifact_Spawner_BP_C"), U::FNAME_Add};
@@ -2674,10 +2931,14 @@ namespace silverfish::native_anomaly_fields
         hooks[0] = H::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* actor, U::UFunction* function, void* locals) {
                 if (stock_actor_begin != H::ERROR_ID && stock_event_post != H::ERROR_ID)
+                {
                     begin_travel_spawn(call, actor, function);
+                    begin_resident_field(call, actor, function);
+                }
                 intercept(call, actor, function);
                 if (stock_actor_begin != H::ERROR_ID && stock_event_post != H::ERROR_ID)
                 {
+                    begin_resident_trap_contact(call, actor, function);
                     begin_drum_break(call, actor, function);
                     begin_explosion_actor(call, actor, function);
                     begin_fixed_explosion(call, actor, function, locals);
@@ -2689,10 +2950,14 @@ namespace silverfish::native_anomaly_fields
         hooks[1] = H::RegisterProcessLocalScriptFunctionPreCallback(
             [script](Iteration& call, U::UObject* actor, U::FFrame& frame, void* result) {
                 if (stock_actor_begin != H::ERROR_ID && stock_script_post != H::ERROR_ID)
+                {
                     begin_travel_spawn(call, actor, frame.Node());
+                    begin_resident_field(call, actor, frame.Node());
+                }
                 script(call, actor, frame, result);
                 if (stock_actor_begin != H::ERROR_ID && stock_script_post != H::ERROR_ID)
                 {
+                    begin_resident_trap_contact(call, actor, frame.Node());
                     begin_drum_break(call, actor, frame.Node());
                     begin_explosion_actor(call, actor, frame.Node());
                     begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
@@ -2704,10 +2969,14 @@ namespace silverfish::native_anomaly_fields
         hooks[2] = H::RegisterProcessInternalPreCallback(
             [script](Iteration& call, U::UObject* actor, U::FFrame& frame, void* result) {
                 if (stock_actor_begin != H::ERROR_ID && stock_internal_post != H::ERROR_ID)
+                {
                     begin_travel_spawn(call, actor, frame.Node());
+                    begin_resident_field(call, actor, frame.Node());
+                }
                 script(call, actor, frame, result);
                 if (stock_actor_begin != H::ERROR_ID && stock_internal_post != H::ERROR_ID)
                 {
+                    begin_resident_trap_contact(call, actor, frame.Node());
                     begin_drum_break(call, actor, frame.Node());
                     begin_explosion_actor(call, actor, frame.Node());
                     begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
@@ -2736,6 +3005,8 @@ namespace silverfish::native_anomaly_fields
             }, {false, true, owner, STR("Release the guest trap map loading scope")});
         const auto stock_result = [](Iteration& call, U::UObject* actor, U::FFrame& frame, void* result) {
             end_travel_spawn(call);
+            end_resident_field(call);
+            end_resident_trap_contact(call, frame.Node());
             end_drum_break(call, frame.Node());
             end_stock_explosion(call, frame.Node());
             end_prop_break(call, frame.Node());
@@ -2755,15 +3026,42 @@ namespace silverfish::native_anomaly_fields
         stock_event_post = H::RegisterProcessEventPostCallback(
             [](Iteration& call, U::UObject*, U::UFunction* function, void*) {
                 end_travel_spawn(call);
+                end_resident_field(call);
+                end_resident_trap_contact(call, function);
                 end_drum_break(call, function);
                 end_stock_explosion(call, function);
                 end_prop_break(call, function);
             }, {false, false, owner, STR("Read stock prop break results")});
+        throwable_actor_begin = H::RegisterBeginPlayPreCallback(
+            [](Iteration&, U::AActor* actor) {
+                prepare_throwable(actor);
+                observe_resident_trap(actor, true);
+                observe_resident_glass(actor, true);
+                prepare_resident_burner_jet(actor);
+                observe_resident_pyro_jet(actor, true);
+            },
+            {false, false, owner, STR("Scope stock thrown projectile replication")});
+        short_bolt_end = H::RegisterEndPlayPreCallback(
+            [](Iteration&, U::AActor* actor, U::EEndPlayReason reason) {
+                end_short_bolt(actor, reason);
+                record_resident_trap_end(actor, reason);
+                end_resident_glass(actor, reason);
+            }, {false, false, owner, STR("Record stock projectile and trap retirement")});
         stock_actor_begin = H::RegisterBeginPlayPostCallback(
             [](Iteration& call, U::AActor* actor) {
+                finish_throwable(actor);
+                record_short_bolt(actor);
+                remember_resident_observer_marker(actor);
+                if (!call.OriginalFunctionCallPrevented())
+                {
+                    observe_resident_trap(actor, false);
+                    observe_resident_glass(actor, false);
+                    observe_resident_pyro_jet(actor, false);
+                }
                 capture_lingering(call, actor);
                 capture_drum_fire(call, actor);
                 capture_stock_explosion(call, actor);
+                capture_resident_burner_jet(call, actor);
                 capture_acid_instigator(call, actor);
                 capture_resident_acid(call, actor);
                 capture_resident_fixed(actor);
@@ -2781,13 +3079,24 @@ namespace silverfish::native_anomaly_fields
         anomaly_samples.clear();
         electrode_sample = {};
         travel_spawn = {};
+        resident_field_spawn = {};
+        resident_electrodes = {};
+        resident_glass = {};
+        resident_trap_contacts = {};
+        resident_pyro_jets = {};
+        host_anglers = {};
+        resident_trap_world.Reset();
+        resident_pending_traps.clear();
+        clear_ordinary_traps();
         lingering_spawns = {};
         drum_fires = {};
         sampled_drum_fires = {};
         drum_breaks = {};
         prop_breaks = {};
         spatial_cues = {};
-        for (auto* post : {&stock_script_post, &stock_internal_post, &stock_event_post, &stock_actor_begin})
+        resident_burning_flares = {};
+        for (auto* post : {&stock_script_post, &stock_internal_post, &stock_event_post, &stock_actor_begin,
+                           &throwable_actor_begin, &short_bolt_end})
         {
             if (*post != H::ERROR_ID) H::UnregisterCallback(*post);
             *post = H::ERROR_ID;

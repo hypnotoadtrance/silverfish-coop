@@ -266,10 +266,14 @@ def _display_count(value):
     return value if type(value) is int and 0 < value < 2**31 else 0
 
 
-def _mushroom_items(frame, area, zone):
+def _mushroom_items(frame, area, zone, resident):
     for identity, row in native_mushrooms.visible(frame, area, zone):
+        target = identity
+        if resident:
+            source = native_mushrooms.placed_source(row["patch"], row["patch_guid"])
+            target = f"{zone}@{source}@{row['class_path']}"
         yield Item(identity, row.get("class_path"), row.get("transform"), native_mushrooms.CLAIM,
-                   identity, _display_count(row.get("amount")))
+                   target, _display_count(row.get("amount")))
 
 
 def _quest_package(frame, area, zone):
@@ -285,7 +289,8 @@ def _quest_package(frame, area, zone):
 
 
 def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drops=None, stock_enemy_drops=None,
-           mushroom_frame=None, enemy_motion=None, carried=None, quest_package=None, pinned=(), owned=()):
+           mushroom_frame=None, enemy_motion=None, carried=None, quest_package=None, pinned=(), owned=(),
+           resident=False):
     area = game.get("map")
     pawn = game.get("pawns", {}).get("local", {})
     origin = pawn.get("location")
@@ -300,7 +305,8 @@ def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drop
     for item in chain(_crate_items(rolls, area, game.get("native_loot_crates", {})),
                       _enemy_items(enemy_frame, enemy_rolls or {}, area, zone),
                       _player_items(player_drops or {}, area), _stock_enemy_items(stock_enemy_drops, area),
-                      _mushroom_items(mushroom_frame, area, zone), _quest_package(quest_package, area, zone), moves.values()):
+                      _mushroom_items(mushroom_frame, area, zone, resident), _quest_package(quest_package, area, zone),
+                      moves.values()):
         if item.carryable and item.identity in carried_ids:
             latest = moves.get(item.identity)
             transform = latest.transform if latest and latest.carried_motion and latest.class_path == item.class_path else item.transform
@@ -476,7 +482,7 @@ class Projection:
                             player_drops=player_drops, stock_enemy_drops=stock_enemy_drops,
                             mushroom_frame=mushroom_frame, enemy_motion=enemy_motion, carried=carried,
                             quest_package=quest_package if phase == "connected" else None,
-                            pinned=self.moving_ids(area, zone), owned=owned) if active else {}
+                            pinned=self.moving_ids(area, zone), owned=owned, resident=resident is not None) if active else {}
         for identity in self.retired:
             self.items.pop(identity, None)
         for identity in preview_ids & self.items.keys():

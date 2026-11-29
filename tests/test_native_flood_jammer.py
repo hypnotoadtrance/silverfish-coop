@@ -9,6 +9,31 @@ from tools.silverfish import native_board_contract, native_flood_jammer as jamme
 
 
 class FloodJammerObjectiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_jammer_projects_host_pose_and_visibility_once_per_current_visit(self):
+        pose = "pose,1,106,21,-34,0,183,0,1.1,1,1"
+        session, visit, save = "1" * 32, "2" * 32, "3" * 32
+        pawn = "Player_FP_C admitted guest"
+        for spec in jammer.OBJECTIVES.values():
+            with self.subTest(spec=spec.quest):
+                area = spec.objective_map
+                binding = session, visit, area, pawn
+                projection = jammer.JammerPlayback()
+                client = SimpleNamespace(last_game={"save_scope": save}, gameplay_seen=time.monotonic(),
+                    stock_interaction_scope=lambda: binding, bridge=SimpleNamespace(command=AsyncMock(
+                        return_value={jammer.RESIDENT_VIEW: {"map": area, "epoch": visit}})))
+                frame = {"map": area, "epoch": visit, "state": pose}
+                await projection.project(client, {**frame, "epoch": "4" * 32}, binding)
+                await projection.project(client, {**frame, "state": pose.removesuffix("1") + "0"}, binding)
+                await projection.project(client, frame, binding)
+                await projection.project(client, frame, binding)
+                await projection.project(client, {**frame, "state": "hidden"}, binding)
+                sent = client.bridge.command.await_args_list
+                self.assertEqual([call.args for call in sent], [
+                    (jammer.RESIDENT, area, session, visit, save, pawn, pose),
+                    (jammer.RESIDENT, area, session, visit, save, pawn, "hidden"),
+                ])
+                self.assertTrue(all(call.kwargs["skip_if_busy"] for call in sent))
+
     async def test_board_readback_requires_cooked_faction_ordinals(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pawn = "exact guest pawn"
@@ -86,6 +111,18 @@ class FloodJammerObjectiveTests(unittest.IsolatedAsyncioTestCase):
         host.last_game["native_flood_jammer_objective"]["trigger"] = "other trigger"
         await jammer.observe(host, object())
         self.assertEqual(host.party["native_quests"][jammer.QUEST_ID]["step"], 1)
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_unverified_resident_objective_logs_once_and_keeps_session_live(self):
+        host = self.host(1, spec=jammer.CROSSROADS_JAMMER)
+        host.zone_epoch = "a" * 32
+        host.last_game["native_crossroads_jammer_objective"]["state"] = "mutation_unverified_stock_jammer_objective_readback"
+        await jammer.observe(host, object(), resident=True)
+        await jammer.observe(host, object(), resident=True)
+        self.assertFalse(host.stopping)
+        self.assertFalse(host.native_checkpoint_unsafe)
+        host.control.event.assert_called_once_with("native_jammer_observation_unverified",
+            map=jammer.CROSSROADS_JAMMER.objective_map, reason="mutation_unverified_stock_jammer_objective_readback")
         host.checkpoint_native.assert_not_awaited()
 
     async def test_stock_jammer_board_progress_and_payout_do_not_write(self):

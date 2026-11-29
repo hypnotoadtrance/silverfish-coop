@@ -3,6 +3,7 @@
 #include "guest_item.hpp"
 #include "loot_escrow.hpp"
 #include "stock_wallet.hpp"
+#include "weather_reflection.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -1212,6 +1213,7 @@ namespace
             inventory.backpack->CopyCompleteValue(data, inventories[index].before[0].get());
         };
         bool redeemed = false;
+        std::vector<silverfish::loot_escrow::StockRow> exported_awards;
         {
             // Only the staged guest items are visible to the synchronous stock callback.
             const auto restore_host = [&](void* data) { restore(1, data); };
@@ -1257,6 +1259,16 @@ namespace
                         }
                         outstanding.erase(found);
                         granted.push_back(id);
+                        if (request.report_stock_awards)
+                        {
+                            auto exported = silverfish::loot_escrow::export_stock_inventory_row(party.detached, inventory.row, row);
+                            if (!exported)
+                            {
+                                redeemed = false;
+                                break;
+                            }
+                            exported_awards.push_back(std::move(*exported));
+                        }
                         auto* target = planned_from.GetRawPtr(planned_from.AddValue());
                         inventory.row->CopyCompleteValue(target, row);
                         redeemed = inventory.identical(target, row);
@@ -1279,7 +1291,7 @@ namespace
             restore(0, from);
             return fail("mutation_unverified_stock_board_objective_debit");
         }
-        return {true, "redeemed", std::move(consumed)};
+        return {true, "redeemed", std::move(consumed), std::move(exported_awards)};
     }
 
     int redeem_board_objectives_lua(const Lua& lua)
@@ -1710,6 +1722,61 @@ namespace
             quest_id->HasAnyPropertyFlags(U::CPF_Parm) && !quest_id->HasAnyPropertyFlags(U::CPF_OutParm);
     }
 
+    constexpr auto scientist_board_path =
+        STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.BountyBoard_BP_C_2");
+    constexpr auto scientist_script_path = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C");
+    constexpr auto scientist_station_path =
+        STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.DataTape_DownloadStation_BP_C_1");
+    constexpr auto scientist_station_class = STR("/Game/Classes/Actors/DataTape_DownloadStation_BP.DataTape_DownloadStation_BP_C");
+    constexpr auto scientist_drill_tape = STR("/Game/Classes/Items/DataTapes/DataTape_DrillTestResults.DataTape_DrillTestResults_C");
+
+    U::UObject* scientist_script(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || world->GetPathName() != scientist_world_path) return nullptr;
+        auto* script = object(object(world, STR("PersistentLevel")), STR("LevelScriptActor"));
+        auto* instance = object(world, STR("OwningGameInstance"));
+        return exact(script, find<U::UClass>(scientist_script_path)) && static_cast<U::AActor*>(script)->GetWorld() == world &&
+            exact(instance, find<U::UClass>(instance_path)) && object(script, STR("As Game Instance FP")) == instance &&
+            bool_value(script, STR("PlayerIsWelcome"), true) ? script : nullptr;
+    }
+
+    const U::FMulticastScriptDelegate* scientist_delegate(U::UWorld* world, U::UObject* board)
+    {
+        auto* script = scientist_script(world);
+        auto* instance = object(world, STR("OwningGameInstance"));
+        if (!script || !authority(script, world) ||
+            !exact(board, find<U::UClass>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C"))) ||
+            board != find<U::UObject>(scientist_board_path) || !authority(board, world) ||
+            !board->HasAnyFlags(U::RF_WasLoaded) || object(board, STR("As Game Instance FP")) != instance) return nullptr;
+        auto* callback = find<U::UFunction>(STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C:TurnedIn_Quest"));
+        auto* signature = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature"));
+        auto* property = field<U::FMulticastInlineDelegateProperty>(board, STR("TurnedInQuest"));
+        if (!quest_callback(callback) || callback->GetOuterPrivate() != script->GetClassPrivate() ||
+            !quest_callback(signature) || !property || property->GetSignatureFunction().Get() != signature ||
+            property->GetSize() != sizeof(U::FMulticastScriptDelegate)) return nullptr;
+        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board);
+        const U::FName listener{STR("TurnedIn_Quest"), U::FNAME_Find};
+        return !listener.IsNone() && delegate->Num() == 1 && delegate->Contains(script, listener) ? delegate : nullptr;
+    }
+
+    std::optional<int> scientist_tape_count(U::UWorld* world, const U::TCHAR* path)
+    {
+        auto* station = find<U::UObject>(scientist_station_path);
+        if (!exact(station, find<U::UClass>(scientist_station_class)) ||
+            static_cast<U::AActor*>(station)->GetWorld() != world ||
+            static_cast<U::AActor*>(station)->GetLevel() != object(world, STR("PersistentLevel"))) return {};
+        auto* field_array = field<U::FArrayProperty>(station, STR("Tapes_DataBase"));
+        auto* entry = field_array ? U::CastField<U::FClassProperty>(field_array->GetInner()) : nullptr;
+        auto* wanted = find<U::UClass>(path);
+        if (!wanted || !entry || !entry->GetMetaClass().Get() || !wanted->IsChildOf(entry->GetMetaClass().Get())) return {};
+        U::FScriptArrayHelper list(field_array, field_array->ContainerPtrToValuePtr<void>(station));
+        if (list.Num() < 0 || list.Num() > 128) return {};
+        int matches{};
+        for (int i = 0; i < list.Num(); ++i)
+            if (entry->GetObjectPropertyValue(list.GetRawPtr(i)) == wanted) ++matches;
+        return matches;
+    }
+
     int prototype_drill_board(const Lua& lua)
     {
         std::array<Address, 4> args{};
@@ -1722,27 +1789,13 @@ namespace
         Party party;
         if (!party.read(args[0], args[1], args[1], false, PartyWorld::scientist))
             return reply(lua, false, "prototype_drill_board_authority_unqualified");
-        auto* board = find<U::UObject>(STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.BountyBoard_BP_C_2"));
-        auto* level = object(party.world, STR("PersistentLevel"));
-        auto* script = object(level, STR("LevelScriptActor"));
-        if (!exact(board, find<U::UClass>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C"))) ||
-            address(board) != args[2] || !authority(board, party.world) || !board->HasAnyFlags(U::RF_WasLoaded) ||
-            !exact(script, find<U::UClass>(STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C"))) ||
-            address(script) != args[3] || !authority(script, party.world) ||
-            object(board, STR("As Game Instance FP")) != party.instance ||
-            object(script, STR("As Game Instance FP")) != party.instance ||
-            !bool_value(script, STR("DrillTested"), false))
+        auto* board = find<U::UObject>(scientist_board_path);
+        auto* script = scientist_script(party.world);
+        if (address(board) != args[2] || address(script) != args[3] || !bool_value(script, STR("DrillTested"), false))
             return reply(lua, false, "prototype_drill_board_or_level_unqualified");
 
-        auto* callback = find<U::UFunction>(STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C:TurnedIn_Quest"));
-        auto* signature = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature"));
-        auto* property = field<U::FMulticastInlineDelegateProperty>(board, STR("TurnedInQuest"));
-        if (!quest_callback(callback) || !quest_callback(signature) || !property ||
-            property->GetSignatureFunction().Get() != signature || property->GetSize() != sizeof(U::FMulticastScriptDelegate))
-            return reply(lua, false, "prototype_drill_board_delegate_layout_unqualified");
-        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board);
-        const U::FName listener{STR("TurnedIn_Quest"), U::FNAME_Find};
-        if (listener.IsNone() || delegate->Num() != 1 || !delegate->Contains(script, listener))
+        const auto* delegate = scientist_delegate(party.world, board);
+        if (!delegate)
             return reply(lua, false, "prototype_drill_board_exact_listener_unqualified");
 
         if (!objective_recipe(party.stock, prototype_drill_id, find<U::UClass>(prototype_drill_item), 10000,
@@ -1999,6 +2052,91 @@ bool silverfish::native_quest_rewards::active_missing_contact(RC::Unreal::UObjec
     return item && exact(canonical_save, find<U::UClass>(save_path)) &&
         objective_recipe(canonical_save, quest.id, item, quest.cash, nullptr, nullptr,
             WirePhase::active, 2, quest.xp, 1, quest.display_alias);
+}
+
+bool silverfish::native_quest_rewards::scientist_board_qualified(U::UWorld* world, U::UObject* board)
+{
+    return scientist_delegate(world, board) != nullptr;
+}
+
+bool silverfish::native_quest_rewards::scientist_board_turn_in(U::UWorld* world, U::UObject* board,
+    U::UObject* canonical, std::string_view quest)
+{
+    const auto* listener = scientist_delegate(world, board);
+    auto* instance = object(world, STR("OwningGameInstance"));
+    if (!listener || canonical != object(instance, STR("SaveSlot_Ref"))) return false;
+    if (quest == "Reverse_Drill")
+    {
+        constexpr auto reverse = STR("Reverse_Drill");
+        if (!objective_recipe(canonical, reverse, nullptr, 100, nullptr, nullptr, WirePhase::complete, 2, 1))
+            return false;
+        U::FName name{reverse, U::FNAME_Find};
+        listener->ProcessMulticastDelegate<U::UObject>(&name);
+        return true;
+    }
+    const bool drill = quest == "Clt_DrillHead";
+    if (!drill && quest != "Clt_Tape_StoneMaze_01") return false;
+    const auto* id = drill ? prototype_drill_id : stone_maze_id;
+    auto* item = find<U::UClass>(drill ? prototype_drill_item : stone_maze_tape_path);
+    auto* armor = find<U::UClass>(drill ? prototype_drill_armor : stone_maze_armor_path);
+    if (!item || !armor || !objective_recipe(canonical, id, item, drill ? 10000 : 7500, armor, nullptr,
+            WirePhase::complete, 2, 3)) return false;
+    const stock_wallet::Wallet flags;
+    if (!flags.bind(instance) ||
+        flags.flag_value(instance, drill ? STR("Mosby_DrillTest") : STR("Mosby_SM_Readings")).first != 1)
+        return false;
+    U::FName name{id, U::FNAME_Find};
+    listener->ProcessMulticastDelegate<U::UObject>(&name);
+    return scientist_tape_count(world, drill ? scientist_drill_tape : stone_maze_tape_path) == 1 &&
+        (!drill || bool_value(scientist_script(world), STR("DrillTested"), true));
+}
+
+void silverfish::native_quest_rewards::update_scientist_guest_drives(U::UWorld* world, U::UObject* private_save)
+{
+    auto* script = scientist_script(world);
+    if (!script || !live(object(object(world, STR("NetDriver")), STR("ServerConnection")))) return;
+    auto* instance = object(world, STR("OwningGameInstance"));
+    const stock_wallet::Wallet flags;
+    if (!private_save || private_save != object(instance, STR("SaveSlot_Ref")) || !flags.bind(instance)) return;
+    const auto drill = flags.flag_value(instance, STR("Mosby_DrillTest")).first;
+    const auto readings = flags.flag_value(instance, STR("Mosby_SM_Readings")).first;
+    const bool update_drill = drill > 0 && (scientist_tape_count(world, scientist_drill_tape) == 0 ||
+        (drill == 1 && bool_value(script, STR("DrillTested"), false)));
+    const bool update_readings = readings > 0 && scientist_tape_count(world, stone_maze_tape_path) == 0;
+    if (update_drill || update_readings)
+        weather_reflection::invoke_empty(script, STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C:UpdateDrives"));
+}
+
+bool silverfish::native_quest_rewards::close_scientist_quinn_shop(U::UWorld* world, U::UObject* save)
+{
+    auto* script = scientist_script(world);
+    auto* instance = object(world, STR("OwningGameInstance"));
+    const stock_wallet::Wallet flags;
+    if (!script || !save || save != object(instance, STR("SaveSlot_Ref")) || !flags.bind(instance)) return false;
+    constexpr auto stage_key = STR("Mosby_DrillTest");
+    const auto stage = flags.flag_value(instance, stage_key).first;
+    if (stage == 3) return true;
+    if (stage != 2) return false;
+    auto* shop = find<U::UObject>(
+        STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.Shop_BP_C_2"));
+    if (!exact(shop, find<U::UClass>(STR("/Game/Classes/Actors/Shop_BP.Shop_BP_C"))) ||
+        static_cast<U::AActor*>(shop)->GetWorld() != world ||
+        static_cast<U::AActor*>(shop)->GetLevel() != object(world, STR("PersistentLevel")) ||
+        !shop->HasAnyFlags(U::RF_WasLoaded) || !bool_value(shop, STR("bActorIsBeingDestroyed"), false)) return false;
+    auto* used = field<U::FMulticastInlineDelegateProperty>(shop, STR("UsedShop"));
+    auto* signature = find<U::UFunction>(STR("/Game/Classes/Actors/Shop_BP.Shop_BP_C:UsedShop__DelegateSignature"));
+    auto* callback = find<U::UFunction>(STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C:TalkTo_Quinns"));
+    const auto no_args = [](U::UFunction* fn) {
+        return fn && fn->GetNumParms() == 0 && fn->GetParmsSize() == 0 && !fn->GetReturnProperty();
+    };
+    if (!used || !no_args(signature) || !no_args(callback) || callback->GetOuterPrivate() != script->GetClassPrivate() ||
+        used->GetSignatureFunction().Get() != signature || used->GetSize() != sizeof(U::FMulticastScriptDelegate))
+        return false;
+    const auto* delegate = used->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(shop);
+    const U::FName listener{STR("TalkTo_Quinns"), U::FNAME_Find};
+    if (listener.IsNone() || delegate->Num() != 1 || !delegate->Contains(script, listener)) return false;
+    delegate->ProcessMulticastDelegate<U::UObject>(nullptr);
+    return flags.flag_value(instance, stage_key).first == 3;
 }
 
 void silverfish::native_quest_rewards::register_lua(RC::LuaMadeSimple::Lua& lua)

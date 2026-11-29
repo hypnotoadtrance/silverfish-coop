@@ -72,6 +72,10 @@ namespace silverfish::loot_escrow
     ClaimResult claim_placed_stock_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, RC::Unreal::UObject* actor,
         const PlacedSourceChange& source);
+    // For a stock interaction whose authored recipe creates an item from class defaults.
+    ClaimResult claim_placed_stock_defaults(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, RC::Unreal::UClass* type,
+        const PlacedSourceChange& source);
     // Read from an exact stock InventoryItem_Struct. The actor form also verifies
     // the fields copied by the stock SpawnItemActor call.
     std::optional<StockRow> export_stock_inventory_row(RC::Unreal::UObject* save,

@@ -1,13 +1,17 @@
 #include "lenny_quest.hpp"
+#include "host_guest_save.hpp"
 #include "shared_loot.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,6 +36,9 @@ namespace
     using Iteration = H::TCallbackIterationData<void>;
     using Address = std::uintptr_t;
     using Clock = std::chrono::steady_clock;
+
+    using silverfish::native_lenny_quest::ResidentBallisticContact;
+    thread_local const ResidentBallisticContact* ballistic_contact{};
 
     struct Profile
     {
@@ -464,9 +471,12 @@ namespace
         auto* projectile = prior ? prior->Object() : nullptr;
         auto* world = static_cast<U::UWorld*>(scope.world.Get());
         auto* base = find<U::UClass>(projectile_type);
-        if (!base || !projectile || prior->Node() != scope.calc || !projectile->IsA(base) ||
-            !authority(projectile, world) || object(projectile, STR("Owner")) != pawn ||
-            object(projectile, STR("Instigator")) != pawn) return {};
+        const bool stock = base && projectile && prior->Node() == scope.calc && projectile->IsA(base) &&
+            authority(projectile, world) && object(projectile, STR("Owner")) == pawn &&
+            object(projectile, STR("Instigator")) == pawn;
+        const auto* contact = ResidentBallisticContact::current();
+        auto* round = !stock && contact ? contact->matching_projectile(scope.target.Get(), pawn) : nullptr;
+        if (!stock && (!base || !live(round) || !round->IsChildOf(base))) return {};
         std::string_view role{"-"};
         if (pawn == scope.host.Get()) role = "host";
         else for (const auto& guest : scope.guests)
@@ -478,8 +488,9 @@ namespace
             break;
         }
         if (role == "-") return {};
-        return {U::FWeakObjectPtr{pawn}, U::FWeakObjectPtr{projectile}, role,
-            RC::to_utf8_string(pawn->GetFullName()), RC::to_utf8_string(projectile->GetFullName())};
+        return {U::FWeakObjectPtr{pawn}, U::FWeakObjectPtr{stock ? projectile : nullptr}, role,
+            RC::to_utf8_string(pawn->GetFullName()),
+            stock ? RC::to_utf8_string(projectile->GetFullName()) : RC::to_utf8_string(round->GetPathName())};
     }
 
     void before(Iteration& call, U::UObject* receiver, U::FFrame& frame, void*)
@@ -531,27 +542,12 @@ namespace
             scope.status = "stock_objective_verified";
     }
 
-    template<const Profile& profile>
-    int watch(const Lua& lua)
+    std::string_view watch_scope(U::UWorld* world, const Profile& profile, Address expected_host,
+        Address expected_save, std::span<const Guest> guests)
     {
-        const auto argc = lua.get_stack_size();
-        if (!available() || !watch_enabled() || argc < 2 || argc > 10 || argc % 2) return 0;
-        std::array<Address, 10> addresses{};
-        for (int i = 0; i < argc; ++i)
-        {
-            if (!lua.is_integer(1)) return 0;
-            const auto value = lua.get_integer();
-            if (value <= 0) return 0;
-            addresses[static_cast<std::size_t>(i)] = static_cast<Address>(value);
-        }
-        const auto respond = [&](std::string_view diagnostic) {
-            lua.set_string(diagnostic);
-            return 1;
-        };
         const auto refuse = [&](std::string_view lenny_reason, std::string_view spratt_reason) {
-            return respond(&profile == &spratt ? spratt_reason : lenny_reason);
+            return &profile == &spratt ? spratt_reason : lenny_reason;
         };
-        auto* world = find<U::UWorld>(profile.world);
         const auto net = network(world, profile);
         if (!net.world || net.client) return refuse("stock_lenny_scope_unqualified", "stock_spratt_scope_unqualified");
         auto* save = object(net.instance, STR("SaveSlot_Ref"));
@@ -559,14 +555,16 @@ namespace
         auto* controller = object(host, STR("Controller"));
         auto* player = object(controller, STR("Player"));
         auto* local_type = find<U::UClass>(STR("/Script/Engine.LocalPlayer"));
-        if (!exact(save, save_type) || address(save) != addresses[1] || !exact(host, pawn_type) ||
-            !authority(host, world) || address(host) != addresses[0] || object(host, STR("Save")) != save ||
+        if (!exact(save, save_type) || address(save) != expected_save || !exact(host, pawn_type) ||
+            !authority(host, world) || address(host) != expected_host || object(host, STR("Save")) != save ||
             !exact(controller, controller_type) || !authority(controller, world) ||
             object(controller, STR("Pawn")) != host || !live(player) || !local_type || !player->IsA(local_type) ||
             object(player, STR("PlayerController")) != controller)
             return refuse("stock_lenny_scope_unqualified", "stock_spratt_scope_unqualified");
 
-        if (scope.profile != &profile || scope.host.Get() != host || scope.save.Get() != save || !current(scope))
+        if (scope.profile != &profile || scope.world.Get() != world || scope.host.Get() != host ||
+            scope.save.Get() != save || !current(scope) ||
+            (!scope.observed && object(scope.spawner.Get(), STR("TargetNPC")) != scope.target.Get()))
         {
             scope = {};
             auto* spawner = find<U::UObject>(profile.spawner);
@@ -600,8 +598,32 @@ namespace
         }
         scope.until = Clock::now() + lease;
         scope.guests = {};
+        std::ranges::copy(guests, scope.guests.begin());
+        return {};
+    }
+
+    template<const Profile& profile>
+    int watch(const Lua& lua)
+    {
+        const auto argc = lua.get_stack_size();
+        if (!available() || !watch_enabled() || argc < 2 || argc > 10 || argc % 2) return 0;
+        std::array<Address, 10> addresses{};
+        for (int i = 0; i < argc; ++i)
+        {
+            if (!lua.is_integer(1)) return 0;
+            const auto value = lua.get_integer();
+            if (value <= 0) return 0;
+            addresses[static_cast<std::size_t>(i)] = static_cast<Address>(value);
+        }
+        std::array<Guest, 4> guests{};
         for (int i = 2; i < argc; i += 2)
-            scope.guests[static_cast<std::size_t>((i - 2) / 2)] = {addresses[i], addresses[i + 1]};
+            guests[static_cast<std::size_t>((i - 2) / 2)] = {addresses[i], addresses[i + 1]};
+        auto* world = find<U::UWorld>(profile.world);
+        if (const auto reason = watch_scope(world, profile, addresses[0], addresses[1], guests); !reason.empty())
+        {
+            lua.set_string(reason);
+            return 1;
+        }
 
         const auto step = [&](int value) {
             if (!scope.observed || value == absent) lua.set_string("-");
@@ -645,6 +667,87 @@ namespace
 
 namespace silverfish::native_lenny_quest
 {
+    ResidentBallisticContact::ResidentBallisticContact(U::UObject* hit_target, U::UObject* instigator, U::UClass* round)
+        : target{hit_target}, pawn{instigator}, projectile{round}, previous{std::exchange(ballistic_contact, this)}
+    {
+    }
+
+    ResidentBallisticContact::~ResidentBallisticContact()
+    {
+        ballistic_contact = previous;
+    }
+
+    const ResidentBallisticContact* ResidentBallisticContact::current() { return ballistic_contact; }
+
+    U::UClass* ResidentBallisticContact::matching_projectile(U::UObject* hit_target, U::UObject* instigator) const
+    {
+        return target == hit_target && pawn == instigator ? projectile : nullptr;
+    }
+
+    std::string observe_resident_host(const session_observation::HostRoster& roster,
+        U::UObject* canonical, std::string_view campaign)
+    {
+        if (!available() || !watch_enabled() || !roster.world || !roster.pawn || !canonical || campaign.empty()) return {};
+        if (scope.profile && scope.world.Get() != roster.world) scope = {};
+        const auto package = RC::to_generic_string(roster.map);
+        const auto profile = std::ranges::find_if(profiles, [&](const auto* candidate) {
+            return package == candidate->world_package;
+        });
+        if (profile == profiles.end()) return {};
+        const auto net = network(roster.world, **profile);
+        if (!net.world || net.client || net.driver != roster.driver ||
+            object(roster.pawn, STR("Controller")) != roster.controller) return {};
+
+        std::array<Guest, 4> admitted{};
+        std::size_t count{};
+        for (const auto& guest : native_host_guest_save::live_guests(roster, canonical, campaign))
+        {
+            if (count == admitted.size()) break;
+            admitted[count++] = {address(guest.pawn), address(guest.save)};
+        }
+        const auto refusal = watch_scope(roster.world, **profile, address(roster.pawn), address(canonical),
+            std::span{admitted}.first(count));
+        if (!refusal.empty()) return {};
+
+        const bool is_spratt = *profile == &spratt;
+        std::string row = std::format("{}\t{}\tQuest_AssassinTargetSpawn_BP_C {}\t{}\t{}\t{}",
+            is_spratt ? "native-spratt-objective" : "native-lenny-objective", roster.map,
+            RC::to_utf8_string((*profile)->spawner), scope.actor, scope.status, scope.replicated ? 1 : 0);
+        const auto number = [&](int value) {
+            row.push_back('\t');
+            row.append(scope.observed && value != absent ? std::to_string(value) : "-");
+        };
+        number(scope.before.step);
+        number(scope.after.step);
+        if (!is_spratt)
+        {
+            number(scope.before.flag);
+            number(scope.after.flag);
+        }
+        number(scope.before.xp);
+        number(scope.after.xp);
+        if (is_spratt)
+        {
+            number(scope.before.cash);
+            number(scope.after.cash);
+        }
+        const auto field = [&](std::string_view value) {
+            row.push_back('\t');
+            row.append(value.empty() ? "-" : value);
+        };
+        field(scope.shooter.role);
+        field(scope.shooter.name);
+        field(scope.shooter.shot);
+        auto* target = scope.target.Get();
+        const double health = live(target) ? scope.health->GetPropertyValueInContainer(target)
+            : std::numeric_limits<double>::quiet_NaN();
+        if (std::isfinite(health)) std::format_to(std::back_inserter(row), "\t{:.3f}", health);
+        else field("-");
+        if (is_spratt) number(scope.target_killed_calls);
+        row.push_back('\n');
+        return row;
+    }
+
     void install_hooks()
     {
         if (!env("SILVERFISH_COOP_NATIVE_ZONE") || installed.load(std::memory_order_acquire)) return;

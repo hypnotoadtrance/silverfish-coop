@@ -21,10 +21,36 @@ def look_row(player, revision):
         "1.00000,0.00000,0.25000,1.00000", "-", "-",
         "/CritterPack/Looks/SK_Head.SK_Head", "-", "-", "/CritterPack/Looks/SM_Tail.SM_Tail", "-", "-",
         "/CritterPack/Gear/BP_Coat.BP_Coat_C", "-", "/CritterPack/Gear/BP_Utility.BP_Utility_C",
+        "0", "0,0,0",
     ))
 
 
 class ResidentAvatarRowsTests(unittest.TestCase):
+    def test_only_the_stock_held_lighter_accepts_a_flame_mode(self):
+        row = look_row(23, 9).split("|")
+        row[17] = "3"
+        self.assertIsNone(avatar.decode_row("|".join(row)))
+        row[16] = "/Game/Classes/Equipment/Eqp_Lighter.Eqp_Lighter_C"
+        row[4] = "1"
+        for mode in ("0", "1", "2", "3"):
+            row[17] = mode
+            self.assertEqual(avatar.decode_row("|".join(row)), (23, 9))
+        row[17] = "4"
+        self.assertIsNone(avatar.decode_row("|".join(row)))
+
+    def test_lights_follow_the_held_gear_and_the_typed_offhand_profile(self):
+        row = look_row(23, 9).split("|")
+        for modes in ("3,0,0", "10,5,0", "0,6,0", "10,6,0"):
+            row[18] = modes
+            self.assertEqual(avatar.decode_row("|".join(row)), (23, 9))
+        for modes in ("11,0,0", "0,10,0", "0,1,0", "-1,0,0", "00,0,0", "0,0", "0,0,1"):
+            row[18] = modes
+            self.assertIsNone(avatar.decode_row("|".join(row)))
+        row[4], row[16], row[18] = "0", "-", "0,6,0"
+        self.assertIsNone(avatar.decode_row("|".join(row)))
+        row[15], row[18] = "/CritterPack/Gear/BP_Visor.BP_Visor_C", "0,0,2"
+        self.assertEqual(avatar.decode_row("|".join(row)), (23, 9))
+
     def test_stock_status_preserves_mounted_mod_assets_and_filters_malformed_looks(self):
         bridge = runtime.Bridge(Path("unused"), None)
         row = look_row(23, 9)

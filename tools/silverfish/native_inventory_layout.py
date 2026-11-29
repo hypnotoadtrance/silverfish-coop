@@ -10,7 +10,7 @@ from typing import ClassVar
 import uuid
 
 from . import native_guest_inventory, native_inventory, party
-from .content_paths import named_actor
+from .content_paths import item_class_name, named_actor
 from .local_bridge import INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 
 
@@ -19,6 +19,10 @@ INPUT = ACTION.encode("ascii") + b"\t"
 REPLY = ACTION + "-reply"
 RESULT = "native_resident_inventory_layout"
 MAX_DELTA_BYTES = 699
+MAX_STASH_BYTES = 16_000
+_STASH_INDEX = re.compile(r"(?:0|[1-9][0-9]{0,3})")
+_PACK_QUANTITY = re.compile(r"(?:0|[1-9][0-9]{0,9})")
+_STASH_TEXT = re.compile(r"(?:[0-9A-F]{2}){1,7000}")
 _RESIDENT_GUEST = "native_resident_guest_status"
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
@@ -33,6 +37,7 @@ _RETRYABLE = {
     "native_passive_tick_host_unavailable", "native_passive_tick_owner", "native_passive_tick_reply_unavailable",
     "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
     "stock_photo_owner_unavailable", "stock_photo_reply_unavailable",
+    "native_sealed_package_owner_unavailable", "native_sealed_package_reply_unavailable",
 }
 
 
@@ -62,6 +67,70 @@ def valid_delta(value: str) -> bool:
             after_seen.add(after)
         previous = slot
     return True
+
+
+def valid_stash_delta(value: str) -> bool:
+    if not 0 < len(value) <= MAX_STASH_BYTES or not value.isascii():
+        return False
+    fields = value.split("|")
+    if (len(fields) != 4 or fields[0] != "stash" or fields[1] in {"-", "0" * 32}
+            or not _GUID.fullmatch(fields[1]) or fields[2] not in {"0", "1"}):
+        return False
+    seen, destinations = set(), set()
+    changes_stash = False
+    for record in fields[3].split(";"):
+        row = record.split(",")
+        if len(row) != 6:
+            return False
+        guid, source, dest, index, item, payload = row
+        if (guid in seen or guid in {"-", "0" * 32} or not _GUID.fullmatch(guid)
+                or source not in {"-1", "0", "1"} or dest not in {"-1", "0", "1"}):
+            return False
+        if dest == "-1":
+            if source == "-1" or (index, item, payload) != ("-1", "-", "-"):
+                return False
+        elif (not _STASH_INDEX.fullmatch(index) or int(index) >= 4096 or (dest, index) in destinations
+              or ((item, payload) == ("-", "-") and source == "-1")
+              or ((item, payload) != ("-", "-")
+                  and (not item_class_name(item, 512) or not _STASH_TEXT.fullmatch(payload)))):
+            return False
+        if dest != "-1":
+            destinations.add((dest, index))
+        seen.add(guid)
+        changes_stash |= "1" in (source, dest)
+    return changes_stash
+
+
+def valid_pack_delta(value: str) -> bool:
+    if not value.startswith("pack|") or len(value) > MAX_STASH_BYTES or not value.isascii():
+        return False
+    seen, positions = set(), set()
+    for record in value[5:].split(";"):
+        row = record.split(",")
+        if len(row) != 5:
+            return False
+        guid, before, index, item, payload = row
+        if (guid in seen or guid in {"-", "0" * 32} or not _GUID.fullmatch(guid)
+                or not _PACK_QUANTITY.fullmatch(before) or int(before) > 2147483647):
+            return False
+        if index == "-1":
+            if before == "0" or (item, payload) != ("-", "-"):
+                return False
+        elif (not _STASH_INDEX.fullmatch(index) or int(index) >= 4096 or index in positions
+              or not item_class_name(item, 512) or not _STASH_TEXT.fullmatch(payload)):
+            return False
+        else:
+            positions.add(index)
+        seen.add(guid)
+    return len(seen) >= 2 and bool(positions)
+
+
+def valid_body(value: str) -> bool:
+    if value.startswith("stash|"):
+        return valid_stash_delta(value)
+    if value.startswith("pack|"):
+        return valid_pack_delta(value)
+    return valid_delta(value)
 
 
 @dataclass(frozen=True)
@@ -123,7 +192,7 @@ def scoped_input(record: bytes, prefix: bytes, *, record_limit=INPUT_LIMIT) -> t
 
 
 def parse_input(record: bytes) -> LayoutInput | None:
-    if (parts := scoped_input(record, INPUT)) and valid_delta(parts[2]):
+    if (parts := scoped_input(record, INPUT, record_limit=MAX_STASH_BYTES + 1024)) and valid_body(parts[2]):
         return LayoutInput(*parts)
     return None
 
@@ -137,8 +206,8 @@ def scoped_target(target: str | None, max_body: int) -> tuple[str, str, int, str
 
 
 def parse_target(target: str | None) -> tuple[str, str, int, str]:
-    parts = scoped_target(target, MAX_DELTA_BYTES)
-    if parts is None or not valid_delta(parts[3]):
+    parts = scoped_target(target, MAX_STASH_BYTES)
+    if parts is None or not valid_body(parts[3]):
         raise party.RuleError("native_inventory_layout_invalid_request")
     return parts
 
@@ -309,6 +378,11 @@ class GuestPersonalActions:
             client.control.event(f"{record.event}_receipt_invalid", sequence=record.sequence,
                                  operation_id=operation)
             return True
+        if record.action == "native-resident-sealed-package":
+            try:
+                await record.project(client, proof)
+            except (OSError, RuntimeError, ValueError):
+                return True
         if record.affects_health:
             self.health_after = max(self.health_after, proof["health_after"])
         client.control.event(f"{record.event}_relayed", sequence=record.sequence, operation_id=operation,

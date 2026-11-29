@@ -65,6 +65,84 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(layout.parse_input(malformed))
         self.assertIsNone(layout.parse_input(b"\x80"))
 
+    async def test_backpack_split_and_merge_keep_exact_typed_changes_and_reject_stale_sequence(self):
+        source = "(Ammo=6)".encode().hex().upper()
+        split_row = "(Ammo=3)".encode().hex().upper()
+        merged = "(Ammo=9)".encode().hex().upper()
+        split = f"pack|{FIRST},9,0,{AMMO_CLASS},{source};{SECOND},0,1,{AMMO_CLASS},{split_row}"
+        merge = f"pack|{SECOND},3,-1,-,-;{FIRST},6,0,{AMMO_CLASS},{merged}"
+        for body in (split, merge):
+            event = layout.parse_input(record(9, body))
+            self.assertEqual(event, layout.LayoutInput(SCOPE, 9, body))
+            self.assertEqual(layout.parse_target(event.target), (SESSION, VISIT, 9, body))
+
+        invalid = (
+            split.replace(f"{SECOND},0,1", f"{FIRST},0,1"),
+            split.replace(f"{SECOND},0,1", f"{SECOND},0,0"),
+            split.replace(f"{SECOND},0,1", f"{SECOND},0,4096"),
+            split.replace(f"{FIRST},9,0", f"{FIRST},2147483648,0"),
+            split.replace(AMMO_CLASS, "/Game/Classes/Items/A.B_C"),
+            split + "A",
+            f"pack|{FIRST},0,-1,-,-;{SECOND},3,0,{AMMO_CLASS},{merged}",
+            f"pack|{FIRST},6,-1,-,-;{SECOND},3,-1,-,-",
+        )
+        for body in invalid:
+            with self.subTest(body=body):
+                self.assertIsNone(layout.parse_input(record(9, body)))
+
+        host = SimpleNamespace(resident_native_host=True, native_checkpoint_unsafe=False, stopping=False,
+                               last_seen=time.monotonic(), party={"wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "lease"})
+        bridge = SimpleNamespace(local_bridge=object())
+        settled = layout.HostLayouts()
+        add, remove = layout.LayoutInput(SCOPE, 9, split), layout.LayoutInput(SCOPE, 10, merge)
+        with (patch.object(layout.native_guest_inventory.HostSnapshots, "visit",
+                           return_value=SimpleNamespace(pawn=PAWN, area=AREA)),
+              patch.object(layout.native_inventory, "retain_guest_save", AsyncMock(return_value=True)),
+              patch.object(layout, "combat_command", AsyncMock(return_value={
+                  "status": "applied", "map": AREA, "pawn": PAWN, "character": OWNER})) as apply):
+            for edit in (add, remove, remove):
+                result = await settled.apply(host, bridge, "guest", OWNER, edit.operation(NAMESPACE), edit.target)
+                self.assertEqual(result, receipt(edit))
+            with self.assertRaisesRegex(ValueError, "sequence_conflict"):
+                await settled.apply(host, bridge, "guest", OWNER, add.operation(NAMESPACE), add.target)
+            self.assertEqual(apply.await_count, 2)
+        self.assertFalse(host.native_checkpoint_unsafe)
+        self.assertFalse(host.stopping)
+
+    async def test_private_stash_retains_typed_rows_and_replays_the_same_operation(self):
+        delta = f"stash|{THIRD}|0|{FIRST},0,1,1,-,-;{SECOND},-1,0,0,{FOOD_CLASS}," + "2829" * 450
+        request = layout.parse_input(record(11, delta))
+        self.assertEqual(request, layout.LayoutInput(SCOPE, 11, delta))
+        self.assertEqual(layout.parse_target(request.target), (SESSION, VISIT, 11, delta))
+        for invalid in (
+            delta.replace(f"{THIRD}|0|", f"{'0' * 32}|0|"),
+            delta.replace(f"{SECOND},-1,0,0", f"{FIRST},-1,0,0"),
+            delta.replace(f"{FIRST},0,1,1", f"{FIRST},0,0,1"),
+            delta.replace(f"{FIRST},0,1,1", f"{FIRST},0,1,4096"),
+            delta.replace(f"{FIRST},0,1,1", f"{FIRST},0,-1,1"),
+            delta.replace(FOOD_CLASS, "/Game/Classes/Items/Wrong.NotTheClass_C"),
+            delta + "A",
+        ):
+            self.assertIsNone(layout.parse_input(record(11, invalid)))
+        host = SimpleNamespace(resident_native_host=True, native_checkpoint_unsafe=False, stopping=False,
+                               last_seen=time.monotonic(), party={"wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "lease"})
+        bridge = SimpleNamespace(local_bridge=object())
+        operation = request.operation(NAMESPACE)
+        settled = layout.HostLayouts()
+        with (patch.object(layout.native_guest_inventory.HostSnapshots, "visit",
+                           return_value=SimpleNamespace(pawn=PAWN, area=AREA)),
+              patch.object(layout.native_inventory, "retain_guest_save", AsyncMock(return_value=True)),
+              patch.object(layout, "combat_command", AsyncMock(return_value={
+                  "status": "applied", "map": AREA, "pawn": PAWN, "character": OWNER})) as apply):
+            result = await settled.apply(host, bridge, "guest", OWNER, operation, request.target)
+            self.assertEqual(result, receipt(request))
+            self.assertEqual(await settled.apply(host, bridge, "guest", OWNER, operation, request.target), result)
+            apply.assert_awaited_once_with(bridge, (layout.ACTION, PAWN, OWNER, delta), operation, timeout=3)
+        self.assertFalse(host.native_checkpoint_unsafe)
+        self.assertFalse(host.stopping)
+
     def test_memory_input_router_keeps_personal_actions_ordered_and_separate_from_crates(self):
         bridge = runtime.Bridge(Path("."), None)
         crate = b"loot-crate-open\texact crate"

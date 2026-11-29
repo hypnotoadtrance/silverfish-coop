@@ -12,6 +12,8 @@
 #include "stock_enemy_drops.hpp"
 #include "stock_quest_journal.hpp"
 #include "stock_wallet.hpp"
+#include "title_surface.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <Helpers/String.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -114,7 +117,8 @@ namespace
     {
         return live_flag("SILVERFISH_COOP_NATIVE_ZONE") && live_flag("SILVERFISH_COOP_NATIVE_GUEST_SAVE") &&
             (live_flag("SILVERFISH_COOP_NATIVE_HOST_DIG") ||
-             live_flag("SILVERFISH_COOP_NATIVE_HOST_STATUS") || live_flag("SILVERFISH_COOP_NATIVE_GUEST_STATUS"));
+             live_flag("SILVERFISH_COOP_NATIVE_HOST_STATUS") || live_flag("SILVERFISH_COOP_NATIVE_GUEST_STATUS") ||
+             live_flag("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE"));
     }
 
     bool live_fixture_enabled()
@@ -1090,10 +1094,13 @@ namespace
         actor->ProcessEvent(set, &args);
     }
 
+    void observe_handoff_press(U::UObject* receiver, U::UFunction* function);
+
     void observe_live_event(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* args)
     {
         if (!ordinary || !U::IsInGameThreadRaw() || !function || !receiver ||
             call.OriginalFunctionCallPrevented()) return;
+        observe_handoff_press(receiver, function);
         sync_hole_begin_play(call, receiver, function);
         if (!args || watch.pressed || call.OriginalFunctionCallPrevented()) return;
         begin_resident_guest_dig(receiver, function, args);
@@ -1186,7 +1193,7 @@ namespace
     }
 
     std::string_view transfer_package_row(const Context& host, U::UObject* guest, U::UObject* detached,
-                                          std::string_view identity, bool require_quest);
+        std::string_view identity, bool require_quest, loot_escrow::StockRow* delivery = nullptr);
 
     void settle_live_pickup(const Context& ctx)
     {
@@ -1383,7 +1390,7 @@ namespace
     }
 
     std::string_view transfer_package_row(const Context& host, U::UObject* guest, U::UObject* detached,
-                                          std::string_view identity, bool require_quest)
+                                          std::string_view identity, bool require_quest, loot_escrow::StockRow* delivery)
     {
         HandoffInventory inventory;
         std::string owned;
@@ -1407,6 +1414,9 @@ namespace
         if (!defaults || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) || !boolean(defaults, STR("Stacks"), false) ||
             !important || inventory.never_drop->GetPropertyValueInContainer(original) != important->GetPropertyValueInContainer(defaults))
             return "stock_missing_contact_handoff_stock_row_unqualified";
+        auto typed = delivery ? loot_escrow::export_stock_inventory_row(host.save, inventory.row, original) : std::nullopt;
+        if (delivery && (!typed || typed->guid != identity))
+            return "stock_missing_contact_handoff_payload_unqualified";
         const auto has_no_package = [&](U::UObject* owner) {
             bool conflict = false;
             return inventory.visit(owner, [&](const void* row) {
@@ -1488,13 +1498,18 @@ namespace
             protected_unchanged() && same_owners_and_quest() &&
             loot_escrow::sealed_package_guid(host.save, sent) && sent.empty() &&
             loot_escrow::sealed_package_guid(detached, received) && received == identity)
+        {
+            if (delivery) *delivery = std::move(*typed);
             return "transferred";
+        }
 
         inventory.backpack->CopyCompleteValue(to, to_before.value.get());
         inventory.backpack->CopyCompleteValue(from, from_before.value.get());
         return from_before.matches(from) && to_before.matches(to) && protected_unchanged() && same_owners_and_quest() ?
             "stock_missing_contact_handoff_rolled_back" : "mutation_unverified_missing_contact_handoff_rollback";
     }
+
+    #include "host_dig_handoff.inc"
 
     int handoff_package(const Lua& lua)
     {
@@ -1853,6 +1868,69 @@ namespace
 
 namespace silverfish::native_host_dig
 {
+    std::string observe_handoff(const native_host_resume::OrdinaryObservation* host)
+    {
+        if (!U::IsInGameThreadRaw()) return {};
+        if (!host || !host->connection || host->connection->pawns.empty())
+        {
+            clear_handoff();
+            return {};
+        }
+        if (handoff_receipt.world.Get() != host->connection->world || handoff_receipt.scope != host->scope)
+            handoff_receipt = {};
+        if (!top_handoff_menu(host->connection->controller))
+        {
+            clear_handoff_ui();
+            return {};
+        }
+        const auto context = handoff_host(host);
+        if (!context.world)
+        {
+            clear_handoff_ui();
+            return {};
+        }
+        const auto& snapshot = *host->connection;
+        auto* menu = handoff_menu(context, snapshot.controller);
+        if (!menu)
+        {
+            clear_handoff_ui();
+            return {};
+        }
+        if (handoff_ui.menu.Get() != menu || handoff_ui.world.Get() != context.world ||
+            handoff_ui.pawn.Get() != context.pawn || handoff_ui.scope != host->scope)
+        {
+            clear_handoff_ui();
+            handoff_ui.menu = menu;
+            handoff_ui.world = context.world;
+            handoff_ui.pawn = context.pawn;
+            handoff_ui.controller = snapshot.controller;
+            handoff_ui.scope = host->scope;
+            handoff_ui.visit = ++handoff_visit;
+        }
+        advance_handoff_ui();
+        const auto current = handoff_ui.phase;
+        const bool settled = current == HandoffPhase::transferred || current == HandoffPhase::refused;
+        const auto now = Clock::now();
+        if (!settled && snapshot.clients > 0 && now >= handoff_ui.next_inventory)
+        {
+            handoff_ui.owned = available_handoff_guid(context);
+            handoff_ui.next_inventory = now + std::chrono::milliseconds{250};
+        }
+        auto result = std::format("native-resident-package-journal\t{}\t{}\t{}\t{}\t{}\t{}\n", snapshot.map,
+            snapshot.pawns.front().name, handoff_ui.visit, handoff_phases[static_cast<unsigned>(current)],
+            settled || handoff_ui.offer.empty() ? "-" : handoff_ui.offer,
+            settled || !snapshot.clients || handoff_ui.owned.empty() ? "-" : handoff_ui.owned);
+        if (current == HandoffPhase::submitting)
+            result.append(std::format("native-resident-package-intent\t{}\t{}\t{}\t{}\t{}\n", snapshot.map,
+                snapshot.pawns.front().name, handoff_ui.visit, handoff_ui.offer, handoff_ui.choices[handoff_ui.selected].character));
+        return result;
+    }
+
+    HandoffResult command_handoff(const native_host_resume::OrdinaryObservation& host, std::span<const std::string_view> fields)
+    {
+        return resident_handoff_command(host, fields);
+    }
+
     std::optional<ResidentDig> observe_resident_dig(const session_observation::Snapshot& snapshot, U::UObject* save)
     {
         if (!ready() || !ordinary) return {};
@@ -2011,6 +2089,7 @@ namespace silverfish::native_host_dig
     void clear_scope()
     {
         if (!U::IsInGameThreadRaw()) return;
+        clear_handoff();
         watch = {};
         resident_dig = {};
         live_dig = {};

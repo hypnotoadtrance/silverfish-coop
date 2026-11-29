@@ -38,7 +38,7 @@ class NativeStashTests(unittest.IsolatedAsyncioTestCase):
         for invalid in (None, "text", b"truncated", b"\r\n", b"x" * native_stash.MEMORY_VIEW_MAX_BYTES + b"\n"):
             with self.assertRaisesRegex(ValueError, "Invalid resident stash view payload"):
                 await bridge.command(native_stash.RENDER_MEMORY, "42", OBSERVATORY, SITE, "1", catalog_body=invalid)
-        with self.assertRaisesRegex(ValueError, "requires a stash or merchant view command"):
+        with self.assertRaisesRegex(ValueError, "This command does not accept a catalog body"):
             await bridge.command("ordinary-command", catalog_body=body)
         bridge.local_bridge.command.assert_not_awaited()
 

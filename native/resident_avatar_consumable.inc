@@ -1,0 +1,245 @@
+    constexpr auto consumable_base = STR("/Game/Classes/Items/Consumable_Master_BP.Consumable_Master_BP_C");
+    constexpr auto consumable_begin = STR("/Game/Classes/Items/Consumable_Master_BP.Consumable_Master_BP_C:Use_Item_Primary");
+    constexpr std::string_view honey_egg = "/Game/Classes/Items/Item_HoneyEgg.Item_HoneyEgg_C";
+
+    bool use_coordinates(const Vector& values, double limit)
+    {
+        return std::ranges::all_of(values, [limit](double value) {
+            return std::isfinite(value) && std::abs(value) <= limit;
+        });
+    }
+
+    U::UObject* consumable_defaults(U::UClass* type)
+    {
+        auto* base = reflect::find<U::UClass>(consumable_base);
+        auto* generated = reflect::find<U::UClass>(STR("/Script/Engine.BlueprintGeneratedClass"));
+        if (!type || !base || !generated || type == base || !type->IsChildOf(base) ||
+            type->GetClassPrivate() != generated) return nullptr;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        return reflect::valid(defaults) && defaults->GetClassPrivate() == type &&
+            defaults->HasAnyFlags(U::RF_ClassDefaultObject) ? defaults : nullptr;
+    }
+
+    U::UObject* consumable_mesh(U::UClass* type, U::UObject* defaults)
+    {
+        auto* base = reflect::find<U::UClass>(consumable_base);
+        if (!base) return nullptr;
+        for (unsigned depth = 0; type && depth < 32; ++depth, type = type->GetSuperClass())
+        {
+            const auto path = type->GetPathName() + STR(":DisplayMesh_GEN_VARIABLE");
+            auto* component = reflect::find(path.c_str());
+            if (is_a(component, static_component) && component->GetOuterPrivate() == type) return component;
+            if (!depth)
+                if (auto* component = object(defaults, STR("DisplayMesh")); is_a(component, static_component))
+                    return component;
+            if (type == base) break;
+        }
+        return nullptr;
+    }
+
+    std::optional<Vector> stock_use_rotation(const U::FQuat::As500Plus& rotation)
+    {
+        constexpr auto path = STR("/Script/Engine.KismetMathLibrary:Quat_Rotator");
+        constexpr auto quat = STR("/Script/CoreUObject.Quat");
+        auto* library = reflect::find(STR("/Script/Engine.Default__KismetMathLibrary"));
+        auto* function = reflect::find<U::UFunction>(path);
+        reflect::Call call{library, path, 2, function ? static_cast<std::size_t>(function->GetParmsSize()) : 0, true};
+        const auto* result = call.param<U::FStructProperty>(STR("ReturnValue"), sizeof(rotation), sizeof(Vector), true);
+        if (!result || result->GetStruct().Get() != reflect::find<U::UScriptStruct>(rotator_struct) ||
+            !call.structure(STR("Q"), 0, sizeof(rotation), quat)) return {};
+        call.copy_at(0, rotation);
+        call.invoke(library);
+        return *result->ContainerPtrToValuePtr<Vector>(call.data.data());
+    }
+
+    std::optional<Pose> stock_use_pose(U::UObject* defaults)
+    {
+        auto* transform = property<U::FStructProperty>(defaults, STR("Anim_Trans"));
+        if (!transform || transform->GetSize() != sizeof(Transform) ||
+            transform->GetStruct().Get() != reflect::find<U::UScriptStruct>(transform_struct)) return {};
+        const auto* data = transform->ContainerPtrToValuePtr<Transform>(defaults);
+        const auto& t = data->Translation;
+        const auto& s = data->Scale3D;
+        const auto orientation = stock_use_rotation(data->Rotation);
+        const Vector position{t.X, t.Y, t.Z}, scale{s.X, s.Y, s.Z};
+        if (!orientation || !use_coordinates(position, 500.) || !use_coordinates(*orientation, 360.) ||
+            !use_coordinates(scale, 50.) || std::ranges::any_of(scale, [](double v) { return std::abs(v) < .0001; }))
+            return {};
+        return Pose{position, *orientation, scale};
+    }
+
+    bool scale_honey_egg(U::UObject* component, U::UObject* display_mesh, Pose& pose)
+    {
+        struct Bounds { Vector origin, extent; double radius; };
+        Call mesh_bounds{display_mesh, STR("/Script/Engine.StaticMesh:GetBounds"), 1};
+        Call scale{component, STR("/Script/Engine.SceneComponent:K2_GetComponentScale"), 1};
+        const auto bounds = mesh_bounds.structure_result<Bounds>(STR("/Script/CoreUObject.BoxSphereBounds"));
+        const auto world_scale = scale.structure_result<Vector>(vector_struct);
+        if (!bounds || !world_scale || !use_coordinates(bounds->extent, 1e5) || !use_coordinates(*world_scale, 1e3))
+            return false;
+        double largest = 0;
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            largest = std::max(largest, 2 * std::abs(bounds->extent[axis] * (*world_scale)[axis]));
+        if (largest < .01) return false;
+        for (auto& axis : pose.scale) axis *= 10. / largest;
+        return use_coordinates(pose.scale, 50.);
+    }
+
+    bool sound_of_consumable(U::UObject* listener, U::UObject* defaults, const Vector& origin)
+    {
+        auto* sound = object(defaults, STR("UseSound"));
+        auto* statics = reflect::find(STR("/Script/Engine.Default__GameplayStatics"));
+        reflect::Call play{statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
+        if (!is_a(sound, STR("/Script/Engine.SoundBase")) ||
+            !play.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !play.object(STR("Sound"), 8, STR("/Script/Engine.SoundBase")) ||
+            !play.structure(STR("Location"), 0x10, sizeof(Vector), vector_struct) ||
+            !play.structure(STR("Rotation"), 0x28, sizeof(Vector), rotator_struct) ||
+            !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
+            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float))) return false;
+        play.copy_at(0, listener);
+        play.copy_at(8, sound);
+        play.copy_at(0x10, origin);
+        play.copy_at(0x40, 1.f);
+        play.copy_at(0x44, 1.f);
+        play.invoke(statics);
+        return true;
+    }
+
+    struct UseProp
+    {
+        U::FWeakObjectPtr world, pawn, body, prop;
+        std::string visit;
+        std::int32_t player_id{-1};
+        Pose authored;
+        double duration{};
+        Clock::time_point start;
+        std::vector<U::FWeakObjectPtr> hidden;
+        U::FWeakObjectPtr hidden_mount;
+    };
+
+    thread_local std::array<UseProp, 4> consumables;
+    thread_local std::array<U::FWeakObjectPtr, 16> observed_consumables;
+    thread_local std::size_t next_consumable{};
+
+    void stop_use(UseProp& use)
+    {
+        auto* pawn = U::Cast<U::AActor>(use.pawn.Get());
+        if (reflect::live(pawn))
+        {
+            if (auto* prop = use.prop.Get()) destroy(prop, pawn);
+            for (auto& weak : use.hidden)
+                if (auto* piece = weak.Get(); reflect::owner(piece) == pawn)
+                    reflect::set_visible(piece, true);
+        }
+        use = {};
+    }
+
+    void hide_equipment(UseProp& use)
+    {
+        const auto held = views.find(use.player_id);
+        if (held == views.end() || held->second.world.Get() != use.world.Get() ||
+            held->second.visit != use.visit || held->second.pawn.Get() != use.pawn.Get() ||
+            held->second.body.Get() != use.body.Get() || held->second.components.empty()) return;
+        auto* mount = held->second.components.front().Get();
+        if (!mount || use.hidden_mount.Get() == mount) return;
+        use.hidden_mount = mount;
+        std::erase_if(use.hidden, [](const auto& piece) { return !piece.Get(); });
+        for (const auto& weak : held->second.components)
+        {
+            auto* piece = weak.Get();
+            if (reflect::owner(piece) == use.pawn.Get() && reflect::flag(piece, STR("bVisible")) == true &&
+                reflect::set_visible(piece, false) &&
+                std::ranges::none_of(use.hidden, [piece](const auto& known) { return known.Get() == piece; }))
+                use.hidden.push_back(weak);
+        }
+    }
+
+    bool position_use(UseProp& use, double elapsed)
+    {
+        // These are the three eased DisplayMesh moves in Consumable_Master_BP.
+        const auto ease = [](double fraction) {
+            fraction = std::clamp(fraction, 0., 1.);
+            return fraction <= .5 ? 2 * fraction * fraction : 1 - 2 * (1 - fraction) * (1 - fraction);
+        };
+        auto pose = use.authored;
+        if (elapsed < .3)
+        {
+            const auto lift = ease(elapsed / .3);
+            for (auto& axis : pose.location) axis *= lift;
+            for (auto& angle : pose.rotation) angle *= lift;
+        }
+        else if (elapsed < .3 + use.duration)
+            pose.location[2] += 10 * ease((elapsed - .3) / use.duration);
+        else
+        {
+            const auto lower = ease((elapsed - .3 - use.duration) / .5);
+            pose.location = {std::lerp(pose.location[0], 0., lower), std::lerp(pose.location[1], 0., lower),
+                std::lerp(pose.location[2] + 10, -100., lower)};
+        }
+        auto* prop = use.prop.Get();
+        Call placement{prop, STR("/Script/Engine.SceneComponent:K2_SetRelativeLocationAndRotation"), 5};
+        return placement.structure(STR("NewLocation"), vector_struct, pose.location) &&
+            placement.structure(STR("NewRotation"), rotator_struct, pose.rotation) &&
+            placement.boolean(STR("bSweep"), false) && placement.boolean(STR("bTeleport"), true) && placement.run();
+    }
+
+    bool start_use_prop(U::UWorld* world, std::string_view visit, std::int32_t id,
+        U::UClass* type, U::UObject* defaults, std::string_view item)
+    {
+        const auto rig = silverfish::resident_avatar_view::components(world, id);
+        if (!rig || reflect::owner(rig->body) != rig->pawn || reflect::flag(rig->pawn, STR("Dead")) != false)
+            return false;
+        auto* time = property<U::FNumericProperty>(defaults, STR("UseTime"));
+        const auto duration = time && time->IsFloatingPoint()
+            ? time->GetFloatingPointPropertyValue(time->ContainerPtrToValuePtr<void>(defaults)) : 0.;
+        auto pose = stock_use_pose(defaults);
+        auto* authored = consumable_mesh(type, defaults);
+        auto* display_mesh = object(authored, STR("StaticMesh"));
+        const auto hand = literal(STR("Weapon_Socket01"));
+        if (!pose || !is_a(display_mesh, STR("/Script/Engine.StaticMesh")) ||
+            !std::isfinite(duration) || duration <= 0 || duration > 30 || hand.IsNone()) return false;
+        auto slot = std::ranges::find(consumables, id, &UseProp::player_id);
+        if (slot == consumables.end())
+            slot = std::ranges::find(consumables, -1, &UseProp::player_id);
+        if (slot == consumables.end()) return false;
+        stop_use(*slot);
+        auto* prop = add_component(rig->pawn, rig->body, hand, static_component, true);
+        if (!prop) return false;
+        *slot = {world, rig->pawn, rig->body, prop, std::string{visit}, id, *pose, duration, Clock::now()};
+        const auto refuse = [&] {
+            stop_use(*slot);
+            return false;
+        };
+        if (!mesh_asset(prop, authored, false) || !move(prop, Pose{{}, {}, pose->scale})) return refuse();
+        if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot->authored)) return refuse();
+        if (!move(prop, Pose{{}, {}, slot->authored.scale}) || !reflect::set_visible(prop, true)) return refuse();
+        hide_equipment(*slot);
+        return true;
+    }
+
+    void retain_consumables(U::UWorld* world, std::string_view visit, std::span<const appearance::Descriptor> peers)
+    {
+        const auto now = Clock::now();
+        for (auto& use : consumables)
+        {
+            if (use.player_id < 0) continue;
+            const auto rig = silverfish::resident_avatar_view::components(world, use.player_id);
+            const bool present = std::ranges::any_of(peers, [&](const auto& peer) {
+                return peer.player_id == use.player_id && peer.visit == visit;
+            });
+            const auto elapsed = std::chrono::duration<double>(now - use.start).count();
+            if (!present || !rig || rig->pawn != use.pawn.Get() || rig->body != use.body.Get() || use.visit != visit ||
+                use.world.Get() != world || !use.prop.Get() || reflect::flag(rig->pawn, STR("Dead")) != false ||
+                elapsed >= use.duration + .8 || !position_use(use, elapsed))
+                stop_use(use);
+            else hide_equipment(use);
+        }
+    }
+
+    void clear_consumables()
+    {
+        for (auto& use : consumables) stop_use(use);
+        observed_consumables = {};
+        next_consumable = 0;
+    }

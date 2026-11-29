@@ -25,6 +25,22 @@ namespace silverfish::native_stock_quest_journal
     bool inactive_or_at_step(RC::Unreal::UObject* canonical, std::string_view quest, int step);
     std::optional<int> active_step(RC::Unreal::UObject* canonical, std::string_view quest);
     std::optional<int> save_flag(RC::Unreal::UObject* canonical, std::string_view key);
+    struct MissingContactState
+    {
+        std::optional<int> step;
+        int penalty{}, wallet{}, reputation{}, experience{};
+    };
+    std::optional<MissingContactState> missing_contact_state(RC::Unreal::UObject* canonical);
+    inline constexpr std::string_view scientist_map{"/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01"};
+    struct ScientistProgress
+    {
+        unsigned topics{};
+        int readings{}, drill{};
+        bool operator==(const ScientistProgress&) const = default;
+    };
+    std::optional<ScientistProgress> scientist_progress(RC::Unreal::UObject* save);
+    std::optional<ScientistProgress> merge_scientist_progress(RC::Unreal::UWorld* world,
+        RC::Unreal::UObject* save, ScientistProgress incoming, bool host);
 
     // Each row is id|current step|final step, taken from the current host visit.
     Projection project(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map,

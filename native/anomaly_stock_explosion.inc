@@ -2,8 +2,6 @@
     constexpr auto explosion_class = STR("/Game/Classes/Actors/ExplosionActor_BP.ExplosionActor_BP_C");
     constexpr auto grenade_projectile_class =
         STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/GrenadeProjectile_Master_BP.GrenadeProjectile_Master_BP_C");
-    constexpr auto pipe_bomb_class =
-        STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/PipeBomb_Projectile_BP.PipeBomb_Projectile_BP_C");
     constexpr auto flash_bang_class =
         STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/FlashBang_Projectile_BP.FlashBang_Projectile_BP_C");
     constexpr auto game_effects_class = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C");
@@ -60,7 +58,8 @@
     {
         std::array<double, 3> point{};
         reflected::Call location{component, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, sizeof(point)};
-        if (!location.structure(STR("ReturnValue"), 0, sizeof(point), drum_vector_type)) return {};
+        const auto* result = location.param<U::FStructProperty>(STR("ReturnValue"), 0, sizeof(point), true);
+        if (!result || result->GetStruct().Get() != reflected::find<U::UScriptStruct>(drum_vector_type)) return {};
         location.invoke(component);
         std::memcpy(point.data(), location.data.data(), sizeof(point));
         return point;
@@ -90,17 +89,28 @@
 
     bool valid_stock_explosion(const StockExplosion& cue)
     {
-        return cue.media && cue.scale > 0 && cue.scale <= 10 && cue.volume >= 0 && cue.volume <= 10 &&
-            std::ranges::all_of(cue.point, [](double axis) { return std::abs(axis) <= 1e7; });
+        if (!cue.media || (cue.media->kind == "glassthread") != cue.glass.has_value() ||
+            !(cue.scale > 0 && cue.scale <= 10 && cue.volume >= 0 && cue.volume <= 10) ||
+            !std::ranges::all_of(cue.point, [](double axis) { return std::abs(axis) <= 1e7; })) return false;
+        if (cue.media->kind == "charge") return cue.scale == 1 && cue.volume == 1;
+        if (cue.media->kind == "wandering") return cue.scale == 1 && cue.volume == .6;
+        if (cue.media->kind.starts_with("observer")) return cue.scale == 2;
+        if (!cue.glass) return true;
+        const auto& shape = *cue.glass;
+        return cue.scale == 1 && cue.volume == 1 && shape.length > 0 && shape.length <= 4096 &&
+            std::ranges::all_of(shape.rotation, [](double angle) { return std::abs(angle) <= 360; }) &&
+            std::ranges::all_of(shape.break_point, [](double axis) { return std::abs(axis) <= 1e7; }) &&
+            std::hypot(shape.break_point[0] - cue.point[0], shape.break_point[1] - cue.point[1],
+                shape.break_point[2] - cue.point[2]) <= shape.length + 2;
     }
 
     bool matching_explosion_media(const blast_media::Media& media, U::UObject* particle, U::UObject* sound,
         U::UObject* attenuation)
     {
         return reflected::exact(particle, drum_particle_type) && particle->GetPathName() == media.particle &&
-            reflected::exact(sound, blast_media::meta_sound) && sound->GetPathName() == media.sound &&
+            reflected::exact(sound, media.sound_class) && sound->GetPathName() == media.sound &&
             reflected::exact(attenuation, STR("/Script/Engine.SoundAttenuation")) &&
-            attenuation->GetPathName() == blast_media::attenuation;
+            attenuation->GetPathName() == media.falloff;
     }
 
     std::optional<StockExplosion> read_explosion(U::AActor* actor, const blast_media::Media* media)
@@ -163,6 +173,50 @@
         return close_explosion_point({point.X(), point.Y(), point.Z()}, location);
     }
 
+    bool capture_resident_trap_blast(U::AActor* explosion, U::UWorld* world)
+    {
+        if (!silverfish::native_host_resume::ordinary_active()) return false;
+        auto* ignored = property<U::FArrayProperty>(explosion, STR("Actors to Ignore"));
+        auto* entry = ignored ? U::CastField<U::FObjectProperty>(ignored->GetInner()) : nullptr;
+        if (!entry || entry->GetPropertyClass().Get() != reflected::find<U::UClass>(STR("/Script/Engine.Actor"))) return false;
+        U::FScriptArrayHelper sources(ignored, ignored->ContainerPtrToValuePtr<void>(explosion));
+        if (sources.Num() != 1) return false;
+        auto* source = U::Cast<U::AActor>(entry->GetObjectPropertyValue(sources.GetRawPtr(0)));
+        if (!explosion_authority(source, world) ||
+            (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true)) return false;
+        const auto path = source->GetClassPrivate()->GetPathName();
+        const auto vortex = path == vortex_class;
+        const auto* media = vortex ? blast_media::find("vortex") :
+            path == electrode_class ? blast_media::find("electrode") :
+            path == starburst_class ? blast_media::find("blast") : nullptr;
+        if (!media) return false;
+        const auto blast = read_explosion(explosion, media);
+        const auto center = owned_component_point(source, vortex ? STR("Sphere1") : STR("Sphere"));
+        if (!blast || !center || !close_explosion_point(*center, blast->point)) return false;
+        queue_stock_explosion(world, *blast);
+        return true;
+    }
+
+    bool capture_resident_observer_blast(U::AActor* blast, U::UWorld* world)
+    {
+        const auto& offering = observer_offering;
+        auto* locals = offering.frame ? offering.frame->Locals() : nullptr;
+        auto* source = U::Cast<U::AActor>(offering.source.Get());
+        if (!locals || !offering.blast || offering.world.Get() != world || !actual_observer(source) ||
+            !explosion_authority(source, world) ||
+            offering.blast->GetObjectPropertyValue(offering.blast->ContainerPtrToValuePtr<void>(locals)) != blast ||
+            !ignored_stock_source(blast, source)) return false;
+        constexpr std::array colors{"observersparks", "observerred", "observergreen",
+            "observerblue", "observerpurple", "observergold"};
+        auto* index = property<U::FIntProperty>(source, STR("ResultIndex"));
+        const auto result = index ? index->GetPropertyValueInContainer(source) : -1;
+        if (result < 0 || static_cast<std::size_t>(result) >= colors.size()) return false;
+        const auto effect = read_explosion(blast, blast_media::find(colors[result]));
+        if (!effect) return false;
+        queue_stock_explosion(world, *effect);
+        return true;
+    }
+
     void capture_stock_explosion(Iteration& call, U::AActor* actor)
     {
         if (!actor || !U::IsInGameThreadRaw() || guest_session || call.OriginalFunctionCallPrevented()) return;
@@ -170,6 +224,8 @@
         if (!type || type->GetFName() != drum_explosion_name || !reflected::exact(actor, explosion_class)) return;
         auto* world = actor->GetWorld();
         if (!resident_listen_world(world) || !explosion_authority(actor, world)) return;
+        if (capture_resident_observer_blast(actor, world)) return;
+        if (capture_resident_trap_blast(actor, world)) return;
         ExplosionCall* source{};
         std::optional<StockExplosion> blast;
         for (auto& candidate : explosion_calls)
@@ -225,10 +281,12 @@
             if (function->GetNumParms() || function->GetParmsSize() || actor->HasAnyFlags(U::RF_WasLoaded) ||
                 (owner != type && owner->GetPathName() != grenade_projectile_class)) return;
             const auto path = type->GetPathName();
-            if (path == pipe_bomb_class) media = blast_media::find("pipebomb");
-            else if (path == flash_bang_class) media = blast_media::find("flashbang");
             auto* base = reflected::find<U::UClass>(grenade_projectile_class);
-            if (!media || !base || !type->IsChildOf(base)) return;
+            if (!base || type == base || !type->IsChildOf(base)) return;
+            // All derived projectiles can use the stock blast if their actual
+            // explosion advertises the same authored particles and sound.
+            media = blast_media::find(path == flash_bang_class ? "flashbang" : "pipebomb");
+            if (!media) return;
             kind = ExplosionSource::grenade;
         }
         else
@@ -346,12 +404,22 @@
         });
         if (slot == stock_explosions.end()) slot = std::ranges::min_element(stock_explosions, {}, &PublishedExplosion::serial);
         const auto serial = ++stock_explosion_serial;
-        std::array<char, 160> row{};
-        const auto size = std::snprintf(row.data(), row.size(), "native-anomaly-cue\t%u\t%.*s\t%.3f\t%.3f\t%.3f\t%.5f\t%.5f\n",
+        std::array<char, 192> row{};
+        const auto size = std::snprintf(row.data(), row.size(), "native-anomaly-cue\t%u\t%.*s\t%.3f\t%.3f\t%.3f\t%.5f\t%.5f",
             serial, static_cast<int>(blast.media->kind.size()), blast.media->kind.data(),
             blast.point[0], blast.point[1], blast.point[2], blast.scale, blast.volume);
-        if (size > 0 && static_cast<std::size_t>(size) < row.size())
-            *slot = {world, serial, now + std::chrono::milliseconds(1250), std::string{row.data(), static_cast<std::size_t>(size)}};
+        if (size <= 0 || static_cast<std::size_t>(size) >= row.size()) return;
+        std::string payload{row.data(), static_cast<std::size_t>(size)};
+        if (blast.glass)
+        {
+            const auto& s = *blast.glass;
+            const auto tail = std::snprintf(row.data(), row.size(), "\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f",
+                s.rotation[0], s.rotation[1], s.rotation[2], s.length, s.break_point[0], s.break_point[1], s.break_point[2]);
+            if (tail <= 0 || static_cast<std::size_t>(tail) >= row.size()) return;
+            payload.append(row.data(), static_cast<std::size_t>(tail));
+        }
+        payload.push_back('\n');
+        *slot = {world, serial, now + std::chrono::milliseconds(1250), std::move(payload)};
     }
 
     void end_stock_explosion(Iteration& call, U::UFunction* function)

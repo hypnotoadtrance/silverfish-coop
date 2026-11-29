@@ -6,7 +6,9 @@ from tools.silverfish.native_anomaly_effects import (
     FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosivePlayback, fixed_resident_reply,
     MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, RESIDENT_MOBILE_CANISTERS, MobileCanisterPlayback, valid_mobile_canisters,
     STOCK_EXPLOSION_VIEW, RESIDENT_STOCK_EXPLOSION, ResidentStockExplosionPlayback,
-    ANGLER_COLORS, ANGLER_MAP, CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
+    ELECTRODE_VIEW, RESIDENT_ELECTRODES, ElectrodePlayback, electrode_resident_reply, valid_electrode_roster,
+    ANGLER_COLORS, ANGLER_MAP, ANGLER_VIEW, RESIDENT_ANGLER, AnglerPlayback, angler_resident_reply,
+    CANISTERS, ELECTRODE_PHASES, FIXED_EXPLOSIVES, OBSERVER_OPACITY, PROP_BREAK_CUES, Playback,
     KEY, VORTEX_SENSORS,
     angler_frame, observer_frame, project_angler_colors, project_canisters, project_electrodes,
     project_fixed_explosives, project_observer_opacity, project_sensors, valid_acid_pools,
@@ -29,14 +31,17 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
         client.bridge.command = AsyncMock(return_value={STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}})
         blast = [7, "fueldrum", [100, -200, 31.5], 1.2, .8]
-        other = [8, "vortex", [100, -200, 31.5], 1, 1]
+        vortex = [8, "vortex", [100, -200, 31.5], 1, 1]
+        electrode = [12, "electrode", [0, 10, 20], 1, 1]
         malformed = [9, "fueldrum", [1e8, 0, 0], 1, 1]
         grenade = [10, "flashbang", [80, 10, 10], 1, 1]
         fixed = [11, "powerbox", [30, 10, 10], 1, 1]
-        frame = {"map": area, "epoch": epoch, "cues": [other, malformed, blast, grenade, fixed]}
+        frame = {"map": area, "epoch": epoch, "cues": [vortex, malformed, blast, grenade, fixed, electrode]}
         playback = ResidentStockExplosionPlayback()
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
             await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+            await playback.project(client, frame, visit)
+            await playback.project(client, frame, visit)
             await playback.project(client, frame, visit)
             await playback.project(client, frame, visit)
             await playback.project(client, frame, visit)
@@ -45,11 +50,134 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             call(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                  timeout=.35, update_status=False, skip_if_busy=True)
             for payload in (
+                "8|vortex|100.000|-200.000|31.500|1.00000|1.00000",
                 "7|fueldrum|100.000|-200.000|31.500|1.20000|0.80000",
                 "10|flashbang|80.000|10.000|10.000|1.00000|1.00000",
                 "11|powerbox|30.000|10.000|10.000|1.00000|1.00000",
+                "12|electrode|0.000|10.000|20.000|1.00000|1.00000",
             )
         ])
+
+    async def test_resident_starburst_and_teleport_play_only_exact_stock_cues(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, pawn = "/Game/Classes/Maps/Maps_Dungeons/Perdition_01_P", "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value={STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}})
+        start, end = [10, 20, 30], [500, 600, 700]
+        frame = {"map": area, "epoch": epoch, "cues": [
+            [1, "charge", start, 1, .9],
+            [2, "wandering", start, 1, 1],
+            [3, "charge", start, 1, 1],
+            [4, "blast", start, 1, 1],
+            [5, "wandering", start, 1, .6],
+            [6, "wandering", end, 1, .6],
+        ]}
+        playback = ResidentStockExplosionPlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            for _ in range(5):
+                await playback.project(client, frame, visit)
+        self.assertEqual(client.bridge.command.await_args_list, [
+            call(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
+                 timeout=.35, update_status=False, skip_if_busy=True)
+            for payload in (
+                "3|charge|10.000|20.000|30.000|1.00000|1.00000",
+                "4|blast|10.000|20.000|30.000|1.00000|1.00000",
+                "5|wandering|10.000|20.000|30.000|1.00000|0.60000",
+                "6|wandering|500.000|600.000|700.000|1.00000|0.60000",
+            )
+        ])
+
+    async def test_resident_glass_crack_relays_the_stock_shape_once(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, pawn = "/Game/Classes/Maps/Maps_Dungeons/Funnel_01_P", "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value={STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}})
+        point, shape = [100, 25, 4], [30, -60, 0, 430, 108, 25, 4]
+        frame = {"map": area, "epoch": epoch, "cues": [
+            [1, "glassthread", point, 1, 1],
+            [2, "glassthread", point, 1, 1, [*shape[:3], 5000, *shape[4:]]],
+            [3, "glassthread", point, 1, 1, [*shape[:4], 999, 25, 4]],
+            [4, "glassthread", point, 1, .5, shape],
+            [5, "fueldrum", point, 1, 1, shape],
+            [6, "glassthread", point, 1, 1, shape],
+        ]}
+        playback = ResidentStockExplosionPlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+            await playback.project(client, frame, visit)
+            await playback.project(client, frame, visit)
+        client.bridge.command.assert_awaited_once_with(
+            RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn,
+            "6|glassthread|100.000|25.000|4.000|1.00000|1.00000|30.000|-60.000|0.000|430.000|108.000|25.000|4.000",
+            timeout=.35, update_status=False, skip_if_busy=True,
+        )
+
+    async def test_resident_angler_relays_two_stock_light_colors_in_the_admitted_visit(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, ANGLER_MAP, "Player_FP_C_2"
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        reply = {ANGLER_VIEW: {"map": ANGLER_MAP, "epoch": epoch}}
+        client.bridge.command = AsyncMock(return_value=reply)
+        colors = [1., .5, .0, .2, .3, .9]
+        actors = [[[308., -2., 9.], colors]]
+        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": actors}
+        playback = AnglerPlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+            await playback.project(client, {**frame, "map": "/Game/Classes/Maps/Other"}, visit)
+            await playback.project(client, {**frame, "actors": [[[1e7, 0, 0], colors]]}, visit)
+            await playback.project(client, {**frame, "actors": [[[0, 0, 0], [1.1, *colors[1:]]]]}, visit)
+            client.bridge.command.assert_not_awaited()
+            await playback.project(client, frame, visit)
+            await playback.project(client, frame, visit)
+        client.bridge.command.assert_awaited_once_with(
+            RESIDENT_ANGLER, ANGLER_MAP, session, epoch, save, visit[3],
+            "308.00000,-2.00000,9.00000,1.00000,0.50000,0.00000,0.20000,0.30000,0.90000",
+            timeout=.35, update_status=False, skip_if_busy=True,
+        )
+        fields = ["ticket", RESIDENT_ANGLER, ANGLER_MAP, session, epoch]
+        raw = "\t".join(["native-resident-angler-reply", "1", "ticket", ANGLER_MAP, epoch, "accepted"]) + "\n"
+        self.assertEqual(angler_resident_reply(raw, fields), reply)
+        with self.assertRaises(RuntimeError):
+            angler_resident_reply(raw.replace(epoch, "d" * 32), fields)
+
+    async def test_native_electrode_phases_accept_exact_scoped_state_and_placed_retirement(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, ANGLER_MAP, "Player_FP_C_2"
+        playback = ElectrodePlayback()
+        reply = {ELECTRODE_VIEW: {"map": ANGLER_MAP, "epoch": epoch}}
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value=reply)
+        placed = f"p{ANGLER_MAP}.CrossRoads_P:PersistentLevel.Electrode_BP_C_1"
+        runtime = "r100.000,-200.000,31.500"
+        armed = [f"{placed}:1", f"{runtime}:0"]
+        retired = [f"{placed}:2", f"{runtime}:1"]
+        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": armed}
+        self.assertTrue(valid_electrode_roster(armed))
+        self.assertTrue(valid_electrode_roster(retired))
+        for malformed in ([f"{runtime}:2"], [f"{placed}:1", f"{placed}:2"], retired[::-1],
+                          ["r10000001.000,2.000,3.000:1"], ["r100.000,-200.000,31.500,:1"], ["p/OtherMap:2"]):
+            self.assertFalse(valid_electrode_roster(malformed))
+
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
+            await playback.project(client, {**frame, "actors": [f"{runtime}:2"]}, visit)
+            client.bridge.command.assert_not_awaited()
+            await playback.project(client, frame, visit)
+            await playback.project(client, frame, visit)
+            await playback.project(client, {**frame, "actors": retired}, visit)
+        self.assertEqual(client.bridge.command.await_args_list, [
+            call(RESIDENT_ELECTRODES, ANGLER_MAP, session, epoch, save, visit[3], "|".join(actors),
+                 timeout=.35, update_status=False, skip_if_busy=True)
+            for actors in (armed, retired)
+        ])
+        fields = ["ticket", RESIDENT_ELECTRODES, ANGLER_MAP, session, epoch]
+        raw = "\t".join(["native-resident-electrodes-reply", "1", "ticket", ANGLER_MAP, epoch, "accepted"]) + "\n"
+        self.assertEqual(electrode_resident_reply(raw, fields), reply)
+        with self.assertRaises(RuntimeError):
+            electrode_resident_reply(raw.replace(epoch, "d" * 32), fields)
 
     async def test_native_mobile_canister_phase_is_scoped_and_idempotent(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32

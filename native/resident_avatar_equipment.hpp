@@ -3,7 +3,10 @@
 #include "resident_avatar_appearance.hpp"
 #include "resident_avatar_view.hpp"
 
+#include <array>
 #include <span>
+
+namespace RC::Unreal { class UFunction; }
 
 namespace silverfish::resident_avatar_equipment
 {
@@ -11,7 +14,19 @@ namespace silverfish::resident_avatar_equipment
     // holder. A view owns only mesh components on this exact remote pawn.
     void sync(RC::Unreal::UWorld* world, const resident_avatar_appearance::Descriptor& descriptor,
         const resident_avatar_view::Components& avatar);
+    bool play_cycle(RC::Unreal::UWorld* world, RC::Unreal::AActor* listener, std::string_view visit,
+        std::int32_t player, std::string_view weapon, std::string_view animation);
+    bool play_recoil(RC::Unreal::UWorld* world, RC::Unreal::AActor* listener, std::string_view visit,
+        std::int32_t player, std::string_view weapon, const std::array<double, 3>& offset,
+        const std::array<double, 3>& angles, double recovery);
     void retain(RC::Unreal::UWorld* world, std::string_view visit,
         std::span<const resident_avatar_appearance::Descriptor> peers);
     void clear();
+
+    void observe_consumable_use(RC::Unreal::UObject* item, RC::Unreal::UFunction* function,
+        RC::Unreal::UObject* pawn, std::string_view map);
+
+    enum UseView : unsigned { use_audio = 1, use_visual = 2 };
+    unsigned play_consumable(RC::Unreal::UWorld* world, RC::Unreal::UObject* listener,
+        std::string_view visit, std::int32_t player_id, std::string_view item, const std::array<double, 3>& location);
 }

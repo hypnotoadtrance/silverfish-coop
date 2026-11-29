@@ -83,7 +83,10 @@ class ResidentDropTests(unittest.TestCase):
         self.enterContext(patch.object(runtime, "qualified_authored_routes", return_value=True))
         self.enterContext(patch.object(install_stage, "_verify"))
         result = self.assemble("private.zip", include_loader=True, native_only=True,
-                               native_proof=("SELECTABLE_ROLE", "STOCK_INVENTORY"))
+                               native_proof=("SELECTABLE_ROLE", "STOCK_INVENTORY", "STOCK_ZONE_TRAVEL",
+                                             "STOCK_MUSHROOM", "STOCK_LOCKPICK", "STOCK_JAMMER", "STOCK_GUEST_CLOCK",
+                                             "STOCK_SCRIPTED_TRAVEL",
+                                             "CROSSROADS_TRANSPORT"))
         with ZipFile(result["file"]) as archive:
             archive.extractall(game)
         work.mkdir()
@@ -118,7 +121,11 @@ class ResidentDropTests(unittest.TestCase):
                                            "bind", "port", "isolated", "features"})
         self.assertEqual(configured["features"], boot["features"])
         for name in ("HEADLESS", "NATIVE_SELECTABLE_ROLE", "NATIVE_TITLE_FORMS", "NATIVE_LOOT",
-                     "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF"):
+                     "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF",
+                     "NATIVE_STOCK_ZONE_TRAVEL_PROOF", "NATIVE_STOCK_MUSHROOM_PROOF",
+                     "NATIVE_STOCK_LOCKPICK_PROOF", "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_GUEST_CLOCK_PROOF",
+                     "NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF",
+                     "NATIVE_CROSSROADS_TRANSPORT_PROOF"):
             self.assertEqual(configured["features"]["SILVERFISH_COOP_" + name], "1")
         self.assertEqual(configured["features"]["SILVERFISH_COOP_NATIVE_EXPANDED_ZONES"], "1")
         self.assertNotIn("SILVERFISH_COOP_NATIVE_GUEST_PRIMARY_INPUT", configured["features"])
@@ -130,6 +137,7 @@ class ResidentDropTests(unittest.TestCase):
             with patch.dict(os.environ, boot["features"], clear=True):
                 runtime.verify_installed_lua(work, argv=arguments)
                 self.assertRegex(runtime.staged_build(work), r"^[0-9a-f]{64}$")
+                self.assertTrue(service.guest_engine_options(work, {"native_zones": True})["guest_clock"])
                 with self.assertRaisesRegex(ValueError, "isolated offline"):
                     runtime.verify_installed_lua(work, argv=arguments[:-1])
                 with patch.dict(os.environ, {"SILVERFISH_COOP_NATIVE_HOST_STATUS": "1"}):
@@ -320,6 +328,7 @@ class ResidentDropTests(unittest.TestCase):
                 options = service.unified_title_options(work)
                 self.assertTrue(options["native_loot_input"])
                 self.assertTrue(options["native_shop_view"])
+                self.assertTrue(options["guest_clock"])
                 self.assertTrue(service.guest_engine_options(work, {
                     "native_zones": True, "native_wire_board": True, "native_loot_input": True,
                 })["guest_reload_input"])

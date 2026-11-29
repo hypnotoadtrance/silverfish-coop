@@ -81,7 +81,7 @@ class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
 
 class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
     def test_mosby_stock_offer_and_receipt_stay_bound_to_the_scientist(self):
-        for quest in ("Clt_Tape_StoneMaze_01", "Clt_DrillHead"):
+        for quest in ("Clt_Tape_StoneMaze_01", "Clt_DrillHead", "Reverse_Drill"):
             offer = board.menu_target(VISIT, native_broker.MOSBY, quest)
             self.assertEqual(native_broker.offer_selection(offer), (VISIT, native_broker.MOSBY, quest))
             self.assertFalse(native_broker.stock_offer(BLACK_MARKET, native_broker.MOSBY, quest))

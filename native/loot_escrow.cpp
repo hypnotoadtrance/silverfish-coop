@@ -1452,11 +1452,15 @@ namespace silverfish::loot_escrow
         }
     }
 
-    ClaimResult claim_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn,
-        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source)
+    static ClaimResult claim_placed_item(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
+        Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source, Unreal::UClass* defaults)
     {
+        constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+        const bool qualified_item = defaults ? live(defaults) && actor && actor->GetClassPrivate() == defaults &&
+            defaults->GetClassDefaultObject().Get() == actor && actor->HasAnyFlags(Unreal::RF_ClassDefaultObject) &&
+            !actor->HasAnyFlags(destroyed) && !actor->IsUnreachable() : live(actor);
         if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(pawn) || !live(save) ||
-            !live(canonical) || !live(actor) || !source.apply || !source.settled || !source.restore)
+            !live(canonical) || !qualified_item || !source.apply || !source.settled || !source.restore)
             return {false, "native_placed_pickup_owner_unavailable"};
         const Unreal::FWeakObjectPtr saved_world{world}, saved_pawn{pawn}, saved_save{save},
             saved_canonical{canonical}, saved_actor{actor};
@@ -1468,6 +1472,42 @@ namespace silverfish::loot_escrow
         };
         Owner owner;
         if (!current_owner(owner)) return {false, "native_placed_pickup_owner_unavailable"};
+        if (!defaults && stock_cash::is_family(actor->GetClassPrivate()))
+        {
+            auto* instance = canonical_game_instance(owner);
+            stock_wallet::Wallet wallet;
+            const auto amount = stock_cash::placed_value(actor);
+            if (!amount || !instance || !wallet.bind(instance))
+                return {false, "native_placed_cash_schema_unavailable"};
+            const auto balance = wallet.flag_value(instance, STR("Player_Cash"));
+            if (balance.first < 0 || balance.first > (std::numeric_limits<int>::max)() - amount)
+                return {false, "native_placed_cash_wallet_out_of_range"};
+            const auto owns_source = [&] {
+                return saved_actor.Get() == actor && current_owner(owner) && canonical_game_instance(owner) == instance;
+            };
+            bool credit_started = false;
+            try
+            {
+                // Fence the one-shot source with its stock save flag and visibility
+                // before the original wallet helper credits the campaign.
+                if (owns_source() && source.apply() && owns_source() && source.settled() &&
+                    wallet.flag_value(instance, STR("Player_Cash")) == balance)
+                {
+                    credit_started = true;
+                    wallet.change(instance, amount, false);
+                    const auto after = balance.first + amount;
+                    if (owns_source() && source.settled() &&
+                        wallet.flag_value(instance, STR("Player_Cash")) == std::pair{after, true})
+                        return {true, "cash_credited", amount, balance.first, after};
+                }
+                if (!credit_started && owns_source() && wallet.flag_value(instance, STR("Player_Cash")) == balance &&
+                    source.restore())
+                    return {false, "native_placed_cash_not_committed"};
+            }
+            catch (const std::exception&) {}
+            // A second claim must never credit a potentially consumed source.
+            return {false, "mutation_unverified_native_placed_cash"};
+        }
         Unreal::UObject* instance{};
         Unreal::UFunction* refresh{};
         if (save == canonical)
@@ -1588,6 +1628,19 @@ namespace silverfish::loot_escrow
         }
         catch (const std::exception&) {}
         return rollback();
+    }
+
+    ClaimResult claim_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn,
+        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source)
+    {
+        return claim_placed_item(world, pawn, save, canonical, actor, source, nullptr);
+    }
+
+    ClaimResult claim_placed_stock_defaults(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
+        Unreal::UObject* canonical, Unreal::UClass* type, const PlacedSourceChange& source)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(type)) return {false, "native_placed_pickup_owner_unavailable"};
+        return claim_placed_item(world, pawn, save, canonical, type->GetClassDefaultObject().Get(), source, type);
     }
 
     template <typename Receive>

@@ -4,7 +4,10 @@
 #include "guest_meal_profiles.hpp"
 #include "guest_regen.hpp"
 #include "guest_sickness.hpp"
+#include "host_resume.hpp"
 #include "loot_escrow.hpp"
+#include "stock_quest_journal.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +30,7 @@
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/NameTypes.hpp>
 #include <Unreal/UnrealInitializer.hpp>
@@ -77,6 +81,49 @@ namespace
     }
 
     bool enabled() { return opt_in("SILVERFISH_COOP_NATIVE_GUEST_SAVE"); }
+
+    Unreal::FWeakObjectPtr time_dilation_function;
+    Unreal::CallbackId time_dilation_hook = Unreal::InvalidCallbackId;
+
+    void install_personal_time_shift()
+    {
+        namespace reflect = silverfish::weather_reflection;
+        if (time_dilation_hook != Unreal::InvalidCallbackId || !opt_in("SILVERFISH_COOP_RESIDENT_TITLE") ||
+            !opt_in("SILVERFISH_COOP_NATIVE_ZONE")) return;
+        auto* library = reflect::find(STR("/Script/Engine.Default__GameplayStatics"));
+        reflect::Call setter{library, STR("/Script/Engine.GameplayStatics:SetGlobalTimeDilation"),
+            2, sizeof(void*) + sizeof(float), true};
+        auto* context = setter.param<Unreal::FObjectProperty>(STR("WorldContextObject"), 0, sizeof(void*));
+        auto* scale = setter.param<Unreal::FFloatProperty>(STR("TimeDilation"), sizeof(void*), sizeof(float));
+        if (!context || !scale || setter.target->GetReturnProperty() ||
+            context->GetPropertyClass().Get() != reflect::find<Unreal::UClass>(STR("/Script/CoreUObject.Object"))) return;
+        auto* method = setter.target;
+        time_dilation_hook = method->RegisterPreHook(
+            [method, context, scale](Unreal::UnrealScriptFunctionCallableContext& call, void*) {
+                if (!Unreal::IsInGameThreadRaw() ||
+                    (call.TheStack.Node() != method && call.TheStack.CurrentNativeFunction() != method)) return;
+                const bool host = silverfish::native_host_resume::ordinary_active();
+                const bool guest = silverfish::native_guest_join::ordinary_active();
+                auto* params = call.TheStack.Locals();
+                if (host == guest || !params || scale->GetPropertyValueInContainer(params) >= 1.f) return;
+                auto* instance = context->GetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(params));
+                if (!reflect::exact(instance, instance_path) || reflect::flag(instance, STR("Time Shifted")) != true) return;
+                auto* pawn = reflect::object_field(instance, STR("As Player FP"));
+                if (!reflect::exact(pawn, pawn_path)) return;
+                auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
+                if (!reflect::live_actor(pawn, world) || reflect::object_field(world, STR("OwningGameInstance")) != instance)
+                    return;
+                auto* driver = reflect::object_field(world, STR("NetDriver"));
+                const auto* server_property = reflect::member<Unreal::FObjectProperty>(driver, STR("ServerConnection"));
+                auto* server = reflect::object_field(driver, STR("ServerConnection"));
+                if (!server_property || reflect::object_field(driver, STR("World")) != world ||
+                    (guest ? !server || reflect::object_field(server, STR("Driver")) != driver : server != nullptr) ||
+                    reflect::read_bool(pawn, STR("/Script/Engine.Pawn:IsLocallyControlled")) != true) return;
+                // The stock graph still applies the local movement, acceleration and audio effect.
+                scale->SetPropertyValueInContainer(params, 1.f);
+            }, nullptr);
+        if (time_dilation_hook != Unreal::InvalidCallbackId) time_dilation_function = method;
+    }
     bool mre_enabled() { return enabled() && opt_in("SILVERFISH_COOP_NATIVE_GUEST_MRE"); }
 
     template <typename T>
@@ -232,11 +279,12 @@ namespace
         Unreal::UObject* instance{};
         Unreal::UObject* controller{};
         Unreal::UObject* connection{};
+        bool local_host{};
 
         bool current() const
         {
             if (!live(world) || !authority(pawn, world) || !authority(controller, world) ||
-                !live(guest) || !live(stock) || guest == stock || !live(instance) || !live(connection) ||
+                !live(guest) || !live(stock) || (guest == stock) != local_host || !live(instance) || !live(connection) ||
                 read_object(pawn, STR("Save")) != guest || read_object(world, STR("OwningGameInstance")) != instance ||
                 read_object(pawn, STR("As Game Instance FP")) != instance ||
                 read_object(instance, STR("SaveSlot_Ref")) != stock || read_object(pawn, STR("Controller")) != controller ||
@@ -252,10 +300,7 @@ namespace
             auto* local_class = find<Unreal::UClass>(STR("/Script/Engine.LocalPlayer"));
             if (!live(driver) || !field<Unreal::FObjectProperty>(driver, STR("ServerConnection")) ||
                 read_object(driver, STR("ServerConnection")) || read_object(driver, STR("World")) != world ||
-                !client_entry || !local_entry || !connection_class || !local_class ||
-                !connection->IsA(connection_class) || read_object(connection, STR("Driver")) != driver ||
-                read_object(connection, STR("OwningActor")) != controller ||
-                read_object(connection, STR("PlayerController")) != controller) return false;
+                !local_entry || !local_class) return false;
 
             Unreal::FScriptArrayHelper local_players(locals, locals->ContainerPtrToValuePtr<void>(instance));
             if (local_players.Num() != 1) return false;
@@ -269,6 +314,11 @@ namespace
                 read_object(host_pawn, STR("Controller")) != host_controller ||
                 read_object(host_pawn, STR("Save")) != stock) return false;
 
+            if (local_host) return local_player == connection && host_pawn == pawn &&
+                read_object(instance, STR("As Player FP")) == pawn;
+            if (!client_entry || !connection_class || !connection->IsA(connection_class) ||
+                read_object(connection, STR("Driver")) != driver || read_object(connection, STR("OwningActor")) != controller ||
+                read_object(connection, STR("PlayerController")) != controller) return false;
             Unreal::FScriptArrayHelper remotes(clients, clients->ContainerPtrToValuePtr<void>(driver));
             if (remotes.Num() < 1 || remotes.Num() > max_clients) return false;
             std::array<Unreal::UObject*, max_clients> seen{};
@@ -286,7 +336,7 @@ namespace
             return found;
         }
 
-        bool bind_exact(Unreal::UObject* candidate, Address guest_address, Address stock_address)
+        bool bind_exact(Unreal::UObject* candidate, Address guest_address, Address stock_address, bool host = false)
         {
             auto* pawn_class = find<Unreal::UClass>(pawn_path);
             auto* save_class = find<Unreal::UClass>(save_path);
@@ -300,6 +350,7 @@ namespace
             stock = read_object(instance, STR("SaveSlot_Ref"));
             controller = read_object(pawn, STR("Controller"));
             connection = read_object(controller, STR("Player"));
+            local_host = host;
             return exact(guest, save_class) && exact(stock, save_class) && exact(instance, instance_class) &&
                    exact(controller, controller_class) && address(guest) == guest_address &&
                    address(stock) == stock_address && current();
@@ -1044,7 +1095,8 @@ namespace
     };
 
     PackageOutcome open_stock_package(const Scope& scope, const Guid& source, Package package,
-        std::wstring_view expected_type = {}, std::optional<int> expected_count = {})
+        std::wstring_view expected_type = {}, std::optional<int> expected_count = {},
+        silverfish::native_guest_consumable::SealedResult* receipt = nullptr, bool confirmed = false)
     {
         const bool container = package == Package::stock_container;
         const bool mail = package == Package::mail;
@@ -1060,6 +1112,11 @@ namespace
         if (!scope.current() || !read_bool(scope.pawn, STR("Dead"), false) ||
             !read_bool(scope.pawn, STR("HeadUnderWater"), false))
             return refuse("owner");
+        namespace journal = silverfish::native_stock_quest_journal;
+        const auto quest_before = receipt ? journal::missing_contact_state(scope.stock) : std::nullopt;
+        if (receipt && (!sealed || !quest_before ||
+            (quest_before->step && (!confirmed || *quest_before->step <= 0))))
+            return refuse("quest_confirmation");
 
         RowLayout row;
         auto* backpack = field<Unreal::FArrayProperty>(scope.guest, STR("PlayerBackpack"));
@@ -1067,6 +1124,7 @@ namespace
         auto* armor = field<Unreal::FStructProperty>(scope.guest, STR("PlayerArmor"));
         auto* helmet = field<Unreal::FStructProperty>(scope.guest, STR("PlayerHelmet"));
         auto* flags = field<Unreal::FMapProperty>(scope.stock, STR("Flags"));
+        auto* quests = receipt ? field<Unreal::FMapProperty>(scope.stock, STR("ActiveQuests")) : nullptr;
         auto* destroy = find<Unreal::UFunction>(STR("/Script/Engine.Actor:K2_DestroyActor"));
         if (!row.bind() || !row.matches_array(backpack) || !row.matches_array(equipment) ||
             !row.matches_type(armor) || !row.matches_type(helmet) || !flags || !destroy ||
@@ -1077,7 +1135,7 @@ namespace
         auto* stock_rows = backpack->ContainerPtrToValuePtr<void>(scope.stock);
         Unreal::FScriptArrayHelper guest(backpack, guest_rows), host(backpack, stock_rows);
         if (guest.Num() < 1 || guest.Num() > max_inventory || host.Num() > max_inventory ||
-            (host.Num() && guest.GetRawPtr() == host.GetRawPtr()))
+            (!scope.local_host && host.Num() && guest.GetRawPtr() == host.GetRawPtr()))
             return refuse("inventory");
 
         const auto rows_contain = [&](Unreal::FScriptArrayHelper& rows, const Guid& guid) {
@@ -1107,8 +1165,8 @@ namespace
             sealed ? bag_path == missing_contact_path : mail ? bag_path == mail_path || bag_path == small_mail_path :
             bag_path == starter_bag_path || bag_path == hyper_bag_path;
         if (selected == -1 || !supported || (!expected_type.empty() && bag_path != expected_type) ||
-            !type->IsChildOf(row.item_base) || rows_contain(host, source) || gear_contains(scope.guest, source) ||
-            gear_contains(scope.stock, source))
+            !type->IsChildOf(row.item_base) || (!scope.local_host && rows_contain(host, source)) ||
+            gear_contains(scope.guest, source) || (!scope.local_host && gear_contains(scope.stock, source)))
             return refuse("exact_bag");
         const auto* selected_row = guest.GetRawPtr(selected);
         const auto quantity = row.quantity->GetPropertyValueInContainer(selected_row);
@@ -1126,17 +1184,21 @@ namespace
         const auto prepared = copy_value(backpack, guest_rows);
         const auto host_before = copy_value(backpack, stock_rows);
         const auto host_flags = copy_value(flags, flags->ContainerPtrToValuePtr<void>(scope.stock));
-        if (!entry || entry->GetMetaClass().Get() != row.item_base || !before || !prepared || !host_before || !host_flags)
+        const auto host_quests = quests ? copy_value(quests, quests->ContainerPtrToValuePtr<void>(scope.stock)) : Value{};
+        const auto host_pack_same = [&] { return scope.local_host || backpack->Identical(stock_rows, host_before.get()); };
+        const auto quest_map_same = [&] { return !quests || quests->Identical(quests->ContainerPtrToValuePtr<void>(scope.stock), host_quests.get()); };
+        if (!entry || entry->GetMetaClass().Get() != row.item_base || !before || !prepared || !host_before || !host_flags ||
+            (receipt && (!quests || !host_quests)))
             return refuse("snapshot");
         const auto unchanged = [&] {
-            return scope.current() && backpack->Identical(stock_rows, host_before.get()) &&
+            return scope.current() && host_pack_same() && quest_map_same() &&
                 flags->Identical(flags->ContainerPtrToValuePtr<void>(scope.stock), host_flags.get());
         };
         const auto generation_failed = [&](std::string_view reason) {
             if (!scope.current()) return uncertain("owner_changed");
-            if (!backpack->Identical(stock_rows, host_before.get()))
+            if (!host_pack_same())
                 return uncertain("host_backpack");
-            if (!flags->Identical(flags->ContainerPtrToValuePtr<void>(scope.stock), host_flags.get()))
+            if (!quest_map_same() || !flags->Identical(flags->ContainerPtrToValuePtr<void>(scope.stock), host_flags.get()))
                 return uncertain("host_flags");
             if (!backpack->Identical(guest_rows, before.get()))
                 return uncertain("guest_backpack");
@@ -1309,6 +1371,7 @@ namespace
         Unreal::FScriptArrayHelper destination(backpack, prepared.get());
         destination.RemoveValues(selected);
         std::string awarded;
+        std::vector<silverfish::loot_escrow::StockRow> typed;
         std::array<PackageReward, max_package_rewards> changed{};
         std::size_t changed_count = 0;
         for (int index = 0; index < reward_count; ++index)
@@ -1325,8 +1388,9 @@ namespace
             }
             if (!valid_row) return reward_failed("stock_reward");
             auto guid = row.identity(converted.get());
-            if (guid == Guid{} || guid == source || rows_contain(destination, guid) || rows_contain(host, guid) ||
-                gear_contains(scope.guest, guid) || gear_contains(scope.stock, guid))
+            if (guid == Guid{} || guid == source || rows_contain(destination, guid) ||
+                (!scope.local_host && rows_contain(host, guid)) ||
+                gear_contains(scope.guest, guid) || (!scope.local_host && gear_contains(scope.stock, guid)))
                 return reward_failed("reward_identity");
             void* stack{};
             int before_units = 0;
@@ -1385,6 +1449,12 @@ namespace
                 stack = destination.GetRawPtr(destination.AddValue());
             }
             row_property->CopyCompleteValue(stack, converted.get());
+            if (receipt)
+            {
+                const auto exported = silverfish::loot_escrow::export_stock_inventory_row(scope.guest, row_property, stack);
+                if (!exported) return reward_failed("stock_reward_payload");
+                typed.push_back(*exported);
+            }
             if (container)
             {
                 auto outcome = std::ranges::find(changed, guid, &PackageReward::guid);
@@ -1418,8 +1488,33 @@ namespace
             // pickup. They are already in the opener's detached backpack.
             stock_contents.EmptyValues();
             bag->ProcessEvent(effects, nullptr);
-            if (!retire(bag) || !scope.current() || !backpack->Identical(stock_rows, host_before.get()) ||
-                !backpack->Identical(guest_rows, prepared.get())) return uncertain("effect");
+            const auto done = retire(bag);
+            if (!scope.current()) return uncertain("effect");
+            if (!receipt)
+            {
+                if (!done || !host_pack_same() || !backpack->Identical(guest_rows, prepared.get())) return uncertain("effect");
+            }
+            else
+            {
+                const auto after = journal::missing_contact_state(scope.stock);
+                const auto expected_wallet = static_cast<std::int64_t>(quest_before->wallet) - quest_before->penalty;
+                const auto reputation_loss = after ? static_cast<std::int64_t>(quest_before->reputation) - after->reputation : 0;
+                const bool verified = after && after->step == -7 && after->wallet == expected_wallet &&
+                    after->experience == static_cast<std::int64_t>(quest_before->experience) + 1 &&
+                    (quest_before->step ? reputation_loss >= 180 && reputation_loss % 180 == 0 : reputation_loss == 0);
+                if (!done || !verified || !host_pack_same() || !backpack->Identical(guest_rows, prepared.get()))
+                {
+                    backpack->CopyCompleteValue(guest_rows, before.get());
+                    if (!scope.local_host) backpack->CopyCompleteValue(stock_rows, host_before.get());
+                    flags->CopyCompleteValue(flags->ContainerPtrToValuePtr<void>(scope.stock), host_flags.get());
+                    quests->CopyCompleteValue(quests->ContainerPtrToValuePtr<void>(scope.stock), host_quests.get());
+                    return done && unchanged() && backpack->Identical(guest_rows, before.get())
+                        ? refuse("effect_rolled_back") : uncertain("effect");
+                }
+                receipt->wallet = after->wallet;
+                receipt->reputation = after->reputation;
+                receipt->awards = std::move(typed);
+            }
         }
         if (container)
         {
@@ -2158,6 +2253,30 @@ std::string silverfish::native_guest_consumable::apply_detached_mail_use(
     return std::string{"native_personal_consumable_"}.append(opened.status);
 }
 
+silverfish::native_guest_consumable::SealedResult silverfish::native_guest_consumable::open_resident_sealed_package(
+    Unreal::UObject* pawn, Unreal::UObject* recipient, Unreal::UObject* stock, std::string_view guid_text,
+    int quantity, bool confirmed)
+{
+    Guid guid{};
+    Scope scope;
+    if (!Unreal::IsInGameThreadRaw() || !parse_guid(guid_text, guid) || quantity < -1 || quantity > 1 ||
+        !scope.bind_exact(pawn, address(recipient), address(stock), recipient == stock))
+        return {"guest_missing_contact_package_refused_scope"};
+    SealedResult receipt;
+    const auto opened = open_stock_package(scope, guid, Package::missing_contact, missing_contact_path, quantity,
+        &receipt, confirmed);
+    receipt.status = opened.status;
+    if (opened.status == "used" && scope.local_host && scope.current())
+    {
+        auto* carry = find<Unreal::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
+        if (carry && carry->GetOuterPrivate() == scope.instance->GetClassPrivate() &&
+            carry->GetNumParms() == 0 && carry->GetParmsSize() == 0 && !carry->GetReturnProperty() &&
+            !carry->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
+            scope.instance->ProcessEvent(carry, nullptr);
+    }
+    return receipt;
+}
+
 std::optional<silverfish::native_guest_consumable::ResidentCookedMeal>
 silverfish::native_guest_consumable::observe_resident_cooked_meal(
     const session_observation::Snapshot& guest, const native_guest_join::OrdinaryVisit& visit)
@@ -2247,6 +2366,7 @@ bool silverfish::native_guest_consumable::qualifies_starter_bag(Unreal::UClass* 
 
 void silverfish::native_guest_consumable::install_hooks()
 {
+    install_personal_time_shift();
     if (enabled() && cooking_pre == Hook::ERROR_ID && cooking_post == Hook::ERROR_ID)
     {
         constexpr auto owner = STR("SilverfishCoopNative");
@@ -2268,6 +2388,10 @@ void silverfish::native_guest_consumable::install_hooks()
 
 void silverfish::native_guest_consumable::uninstall_hooks()
 {
+    if (auto* function = static_cast<Unreal::UFunction*>(time_dilation_function.Get());
+        function && time_dilation_hook != Unreal::InvalidCallbackId) function->UnregisterHook(time_dilation_hook);
+    time_dilation_function.Reset();
+    time_dilation_hook = Unreal::InvalidCallbackId;
     if (cooking_pre != Hook::ERROR_ID) Hook::UnregisterCallback(cooking_pre);
     if (cooking_post != Hook::ERROR_ID) Hook::UnregisterCallback(cooking_post);
     cooking_pre = cooking_post = Hook::ERROR_ID;

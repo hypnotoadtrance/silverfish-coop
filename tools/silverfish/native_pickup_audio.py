@@ -6,10 +6,12 @@ import time
 
 from .authored_cash import CASH_RANGES
 from .native_guest_drop_record import valid_class, valid_id, valid_position
+from .local_bridge import spatial_cue_matches
 
 
 KEY = "native_pickup_sounds"
 COMMAND = "native-sound-pickup"
+RESIDENT_CASH = "native-resident-cash-popup"
 MAX_CUES = 16
 AUDIBLE_RADIUS = 1800
 CUE_LIFETIME = 2.5
@@ -68,6 +70,8 @@ class Playback:
         self.scope = None
         self.seen = deque(maxlen=2 * MAX_CUES)
         self.pending = set()
+        self.cash_seen = deque(maxlen=4 * MAX_CUES)
+        self.cash_pending = set()
 
     def _set_scope(self, generation, area, epoch):
         scope = generation, area, epoch
@@ -75,6 +79,8 @@ class Playback:
             self.scope = scope
             self.seen.clear()
             self.pending = set()
+            self.cash_seen.clear()
+            self.cash_pending = set()
 
     def remember_preview(self, control, area, epoch, generation, operation):
         """Remember a stock cue played by this seat before reporting the claim."""
@@ -130,6 +136,9 @@ class Playback:
                 control.event("native_cash_popup_queued", operation_id=operation, map=area, amount=asked[operation])
 
     async def sync(self, bridge, control, game, frame, epoch, generation):
+        if game.get("native_resident_guest_status") is True:
+            await self.sync_resident_cash(bridge, control, game, frame, epoch, generation)
+            return game
         args, asked = self.prepare(game, frame, epoch, generation)
         if not args:
             return game
@@ -149,3 +158,45 @@ class Playback:
             return game
         self.acknowledge(control, area, asked, snapshot.get("ack", {}).get("message", ""))
         return snapshot if "state" in snapshot else game
+
+    async def sync_resident_cash(self, bridge, control, game, frame, epoch, generation):
+        area, save = game.get("map"), game.get("save_scope")
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
+                or game.get("state") != "connected" or not valid_id(epoch) or not valid_id(save)
+                or not valid_id(generation) or not isinstance(pawn, str) or "@" in pawn
+                or not isinstance(cues := frame.get("cues"), list) or len(cues) > MAX_CUES
+                or not isinstance(cash := frame.get("cash"), dict) or len(cash) > MAX_CUES):
+            return
+        self._set_scope(generation, area, epoch)
+        args, asked = [], {}
+        for cue in cues:
+            if not isinstance(cue, list) or len(cue) != 3:
+                continue
+            operation, class_path, _ = cue
+            if (not valid_id(operation) or not valid_class(class_path)
+                    or operation in asked or operation in self.cash_seen or operation in self.cash_pending):
+                continue
+            amount = cash.get(operation)
+            if not stock_cash_amount(class_path, amount):
+                continue
+            asked[operation] = amount
+            args.append(f"{operation}|{class_path}|{amount}")
+            if len(args) == 8:
+                break
+        if not args:
+            return
+        pending = self.cash_pending
+        pending.update(asked)
+        try:
+            reply = await bridge.command(RESIDENT_CASH, area, epoch, "@".join((generation, save, pawn)),
+                                         *args, timeout=.18, update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, TimeoutError):
+            return
+        finally:
+            pending.difference_update(asked)
+        if pending is not self.cash_pending or not spatial_cue_matches(game, reply):
+            return
+        for operation in asked.keys() & set(reply.get("ack", {}).get("message", "").split(",")):
+            self.cash_seen.append(operation)
+            control.event("native_cash_popup_queued", operation_id=operation, map=area, amount=asked[operation])

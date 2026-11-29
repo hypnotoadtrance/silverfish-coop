@@ -27,6 +27,7 @@ from . import (direct_ip, link, matrix_service, native_authored_pickup, native_b
                native_wipe_view, native_wire_board, native_zone_rejoin, party, wipe)
 from .campaign import CampaignError, CampaignFormatError, CampaignStore, DEFAULT_RECONNECT_GRACE, DELETED
 from . import native_npc_barter, native_resident_barter, native_resident_barter_guest, native_spratt, native_spratt_fixture
+from . import native_resident_sewer
 from .authored_routes import AUTHORED_ROUTES, MAPS as EXPANDED_MAPS, AuthoredRoute
 from .authored_world_view import WORLD_VIEW_ACTORS
 from . import native_map_preflight
@@ -50,6 +51,8 @@ from .native_roster import RosterEnrollment, _census
 from .restart_wipe_guard import RestartWipeGuard
 from . import native_borough_barter, native_dust_cabinet, native_mindcore, native_mosby_station_view, native_mosby_tape, native_smg_hold
 from . import native_cistern_lockpick, native_datasilo_door, native_datasilo_lift, native_mindcore_carry, native_mindcore_view
+from . import native_resident_scientist, native_resident_tape
+from . import native_sealed_package
 from . import native_flashlight, native_ladder, native_lantern, native_stock_door, native_stock_switch
 from . import native_stock_quest_journal
 from . import native_player_avatar
@@ -120,8 +123,8 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         native_inventory.STORE_EQUIPMENT, native_inventory.UNEQUIP,
                         native_stash.LIST, native_stash.MOVE,
                         native_guest_ui.ACTION, native_guest_inventory.ACTION, native_inventory_layout.ACTION,
-                         native_resident_consumable.ACTION, native_resident_passives.ACTION,
-                         native_stock_quest_journal.PHOTO, *native_resident_combat.ACTIONS,
+                         native_resident_consumable.ACTION, native_resident_passives.ACTION, native_sealed_package.ACTION,
+                         native_stock_quest_journal.PHOTO, native_flare.RESIDENT, *native_resident_combat.ACTIONS,
                         native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
@@ -130,7 +133,7 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         *native_guest_drop.ACTIONS, *resident_drops.ACTIONS,
                         "native-wipe-items", native_resident_bags.RECOVER, native_resident_bags.PAGE,
                         *native_finite_shop.ACTIONS, native_npc_barter.OPEN, native_npc_barter.EXCHANGE,
-                        *native_resident_barter.ACTIONS,
+                        *native_resident_barter.ACTIONS, native_resident_sewer.ACTION,
                         native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_enemy_loot.CLAIM, native_stock_enemy_drops.CLAIM,
                         native_resident_placed_pickup.ACTION, native_broker.RESIDENT_INTERACT, native_broker.RESIDENT_ACCEPT,
                         native_mushrooms.CLAIM, native_critters.ACTION,
@@ -372,10 +375,13 @@ class Host:
         self.wire_board_enabled = wire_board_enabled
         self.stock_quest_journal = native_stock_quest_journal.HostView()
         self.resident_quest_rewards = native_rewards.ResidentRewards()
+        self.resident_package_handoff = native_package_handoff_journal.ResidentJournal()
+        self.resident_sealed_packages = native_sealed_package.HostPackages()
         self.resident_party = native_resident_party.HostRecovery()
         self.resident_wipe = native_resident_wipe.HostWipe()
         self.resident_bags = native_resident_bags.HostBags()
         self.resident_barter = native_resident_barter.HostBarter()
+        self.resident_sewer = native_resident_sewer.HostSewer()
         self.dialogue_sessions = native_dialogue.DialogueSessions(
             mosby=mosby_dialogue_enabled, shopkeep=shopkeep_dialogue_enabled, mama=mama_dialogue_enabled,
             sewer=sewer_dialogue_enabled,
@@ -1075,7 +1081,8 @@ class Host:
                                              "connected": self.guest["disconnected"] is None}}
 
     def native_world_state(self) -> dict:
-        return {key: self.last_game[key] for key in ("native_scene", "native_rules", "native_reputation", "native_seed", native_mindcore.SCENE)
+        return {key: self.last_game[key] for key in ("native_scene", "native_rules", "native_reputation", "native_seed",
+                                                    native_mindcore.SCENE, native_resident_scientist.KEY)
                 if key in self.last_game}
 
     def sync_native_health_limits(self) -> None:
@@ -1180,10 +1187,16 @@ class Host:
             view["host_world"][native_stock_quest_journal.KEY] = journal
         if jammer_pose := native_flood_jammer.pose_frame(self.last_game, self.zone_epoch):
             view[native_flood_jammer.POSE] = jammer_pose
+        if (self.resident_native_host and not self.transitioning and area in native_flood_jammer.OBJECTIVES
+                and time.monotonic() - self.last_seen < 2
+                and (jammer := self.last_game.get(native_flood_jammer.RESIDENT_STATE))):
+            view[native_flood_jammer.RESIDENT_STATE] = {"map": area, "epoch": self.zone_epoch, "state": jammer}
         if rolls := native_loot.published(self.party.get(native_loot.STATE_KEY, {}), area, game=self.last_game):
             view[native_loot.STATE_KEY] = rolls
         if locks := self.last_game.get(native_loot.VEHICLE_LOCKS):
             view[native_loot.VEHICLE_LOCKS] = locks
+        if self.resident_native_host and (unlocked := self.last_game.get(native_loot.CRATE_UNLOCKS)):
+            view[native_loot.CRATE_UNLOCKS] = {"visit": self.zone_epoch, "actors": unlocked}
         if alarms := self.last_game.get(native_loot.STOCK_ALARMS):
             view[native_loot.STOCK_ALARMS] = alarms
         if boxes := self.last_game.get(native_loot.POWER_BOX_STATES):
@@ -2642,6 +2655,8 @@ class Host:
                 gameplay[native_stock_reputation.FRAME] = reputation
             if self.resident_native_host and (quest_xp := self.resident_quest_rewards.frame(self, character)):
                 gameplay[native_rewards.FRAME] = quest_xp
+            if self.resident_native_host and (package := self.resident_package_handoff.frame(self, character, pawn)):
+                gameplay[native_package_handoff_journal.FRAME] = package
             if self.resident_native_host and (looks := self.avatar_looks.frame(self, character)):
                 gameplay[resident_avatar.FRAME] = looks
             if revision := self.guest_pickup_revisions.get(character):
@@ -2665,6 +2680,10 @@ class Host:
             if mobile := self.last_game.get(native_anomaly_effects.MOBILE_CANISTERS):
                 gameplay[native_anomaly_effects.MOBILE_CANISTERS] = {
                     "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": mobile,
+                }
+            if self.resident_native_host and (roster := self.last_game.get(native_anomaly_effects.ELECTRODE_ROSTER)):
+                gameplay[native_anomaly_effects.ELECTRODE_ROSTER] = {
+                    "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": roster,
                 }
             sensors = [[row["path"], row["relative"]] for row in self.last_game.get(native_anomaly_effects.VORTEX_SENSORS, [])
                        if row["path"]]
@@ -2810,6 +2829,7 @@ class Host:
         if request.get("action") == "snapshot" and request.keys() <= {
             "action", "voice_events", "avatar_aim", "sprinting", "zone_epoch", native_guest_clock.WORLD_START,
             resident_avatar.REPORT,
+            native_package_handoff_journal.ACK,
             native_flashlight.GUEST_SOURCE, native_player_avatar.GUEST_LIGHTER, native_player_avatar.GUEST_VISOR,
             gameplay_snapshot.BASE, gameplay_snapshot.ROW_UPDATES, gameplay_snapshot.WORLD_UPDATES,
             gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.FIELD_UPDATES, native_map_preflight.VOTE,
@@ -2825,6 +2845,9 @@ class Host:
                         self.voice_audio.received(self.last_game, self.zone_epoch, member["pawn"], request["voice_events"])
                     if self.resident_native_host and resident_avatar.REPORT in request:
                         look_ack = self.avatar_looks.receive(self, character, request[resident_avatar.REPORT])
+                    if self.resident_native_host and native_package_handoff_journal.ACK in request:
+                        self.resident_package_handoff.acknowledge(self, character, member["pawn"],
+                                                                 request[native_package_handoff_journal.ACK])
                     if type(request.get("avatar_aim")) is bool:
                         native_player_avatar.guest_aim(self, character, member, request["avatar_aim"])
                     if native_player_avatar.GUEST_LIGHTER in request:
@@ -2893,14 +2916,18 @@ class Host:
             native_guest_inventory.ACTION, native_stock_door.ACTION, native_crate_outcome.REPORT, native_loot.CLAIM,
             native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS,
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
+            native_sealed_package.ACTION,
             native_guest_consumable.COOKED_MEAL,
             native_stock_quest_journal.PHOTO,
-            *native_resident_combat.ACTIONS,
+            native_flare.RESIDENT, *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
-            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS,
+            native_inventory.TAKE_AMMO, native_wallet.REPORT, *native_resident_barter.ACTIONS, native_resident_sewer.ACTION,
             native_broker.RESIDENT_INTERACT, native_broker.RESIDENT_ACCEPT,
             native_prop_carry.ACTION, native_prop_carry.AIM, native_resident_bags.RECOVER, native_resident_bags.PAGE,
+            native_mindcore_carry.ACTION,
+            native_resident_scientist.ACTION,
+            native_mindcore.PREFLIGHT, native_mindcore.UPLOAD, *native_mosby_tape.PREFLIGHTS, *native_mosby_tape.CONVERSIONS,
         ):
             return {"ok": False, "error": "native_host_action_unavailable"}
         if self.resident_native_host and action in ("native-quest-start", "native-quest-turnin"):
@@ -2925,6 +2952,9 @@ class Host:
                 return self.mindcore_carry.aim(character, carry)
             if carry.edge == "drop":
                 return self.mindcore_carry.release_authenticated(character, carry)
+            return self.enqueue_native_request(guest_id, request)
+        if (self.resident_native_host and action == native_resident_scientist.ACTION
+                and set(request) == {"action", "operation_id", "target"}):
             return self.enqueue_native_request(guest_id, request)
         if (action in (native_smg_hold.ACTION, native_smg_hold.AIM_ACTION)
                 and self.smg_holds and set(request) == {"action", "operation_id", "target"}):
@@ -3085,7 +3115,9 @@ class Host:
                     self, bridge, character, target, request["operation_id"], resident=self.resident_native_host,
                 )
             elif action == native_loot.LOCKPICK:
-                result = await native_loot.settle_lockpick(self, bridge, character, target, request["operation_id"])
+                result = await native_loot.settle_lockpick(
+                    self, bridge, character, target, request["operation_id"], resident=self.resident_native_host,
+                )
             elif action in native_loot.PRY_TOOL_ACTIONS.values():
                 async with self.smg_holds.lock if self.smg_holds is not None else contextlib.nullcontext():
                     result = await native_loot.use_vehicle_pry_tool(self, bridge, character, target, request["operation_id"], action)
@@ -3112,6 +3144,8 @@ class Host:
                     self, bridge, character, target, request["operation_id"], unequip=True)
             elif action == native_flare.ACTION:
                 result = await native_flare.perform(self, bridge, character, target, request["operation_id"])
+            elif action == native_flare.RESIDENT:
+                result = await native_flare.perform_resident(self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_guest_ui.ACTION:
                 result = await native_guest_ui.capture(self, bridge, character, target)
             elif action == native_guest_inventory.ACTION:
@@ -3122,6 +3156,9 @@ class Host:
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_resident_consumable.ACTION:
                 result = await self.guest_personal_consumables.apply(
+                    self, bridge, guest_id, character, request["operation_id"], target)
+            elif action == native_sealed_package.ACTION and self.resident_native_host:
+                result = await self.resident_sealed_packages.guest(
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_resident_passives.ACTION:
                 result = await self.guest_passive_ticks.apply(
@@ -3177,6 +3214,8 @@ class Host:
                 result = await native_mindcore.upload(self, bridge, character, target, request["operation_id"])
             elif action == native_mindcore_carry.ACTION and self.mindcore_carry:
                 result = await self.mindcore_carry.operate(character, native_mindcore_carry.Request.parse(target))
+            elif action == native_resident_scientist.ACTION and self.resident_native_host:
+                result = await native_resident_scientist.settle(self, bridge, character, target)
             elif action == native_prototype_drill.PREFLIGHT:
                 result = await native_prototype_drill.preflight(self, bridge, character, action, target)
             elif action in native_mosby_tape.CONVERSIONS:
@@ -3228,6 +3267,8 @@ class Host:
                                                           merchant=request.get("merchant"))
             elif action in native_resident_barter.ACTIONS and self.resident_native_host and self.native_shop_view:
                 result = await self.resident_barter.perform(self, bridge, guest_id, character, action, target, request["operation_id"])
+            elif action == native_resident_sewer.ACTION and self.resident_native_host:
+                result = await self.resident_sewer.perform(self, bridge, character, request["operation_id"], target)
             elif action in (native_npc_barter.OPEN, native_npc_barter.EXCHANGE):
                 result = await native_npc_barter.perform(self, bridge, character, action, target, request["operation_id"])
             elif action == native_loose_pickup.CLAIM:
@@ -5136,6 +5177,8 @@ class Host:
         self.relay = transport
         if self.resident_native_host:
             self.prop_carry_bridge = bridge
+            if self.mindcore_carry:
+                self.mindcore_carry.bridge = bridge
             pose_link = isinstance(transport, link.HostLink)
             if pose_link:
                 transport.set_prop_pose_handler(self.receive_prop_pose)
@@ -5154,6 +5197,8 @@ class Host:
                 await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
             finally:
                 self.prop_carry_bridge = None
+                if self.mindcore_carry:
+                    self.mindcore_carry.close()
                 if pose_link:
                     transport.set_prop_pose_handler(None)
                     transport.set_drop_pose_handler(None)
@@ -5433,6 +5478,8 @@ class Host:
                 raise RuntimeError(f"Host game exited with code {bridge.process.returncode}")
             await self.observe(bridge, transport)
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
+            if self.mindcore_carry:
+                self.mindcore_carry.maintain()
             if not self.stopping and self.last_game.get(resident_drops.CAPABILITY):
                 await self.service_resident_inventory_drops(bridge)
             buried_pending = self.last_game.get("native_buried_birth_pending")
@@ -5444,6 +5491,7 @@ class Host:
                            and not buried_pending
                            and not self.resident_placed_pickups.pending
                            and not self.resident_bags.pending
+                           and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)
                            and not (self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending)
                            and self.last_game.get("state") == "hosting" and pawn
                            and time.monotonic() - self.last_seen <= 1.5)
@@ -5460,21 +5508,32 @@ class Host:
                     self.resident_party.host_presses(self, bridge, bridge.resident_party_presses())
                     await self.resident_party.project(self, bridge)
                 await self.resident_quest_rewards.settle(self, bridge)
-                if self.last_game.get("map") == native_broker.BLACK_MARKET:
+                await self.resident_sealed_packages.poll_host(self, bridge)
+                await self.resident_package_handoff.poll(self, bridge)
+                area = self.last_game.get("map")
+                if area == native_lenny.AREA:
+                    await native_lenny.observe(self, bridge, resident=True)
+                elif area == native_spratt.AREA:
+                    await native_spratt.observe(self, bridge, resident=True)
+                if area in native_flood_jammer.OBJECTIVES:
+                    await native_flood_jammer.observe(self, bridge, resident=True)
+                if area == native_broker.BLACK_MARKET:
                     await self.service_resident_broker_station(bridge)
             if not self.stopping:
                 await self.service_resident_placed_pickups(bridge)
-                if not self.resident_placed_pickups.pending and not buried_pending:
+                if (not self.resident_placed_pickups.pending and not buried_pending and not self.resident_package_handoff.pending
+                        and not self.resident_sealed_packages.pending):
                     await self.service_native_rest_requests(bridge)
             if not self.stopping:
-                if not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending:
+                if (not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
+                        and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):
                     await self.service_resident_transport(bridge, transport)
                     if not self.stopping:
                         await self.service_authored_zone_requests(bridge, transport)
                 await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
                 if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
-                        and not buried_pending
+                        and not buried_pending and not self.resident_package_handoff.pending
                         and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
                     await self.resident_wipe.advance(self, bridge, transport)
                 if board and not self.stopping and not self.native_checkpoint_unsafe:
@@ -5796,7 +5855,7 @@ class Host:
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
-                 voice_revision, avatar_rows)
+                 voice_revision, avatar_rows, game.get(native_mushrooms.KEY))
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
             character: (tuple(self.guest_wallet_receipts.get(character, ())),
@@ -6580,6 +6639,9 @@ class Client:
         self.drum_fire_playback = native_drum_fire.ResidentPlayback()
         self.mobile_canister_playback = native_anomaly_effects.MobileCanisterPlayback()
         self.stock_explosion_playback = native_anomaly_effects.ResidentStockExplosionPlayback()
+        self.electrode_playback = native_anomaly_effects.ElectrodePlayback()
+        self.jammer_playback = native_flood_jammer.JammerPlayback()
+        self.angler_playback = native_anomaly_effects.AnglerPlayback()
         self.destructible_playback = native_destructibles.Playback()
         self.next_resident_destructible_projection = 0.0
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
@@ -6603,6 +6665,7 @@ class Client:
         self.shop_view = native_shop_view.ShopView() if invite.get("native_shop_view") else None
         self.npc_barter_view = native_npc_barter.View() if self.shop_view else None
         self.resident_barter_view = native_resident_barter_guest.GuestBarter() if self.shop_view else None
+        self.sewer_view = native_resident_sewer.GuestSewer()
         self.server_transitioning = False
         self.native_return_reservation: int | None = None
         self.native_return_retry_allowed = False
@@ -6619,6 +6682,9 @@ class Client:
         self.guest_held_input = native_smg_hold.GuestInput(self) if invite.get("native_guest_held_fire") else None
         self.melee_input = native_guest_melee.GuestInput(self) if guest_primary_input else None
         self.mindcore_carry = native_mindcore_carry.GuestInput(self) if invite.get("native_zones") else None
+        self.resident_tape = native_resident_tape.GuestTape(self)
+        self.resident_scientist = native_resident_scientist.GuestScientist(self)
+        self.resident_package_delivery = native_package_handoff_journal.GuestDelivery()
         self.prop_carry = native_prop_carry.Guest(self)
         self.last_primary_intent = 0
         self.last_stock_inventory_action = 0
@@ -6642,6 +6708,7 @@ class Client:
         self.pending_lockpick_unlocks: dict[int, str] = {}
         self.stock_door_requests = {}
         self.stock_door_view = native_stock_door.GuestView()
+        self.crate_unlock_view = native_loot.CrateUnlockView()
         self.next_resident_door_projection = 0.0
         self.next_resident_switch_projection = 0.0
         self.next_resident_weather_projection = 0.0
@@ -7159,6 +7226,10 @@ class Client:
                     await native_stock_switch.apply_interaction(self, reply.get(native_stock_switch.KEY), target.split("@", 1)[1])
                 except (OSError, RuntimeError, TimeoutError) as error:
                     self.control.event("native_stock_switch_projection_deferred", reason=str(error))
+        if (action == "native-quest-turnin" and area == native_resident_scientist.SCIENTIST_SHOP
+                and (self.host_session, self.zone_epoch) == (session, epoch)
+                and (award := reply.pop(native_resident_scientist.AWARD_KEY, None))):
+            self.resident_scientist.record(self.stock_interaction_scope(), reply.get("objective_owner"), award)
         cue = reply.pop(native_pickup_audio.KEY, None)
         if action == native_authored_pickup.ACTION and (
                 authored_visit is None or self.stock_interaction_scope() != authored_visit):
@@ -7409,6 +7480,7 @@ class Client:
             if scope is None or self.stock_interaction_scope() != scope:
                 return
             save_scope = self.last_game.get("save_scope")
+            await self.service_lockpick_results(scope, self.bridge.native_crate_inputs(), schedule=schedule_lockpick)
             intents = [(sequence, crate, "stock", "resident_stock_input")
                        for host_session, visit, selected, area, pawn, sequence, crate
                        in self.bridge.resident_crate_presses()
@@ -7480,7 +7552,7 @@ class Client:
         if len(report.encode("utf-8")) > native_crate_outcome.MAX_REPORT_BYTES:
             return await unavailable()
         try:
-            native_crate_outcome.decode_report(report, area)
+            native_crate_outcome.decode_report(report, area, resident=resident)
         except party.RuleError as error:
             self.control.event("native_loot_outcome_local_payload_unavailable", crate=crate, reason=str(error))
             return await unavailable()
@@ -7518,11 +7590,21 @@ class Client:
             return
         _, _, area, pawn = scope
         outcomes = {row["sequence"]: row for row in self.last_game.get(native_loot.LOCKPICK_INPUTS, ())}
+        resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        prefix = native_loot.LOCKPICK_RESIDENT_INPUT if resident else b"loot-lockpick\t"
         for record in inputs:
-            if not record.startswith(b"loot-lockpick\t"):
+            if not record.startswith(prefix):
                 continue
             try:
-                row = native_loot.parse_lockpick(record.decode("ascii").rstrip("\r\n").split("\t"))
+                fields = record.decode("ascii").rstrip("\r\n").split("\t")
+                if resident:
+                    row = native_loot.parse_resident_lockpick(fields)
+                    if (row["session"], row["epoch"], row["scope"]) != (
+                        scope[0], scope[1], self.last_game.get("save_scope")
+                    ):
+                        continue
+                else:
+                    row = native_loot.parse_lockpick(fields)
             except ValueError:
                 continue
             outcomes[row["sequence"]] = row
@@ -7533,8 +7615,8 @@ class Client:
                 return
             self.last_lockpick_result = sequence
             crate = row["crate"]
-            hinged = native_loot.lockpick_door(crate, area)
-            if schedule is not None and not schedule(row, local_feedback=not hinged):
+            hinged = row["kind"] == "door" if resident else native_loot.lockpick_door(crate, area)
+            if schedule is not None and not schedule(row, local_feedback=not hinged and not resident):
                 self.control.event("native_guest_lockpick_rejected", sequence=sequence, reason="stock_lockpick_backlog_full")
                 continue
             unlocked = row["unlocked"] == "1"
@@ -7544,7 +7626,7 @@ class Client:
                 continue
             try:
                 # Containers have a local stock result. Hinged doors apply the host's result.
-                if not hinged:
+                if not hinged and not resident:
                     await self.show_lockpick_feedback(crate, unlocked, hinged=False)
                 await self.finish_lockpick_result(scope, row)
             finally:
@@ -7553,10 +7635,13 @@ class Client:
     async def finish_lockpick_result(self, scope, row) -> None:
         session, epoch, area, pawn = scope
         crate, sequence = row["crate"], row["sequence"]
-        hinged = native_loot.lockpick_door(crate, area)
+        resident = "kind" in row
+        hinged = row["kind"] == "door" if resident else native_loot.lockpick_door(crate, area)
         unlocked = row["unlocked"] == "1"
         operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{pawn}:lockpick:{sequence}").hex
         target = "@".join((epoch, *(row[key] for key in ("crate", "guid", "unlocked", "quantity", "spent"))))
+        if resident:
+            target += "@" + row["kind"]
         try:
             if self.stock_interaction_scope() != scope:
                 return
@@ -7571,7 +7656,7 @@ class Client:
                     await self.cancel_gameplay_snapshot()
                     if self.stock_interaction_scope() == scope:
                         self.gameplay.setdefault(native_loot.VEHICLE_LOCKS, {})[crate] = False
-                if hinged and self.stock_interaction_scope() == scope:
+                if hinged and not resident and self.stock_interaction_scope() == scope:
                     await self.show_lockpick_feedback(crate, unlocked, hinged=True)
             self.control.event("native_guest_lockpick", sequence=sequence, milliseconds=elapsed, **result)
         except (ValueError, OSError, RuntimeError) as error:
@@ -7913,6 +7998,8 @@ class Client:
             if avatar:
                 request.update({resident_avatar.REPORT: avatar, "zone_epoch": self.zone_epoch})
                 self.next_avatar_attempt = now + .25
+            if package_ack := self.resident_package_delivery.acknowledge(self):
+                request.update({native_package_handoff_journal.ACK: package_ack, "zone_epoch": self.zone_epoch})
             if aim_update is not None:
                 request.update(avatar_aim=aim, zone_epoch=self.zone_epoch)
             if sprint_update is not None:
@@ -8025,6 +8112,8 @@ class Client:
             visit = self.stock_interaction_scope()
             if placed := self.gameplay.get(native_resident_placed_pickup.FRAME):
                 await self.resident_placed_pickup_view.project(self, placed)
+            if placement := self.gameplay.get(native_dead_drop.FRAME):
+                await self.resident_placed_pickup_view.project_quest(self, placement, visit)
             if acid := self.gameplay.get(native_anomaly_effects.ACID_POOLS):
                 await self.acid_pool_playback.project_resident(self, acid, visit)
             if fixed := self.gameplay.get(native_anomaly_effects.FIXED_EXPLOSIVES):
@@ -8035,6 +8124,12 @@ class Client:
                 await self.mobile_canister_playback.project_resident(self, mobile, visit)
             if anomaly_cues := self.gameplay.get(native_anomaly_effects.KEY):
                 await self.stock_explosion_playback.project(self, anomaly_cues, visit)
+            if electrodes := self.gameplay.get(native_anomaly_effects.ELECTRODE_ROSTER):
+                await self.electrode_playback.project(self, electrodes, visit)
+            if jammer := self.gameplay.get(native_flood_jammer.RESIDENT_STATE):
+                await self.jammer_playback.project(self, jammer, visit)
+            if angler := self.gameplay.get(native_anomaly_effects.ANGLER_COLORS):
+                await self.angler_playback.project(self, angler, visit)
             if rubble := self.gameplay.get(native_destructibles.KEY):
                 if now >= self.next_resident_destructible_projection:
                     try:
@@ -8045,6 +8140,8 @@ class Client:
                             self.control.event("native_destructible_projection_deferred", reason=str(error))
             if now >= self.next_resident_door_projection:
                 await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)
+            if unlocked := self.gameplay.get(native_loot.CRATE_UNLOCKS):
+                await self.crate_unlock_view.project(self, unlocked, visit)
             switches = self.gameplay.get(native_stock_switch.KEY)
             if (switches and visit is not None and self.stock_interaction_scope() == visit
                     and now >= self.next_resident_switch_projection):
@@ -8064,6 +8161,16 @@ class Client:
                         self.next_resident_weather_projection = time.monotonic() + 0.5
                         self.control.event("native_weather_projection_deferred", reason=str(error))
             if visit is not None and self.stock_interaction_scope() == visit and time.monotonic() - self.gameplay_seen < 3:
+                if self.guest_clock:
+                    try:
+                        await self.guest_clock.sync(self, resident=True)
+                    except LocalCommandDeferred:
+                        pass
+                    except (OSError, RuntimeError, ValueError) as error:
+                        self.guest_clock.next_refresh = time.monotonic() + 2
+                        self.control.event("native_guest_clock_projection_deferred", reason=str(error))
+                await self.pickup_playback.sync(self.bridge, self.control, self.last_game,
+                    self.gameplay.get(native_pickup_audio.KEY), visit[1], visit[0])
                 await self.voice_playback.sync(self.bridge, self.control, self.last_game,
                     self.gameplay.get(native_voice.KEY), visit[1], resident_session=visit[0])
                 if self.stock_interaction_scope() == visit:
@@ -8643,6 +8750,10 @@ class Client:
             return
         present = partial(view.present_claim, self, scope, claimed)
         try:
+            if credit := claimed.get("wallet_credit"):
+                native_resident_placed_pickup.verified_cash(class_path, credit)
+                await view.retire(self, scope, source, class_path)
+                return
             applied = False
             if isinstance(inventory, dict):
                 _, applied = await self.guest_ui.present_pickup(self, scope, operation, claimed, inventory, present)
@@ -8861,7 +8972,7 @@ class Client:
                     drops = self.resident_drop_motion.apply(drops, scope, take(), time.monotonic())
                 snapshot = await self.world_loot.sync(
                     self.bridge, game, stock, generation, zone, active=fresh, timing=timing, resident=metadata,
-                    player_drops=drops,
+                    player_drops=drops, mushroom_frame=gameplay.get(native_mushrooms.KEY),
                     resident_drop_actors={key: row["local_actor"] for key, row in drops.items() if "local_actor" in row},
                     resident_drop_motion={key: row["moving"] for key, row in drops.items() if "moving" in row})
             else:
@@ -9033,6 +9144,8 @@ class Client:
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         if resident and action == native_guest_drop_record.PICKUP_ACTION:
             action, target = resident_drops.CLAIM, f"{scope[1]}@{claim}"
+        elif resident and action == native_mushrooms.CLAIM:
+            action = native_resident_placed_pickup.ACTION
         if action == native_loot.CLAIM:
             guid, _, crate = claim.partition("@")
             if resident:
@@ -9054,7 +9167,8 @@ class Client:
         try:
             return await send()
         except link.LinkError:
-            if resident and action in (native_loot.CLAIM, resident_drops.CLAIM) and self.stock_interaction_scope() == scope:
+            if (resident and action in (native_loot.CLAIM, resident_drops.CLAIM, native_resident_placed_pickup.ACTION)
+                    and self.stock_interaction_scope() == scope):
                 return await send()
             raise
         except ValueError as error:
@@ -9110,7 +9224,8 @@ class Client:
             source = self.world_loot.items.get(loot[1])
             resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
             metadata = self.resident_world_loot_metadata(scope) if resident else None
-            if resident and (not metadata or action not in (native_loot.CLAIM, native_guest_drop_record.PICKUP_ACTION)):
+            if resident and (not metadata or action not in (
+                    native_loot.CLAIM, native_guest_drop_record.PICKUP_ACTION, native_mushrooms.CLAIM)):
                 raise ValueError("native_world_loot_intent_stale")
             if target.endswith(":heard"):
                 self.pickup_playback.remember_preview(self.control, scope[2], scope[1], scope[0], operation)
@@ -9118,11 +9233,17 @@ class Client:
             cue = result.pop(native_pickup_audio.KEY, None)
             if self.stock_interaction_scope() == scope and (not resident or self.resident_world_loot_metadata(scope) == metadata):
                 inventory = result.pop(native_inventory_grant.PICKUP, None)
-                if resident and action == native_guest_drop_record.PICKUP_ACTION:
-                    claimed = result.get(native_guest_drop.RESULT, {})
-                    if (not source or claimed.get("drop_id") != claim or claimed.get("class_path") != source.class_path
-                            or claimed.get("claimed_by") != self.invite["character_id"] or not isinstance(inventory, dict)):
-                        raise RuntimeError("The reclaimed stock drop did not match the requested item")
+                if resident and action in (native_guest_drop_record.PICKUP_ACTION, native_mushrooms.CLAIM):
+                    if action == native_mushrooms.CLAIM:
+                        claimed = result.get(native_loose_pickup.PROOF, {})
+                        _, marker, _ = native_resident_placed_pickup.parse_target(claim)
+                        matches = claimed.get("actor") == marker and claimed.get("owner") == self.invite["character_id"]
+                    else:
+                        claimed = result.get(native_guest_drop.RESULT, {})
+                        matches = claimed.get("drop_id") == claim and claimed.get("claimed_by") == self.invite["character_id"]
+                    if (not matches or not source or claimed.get("class_path") != source.class_path
+                            or not isinstance(inventory, dict)):
+                        raise RuntimeError("The confirmed world pickup did not match the requested item")
                     present = partial(self.world_loot.present_claim, self, self.bridge, loot, operation, None,
                                       generation=scope[0], source=source, resident=metadata)
                     try:
@@ -9363,6 +9484,7 @@ class Client:
             await self.cooked_meals.close()
             if self.resident_barter_view:
                 await self.resident_barter_view.close()
+            await self.sewer_view.close()
             await self.guest_ui.close()
             await self.guest_wallet.close()
             await self.guest_quest_rewards.close()
@@ -9454,6 +9576,9 @@ class Client:
                 await native_guest_weapon.service_equipment_selection(self, active and inventory_ready)
             if self.mindcore_carry:
                 await self.mindcore_carry.poll(active)
+            await self.resident_tape.poll(active and inventory_ready)
+            await self.resident_scientist.poll(active and inventory_ready)
+            await self.resident_package_delivery.poll(self, active and inventory_ready)
             self.prop_carry.poll(active)
             await self.sync_primary_scope(active)
             if (self.bridge.local_bridge is None
@@ -9501,6 +9626,8 @@ class Client:
                 await self.resident_barter_view.sync(self, active and not self.stopping, barter_events)
             elif self.npc_barter_view:
                 await self.npc_barter_view.sync(self, active and not self.stopping and time.monotonic() - self.gameplay_seen < 2)
+            if active and resident_guest and self.last_game.get("map") == native_resident_sewer.CISTERN:
+                await self.sewer_view.sync(self, self.bridge.resident_sewer_events())
             if self.mosby_station:
                 current = active and not self.stopping and self.host_session and self.zone_epoch and time.monotonic() - self.gameplay_seen < 2
                 epoch = f"{self.host_session}:{self.zone_epoch}"
@@ -9627,7 +9754,8 @@ def guest_engine_options(work: Path, invite: dict, *, native_zones: bool = False
                 guest_reload_input=guest_reload_input, guest_inventory_view=guest_inventory_view,
                 native_shop_view=invite.get("native_shop_view", False), guest_primary_input=guest_primary_input,
                 native_loot_input=native_loot_input, broker_input=broker_input, native_wipe_view=wipe_view_enabled,
-                guest_clock=native_zones and staged_script(work, "native_guest_clock.lua"), guest_held_fire=guest_held_fire,
+                guest_clock=native_zones and (lua_free or staged_script(work, "native_guest_clock.lua")),
+                guest_held_fire=guest_held_fire,
                 native_mosby_station=mosby_station_enabled, native_mindcore_view=mindcore_view_enabled,
                 guest_mre=invite.get("native_guest_mre", False))
 

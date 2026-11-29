@@ -5,22 +5,56 @@
 #include <array>
 #include <string_view>
 
-namespace RC::Unreal { class AActor; }
+namespace RC::Unreal { class AActor; class UWorld; }
 
 namespace silverfish::stock_explosion_cue
 {
+    inline constexpr auto frag = STR("/Game/Assets/PFX/FX_Blast_FragGrenade_Converted.FX_Blast_FragGrenade_Converted");
+    inline constexpr auto grenade = STR("/Game/Assets/Sounds/MetaSounds/MS_Grenade01.MS_Grenade01");
+    inline constexpr auto pop = STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Pop.MS_Blast_Pop");
+    inline constexpr auto observer_absorb = STR("/Game/Assets/Sounds/CUEs/Blast_Cues/ObserverAbsorb_Cue.ObserverAbsorb_Cue");
+    inline constexpr auto attenuation = STR("/Game/Assets/Sounds/SoundClasses/Blast_Attenuation.Blast_Attenuation");
+    inline constexpr auto meta_sound = STR("/Script/MetasoundEngine.MetaSoundSource");
+    inline constexpr auto sound_cue = STR("/Script/Engine.SoundCue");
+
     struct Media
     {
         std::string_view kind;
         const RC::CharType *particle, *sound;
+        const RC::CharType* falloff{attenuation};
+        const RC::CharType* sound_class{meta_sound};
+        double range{500100};
     };
 
-    inline constexpr auto frag = STR("/Game/Assets/PFX/FX_Blast_FragGrenade_Converted.FX_Blast_FragGrenade_Converted");
-    inline constexpr auto grenade = STR("/Game/Assets/Sounds/MetaSounds/MS_Grenade01.MS_Grenade01");
-    inline constexpr auto pop = STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Pop.MS_Blast_Pop");
-    inline constexpr auto attenuation = STR("/Game/Assets/Sounds/SoundClasses/Blast_Attenuation.Blast_Attenuation");
-    inline constexpr auto meta_sound = STR("/Script/MetasoundEngine.MetaSoundSource");
+    struct GlassShape
+    {
+        std::array<double, 3> rotation;
+        double length;
+        std::array<double, 3> break_point;
+    };
+
     inline constexpr std::array profiles{
+        Media{"charge", STR("/Game/Assets/PFX/NI_Starburst_Charge.NI_Starburst_Charge"),
+            STR("/Game/Assets/Sounds/CUEs/Anomally_Cue/Starburst_Charge_Cue.Starburst_Charge_Cue"), nullptr, sound_cue, 4000},
+        Media{"blast", frag, grenade},
+        Media{"wandering", STR("/Game/Assets/PFX/NI_Singularity_01.NI_Singularity_01"),
+            STR("/Game/Assets/Sounds/CUEs/Blast_Cues/Teleport_Cue.Teleport_Cue"), nullptr, sound_cue},
+        Media{"glassthread", STR("/Game/Assets/PFX/NI_ThreadSnap.NI_ThreadSnap"),
+            STR("/Game/Assets/Sounds/CUEs/Anomally_Cue/ThreadSnap_Cue.ThreadSnap_Cue"),
+            STR("/Game/Assets/Sounds/SoundClasses/Default_Attenuation.Default_Attenuation"), sound_cue, 8000},
+        Media{"vortex", STR("/Game/Assets/PFX/NI_Singularity_01.NI_Singularity_01"),
+            observer_absorb, attenuation, sound_cue},
+        Media{"observersparks", STR("/Game/Assets/PFX/NI_Sparks.NI_Sparks"), observer_absorb, attenuation, sound_cue},
+        Media{"observerred", STR("/Game/Assets/PFX/FX_Blast_Pulse_Red.FX_Blast_Pulse_Red"), observer_absorb, attenuation, sound_cue},
+        Media{"observergreen", STR("/Game/Assets/PFX/FX_Blast_Pulse_Green.FX_Blast_Pulse_Green"), observer_absorb, attenuation, sound_cue},
+        Media{"observerblue", STR("/Game/Assets/PFX/FX_Blast_PulseGrenade_Converted.FX_Blast_PulseGrenade_Converted"),
+            observer_absorb, attenuation, sound_cue},
+        Media{"observerpurple", STR("/Game/Assets/PFX/FX_Blast_Pulse_Purple.FX_Blast_Pulse_Purple"), observer_absorb, attenuation, sound_cue},
+        Media{"observergold", STR("/Game/Assets/PFX/FX_Blast_Pulse_Gold.FX_Blast_Pulse_Gold"), observer_absorb, attenuation, sound_cue},
+        Media{"electrode", STR("/Game/Assets/PFX/FX_Blast_PulseGrenade_Converted.FX_Blast_PulseGrenade_Converted"),
+            STR("/Game/Assets/Sounds/MetaSounds/MS_ElectricBlast.MS_ElectricBlast"),
+            STR("/Game/Assets/Sounds/SoundClasses/Weapon_ShortRange_Attenuation.Weapon_ShortRange_Attenuation"),
+            meta_sound, 8100},
         Media{"fueldrum", frag, grenade},
         Media{"canister", frag, pop},
         Media{"pipebomb", frag, grenade},
@@ -40,4 +74,7 @@ namespace silverfish::stock_explosion_cue
 
     // Plays stock presentation assets. The gameplay graph runs on the authority.
     unsigned play(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location, double scale, double volume);
+    unsigned play_glass(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location,
+        const GlassShape& shape);
+    void maintain_charges(RC::Unreal::UWorld* world);
 }

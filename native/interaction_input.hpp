@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace RC::LuaMadeSimple
@@ -36,6 +37,19 @@ namespace silverfish::native_interaction_input
     std::optional<ResidentPress> peek_resident_interaction();
     std::optional<std::uint64_t> reserve_resident_interaction_sequence();
     bool consume_resident_interaction(std::uint64_t sequence);
+
+    enum class SewerInput { enter, response, offer };
+    struct ResidentSewerPress
+    {
+        std::uint64_t sequence{};
+        SewerInput kind{};
+        int ordinal{};
+    };
+    std::optional<ResidentSewerPress> peek_resident_sewer(RC::Unreal::UObject* pawn);
+    bool consume_resident_sewer(std::uint64_t sequence);
+    // The stock renderer supplies its exact indexed choice widgets.
+    bool bind_resident_sewer_menu(RC::Unreal::UObject* pawn, std::uint64_t trigger,
+        RC::Unreal::UObject* menu, bool dialogue, std::span<RC::Unreal::UObject* const> choices);
     void clear_resident_interaction();
     bool resident_loose_pickup_active(RC::Unreal::UObject* pawn);
     bool resident_interaction_in_reach(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor,
@@ -57,6 +71,7 @@ namespace silverfish::native_interaction_input
     RC::Unreal::UWorld* current_listen_world();
     bool consume_current_press(RC::Unreal::UObject* pawn);
     RC::Unreal::UObject* current_local_pawn(std::uintptr_t address);
+    bool is_resident_pawn(RC::Unreal::UObject* pawn, bool host);
     RC::Unreal::UObject* current_guest_pawn(std::uintptr_t address);
     bool local_interaction_in_reach(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor, RC::Unreal::UObject* component);
     bool guest_interaction_in_reach(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor, RC::Unreal::UObject* component);

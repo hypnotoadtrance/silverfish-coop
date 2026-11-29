@@ -130,6 +130,9 @@ def _same_guest(host, actor, pawn):
 
 
 def _unlocked(host, profile):
+    if getattr(host, "resident_native_host", False):
+        # The native stock station checks the actual canonical stage and authored recipe.
+        return
     if profile == DRILL and not drill_download_unlocked(host.party):
         raise party.RuleError("native_drill_test_results_durable_completion_required")
     if profile == INSTRUCTIONS:
@@ -141,6 +144,11 @@ def _unlocked(host, profile):
 
 async def _command(host, bridge, verb, pawn, *args):
     profile = PREFLIGHTS.get(verb) or CONVERSIONS.get(verb)
+    if profile and getattr(host, "resident_native_host", False) and pawn != host.last_game.get("pawns", {}).get("local", {}).get("name"):
+        from . import native_resident_tape
+
+        return await native_resident_tape.stock(host, bridge, pawn, native_resident_tape.STATION_KIND[profile],
+                                                 verb.rsplit("-", 1)[-1], *args)
     key, area, actor_key, expected = ((profile.key, profile.map, "station", profile.station) if profile
                                       else ("native_mosby_readings", SCIENTIST_SHOP, "board", BOARD))
     snapshot = await bridge.command(verb, pawn, *args, timeout=7)
@@ -205,14 +213,18 @@ async def convert(host, bridge, character, blank_guid, operation, *, profile=STO
     if previous:
         if previous["owner"] != character:
             raise party.RuleError("native_mosby_tape_blank_already_exchanged")
-        await _command(host, bridge, preflight, pawn, blank_guid)
+        if getattr(host, "resident_native_host", False):
+            await _command(host, bridge, exchange, pawn, blank_guid, previous["filled_guid"])
+        else:
+            await _command(host, bridge, preflight, pawn, blank_guid)
         return {"effect": profile.effect + "_already_exchanged", **previous}
     host.transitioning = True
     try:
         before = await _command(host, bridge, preflight, pawn, blank_guid)
         if before["blank_guid"] != blank_guid:
             raise party.RuleError("native_mosby_tape_blank_not_owned")
-        defer_save = native_wire_quest.defer_reward_save(host)
+        resident = getattr(host, "resident_native_host", False)
+        defer_save = resident or native_wire_quest.defer_reward_save(host)
         if defer_save:
             if character != "host" and not await native_wire_quest._retain_reward_guest(host, bridge, character, pawn):
                 raise party.RuleError("native_mosby_tape_exact_guest_required")
@@ -231,7 +243,8 @@ async def convert(host, bridge, character, blank_guid, operation, *, profile=STO
             after = await _command(host, bridge, exchange, pawn, blank_guid, product)
         except RuntimeError as error:
             if str(error).startswith(("native_mosby_tape_", "stone_maze_tape_", "eather_pump_", "drill_test_results_",
-                                      "native_mindcore_refused_", "drill_instructions_", "stock_drill_instructions_")):
+                                      "native_mindcore_refused_", "drill_instructions_", "stock_drill_instructions_")) or (
+                    resident and str(error).startswith("stock_")):
                 host.native_checkpoint_unsafe = False
                 raise party.RuleError(str(error)) from error
             raise

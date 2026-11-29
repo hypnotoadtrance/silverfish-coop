@@ -1,4 +1,5 @@
 #include "guest_item.hpp"
+#include "borough_barter.hpp"
 #include "campaign_npc.hpp"
 #include "drop_item_class.hpp"
 #include "guest_armor.hpp"
@@ -7,7 +8,9 @@
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
 #include "interaction_input.hpp"
+#include "lenny_quest.hpp"
 #include "loot_escrow.hpp"
+#include "resident_stash_schema.hpp"
 #include "stock_board_contract.hpp"
 
 #include <algorithm>
@@ -31,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1911,6 +1915,7 @@ namespace
         call.breacher->SetPropertyValueInContainer(data, breach->GetPropertyValueInContainer(defaults));
         Unreal::FWeakObjectPtr lifetime{target};
         Unreal::FWeakObjectPtr owner_lifetime{owner};
+        const silverfish::native_lenny_quest::ResidentBallisticContact contact{target, context.pawn, projectile};
         target->ProcessEvent(call.function, data);
         auto* remaining = lifetime.Get();
         if (!live(remaining)) return "defeated";
@@ -3290,6 +3295,16 @@ namespace
         HoldClock::time_point deadline{};
     };
     LocalFlareIntent local_flare;
+    struct ResidentThrowable
+    {
+        Unreal::FWeakObjectPtr pawn, save, actor, type;
+        Guid guid{};
+        std::uint64_t sequence{};
+        int slot{}, before{}, fuse_ms{-1};
+        bool toss{}, consumed{};
+        HoldClock::time_point deadline{};
+    };
+    thread_local std::deque<ResidentThrowable> resident_throws;
     std::uint64_t flare_sequence{};
     std::array flare_hooks{Hook::ERROR_ID, Hook::ERROR_ID};
 
@@ -3299,8 +3314,17 @@ namespace
         if (!function || function->GetFName() != spawn || !parameters || !live(actor) ||
             !Unreal::IsInGameThreadRaw()) return;
         auto* pawn = object(actor, STR("Player_Ref"));
-        if (!pawn || silverfish::native_interaction_input::current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) != pawn ||
+        const bool resident = silverfish::native_interaction_input::is_resident_pawn(pawn, false);
+        if (!pawn || (!resident && silverfish::native_interaction_input::current_guest_pawn(
+                reinterpret_cast<std::uintptr_t>(pawn)) != pawn) ||
             object(pawn, STR("EquipedItem")) != actor || !throwable_projectile(actor->GetClassPrivate(), actor)) return;
+        if (resident && (resident_throws.size() >= 16 || std::ranges::any_of(resident_throws, [&](const auto& entry) {
+                return !entry.consumed && entry.actor.Get() == actor;
+            })))
+        {
+            iteration.PreventOriginalFunctionCall();
+            return;
+        }
         ThrowableCall call{grenade_spawn_path};
         if (!call.valid() || call.function != function) return;
         const bool toss = call.toss->GetPropertyValueInContainer(parameters);
@@ -3336,11 +3360,16 @@ namespace
         const auto* row = slots.GetRawPtr(inventory.equipment_index);
         const auto guid = inventory.identity(row);
         const auto ammo = inventory.ammo->GetPropertyValueInContainer(row);
-        if (guid == Guid{} || inventory.row_class(row) != context.weapon || ammo < 1) return;
+        auto* held_ammo = field<Unreal::FIntProperty>(actor, STR("Ammo"));
+        if (guid == Guid{} || inventory.row_class(row) != context.weapon || ammo < 1 ||
+            (resident && (!held_ammo || held_ammo->GetPropertyValueInContainer(actor) != ammo))) return;
         iteration.PreventOriginalFunctionCall();
         if (!iteration.OriginalFunctionCallPrevented()) return;
-        local_flare = {pawn, context.save, context.weapon, guid, ++flare_sequence, toss, fuse_ms,
-            HoldClock::now() + std::chrono::seconds(2)};
+        const auto deadline = HoldClock::now() + std::chrono::seconds(3);
+        if (resident)
+            resident_throws.push_back({pawn, context.save, actor, context.weapon, guid, ++flare_sequence,
+                inventory.equipment_index, ammo, fuse_ms, toss, false, deadline});
+        else local_flare = {pawn, context.save, context.weapon, guid, ++flare_sequence, toss, fuse_ms, deadline};
         // With an empty ThrownNade, stock restores the hand pose without debiting inventory.
         ThrowableCall cleanup{grenade_throw_path};
         if (cleanup.valid() && !live(object(actor, STR("ThrownNade")))) cleanup.invoke(actor, toss);
@@ -3349,6 +3378,83 @@ namespace
     void flare_script_pre(HoldHook& iteration, Unreal::UObject* actor, Unreal::FFrame& frame, void*)
     {
         intercept_flare(iteration, actor, frame.Node(), frame.Locals());
+    }
+
+    bool install_throw_hooks()
+    {
+        if (flare_hooks[0] == Hook::ERROR_ID)
+            flare_hooks[0] = Hook::RegisterProcessEventPreCallback(intercept_flare,
+                {false, false, STR("SilverfishCoopNative"), STR("Route the stock guest throwable spawn")});
+        if (flare_hooks[1] == Hook::ERROR_ID)
+            flare_hooks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(flare_script_pre,
+                {false, false, STR("SilverfishCoopNative"), STR("Route the stock guest throwable Blueprint call")});
+        return std::ranges::all_of(flare_hooks, [](auto id) { return id != Hook::ERROR_ID; });
+    }
+
+    void retire_empty_throwable(Unreal::UObject* pawn, Unreal::UObject* actor, Unreal::FObjectProperty* held)
+    {
+        if (object(pawn, STR("EquipedItem")) != actor) return;
+        if (live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false))
+            static_cast<Unreal::AActor*>(actor)->K2_DestroyActor();
+        auto* value = held->ContainerPtrToValuePtr<void>(pawn);
+        if (held->GetObjectPropertyValue(value) == actor) held->SetObjectPropertyValue(value, nullptr);
+    }
+
+    bool consume_local_throwable(ResidentThrowable& record, Unreal::UObject* pawn, Unreal::UObject* save)
+    {
+        auto* actor = record.actor.Get();
+        auto* type = Unreal::Cast<Unreal::UClass>(record.type.Get());
+        Context context{};
+        context.pawn = pawn;
+        context.save = save;
+        context.world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
+        context.instance = object(context.world, STR("OwningGameInstance"));
+        context.weapon = type;
+        Inventory inventory;
+        if (!live(type) || !live(actor) || object(pawn, STR("Save")) != save ||
+            object(context.instance, STR("SaveSlot_Ref")) != save || !bind_inventory(context, inventory).empty())
+            return false;
+        inventory.equipment_index = record.slot;
+        if (equipped(context, inventory) != actor) return false;
+        auto* array = inventory.equipment->ContainerPtrToValuePtr<void>(save);
+        Unreal::FScriptArrayHelper slots(inventory.equipment, array);
+        if (record.slot >= slots.Num()) return false;
+        auto* row = slots.GetRawPtr(record.slot);
+        auto* ammo = field<Unreal::FIntProperty>(actor, STR("Ammo"));
+        auto* reference = field<Unreal::FObjectProperty>(pawn, STR("EquipedItem"));
+        if (inventory.identity(row) != record.guid || inventory.row_class(row) != type ||
+            inventory.ammo->GetPropertyValueInContainer(row) != record.before ||
+            !ammo || ammo->GetPropertyValueInContainer(actor) != record.before || !reference) return false;
+
+        auto* method = find<Unreal::UFunction>(
+            STR("/Game/Classes/Equipment/Equipment_Master_BP.Equipment_Master_BP_C:Consume"));
+        auto* amount = input<Unreal::FIntProperty>(method, STR("AmountToConsume"), 0);
+        auto* removed = field<Unreal::FBoolProperty>(method, STR("Remove"));
+        const Unreal::FName name{STR("Consume"), Unreal::FNAME_Find};
+        alignas(8) std::array<std::byte, 8> params{};
+        if (!amount || !removed || actor->GetFunctionByNameInChain(name) != method ||
+            method->GetNumParms() != 2 || method->GetParmsSize() < 5 || method->GetParmsSize() > params.size() ||
+            method->GetReturnProperty() || method->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            removed->GetOffset_Internal() != 4 ||
+            !removed->HasAllPropertyFlags(Unreal::CPF_Parm | Unreal::CPF_OutParm)) return false;
+        amount->SetPropertyValueInContainer(params.data(), 1);
+        // Complete the stock release on the next game tick, after SpawnNade's
+        // parent graph has returned. The guest need not wait for a network reply.
+        actor->ProcessEvent(method, params.data());
+        if (!live(pawn) || !live(save) || object(pawn, STR("Save")) != save) return false;
+        Unreal::FScriptArrayHelper updated(inventory.equipment, array);
+        if (record.slot >= updated.Num()) return false;
+        const auto* after = updated.GetRawPtr(record.slot);
+        if (record.before == 1)
+        {
+            if (inventory.identity(after) != Guid{} || inventory.row_class(after)) return false;
+            retire_empty_throwable(pawn, actor, reference);
+        }
+        else if (inventory.identity(after) != record.guid || inventory.row_class(after) != type ||
+                 inventory.ammo->GetPropertyValueInContainer(after) != record.before - 1 ||
+                 !live(record.actor.Get()) || ammo->GetPropertyValueInContainer(actor) != record.before - 1)
+            return false;
+        return record.consumed = true;
     }
 
     int take_flare(const Lua& lua)
@@ -3373,35 +3479,39 @@ namespace
         return 4;
     }
 
-    int throw_flare(const Lua& lua)
+    silverfish::native_guest_item::DetachedThrowable spawn_detached_throwable(
+        Context& context, std::string_view guid, std::string_view expected_class, int expected_before, bool toss, int fuse_ms)
     {
-        const auto refuse = [&](std::string_view reason) { return result(lua, false, reason); };
-        const auto arguments = lua.get_stack_size();
-        if (!env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") || !Unreal::IsInGameThreadRaw() ||
-            (arguments != 4 && arguments != 5) || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_string(3) ||
-            !lua.is_bool(4) || (arguments == 5 && !lua.is_integer(5)))
-            return refuse("native_guest_flare_refused_scope");
-        const auto pawn = lua.get_integer(), save = lua.get_integer();
-        Context context{};
-        if (pawn <= 0 || save <= 0 || !parse_guid(lua.get_string(), context.guid) ||
-            !resolve_owner(context, pawn, save).empty() || !ready_pawn(context))
-            return refuse("native_guest_flare_refused_owner");
-        const bool toss = lua.get_bool();
+        using Response = silverfish::native_guest_item::DetachedThrowable;
+        const auto refuse = [](std::string_view reason) { return Response{false, reason}; };
         Inventory inventory;
         if (!locate(context, inventory).empty() || !inventory.item || inventory.equipment_index < 0 ||
             inventory.equipment_index >= quick_slots) return refuse("native_guest_flare_refused_slot");
         context.weapon = Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item));
         auto* actor = equipped(context, inventory);
+        if (!live(context.weapon) || (!expected_class.empty() &&
+            RC::to_utf8_string(context.weapon->GetPathName()) != expected_class))
+            return refuse("native_guest_flare_refused_equipment");
+        if (!actor && expected_before > 0)
+        {
+            const auto selected = silverfish::native_guest_item::select_detached_equipment(
+                context.pawn, context.save, guid);
+            if (!selected.accepted) return refuse("native_guest_flare_refused_equipment_selection");
+            Inventory selected_inventory;
+            if (!locate(context, selected_inventory).empty() || !selected_inventory.item)
+                return refuse("native_guest_flare_refused_equipment_selection");
+            inventory = std::move(selected_inventory);
+            actor = equipped(context, inventory);
+        }
         auto* projectile_class = throwable_projectile(context.weapon, actor);
         auto* ammo = field<Unreal::FIntProperty>(actor, STR("Ammo"));
         const auto before = inventory.ammo->GetPropertyValueInContainer(inventory.item);
-        if (!projectile_class || !ammo || before < 1 ||
+        if (!projectile_class || !ammo || before < 1 || (expected_before > 0 && before != expected_before) ||
             ammo->GetPropertyValueInContainer(actor) != before) return refuse("native_guest_flare_refused_equipment");
-        const auto fuse_ms = arguments == 5 ? lua.get_integer() : -1;
         const bool carries_fuse = carries_throwable_fuse(actor);
         auto* fuse = carries_fuse ? field<Unreal::FFloatProperty>(actor, STR("FuseTime_Player")) : nullptr;
         auto* cook = carries_fuse ? field<Unreal::FDoubleProperty>(actor, STR("CookTime")) : nullptr;
-        if ((arguments == 5) != carries_fuse || (carries_fuse &&
+        if ((fuse_ms >= 0) != carries_fuse || (carries_fuse &&
             (!fuse || !cook || fuse_ms < 0 || fuse_ms > max_throwable_fuse_ms)))
             return refuse("native_guest_flare_refused_fuse");
         ThrowableCall call{grenade_spawn_path};
@@ -3409,6 +3519,7 @@ namespace
         if (!call.valid() || !equipped_property) return refuse("native_guest_flare_refused_schema");
         const auto slot = inventory.equipment_index;
         auto* previous = object(actor, STR("ThrownNade"));
+        const Unreal::FWeakObjectPtr original_receiver{actor};
 
         using Value = std::unique_ptr<void, PropertyDeleter>;
         auto* host_inventory = inventory.equipment->ContainerPtrToValuePtr<void>(context.stock);
@@ -3433,7 +3544,7 @@ namespace
             }
         }
         else call.invoke(actor, toss);
-        auto* spawned = object(actor, STR("ThrownNade"));
+        auto* spawned = object(original_receiver.Get(true), STR("ThrownNade"));
         Unreal::FScriptArrayHelper slots(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
         auto* after = slot < slots.Num() ? slots.GetRawPtr(slot) : nullptr;
         const bool remaining = after && (before > 1
@@ -3451,23 +3562,38 @@ namespace
             if (!applied_fuse || std::abs(applied_fuse->GetPropertyValueInContainer(spawned) - fuse_ms / 1000.0) > .001)
                 return refuse("mutation_unverified_native_guest_flare_fuse");
         }
-        if (before == 1 && object(context.pawn, STR("EquipedItem")) == actor)
+        if (before == 1) retire_empty_throwable(context.pawn, actor, equipped_property);
+        return {true, "thrown", before, before - 1, fuse_ms,
+            RC::to_utf8_string(context.weapon->GetPathName()), RC::to_utf8_string(spawned->GetPathName())};
+    }
+
+    int throw_flare(const Lua& lua)
+    {
+        const auto arguments = lua.get_stack_size();
+        if (!env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") || !Unreal::IsInGameThreadRaw() ||
+            (arguments != 4 && arguments != 5) || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_string(3) ||
+            !lua.is_bool(4) || (arguments == 5 && !lua.is_integer(5)))
+            return result(lua, false, "native_guest_flare_refused_scope");
+        const auto pawn = lua.get_integer(), save = lua.get_integer();
+        const auto guid = lua.get_string();
+        Context context{};
+        if (pawn <= 0 || save <= 0 || !parse_guid(guid, context.guid) ||
+            !resolve_owner(context, pawn, save).empty() || !ready_pawn(context))
+            return result(lua, false, "native_guest_flare_refused_owner");
+        const bool toss = lua.get_bool();
+        const auto fuse_ms = arguments == 5 ? lua.get_integer() : -1;
+        if ((arguments == 5 && fuse_ms < 0) || fuse_ms > max_throwable_fuse_ms)
+            return result(lua, false, "native_guest_flare_refused_fuse");
+        const auto thrown = spawn_detached_throwable(context, guid, {}, 0, toss, static_cast<int>(fuse_ms));
+        if (!thrown.accepted) return result(lua, false, thrown.status);
+        result(lua, true, thrown.status);
+        lua.set_integer(thrown.before);
+        lua.set_integer(thrown.after);
+        lua.set_string(thrown.item_class);
+        lua.set_string(thrown.projectile);
+        if (thrown.fuse_ms >= 0)
         {
-            // Stock depletion can leave the retired hand actor in an empty detached slot.
-            // Keep any replacement that stock equipment selection already installed.
-            if (live(actor)) static_cast<Unreal::AActor*>(actor)->K2_DestroyActor();
-            auto* held = equipped_property->ContainerPtrToValuePtr<void>(context.pawn);
-            if (equipped_property->GetObjectPropertyValue(held) == actor)
-                equipped_property->SetObjectPropertyValue(held, nullptr);
-        }
-        result(lua, true, "thrown");
-        lua.set_integer(before);
-        lua.set_integer(before - 1);
-        lua.set_string(RC::to_utf8_string(context.weapon->GetPathName()));
-        lua.set_string(RC::to_utf8_string(spawned->GetPathName()));
-        if (fuse)
-        {
-            lua.set_integer(fuse_ms);
+            lua.set_integer(thrown.fuse_ms);
             return 7;
         }
         return 6;
@@ -3721,9 +3847,9 @@ namespace
         std::vector<ContainerResultRow> results;
     };
 
-    std::string decode_container_row(std::string_view encoded)
+    std::string decode_container_row(std::string_view encoded, std::size_t text_limit = max_container_row_text)
     {
-        if (encoded.empty() || encoded.size() % 2 || encoded.size() > max_container_row_text * 2) return {};
+        if (encoded.empty() || encoded.size() % 2 || encoded.size() > text_limit * 2) return {};
         std::string text;
         text.reserve(encoded.size() / 2);
         for (std::size_t index = 0; index < encoded.size(); index += 2)
@@ -4704,18 +4830,12 @@ namespace
         return loaded >= -1 ? std::optional{loaded} : std::nullopt;
     }
 
-    int settle_lockpick(const Lua& lua)
+    silverfish::native_guest_item::LockpickAccounting settle_stock_lockpick(
+        Context& context, std::int64_t reported_units, bool spent)
     {
-        const auto refuse = [&](std::string_view reason) { return result(lua, false, reason); };
-        if (!env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") || !Unreal::IsInGameThreadRaw() ||
-            lua.get_stack_size() != 5 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_string(3) ||
-            !lua.is_integer(4) || !lua.is_bool(5)) return refuse("stock_lockpick_refused_arguments");
-        const auto pawn = lua.get_integer(), save = lua.get_integer();
-        Context context;
-        if (pawn <= 0 || save <= 0 || !parse_guid(lua.get_string(), context.guid) ||
-            !resolve_owner(context, pawn, save).empty() || !ready_pawn(context)) return refuse("stock_lockpick_refused_owner");
-        const auto reported_units = lua.get_integer();
-        const bool spent = lua.get_bool();
+        const auto refuse = [](std::string_view reason) {
+            return silverfish::native_guest_item::LockpickAccounting{false, reason};
+        };
         Inventory inventory;
         if (reported_units < 1 || reported_units > INT32_MAX) return refuse("stock_lockpick_refused_arguments");
         if (!locate(context, inventory).empty() || !inventory.item || inventory.equipment_index < 0)
@@ -4729,9 +4849,7 @@ namespace
             path != STR("/Game/Classes/Equipment/Eqp_LockPick_Hev.Eqp_LockPick_Hev_C")) return refuse("stock_lockpick_refused_class");
         if (!spent)
         {
-            result(lua, true, "retained");
-            lua.set_integer(units);
-            return 3;
+            return {true, "retained", units};
         }
         // The owning client reports one spent pick. Apply it once to the exact current stack.
         const auto remaining = units - 1;
@@ -4766,8 +4884,23 @@ namespace
                 weight->SetPropertyValueInContainer(held, weight->GetPropertyValueInContainer(defaults) * remaining);
             }
         }
-        result(lua, true, "spent");
-        lua.set_integer(remaining);
+        return {true, "spent", remaining};
+    }
+
+    int settle_lockpick(const Lua& lua)
+    {
+        if (!env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") || !Unreal::IsInGameThreadRaw() ||
+            lua.get_stack_size() != 5 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_string(3) ||
+            !lua.is_integer(4) || !lua.is_bool(5)) return result(lua, false, "stock_lockpick_refused_arguments");
+        const auto pawn = lua.get_integer(), save = lua.get_integer();
+        Context context;
+        if (pawn <= 0 || save <= 0 || !parse_guid(lua.get_string(), context.guid) ||
+            !resolve_owner(context, pawn, save).empty() || !ready_pawn(context))
+            return result(lua, false, "stock_lockpick_refused_owner");
+        const auto outcome = settle_stock_lockpick(context, lua.get_integer(), lua.get_bool());
+        if (!outcome.accepted) return result(lua, false, outcome.status);
+        result(lua, true, outcome.status);
+        lua.set_integer(outcome.remaining);
         return 3;
     }
 
@@ -5728,6 +5861,16 @@ std::string_view silverfish::native_guest_item::apply_detached_shot_contact(Unre
     return apply_resident_contact(context, projectile, actor, impact, velocity);
 }
 
+silverfish::native_guest_item::LockpickAccounting silverfish::native_guest_item::settle_detached_lockpick(
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, int before, bool spent)
+{
+    Context context;
+    if (!Unreal::IsInGameThreadRaw() || !parse_guid(guid, context.guid) ||
+        !bind_detached_owner(context, pawn, save).empty() || !ready_pawn(context))
+        return {false, "stock_lockpick_refused_owner"};
+    return settle_stock_lockpick(context, before, spent);
+}
+
 bool silverfish::native_guest_item::still_equipped(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* actor)
 {
     return Unreal::IsInGameThreadRaw() && live(pawn) && live(save) && live(actor) &&
@@ -5780,8 +5923,43 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
     if (!append(2, 0, inventory.armor->ContainerPtrToValuePtr<void>(context.save)) ||
         !append(3, 0, inventory.helmet->ContainerPtrToValuePtr<void>(context.save)))
         return {{}, "guest_inventory_bootstrap_worn_row"};
+    const auto carried = identities.size();
+    resident_stash::Schema stashes;
+    if (!stashes.bind(context.save, inventory.type) || !live(context.stock))
+        return {{}, "guest_inventory_bootstrap_stash_schema"};
+    Unreal::FScriptArrayHelper sites(stashes.stores, stashes.stores->ContainerPtrToValuePtr<void>(context.save));
+    if (sites.Num() < 0 || sites.Num() > max_inventory) return {{}, "guest_inventory_bootstrap_stash_bounds"};
+    rows.append(std::format("stash-layout\t1\t{}\t{}\n", stashes.combined->GetPropertyValueInContainer(context.stock) ? 1 : 0,
+        sites.Num()));
+    for (int site_index = 0; site_index < sites.Num(); ++site_index)
+    {
+        const auto* site = sites.GetRawPtr(site_index);
+        const auto& id = stashes.identity(site);
+        auto items = stashes.items(site);
+        if (items.Num() < 0 || items.Num() > max_inventory) return {{}, "guest_inventory_bootstrap_stash_bounds"};
+        rows.append(std::format("stash\t{:08X}{:08X}{:08X}{:08X}\t{}\n", id[0], id[1], id[2], id[3], items.Num()));
+        for (int index = 0; index < items.Num(); ++index)
+        {
+            const auto* item = items.GetRawPtr(index);
+            const auto guid = inventory.identity(item);
+            auto* type = Unreal::Cast<Unreal::UClass>(inventory.row_class(item));
+            if (!type && !inventory.row_class(item) && guid == Guid{}) rows.append("stash-item\t-\t-\t-\n");
+            else
+            {
+                if (!live(type) || !base || type == base || !type->IsChildOf(base) || guid == Guid{} ||
+                    !identities.insert(guid).second) return {{}, "guest_inventory_bootstrap_stash_row"};
+                const auto path = RC::to_utf8_string(type->GetPathName());
+                const auto text = inventory_item_text(context, inventory, item);
+                if (!silverfish::content_paths::item_class(std::string_view{path}, 512) || !inventory_row_text(text))
+                    return {{}, "guest_inventory_bootstrap_stash_row"};
+                rows.append(std::format("stash-item\t{:08X}{:08X}{:08X}{:08X}\t{}\t{}\n",
+                    guid[0], guid[1], guid[2], guid[3], path, text));
+            }
+            if (rows.size() > inventory_bootstrap_max_bytes) return {{}, "guest_inventory_bootstrap_stash_bounds"};
+        }
+    }
     if (!ownership_current(context)) return {{}, "guest_inventory_bootstrap_host_owner"};
-    const auto header = std::format("inventory-layout\t{}\t{}\t{}\t{}\n", backpack.Num(), equipment.Num(), selected, identities.size());
+    const auto header = std::format("inventory-layout\t{}\t{}\t{}\t{}\n", backpack.Num(), equipment.Num(), selected, carried);
     if (header.size() + rows.size() > inventory_bootstrap_max_bytes) return {{}, "guest_inventory_bootstrap_bounds"};
     rows.insert(0, header);
     return {std::move(rows), {}};
@@ -6056,6 +6234,50 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         if (saved.Get() != context.save || pawn_ref.Get() != context.pawn) return wrong_owner;
         if (!import_bootstrap_row(context, inventory, item, guid, type, fields[5])) return bad_row;
     }
+    resident_stash::Schema stashes;
+    Value new_stashes(nullptr, {nullptr}), old_stashes(nullptr, {nullptr});
+    bool combined{};
+    if (body.starts_with("stash-layout\t"))
+    {
+        std::array<std::string_view, 4> fields;
+        int sites{};
+        if (!inventory_fields(line(), fields) || fields[1] != "1" ||
+            (fields[2] != "0" && fields[2] != "1") || !inventory_integer(fields[3], sites) || sites < 0 ||
+            sites > max_inventory || !stashes.bind(context.save, inventory.type))
+            return "guest_inventory_bootstrap_stash_schema";
+        combined = fields[2] == "1";
+        new_stashes = Value(stashes.stores->AllocateAndInitializeValue(), {stashes.stores});
+        old_stashes = Value(stashes.stores->AllocateAndInitializeValue(), {stashes.stores});
+        if (!new_stashes || !old_stashes) return "guest_inventory_bootstrap_stash_staging";
+        Unreal::FScriptArrayHelper stores(stashes.stores, new_stashes.get());
+        stores.AddValues(sites);
+        for (int site_index = 0; site_index < sites; ++site_index)
+        {
+            std::array<std::string_view, 3> entry;
+            Guid id{};
+            int count{};
+            if (!inventory_fields(line(), entry) || entry[0] != "stash" ||
+                (entry[1] != "00000000000000000000000000000000" && !parse_guid(entry[1], id)) ||
+                !inventory_integer(entry[2], count) || count < 0 || count > max_inventory)
+                return "guest_inventory_bootstrap_stash_row";
+            auto* stash = stores.GetRawPtr(site_index);
+            *stashes.id->ContainerPtrToValuePtr<Guid>(stash) = id;
+            auto items = stashes.items(stash);
+            items.AddValues(count);
+            for (int index = 0; index < count; ++index)
+            {
+                if (!inventory_fields(line(), fields) || fields[0] != "stash-item") return "guest_inventory_bootstrap_stash_row";
+                if (fields[1] == "-" && fields[2] == "-" && fields[3] == "-") continue;
+                Guid guid{};
+                if (!parse_guid(fields[1], guid) || !identities.insert(guid).second)
+                    return "guest_inventory_bootstrap_stash_row";
+                auto* type = load_inventory_class(fields[2], base);
+                if (!type || saved.Get() != context.save || pawn_ref.Get() != context.pawn ||
+                    !import_bootstrap_row(context, inventory, items.GetRawPtr(index), guid, type, fields[3]))
+                    return "guest_inventory_bootstrap_stash_row";
+            }
+        }
+    }
     if (!body.empty()) return bad_layout;
     if (saved.Get() != context.save || pawn_ref.Get() != context.pawn) return wrong_owner;
     if (character && !import_bootstrap_character(context.save, character, staged[character_store].get(), character_record[2]))
@@ -6075,13 +6297,28 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         property->CopyCompleteValue(previous[store].get(), property->ContainerPtrToValuePtr<void>(context.save));
     }
     const auto old_selection = inventory.selected->GetPropertyValueInContainer(context.save);
+    bool old_combined{};
+    auto* stash_slot = new_stashes ? stashes.stores->ContainerPtrToValuePtr<void>(context.save) : nullptr;
+    if (stash_slot)
+    {
+        stashes.stores->CopyCompleteValue(old_stashes.get(), stash_slot);
+        old_combined = stashes.combined->GetPropertyValueInContainer(context.save);
+    }
     for (std::size_t store = 0; store < stores.size(); ++store)
         stores[store]->CopyCompleteValue(stores[store]->ContainerPtrToValuePtr<void>(context.save), staged[store].get());
     inventory.selected->SetPropertyValueInContainer(context.save, selected);
+    if (stash_slot)
+    {
+        stashes.stores->CopyCompleteValue(stash_slot, new_stashes.get());
+        stashes.combined->SetPropertyValueInContainer(context.save, combined);
+    }
 
     bool verified = inventory.selected->GetPropertyValueInContainer(context.save) == selected;
     for (std::size_t store = 0; store < stores.size(); ++store)
         verified = verified && stores[store]->Identical(stores[store]->ContainerPtrToValuePtr<void>(context.save), staged[store].get());
+    if (stash_slot)
+        verified = verified && stashes.stores->Identical(stash_slot, new_stashes.get()) &&
+            stashes.combined->GetPropertyValueInContainer(context.save) == combined;
     const auto result = !verified ? std::string_view{"guest_inventory_bootstrap_readback"} :
         xp ? silverfish::stock_board_contract::initialize_guest_quest_xp(context.save, *xp) : std::string_view{};
     if (!result.empty())
@@ -6089,6 +6326,11 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         for (std::size_t store = 0; store < stores.size(); ++store)
             stores[store]->CopyCompleteValue(stores[store]->ContainerPtrToValuePtr<void>(context.save), previous[store].get());
         inventory.selected->SetPropertyValueInContainer(context.save, old_selection);
+        if (stash_slot)
+        {
+            stashes.stores->CopyCompleteValue(stash_slot, old_stashes.get());
+            stashes.combined->SetPropertyValueInContainer(context.save, old_combined);
+        }
         return result;
     }
     bootstrapped_inventory = {saved, character != nullptr};
@@ -6230,6 +6472,107 @@ namespace
     };
     thread_local LocalInventoryLayout local_inventory_layout;
     thread_local std::uint64_t inventory_layout_sequence{};
+
+    #include "resident_stash_capture.inc"
+    #include "resident_pack_capture.inc"
+
+    struct ResidentPackObserver
+    {
+        Unreal::FWeakObjectPtr pawn, save;
+        std::optional<StashCapture> before;
+        std::optional<silverfish::native_guest_item::InventoryLayoutDelta> pending;
+    };
+    thread_local ResidentPackObserver pack_observer;
+
+    struct ResidentStashObserver
+    {
+        Unreal::FWeakObjectPtr pawn, save, stash;
+        std::optional<StashCapture> before;
+        std::optional<silverfish::native_guest_item::InventoryLayoutDelta> pending;
+        bool dirty{};
+    };
+    thread_local ResidentStashObserver stash_observer;
+}
+
+void silverfish::native_guest_item::begin_resident_backpack(Unreal::UObject* pawn, Unreal::UObject* save)
+{
+    if (!Unreal::IsInGameThreadRaw() || pack_observer.before) return;
+    if (pack_observer.pawn.Get() != pawn || pack_observer.save.Get() != save) pack_observer = {};
+    if (auto before = capture_stash(pawn, save, nullptr))
+    {
+        pack_observer.pawn = pawn;
+        pack_observer.save = save;
+        pack_observer.before = std::move(before);
+    }
+}
+
+std::optional<silverfish::native_guest_item::InventoryLayoutDelta>
+silverfish::native_guest_item::observe_resident_backpack(Unreal::UObject* pawn, Unreal::UObject* save, bool (*stable)())
+{
+    if (!Unreal::IsInGameThreadRaw()) return {};
+    auto& observed = pack_observer;
+    if (observed.pawn.Get() != pawn || observed.save.Get() != save)
+    {
+        observed = {};
+        return {};
+    }
+    if (observed.pending) return observed.pending;
+    if (!observed.before || !stable || !stable() || inventory_layout_sequence >= (1ULL << 53) - 1) return {};
+    if (auto after = capture_stash(pawn, save, nullptr, &*observed.before))
+        if (auto body = pack_report(*observed.before, *after); body && !body->empty())
+            observed.pending = InventoryLayoutDelta{++inventory_layout_sequence, std::move(*body)};
+    observed.before.reset();
+    return observed.pending;
+}
+
+void silverfish::native_guest_item::consume_resident_backpack(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && pack_observer.pending && pack_observer.pending->sequence == sequence)
+        pack_observer.pending.reset();
+}
+
+void silverfish::native_guest_item::open_resident_stash(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* stash)
+{
+    if (!Unreal::IsInGameThreadRaw() || stash_observer.pending || stash_observer.dirty) return;
+    if (auto before = capture_stash(pawn, save, stash))
+        stash_observer = {pawn, save, stash, std::move(before)};
+}
+
+void silverfish::native_guest_item::note_resident_stash_save(Unreal::UObject* stash)
+{
+    if (Unreal::IsInGameThreadRaw() && stash_observer.before && stash_observer.stash.Get() == stash)
+        stash_observer.dirty = true;
+}
+
+std::optional<silverfish::native_guest_item::InventoryLayoutDelta>
+silverfish::native_guest_item::observe_resident_stash(Unreal::UObject* pawn, Unreal::UObject* save, bool (*stable)())
+{
+    if (!Unreal::IsInGameThreadRaw()) return {};
+    auto& observed = stash_observer;
+    if (observed.pawn.Get() != pawn || observed.save.Get() != save || !observed.stash.Get())
+    {
+        observed = {};
+        return {};
+    }
+    if (observed.pending) return observed.pending;
+    if (!observed.dirty || !observed.before || !stable || !stable() || inventory_layout_sequence >= (1ULL << 53) - 1) return {};
+    observed.dirty = false;
+    if (auto after = capture_stash(pawn, save, observed.stash.Get(), &*observed.before))
+    {
+        auto body = stash_report(*observed.before, *after);
+        if (body)
+        {
+            observed.before = std::move(after);
+            if (!body->empty()) observed.pending = InventoryLayoutDelta{++inventory_layout_sequence, std::move(*body)};
+        }
+    }
+    return observed.pending;
+}
+
+void silverfish::native_guest_item::consume_resident_stash(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && stash_observer.pending && stash_observer.pending->sequence == sequence)
+        stash_observer.pending.reset();
 }
 
 std::optional<silverfish::native_guest_item::InventoryLayoutDelta>
@@ -6290,13 +6633,20 @@ void silverfish::native_guest_item::consume_inventory_layout(std::uint64_t seque
 
 void silverfish::native_guest_item::retire_inventory_layout()
 {
-    if (Unreal::IsInGameThreadRaw()) local_inventory_layout = {};
+    if (Unreal::IsInGameThreadRaw())
+    {
+        local_inventory_layout = {};
+        stash_observer = {};
+        pack_observer = {};
+    }
 }
 
 std::string_view silverfish::native_guest_item::apply_detached_inventory_layout(Unreal::UObject* pawn,
     Unreal::UObject* save, std::string_view body)
 {
     if (!Unreal::IsInGameThreadRaw()) return "native_inventory_layout_owner";
+    if (body.starts_with("stash|")) return settle_stash(pawn, save, body);
+    if (pack_record_prefix(body)) return settle_pack(pawn, save, body);
     const auto edits = parse_inventory_layout(body);
     if (!edits) return "native_inventory_layout_format";
 
@@ -6588,6 +6938,98 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
         if (backpack->Identical(original.get(), bag)) return "native_personal_consumable_container_rolled_back";
     }
     return "mutation_unverified_native_personal_consumable_container_commit";
+}
+
+std::string_view silverfish::native_guest_item::apply_ordinary_sewer_exchange(Unreal::UWorld* world,
+    const InventoryBootstrapVisit& visit, std::span<const borough_barter::SewerInventoryChange> changes)
+{
+    constexpr std::string_view wrong_owner{"sewer_exchange_projection_owner"};
+    constexpr std::string_view changed{"sewer_exchange_projection_backpack_changed"};
+    constexpr std::string_view bad_row{"sewer_exchange_projection_row"};
+    if (changes.size() < 2 || changes.size() > 33 ||
+        !native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope)) return wrong_owner;
+    const auto seat = native_guest_join::clock_seat(world, visit.visit, visit.map);
+    if (!seat || !seat->pawn || RC::to_utf8_string(seat->pawn->GetFullName()) != visit.pawn) return wrong_owner;
+    Context context;
+    Inventory inventory;
+    StockCarryWeight carry;
+    if (!bind_hydrated_inventory_owner(context, seat->pawn, seat->save) ||
+        !ordinary_inventory_current(context, visit) || !bind_inventory(context, inventory).empty() || !carry.bind(context))
+        return wrong_owner;
+    auto* bag = inventory.backpack->ContainerPtrToValuePtr<void>(context.save);
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    Value original(inventory.backpack->AllocateAndInitializeValue(), {inventory.backpack});
+    Value staged(inventory.backpack->AllocateAndInitializeValue(), {inventory.backpack});
+    if (!original || !staged) return bad_row;
+    inventory.backpack->CopyCompleteValue(original.get(), bag);
+    inventory.backpack->CopyCompleteValue(staged.get(), original.get());
+    Unreal::FScriptArrayHelper next(inventory.backpack, staged.get());
+    if (next.Num() < 0 || next.Num() > max_inventory) return bad_row;
+
+    std::set<Guid> identities;
+    auto* base = inventory.item_class->GetMetaClass().Get();
+    unsigned payments{}, rewards{};
+    bool matching_before = true, matching_after = true;
+    for (const auto& item : changes)
+    {
+        if (item.guid == Guid{} || !identities.insert(item.guid).second || item.before < 0 || item.after < 0 ||
+            item.before == item.after || (item.after == 0) != item.row.empty()) return bad_row;
+        auto* type = load_inventory_class(item.item_class, base);
+        const auto stacks = silverfish::drop_item_class::stacks(type);
+        if (!stacks || (!*stacks && (item.before > 1 || item.after > 1))) return bad_row;
+        int found{-1};
+        for (int index = 0; index < next.Num(); ++index)
+        {
+            const auto* row = next.GetRawPtr(index);
+            if (inventory.identity(row) != item.guid) continue;
+            if (found >= 0 || inventory.row_class(row) != type) return changed;
+            found = index;
+        }
+        auto* previous = found < 0 ? nullptr : next.GetRawPtr(found);
+        const auto units = [&](const void* row) {
+            return *stacks ? inventory.ammo->GetPropertyValueInContainer(row) : 1;
+        };
+        const int current = previous ? units(previous) : 0;
+        const bool preimage = current == item.before;
+        matching_before &= preimage;
+        item.after > item.before ? ++rewards : ++payments;
+
+        Value exact(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+        if (item.after && (!exact || !import_bootstrap_row(context, inventory, exact.get(), item.guid, type, item.row) ||
+                           units(exact.get()) != item.after)) return bad_row;
+        matching_after &= current == item.after && (!item.after || inventory.type->Identical(previous, exact.get()));
+        if (!preimage) continue;
+        if (!item.after)
+        {
+            next.RemoveValues(found, 1);
+            continue;
+        }
+        if (previous && (!*stacks || !silverfish::loot_escrow::stock_stack_matches(context.pawn,
+            inventory.type, previous, exact.get(), item.after - item.before))) return changed;
+        if (found < 0 && next.Num() >= max_inventory) return bad_row;
+        auto* destination = next.GetRawPtr(found < 0 ? next.AddValue() : found);
+        inventory.type->CopyCompleteValue(destination, exact.get());
+    }
+    if (!payments || rewards != 1 || pack_guid_is_carried_elsewhere(context.save, inventory, identities) ||
+        !ordinary_inventory_current(context, visit) || !inventory.backpack->Identical(original.get(), bag)) return changed;
+    if (matching_after) return "already";
+    if (!matching_before) return changed;
+
+    inventory.backpack->CopyCompleteValue(bag, staged.get());
+    if (inventory.backpack->Identical(staged.get(), bag))
+    {
+        context.instance->ProcessEvent(carry.recalculate, nullptr);
+        if (ordinary_inventory_current(context, visit) && inventory.backpack->Identical(staged.get(), bag) &&
+            carry.valid(context)) return "applied";
+    }
+    if (ordinary_inventory_current(context, visit))
+    {
+        inventory.backpack->CopyCompleteValue(bag, original.get());
+        context.instance->ProcessEvent(carry.recalculate, nullptr);
+        if (ordinary_inventory_current(context, visit) && inventory.backpack->Identical(original.get(), bag) &&
+            carry.valid(context)) return "sewer_exchange_projection_rolled_back";
+    }
+    return "mutation_unverified_sewer_exchange_projection";
 }
 
 std::string_view silverfish::native_guest_item::restore_inventory_selection(Unreal::UObject* pawn, Unreal::UObject* save)
@@ -7299,6 +7741,47 @@ bool silverfish::native_guest_item::split_stock_stack(Unreal::UObject* context, 
     return true;
 }
 
+std::optional<silverfish::native_guest_item::ThrowableIntent> silverfish::native_guest_item::observe_resident_throwable(
+    Unreal::UObject* pawn, Unreal::UObject* save)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(save) || !silverfish::native_interaction_input::is_resident_pawn(pawn, false) ||
+        !install_throw_hooks()) return {};
+    while (!resident_throws.empty())
+    {
+        auto& entry = resident_throws.front();
+        auto* type = entry.type.Get();
+        if (entry.pawn.Get() == pawn && entry.save.Get() == save && live(type) &&
+            HoldClock::now() < entry.deadline && (entry.consumed || consume_local_throwable(entry, pawn, save)))
+            return ThrowableIntent{entry.sequence, layout_guid(entry.guid), RC::to_utf8_string(type->GetPathName()),
+                entry.before, entry.fuse_ms, entry.toss};
+        resident_throws.pop_front();
+    }
+    return {};
+}
+
+void silverfish::native_guest_item::consume_resident_throwable(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && !resident_throws.empty() && resident_throws.front().sequence == sequence)
+        resident_throws.pop_front();
+}
+
+void silverfish::native_guest_item::retire_resident_throwables()
+{
+    if (Unreal::IsInGameThreadRaw()) resident_throws.clear();
+}
+
+silverfish::native_guest_item::DetachedThrowable silverfish::native_guest_item::throw_detached(
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, std::string_view item_class,
+    int before, bool toss, int fuse_ms)
+{
+    Context context{};
+    if (!Unreal::IsInGameThreadRaw() || !parse_guid(guid, context.guid) || before < 1 ||
+        fuse_ms < -1 || fuse_ms > max_throwable_fuse_ms || item_class.empty() ||
+        !bind_detached_owner(context, pawn, save).empty() || !ready_pawn(context))
+        return {false, "native_guest_flare_refused_owner"};
+    return spawn_detached_throwable(context, guid, item_class, before, toss, fuse_ms);
+}
+
 void silverfish::native_guest_item::register_lua(RC::LuaMadeSimple::Lua& lua)
 {
     lua.register_function("SilverfishSettleNativeGuestLockpick", settle_lockpick);
@@ -7310,13 +7793,7 @@ void silverfish::native_guest_item::register_lua(RC::LuaMadeSimple::Lua& lua)
         lua.register_function("SilverfishProjectNativeLokiRound", project_loki_round);
         lua.register_function("SilverfishReadLocalGuestEquipmentSelection", read_local_selection);
         lua.register_function("SilverfishTakeLocalGuestFlare", take_flare);
-        if (flare_hooks[0] == Hook::ERROR_ID)
-        {
-            flare_hooks[0] = Hook::RegisterProcessEventPreCallback(
-                intercept_flare, {false, false, STR("SilverfishCoopNative"), STR("Route the stock guest flare spawn")});
-            flare_hooks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
-                flare_script_pre, {false, false, STR("SilverfishCoopNative"), STR("Route the stock guest flare call")});
-        }
+        install_throw_hooks();
     }
     if (!env("SILVERFISH_COOP_NATIVE_GUEST_SAVE")) return;
     lua.register_function("SilverfishEquipNativeGuestWeapon", run<Operation::Equip>);
@@ -7400,4 +7877,5 @@ void silverfish::native_guest_item::shutdown()
         callback = Hook::ERROR_ID;
     }
     local_flare = {};
+    retire_resident_throwables();
 }

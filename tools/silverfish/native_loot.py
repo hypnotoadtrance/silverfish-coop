@@ -32,6 +32,10 @@ TORCH_RESULT = "native_guest_blowtorch"
 CROWBAR_USE = "native-guest-vehicle-crowbar"
 CROWBAR_RESULT = "native_guest_crowbar"
 LOCKPICK = "native-loot-guest-lockpick"
+LOCKPICK_RESIDENT = "native-resident-lockpick"
+LOCKPICK_PROJECT = "native-resident-lockpick-project"
+CRATE_UNLOCKS = "native_resident_crate_unlocks"
+LOCKPICK_RESIDENT_INPUT = b"native-resident-lockpick-input\t"
 LOCKPICK_INPUTS = "native_loot_lockpick_inputs"
 LOCKPICK_RESULT = "native_loot_lockpick_result"
 PRY_TOOL_ACTIONS = {"blowtorch": TORCH_USE, "crowbar": CROWBAR_USE}
@@ -738,14 +742,80 @@ def parse_lockpick(fields):
                 quantity=quantity, spent=spent)
 
 
-async def settle_lockpick(host, bridge, character, target, operation):
+def resident_lockpick_actor(actor, area, kind):
+    return (kind in ("crate", "door") and native_stock_door.matches_area(actor, area)
+            and (kind != "crate" or lockable_container(actor, area)))
+
+
+def parse_resident_lockpick(fields):
+    _, session, epoch, scope, area, actor_pawn, sequence, actor, guid, unlocked, quantity, spent, kind = fields
+    if not resident_lockpick_actor(actor, area, kind):
+        raise ValueError("Invalid resident stock lockpick actor")
+    outcome = parse_lockpick(("loot-lockpick", area, actor, actor_pawn, sequence, guid, unlocked, quantity, spent))
+    outcome.update(session=session, epoch=epoch, scope=scope, kind=kind)
+    return outcome
+
+
+class CrateUnlockView:
+    def __init__(self):
+        self.scope = None
+        self.applied = set()
+        self.next_projection = 0.0
+        self.next_actor = 0
+
+    async def project(self, client, frame, visit):
+        if visit is None or client.stock_interaction_scope() != visit or not isinstance(frame, dict):
+            return
+        session, epoch, area, pawn = visit
+        save = client.last_game.get("save_scope")
+        if (frame.get("visit") != epoch or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)
+                or not isinstance(actors := frame.get("actors"), list) or len(actors) > 128):
+            return
+        scope = visit, save
+        if self.scope != scope:
+            self.scope, self.applied, self.next_projection, self.next_actor = scope, set(), 0.0, 0
+        now = time.monotonic()
+        if now < self.next_projection:
+            return
+        pending = list(dict.fromkeys(actor for actor in actors if isinstance(actor, str)
+                                     and actor not in self.applied and resident_lockpick_actor(actor, area, "crate")))
+        if not pending:
+            return
+        index = self.next_actor % len(pending)
+        prefix = area, "@".join((session, epoch, save, pawn))
+        size = len("\t".join(("0" * 32, LOCKPICK_PROJECT, *prefix)).encode("utf-8")) + 1
+        batch = []
+        for actor in (pending[index:] + pending[:index])[:3]:
+            size += len(actor.encode("utf-8")) + 1
+            if size > 1536:
+                break
+            batch.append(actor)
+        if not batch:
+            return
+        self.next_actor = index + len(batch)
+        self.next_projection = now + .25
+        try:
+            reply = await client.bridge.command(LOCKPICK_PROJECT, *prefix, *batch, timeout=2, update_status=False)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save:
+            self.applied.update(reply[CRATE_UNLOCKS])
+
+
+async def settle_lockpick(host, bridge, character, target, operation, *, resident=False):
     from .native_inventory import retain_guest_save
 
     game, pawn = host.last_game, _scope(host, character)
     area = game.get("map")
     try:
-        epoch, crate, guid, unlocked, quantity, spent = target.split("@")
-        outcome = parse_lockpick(("loot-lockpick", area, crate, pawn, "1", guid, unlocked, quantity, spent))
+        if resident:
+            epoch, crate, guid, unlocked, quantity, spent, kind = target.split("@")
+            outcome = parse_resident_lockpick(
+                ("", "", epoch, "", area, pawn, "1", crate, guid, unlocked, quantity, spent, kind))
+        else:
+            epoch, crate, guid, unlocked, quantity, spent = target.split("@")
+            outcome = parse_lockpick(("loot-lockpick", area, crate, pawn, "1", guid, unlocked, quantity, spent))
+            kind = "door" if lockpick_door(crate, area) else "crate"
     except (AttributeError, TypeError, ValueError) as error:
         raise party.RuleError("stock_lockpick_refused_arguments") from error
     if (not host.native_loot_input or character == "host" or not pawn or epoch != host.zone_epoch
@@ -758,11 +828,22 @@ async def settle_lockpick(host, bridge, character, target, operation):
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
             return receipt["result"]
-    if not await retain_guest_save(host, bridge, character, pawn) or epoch != host.zone_epoch or _scope(host, character) != pawn:
+    if not resident and (not await retain_guest_save(host, bridge, character, pawn)
+                         or epoch != host.zone_epoch or _scope(host, character) != pawn):
         raise party.RuleError("stock_lockpick_refused_detached_save")
 
     try:
-        frame = await bridge.command(LOCKPICK, crate, pawn, guid, outcome["unlocked"], outcome["quantity"], outcome["spent"], timeout=3)
+        if resident:
+            fields = crate, pawn, character, operation, area, guid, unlocked, quantity, spent, kind
+            try:
+                frame = await bridge.command(LOCKPICK_RESIDENT, *fields, timeout=2, update_status=False)
+            except TimeoutError:
+                frame = await bridge.command(LOCKPICK_RESIDENT, *fields, timeout=2, update_status=False)
+            if epoch != host.zone_epoch or _scope(host, character) != pawn:
+                raise party.RuleError("stock_lockpick_refused_scope")
+        else:
+            frame = await bridge.command(LOCKPICK, crate, pawn, guid, outcome["unlocked"],
+                                         outcome["quantity"], outcome["spent"], timeout=3)
     except RuntimeError as error:
         if str(error).startswith("stock_lockpick_refused_"):
             raise party.RuleError(str(error)) from error
@@ -779,7 +860,9 @@ async def settle_lockpick(host, bridge, character, target, operation):
     if ((frame.get("state"), frame.get("map")) != ("hosting", area) or locked not in ("locked", "unlocked")
             or remaining > 2**31 - 1 or unlocked == "1" and locked != "unlocked"):
         raise RuntimeError("The stock lockpick result could not be verified")
-    host.last_game, host.last_seen = frame, time.monotonic()
+    if not resident:
+        host.last_game = frame
+    host.last_seen = time.monotonic()
     if remaining == 0 and not stale_stack:
         host.party["players"][character].get("native_inventory", {}).pop(guid, None)
         host.native_pickup.forget_committed_row(character, guid)
@@ -792,7 +875,7 @@ async def settle_lockpick(host, bridge, character, target, operation):
         host.control.event("native_guest_lockpick_stack_reconciled", actor=crate, character=character,
                            operation_id=operation, reported_remaining=reported_remaining, remaining=remaining)
     result = {LOCKPICK_RESULT: proof}
-    if lockpick_door(crate, area):
+    if kind == "door":
         delta = native_stock_door.frame(frame, epoch, crate)
         if delta:
             result[native_stock_door.DELTA] = delta

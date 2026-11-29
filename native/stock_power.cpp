@@ -531,7 +531,10 @@ namespace silverfish::native_stock_power
         if (!seat.server || !press.desired_power || press.pawn != seat.pawn || !live(press.component) ||
             !native_stock_door::qualified_seat(seat)) return {};
         if (*press.desired_power && valve::input_target(seat, press.component))
+        {
+            valve::project(seat, false);
             return LocalOutcome{std::string{valve::actor_name}, {true}, false};
+        }
         auto* actor = press.component->GetOuterPrivate();
         const auto device = qualify(seat, actor, profile(actor));
         if (!device || (press.component != device->mesh && press.component != device->hit)) return {};
@@ -662,7 +665,7 @@ namespace silverfish::native_stock_power
             return expected.lamp == Lamp::none && terminal::apply_lab_terminal_power(seat.world, expected.powered, true)
                 ? std::string_view{} : "stock_switch_lab_terminal_unavailable";
         if (actor == valve::actor_name)
-            return expected.lamp == Lamp::none && (!expected.powered || valve::project_closed(seat))
+            return expected.lamp == Lamp::none && valve::project(seat, expected.powered)
                 ? std::string_view{} : "stock_switch_subway_valve_projection_unavailable";
         const auto device = locate(seat, actor);
         return device ? project(seat, *device, expected, false) : "stock_switch_unavailable";

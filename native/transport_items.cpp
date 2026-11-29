@@ -182,6 +182,9 @@ namespace
         Unreal::FName action_split{STR("ActionSplitStack")};
         Unreal::FName action_quick_move{STR("ActionQuickMove")};
         Unreal::FName quick_move{STR("QuickMove")};
+        Unreal::FName backpack_quick_split{STR("QuickSplitStack")};
+        Unreal::FName backpack_quick_stack{STR("QuickStack")};
+        Unreal::FName interact_stash{STR("SendInteractionToActor")};
         Unreal::FName save_stash{STR("Save_StashToGI")};
         Unreal::FName save_shop{STR("SaveInventory")};
         Unreal::FName begin_take{STR("InitiateItemTake")};
@@ -2991,6 +2994,71 @@ namespace
             return;
         }
         const auto name = function->GetNamePrivate();
+        if (!scope.host && !resident_transport.scope.empty() &&
+            (name == entries->save_stash || name == entries->interact_stash))
+        {
+            namespace items = silverfish::native_guest_item;
+            auto* owner = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, stash_actor_path);
+            auto* pawn = scope.pawn.Get();
+            if (owner && function->GetOuterPrivate() == owner && context->IsA(owner) &&
+                silverfish::native_interaction_input::resident_loose_pickup_active(pawn))
+            {
+                if (name == entries->save_stash && !function->GetNumParms() && !function->GetReturnProperty())
+                    items::note_resident_stash_save(context);
+                else if (parameters && function->GetNumParms() == 2 && function->GetParmsSize() == 2 * sizeof(void*) &&
+                    !function->GetReturnProperty())
+                {
+                    auto* player = field<Unreal::FObjectProperty>(function, STR("Player"));
+                    auto* focus = field<Unreal::FObjectProperty>(function, STR("HitComponent"));
+                    auto* component = object_value(focus, parameters);
+                    if (object_value(player, parameters) == pawn && component && object_field(pawn, STR("InteractionTarget_Component")) == component &&
+                        component->GetOuterPrivate() == context)
+                        items::open_resident_stash(pawn, resident_transport.save.Get(), context);
+                }
+            }
+        }
+        if (!scope.host && !resident_transport.scope.empty() && (
+            name == entries->action_equip || name == entries->action_unequip || name == entries->equip_to_slot ||
+            std::ranges::find(entries->stash_mutations, name) != entries->stash_mutations.end()))
+        {
+            auto* manager = exact_class(context, manager_path) ? context :
+                exact_class(context, equipment_slot_path) ? object_field(context, STR("ItemManager")) : nullptr;
+            auto* screen = object_field(manager, STR("ParentScreen"));
+            if (exact_class(screen, stash_screen_path) && manager == object_field(screen, STR("ItemManager")) &&
+                same_widget_player(manager) && same_widget_player(screen) && (
+                    context != manager || name == entries->action_equip || name == entries->action_unequip ||
+                    name == entries->equip_to_slot))
+            {
+                iteration.PreventOriginalFunctionCall();
+                return;
+            }
+        }
+        if (!scope.host && !resident_transport.scope.empty() && (
+            name == entries->begin_take || name == entries->finish_take || name == entries->final_split ||
+            name == entries->quick_move || name == entries->backpack_quick_split || name == entries->backpack_quick_stack))
+        {
+            auto* screen = object_field(context, STR("ParentScreen"));
+            auto* panel = object_field(screen, STR("BackpackPanel"));
+            auto* pawn = scope.pawn.Get();
+            if (exact_drop_screen(context, screen, panel, false) && function->GetOuterPrivate() == context->GetClassPrivate() &&
+                silverfish::native_interaction_input::resident_loose_pickup_active(pawn))
+            {
+                auto* card = name == entries->final_split ?
+                    object_field(object_field(context, STR("SplitStackPopup")), STR("ItemCard")) :
+                    object_field(context, STR("HoveredCard"));
+                if (exact_class(card, card_path) && same_widget_player(card) &&
+                    object_field(card, STR("InventoryWidget")) == panel && object_field(card, STR("ItemManager")) == context)
+                {
+                    const auto row = card_item(card);
+                    auto* type = Unreal::Cast<Unreal::UClass>(
+                        object_value(field<Unreal::FClassProperty>(row.structure, item_class_name), row.value));
+                    auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
+                    auto* stacks = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
+                    if (stacks && stacks->GetPropertyValueInContainer(defaults))
+                        silverfish::native_guest_item::begin_resident_backpack(pawn, resident_transport.save.Get());
+                }
+            }
+        }
         if (context == opening_package_confirmation && name == entries->use_held) return;
         if (intercept_package_confirmation(iteration, context, function)) return;
         if (personal_preview)
@@ -3726,6 +3794,7 @@ namespace
     }
 
 #include "resident_stock_drop.inc"
+#include "resident_sealed_package.inc"
 
     bool resident_use_avatar_slot(Unreal::UObject* manager, Unreal::UFunction* function, const void* parameters)
     {
@@ -5622,6 +5691,34 @@ bool silverfish::native_transport::configure_resident_transport(const session_ob
     return false;
 }
 
+namespace
+{
+bool resident_cursor_stable(const Unreal::TCHAR* stock_screen)
+{
+    auto* controller = scope.controller.Get();
+    auto* menus = field<Unreal::FArrayProperty>(controller, STR("MenuStack"));
+    auto* element = menus ? Unreal::CastField<Unreal::FObjectProperty>(menus->GetInner()) : nullptr;
+    if (!element || element->GetArrayDim() != 1) return false;
+    Unreal::FScriptArrayHelper stack(menus, menus->ContainerPtrToValuePtr<void>(controller));
+    if (stack.Num() > inventory_limit) return false;
+    for (int index = stack.Num() - 1; index >= 0; --index)
+    {
+        auto* menu = object_value(element, stack.GetRawPtr(index));
+        if (!exact_class(menu, stock_screen)) continue;
+        auto* manager = object_field(menu, STR("ItemManager"));
+        auto* holding = field<Unreal::FBoolProperty>(manager, STR("HoldingItem"));
+        auto* taking = field<Unreal::FBoolProperty>(manager, STR("IsTakingItem"));
+        return holding && taking && !holding->GetPropertyValueInContainer(manager) &&
+            !taking->GetPropertyValueInContainer(manager);
+    }
+    return true;
+}
+
+}
+
+bool silverfish::native_transport::resident_stash_stable() { return resident_cursor_stable(stash_screen_path); }
+bool silverfish::native_transport::resident_backpack_stable() { return resident_cursor_stable(inventory_screen_path); }
+
 std::optional<silverfish::native_transport::ResidentTransportIntent> silverfish::native_transport::peek_resident_transport()
 {
     if (!Unreal::IsInGameThreadRaw() || resident_transport.scope.empty() || !scope.host || !active_scope()) return {};
@@ -5665,9 +5762,22 @@ void silverfish::native_transport::retire_resident_transport()
 {
     if (!Unreal::IsInGameThreadRaw() || resident_transport.scope.empty()) return;
     resident_transport = {};
+    sealed_confirmation.reset();
+    sealed_request.reset();
     transport_request.reset();
     matrix_inputs = {};
     if (!stash_screen.resident) scope = {};
+}
+
+std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::native_transport::peek_resident_sealed_use()
+{
+    if (!Unreal::IsInGameThreadRaw() || resident_transport.scope.empty() || !active_scope() || !sealed_request) return {};
+    return ResidentPersonalUse{sealed_request->sequence, sealed_request->body};
+}
+
+void silverfish::native_transport::consume_resident_sealed_use(std::uint64_t sequence)
+{
+    if (Unreal::IsInGameThreadRaw() && sealed_request && sealed_request->sequence == sequence) sealed_request.reset();
 }
 
 silverfish::native_transport::TransportResult silverfish::native_transport::operate_resident_transport(
@@ -5769,6 +5879,7 @@ void silverfish::native_transport::install_hooks()
             if (Unreal::IsInGameThreadRaw())
             {
                 intercept_resident_nearby(iteration, context, function, parameters);
+                capture_sealed_pre(iteration, context, function, StockCall::event);
                 intercept(iteration, context, function, parameters);
                 resident_drop_guard(iteration, context, function, parameters);
                 resident_drop_take_pre(iteration, context, function, parameters);
@@ -5779,6 +5890,7 @@ void silverfish::native_transport::install_hooks()
         if (!Unreal::IsInGameThreadRaw()) return;
         auto* function = frame.Node();
         intercept_resident_nearby(iteration, context, function, frame.Locals());
+        capture_sealed_pre(iteration, context, function, call, &frame);
         intercept(iteration, context, function, frame.Locals());
         resident_drop_guard(iteration, context, function, frame.Locals());
         resident_drop_take_pre(iteration, context, function, frame.Locals());
@@ -5795,16 +5907,18 @@ void silverfish::native_transport::install_hooks()
         }, {false, false, mod_name, STR("Guard Blueprint transport use")});
     resident_use_posts[0] = Hook::RegisterProcessEventPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, void*) {
-            if ((!resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!sealed_confirmation && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
+            if (sealed_confirmation) capture_sealed_post(iteration, context, function, StockCall::event);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, function, StockCall::event);
             if (stash_screen.resident) show_resident_shop_take_ammo(context, function);
         }, {false, false, mod_name, STR("Observe completed local stock item use")});
     resident_use_posts[1] = Hook::RegisterProcessInternalPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((!resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!sealed_confirmation && !resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
+            if (sealed_confirmation) capture_sealed_post(iteration, context, frame.Node(), StockCall::internal, &frame);
             if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::internal, frame);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::internal, &frame);
@@ -5812,8 +5926,9 @@ void silverfish::native_transport::install_hooks()
         }, {false, false, mod_name, STR("Observe completed Blueprint item use")});
     resident_use_posts[2] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((!resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!sealed_confirmation && !resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
+            if (sealed_confirmation) capture_sealed_post(iteration, context, frame.Node(), StockCall::script, &frame);
             if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::script, frame);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::script, &frame);

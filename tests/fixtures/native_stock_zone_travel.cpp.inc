@@ -6,6 +6,7 @@
 #include "host_weather.hpp"
 #include "inventory_view.hpp"
 #include "loot_escrow.hpp"
+#include "local_bridge.hpp"
 #include "session_observation.hpp"
 
 #include <algorithm>
@@ -1503,8 +1504,113 @@ namespace
     bool stock_merchant_fixture_enabled();
     std::string stock_merchant_fixture_action(const Seat&, const ZoneFixtureRequest&);
     std::string stock_dialogue_shop_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_lockpick_fixture_enabled();
+    std::string stock_lockpick_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_mushroom_fixture_enabled();
+    std::string stock_mushroom_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_ladder_fixture_enabled();
     std::string stock_ladder_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_stash_fixture_enabled();
+    std::string stock_stash_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+
+    std::string stock_personal_time_shift(const Seat& seat)
+    {
+        auto* instance = seat.instance.Get();
+        auto* pawn = seat.pawn.Get();
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* owner = find<U::UClass>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C"));
+        auto* method = owner ? owner->GetFunctionByNameInChain(U::FName{STR("TimeShift_Global"), U::FNAME_Find}) : nullptr;
+        auto* shifted = field<U::FBoolProperty>(instance, STR("Time Shifted"));
+        auto* motion = object_field(pawn, STR("CharacterMovement"));
+        auto* acceleration = field<U::FFloatProperty>(motion, STR("MaxAcceleration"));
+        if (!live(world) || session::world_package(world) != stock_overlaps[0].map ||
+            !live(instance) || !owner || instance->GetClassPrivate() != owner ||
+            object_field(instance, STR("As Player FP")) != pawn || !live(pawn) ||
+            !shifted || !acceleration || shifted->GetPropertyValueInContainer(instance))
+            return "stock_time_shift_fixture_scope_unavailable";
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        auto* read = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:GetGlobalTimeDilation"));
+        auto* context = field<U::FObjectProperty>(read, STR("WorldContextObject"));
+        auto* dilation = read ? U::CastField<U::FFloatProperty>(read->GetReturnProperty()) : nullptr;
+        if (!live(library) || !read || !read->HasAnyFunctionFlags(U::FUNC_Native) ||
+            !read->HasAnyFunctionFlags(U::FUNC_Static) || read->GetNumParms() != 2 || read->GetParmsSize() != 12 ||
+            !context || context->GetOffset_Internal() != 0 || !dilation || dilation->GetOffset_Internal() != 8)
+            return "stock_time_shift_fixture_reader_unavailable";
+        const auto value = [&]() {
+            struct Args { U::UObject* context; float dilation{}; } args{pawn};
+            static_assert(offsetof(Args, dilation) == 8);
+            library->ProcessEvent(read, &args);
+            return args.dilation;
+        };
+        const auto before = value();
+        auto* apply_flag = field<U::FBoolProperty>(method, STR("TimeShifted"));
+        auto* scale = field<U::FDoubleProperty>(method, STR("Scale"));
+        auto* duration = field<U::FDoubleProperty>(method, STR("Time"));
+        if (!method || method->GetOuterPrivate() != owner || method->GetReturnProperty() ||
+            method->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) || method->GetNumParms() != 3 ||
+            method->GetParmsSize() != 24 || !apply_flag || apply_flag->GetOffset_Internal() != 0 ||
+            !scale || scale->GetOffset_Internal() != 8 || !duration || duration->GetOffset_Internal() != 16 ||
+            std::abs(before - 1.f) > .001f) return "stock_time_shift_fixture_stock_method_unavailable";
+        const auto activate = [&](bool on) {
+            alignas(8) std::array<std::byte, 24> args{};
+            apply_flag->SetPropertyValueInContainer(args.data(), on);
+            scale->SetPropertyValueInContainer(args.data(), on ? .25 : 1.);
+            duration->SetPropertyValueInContainer(args.data(), 3.);
+            instance->ProcessEvent(method, args.data());
+        };
+        const auto previous_acceleration = acceleration->GetPropertyValueInContainer(motion);
+        activate(true);
+        const bool active = shifted->GetPropertyValueInContainer(instance);
+        const auto during = value();
+        const auto boost = acceleration->GetPropertyValueInContainer(motion);
+        activate(false);
+        const auto after = value();
+        const auto reset = acceleration->GetPropertyValueInContainer(motion);
+        if (!active || shifted->GetPropertyValueInContainer(instance) || std::abs(during - 1.f) > .001f ||
+            std::abs(after - 1.f) > .001f || boost <= previous_acceleration || reset != previous_acceleration)
+            return std::format("stock_time_shift_fixture_guard_unverified:{},{},{},{},{},{}",
+                active, before, during, after, previous_acceleration, boost);
+        return std::format("stock-time-shift\t{:.6f}\t{:.6f}\t{:.2f}\t{:.2f}",
+            during, after, previous_acceleration, boost);
+    }
+#endif
+
+    bool crossroads_frame_fixture_enabled()
+    {
+        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF");
+    }
+
+    std::string finish_frame_sample(std::string_view label)
+    {
+        if (const auto sample = silverfish::local_bridge::finish_isolated_tick_sample())
+            return std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                label, sample->intervals, sample->p50_us, sample->p99_us, sample->max_us,
+                sample->max_pre_us, sample->max_engine_us, sample->viewport_frames);
+        return "stock_frame_sample_empty";
+    }
+
+    std::string crossroads_frame_fixture(const Seat& seat, unsigned action)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        if (!world || session::world_package(world) != stock_overlaps[1].map)
+            return "stock_crossroads_frame_sample_wrong_world";
+        if (action == 152)
+            return silverfish::local_bridge::start_isolated_tick_sample()
+                ? "stock-crossroads-frame-sample-started" : "stock_crossroads_frame_sample_unavailable";
+        return finish_frame_sample("stock-crossroads-frame-sample");
+    }
+
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+    std::string observatory_crate_frame_fixture(const Seat& seat, unsigned action)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        if (!world || session::world_package(world) != stock_overlaps[0].map)
+            return "stock_crate_frame_sample_wrong_world";
+        if (action == 178)
+            return silverfish::local_bridge::start_isolated_tick_sample()
+                ? "stock-crate-frame-sample-started" : "stock_crate_frame_sample_unavailable";
+        return finish_frame_sample("stock-crate-frame-sample");
+    }
 #endif
 
     void zone_fixture_tick()
@@ -1564,7 +1670,8 @@ namespace
                     result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 96 && request->action <= 100 && stock_guest_prop_fixture_enabled(request->action))
                     result = stock_guest_prop_fixture_run(native_scene->seat, *request, lease->role);
-                else if (((request->action >= 101 && request->action <= 109) || request->action == 130) && stock_party_fixture_enabled())
+                else if (((request->action >= 101 && request->action <= 109) || request->action == 130 ||
+                    (request->action >= 175 && request->action <= 177)) && stock_party_fixture_enabled())
                 {
                     result = stock_party_fixture_run(native_scene->seat, *request, lease->role);
                     if (request->action == 104 && native_scene && native_scene->identity.native_scene == lease->native_scene)
@@ -1589,8 +1696,16 @@ namespace
                     result = stock_merchant_fixture_action(native_scene->seat, *request);
                 else if (request->action >= 120 && request->action <= 124 && stock_merchant_fixture_enabled())
                     result = stock_dialogue_shop_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 146 && request->action <= 151 && stock_lockpick_fixture_enabled())
+                    result = stock_lockpick_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 143 && request->action <= 145 && stock_mushroom_fixture_enabled())
+                    result = stock_mushroom_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 125 && request->action <= 129 && stock_ladder_fixture_enabled())
                     result = stock_ladder_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action >= 170 && request->action <= 173 && stock_stash_fixture_enabled())
+                    result = stock_stash_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action == 174 && stock_personal_use_fixture_enabled())
+                    result = stock_personal_time_shift(native_scene->seat);
                 else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                     ((request->action == 24 || request->action == 31 || request->action == 33 ||
                         package_use_action(request->action)) &&
@@ -1608,8 +1723,14 @@ namespace
                     result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
                 else
 #endif
+                if (request->action >= 152 && request->action <= 153 && crossroads_frame_fixture_enabled())
+                    result = crossroads_frame_fixture(native_scene->seat, request->action);
+                else
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
-                if (request->action >= 9 && request->action <= 14 && stock_crate_fixture_enabled())
+                if (request->action >= 178 && request->action <= 179 && lease->role == Role::client &&
+                    stock_crate_fixture_enabled() && crossroads_frame_fixture_enabled())
+                    result = observatory_crate_frame_fixture(native_scene->seat, request->action);
+                else if (request->action >= 9 && request->action <= 14 && stock_crate_fixture_enabled())
                     result = stock_crate_fixture_run(native_scene->seat, *request, lease->role);
                 else
 #endif
@@ -1640,15 +1761,19 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     const char* token, unsigned action, const char* pawn)
 {
     bool action_enabled = action >= 1 && action <= 4;
+    action_enabled |= action >= 152 && action <= 153 && crossroads_frame_fixture_enabled();
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
     action_enabled |= action >= 5 && action <= 8 && stock_door_fixture_enabled();
 #endif
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
     action_enabled |= action >= 9 && action <= 14 && stock_crate_fixture_enabled();
+    action_enabled |= action >= 178 && action <= 179 && stock_crate_fixture_enabled() && crossroads_frame_fixture_enabled();
 #endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
     action_enabled |= action >= 15 && action <= 17 && quick_slot_fixture_enabled();
     action_enabled |= (action == 22 || (action >= 131 && action <= 133)) && stock_reload_fixture_enabled();
+    action_enabled |= action >= 170 && action <= 173 && stock_stash_fixture_enabled();
+    action_enabled |= action == 174 && stock_personal_use_fixture_enabled();
     action_enabled |= action >= 18 && action <= 21 && stock_inventory_fixture_enabled();
     action_enabled |= (action >= 23 && action <= 25) && stock_personal_use_fixture_enabled();
     action_enabled |= (action >= 26 && action <= 28) && stock_power_fixture_enabled();
@@ -1670,8 +1795,11 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 93 && action <= 95) && stock_host_prop_fixture_enabled();
     action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);
     action_enabled |= (action >= 125 && action <= 129) && stock_ladder_fixture_enabled();
-    action_enabled |= ((action >= 101 && action <= 109) || action == 130) && stock_party_fixture_enabled();
+    action_enabled |= ((action >= 101 && action <= 109) || action == 130 ||
+        (action >= 175 && action <= 177)) && stock_party_fixture_enabled();
     action_enabled |= (action >= 110 && action <= 113) && stock_placed_pickup_fixture_enabled();
+    action_enabled |= (action >= 146 && action <= 151) && stock_lockpick_fixture_enabled();
+    action_enabled |= (action >= 143 && action <= 145) && stock_mushroom_fixture_enabled();
     action_enabled |= (action >= 114 && action <= 119) && stock_inventory_drop_fixture_enabled();
     action_enabled |= (action >= 134 && action <= 136) && stock_scripted_travel_fixture_enabled();
 #endif

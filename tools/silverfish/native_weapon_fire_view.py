@@ -11,7 +11,7 @@ from .link import network_ticks
 from .local_bridge import LocalCommandDeferred, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_stock_door import matches_area as door_matches_area
-from .content_paths import item_class_name
+from .content_paths import asset_name, item_class_name
 
 
 LIMIT = 36
@@ -26,7 +26,7 @@ _STOCK_CYCLE = re.compile(r"/Game/Classes/Weapons/Wep_Assets/Wep_Anim/([\w-]+)\.
 _STOCK_ANIMATION = re.compile(r"/Game/(?:[\w-]+/)+([\w-]+)\.\1", re.ASCII)
 _STOCK_IMPACT = re.compile(r"/Game/Assets/Sounds/(?:[\w-]+/)*([\w-]+)\.\1", re.ASCII)
 _STOCK_DECAL = re.compile(r"/Game/Assets/Materials/Decals/(D_BHole_\w+)\.\1", re.ASCII)
-_WALL_COMPONENT = re.compile(r"/Game/[\w./-]+:PersistentLevel\.[\w./-]+", re.ASCII)
+_WALL_COMPONENT = re.compile(r"(/[/\w.-]+):PersistentLevel\.[\w.-]+", re.ASCII)
 MELEE_CLIPS = {"slash": "Standing_Melee_Attack_Horizontal", "backhand": "Standing_Melee_Attack_Backhand",
                "overhead": "Standing_Melee_Attack_Downward"}
 
@@ -43,14 +43,16 @@ def stock_cycle_clip(path):
     return type(path) is str and len(path) <= 192 and _STOCK_CYCLE.fullmatch(path)
 
 
-def valid_cycle(cue):
+def valid_cycle(cue, *, resident=False):
     return (type(cue) is list and len(cue) == 5 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "cycle" and type(cue[2]) is int and 0 <= cue[2] <= 2147483647
-            and stock_weapon_class(cue[3]) and stock_cycle_clip(cue[4]))
+            and (item_class_name(cue[3], 160) if resident else stock_weapon_class(cue[3]))
+            and (isinstance(cue[4], str) and len(cue[4]) <= 192 and asset_name(cue[4])
+                 if resident else stock_cycle_clip(cue[4])))
 
 
 def valid_shot(cue, *, resident=False):
-    sizes = (11,) if resident else (11, 12, 19, 22)
+    sizes = (11, 19) if resident else (11, 12, 19, 22)
     if type(cue) is not list or len(cue) not in sizes:
         return False
     serial, path = cue[:2]
@@ -82,10 +84,11 @@ def valid_melee(cue):
             and type(cue[5]) in (int, float) and 0 <= cue[5] <= .75)
 
 
-def valid_npc_melee(cue):
+def valid_npc_melee(cue, *, resident=False):
     return (type(cue) is list and len(cue) == 7 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "npc-melee" and type(cue[2]) is int and 0 < cue[2] <= 65535
-            and type(cue[3]) is str and len(cue[3]) <= 192 and _STOCK_ANIMATION.fullmatch(cue[3])
+            and type(cue[3]) is str and len(cue[3]) <= 192
+            and (asset_name(cue[3]) if resident else _STOCK_ANIMATION.fullmatch(cue[3]))
             and type(cue[4]) in (int, float) and .1 <= cue[4] <= 8
             and all(type(value) in (int, float) and 0 <= value <= 1 for value in cue[5:]))
 
@@ -100,7 +103,8 @@ def valid_bullet_decal(cue):
     return (type(cue) is list and len(cue) == 13 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "bullet-decal" and type(cue[2]) is str and len(cue[2]) <= 128
             and _STOCK_DECAL.fullmatch(cue[2]) and type(cue[3]) is str and len(cue[3]) <= 320
-            and _WALL_COMPONENT.fullmatch(cue[3]) and valid_position(cue[4:7])
+            and (surface := _WALL_COMPONENT.fullmatch(cue[3])) and asset_name(surface[1]) is not None
+            and valid_position(cue[4:7])
             and all(type(angle) in (int, float) and -180 <= angle <= 180 for angle in cue[7:10])
             and type(cue[10]) in (int, float) and .02 <= abs(cue[10]) <= 128
             and all(type(size) in (int, float) and .02 <= size <= 128 for size in cue[11:]))
@@ -127,7 +131,11 @@ def valid_dry_fire(cue):
             and cue[1] == "dry" and valid_position(cue[2:]))
 
 def valid_resident_cue(cue):
-    return valid_dry_fire(cue) or valid_shot(cue, resident=True)
+    if valid_cycle(cue, resident=True):
+        return True
+    return (valid_dry_fire(cue) or valid_shot(cue, resident=True) or valid_bolt_flight(cue)
+            or valid_melee(cue) or valid_npc_melee(cue, resident=True) or valid_impact(cue) or valid_bullet_decal(cue)
+            or (valid_use(cue) and len(cue) == 7))
 
 def valid_bolt_flight(cue):
     return (type(cue) is list and len(cue) == 11 and type(cue[0]) is int and 0 < cue[0] < 10**15
@@ -156,7 +164,7 @@ def _captured(data, *, resident=False):
             continue
         if len(fields) == 5 and fields[1] == "cycle" and re.fullmatch(r"[0-9]{1,10}", fields[2]):
             cue = [int(fields[0]), "cycle", int(fields[2]), fields[3], fields[4]]
-            if valid_cycle(cue):
+            if valid_cycle(cue, resident=resident):
                 cues.append(cue)
             continue
         if ((len(fields) == 6 and fields[1] == "melee" or len(fields) == 7 and fields[1] == "npc-melee")
@@ -165,7 +173,7 @@ def _captured(data, *, resident=False):
                 cue = [int(fields[0]), fields[1], int(fields[2]), fields[3], *map(float, fields[4:])]
             except ValueError:
                 continue
-            if valid_melee(cue) or valid_npc_melee(cue):
+            if valid_melee(cue) or valid_npc_melee(cue, resident=resident):
                 cues.append(cue)
             continue
         if len(fields) in (6, 7) and fields[1] in ("consume", "npc-impact", "melee-impact"):
@@ -300,6 +308,8 @@ def _resident_packet(area, epoch, cue):
 
 
 async def relay_resident_host(host, bridge, transport, *, footsteps=None):
+    from .native_footsteps import PLAYER_ROWS
+
     pending = deque(maxlen=LIMIT)
     playback = Playback()
     scope, emitted, last_remote = None, 0, {}
@@ -337,11 +347,20 @@ async def relay_resident_host(host, bridge, transport, *, footsteps=None):
                         emitted += 1
                         local_frames.append(_resident_packet(area, epoch, [emitted, *cue[1:]]))
             for received, sender, data in arrivals:
-                if now - received > _MAX_AGE or host.authenticated_guest(sender) is None:
+                member = host.authenticated_guest(sender)
+                if now - received > _MAX_AGE or member is None:
                     continue
                 cue = _resident_decode(data, scope)
-                if cue is None or cue[0] <= last_remote.get(sender, 0):
+                if (cue is None or cue[0] <= last_remote.get(sender, 0)
+                        or cue[1] in {"npc-impact", "npc-melee"} or _STOCK_TURRET.fullmatch(cue[1])):
                     continue
+                speaker = (cue[6] if cue[1] == "consume" else cue[2] if cue[1] in {"melee", "cycle"}
+                           else cue[11] if len(cue) == 19 else None)
+                if speaker is not None:
+                    recipient = host.native_recipients().get(member[1])
+                    if (not recipient or not recipient["connected"]
+                            or game.get(PLAYER_ROWS, {}).get(recipient["pawn"]) != speaker):
+                        continue
                 last_remote[sender] = cue[0]
                 emitted += 1
                 peer_frames.append((sender, _resident_packet(area, epoch, [emitted, *cue[1:]])))
@@ -407,7 +426,8 @@ class Playback:
         for serial, (path, *parameters) in sorted(selected.items())[-limit:]:
             values = (map(str, parameters) if path in ("melee", "npc-melee", "npc-impact", "melee-impact",
                                                        "bullet-decal", "cycle", "consume", "door-motion")
-                      else (f"{value:.2f}" for value in parameters))
+                      else (str(value) if index == 9 and len(parameters) == 17 and resident_session is not None
+                            else f"{value:.2f}" for index, value in enumerate(parameters)))
             arguments.append("|".join((str(serial), path, *values)))
         try:
             if resident_session is not None:
@@ -473,9 +493,11 @@ class Playback:
                 control.event("native_stock_door_motion_played", serial=int(hit[1]), actor=source[1],
                               opens=bool(source[2]), duration=source[3])
                 continue
-            if hit and (source := selected.get(int(hit[1]))) and source[0] == "melee" and MELEE_CLIPS[source[2]] == hit[2]:
-                control.event("native_avatar_melee_played", serial=int(hit[1]), player_id=source[1], clip=hit[2])
-                continue
+            if hit and (source := selected.get(int(hit[1]))) and source[0] == "melee":
+                clip = MELEE_CLIPS[source[2]]
+                if hit[2] == ("melee" if resident_session is not None else clip):
+                    control.event("native_avatar_melee_played", serial=int(hit[1]), player_id=source[1], clip=clip)
+                    continue
             match = re.fullmatch(r"([0-9]{1,15}):([01]):([01]):([01]):([01])", receipt)
             if (match and (serial := int(match[1])) in selected
                     and (item_class_name(selected[serial][0], 160) if resident_session is not None

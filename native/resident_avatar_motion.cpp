@@ -184,12 +184,15 @@ namespace
 
     enum class Clip : std::size_t
     {
-        unarmed, handgun, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk, count,
+        unarmed, handgun, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk,
+        slash, backhand, overhead, count,
     };
     constexpr std::array clip_names{
         STR("Unarmed_Walk_Blendspace"), STR("HandGun_Lowered_BlendSpace"), STR("Rifle_Lowered_BlendSpace"),
         STR("RifleWalk_BlendSpace"), STR("Rifle_Falling"), STR("Crouching_Idle"), STR("Crouched_Walking"),
         STR("Idle_Crouching_Aiming"), STR("Walk_Crouching_Forward"),
+        STR("Standing_Melee_Attack_Horizontal"), STR("Standing_Melee_Attack_Backhand"),
+        STR("Standing_Melee_Attack_Downward"),
     };
 
     std::optional<Clip> desired(const motion::Sample& state, avatar::Held held)
@@ -224,6 +227,13 @@ namespace
         bool crouched{};
     };
 
+    struct Swing
+    {
+        U::FWeakObjectPtr clip, mesh;
+        Clock::time_point start;
+        double duration{}, first{}, length{};
+    };
+
     struct Pose
     {
         std::int32_t player_id{};
@@ -235,6 +245,8 @@ namespace
         bool seen{}, absolute_head{};
         U::FWeakObjectPtr eye_material;
         Lean lean;
+        avatar::Held held{};
+        std::optional<Swing> swing;
     };
 
     struct Playback
@@ -356,6 +368,16 @@ namespace
         }
         auto* skeleton = reflect::object_field(mesh, STR("Skeleton"));
         return skeleton && reflect::object_field(asset, STR("Skeleton")) == skeleton ? asset : nullptr;
+    }
+
+    bool set_swing_position(U::UObject* body, float time)
+    {
+        reflect::Call position{body, STR("/Script/Engine.SkeletalMeshComponent:SetPosition"), 2, sizeof(float) + 1};
+        if (!position.param<U::FFloatProperty>(STR("InPos"), 0, sizeof(float)) ||
+            !position.set_bool(STR("bFireNotifies"), sizeof(float), false)) return false;
+        position.copy_at(0, time);
+        position.invoke(body);
+        return true;
     }
 
     struct SpatialWriter
@@ -568,6 +590,7 @@ namespace
     {
         restore_lean(pose);
         restore_head(pose);
+        pose.swing.reset();
     }
 
     void aim_head(Pose& pose, const view::Components& rig, const std::optional<motion::Aim>& wanted, double elapsed)
@@ -633,6 +656,17 @@ namespace
         auto* mesh = read(player.skin, rig.body);
         auto* node = player.single_node(rig.body);
         if (!live(mesh) || !node) return;
+        pose.held = peer.held;
+        if (pose.swing)
+        {
+            const auto& swing = *pose.swing;
+            const auto age = std::chrono::duration<double>(now - swing.start).count();
+            if (pose.held == avatar::Held::utility && age < swing.duration && swing.mesh.Get() == mesh &&
+                swing.clip.Get() && read(player.current, node) == swing.clip.Get() &&
+                set_swing_position(rig.body, static_cast<float>(swing.first + (swing.length - swing.first) * age / swing.duration)))
+                return;
+            pose.swing.reset();
+        }
         const bool swapped_rig = pose.mesh.Get() != mesh || pose.instance.Get() != node;
         if (swapped_rig)
         {
@@ -669,6 +703,41 @@ bool motion::valid(const Sample& sample)
     return !(sample.flags & ~flag_mask) && (sample.flags & (falling | grounded)) != (falling | grounded) &&
         std::abs(sample.lean) <= 4000 &&
         (!sample.aim || (std::abs(sample.aim->pitch) <= 18000 && std::abs(sample.aim->yaw) <= 18000));
+}
+
+bool motion::play_melee(U::UWorld* world, std::string_view visit, std::int32_t player_id,
+    std::string_view kind, double duration, double fraction)
+{
+    const auto clip = kind == "slash" ? Clip::slash : kind == "backhand" ? Clip::backhand :
+        kind == "overhead" ? Clip::overhead : Clip::count;
+    if (!U::IsInGameThreadRaw() || clip == Clip::count || playing.world.Get() != world || playing.visit != visit ||
+        !std::isfinite(duration) || duration < .25 || duration > 1.5 ||
+        !std::isfinite(fraction) || fraction < 0. || fraction > .75) return false;
+    auto pose = std::ranges::find(playing.poses, player_id, &Pose::player_id);
+    const auto rig = view::components(world, player_id);
+    if (pose == playing.poses.end() || pose->held != avatar::Held::utility || !rig || !rig->owns_body ||
+        pose->pawn.Get() != rig->pawn || pose->body.Get() != rig->body || !spatially_owned(rig->pawn, rig->body) ||
+        reflect::flag(rig->pawn, STR("Dead")) != false || !player.ready() || player.physics_running(rig->body))
+        return false;
+    auto* mesh = read(player.skin, rig->body);
+    auto* node = player.single_node(rig->body);
+    if (!live(mesh) || !node) return false;
+    const auto now = Clock::now();
+    auto* asset = animation(clip, mesh, now);
+    reflect::Call length_call{asset, STR("/Script/Engine.AnimationAsset:GetPlayLength"), 1, sizeof(float)};
+    auto* value = length_call.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+    if (!value) return false;
+    length_call.invoke(asset);
+    const double length = value->GetPropertyValueInContainer(length_call.data.data());
+    if (!std::isfinite(length) || length <= 0. || length > 5.) return false;
+    // Seek the observer's display rig without dispatching stock attack notifies.
+    rig->body->ProcessEvent(static_cast<U::UFunction*>(player.setter.Get()), &asset);
+    const auto first = length * fraction;
+    if (player.single_node(rig->body) != node || read(player.current, node) != asset ||
+        !reflect::invoke_empty(rig->body, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
+        !set_swing_position(rig->body, static_cast<float>(first))) return false;
+    pose->swing = Swing{asset, mesh, now, duration, first, length};
+    return true;
 }
 
 std::optional<motion::Sample> motion::observe_local(const census::Snapshot& seat)

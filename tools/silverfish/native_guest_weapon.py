@@ -5,6 +5,7 @@ import time
 import uuid
 
 from . import guest_weapon_profiles, native_guest_melee, native_inventory, party
+from .content_paths import asset_name
 from .local_bridge import REPLY_RECOVERED, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 
 GUEST_ACTIONS = ("native-guest-weapon-inspect", "native-guest-weapon-equip", "native-guest-weapon-fire",
@@ -116,7 +117,7 @@ def parse_reload_projection(raw: str, fields: tuple[str, ...]) -> dict:
     if row[11] != "accepted":
         raise RuntimeError(row[12] or "The native reload projection was refused")
     if (row[12] != "stock guest ammunition projected" or (row[13], row[14]) != (fields[13], fields[15])
-            or row[15] != "-" and not re.fullmatch(r"/Game/[A-Za-z0-9_/.-]{1,254}", row[15])):
+            or row[15] != "-" and not asset_name(row[15])):
         raise RuntimeError("The native reload projection could not verify its stock result")
     return {RELOAD_PROJECTION: {"operation": row[8], "guid": row[9], "revision": int(row[10]),
                                 "rounds": int(row[13]), "reserve": int(row[14]),

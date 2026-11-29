@@ -1,16 +1,24 @@
 #include "resident_avatar_equipment.hpp"
+#include "stock_recoil.hpp"
+#include "content_paths.hpp"
+#include "guest_primary_input.hpp"
+#include "interaction_input.hpp"
 #include "weather_reflection.hpp"
 
+#include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Transform.hpp>
 #include <Unreal/UAssetRegistry.hpp>
 #include <Unreal/UAssetRegistryHelpers.hpp>
+#include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <format>
 #include <ranges>
 #include <unordered_map>
 #include <vector>
@@ -567,6 +575,9 @@ namespace
         return reflect::find<U::UClass>(path.c_str());
     }
 
+    #include "resident_avatar_lighter.inc"
+    #include "resident_avatar_flashlight.inc"
+
     struct StockMask
     {
         U::FWeakObjectPtr component, owner;
@@ -578,19 +589,43 @@ namespace
         U::FWeakObjectPtr type;
     };
 
+    #include "resident_avatar_weapon_cycle.inc"
+
     struct View
     {
-        U::FWeakObjectPtr world, pawn, body, stock_actor;
+        U::FWeakObjectPtr world, pawn, body, stock_actor, weapon_rig;
+        WeaponCycle cycle;
+        struct Recoil
+        {
+            Pose start, peak;
+            Clock::time_point fired;
+            double recovery{};
+        } recoil;
+        Pose weapon_rest;
         std::string session, visit, held;
         std::vector<U::FWeakObjectPtr> components;
         std::vector<StockMask> masks;
         std::vector<U::FName> mesh_fields;
         std::vector<ScopeMount> optics;
+        LighterRig lighter;
+        U::FWeakObjectPtr held_light_mount, offhand_light_mount;
+        FlashlightView held_light, offhand_light;
+        flashlight::State flashlight_state;
+        Pose held_light_pose;
         appearance::Held stance{};
         Clock::time_point next_check{};
-        bool tried_load{};
+        bool tried_load{}, tried_offhand_load{};
     };
     std::unordered_map<std::int32_t, View> views;
+
+    struct VisorView
+    {
+        U::FWeakObjectPtr world, pawn, helmet;
+        std::string session, visit;
+        FlashlightView beam;
+        Clock::time_point next_check{};
+    };
+    std::unordered_map<std::int32_t, VisorView> visors;
 
     bool only_owner(U::UObject* component, bool value)
     {
@@ -612,14 +647,28 @@ namespace
 
     void retire(View& view)
     {
+        stop_weapon_cycle(view.weapon_rig.Get(), view.cycle);
+        view.weapon_rig.Reset();
+        view.recoil = {};
         restore_masks(view);
         auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
         if (reflect::live(pawn))
+        {
+            extinguish(pawn, view.lighter);
+            retire_flashlight(pawn, view.held_light);
+            retire_flashlight(pawn, view.offhand_light);
+            if (auto* mount = view.offhand_light_mount.Get()) destroy(mount, pawn);
             for (auto& weak : view.components | std::views::reverse)
                 if (auto* component = weak.Get()) destroy(component, pawn);
+        }
         view.components.clear();
         view.mesh_fields.clear();
         view.optics.clear();
+        view.lighter = {};
+        view.held_light_mount.Reset();
+        view.offhand_light_mount.Reset();
+        view.held_light = {};
+        view.offhand_light = {};
     }
 
     U::UObject* equipped(const View& view, U::UClass* type)
@@ -723,6 +772,11 @@ namespace
             if ((mesh && !mesh_asset(component, node.component, node.skeletal)) ||
                 (rig && melee && !center_grip(component, *pose)) || !move(component, *pose)) return nullptr;
             if (mesh) view.mesh_fields.push_back(node.variable);
+            if (rig && node.skeletal)
+            {
+                view.weapon_rig = component;
+                view.weapon_rest = *pose;
+            }
             if (node.visible) visible.push_back(component);
             return mounted[index] = component;
         };
@@ -730,6 +784,7 @@ namespace
         for (std::size_t i = 0; i < nodes.size(); ++i)
             if (nodes[i].visible && !attach_node(attach_node, i)) return false;
         if (visible.empty()) return false;
+        if (view.held == lighter::item) view.lighter = bind_lighter(nodes, mounted);
 
         for (std::size_t i = 0; i < nodes.size(); ++i)
         {
@@ -760,9 +815,112 @@ namespace
             }
             view.mesh_fields.resize(field_count);
         }
+        const auto light = std::ranges::find(nodes, literal(flashlight_slot), &Node::variable);
+        if (light != nodes.end() && is_flashlight_mount(light->component))
+        {
+            if (const auto pose = template_pose(reflect::find(flashlight_template)))
+            {
+                // The exact SCS parent and socket carry the emitter along with
+                // the stock held model. The mount remains a scene component.
+                const auto parent = std::ranges::find(nodes, light->parent, &Node::variable);
+                if (parent != nodes.end() && mounted[static_cast<std::size_t>(parent - nodes.begin())])
+                {
+                    view.held_light_mount = attach_node(attach_node, static_cast<std::size_t>(light - nodes.begin()));
+                    view.held_light_pose = *pose;
+                }
+            }
+        }
         mask_stock(view, type);
         return std::ranges::all_of(visible, [](auto* component) { return reflect::set_visible(component, true); });
     }
+
+    void project_flashlights(View& view, flashlight::State state)
+    {
+        view.flashlight_state = state;
+        auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
+        auto* world = U::Cast<U::UWorld>(view.world.Get());
+        if (auto* held = view.held_light_mount.Get())
+        {
+            auto* equipped = view.stock_actor.Get();
+            const auto stock = state.held && equipped ? stock_spot(world, equipped) : StockSpot{};
+            update_flashlight(pawn, held, view.held_light_pose, view.held_light, state.held, stock);
+        }
+        auto* offhand = view.offhand_light_mount.Get();
+        if (!state.offhand)
+        {
+            retire_flashlight(pawn, view.offhand_light);
+            if (offhand) destroy(offhand, pawn);
+            view.offhand_light_mount.Reset();
+            return;
+        }
+        if (!offhand)
+        {
+            if (!reflect::find(flashlight_mesh) && !view.tried_offhand_load)
+            {
+                view.tried_offhand_load = true;
+                resolve_class("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C", true);
+            }
+            offhand = mount_offhand_flashlight(pawn, view.body.Get());
+            if (!offhand) return;
+            view.offhand_light_mount = offhand;
+        }
+        constexpr Pose stock_offhand_pose{{0, 21.66062, 0}, {0, 90, 0}};
+        update_flashlight(pawn, offhand, stock_offhand_pose, view.offhand_light, state.offhand, {});
+    }
+
+    void retire(VisorView& visor)
+    {
+        auto* pawn = U::Cast<U::AActor>(visor.pawn.Get());
+        if (reflect::live(pawn)) retire_flashlight(pawn, visor.beam);
+    }
+
+    void project_visor(U::UWorld* world, const appearance::Descriptor& descriptor,
+        const silverfish::resident_avatar_view::Components& avatar)
+    {
+        const auto token = descriptor.look.flashlight.visor;
+        auto* mount = avatar.helmet ? avatar.helmet : avatar.body;
+        const auto socket = avatar.helmet ? U::FName{} : literal(STR("HelmetSocket"));
+        if (!token || (!avatar.helmet && socket.IsNone()) ||
+            (avatar.helmet && reflect::owner(mount) != avatar.pawn))
+        {
+            if (auto old = visors.find(descriptor.player_id); old != visors.end())
+            {
+                retire(old->second);
+                visors.erase(old);
+            }
+            return;
+        }
+        auto& visor = visors[descriptor.player_id];
+        if (visor.world.Get() != world || visor.pawn.Get() != avatar.pawn || visor.helmet.Get() != mount ||
+            visor.session != descriptor.session || visor.visit != descriptor.visit)
+        {
+            retire(visor);
+            visor = {world, avatar.pawn, mount, descriptor.session, descriptor.visit};
+        }
+        const auto now = Clock::now();
+        if (now < visor.next_check && visor.beam.token == token) return;
+        visor.next_check = now + std::chrono::milliseconds(500);
+        auto* defaults = visor_defaults(resolve_class(descriptor.look.helmet, false));
+        if (const auto pose = visor_light_matches(defaults, token) ? visor_pose(defaults) : std::nullopt)
+            update_flashlight(avatar.pawn, mount, *pose, visor.beam, token, stock_spot(world, avatar.pawn, true), socket);
+        else
+        {
+            retire_flashlight(avatar.pawn, visor.beam);
+            visor.beam.token = token;
+        }
+    }
+    #include "resident_avatar_consumable.inc"
+}
+
+silverfish::resident_lighter::Mode silverfish::resident_lighter::capture(U::UWorld* world, U::UObject* pawn, U::UObject* equipment)
+{
+    return local_lighter(world, pawn, equipment);
+}
+
+silverfish::resident_flashlight::State silverfish::resident_flashlight::capture(U::UWorld* world, U::UObject* pawn,
+    U::UObject* save, U::UObject* equipment, U::UClass* helmet)
+{
+    return local_flashlight(world, pawn, save, equipment, helmet);
 }
 
 void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
@@ -770,6 +928,7 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
 {
     if (!reflect::live(world) || !reflect::live_actor(avatar.pawn, world) || !reflect::live(avatar.body) ||
         reflect::owner(avatar.body) != avatar.pawn || descriptor.player_id < 0 || descriptor.visit.empty()) return;
+    project_visor(world, descriptor, avatar);
     if (descriptor.look.held_class.empty() || descriptor.look.held_kind == appearance::Held::none)
     {
         if (auto old = views.find(descriptor.player_id); old != views.end())
@@ -795,7 +954,39 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.stance = descriptor.look.held_kind;
     }
     const auto now = Clock::now();
-    if (now < view.next_check) return;
+    advance_weapon_cycle(world, avatar.pawn, view.weapon_rig.Get(), view.cycle, now);
+    if (view.recoil.recovery > 0.)
+    {
+        auto* rig = view.weapon_rig.Get();
+        if (!reflect::live(rig) || rig->GetOuterPrivate() != avatar.pawn)
+            view.recoil = {};
+        else
+        {
+            constexpr double rise = .05;
+            const double elapsed = std::chrono::duration<double>(now - view.recoil.fired).count();
+            const auto& first = elapsed < rise ? view.recoil.start : view.recoil.peak;
+            const auto& last = elapsed < rise ? view.recoil.peak : view.weapon_rest;
+            const double blend = std::clamp(elapsed < rise ? elapsed / rise : (elapsed - rise) / view.recoil.recovery, 0., 1.);
+            Vector translation{}, rotation{};
+            for (std::size_t axis = 0; axis < translation.size(); ++axis)
+            {
+                translation[axis] = std::lerp(first.location[axis], last.location[axis], blend);
+                rotation[axis] = first.rotation[axis] + std::remainder(last.rotation[axis] - first.rotation[axis], 360.) * blend;
+            }
+            Call position{rig, STR("/Script/Engine.SceneComponent:K2_SetRelativeLocationAndRotation"), 5};
+            const bool placed = position.structure(STR("NewLocation"), vector_struct, translation) &&
+                position.structure(STR("NewRotation"), rotator_struct, rotation) &&
+                position.boolean(STR("bSweep"), false) && position.boolean(STR("bTeleport"), true) && position.run();
+            if (!placed || elapsed >= rise + view.recoil.recovery) view.recoil = {};
+        }
+    }
+    update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);
+    const auto light = descriptor.look.flashlight;
+    if (now < view.next_check)
+    {
+        if (light != view.flashlight_state) project_flashlights(view, light);
+        return;
+    }
     view.next_check = now + std::chrono::milliseconds(500);
     auto* type = resolve_class(view.held, !view.tried_load);
     view.tried_load = true;
@@ -803,6 +994,7 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     if (!view.components.empty() && std::ranges::all_of(view.components, [](auto& component) { return component.Get(); }))
     {
         mask_stock(view, type);
+        project_flashlights(view, light);
         return;
     }
     retire(view);
@@ -811,11 +1003,53 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         retire(view);
         view.next_check = now + std::chrono::seconds(2);
     }
+    else
+    {
+        update_lighter(avatar.pawn, view.lighter, descriptor.look.lighter, now);
+        project_flashlights(view, light);
+    }
+}
+
+bool equipment::play_cycle(U::UWorld* world, U::AActor* listener, std::string_view visit, std::int32_t player,
+    std::string_view weapon, std::string_view animation)
+{
+    const auto found = views.find(player);
+    if (!reflect::live_actor(listener, world) || found == views.end()) return false;
+    auto& view = found->second;
+    auto* pawn = view.pawn.Get();
+    auto* rig = view.weapon_rig.Get();
+    if (view.world.Get() != world || view.visit != visit || view.held != weapon || pawn == listener ||
+        !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
+        !reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn) return false;
+    return start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle);
+}
+
+bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_view visit, std::int32_t player,
+    std::string_view weapon, const Vector& offset, const Vector& angles, double recovery)
+{
+    const auto found = views.find(player);
+    if (!U::IsInGameThreadRaw() || !reflect::live_actor(listener, world) || found == views.end() ||
+        !silverfish::stock_recoil::valid(offset, angles, recovery)) return false;
+    auto& view = found->second;
+    auto* pawn = view.pawn.Get();
+    auto* rig = view.weapon_rig.Get();
+    if (view.world.Get() != world || view.visit != visit || view.held != weapon || pawn == listener ||
+        (view.stance != appearance::Held::handgun && view.stance != appearance::Held::long_gun) ||
+        !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
+        !reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn) return false;
+    const auto now = template_pose(rig);
+    const auto rotation = silverfish::stock_recoil::compose(view.weapon_rest.rotation, angles);
+    if (!now || !rotation) return false;
+    auto peak = view.weapon_rest;
+    peak.rotation = *rotation;
+    for (std::size_t axis = 0; axis < offset.size(); ++axis) peak.location[axis] += offset[axis];
+    view.recoil = {*now, peak, Clock::now(), recovery};
+    return true;
 }
 
 void equipment::retain(U::UWorld* world, std::string_view visit, std::span<const appearance::Descriptor> peers)
 {
-    std::erase_if(views, [&](auto& entry)
+    const auto expired = [&](auto& entry)
     {
         auto& view = entry.second;
         const bool current = view.world.Get() == world && view.visit == visit &&
@@ -824,11 +1058,75 @@ void equipment::retain(U::UWorld* world, std::string_view visit, std::span<const
             });
         if (!current) retire(view);
         return !current;
-    });
+    };
+    std::erase_if(views, expired);
+    std::erase_if(visors, expired);
+    retain_consumables(world, visit, peers);
 }
 
 void equipment::clear()
 {
+    clear_consumables();
     for (auto& [id, view] : views) retire(view);
     views.clear();
+    for (auto& [id, visor] : visors) retire(visor);
+    visors.clear();
+}
+
+void equipment::observe_consumable_use(U::UObject* item, U::UFunction* function, U::UObject* pawn, std::string_view map)
+{
+    if (map.empty() || !function || !pawn || !U::IsInGameThreadRaw()) return;
+    static const U::FName primary{STR("Use_Item_Primary"), U::FNAME_Add};
+    static const U::FName effects{STR("ApplyItemEffects"), U::FNAME_Add};
+    const auto name = function->GetFName();
+    if ((name != primary && name != effects) || function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) ||
+        function->GetReturnProperty() || !reflect::live(pawn) || !reflect::live(item)) return;
+    if ((name == primary && (function->GetNumParms() != 2 || function != reflect::find<U::UFunction>(consumable_begin))) ||
+        (name == effects && (function->GetNumParms() || item->GetFunctionByNameInChain(name) != function))) return;
+    if (object(item, STR("Player_Ref")) != pawn || object(item, STR("Owner")) != pawn ||
+        object(item, STR("Instigator")) != pawn || reflect::flag(item, STR("BeingUsed")) != true ||
+        reflect::flag(pawn, STR("UsingItem")) != true) return;
+    if (std::ranges::any_of(observed_consumables, [item](const auto& seen) { return seen.Get() == item; })) return;
+    auto* world = pawn->GetWorld();
+    auto* actor = U::Cast<U::AActor>(item);
+    auto* type = item->GetClassPrivate();
+    auto* root = object(item, STR("RootComponent"));
+    auto* arrow = object(pawn, STR("Prop_Arrow"));
+    auto* role = property<U::FByteProperty>(item, STR("Role"));
+    if (!actor || !reflect::live_actor(actor, world) || !role || role->GetPropertyValueInContainer(item) != 3 ||
+        !consumable_defaults(type) || !root || !arrow || object(root, STR("AttachParent")) != arrow ||
+        reflect::owner(root) != item || reflect::owner(arrow) != pawn ||
+        !(native_interaction_input::is_resident_pawn(pawn, true) ||
+          native_interaction_input::is_resident_pawn(pawn, false))) return;
+    const auto path = RC::to_utf8_string(type->GetPathName());
+    auto* player = object(pawn, STR("PlayerState"));
+    auto* id = property<U::FIntProperty>(player, STR("PlayerId"));
+    if (!id || !content_paths::item_class(std::string_view{path})) return;
+    const auto number = id->GetPropertyValueInContainer(player);
+    const auto position = actor->K2_GetActorLocation();
+    const Vector point{position.X(), position.Y(), position.Z()};
+    if (number < 0 || !use_coordinates(point, 1e7)) return;
+    const auto cue = std::format("consume|{}|{:.3f}|{:.3f}|{:.3f}|{}",
+        path, point[0], point[1], point[2], number);
+    if (native_guest_primary_input::publish_resident_weapon_cue(map, cue))
+    {
+        observed_consumables[next_consumable] = item;
+        next_consumable = (next_consumable + 1) % observed_consumables.size();
+    }
+}
+
+unsigned equipment::play_consumable(U::UWorld* world, U::UObject* listener, std::string_view visit,
+    std::int32_t player_id, std::string_view item, const Vector& location)
+{
+    if (!U::IsInGameThreadRaw() || !reflect::live_actor(listener, world) || player_id < 0 || visit.empty() ||
+        !content_paths::item_class(item) || !use_coordinates(location, 1e7)) return 0;
+    const auto observer = static_cast<U::AActor*>(listener)->K2_GetActorLocation();
+    if (std::hypot(location[0] - observer.X(), location[1] - observer.Y(), location[2] - observer.Z()) > 5000.)
+        return 0;
+    auto* type = resolve_class(item, true);
+    auto* defaults = consumable_defaults(type);
+    if (!defaults || RC::to_utf8_string(type->GetPathName()) != item) return 0;
+    unsigned result = sound_of_consumable(listener, defaults, location) ? use_audio : 0;
+    if (start_use_prop(world, visit, player_id, type, defaults, item)) result |= use_visual;
+    return result;
 }

@@ -72,12 +72,14 @@ namespace
 
     bool enabled()
     {
-        return env("SILVERFISH_COOP_NATIVE_GUEST_CLOCK") && env("SILVERFISH_COOP_NATIVE_ZONE");
+        return env("SILVERFISH_COOP_NATIVE_ZONE") &&
+            (env("SILVERFISH_COOP_NATIVE_GUEST_CLOCK") || env("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE"));
     }
 
     bool fixtures()
     {
-        return env("SILVERFISH_COOP_HEADLESS") && env("SILVERFISH_COOP_NATIVE_GUEST_CLOCK_FIXTURES");
+        return env("SILVERFISH_COOP_HEADLESS") &&
+            (env("SILVERFISH_COOP_NATIVE_GUEST_CLOCK_FIXTURES") || env("SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"));
     }
 
     template <typename T>

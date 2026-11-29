@@ -40,6 +40,8 @@ namespace
     constexpr auto scientist_speaker = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.NPC_DrMosby_C_1");
     constexpr auto scientist_class = STR("/Game/Classes/NPCs/NPC_Characters/NPC_DrMosby.NPC_DrMosby_C");
     constexpr auto scientist_conversation = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.Dialogue_Controler_BP_C_1");
+    constexpr auto scientist_results_conversation =
+        STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.Dialogue_Controler_BP_C_4");
     constexpr auto scientist_dialogue_table = STR("/Game/Classes/Libraries/Tables_Dialogue/Dialogue_DrMosby_DT.Dialogue_DrMosby_DT");
     constexpr auto quests_table = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
     constexpr auto response_type = STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct");
@@ -72,6 +74,10 @@ namespace
         {"Clt_DrillHead", STR("Clt_Tape_StoneMaze_01"), scientist_conversation, STR("Mosby_DrillQuest_02"),
          STR("/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C"), nullptr,
          STR("/Game/Classes/Armor_Items/Armor_HazzardSuit.Armor_HazzardSuit_C"), 2, 10000, 0, {}, 1, true},
+        {"Reverse_Drill", STR("Clt_DrillHead"), scientist_results_conversation, STR("Mosby_DrillQuest_03"),
+         nullptr, nullptr, nullptr, 2, 100, 0, {}, 0, true, STR("Mosby_DrillTest")},
+        {"Reverse_Drill", STR("Clt_DrillHead"), scientist_conversation, STR("Mosby_Questions"),
+         nullptr, nullptr, nullptr, 8, 100, 0, {}, 7, true, nullptr, STR("Topic_DrillReverseOrder")},
     };
 
     struct Scope
@@ -340,7 +346,8 @@ namespace
         auto* pointer = field<U::FStructProperty>(conversation, STR("ConversationPointer"));
         auto* priority = field<U::FBoolProperty>(conversation, STR("Prioroty"));
         const U::FName row{profile.row, U::FNAME_Find};
-        const U::FName root{profile.scientist ? STR("Mosby_Greet") : profile.row, U::FNAME_Find};
+        const U::FName root{profile.conversation_root ? profile.conversation_root :
+            profile.scientist ? STR("Mosby_Greet") : profile.row, U::FNAME_Find};
         const auto quest_id = RC::to_wstring(profile.id);
         const U::FName quest{quest_id.c_str(), U::FNAME_Find};
         if (!table || !journal || !schema || !response_schema || !handle || table->GetRowStruct().Get() != schema ||
@@ -370,11 +377,36 @@ namespace
             auto* array = field<U::FArrayProperty>(response_schema, name);
             if (!array || U::FScriptArrayHelper(array, array->ContainerPtrToValuePtr<void>(result)).Num() != 0) return nullptr;
         }
-        for (const auto* name : {STR("Flags_PreReq_26_50B864DB4BE3226CB3721BB63C4D74DE"),
-                STR("Flags_HideIfMet_28_6501CD9247D8EA6D695B5C9F5FD8C639"), STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F")})
+        for (const auto* name : {STR("Flags_HideIfMet_28_6501CD9247D8EA6D695B5C9F5FD8C639"),
+                STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F")})
         {
             auto* map = field<U::FMapProperty>(response_schema, name);
             if (!map || map->ContainerPtrToValuePtr<U::FScriptMap>(result)->Num() != 0) return nullptr;
+        }
+        auto* requirements = field<U::FMapProperty>(response_schema, STR("Flags_PreReq_26_50B864DB4BE3226CB3721BB63C4D74DE"));
+        if (!requirements) return nullptr;
+        auto* data = requirements->ContainerPtrToValuePtr<U::FScriptMap>(result);
+        if (data->Num() != (profile.response_prerequisite ? 1 : 0)) return nullptr;
+        if (profile.response_prerequisite)
+        {
+            auto* key = U::CastField<U::FNameProperty>(requirements->GetKeyProp());
+            auto* value = U::CastField<U::FIntProperty>(requirements->GetValueProp());
+            const U::FName expected{profile.response_prerequisite, U::FNAME_Find};
+            if (!key || key->GetOffset_Internal() != 0 || key->GetSize() != sizeof(U::FName) ||
+                !value || value->GetSize() != sizeof(int) || expected.IsNone() ||
+                data->GetMaxIndex() < 1 || data->GetMaxIndex() > 16) return nullptr;
+            const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+                value->GetSize(), value->GetMinAlignment());
+            if (value->GetOffset_Internal() != layout.ValueOffset) return nullptr;
+            bool found = false;
+            for (int index = 0; index < data->GetMaxIndex(); ++index)
+                if (data->IsValidIndex(index))
+                {
+                    const auto* entry = data->GetData(index, layout);
+                    found = entry && key->GetPropertyValueInContainer(entry) == expected &&
+                        value->GetPropertyValueInContainer(entry) == 1;
+                }
+            if (!found) return nullptr;
         }
         return authored_flags(response_schema, result, profile) ? result : nullptr;
     }

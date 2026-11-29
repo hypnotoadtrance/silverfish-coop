@@ -170,6 +170,21 @@ namespace
 
 namespace silverfish::mosby_station_input
 {
+    std::string_view resident_profile(U::UWorld* world, U::UObject* pawn, U::UObject* component, U::UFunction* function)
+    {
+        if (!live(world) || !live(pawn) || !live(component)) return {};
+        auto* station = component->GetOuterPrivate();
+        constexpr std::array<std::string_view, 4> names{"stone_maze", "eather_pump", "drill_test_results", "datasilo"};
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            const auto& profile = profiles[i];
+            if (world->GetPathName() != profile.world) continue;
+            return (!function || function == find<U::UFunction>(profile.callback)) &&
+                stock_box(station, pawn, profile) == component ? names[i] : std::string_view{};
+        }
+        return {};
+    }
+
     void route(U::Hook::TCallbackIterationData<void>& call, U::UObject* actor, U::UFunction* function, const void* parameters)
     {
         const auto now = Clock::now();

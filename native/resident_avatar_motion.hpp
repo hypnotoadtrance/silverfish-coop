@@ -45,6 +45,9 @@ namespace silverfish::resident_avatar_motion
     std::optional<Sample> observe_local(const session_observation::Snapshot& seat);
     bool valid(const Sample& sample);
 
+    bool play_melee(RC::Unreal::UWorld* world, std::string_view visit, std::int32_t player,
+        std::string_view kind, double duration, double fraction);
+
     // Use the already admitted avatar projections. An absent or stale motion
     // report can fall back to the owned display pawn's replicated stock state.
     void sync(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit, std::span<const Peer> peers);

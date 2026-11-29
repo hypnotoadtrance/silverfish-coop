@@ -1,5 +1,6 @@
 #include "stock_host_guest_prop.hpp"
 
+#include "anomaly_fields.hpp"
 #include "campaign_npc.hpp"
 #include "content_paths.hpp"
 #include "stock_prop_motion.hpp"
@@ -69,6 +70,7 @@ namespace
         U::FName bone_name;
         Vector bone_position{};
         U::FWeakObjectPtr local_pawn;
+        bool flare{}, authored_item{};
 
         bool matches(const carry::Scope& selected) const
         {
@@ -159,6 +161,7 @@ namespace
     {
         if (!live(object) || !object->HasAnyFlags(U::RF_WasLoaded) || !authority(object) ||
             flag(object, STR("bNetLoadOnClient")) != true || flag(object, STR("bActorIsBeingDestroyed")) != false) return nullptr;
+        if (auto* box = corpses::authored_item_body(world, object, true)) return box;
         auto* prop = find<U::UClass>(prop_type);
         auto* core = find<U::UClass>(core_type);
         if (!prop || !object->IsA(prop) || (core && object->IsA(core)) ||
@@ -207,6 +210,8 @@ namespace
             body->GetOuterPrivate() != actor || !live(level) || static_cast<U::AActor*>(actor)->GetLevel() != level ||
             (level != object_field(world, STR("PersistentLevel")) && flag(level, STR("bIsVisible")) != true)) return false;
         if (grip.corpse) return flag(actor, STR("Alive")) == false && object_field(actor, STR("Mesh")) == body;
+        if (grip.flare) return silverfish::native_anomaly_fields::ordinary_flare_capsule(world, actor, true) == body;
+        if (grip.authored_item) return corpses::authored_item_body(world, actor, true) == body;
         return object_field(actor, STR("RootComponent")) == body && object_field(actor, STR("PropMesh")) == body;
     }
 
@@ -219,12 +224,13 @@ namespace
         return live(pawn) && pawn->GetWorld() == world && authority(pawn) && same_body(grip, world) &&
             live(handle) && handle->GetOuterPrivate() == pawn && object_field(pawn, STR("PhysicsHandle")) == handle &&
             object_field(handle, STR("GrabbedComponent")) == body && object_field(pawn, STR("HeldObject")) == actor &&
-            (grip.corpse || (flag(actor, STR("BeingHeld")) == true && object_field(actor, STR("Holding Actor")) == pawn));
+            (grip.corpse || grip.flare || grip.authored_item ||
+             (flag(actor, STR("BeingHeld")) == true && object_field(actor, STR("Holding Actor")) == pawn));
     }
 
-    bool host_holds_corpse(const Grip& grip)
+    bool host_holds_shared_body(const Grip& grip)
     {
-        if (!grip.corpse) return false;
+        if (!grip.corpse && !grip.flare && !grip.authored_item) return false;
         auto* local = grip.local_pawn.Get();
         auto* actor = grip.actor.Get();
         auto* body = grip.body.Get();
@@ -242,7 +248,7 @@ namespace
         auto* current_holder = object_field(actor, STR("Holding Actor"));
         return (!actor || !live(pawn) || object_field(pawn, STR("HeldObject")) != actor) &&
             (!body || !live(handle) || object_field(handle, STR("GrabbedComponent")) != body) &&
-            (grip.corpse || !live(actor) ||
+            (grip.corpse || grip.flare || grip.authored_item || !live(actor) ||
              (live(current_holder) ? current_holder != pawn : flag(actor, STR("BeingHeld")) == false));
     }
 
@@ -294,12 +300,12 @@ namespace
                 parameter(throwing, 0) && parameter(dropping, 1) && parameter(pickup, 2);
         }
 
-        void invoke(U::UObject* pawn, Edge edge) const
+        void invoke(U::UObject* pawn, Edge edge, bool pickup_item = false) const
         {
             std::array<std::byte, 4> arguments{};
             throwing->SetPropertyValueInContainer(arguments.data(), edge == Edge::throwing);
             dropping->SetPropertyValueInContainer(arguments.data(), edge == Edge::drop);
-            pickup->SetPropertyValueInContainer(arguments.data(), false);
+            pickup->SetPropertyValueInContainer(arguments.data(), edge == Edge::grab && pickup_item);
             pawn->ProcessEvent(action, arguments.data());
         }
     };
@@ -353,7 +359,7 @@ namespace
         if (edge == Edge::grab)
         {
             put(target, grip.actor.Get());
-            put(component, nullptr);
+            put(component, grip.authored_item ? grip.body.Get() : nullptr);
             distance->SetPropertyValueInContainer(pawn, range);
             if (skeletal)
             {
@@ -367,7 +373,7 @@ namespace
         try
         {
             const StockInvokeGuard guard;
-            call.invoke(pawn, edge);
+            call.invoke(pawn, edge, grip.authored_item);
             invoked = true;
         }
         catch (const std::exception&) {}
@@ -530,10 +536,13 @@ namespace
 
     bool finish_grip(Grip& grip, U::UWorld* world, Edge edge, double pitch = 0., double yaw = 0.)
     {
-        if (held(grip, world) && !stock_input(grip, edge, pitch, yaw)) return false;
+        const bool released = held(grip, world);
+        if (released && !stock_input(grip, edge, pitch, yaw)) return false;
         if (!free_grip(grip)) return false;
-        if (edge == Edge::throwing && !grip.corpse) attribute_throw(grip, world);
-        if (auto* actor = grip.actor.Get(); grip.body.Get() && rigid_body(actor, world) == grip.body.Get())
+        if (released && edge == Edge::throwing && grip.authored_item)
+            silverfish::native_anomaly_fields::offer_ordinary_observer(world, grip.pawn.Get(), grip.actor.Get(), pitch, yaw);
+        else if (edge == Edge::throwing && !grip.corpse && !grip.authored_item) attribute_throw(grip, world);
+        if (auto* actor = grip.actor.Get(); !grip.corpse && same_body(grip, world))
             engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
         return true;
     }
@@ -588,7 +597,9 @@ namespace
         }
         if (live(handle) && object_field(handle, STR("GrabbedComponent")) == body &&
             !engine::invoke_empty(handle, STR("/Script/Engine.PhysicsHandleComponent:ReleaseComponent"))) return false;
-        if (!grip.corpse && flag(actor, STR("BeingHeld")) != false && !release_orphan_prop(actor)) return false;
+        if (!grip.corpse && !grip.flare && !grip.authored_item &&
+            flag(actor, STR("BeingHeld")) != false && !release_orphan_prop(actor))
+            return false;
         engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
         return free_grip(grip);
     }
@@ -648,6 +659,10 @@ namespace silverfish::native_stock_host_guest_prop
             : find<U::AActor>(wide_path.c_str());
         auto* body = request.corpse ? corpses::corpse_mesh(actor, scope.world)
             : request.runtime ? corpses::runtime_body(scope.world, actor, true) : rigid_body(actor, scope.world);
+        const bool flare = request.runtime && body &&
+            silverfish::native_anomaly_fields::ordinary_flare_capsule(scope.world, actor, true) == body;
+        const bool authored_item = !request.corpse && !request.runtime && body &&
+            corpses::authored_item_body(scope.world, actor, true) == body;
         const auto bone = request.corpse ? U::FName{RC::to_generic_string(request.bone).c_str(), U::FNAME_Find} : U::FName{};
         auto* handle = object_field(scope.pawn, STR("PhysicsHandle"));
         auto* camera = object_field(scope.pawn, STR("Camera"));
@@ -656,7 +671,7 @@ namespace silverfish::native_stock_host_guest_prop
         const auto pawn = actor_position(scope.pawn);
         auto* range_field = member<U::FDoubleProperty>(scope.pawn, STR("InteractionRange"));
         const auto range = range_field ? range_field->GetPropertyValueInContainer(scope.pawn) : 0.;
-        if (request.corpse && (!exact(scope.local_pawn, pawn_type) || scope.local_pawn == scope.pawn ||
+        if ((request.corpse || flare || authored_item) && (!exact(scope.local_pawn, pawn_type) || scope.local_pawn == scope.pawn ||
             scope.local_pawn->GetWorld() != scope.world || object_field(scope.local_pawn, STR("Save")) != scope.canonical ||
             object_field(scope.local_pawn, STR("HeldObject")) == actor ||
             object_field(object_field(scope.local_pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == body))
@@ -667,8 +682,10 @@ namespace silverfish::native_stock_host_guest_prop
             !exact(camera, camera_type) || camera->GetOuterPrivate() != scope.pawn ||
             !exact(handle, handle_type) || handle->GetOuterPrivate() != scope.pawn ||
             object_field(scope.pawn, STR("HeldObject")) || object_field(handle, STR("GrabbedComponent")) ||
-            (!request.corpse && (flag(actor, STR("BeingHeld")) != false ||
-                live(object_field(actor, STR("Holding Actor"))) || !simulating(body))) ||
+            (authored_item && (flag(actor, STR("bHidden")) != false || !actor->GetActorEnableCollision() ||
+                silverfish::native_anomaly_fields::ordinary_observer_holds_item(scope.world, body))) ||
+            (!request.corpse && ((!flare && !authored_item && (flag(actor, STR("BeingHeld")) != false ||
+                live(object_field(actor, STR("Holding Actor"))))) || !simulating(body))) ||
             !root || !eye || !pawn || distance(*pawn, *eye) > 150. ||
             !std::isfinite(range) || range <= 0. || range > 1000. || distance(*eye, *root) > range + 100. ||
             distance(*eye, request.location) > range + 100.) return {refused};
@@ -685,6 +702,8 @@ namespace silverfish::native_stock_host_guest_prop
         grip.grab_sequence = request.sequence;
         grip.corpse = request.corpse;
         grip.runtime = request.runtime;
+        grip.flare = flare;
+        grip.authored_item = authored_item;
         grip.bone = request.bone;
         grip.bone_name = bone;
         grip.local_pawn = scope.local_pawn;
@@ -746,7 +765,7 @@ namespace silverfish::native_stock_host_guest_prop
         auto* world = U::Cast<U::UWorld>(grip.world.Get());
         const auto pawn = actor_position(grip.pawn.Get());
         if (!pawn || !world || grip.release_attempts || grip.expires <= now || pose.sequence <= grip.received_pose ||
-            host_holds_corpse(grip) ||
+            host_holds_shared_body(grip) ||
             distance(*pawn, pose.location) > carry_reach || !owns_pawn(grip, world) || !held(grip, world) ||
             flag(grip.pawn.Get(), STR("Dead")) != false) return false;
         grip.received_pose = pose.sequence;
@@ -768,7 +787,7 @@ namespace silverfish::native_stock_host_guest_prop
                 entry.reset();
                 continue;
             }
-            if (grip.expires <= now || !owns_pawn(grip, current_world) || host_holds_corpse(grip) ||
+            if (grip.expires <= now || !owns_pawn(grip, current_world) || host_holds_shared_body(grip) ||
                 flag(grip.pawn.Get(), STR("Dead")) != false || !held(grip, current_world))
             {
                 grip.pending.reset();
@@ -788,6 +807,14 @@ namespace silverfish::native_stock_host_guest_prop
             if (!set_handle_target(grip.handle.Get(), *pose))
                 grip.expires = now;
         }
+    }
+
+    bool ordinary_guest_holds_item(U::UWorld* world, U::UObject* actor, U::UObject* canonical)
+    {
+        return available() && live(world) && std::ranges::any_of(grips, [&](const auto& grip) {
+            return grip && grip->authored_item && grip->world.Get() == world && grip->actor.Get() == actor &&
+                grip->canonical.Get() == canonical && held(*grip, world);
+        });
     }
 
     std::string held_rows(U::UWorld* current_world)

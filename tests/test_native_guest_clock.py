@@ -42,6 +42,25 @@ class GuestClockTests(unittest.IsolatedAsyncioTestCase):
         await view.sync(client)
         client.bridge.command.assert_not_awaited()
 
+    async def test_resident_clock_yields_to_other_commands_and_ignores_late_visit_reply(self):
+        client = self.client()
+        pawn = "exact guest pawn"
+        client.stock_interaction_scope = lambda: (client.host_session, client.zone_epoch, AREA, pawn)
+        departed = client.zone_epoch
+        reply = {"state": "connected", "map": AREA, clock.KEY: {
+            "map": AREA, "pawn": pawn, "epoch": departed, "sequence": 1, "milliseconds": 456125,
+        }}
+
+        async def next_visit(*_args, **_kwargs):
+            client.zone_epoch = "b" * 32
+            return reply
+
+        client.bridge.command.side_effect = next_visit
+        await GuestClockView().sync(client, resident=True)
+        client.bridge.command.assert_awaited_once_with(clock.APPLY, departed, "1", AREA, "456125",
+                                                      timeout=.35, update_status=False, skip_if_busy=True)
+        self.assertNotIn(clock.KEY, client.last_game)
+
     async def test_compact_clock_reply_keeps_the_current_pawn_and_world_data(self):
         client = self.client()
         client.last_game.update(sequence=42, native_loot_crates={"crate": {"state": "ready"}})

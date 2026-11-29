@@ -6,11 +6,14 @@
 
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Transform.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -25,6 +28,7 @@ namespace
     using stock::live;
     using stock::member;
     using stock::object_field;
+    using Vector = std::array<double, 3>;
 
     constexpr auto world_path = STR("/Game/Classes/Maps/Maps_Dungeons/Subway_01_P.Subway_01_P");
     constexpr auto valve_path =
@@ -45,11 +49,15 @@ namespace
     constexpr auto pawn_type = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto box_type = STR("/Script/Engine.BoxComponent");
     constexpr auto audio_type = STR("/Script/Engine.AudioComponent");
+    constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
+    constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
+    constexpr auto transform_type = STR("/Script/CoreUObject.Transform");
+    constexpr auto scene_type = STR("/Script/Engine.SceneComponent");
     constexpr std::string_view quest{"Sub_Valve"}, closed_flag{"SubValve_Closed"};
 
     struct Retiring
     {
-        U::FWeakObjectPtr world, audio;
+        U::FWeakObjectPtr world, audio, observed_open;
         Clock::time_point muted_after{};
         bool closed{};
     };
@@ -164,6 +172,117 @@ namespace
         actor->ProcessEvent(lock, nullptr);
         const auto current = opening(actor);
         return current.valid && !current.box;
+    }
+
+    bool bounded(const Vector& values, double maximum)
+    {
+        return std::ranges::all_of(values, [maximum](double value) {
+            return std::isfinite(value) && std::abs(value) <= maximum;
+        });
+    }
+
+    std::optional<stock::Call> lever_close(U::AActor* actor, bool animate)
+    {
+        auto* mesh = object_field(actor, STR("Switch_Mesh"));
+        auto* pose = member<U::FStructProperty>(actor, STR("Switch_Off_Trans"));
+        if (!exact(mesh, STR("/Script/Engine.StaticMeshComponent")) || stock::owner(mesh) != actor ||
+            !pose || pose->GetSize() != sizeof(U::FTransform_As500Plus) ||
+            pose->GetStruct().Get() != find<U::UScriptStruct>(transform_type)) return {};
+        const auto* transform = pose->ContainerPtrToValuePtr<U::FTransform_As500Plus>(actor);
+        const auto& quat = transform->Rotation;
+        const auto distance = quat.X * quat.X + quat.Y * quat.Y + quat.Z * quat.Z + quat.W * quat.W;
+        if (!(distance >= .999 && distance <= 1.001)) return {};
+
+        auto* math = find(STR("/Script/Engine.Default__KismetMathLibrary"));
+        constexpr auto break_path = STR("/Script/Engine.KismetMathLibrary:BreakTransform");
+        const auto* break_fn = find<U::UFunction>(break_path);
+        const auto break_size = break_fn ? break_fn->GetParmsSize() : 0;
+        if (break_size != 0xA8 && break_size != 0xB0) return {};
+        stock::Call unpack{math, break_path, 4, static_cast<std::size_t>(break_size), true};
+        if (!unpack.structure(STR("InTransform"), 0, sizeof(*transform), transform_type) ||
+            !unpack.structure(STR("Location"), 0x60, sizeof(Vector), vector_type) ||
+            !unpack.structure(STR("Rotation"), 0x78, sizeof(Vector), rotator_type) ||
+            !unpack.structure(STR("Scale"), 0x90, sizeof(Vector), vector_type)) return {};
+        unpack.copy_at(0, *transform);
+        unpack.invoke(math);
+        Vector translation{}, rotation{};
+        std::memcpy(translation.data(), unpack.data.data() + 0x60, sizeof(translation));
+        std::memcpy(rotation.data(), unpack.data.data() + 0x78, sizeof(rotation));
+        if (!bounded(translation, 1000.) || !bounded(rotation, 360.)) return {};
+
+        double seconds{};
+        if (animate)
+        {
+            if (auto* real = member<U::FDoubleProperty>(actor, STR("Switch_Speed")))
+                seconds = real->GetPropertyValueInContainer(actor);
+            else if (auto* real = member<U::FFloatProperty>(actor, STR("Switch_Speed")))
+                seconds = real->GetPropertyValueInContainer(actor);
+            if (!(seconds > 0. && seconds <= 10.)) return {};
+        }
+
+        auto* statics = find(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        stock::Call movement{statics, STR("/Script/Engine.KismetSystemLibrary:MoveComponentTo"), 9, 0x60, true};
+        constexpr auto latent_type = STR("/Script/Engine.LatentActionInfo");
+        constexpr auto move_enum = STR("/Script/Engine.EMoveComponentAction");
+        auto* action = movement.param<U::FProperty>(STR("MoveAction"), 0x41, 1);
+        auto* enumeration = action ? U::CastField<U::FEnumProperty>(action) : nullptr;
+        auto* byte = action ? U::CastField<U::FByteProperty>(action) : nullptr;
+        auto* mode = enumeration && U::CastField<U::FByteProperty>(enumeration->GetUnderlyingProperty())
+            ? enumeration->GetEnum().Get() : byte ? byte->GetEnum().Get() : nullptr;
+        auto* latency = movement.structure(STR("LatentInfo"), 0x48, 24, latent_type);
+        auto* layout = latency ? latency->GetStruct().Get() : nullptr;
+        auto* link = stock::field<U::FIntProperty>(layout, STR("Linkage"));
+        auto* identifier = stock::field<U::FIntProperty>(layout, STR("UUID"));
+        auto* function = stock::field<U::FNameProperty>(layout, STR("ExecutionFunction"));
+        auto* target = stock::field<U::FObjectProperty>(layout, STR("CallbackTarget"));
+        if (!movement.object(STR("Component"), 0, scene_type) ||
+            !movement.structure(STR("TargetRelativeLocation"), 8, sizeof(Vector), vector_type) ||
+            !movement.structure(STR("TargetRelativeRotation"), 0x20, sizeof(Vector), rotator_type) ||
+            !movement.set_bool(STR("bEaseOut"), 0x38, false) || !movement.set_bool(STR("bEaseIn"), 0x39, true) ||
+            !movement.param<U::FFloatProperty>(STR("OverTime"), 0x3C, sizeof(float)) ||
+            !movement.set_bool(STR("bForceShortestRotationPath"), 0x40, true) ||
+            !mode || mode != find<U::UEnum>(move_enum) ||
+            !link || link->GetOffset_Internal() != 0 || link->GetSize() != 4 ||
+            !identifier || identifier->GetOffset_Internal() != 4 || identifier->GetSize() != 4 ||
+            !function || function->GetOffset_Internal() != 8 || function->GetSize() != sizeof(U::FName) ||
+            !target || target->GetOffset_Internal() != 16 || target->GetSize() != sizeof(void*) ||
+            target->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/CoreUObject.Object"))) return {};
+        movement.copy_at(0, mesh);
+        movement.copy_at(0x08, translation);
+        movement.copy_at(0x20, rotation);
+        movement.copy_at(0x3C, static_cast<float>(seconds));
+        movement.copy_at(0x41, std::uint8_t{0}); // Stock move action
+        // The cooked valve uses the same motion and easing. Its latent
+        // continuation remains disabled on the observer.
+        movement.copy_at(0x48, std::int32_t{-1});
+        movement.copy_at(0x4C, std::int32_t{0x53464356});
+        movement.copy_at(0x50, U::FName{});
+        movement.copy_at(0x58, actor);
+        return movement;
+    }
+
+    void clang(U::AActor* actor)
+    {
+        auto* sound = object_field(actor, STR("Sound_Off"));
+        auto* sound_type = find<U::UClass>(STR("/Script/Engine.SoundBase"));
+        auto* statics = find(STR("/Script/Engine.Default__GameplayStatics"));
+        stock::Call play{statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
+        if (!live(sound) || !sound_type || !sound->IsA(sound_type) ||
+            !play.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !play.object(STR("Sound"), 8, STR("/Script/Engine.SoundBase")) ||
+            !play.structure(STR("Location"), 0x10, sizeof(Vector), vector_type) ||
+            !play.structure(STR("Rotation"), 0x28, sizeof(Vector), rotator_type) ||
+            !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
+            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float))) return;
+        auto location = actor->K2_GetActorLocation();
+        const Vector origin{location.GetX(), location.GetY(), location.GetZ()};
+        if (!bounded(origin, 1.e7)) return;
+        play.copy_at(0, actor);
+        play.copy_at(8, sound);
+        play.copy_at(0x10, origin);
+        play.copy_at(0x40, 1.f);
+        play.copy_at(0x44, 1.f);
+        play.invoke(statics);
     }
 
     void retire_actor(U::AActor* actor)
@@ -300,16 +419,35 @@ namespace silverfish::native_subway_valve
         return valve::observe_host(seat) == true && journal::active_step(seat.save, quest) == 2;
     }
 
-    bool project_closed(const Seat& seat)
+    bool project(const Seat& seat, bool closed)
     {
-        if (!seat.server) return false;
-        if (retiring.world.Get() == seat.world && retiring.closed) return true;
-        retiring = {};
+        if (!U::IsInGameThreadRaw() || !seat.server) return false;
+        if (retiring.world.Get() != seat.world)
+        {
+            retiring = {};
+            retiring.world = seat.world;
+        }
+        if (retiring.closed) return closed;
         auto* actor = control(seat.world);
         const auto current = opening(actor);
+        if (!closed)
+        {
+            if (!current.valid || !current.box || !flag(actor, STR("Powered")).has_value()) return false;
+            retiring.observed_open = actor;
+            return true;
+        }
         if (!current.valid) return false;
         auto plan = closure_plan(seat.world, true);
+        const bool live_edge = current.box && retiring.observed_open.Get() == actor;
+        auto movement = current.box ? lever_close(actor, live_edge) : std::nullopt;
+        if (live_edge && !movement) movement = lever_close(actor, false);
         if (!plan || (current.box && !lock_valve(actor))) return false;
+        if (current.box)
+        {
+            stock::write_flag(actor, STR("Powered"), false);
+            if (movement) movement->invoke(find(STR("/Script/Engine.Default__KismetSystemLibrary")));
+            if (live_edge) clang(actor);
+        }
         close_scene(seat.world, *plan, true);
         return true;
     }

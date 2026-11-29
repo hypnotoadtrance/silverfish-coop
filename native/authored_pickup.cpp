@@ -1,4 +1,7 @@
 #include "authored_pickup.hpp"
+#include "anomaly_fields.hpp"
+#include "stock_host_guest_prop.hpp"
+#include "stock_prop_motion.hpp"
 #include "content_paths.hpp"
 #include "world_path.hpp"
 #include "guest_drop_projection.hpp"
@@ -9,6 +12,7 @@
 #include "loot_escrow.hpp"
 #include "mindcore.hpp"
 #include "stock_cash.hpp"
+#include "stock_quest_journal.hpp"
 #include "quest_rewards.hpp"
 #include "resident_wallet.hpp"
 #include "stock_wallet.hpp"
@@ -24,11 +28,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <format>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <tuple>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -36,6 +42,7 @@
 #include <string_view>
 #include <vector>
 
+#include <DynamicOutput/DynamicOutput.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaUObject.hpp>
 #include <Unreal/AActor.hpp>
@@ -341,6 +348,13 @@ namespace
         STR("/Game/Classes/Items/DataTapes/DataTape_DrillInstructions.DataTape_DrillInstructions_C"),
         "drill_instructions",
     };
+    const TapeExchangeProfile* tape_profile(std::string_view name)
+    {
+        constexpr std::array profiles{&stone_maze_tape, &eather_pump_tape, &drill_test_results_tape, &drill_instructions_tape};
+        for (const auto* profile : profiles)
+            if (profile->reason_prefix == name) return profile;
+        return nullptr;
+    }
     constexpr std::array guid_members{STR("A"), STR("B"), STR("C"), STR("D")};
     constexpr std::size_t parameter_capacity = 256;
     constexpr double maximum_range_squared = 250.0 * 250.0;
@@ -480,7 +494,15 @@ namespace
         Scope scope{};
         std::string epoch;
         Clock::time_point expires{};
+        DropPose pose{};
     };
+    struct ResidentQuestPlacement
+    {
+        Scope seat;
+        std::string visit;
+        bool guest_retired{};
+    };
+    ResidentQuestPlacement resident_quest_placement;
     DropProjection drop_projection{};
     U::FWeakObjectPtr drop_settled_actor{};
     Clock::time_point drop_settles_at{};
@@ -607,15 +629,11 @@ namespace
 
     int loose_cash_value(U::UObject* actor)
     {
-        auto* value = field<U::FIntProperty>(actor, STR("Value"));
         auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
-        if (!value || value->GetArrayDim() != 1 || !mode || mode->GetArrayDim() != 1 ||
+        if (!mode || mode->GetArrayDim() != 1 ||
             mode->GetPropertyValueInContainer(actor) != 2 || !actor->HasAnyFlags(U::RF_WasLoaded) ||
             !boolean(actor, STR("bReplicates"), false)) return 0;
-        const auto amount = value->GetPropertyValueInContainer(actor);
-        auto* type = actor->GetClassPrivate();
-        return silverfish::stock_cash::is_family(type) &&
-            silverfish::stock_cash::qualified_value(type, amount, actor) ? amount : 0;
+        return silverfish::stock_cash::placed_value(actor);
     }
 
     bool drill_head_payload(U::UObject* actor)
@@ -680,7 +698,7 @@ namespace
             && boolean(actor, STR("bReplicateMovement"), true) && boolean(actor, STR("bHidden"), true);
     }
 
-    const char* generic_payload_fault(U::UObject* actor, bool cash)
+    const char* generic_payload_fault(U::UObject* actor, bool cash, bool allow_pickup_listener = false)
     {
         auto* base = find<U::UClass>(base_class);
         if (!base || !actor->IsA(base) || !actor->HasAnyFlags(U::RF_WasLoaded)) return "not_placed_stock_item";
@@ -695,7 +713,7 @@ namespace
             return "unqualified_item_type_or_respawn";
         auto* pickup = field<U::FMulticastInlineDelegateProperty>(actor, STR("Item_PickedUp"));
         if (!pickup || pickup->GetSize() != sizeof(U::FMulticastScriptDelegate)
-            || pickup->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(actor)->IsBound())
+            || (!allow_pickup_listener && pickup->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(actor)->IsBound()))
             return "custom_pickup_delegate";
         auto* type = actor->GetClassPrivate();
         if (type->GetFunctionByNameInChain(U::FName{STR("SendInteractionToActor")}) !=
@@ -903,6 +921,23 @@ namespace
     bool dead_drop_identity(const Scope& state)
     {
         return state.profile && !drop_identity_fault(state.actor.Get(), state.world.Get(), *state.profile);
+    }
+
+    U::FName dead_drop_pickup_flag(const Profile& profile)
+    {
+        return U::FName{(RC::StringType{STR("SilverfishCoop_Collected_")} + profile.dead_drop).c_str(), U::FNAME_Add};
+    }
+
+    const Profile* qualified_drop_profile(U::UWorld* world, U::UObject* actor)
+    {
+        if (!live(actor)) return nullptr;
+        const auto* profile = dead_drop_in_world(world);
+        return profile && !drop_identity_fault(actor, world, *profile) ? profile : nullptr;
+    }
+
+    bool exact_drop_source(const Profile& profile, std::string_view source, std::string_view class_path)
+    {
+        return RC::to_generic_string(source) == profile.actor && RC::to_generic_string(class_path) == profile.item_class;
     }
 
     bool finite_drop_pose(const DropPose& pose)
@@ -1225,26 +1260,32 @@ namespace
     }
 
     bool authored_scripted_path(std::basic_string_view<U::TCHAR> path);
+    struct PickupListener;
+    const PickupListener* pickup_listener(U::UObject* actor);
 
     bool resident_placement(U::UWorld* world, U::UObject* item)
     {
+        if (resident_quest_placement.seat.world.Get() == world &&
+            resident_quest_placement.seat.actor.Get() == item && qualified_drop_profile(world, item)) return true;
         auto* base = find<U::UClass>(base_class);
         if (!live(world) || !live(item) || !base || !item->IsA(base) ||
             !boolean(item, STR("bActorIsBeingDestroyed"), false) ||
             !boolean(item, STR("bNetLoadOnClient"), true) || !source_box(item) ||
             item->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
             static_cast<U::AActor*>(item)->GetWorld() != world ||
-            authored_scripted_path(item->GetPathName()) || generic_payload_fault(item, false) ||
-            silverfish::stock_cash::is_family(item->GetClassPrivate())) return false;
+            authored_scripted_path(item->GetPathName())) return false;
+        const bool cash = silverfish::stock_cash::is_family(item->GetClassPrivate());
+        const bool callback = pickup_listener(item) != nullptr;
+        if (generic_payload_fault(item, cash, callback)) return false;
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
         if (mode < 0 || !type ||
-            (quest && !quest->GetPropertyValueInContainer(item).IsNone())) return false;
+            (!callback && quest && !quest->GetPropertyValueInContainer(item).IsNone())) return false;
         const auto category = type->GetPropertyValueInContainer(item);
         // Stock categories 2 to 5 can take the auto-equip branch. This path
         // handles the stock categories that always enter the backpack.
-        return category <= 1 || (category >= 6 && category <= 11);
+        return cash || category <= 1 || (category >= 6 && category <= 11);
     }
 
     bool resident_visible(U::UObject* item)
@@ -1410,6 +1451,7 @@ namespace
     void clear()
     {
         settle_drop_projection();
+        resident_quest_placement = {};
         drop_settled_actor.Reset();
         drop_settles_at = {};
         for (auto& scope : scopes) clear(scope);
@@ -1446,9 +1488,17 @@ namespace
     bool authored_scripted_path(std::basic_string_view<U::TCHAR> path)
     {
         return std::ranges::any_of(profiles, [path](const Profile& profile) {
-            return path == profile.actor && (profile.dead_drop || !profile.quest_id.empty() ||
-                std::ranges::find(pickup_listeners, profile.source, &PickupListener::source) != pickup_listeners.end());
+            return path == profile.actor && (profile.dead_drop || !profile.quest_id.empty());
         });
+    }
+
+    const PickupListener* pickup_listener(U::UObject* actor)
+    {
+        const auto path = actor->GetPathName();
+        const auto profile = std::ranges::find(profiles, path, &Profile::actor);
+        if (profile == profiles.end()) return nullptr;
+        const auto match = std::ranges::find(pickup_listeners, profile->source, &PickupListener::source);
+        return match != pickup_listeners.end() && exact(actor, profile->item_class) ? &*match : nullptr;
     }
 
     struct PickupBroadcast
@@ -1556,7 +1606,8 @@ namespace
                 auto* pawn = read(field<U::FObjectProperty>(function, STR("Player")), args);
                 auto* hit = read(field<U::FObjectProperty>(function, STR("HitComponent")), args);
                 if (silverfish::native_interaction_input::resident_loose_pickup_active(pawn) && exact(pawn, pawn_path) &&
-                    source_box(context) == hit && resident_placement(static_cast<U::AActor*>(pawn)->GetWorld(), context))
+                    source_box(context) == hit && silverfish::native_authored_pickup::resident_source(
+                        static_cast<U::AActor*>(pawn)->GetWorld(), hit))
                     return;
             }
             if (auto* pawn = cabinet_client_pawn(context, function, args))
@@ -1927,6 +1978,11 @@ namespace
             if (const auto binding = silverfish::native_authored_pickup::resident_source(world, source_box(selected.actor));
                 binding && in_range(pawn, binding->actor) &&
                 silverfish::native_interaction_input::queue_resident_loose_pickup(pawn, binding->box))
+            {
+                call.PreventOriginalFunctionCall();
+                return;
+            }
+            if (qualified_drop_profile(world, selected.actor))
             {
                 call.PreventOriginalFunctionCall();
                 return;
@@ -2369,46 +2425,27 @@ namespace
         return unique;
     }
 
-    template<const TapeExchangeProfile& Profile>
-    int exchange_tape(const Lua& lua)
+    struct TapeMutation { bool accepted{}; std::string status; };
+
+    TapeMutation exchange_stock_tape(const TapeExchangeProfile& profile, U::UObject* pawn, U::UObject* target,
+        U::UObject* canonical, const RowSchema& rows, const Guid& blank, const Guid& filled, U::UWorld* guest_world = nullptr)
     {
         const auto fail = [&](std::string_view reason) {
-            if constexpr (&Profile != &stone_maze_tape)
-            {
-                if (const auto at = reason.find("stone_maze"); at != std::string_view::npos)
-                    return result(lua, false, std::format("{}{}{}", reason.substr(0, at),
-                        Profile.reason_prefix, reason.substr(at + 10)));
-            }
-            return result(lua, false, reason);
+            if (const auto at = reason.find("stone_maze"); &profile != &stone_maze_tape && at != reason.npos)
+                return TapeMutation{false, std::format("{}{}{}", reason.substr(0, at),
+                    profile.reason_prefix, reason.substr(at + 10))};
+            return TapeMutation{false, std::string{reason}};
         };
-        if (!ready() || !env("SILVERFISH_COOP_NATIVE_ZONE") ||
-            ((&Profile == &drill_test_results_tape || &Profile == &drill_instructions_tape) &&
-                !env("SILVERFISH_COOP_NATIVE_GUEST_SAVE")) || lua.get_stack_size() != 5 ||
-            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) ||
-            !lua.is_string(4) || !lua.is_string(5)) return fail("stone_maze_tape_arguments");
-        const auto pawn_address = lua.get_integer();
-        const auto target_address = lua.get_integer();
-        const auto canonical_address = lua.get_integer();
-        Guid blank, filled;
-        if (pawn_address <= 0 || target_address <= 0 || canonical_address <= 0 || !parse_guid(lua.get_string(), blank))
-            return fail("stone_maze_tape_arguments");
-        const auto supplied_guid = lua.get_string();
-        if (!parse_guid(supplied_guid, filled) || blank == filled) return fail("stone_maze_tape_arguments");
-
-        RowSchema rows;
         TapeStores stores{rows};
-        if (!rows.bind() || !stores.valid()) return fail("stone_maze_tape_inventory_schema_unavailable");
-        auto* pawn = live_address(static_cast<Address>(pawn_address), find<U::UClass>(pawn_path));
-        auto* target = live_address(static_cast<Address>(target_address), rows.save);
-        auto* canonical = live_address(static_cast<Address>(canonical_address), rows.save);
-        auto* world = tape_owner_world(pawn, target, canonical, Profile);
-        if (!world || (&Profile == &drill_instructions_tape && target == canonical) ||
-            !tape_station_reachable(world, pawn, canonical, Profile) ||
-            !exclusive_tape_ids(stores, world, pawn, target, canonical, blank, filled))
+        if (!stores.valid()) return fail("stone_maze_tape_inventory_schema_unavailable");
+        auto* world = guest_world ? guest_world : tape_owner_world(pawn, target, canonical, profile);
+        if (!world || (!guest_world && ((&profile == &drill_instructions_tape && target == canonical) ||
+            !tape_station_reachable(world, pawn, canonical, profile) ||
+            !exclusive_tape_ids(stores, world, pawn, target, canonical, blank, filled))))
             return fail("stone_maze_exact_tape_owner_unavailable");
 
         auto* blank_class = find<U::UClass>(blank_tape_path);
-        auto* filled_class = find<U::UClass>(Profile.product);
+        auto* filled_class = find<U::UClass>(profile.product);
         auto* base = find<U::UClass>(base_class);
         auto* filled_cdo = filled_class ? filled_class->GetClassDefaultObject().Get() : nullptr;
         auto* blank_cdo = blank_class ? blank_class->GetClassDefaultObject().Get() : nullptr;
@@ -2424,13 +2461,8 @@ namespace
             !stores.scan(target, blank, old) || !stores.scan(target, filled, replacement))
             return fail("stock_stone_maze_tapes_unavailable");
 
-        const auto success = [&](std::string_view status) {
-            result(lua, true, status);
-            lua.set_string(supplied_guid);
-            return 3;
-        };
         if (old.count == 0 && replacement.count == 1 && replacement.backpack_row &&
-            rows.matches_actor(replacement.backpack_row, filled_cdo)) return success("already_exchanged");
+            rows.matches_actor(replacement.backpack_row, filled_cdo)) return {true, "already_exchanged"};
         if (old.count != 1 || !old.backpack_row || !rows.authored(old.backpack_row, blank_class) ||
             quantity->GetPropertyValueInContainer(old.backpack_row) != 0 || replacement.count != 0)
             return fail("stone_maze_exact_blank_tape_required");
@@ -2444,7 +2476,7 @@ namespace
             fn->GetNumParms() != 3 || fn->GetReturnProperty() || fn->GetParmsSize() > parameter_capacity ||
             fn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !type || type->GetMetaClass().Get() != base ||
             !context || !context->GetPropertyClass().Get() || !pawn->IsA(context->GetPropertyClass().Get()) ||
-            !output || output->GetStruct().Get() != rows.type) return result(lua, false, "stock_tape_conversion_schema_unavailable");
+            !output || output->GetStruct().Get() != rows.type) return fail("stock_tape_conversion_schema_unavailable");
         alignas(std::max_align_t) std::array<std::byte, parameter_capacity> buffer{};
         output->InitializeValue_InContainer(buffer.data());
         const auto release_output = [output](std::byte* memory) { output->DestroyValue_InContainer(memory); };
@@ -2453,27 +2485,58 @@ namespace
         context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(buffer.data()), pawn);
         library->ProcessEvent(fn, buffer.data());
         auto* generated = output->ContainerPtrToValuePtr<void>(buffer.data());
-        if (!rows.matches_actor(generated, filled_cdo) || tape_owner_world(pawn, target, canonical, Profile) != world ||
-            !tape_station_reachable(world, pawn, canonical, Profile) ||
+        if (!rows.matches_actor(generated, filled_cdo) ||
+            (!guest_world && (tape_owner_world(pawn, target, canonical, profile) != world ||
+            !tape_station_reachable(world, pawn, canonical, profile))) ||
+            (guest_world && (!live(pawn) || object(pawn, STR("Save")) != target ||
+                static_cast<U::AActor*>(pawn)->GetWorld() != world)) ||
             !stores.scan(target, blank, old) || old.count != 1 || !old.backpack_row ||
             !rows.authored(old.backpack_row, blank_class) || quantity->GetPropertyValueInContainer(old.backpack_row) != 0 ||
             !stores.scan(target, filled, replacement) || replacement.count != 0)
-            return result(lua, false, "stock_filled_tape_unverified");
+            return fail("stock_filled_tape_unverified");
         rows.set_identity(generated, filled);
 
         const auto destroy_row = [&rows](void* value) { rows.row->DestroyAndFreeValue(value); };
         const std::unique_ptr<void, decltype(destroy_row)> original(rows.row->AllocateAndInitializeValue(), destroy_row);
-        if (!original) return result(lua, false, "stock_blank_tape_backup_unavailable");
+        if (!original) return fail("stock_blank_tape_backup_unavailable");
         auto* slot = old.backpack_row;
         rows.row->CopyCompleteValue(original.get(), slot);
-        if (!rows.identical(original.get(), slot)) return result(lua, false, "stock_blank_tape_backup_unavailable");
+        if (!rows.identical(original.get(), slot)) return fail("stock_blank_tape_backup_unavailable");
         rows.row->CopyCompleteValue(slot, generated);
         if (stores.scan(target, blank, old) && old.count == 0 && stores.scan(target, filled, replacement) &&
             replacement.count == 1 && replacement.backpack_row == slot && rows.identical(slot, generated))
-            return success("exchanged");
+            return {true, "exchanged"};
         rows.row->CopyCompleteValue(slot, original.get());
-        return result(lua, false, rows.identical(slot, original.get()) ? "stock_filled_tape_copy_rolled_back" :
+        return fail(rows.identical(slot, original.get()) ? "stock_filled_tape_copy_rolled_back" :
             "mutation_unverified_stone_maze_tape_copy");
+    }
+
+    template<const TapeExchangeProfile& Profile>
+    int exchange_tape(const Lua& lua)
+    {
+        const auto bad = [&](std::string_view suffix) {
+            return result(lua, false, std::format("{}_tape_{}", Profile.reason_prefix, suffix));
+        };
+        if (!ready() || !env("SILVERFISH_COOP_NATIVE_ZONE") ||
+            ((&Profile == &drill_test_results_tape || &Profile == &drill_instructions_tape) &&
+                !env("SILVERFISH_COOP_NATIVE_GUEST_SAVE")) || lua.get_stack_size() != 5 ||
+            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_integer(3) ||
+            !lua.is_string(4) || !lua.is_string(5)) return bad("arguments");
+        const auto pawn_address = lua.get_integer(), target_address = lua.get_integer(), canonical_address = lua.get_integer();
+        Guid blank, filled;
+        if (pawn_address <= 0 || target_address <= 0 || canonical_address <= 0 || !parse_guid(lua.get_string(), blank))
+            return bad("arguments");
+        const auto supplied = lua.get_string();
+        if (!parse_guid(supplied, filled) || blank == filled) return bad("arguments");
+        RowSchema rows;
+        if (!rows.bind()) return bad("inventory_schema_unavailable");
+        const auto outcome = exchange_stock_tape(Profile, live_address(static_cast<Address>(pawn_address), find<U::UClass>(pawn_path)),
+            live_address(static_cast<Address>(target_address), rows.save), live_address(static_cast<Address>(canonical_address), rows.save),
+            rows, blank, filled);
+        result(lua, outcome.accepted, outcome.status);
+        if (!outcome.accepted) return 2;
+        lua.set_string(supplied);
+        return 3;
     }
 
     bool authored_path(std::basic_string_view<U::TCHAR> path)
@@ -3460,6 +3523,42 @@ namespace
         return result(lua, cleared, cleared ? "cleared" : "mutation_unverified_quest_placement_clear");
     }
 
+    std::string_view apply_drop_projection(const Scope& state, std::string_view epoch, const DropPose& pose)
+    {
+        if (!valid_drop_pose(pose)) return "dead_drop_projection_transform_unavailable";
+        if (!valid_drop_epoch(epoch) || !dead_drop_identity(state))
+            return "dead_drop_projection_scope_unavailable";
+        auto* actor = static_cast<U::AActor*>(state.actor.Get());
+        const auto now = Clock::now();
+        const bool renewing = drop_projection.epoch == epoch && drop_gate(state) && present_drop(state);
+        if (renewing && same_drop_pose(read_drop_pose(actor), pose))
+        {
+            drop_projection.pose = pose;
+            drop_projection.expires = now + drop_lease;
+            return "renewed";
+        }
+        if (!renewing)
+        {
+            if (!settle_drop_projection()) return "dead_drop_projection_stock_pose_unavailable";
+            if (!hidden_drop(actor))
+            {
+                drop_projection.scope = state;
+                if (!settle_drop_projection()) return "dead_drop_projection_stock_pose_unavailable";
+            }
+        }
+        if (!actor->GetActorEnableCollision()) return "dead_drop_projection_stock_pose_unavailable";
+        drop_projection = {state, std::string{epoch}, {}, pose};
+        const bool moved = set_quest_placement_pose(actor, pose);
+        if (moved) actor->SetActorHiddenInGame(false);
+        if (!moved || !present_drop(state) || !same_drop_pose(read_drop_pose(actor), pose))
+        {
+            const bool restored = settle_drop_projection();
+            return restored ? "dead_drop_projection_not_applied" : "mutation_unverified_dead_drop_projection";
+        }
+        drop_projection.expires = now + drop_lease;
+        return "projected";
+    }
+
     int project_drop(const Lua& lua)
     {
         if (!ready() || lua.get_stack_size() != 11 || !lua.is_integer() || !lua.is_string(2))
@@ -3472,35 +3571,8 @@ namespace
             if (!lua.is_number()) return result(lua, false, "dead_drop_projection_arguments");
             axis = lua.get_number();
         }
-        if (!valid_drop_pose(pose)) return result(lua, false, "dead_drop_projection_transform_unavailable");
-        auto state = dead_drop_seat(address_value, false);
-        auto* actor = static_cast<U::AActor*>(state.actor.Get());
-        if (!valid_drop_epoch(epoch) || !dead_drop_identity(state))
-            return result(lua, false, "dead_drop_projection_scope_unavailable");
-        const auto now = Clock::now();
-        const bool renewing = drop_projection.epoch == epoch && drop_gate(state) && present_drop(state);
-        if (renewing && same_drop_pose(read_drop_pose(actor), pose))
-        {
-            drop_projection.expires = now + drop_lease;
-            return result(lua, true, "renewed");
-        }
-        if ((!renewing && (!settle_drop_projection() || !hidden_drop(actor))) || !actor->GetActorEnableCollision())
-            return result(lua, false, "dead_drop_projection_stock_pose_unavailable");
-        drop_projection = {state, epoch, {}};
-        const bool moved = silverfish::native_actor_pose::set_location_rotation(
-            actor, {pose[0], pose[1], pose[2]}, {pose[3], pose[4], pose[5]});
-        if (moved)
-        {
-            actor->SetActorScale3D(U::FVector{pose[6], pose[7], pose[8]});
-            actor->SetActorHiddenInGame(false);
-        }
-        if (!moved || !present_drop(state) || !same_drop_pose(read_drop_pose(actor), pose))
-        {
-            const bool restored = settle_drop_projection();
-            return result(lua, false, restored ? "dead_drop_projection_not_applied" : "mutation_unverified_dead_drop_projection");
-        }
-        drop_projection.expires = now + drop_lease;
-        return result(lua, true, "projected");
+        const auto status = apply_drop_projection(dead_drop_seat(address_value, false), epoch, pose);
+        return result(lua, status == "renewed" || status == "projected", status);
     }
 
     int clear_drop(const Lua& lua)
@@ -3594,10 +3666,66 @@ namespace
         return 6;
     }
 
+    std::pair<bool, std::string_view> run_stock_pickup_callback(U::UObject* actor, U::UObject* host,
+        U::UObject* world, const PickupListener& match, bool broadcast)
+    {
+        if (active_pickup_broadcast || !live(actor) || !exact(host, pawn_path) ||
+            role(actor) != 3 || role(host) != 3 || pickup_listener(actor) != &match ||
+            static_cast<U::AActor*>(actor)->GetWorld() != world || static_cast<U::AActor*>(host)->GetWorld() != world)
+            return {false, "authored_pickup_callback_authority_unqualified"};
+
+        auto* level = object(world, STR("PersistentLevel"));
+        auto* script = object(level, STR("LevelScriptActor"));
+        auto* script_class = find<U::UClass>(match.script_class);
+        if (!live(script) || !script_class || script->GetClassPrivate() != script_class ||
+            role(script) != 3 || static_cast<U::AActor*>(script)->GetWorld() != world ||
+            static_cast<U::AActor*>(script)->GetLevel() != level)
+            return {false, "authored_pickup_level_script_unqualified"};
+        const U::FName listener_name{match.callback_name, U::FNAME_Find};
+        auto* listener = script_class->GetFunctionByNameInChain(listener_name);
+        auto* signature = find<U::UFunction>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:Item_PickedUp__DelegateSignature"));
+        auto* property = field<U::FMulticastInlineDelegateProperty>(actor, STR("Item_PickedUp"));
+        if (listener_name.IsNone() || !listener || listener->GetOuterPrivate() != script_class ||
+            listener->GetNumParms() != 0 || listener->GetReturnProperty() ||
+            listener->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !signature || signature->GetNumParms() != 0 ||
+            !property || property->GetSize() != sizeof(U::FMulticastScriptDelegate) ||
+            property->GetSignatureFunction().Get() != signature)
+            return {false, "authored_pickup_callback_layout_unqualified"};
+        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(actor);
+        if (delegate->Num() != 1 || !delegate->Contains(script, listener_name))
+            return {false, "authored_pickup_exact_callback_unavailable"};
+
+        auto* receiver = find<U::UObject>(match.receiver);
+        if (live(receiver) && (!exact(receiver, match.receiver_class) || role(receiver) != 3 ||
+            static_cast<U::AActor*>(receiver)->GetWorld() != world || static_cast<U::AActor*>(receiver)->GetLevel() != level))
+            return {false, "authored_pickup_callback_receiver_unqualified"};
+        if (match.gold_bag && !live(receiver))
+            return {false, "authored_pickup_callback_receiver_unavailable"};
+        if (!broadcast) return {true, "verified"};
+
+        PickupBroadcast receipt{script, listener, live(receiver) ? receiver : nullptr, host, match.gold_bag};
+        active_pickup_broadcast = &receipt;
+        struct ClearBroadcast
+        {
+            ~ClearBroadcast() { active_pickup_broadcast = nullptr; }
+        } clear;
+        try
+        {
+            delegate->ProcessMulticastDelegate<U::UObject>(nullptr);
+        }
+        catch (const std::exception&)
+        {
+            return {false, "mutation_unverified_authored_pickup_callback"};
+        }
+        if (!receipt.entered || (receipt.receiver && !receipt.reaction) || (receipt.gold_bag && !receipt.ping))
+            return {false, "mutation_unverified_authored_pickup_callback"};
+        return {true, receipt.gold_bag ? "gold_bag_conversation" :
+            receipt.receiver ? "officer_reaction" : "officer_absent"};
+    }
+
     int stock_pickup_callback(const Lua& lua)
     {
-        if (!ready() || active_pickup_broadcast || lua.get_stack_size() != 4 ||
-            !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_bool(3))
+        if (!ready() || lua.get_stack_size() != 4 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_bool(3))
             return result(lua, false, "authored_pickup_callback_arguments_unqualified");
         const auto pawn_address = static_cast<Address>(lua.get_integer());
         const auto save_address = static_cast<Address>(lua.get_integer());
@@ -3607,47 +3735,11 @@ namespace
         auto* save = object(pawn, STR("Save"));
         if (!scope || !scope->profile || !save_address || address(save) != save_address || !authorized(*scope, pawn, save))
             return result(lua, false, "authored_pickup_callback_authority_unqualified");
-        const auto match = std::ranges::find(pickup_listeners, scope->profile->source, &PickupListener::source);
-        if (match == pickup_listeners.end()) return result(lua, false, "authored_pickup_callback_source_unknown");
-
-        auto* world = scope->world.Get();
-        auto* level = object(world, STR("PersistentLevel"));
-        auto* script = object(level, STR("LevelScriptActor"));
-        auto* script_class = find<U::UClass>(match->script_class);
-        if (!live(script) || !script_class || script->GetClassPrivate() != script_class ||
-            role(script) != 3 || static_cast<U::AActor*>(script)->GetWorld() != world ||
-            static_cast<U::AActor*>(script)->GetLevel() != level)
-            return result(lua, false, "authored_pickup_level_script_unqualified");
-        const U::FName listener_name{match->callback_name, U::FNAME_Find};
-        auto* listener = script_class->GetFunctionByNameInChain(listener_name);
-        auto* signature = find<U::UFunction>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:Item_PickedUp__DelegateSignature"));
-        auto* property = field<U::FMulticastInlineDelegateProperty>(scope->actor.Get(), STR("Item_PickedUp"));
-        if (listener_name.IsNone() || !listener || listener->GetOuterPrivate() != script_class ||
-            listener->GetNumParms() != 0 || listener->GetReturnProperty() ||
-            listener->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !signature || signature->GetNumParms() != 0 ||
-            !property || property->GetSize() != sizeof(U::FMulticastScriptDelegate) ||
-            property->GetSignatureFunction().Get() != signature)
-            return result(lua, false, "authored_pickup_callback_layout_unqualified");
-        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(scope->actor.Get());
-        if (delegate->Num() != 1 || !delegate->Contains(script, listener_name))
-            return result(lua, false, "authored_pickup_exact_callback_unavailable");
-
-        auto* receiver = find<U::UObject>(match->receiver);
-        if (live(receiver) && (!exact(receiver, match->receiver_class) || role(receiver) != 3 ||
-            static_cast<U::AActor*>(receiver)->GetWorld() != world || static_cast<U::AActor*>(receiver)->GetLevel() != level))
-            return result(lua, false, "authored_pickup_callback_receiver_unqualified");
-        if (match->gold_bag && !live(receiver))
-            return result(lua, false, "authored_pickup_callback_receiver_unavailable");
-        if (!broadcast) return result(lua, true, "verified");
-
-        PickupBroadcast receipt{script, listener, live(receiver) ? receiver : nullptr, scope->pawn.Get(), match->gold_bag};
-        active_pickup_broadcast = &receipt;
-        delegate->ProcessMulticastDelegate<U::UObject>(nullptr);
-        active_pickup_broadcast = nullptr;
-        if (!receipt.entered || (receipt.receiver && !receipt.reaction) || (receipt.gold_bag && !receipt.ping))
-            return result(lua, false, "mutation_unverified_authored_pickup_callback");
-        return result(lua, true, receipt.gold_bag ? "gold_bag_conversation" :
-            receipt.receiver ? "officer_reaction" : "officer_absent");
+        auto* actor = scope->actor.Get();
+        const auto* listener = pickup_listener(actor);
+        if (!listener) return result(lua, false, "authored_pickup_callback_source_unknown");
+        const auto [accepted, status] = run_stock_pickup_callback(actor, scope->pawn.Get(), scope->world.Get(), *listener, broadcast);
+        return result(lua, accepted, status);
     }
 
     int capture(const Lua& lua)
@@ -3782,12 +3874,96 @@ namespace silverfish::native_authored_pickup
         return frame;
     }
 
+    std::string observe_resident_quest_placement(U::UWorld* world, U::UObject* pawn,
+        std::string_view map, std::string_view visit, bool host)
+    {
+        const auto* profile = ready() && valid_drop_epoch(visit) ? dead_drop_in_world(world) : nullptr;
+        if (!profile || !exact(pawn, pawn_path)) return {};
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!live(level) || !U::UnrealInitializer::ShouldUseHashTables()) return {};
+        const RC::StringViewType actor_path{profile->actor};
+        const U::FName actor_name{actor_path.substr(actor_path.find_last_of(STR('.')) + 1).data(), U::FNAME_Find};
+        auto* actor = actor_name.IsNone() ? nullptr : U::Cast<U::AActor>(
+            U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, level, actor_name));
+        Scope state{world, pawn, actor, source_box(actor), object(pawn, STR("Controller")),
+            object(world, STR("NetDriver")), profile, host};
+        if (!local_scope(state)) return {};
+
+        auto& placement = resident_quest_placement;
+        if (placement.visit != visit || !same_pickup_seat(placement.seat, state))
+        {
+            if (drop_projection.scope.profile && !settle_drop_projection()) return {};
+            placement = {state, std::string{visit}};
+        }
+        else placement.seat = state;
+        if (!dead_drop_identity(state)) return {};
+
+        if (!host)
+        {
+            // The Blueprint can initialize its own random position. A current
+            // host projection is the sole position from which this seat can interact.
+            if (drop_gate(state) && present_drop(state) &&
+                same_drop_pose(read_drop_pose(actor), drop_projection.pose)) return {};
+            if (drop_projection.scope.profile && !settle_drop_projection()) return {};
+            if (!hidden_drop(actor))
+            {
+                drop_projection.scope = state;
+                (void)settle_drop_projection();
+            }
+            return {};
+        }
+
+        if (!resident_visible(actor)) return {};
+        auto* save = object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref"));
+        if (!exact(save, save_path) || object(pawn, STR("Save")) != save) return {};
+        resident_wallet::detail::Flags flags;
+        if (!flags.bind(save)) return {};
+        if (flags.read(dead_drop_pickup_flag(*profile)))
+        {
+            (void)retire_resident_actor(world, actor);
+            return {};
+        }
+
+        if (drop_settled_actor.Get() != actor)
+        {
+            drop_settled_actor = actor;
+            drop_settles_at = Clock::now() + drop_settle;
+        }
+        if (!drop_gate(state) || !present_drop(state)) return {};
+        const auto pose = read_drop_pose(actor);
+        if (!valid_drop_pose(pose)) return {};
+        std::string row = std::format("native-dead-drop\tstock-active\t{}\t{}\t{}\t-", map,
+            RC::to_utf8_string(actor->GetFullName()), RC::to_utf8_string(pawn->GetFullName()));
+        for (const double axis : pose) std::format_to(std::back_inserter(row), "\t{:.6f}", axis);
+        row.push_back('\n');
+        return row;
+    }
+
+    bool project_resident_quest_placement(U::UWorld* world, U::UObject* pawn, std::string_view visit,
+        std::string_view source, std::string_view class_path, const std::array<double, 9>& pose)
+    {
+        const auto& placement = resident_quest_placement;
+        const auto& seat = placement.seat;
+        if (!ready() || seat.host || placement.guest_retired || placement.visit != visit ||
+            seat.world.Get() != world || seat.pawn.Get() != pawn || !seat.profile || !local_scope(seat) ||
+            !exact_drop_source(*seat.profile, source, class_path)) return false;
+        const auto result = apply_drop_projection(seat, visit, pose);
+        return result == "projected" || result == "renewed";
+    }
+
     std::optional<ResidentSource> resident_source(U::UWorld* world, U::UObject* focus)
     {
         if (!ready() || !exact(focus, STR("/Script/Engine.BoxComponent"))) return {};
         auto source = resident_binding(world, focus->GetOuterPrivate());
         if (!source || focus != source->box || (!resident_visible(source->actor) &&
             preview_for(world, source->actor) == resident_previews.end())) return {};
+        if (qualified_drop_profile(world, source->actor))
+        {
+            const auto& placement = resident_quest_placement;
+            if ((placement.seat.host ? !drop_gate(placement.seat) :
+                placement.guest_retired || !drop_gate(placement.seat) ||
+                !same_drop_pose(read_drop_pose(static_cast<U::AActor*>(source->actor)), drop_projection.pose))) return {};
+        }
         return source;
     }
 
@@ -3814,6 +3990,14 @@ namespace silverfish::native_authored_pickup
             return {false, "native_placed_pickup_source_unavailable"};
 
         auto* actor = binding->actor;
+        if (auto* box = native_stock_prop_motion::authored_item_body(world, actor, true);
+            box && (native_stock_prop_motion::ordinary_host_holds_item(world, actor, canonical) ||
+                native_stock_host_guest_prop::ordinary_guest_holds_item(world, actor, canonical) ||
+                native_anomaly_fields::ordinary_observer_holds_item(world, box)))
+            return {false, "native_placed_pickup_source_held"};
+        const auto* dead_drop = qualified_drop_profile(world, actor);
+        if (dead_drop && (!resident_quest_placement.seat.host || !drop_gate(resident_quest_placement.seat)))
+            return {false, "native_placed_pickup_source_unavailable"};
         const auto mode = resident_respawn_mode(actor);
         const auto preview = preview_for(world, actor);
         const bool previewed = preview != resident_previews.end();
@@ -3831,6 +4015,14 @@ namespace silverfish::native_authored_pickup
                 saved_canonical.Get() == canonical && object(world, STR("OwningGameInstance")) == instance &&
                 object(instance, STR("SaveSlot_Ref")) == canonical;
         };
+        const auto* listener = pickup_listener(actor);
+        auto* callback_host = listener ? object(instance, STR("As Player FP")) : nullptr;
+        const U::FWeakObjectPtr saved_callback_host{callback_host};
+        if (listener)
+        {
+            const auto [accepted, status] = run_stock_pickup_callback(actor, callback_host, world, *listener, false);
+            if (!accepted) return {false, status};
+        }
 
         resident_wallet::detail::Flags flags;
         U::UFunction* mark{};
@@ -3853,7 +4045,13 @@ namespace silverfish::native_authored_pickup
             }
             return {count, found};
         };
-        if (mode != 0)
+        if (dead_drop)
+        {
+            key = dead_drop_pickup_flag(*dead_drop);
+            if (key.IsNone() || !flags.bind(canonical)) return {false, "native_placed_pickup_save_flag_schema"};
+            if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
+        }
+        else if (mode != 0)
         {
             mark = stock_resolve_save_mode();
             const auto name = stock_actor_save_flag(actor, world);
@@ -3885,7 +4083,7 @@ namespace silverfish::native_authored_pickup
                 const auto [count, index] = temporary_state();
                 return count == temporary_before + 1 && index >= 0;
             }
-            return mode == 0 || flags.read(key) == 1;
+            return (mode == 0 && !dead_drop) || flags.read(key) == 1;
         };
         bool attempted_flag = false;
         bool attempted_hide = false;
@@ -3894,6 +4092,12 @@ namespace silverfish::native_authored_pickup
             .apply = [&] {
                 if (!same_save() || saved_actor.Get() != actor || resident_respawn_mode(actor) != mode ||
                     !(previewed ? resident_retired(actor) : resident_visible(actor))) return false;
+                if (dead_drop)
+                {
+                    if (!drop_gate(resident_quest_placement.seat) || flags.read(key)) return false;
+                    attempted_flag = true;
+                    if (!flags.write(key, 1) || !marked()) return false;
+                }
                 if (mark)
                 {
                     if (mode == 1 ? temporary_state() != std::pair{temporary_before, -1} : flags.read(key).has_value())
@@ -3939,8 +4143,21 @@ namespace silverfish::native_authored_pickup
         auto receipt = loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, actor, change);
         if (receipt.accepted)
         {
-            respawn_mode = mode;
+            // The stock item uses mode 0, while the accepted quest objective
+            // belongs to this campaign's permanent one-claim ledger.
+            respawn_mode = dead_drop ? 2 : mode;
             if (previewed) preview->reset();
+            if (listener)
+            {
+                // The item claim is already committed in memory. Report a stock
+                // callback fault without repeating the pickup or ending the session.
+                const auto [accepted, status] =
+                    run_stock_pickup_callback(saved_actor.Get(), saved_callback_host.Get(), world, *listener, true);
+                if (!accepted)
+                    RC::Output::send<RC::LogLevel::Warning>(
+                        STR("[SilverfishCoopNative] Stock pickup callback {} for {}\n"),
+                        RC::to_generic_string(status), RC::to_generic_string(listener->source));
+            }
         }
         return receipt;
     }
@@ -3948,7 +4165,7 @@ namespace silverfish::native_authored_pickup
     bool preview_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
     {
         const auto binding = lookup_resident(world, source, class_path);
-        if (!binding) return false;
+        if (!binding || qualified_drop_profile(world, binding->actor)) return false;
         if (const auto existing = preview_for(world, binding->actor); existing != resident_previews.end())
             return resident_retired(binding->actor);
         auto free = std::ranges::find_if(resident_previews, [](const auto& entry) { return !entry; });
@@ -3973,6 +4190,21 @@ namespace silverfish::native_authored_pickup
 
     bool retire_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
     {
+        auto& placement = resident_quest_placement;
+        const auto& seat = placement.seat;
+        if (!seat.host && seat.world.Get() == world && seat.profile &&
+            exact_drop_source(*seat.profile, source, class_path) && local_scope(seat))
+        {
+            if (drop_projection.scope.profile && !settle_drop_projection()) return false;
+            auto* actor = static_cast<U::AActor*>(seat.actor.Get());
+            if (dead_drop_identity(seat) && !hidden_drop(actor))
+            {
+                drop_projection.scope = seat;
+                if (!settle_drop_projection()) return false;
+            }
+            placement.guest_retired = true;
+            return true;
+        }
         const auto binding = lookup_resident(world, source, class_path);
         return binding && retire_resident_actor(world, binding->actor);
     }
@@ -3981,6 +4213,12 @@ namespace silverfish::native_authored_pickup
     {
         if (!U::IsInGameThreadRaw()) return;
         const auto now = Clock::now();
+        if (resident_quest_placement.seat.profile &&
+            (resident_quest_placement.seat.world.Get() != current || !local_scope(resident_quest_placement.seat)))
+        {
+            (void)settle_drop_projection();
+            resident_quest_placement = {};
+        }
         for (auto& item : resident_previews)
         {
             if (!item || (item->world.Get() == current && now < item->expires)) continue;
@@ -4003,20 +4241,18 @@ namespace silverfish::native_authored_pickup
         return scope && !scope->host && enqueue_nearby(*scope, pawn);
     }
 
-    U::UWorld* qualify_mindcore_results(std::uintptr_t pawn, std::uintptr_t detached, std::uintptr_t canonical,
-                                       std::string_view guid)
+    U::UWorld* qualify_resident_mindcore_results(U::UObject* owner, U::UObject* saved, U::UObject* stock,
+        std::string_view guid)
     {
         constexpr TapeExchangeProfile silo{
             STR("/Game/Classes/Maps/Maps_Dungeons/DataSilo_01_P.DataSilo_01_P"), nullptr, drill_test_results_tape.product};
-        if (!ready() || !env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") || detached == canonical) return nullptr;
+        if (!ready() || saved == stock || !exact(owner, pawn_path) || !exact(saved, save_path) ||
+            !exact(stock, save_path)) return nullptr;
         Guid identity;
         if (!parse_guid(guid, identity)) return nullptr;
         RowSchema rows;
         TapeStores stores{rows};
         if (!rows.bind() || !stores.valid()) return nullptr;
-        auto* owner = live_address(pawn, find<U::UClass>(pawn_path));
-        auto* saved = live_address(detached, rows.save);
-        auto* stock = live_address(canonical, rows.save);
         auto* world = tape_owner_world(owner, saved, stock, silo);
         auto* tape = find<U::UClass>(silo.product);
         auto* cdo = tape ? tape->GetClassDefaultObject().Get() : nullptr;
@@ -4027,6 +4263,127 @@ namespace silverfish::native_authored_pickup
             raw_ammo->GetPropertyValueInContainer(owned.backpack_row) != 0 ||
             !exclusive_tape_ids(stores, world, owner, saved, stock, identity, identity)) return nullptr;
         return world;
+    }
+
+    U::UWorld* qualify_mindcore_results(std::uintptr_t pawn, std::uintptr_t detached, std::uintptr_t canonical,
+                                       std::string_view guid)
+    {
+        if (!ready() || !env("SILVERFISH_COOP_NATIVE_GUEST_SAVE")) return nullptr;
+        auto* save_type = find<U::UClass>(save_path);
+        return qualify_resident_mindcore_results(live_address(pawn, find<U::UClass>(pawn_path)),
+            live_address(detached, save_type), live_address(canonical, save_type), guid);
+    }
+
+    std::string resident_mindcore_results_guid(U::UObject* pawn, U::UObject* detached, U::UObject* canonical)
+    {
+        RowSchema rows;
+        auto* type = find<U::UClass>(drill_test_results_tape.product);
+        if (!ready() || !exact(detached, save_path) || !rows.bind() || !type) return {};
+        U::FScriptArrayHelper items(rows.array, rows.array->ContainerPtrToValuePtr<void>(detached));
+        if (items.Num() < 0 || items.Num() > 1024) return {};
+        for (int i = 0; i < items.Num(); ++i)
+        {
+            const auto* row = items.GetRawPtr(i);
+            if (!rows.authored(row, type)) continue;
+            const auto id = rows.identity(row);
+            auto guid = std::format("{:08X}{:08X}{:08X}{:08X}", id[0], id[1], id[2], id[3]);
+            if (qualify_resident_mindcore_results(pawn, detached, canonical, guid)) return guid;
+        }
+        return {};
+    }
+
+    TapeResult resident_tape(U::UWorld* world, U::UObject* pawn, U::UObject* save, U::UObject* canonical,
+        std::string_view name, std::string_view blank, std::string_view replacement)
+    {
+        namespace journal = silverfish::native_stock_quest_journal;
+        const auto refused = [](std::string status) { TapeResult result; result.status = std::move(status); return result; };
+        const auto* profile = tape_profile(name);
+        if (!ready() || !profile || !world || !exact(pawn, pawn_path) || !exact(save, save_path) || !exact(canonical, save_path) ||
+            (save == canonical && profile != &drill_test_results_tape) ||
+            tape_owner_world(pawn, save, canonical, *profile) != world || !tape_station_reachable(world, pawn, canonical, *profile))
+            return refused("native_mosby_tape_resident_scope");
+        auto* station = find<U::UObject>(profile->station);
+        auto* item = find<U::UClass>(profile->product);
+        auto* database = field<U::FArrayProperty>(station, STR("Tapes_DataBase"));
+        auto* entry = database ? U::CastField<U::FClassProperty>(database->GetInner()) : nullptr;
+        if (!item || !entry || !entry->GetMetaClass().Get() || !item->IsChildOf(entry->GetMetaClass().Get()))
+            return refused("native_mosby_tape_stock_recipe");
+        U::FScriptArrayHelper products(database, database->ContainerPtrToValuePtr<void>(station));
+        if (products.Num() < 1 || products.Num() > 16) return refused("native_mosby_tape_stock_recipe");
+        int matches{};
+        for (int i = 0; i < products.Num(); ++i)
+            if (entry->GetObjectPropertyValue(products.GetRawPtr(i)) == item) ++matches;
+        if (matches != 1) return refused("native_mosby_tape_stock_recipe");
+
+        TapeResult report;
+        report.station = RC::to_utf8_string(station->GetFullName());
+        const auto progress = [&]() -> std::pair<std::optional<int>, std::optional<int>>
+        {
+            if (profile == &stone_maze_tape) return {journal::active_step(canonical, "Clt_Tape_StoneMaze_01"), {}};
+            if (profile == &eather_pump_tape) return {journal::active_step(canonical, "Clt_EatherPumpTape"), {}};
+            if (profile == &drill_test_results_tape)
+                return {journal::active_step(canonical, "Clt_DrillHead"), journal::save_flag(canonical, "Mosby_DrillTest")};
+            return {{}, journal::save_flag(canonical, "MC_007_Console")};
+        };
+        std::tie(report.step, report.stage) = progress();
+        const auto cash = journal::save_flag(canonical, "Player_Cash"), xp = journal::save_flag(canonical, "Player_Xp");
+        if (!cash || !xp || (report.step && *report.step != 1 && *report.step != 2 && *report.step != -10) ||
+            (profile == &stone_maze_tape && (report.step != 1 && report.step != 2)) ||
+            (profile == &drill_test_results_tape && (report.step != -10 || !report.stage || *report.stage < 1 || *report.stage > 3)) ||
+            (profile == &drill_instructions_tape && report.stage != 2))
+            return refused("native_mosby_tape_stock_progress");
+        report.cash = *cash;
+        report.xp = *xp;
+        RowSchema rows;
+        if (!rows.bind()) return refused("native_mosby_tape_inventory_schema");
+        Guid existing, filled;
+        if (replacement != "-")
+        {
+            if (!parse_guid(blank, existing) || !parse_guid(replacement, filled) || existing == filled)
+                return refused("native_mosby_tape_guid");
+            const auto mutation = exchange_stock_tape(*profile, pawn, save, canonical, rows, existing, filled);
+            if (!mutation.accepted) return refused(mutation.status);
+            if (progress() != std::pair{report.step, report.stage} || journal::save_flag(canonical, "Player_Cash") != cash ||
+                journal::save_flag(canonical, "Player_Xp") != xp)
+                return refused("mutation_unverified_native_mosby_tape_progress");
+            report.status = mutation.status;
+            report.blank = blank;
+            return report;
+        }
+        if (blank != "-" && !parse_guid(blank, existing)) return refused("native_mosby_tape_guid");
+        auto* type = find<U::UClass>(blank_tape_path);
+        auto* ammo = field<U::FIntProperty>(rows.type, STR("Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788"));
+        if (!type || !ammo) return refused("native_mosby_tape_stock_blank");
+        TapeStores stores{rows};
+        if (!stores.valid()) return refused("native_mosby_tape_inventory_schema");
+        U::FScriptArrayHelper backpack(rows.array, rows.array->ContainerPtrToValuePtr<void>(save));
+        if (backpack.Num() < 0 || backpack.Num() > 1024) return refused("native_mosby_tape_inventory_size");
+        for (int i = 0; i < backpack.Num(); ++i)
+        {
+            const auto* row = backpack.GetRawPtr(i);
+            const auto id = rows.identity(row);
+            TapeStores::Found own;
+            if (id == Guid{} || (blank != "-" && id != existing) || !rows.authored(row, type) ||
+                ammo->GetPropertyValueInContainer(row) != 0 || !stores.scan(save, id, own) ||
+                own.count != 1 || own.backpack_row != row) continue;
+            report.blank = std::format("{:08X}{:08X}{:08X}{:08X}", id[0], id[1], id[2], id[3]);
+            break;
+        }
+        report.status = "offer";
+        return report;
+    }
+
+    std::string project_resident_tape(const native_stock_door::Seat& seat, std::string_view name,
+        std::string_view blank, std::string_view replacement)
+    {
+        const auto* profile = tape_profile(name);
+        Guid before, after;
+        RowSchema rows;
+        if (!ready() || !profile || !seat.world || !seat.server || !native_stock_door::qualified_seat(seat) ||
+            seat.world->GetPathName() != profile->world || !exact(seat.save, save_path) ||
+            !parse_guid(blank, before) || !parse_guid(replacement, after) || before == after || !rows.bind())
+            return "native_mosby_tape_projection_scope";
+        return exchange_stock_tape(*profile, seat.pawn, seat.save, nullptr, rows, before, after, seat.world).status;
     }
 
     void install_hooks()

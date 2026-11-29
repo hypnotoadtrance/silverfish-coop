@@ -1,9 +1,13 @@
 import asyncio
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_inventory_grant, native_loose_pickup, native_resident_placed_pickup as pickup, party
+from tools.silverfish import native_inventory_grant, native_loose_pickup, native_mushrooms, native_pickup_audio, native_world_loot, party
+from tools.silverfish import native_resident_placed_pickup as pickup
+from tools.silverfish import native_dead_drop
+from tools.silverfish.authored_cash import SMALL_STACK
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -14,8 +18,14 @@ FRIEND = "00000000-0000-0000-0000-000000000002"
 SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
 OTHER = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_9"
 CLASS = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
+CRITTER = f"critter:{OBSERVATORY}#41"
+FROG = "/Game/Classes/Items/Item_LiveFrog.Item_LiveFrog_C"
 GUID, TEXT = "A" * 32, "(Ammo=7)"
+DROP_POSE = {"position": [17391, -16852, 474], "rotation": [3, 91, -1], "scale": [1, 1, 1]}
 ITEM = {"status": "claimed", "guid": GUID, "mode": 0, "text": TEXT}
+CASH_SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{SMALL_STACK.class_name}_1"
+CASH = {"status": "cash_credited", "mode": 2, "sequence": 20,
+        "cash": {"amount": 42, "before": 10, "after": 52}}
 
 
 def pawn(index):
@@ -23,6 +33,40 @@ def pawn(index):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_dead_drop_uses_each_stock_occurrence_and_matching_class(self):
+        for drop in native_dead_drop.BY_MAP.values():
+            with self.subTest(quest=drop.quest):
+                self.assertEqual(pickup.source_map(drop.occurrence, drop.class_path), drop.map)
+                self.assertIsNone(pickup.source_map(drop.occurrence, CLASS))
+                self.assertIsNone(pickup.source_map(SOURCE, drop.class_path))
+
+    def test_critter_target_requires_the_exact_visit_map_and_stock_item_family(self):
+        target = pickup.target(EPOCH, CRITTER, FROG)
+        self.assertEqual(pickup.parse_target(target), (EPOCH, CRITTER, FROG))
+        self.assertEqual(pickup.source_map(CRITTER, FROG), OBSERVATORY)
+        for source, item in ((CRITTER, CLASS), (CRITTER.replace("#41", "#00041"), FROG),
+                             (CRITTER.replace("#41", "#65536"), FROG), ("critter:Observatory#41", FROG)):
+            with self.subTest(source=source, item=item), self.assertRaisesRegex(party.RuleError, "invalid_target"):
+                pickup.target(EPOCH, source, item)
+
+    def test_mushroom_publication_preserves_the_exact_patch_and_fruit_occurrence(self):
+        area = CROSSROADS
+        level = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
+        patch = f"{level}.MushroomPatch_BP_C_4"
+        item = "/Game/Classes/Items/Item_BrownMushroom.Item_BrownMushroom_C"
+        row = native_mushrooms.parse(("native-mushroom", area, patch, GUID, f"{level}.Item_BrownMushroom_C_5", item,
+                                      "-1", "0", "0", "0", "0", "0", "0", "1", "1", "1"), "hosting", area)
+        frame = {"map": area, "epoch": EPOCH, "items": {row["id"]: row}}
+        legacy, = native_world_loot._mushroom_items(frame, area, EPOCH, False)
+        resident, = native_world_loot._mushroom_items(frame, area, EPOCH, True)
+        self.assertEqual((resident.identity, legacy.claim_target), (row["id"], row["id"]))
+        source = native_mushrooms.placed_source(patch, GUID)
+        self.assertEqual(pickup.parse_target(resident.claim_target), (EPOCH, source, item))
+        self.assertEqual(pickup.source_map(source, item), area)
+        self.assertIsNone(pickup.source_map(source.replace(GUID, "0" * 32), item))
+        self.assertIsNone(pickup.source_map(source.replace("MushroomPatch_BP_C", "OtherActor_C"), item))
+        self.assertEqual(list(native_world_loot._mushroom_items(frame, area, NEXT_EPOCH, True)), [])
+
     def test_resident_target_refuses_streamed_actor_occurrences(self):
         with self.assertRaisesRegex(party.RuleError, "invalid_target"):
             pickup.target(EPOCH, f"{CROSSROADS}|{SOURCE}", CLASS)
@@ -61,6 +105,19 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(pickup.PickupReplyError):
                 pickup.parse_respawns(bad, request)
 
+    def test_placed_cash_receipt_preserves_the_exact_stock_value_and_wallet_change(self):
+        request = ("1", pickup.ACTION, SAVE, OBSERVATORY, OWNER, pawn(1), OPERATION, CASH_SOURCE, SMALL_STACK.class_path)
+        self.assertEqual(pickup.parse_target(pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path)),
+                         (EPOCH, CASH_SOURCE, SMALL_STACK.class_path))
+        header = f"{pickup.REPLY}\t1\t1\t{pickup.ACTION}\tcash_credited\t-\n"
+        self.assertEqual(pickup.parse_reply(header + "cash\t2\t42\t10\t52\t20\n", request), CASH)
+        for body in ("cash\t2\t42\t10\t51\t20\n", "cash\t2\t80\t10\t90\t20\n",
+                     "cash\t1\t42\t10\t52\t20\n", "cash\t2\t42\t10\t52\t0\n"):
+            with self.subTest(body=body), self.assertRaises(pickup.PickupReplyError):
+                pickup.parse_reply(header + body, request)
+        with self.assertRaises(pickup.PickupReplyError):
+            pickup.parse_reply(header + "cash\t2\t42\t10\t52\t20\n", (*request[:-1], CLASS))
+
 
 class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -79,6 +136,107 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(return_value=ITEM))
         self.worker = pickup.HostClaims()
         self.request = pickup.target(EPOCH, SOURCE, CLASS)
+
+    async def test_dead_drop_winner_is_typed_and_terminal_across_visits_for_either_seat(self):
+        for drop, owner in ((native_dead_drop.CROSSROADS_DROP, OWNER), (native_dead_drop.METRO_DROP, "host")):
+            with self.subTest(quest=drop.quest, owner=owner):
+                self.setUp()
+                local, guest = (f"Player_FP_C {drop.world}:PersistentLevel.Player_FP_C_{idx}" for idx in (0, 1))
+                report = native_dead_drop.parse(
+                    [native_dead_drop.TAG, "stock-active", drop.map, drop.actor, local, "-",
+                     *(str(axis) for axes in DROP_POSE.values() for axis in axes)],
+                    "hosting", drop.map)
+                self.host.native_recipients = lambda: {OWNER: {"pawn": guest, "connected": True}}
+                self.host.last_game.update(map=drop.map, pawns={"local": {"name": local}, "guest": {"name": guest}},
+                                           native_dead_drop=report)
+                self.host.last_seen = time.monotonic()
+                self.assertEqual(native_dead_drop.frame(self.host), drop.frame(EPOCH, DROP_POSE))
+                self.bridge.command.return_value = {**ITEM, "mode": 2}
+                claim = pickup.target(EPOCH, drop.occurrence, drop.class_path)
+                first = await self.worker.claim(self.host, self.bridge, owner, claim, OPERATION)
+                self.assertEqual(await self.worker.claim(self.host, self.bridge, owner, claim, OPERATION), first)
+                self.assertEqual(first[native_loose_pickup.PROOF]["mode"], 2)
+                self.assertEqual(native_inventory_grant.PICKUP in first, owner != "host")
+                self.assertEqual(native_dead_drop.frame(self.host), {})
+                self.assertTrue(self.host.pending_host_save)
+                self.host.zone_epoch = NEXT_EPOCH
+                self.assertEqual(self.worker.frame(self.host)["items"], {drop.occurrence: drop.class_path})
+                with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+                    await self.worker.claim(self.host, self.bridge, owner,
+                                            pickup.target(NEXT_EPOCH, drop.occurrence, drop.class_path), OTHER_OP)
+                self.bridge.command.assert_awaited_once()
+                self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_simultaneous_cash_pickups_credit_one_shared_wallet_and_replay_one_notice(self):
+        entered, complete = asyncio.Event(), asyncio.Event()
+        self.host.pickup_audio = native_pickup_audio.PickupAudio()
+        self.host.last_game.update(sequence=17, native_wallet=10)
+        self.bridge.remember_local_wallet = Mock(side_effect=lambda game, receipt: {
+            **game, "native_wallet": receipt["native_wallet"],
+        })
+
+        async def cash_command(*_args, **_kwargs):
+            entered.set()
+            await complete.wait()
+            return CASH
+
+        self.bridge.command.side_effect = cash_command
+        request = pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path)
+        winner = asyncio.create_task(self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION))
+        await entered.wait()
+        competing = asyncio.create_task(self.worker.claim(self.host, self.bridge, "host", request, OTHER_OP))
+        complete.set()
+        outcome = await winner
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await competing
+        self.assertEqual(await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION), outcome)
+        self.assertNotIn(native_inventory_grant.PICKUP, outcome)
+        self.assertEqual(outcome[native_loose_pickup.PROOF]["wallet_credit"], CASH["cash"])
+        self.assertEqual(self.host.party["economy"]["wallet"], 52)
+        self.assertEqual(self.host.pickup_audio.frame(self.host.last_game, EPOCH)["cash"], {OPERATION: 42})
+        self.assertEqual(self.worker.frame(self.host)["items"], {CASH_SOURCE: SMALL_STACK.class_path})
+        self.assertTrue(self.host.pending_host_save)
+        self.bridge.command.assert_awaited_once()
+        self.bridge.remember_local_wallet.assert_called_once()
+        self.host.queue_guest_save.assert_not_called()
+        self.host.checkpoint_native.assert_not_awaited()
+        native_loose_pickup.validate_records(self.host.party, (OWNER, FRIEND))
+
+    async def test_critter_pickup_replays_only_the_native_winner_without_world_save_entry(self):
+        request = pickup.target(EPOCH, CRITTER, FROG)
+        self.bridge.command.side_effect = [ITEM, pickup.PickupRefused("native_placed_pickup_already_claimed")]
+        result = await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.assertEqual(result[native_loose_pickup.PROOF]["actor"], CRITTER)
+        self.assertEqual(result[native_inventory_grant.PICKUP]["guid"], GUID)
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, request, OTHER_OP)
+        self.assertEqual(await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION), result)
+        self.assertNotIn(native_loose_pickup.STATE, self.host.party)
+        self.assertFalse(self.host.party["receipts"].get(OWNER))
+        self.assertEqual(self.worker.frame(self.host)["items"], {})
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_mushroom_yields_a_typed_merge_and_keeps_stock_regrowth_at_normal_save_boundaries(self):
+        patch = f"{OBSERVATORY}.Observitory_P:PersistentLevel.MushroomPatch_BP_C_4"
+        source = native_mushrooms.placed_source(patch, "B" * 32)
+        item = "/Game/Classes/Items/Item_BrownMushroom.Item_BrownMushroom_C"
+        request = pickup.target(EPOCH, source, item)
+        merge = {"amount": 1, "before": 6, "after": 7}
+        self.bridge.command.side_effect = [
+            {**ITEM, "status": "merged", "merge": merge},
+            pickup.PickupRefused("native_mushroom_source_unavailable"),
+        ]
+        result = await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.assertEqual(result[native_loose_pickup.PROOF]["stack_merge"], merge)
+        self.assertEqual(result[native_inventory_grant.PICKUP]["guid"], GUID)
+        with self.assertRaisesRegex(party.RuleError, "source_unavailable"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, request, OTHER_OP)
+        self.assertEqual(await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION), result)
+        self.assertTrue(self.host.pending_host_save)
+        self.assertNotIn(native_loose_pickup.STATE, self.host.party)
+        self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
+        self.host.checkpoint_native.assert_not_awaited()
 
     async def test_competing_host_and_guest_claim_only_publish_winner_and_replay_same_revision(self):
         entered = asyncio.Event()
@@ -231,6 +389,29 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dead_drop_placement_requires_current_visit_and_cannot_revive_claimed_source(self):
+        drop = native_dead_drop.FLOOD_TOWN_DROP
+        local = f"Player_FP_C {drop.world}:PersistentLevel.Player_FP_C_1"
+        scope = SESSION, EPOCH, drop.map, local
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[{"status": "placed"}, {"status": "retired"}]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 gameplay_seen=time.monotonic())
+        view = pickup.GuestView()
+        await view.project_quest(client, drop.frame(NEXT_EPOCH, DROP_POSE), scope)
+        bridge.command.assert_not_awaited()
+        await view.project_quest(client, drop.frame(EPOCH, DROP_POSE), scope)
+        await view.project_quest(client, drop.frame(EPOCH, DROP_POSE), scope)
+        bridge.command.assert_awaited_once_with(
+            pickup.VIEW, SESSION, EPOCH, SAVE, drop.map, local, drop.occurrence, drop.class_path, "place",
+            "17391.000000,-16852.000000,474.000000,3.000000,91.000000,-1.000000,1.000000,1.000000,1.000000",
+            timeout=1.5, update_status=False)
+        scope = SESSION, NEXT_EPOCH, drop.map, local
+        await view.project(client, {"session": SESSION, "epoch": NEXT_EPOCH, "map": drop.map,
+                                    "items": {drop.occurrence: drop.class_path}})
+        await view.project_quest(client, drop.frame(NEXT_EPOCH, DROP_POSE), scope)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual(view.hidden, {drop.occurrence: drop.class_path})
+
     async def test_stale_publication_cannot_restore_confirmed_sources(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
         prior = "3"

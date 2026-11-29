@@ -293,10 +293,14 @@ namespace
                 type = nullptr;
         }
         auto& look = cache.descriptor.look;
+        const auto lighter_mode = [&] {
+            return type && look.held_class == silverfish::resident_lighter::item
+                ? silverfish::resident_lighter::capture(world, pawn, actor) : silverfish::resident_lighter::Mode::none;
+        };
         bool changed = false;
         if (current(cache.held_class, type))
         {
-            if (!type || cache.held_actor.Get() == actor) return false;
+            if (!type || cache.held_actor.Get() == actor) return update(look.lighter, lighter_mode());
         }
         else
         {
@@ -317,6 +321,7 @@ namespace
             else kind = avatar::Held::utility;
         }
         changed |= update(look.held_kind, kind);
+        changed |= update(look.lighter, lighter_mode());
         return changed;
     }
 
@@ -390,6 +395,9 @@ namespace
         changed |= update_worn(cache, expected_save, 0, look.armor);
         changed |= update_worn(cache, expected_save, 1, look.helmet);
         changed |= update_held(cache, local.actor, snapshot.world);
+        changed |= update(look.flashlight, silverfish::resident_flashlight::capture(
+            snapshot.world, local.actor, expected_save, cache.held_actor.Get(),
+            look.helmet.empty() ? nullptr : U::Cast<U::UClass>(cache.worn[1].value.Get())));
         auto& sequence = revision(seat);
         if (changed && sequence != std::numeric_limits<std::uint64_t>::max()) descriptor.revision = ++sequence;
         return &descriptor;

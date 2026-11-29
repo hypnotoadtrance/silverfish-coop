@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 import uuid
 
-from tools.silverfish import native_host_save, native_resident_wipe, native_rest, runtime, steam_cloud
+from tools.silverfish import native_host_save, native_kill_volume, native_resident_wipe, native_rest, runtime, steam_cloud
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
@@ -58,8 +58,8 @@ async def _action(fixture, action, pawn):
     return answer.decode("utf-8").split("\t")
 
 
-async def _posture(fixture, pawn):
-    row = await _action(fixture, 102, pawn)
+async def _posture(fixture, pawn, *, action=102):
+    row = await _action(fixture, action, pawn)
     assert len(row) == 8 and row[0] == "stock-party-posture", row
     _, name, health, dead, crouched, blocked, jump, gate = row
     assert all(bit in {"0", "1"} for bit in (dead, crouched, blocked, gate)) and math.isfinite(float(health)), row
@@ -67,12 +67,12 @@ async def _posture(fixture, pawn):
                 blocked=blocked == "1", jump=int(jump), downed_gate=gate == "1")
 
 
-async def _await_posture(fixture, pawn, condition):
+async def _await_posture(fixture, pawn, condition, *, action=102):
     last = None
     try:
         async with asyncio.timeout(10):
             while True:
-                last = await _posture(fixture, pawn)
+                last = await _posture(fixture, pawn, action=action)
                 if condition(last):
                     return last
                 await asyncio.sleep(.1)
@@ -166,6 +166,90 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     _write(shared, "b-stock-party-proof", identity, verified=True, host_mirror=pawn, downed=downed,
            standing=standing, host_health_unchanged=True, campaign_unchanged=True)
+
+
+async def prove_guest_crossroads_fall(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    baseline = await _posture(fixture, "local", action=176)
+    assert baseline["name"] == identity["pawn"] and not baseline["dead"] and baseline["health"] > 0, baseline
+    assert baseline["jump"] > 0 and not baseline["downed_gate"], baseline
+    _write(shared, "a-stock-crossroads-fall-initial", identity, posture=baseline)
+    await _read(shared, "b-stock-crossroads-fall-release", identity)
+    observation_error = None
+    try:
+        downed = await _await_posture(fixture, "local", lambda row: _down(row, baseline), action=176)
+    except (AssertionError, TimeoutError) as error:
+        # Let the host finish the stock revive even if the guest posture check failed.
+        downed = None
+        observation_error = repr(error)
+    _write(shared, "a-stock-crossroads-fall-downed", identity, posture=downed)
+    revived = await _read(shared, "b-stock-crossroads-fall-standing", identity)
+    standing = await _await_posture(fixture, "local", lambda row: _standing(row, baseline, revived["health"]), action=176)
+    assert observation_error is None, observation_error
+    assert client.host_session == identity["session"] and client.zone_epoch == identity["visit"]
+    assert client.last_game.get("map") == CROSSROADS and fingerprint(client.bridge.process.profile) == before
+    _write(shared, "a-stock-crossroads-fall-proof", identity, verified=True, before=baseline,
+           downed=downed, standing=standing, guest_files_unchanged=True)
+
+
+async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    await _read(shared, "a-stock-crossroads-fall-initial", identity)
+    initial = await wait_for(
+        lambda: host.last_game if host.last_game.get(native_kill_volume.KEY, {}).get("state") == "armed" else None,
+        "the native Crossroads KillVolume guard")
+    assert initial.get("state") == "hosting" and initial.get("map") == CROSSROADS
+    assert initial.get("save_scope") == identity["scope"] and host.zone_epoch == identity["visit"]
+    recipient = host.native_recipients()[character]
+    assert recipient["connected"] is True and recipient["pawn"] == pawn
+    maximum = initial["pawns"][recipient["alias"]]["max_health"]
+    helper_location = initial["pawns"]["local"]["location"]
+    baseline = await _posture(fixture, pawn, action=176)
+    local = await _posture(fixture, "local", action=176)
+    assert baseline["name"] == pawn and not baseline["dead"] and baseline["health"] > 0, baseline
+    assert baseline["jump"] > 0 and not baseline["downed_gate"], baseline
+    prior = {row["operation_id"] for row in worker_events(host.control)
+             if row.get("event") == "gameplay_action" and row.get("operation_id")}
+    prior_sequence = initial.get(native_kill_volume.RECOVERED, {}).get(pawn, {}).get("sequence", 0)
+
+    def receipts(effect):
+        return [row for row in worker_events(host.control) if row.get("event") == "gameplay_action"
+                and row.get("operation_id") not in prior and row.get("effect") == effect and row.get("target") == character]
+
+    async with asyncio.timeout(7):
+        while (release := await _action(fixture, 175, pawn)) == ["stock_party_fall_waiting_standing_floor"]:
+            await asyncio.sleep(.1)
+    assert len(release) == 6 and release[:3] == ["stock-party-fall-released", pawn, native_kill_volume.VOLUME], release
+    _write(shared, "b-stock-crossroads-fall-release", identity, pawn=pawn, volume=release[2],
+           start=list(map(float, release[3:])))
+    def recovered_pawn():
+        report = host.last_game.get(native_kill_volume.RECOVERED, {}).get(pawn, {})
+        return report if report.get("sequence", 0) > prior_sequence else None
+
+    recovered = await wait_for(recovered_pawn, "the exact stock Crossroads overlap and safe relocation", timeout=14)
+    downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True), action=176)
+    await _read(shared, "a-stock-crossroads-fall-downed", identity, timeout=12)
+    interacted = await _action(fixture, 177, pawn)
+    assert interacted == ["stock-party-revive-interact", pawn], interacted
+    acknowledgments = await wait_for(lambda: receipts("revive"), "the stock Crossroads teammate revive", timeout=10)
+    health = max(1., float(maximum) * .10)
+    assert len(acknowledgments) == 1 and math.isclose(acknowledgments[0]["health"], health), acknowledgments
+    standing = await _await_posture(fixture, pawn, lambda row: _standing(row, baseline, health, mirror=True), action=176)
+    _write(shared, "b-stock-crossroads-fall-standing", identity, posture=standing, health=health)
+    guest = await _read(shared, "a-stock-crossroads-fall-proof", identity)
+    assert guest["verified"] is True and guest["guest_files_unchanged"] is True, guest
+    after = await _posture(fixture, "local", action=176)
+    assert after["name"] == local["name"] and not after["dead"] and after["health"] >= local["health"] - .01, after
+    status = host.last_game[native_kill_volume.KEY]
+    assert recovered["placement"] == "teammate" and recovered["native_health_at_down"] == 0, recovered
+    assert math.dist(recovered["location"], helper_location) <= 250, recovered
+    assert status["overlaps_vetoed"] > initial[native_kill_volume.KEY]["overlaps_vetoed"] and not status["fault"], status
+    assert len(receipts("downed")) == 1 and len(receipts("revive")) == 1
+    assert host.zone_epoch == identity["visit"] and host.last_game.get("map") == CROSSROADS
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    _write(shared, "b-stock-crossroads-fall-proof", identity, verified=True, recovery=recovered,
+           overlaps_vetoed=status["overlaps_vetoed"], downed=downed, standing=standing, campaign_unchanged=True)
 
 
 async def _wipe_action(fixture, action, argument, tag, size):

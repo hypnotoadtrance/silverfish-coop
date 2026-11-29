@@ -387,7 +387,8 @@ namespace
             !crate_on_seat(context.crate, context.world, guest)) return "exact_stock_crate_unavailable";
         // An authored replica can run the ordinary stock roll on its own seat.
         // Replicated actors and authored external triggers retain the host route.
-        if (guest && (context.profile->stock_class->pry_entry ||
+        if (guest && ((context.profile->stock_class->pry_entry &&
+                        (!resident_pawn || !read_bool(context.crate, STR("Locked"), false))) ||
             silverfish::electronic_locker::is_electronic(*context.profile)))
             return "stock_guest_crate_requires_host";
         auto* value = field<Unreal::FIntProperty>(context.crate, STR("SpawnedValue"));
@@ -1679,8 +1680,11 @@ namespace silverfish::shared_loot
         bool resident_crate(Unreal::UObject* actor, Unreal::UWorld* world)
         {
             const auto* profile = authored_profile(actor);
-            return profile && !profile->discovery_index && !profile->runtime_id &&
-                !profile->stock_class->pry_entry && profile->stock_class != &authored_loot::dumpster &&
+            if (!profile || profile->discovery_index || profile->runtime_id) return false;
+            const auto* type = profile->stock_class;
+            const bool ordinary_lock = type == &authored_loot::small_locker || type == &authored_loot::secure_locker ||
+                type == &authored_loot::armor_locker;
+            return (!type->pry_entry || ordinary_lock) && type != &authored_loot::dumpster &&
                 !electronic_locker::is_electronic(*profile) && authored_crate_world(actor) == world;
         }
     }
@@ -1709,6 +1713,8 @@ namespace silverfish::shared_loot
             opening || !world || !live(press.component) || !live(press.pawn)) return {};
         auto* actor = press.component->GetOuterPrivate();
         if (!resident_crate(actor, world) || object_field(actor, STR("Box")) != press.component) return {};
+        const auto* profile = authored_profile(actor);
+        if (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)) return {};
         const auto current = native_interaction_input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
             current->pawn != press.pawn) return {};
@@ -1762,7 +1768,8 @@ namespace silverfish::shared_loot
         auto* stock = object_field(instance, STR("SaveSlot_Ref"));
         if (!Unreal::IsInGameThreadRaw() || !world || !resident_crate(actor, world) || !authority(actor, world) ||
             !authority(pawn, world) || !live(stock) || object_field(pawn, STR("Save")) != stock ||
-            object_field(actor, STR("As Game Instance FP")) != instance || !qualified_crate_settings(actor))
+            object_field(actor, STR("As Game Instance FP")) != instance || !qualified_crate_settings(actor) ||
+            (authored_profile(actor)->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)))
             return "native_loot_outcome_scope_unavailable";
         auto* looted = field<Unreal::FBoolProperty>(actor, STR("Looted"));
         auto* spawned = field<Unreal::FIntProperty>(actor, STR("SpawnedValue"));

@@ -9,6 +9,8 @@
 #include "shared_loot.hpp"
 #include "stock_wallet.hpp"
 #include "npc_barter.hpp"
+#include "resident_wallet.hpp"
+#include "resident_sewer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -63,6 +65,11 @@ namespace
     constexpr auto sewer_npc = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:PersistentLevel.NPC_SewerTrader_C_1");
     constexpr auto sewer_post = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:PersistentLevel.TradePost_BP_C_1");
     constexpr auto sewer_trigger = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:PersistentLevel.Trigger_Volume_BP_C_1");
+    constexpr auto sewer_dialogue = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:PersistentLevel.Dialogue_Controler_BP_C_1");
+    constexpr auto sewer_receiver =
+        STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:PersistentLevel.GlobalPing_ScriptingReciver_BP_C_1");
+    constexpr auto sewer_table = STR("/Game/Classes/Libraries/Tables_Dialogue/Dialogue_SewerThing_DT.Dialogue_SewerThing_DT");
+    constexpr auto sewer_meet_flag = STR("Meet_SewerThing");
     constexpr int sewer_offer_count = 26;
 
     struct Recipe
@@ -569,6 +576,49 @@ namespace
         return answer->GetPropertyValueInContainer(&args);
     }
 
+    bool resident_sewer_scene(U::UWorld* world, U::UObject* post)
+    {
+        auto* trigger = find<U::UObject>(sewer_trigger);
+        auto* dialogue = find<U::UObject>(sewer_dialogue);
+        auto* receiver = find<U::UObject>(sewer_receiver);
+        auto* table = find<U::UDataTable>(sewer_table);
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!silverfish::npc_barter::live(level) || !exact(dialogue,
+                STR("/Game/Classes/ScriptingActors/Dialogue_Controler_BP.Dialogue_Controler_BP_C")) ||
+            !exact(receiver,
+                STR("/Game/Classes/ScriptingActors/GlobalPing_ScriptingReciver_BP.GlobalPing_ScriptingReciver_BP_C")) ||
+            !exact(trigger, STR("/Game/Classes/ScriptingActors/Trigger_Volume_BP.Trigger_Volume_BP_C")) ||
+            !exact(table, STR("/Script/Engine.DataTable")) || !bool_value(trigger, STR("TriggerOnce"), trigger, false))
+            return false;
+        for (auto* actor : {trigger, dialogue, receiver, post})
+            if (!authority(actor, world) || static_cast<U::AActor*>(actor)->GetLevel() != level ||
+                !actor->HasAnyFlags(U::RF_WasLoaded)) return false;
+        const auto powers = [](U::UObject* actor, U::UObject* target) {
+            auto* array = field<U::FArrayProperty>(actor, STR("ActorsToPower"));
+            auto* entry = array ? U::CastField<U::FObjectProperty>(array->GetInner()) : nullptr;
+            if (!entry) return false;
+            U::FScriptArrayHelper rows(array, array->ContainerPtrToValuePtr<void>(actor));
+            return rows.Num() == 1 && entry->GetObjectPropertyValue(rows.GetRawPtr()) == target;
+        };
+        auto* ping = field<U::FNameProperty>(receiver, STR("Ping_ID"));
+        auto* flag = field<U::FNameProperty>(dialogue, STR("Flag_OnMeet"));
+        const auto pointer = [&](const U::TCHAR* field_name, const U::TCHAR* row_name) {
+            auto* handle = field<U::FStructProperty>(dialogue, field_name);
+            auto* type = handle ? handle->GetStruct().Get() : nullptr;
+            auto* source = field<U::FObjectProperty>(type, STR("DataTable"));
+            auto* row = field<U::FNameProperty>(type, STR("RowName"));
+            const U::FName key{row_name, U::FNAME_Find};
+            auto* value = handle ? handle->ContainerPtrToValuePtr<void>(dialogue) : nullptr;
+            return source && row && value && !key.IsNone() && table->FindRowUnchecked(key) &&
+                source->GetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value)) == table &&
+                row->GetPropertyValueInContainer(value) == key;
+        };
+        return powers(trigger, dialogue) && powers(receiver, post) && ping && flag &&
+            ping->GetPropertyValueInContainer(receiver).ToString() == STR("Trade_Sewer") &&
+            flag->GetPropertyValueInContainer(dialogue).ToString() == sewer_meet_flag &&
+            pointer(STR("ConversationPointer"), STR("Greet")) && pointer(STR("FirstMeet_Pointer"), STR("FirstMeet"));
+    }
+
     struct Debit
     {
         Guid guid{};
@@ -736,20 +786,16 @@ namespace
         return stock_stack(layout, row, count, defaults);
     }
 
-    int sewer_trade(const Lua& lua)
+    std::string_view export_stock_barter_row(const Inventory& layout, U::UObject* save,
+        U::FStructProperty* property, const void* row, U::UClass* type, const Guid& id, int units, std::string& result);
+
+    barter_api::SewerTradeResult execute_sewer_trade(U::UWorld* world, Address pawn, Address save, Address stock,
+        int requested, bool fixture, bool export_changes)
     {
-        const auto reject = [&](std::string_view reason) {
-            lua.set_bool(false);
-            lua.set_string(reason);
-            return 2;
-        };
-        if (!enabled() || lua.get_stack_size() != 4 || !lua.is_integer(1) || !lua.is_integer(2) ||
-            !lua.is_integer(3) || !lua.is_integer(4)) return reject("sewer_trade_refused_arguments");
-        const auto pawn = lua.get_integer(), save = lua.get_integer(), stock = lua.get_integer(), requested = lua.get_integer();
-        const bool fixture = requested == -1 && flag("SILVERFISH_COOP_HEADLESS") && flag("SILVERFISH_COOP_NATIVE_FIXTURES");
-        if (pawn <= 0 || save <= 0 || stock <= 0 || stock == save || (!fixture && requested < 0) || requested > sewer_offer_count)
+        const auto reject = [](std::string_view reason) { return barter_api::SewerTradeResult{false, reason}; };
+        if (!enabled() || !world || world->GetPathName() != sewer_world || !pawn || !save || !stock ||
+            stock == save || (!fixture && requested < 0) || requested > sewer_offer_count)
             return reject("sewer_trade_refused_arguments");
-        auto* world = find<U::UWorld>(sewer_world);
         silverfish::shared_loot::EscrowOwner owner;
         if (!world || !silverfish::shared_loot::qualify_escrow_owner_in_world(world, pawn, save, stock, owner) ||
             !inside_sewer_trigger(owner.pawn, world)) return reject("sewer_trade_refused_guest_scope");
@@ -757,7 +803,8 @@ namespace
         auto* post = find<U::UObject>(sewer_post);
         if (!exact(npc, STR("/Game/Classes/NPCs/NPC_Characters/NPC_SewerTrader.NPC_SewerTrader_C")) || !authority(npc, world) ||
             !bool_value(npc, STR("Alive"), npc, true) || !exact(post, STR("/Game/Classes/Actors/TradePost_BP.TradePost_BP_C")) ||
-            !authority(post, world)) return reject("sewer_trade_refused_stock_scene");
+            !authority(post, world) || (export_changes && !resident_sewer_scene(world, post)))
+            return reject("sewer_trade_refused_stock_scene");
         Inventory layout;
         std::array<SewerOffer, sewer_offer_count> offers;
         if (!layout.bind(owner.save) || !sewer_offers(post, offers)) return reject("sewer_trade_refused_stock_offers");
@@ -774,10 +821,7 @@ namespace
                 for (const auto& [item, quantity] : offer.payment) encoded += std::format("|{}|{}", stock_class(item), quantity);
                 encoded += '\n';
             }
-            lua.set_bool(true);
-            lua.set_string("offers");
-            lua.set_string(encoded);
-            return 3;
+            return {true, "offers", std::move(encoded)};
         }
 
         SewerOffer fixture_offer;
@@ -849,6 +893,7 @@ namespace
         auto* award_defaults = offer.reward.item->GetClassDefaultObject().Get();
         const auto quantity = sewer_quantity(offer);
         bool merged{};
+        int award_before{};
         if (bool_value(award_defaults, STR("Stacks"), award_defaults, true))
         {
             if (!stock_stack(layout, reward.get(), quantity, award_defaults) &&
@@ -862,6 +907,7 @@ namespace
                     !stock_stack(layout, row, units, award_defaults) ||
                     !set_stack_quantity(layout, row, units + quantity, award_defaults)) return reject("sewer_trade_refused_reward_stack");
                 awarded = layout.identity(row);
+                award_before = units;
                 merged = true;
                 break;
             }
@@ -874,6 +920,36 @@ namespace
             row->CopyCompleteValue(target, reward.get());
             if (!row->Identical(target, reward.get())) return reject("sewer_trade_refused_prepared_reward");
         }
+        std::vector<barter_api::SewerInventoryChange> changes;
+        if (export_changes)
+        {
+            auto* item_row = U::CastField<U::FStructProperty>(layout.backpack->GetInner());
+            if (!item_row || debits.size() > 32) return reject("sewer_trade_refused_receipt_bound");
+            std::size_t bytes{};
+            const auto append_change = [&](const Guid& id, U::UClass* type, int before, int after) {
+                const void* staged{};
+                for (int index = 0; index < replacement.Num(); ++index)
+                {
+                    auto* item = replacement.GetRawPtr(index);
+                    if (layout.identity(item) != id) continue;
+                    if (staged) return false;
+                    staged = item;
+                }
+                barter_api::SewerInventoryChange change{id, stock_class(type), {}, before, after};
+                if ((staged != nullptr) != (after > 0) || (staged && !export_stock_barter_row(layout,
+                    owner.save, item_row, staged, type, id, after, change.row).empty())) return false;
+                bytes += change.item_class.size() + change.row.size() + 64;
+                if (bytes > silverfish::native_resident_sewer::maximum_body) return false;
+                changes.push_back(std::move(change));
+                return true;
+            };
+            for (const auto& debit : debits)
+                if (!append_change(debit.guid, debit.amount.item, debit.amount.count + debit.remaining, debit.remaining))
+                    return reject("sewer_trade_refused_receipt_payment");
+            if (!append_change(awarded, offer.reward.item, award_before, award_before + quantity))
+                return reject("sewer_trade_refused_receipt_reward");
+        }
+
         silverfish::shared_loot::EscrowOwner current;
         if (!silverfish::shared_loot::qualify_escrow_owner_in_world(world, pawn, save, stock, current) ||
             current.save != owner.save || !inside_sewer_trigger(current.pawn, world)) return reject("sewer_trade_refused_guest_scope_changed");
@@ -888,12 +964,34 @@ namespace
         std::string paid;
         for (const auto& entry : debits)
             paid += std::format("{}|{}|{}|{}\n", guid_string(entry.guid), stock_class(entry.amount.item), entry.amount.count, entry.remaining);
-        lua.set_bool(true);
-        lua.set_string(fixture ? "seeded" : "exchanged");
-        lua.set_string(paid);
-        lua.set_string(guid_string(awarded));
-        lua.set_string(stock_class(offer.reward.item));
-        lua.set_integer(quantity);
+        return {true, fixture ? "seeded" : "exchanged", std::move(paid),
+            guid_string(awarded), stock_class(offer.reward.item), quantity, std::move(changes)};
+    }
+
+    int sewer_trade(const Lua& lua)
+    {
+        if (lua.get_stack_size() != 4 || !lua.is_integer(1) || !lua.is_integer(2) ||
+            !lua.is_integer(3) || !lua.is_integer(4))
+        {
+            lua.set_bool(false);
+            lua.set_string("sewer_trade_refused_arguments");
+            return 2;
+        }
+        const auto pawn = lua.get_integer(), save = lua.get_integer(), stock = lua.get_integer(), requested = lua.get_integer();
+        const auto result = [&]() -> barter_api::SewerTradeResult {
+            if (pawn <= 0 || save <= 0 || stock <= 0 || requested < -1 || requested > sewer_offer_count)
+                return {false, "sewer_trade_refused_arguments"};
+            const bool fixture = requested == -1 && flag("SILVERFISH_COOP_HEADLESS") && flag("SILVERFISH_COOP_NATIVE_FIXTURES");
+            return execute_sewer_trade(find<U::UWorld>(sewer_world), pawn, save, stock, static_cast<int>(requested), fixture, false);
+        }();
+        lua.set_bool(result.accepted);
+        lua.set_string(result.status);
+        if (!result.accepted) return 2;
+        lua.set_string(result.body);
+        if (!requested) return 3;
+        lua.set_string(result.reward_guid);
+        lua.set_string(result.reward_class);
+        lua.set_integer(result.reward_quantity);
         return 6;
     }
 
@@ -1294,15 +1392,14 @@ namespace
         bool refused{};
     };
 
-    std::string_view export_barter_row(const NpcBarter& barter, U::FStructProperty* property, const void* row,
-                                      U::UClass* type, const Guid& id, int units, std::string& result)
+    std::string_view export_stock_barter_row(const Inventory& layout, U::UObject* save, U::FStructProperty* property,
+        const void* row, U::UClass* type, const Guid& id, int units, std::string& result)
     {
         constexpr std::size_t row_limit = 8192;
-        const auto& layout = barter.layout;
         if (layout.identity(row) != id || layout.klass(row) != type || barter_units(layout, row) != units)
             return "barter_refused_catalog_row_identity";
         U::FString exported;
-        property->ExportTextItem_Direct(exported, row, nullptr, barter.owner.save, U::PPF_Delimited);
+        property->ExportTextItem_Direct(exported, row, nullptr, save, U::PPF_Delimited);
         if (exported.Len() < 2 || static_cast<std::size_t>(exported.Len()) > row_limit)
             return "barter_refused_catalog_row_export_size";
         std::wstring_view text{*exported, static_cast<std::size_t>(exported.Len())};
@@ -1317,7 +1414,7 @@ namespace
 
         Value decoded(property->AllocateAndInitializeValue(), {property});
         if (!decoded) return "barter_refused_catalog_row_allocate";
-        if (property->ImportText_Direct(text.data(), decoded.get(), barter.owner.save, U::PPF_Delimited,
+        if (property->ImportText_Direct(text.data(), decoded.get(), save, U::PPF_Delimited,
                                         nullptr) != text.data() + text.size())
             return "barter_refused_catalog_row_import";
         if (property->Identical(row, decoded.get())) return {};
@@ -1336,6 +1433,12 @@ namespace
         if (differs(layout.tag)) return "barter_refused_catalog_row_data_tag";
         if (differs(layout.data)) return "barter_refused_catalog_row_data_struct";
         return "barter_refused_catalog_row_struct";
+    }
+
+    std::string_view export_barter_row(const NpcBarter& barter, U::FStructProperty* property, const void* row,
+        U::UClass* type, const Guid& id, int units, std::string& result)
+    {
+        return export_stock_barter_row(barter.layout, barter.owner.save, property, row, type, id, units, result);
     }
 
     struct BarterPreferences
@@ -1885,6 +1988,67 @@ namespace silverfish::borough_barter
         return exchange_bound(barter, request.cash, request.export_transfers, [&]() -> std::optional<BarterChoices> {
             return BarterChoices{request.give, request.receive};
         });
+    }
+
+    SewerTradeResult resident_sewer_trade(U::UWorld* world, U::UObject* pawn, U::UObject* detached,
+        U::UObject* canonical, int ordinal)
+    {
+        return execute_sewer_trade(world, reinterpret_cast<Address>(pawn), reinterpret_cast<Address>(detached),
+            reinterpret_cast<Address>(canonical), ordinal, false, true);
+    }
+
+    std::string_view resident_sewer_enter(U::UWorld* world, U::UObject* pawn,
+        U::UObject* detached, U::UObject* canonical)
+    {
+        const auto qualify = [&] {
+            silverfish::shared_loot::EscrowOwner owner;
+            return enabled() && silverfish::npc_barter::live(world) && world->GetPathName() == sewer_world && pawn &&
+                detached && canonical && detached != canonical &&
+                silverfish::shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
+                    reinterpret_cast<Address>(detached), reinterpret_cast<Address>(canonical), owner) &&
+                inside_sewer_trigger(owner.pawn, world);
+        };
+        if (!qualify()) return "sewer_trade_refused_guest_scope";
+        auto* npc = find<U::UObject>(sewer_npc);
+        auto* post = find<U::UObject>(sewer_post);
+        if (!exact(npc, STR("/Game/Classes/NPCs/NPC_Characters/NPC_SewerTrader.NPC_SewerTrader_C")) ||
+            !authority(npc, world) || !bool_value(npc, STR("Alive"), npc, true) ||
+            !exact(post, STR("/Game/Classes/Actors/TradePost_BP.TradePost_BP_C")) || !resident_sewer_scene(world, post))
+            return "sewer_trade_refused_stock_scene";
+        resident_wallet::detail::Flags flags;
+        const U::FName mark{sewer_meet_flag, U::FNAME_Find};
+        if (mark.IsNone() || !flags.bind(canonical)) return "sewer_trade_refused_meet_flag";
+        const auto initial = flags.read(mark);
+        if (initial.value_or(0) < 0) return "sewer_trade_refused_meet_flag";
+        if (initial.value_or(0) > 0) return "repeat";
+        if (flags.write(mark, 1) && flags.read(mark) == 1 && qualify()) return "first";
+        if (qualify() && (flags.read(mark) == initial ||
+            (flags.read(mark) == 1 && flags.write(mark, initial) && flags.read(mark) == initial)))
+            return "sewer_trade_refused_meet_rolled_back";
+        return "mutation_unverified_sewer_meet";
+    }
+
+    int stock_sewer_offer_ordinal(U::UObject* card)
+    {
+        auto* trade = field<U::FStructProperty>(card, STR("TradeOffer"));
+        auto* table = find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/TradeInventories_DT.TradeInventories_DT"));
+        auto* schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Trade_Inventory_Struct.Trade_Inventory_Struct"));
+        auto* offers = field<U::FArrayProperty>(schema, STR("TradeOffers_6_AAB7177E4D8899D984DE8F8674A7990F"));
+        auto* row = offers ? U::CastField<U::FStructProperty>(offers->GetInner()) : nullptr;
+        const auto* stock = table && table->GetRowStruct().Get() == schema
+            ? table->FindRowUnchecked(U::FName{STR("SewerThing"), U::FNAME_Find}) : nullptr;
+        if (!exact(card, STR("/Game/Classes/GUI/SubWidgets/TradeOffer_Widget.TradeOffer_Widget_C")) ||
+            !row || !trade || !stock || trade->GetStruct().Get() != row->GetStruct().Get()) return 0;
+        U::FScriptArrayHelper authored(offers, offers->ContainerPtrToValuePtr<void>(stock));
+        if (authored.Num() != sewer_offer_count) return 0;
+        int result{};
+        for (int index = 0; index < authored.Num(); ++index)
+            if (row->Identical(authored.GetRawPtr(index), trade->ContainerPtrToValuePtr<void>(card)))
+            {
+                if (result) return 0;
+                result = index + 1;
+            }
+        return result;
     }
 
     void register_lua(RC::LuaMadeSimple::Lua& lua)

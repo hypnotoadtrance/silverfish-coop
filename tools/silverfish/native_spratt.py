@@ -72,7 +72,7 @@ def credited_character(host, game, proof):
     return None
 
 
-async def observe(host, bridge):
+async def observe(host, bridge, *, resident=False):
     game = host.last_game
     if (not host.native_profile or not host.native_guest or not host.native_zones or host.stopping or host.transitioning
             or host.native_checkpoint_unsafe or (game.get("state"), game.get("map")) != ("hosting", AREA)
@@ -84,18 +84,23 @@ async def observe(host, bridge):
         return
     previous = host.party.get("native_quests", {}).get(QUEST, {})
     objective = {key: value for key, value in proof.items() if key != "health"}
-    if previous.get("step") in (2, -10) and previous.get("objective") == objective:
+    if previous.get("step") == -10 or previous.get("step") == 2 and previous.get("objective") == objective:
         return
     actor = credited_character(host, game, proof)
+    prior_steps = (None, 1, 2) if resident else (None, 1)
     if (proof["state"] != VERIFIED or (proof["step_before"], proof["step_after"], proof["callback_count"]) != (1, 2, 1)
             or any(type(proof[name]) is not int or proof[name] < 0 for name in COUNTERS)
             or proof["xp_before"] != proof["xp_after"] or proof["cash_before"] != proof["cash_after"]
-            or previous.get("step") not in (None, 1) or not actor):
+            or previous.get("step") not in prior_steps or not actor):
+        if resident:
+            from .native_lenny import warn_resident
+            warn_resident(host, proof, "stock_spratt_objective_disagreed")
+            return
         host.native_checkpoint_unsafe = host.stopping = True
         raise RuntimeError("The stock Spratt death did not verify the exact quest transition and ownership")
     candidate = party.load_party(host.party)
     record = {**previous, "quest_id": QUEST, "step": 2, "actor": actor, "objective": objective}
     candidate.setdefault("native_quests", {})[QUEST] = record
     host.party = candidate
-    host.pending_host_save = bool(host.pending_host_save)
+    host.pending_host_save = bool(resident or host.pending_host_save)
     host.control.event("native_spratt_objective_committed", revision=None, **record)

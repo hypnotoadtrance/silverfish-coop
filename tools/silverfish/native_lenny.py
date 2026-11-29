@@ -68,7 +68,19 @@ async def revive_approach(host, bridge, actor):
     return {f"{KEY}_revive_approach": {"map": AREA, "pawn": pawn, "target": objective["target"]}}
 
 
-async def observe(host, bridge):
+def warn_resident(host, proof, reason):
+    area = proof["map"]
+    warning = (host.zone_epoch, proof.get("target"), reason)
+    warnings = getattr(host, "_resident_assassination_warnings", None)
+    if warnings is None:
+        warnings = host._resident_assassination_warnings = {}
+    if warnings.get(area) != warning:
+        warnings[area] = warning
+        host.control.event("native_resident_assassination_unverified", area=area, target=proof.get("target"),
+                           reason=reason)
+
+
+async def observe(host, bridge, *, resident=False):
     snapshot = host.last_game
     if (not host.native_profile or not host.native_guest or not host.native_zones or host.stopping or host.transitioning
             or host.native_checkpoint_unsafe or snapshot.get("state") != "hosting" or snapshot.get("map") != AREA):
@@ -78,6 +90,9 @@ async def observe(host, bridge):
         return
     state = proof.get("state", "")
     if state.startswith("mutation_unverified_"):
+        if resident:
+            warn_resident(host, proof, state)
+            return
         host.native_checkpoint_unsafe = host.stopping = True
         raise RuntimeError("The stock Lenny death changed the game without a verified quest transition")
     if state != "stock_objective_verified":
@@ -85,11 +100,15 @@ async def observe(host, bridge):
     previous = host.party.get("native_quests", {}).get(SPEC.quest, {})
     # HP can disappear when Unreal retires the corpse.
     objective = {key: value for key, value in proof.items() if key != "health"}
-    if previous.get("step") in (2, -10) and previous.get("objective") == objective:
+    if previous.get("step") == -10 or previous.get("step") == 2 and previous.get("objective") == objective:
         return
-    if (previous.get("step") != 1 or proof.get("step_before") != 1 or proof.get("step_after") != 2
+    prior_steps = (None, 1, 2) if resident else (1,)
+    if (previous.get("step") not in prior_steps or proof.get("step_before") != 1 or proof.get("step_after") != 2
             or proof.get("flag_before") != 0 or proof.get("flag_after") != 1
             or type(proof.get("xp_before")) is not int or proof["xp_before"] != proof.get("xp_after")):
+        if resident:
+            warn_resident(host, proof, "stock_lenny_objective_disagreed")
+            return
         host.native_checkpoint_unsafe = host.stopping = True
         raise RuntimeError("The exact Lenny death disagreed with the campaign quest step")
     shooter = proof.get("shooter")
@@ -101,12 +120,14 @@ async def observe(host, bridge):
     elif role == "guest":
         actor = next((owner for owner, member in host.native_recipients().items() if member["pawn"] == shooter), None)
         if not actor:
+            if resident:
+                warn_resident(host, proof, "stock_lenny_shooter_not_enrolled")
             return
     else:
         actor = "world"
     candidate = party.load_party(host.party)
     record = {**previous, "quest_id": SPEC.quest, "step": 2, "actor": actor, "objective": objective}
-    candidate["native_quests"][SPEC.quest] = record
+    candidate.setdefault("native_quests", {})[SPEC.quest] = record
     host.party = candidate
-    host.pending_host_save = bool(host.pending_host_save)
+    host.pending_host_save = bool(resident or host.pending_host_save)
     host.control.event(f"{KEY}_objective_committed", revision=None, **record)

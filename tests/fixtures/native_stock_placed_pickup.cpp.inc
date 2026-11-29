@@ -269,7 +269,8 @@ namespace
             values.empty() ? "-" : values);
     }
 
-    std::string stock_placed_press(const Seat& seat, const placed_pickup::ResidentSource& source)
+    std::string stock_placed_press(const Seat& seat, const placed_pickup::ResidentSource& source,
+                                   const char* flag = stock_placed_flag)
     {
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         auto* controller = seat.controller.Get();
@@ -349,7 +350,7 @@ namespace
             }
             if (aligned)
             {
-                result = silverfish::stock_door_fixture::press(pawn, source.box, point, stock_placed_flag);
+                result = silverfish::stock_door_fixture::press(pawn, source.box, point, flag);
                 auto* actor = pawn_ref.Get() == pawn ? object_field(pawn, STR("ActorBeingLookedAt")) : nullptr;
                 hit = live(actor) ? RC::to_utf8_string(actor->GetFName().ToString()).substr(0, 40) : "none";
             }
@@ -418,5 +419,441 @@ namespace
         if (request.action == 112) return stock_placed_nearby(seat, world, actor, first, path, false);
 
         return stock_placed_press(seat, *source);
+    }
+}
+
+
+namespace
+{
+    constexpr auto stock_mushroom_flag = "SILVERFISH_COOP_NATIVE_STOCK_MUSHROOM_PROOF";
+    constexpr auto stock_mushroom_patch = STR("/Game/Assets/PCG_Brushes/MushroomPatch_BP.MushroomPatch_BP_C");
+
+    struct MushroomApproach
+    {
+        U::FWeakObjectPtr world, guest, patch, fruit;
+        U::FVector original;
+        U::FRotator facing;
+        std::size_t next{};
+    };
+    MushroomApproach stock_mushroom_approach;
+
+    bool stock_mushroom_fixture_enabled()
+    {
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+        static const bool permitted = zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_MUSHROOM_PROOF");
+        return permitted;
+#else
+        return false;
+#endif
+    }
+
+    void stock_mushroom_refresh_position(U::AActor* peer)
+    {
+        auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
+        if (update && !update->GetNumParms() && !update->GetParmsSize() && update->HasAnyFunctionFlags(U::FUNC_Native))
+            peer->ProcessEvent(update, nullptr);
+    }
+
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+    std::string stock_mushroom_stage(const Seat& seat, U::UWorld* world, U::AActor* guest)
+    {
+        auto* host = static_cast<U::AActor*>(seat.pawn.Get());
+        auto* save = object_field(host, STR("Save"));
+        auto* capsule = object_field(guest, STR("CapsuleComponent"));
+        auto* height = find<U::UFunction>(STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"));
+        auto* returned = height ? U::CastField<U::FFloatProperty>(height->GetReturnProperty()) : nullptr;
+        auto* type = find<U::UClass>(stock_mushroom_patch);
+        auto* item = find<U::UClass>(stock_placed_base);
+        auto* guid = find<U::UScriptStruct>(STR("/Script/CoreUObject.Guid"));
+        auto* live_map = field<U::FMapProperty>(type, STR("SpawnedShrooms"));
+        auto* key = live_map ? U::CastField<U::FObjectProperty>(live_map->GetKeyProp()) : nullptr;
+        auto* value = live_map ? U::CastField<U::FStructProperty>(live_map->GetValueProp()) : nullptr;
+        CrateFixtureFloor floor;
+        if (!guest || !type || !item || !guid || !floor.qualified() ||
+            !exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != guest ||
+            !returned || returned->GetOffset_Internal() || height->GetNumParms() != 1 ||
+            height->GetParmsSize() != sizeof(float) || !height->HasAnyFunctionFlags(U::FUNC_Native) ||
+            !key || key->GetOffset_Internal() || key->GetPropertyClass().Get() != item ||
+            !value || value->GetStruct().Get() != guid || value->GetSize() != 16)
+            return "stock_mushroom_waiting_patch_schema";
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            value->GetSize(), value->GetMinAlignment());
+        if (value->GetOffset_Internal() != layout.ValueOffset) return "stock_mushroom_fixture_map_layout_changed";
+        float half{};
+        capsule->ProcessEvent(height, &half);
+        if (!std::isfinite(half) || half < 20 || half > 150) return "stock_mushroom_fixture_bad_capsule";
+
+        auto& state = stock_mushroom_approach;
+        if (state.world.Get() != world || state.guest.Get() != guest)
+            state = {world, guest, {}, {}, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
+        auto* level = object_field(world, STR("PersistentLevel"));
+        std::vector<U::AActor*> patches;
+        if (auto* selected = U::Cast<U::AActor>(state.patch.Get())) patches.push_back(selected);
+        else U::UGameplayStatics::GetAllActorsOfClass(world, type, patches);
+        if (patches.size() > 1024) return "stock_mushroom_fixture_patch_limit";
+        const auto origin = host->K2_GetActorLocation();
+        const auto distance = [&](U::AActor* patch) {
+            auto at = patch->K2_GetActorLocation();
+            return std::hypot(at.X() - origin.X(), at.Y() - origin.Y(), at.Z() - origin.Z());
+        };
+        std::erase_if(patches, [&](auto* patch) {
+            return !stock_actor(patch, world, 3) || patch->GetClassPrivate() != type || patch->GetOuterPrivate() != level ||
+                !patch->HasAnyFlags(U::RF_WasLoaded) || object_field(patch, STR("Save")) != save;
+        });
+        std::ranges::sort(patches, {}, distance);
+
+        constexpr std::array offsets{std::array{105., 0.}, std::array{-105., 0.},
+                                     std::array{0., 105.}, std::array{0., -105.}};
+        for (auto* patch : patches)
+        {
+            auto* children = live_map->ContainerPtrToValuePtr<U::FScriptMap>(patch);
+            if (!children || children->Num() <= 0 || children->Num() > 128 || children->GetMaxIndex() > 256) continue;
+            for (int index = 0; index < children->GetMaxIndex(); ++index)
+            {
+                if (!children->IsValidIndex(index)) continue;
+                auto* fruit = U::Cast<U::AActor>(key->GetObjectPropertyValue(children->GetData(index, layout)));
+                if (!stock_actor(fruit, world, 3) || fruit->GetOuterPrivate() != level || !fruit->IsA(item) ||
+                    fruit->HasAnyFlags(U::RF_WasLoaded) || (state.fruit.Get() && state.fruit.Get() != fruit)) continue;
+                auto* box = object_field(fruit, STR("Box"));
+                const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+                if (!center || !exact(box, stock_box_type) || box->GetOuterPrivate() != fruit) continue;
+                for (std::size_t lane = 0; lane < offsets.size(); ++lane)
+                {
+                    const auto approach = (state.next + lane) % offsets.size();
+                    const auto x = (*center)[0] + offsets[approach][0], y = (*center)[1] + offsets[approach][1];
+                    const auto ground = floor.ground(guest, host, fruit, x, y, (*center)[2] + 170., (*center)[2] - 110.);
+                    if (!ground || !guest->K2_TeleportTo(U::FVector{x, y, *ground + half + 2.}, state.facing)) continue;
+                    state.patch = patch;
+                    state.fruit = fruit;
+                    state.next = (approach + 1) % offsets.size();
+                    stock_mushroom_refresh_position(guest);
+                    return std::format("stock-mushroom-staged\t{}\t{}", RC::to_utf8_string(patch->GetPathName()),
+                        RC::to_utf8_string(fruit->GetPathName()));
+                }
+            }
+        }
+        return "stock_mushroom_waiting_live_fruit_and_safe_approach";
+    }
+#endif
+
+    std::string stock_mushroom_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        const bool host = role == Role::host;
+        if (!stock_mushroom_fixture_enabled() || session::world_package(world) != host_prop_map ||
+            !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
+            object_field(pawn, STR("Save")) != object_field(seat.instance.Get(), STR("SaveSlot_Ref")))
+            return "stock_mushroom_fixture_scope_unavailable";
+
+        if (host && (request.action == 143 || request.action == 145))
+        {
+            auto* guest = stock_guest_prop_remote(seat, request.pawn);
+            if (!guest) return "stock_mushroom_waiting_bound_guest";
+            if (request.action == 143) return stock_mushroom_stage(seat, world, guest);
+
+            auto& state = stock_mushroom_approach;
+            if (state.world.Get() != world || state.guest.Get() != guest ||
+                !guest->K2_TeleportTo(state.original, state.facing)) return "stock_mushroom_fixture_restore_unverified";
+            stock_mushroom_refresh_position(guest);
+            state = {};
+            return "stock-mushroom-restored";
+        }
+        if (!host && request.action == 144)
+        {
+            auto argument = std::string_view{request.pawn};
+            if (argument.starts_with("inventory:"))
+            {
+                argument.remove_prefix(std::string_view{"inventory:"}.size());
+                const auto guid = stock_merchant_identity(argument);
+                auto* save = object_field(pawn, STR("Save"));
+                const MerchantItems items;
+                auto* array = items.array(save, STR("PlayerBackpack"));
+                if (!guid || !items.valid() || !array) return "stock_mushroom_fixture_inventory_schema";
+                U::FScriptArrayHelper rows(array, array->ContainerPtrToValuePtr<void>(save));
+                if (rows.Num() > stock_merchant_row_limit) return "stock_mushroom_fixture_inventory_size";
+                std::optional<silverfish::loot_escrow::StockRow> row;
+                auto* layout = U::CastField<U::FStructProperty>(array->GetInner());
+                for (int index = 0; index < rows.Num(); ++index)
+                {
+                    const auto* entry = rows.GetRawPtr(index);
+                    if (items.identity(entry) != *guid) continue;
+                    if (row) return "stock_mushroom_fixture_duplicate_guid";
+                    row = silverfish::loot_escrow::export_stock_inventory_row(save, layout, entry);
+                    if (!row) return "stock_mushroom_fixture_inventory_export";
+                }
+                return row ? std::format("stock-mushroom-inventory\t{}\t{}\t{}", row->guid, row->class_path, row->text)
+                    : "stock_mushroom_waiting_inventory";
+            }
+            const auto full = argument;
+            const auto split = full.find(' ');
+            if (split == full.npos) return "stock_mushroom_fixture_invalid_replica";
+            const auto source = full.substr(split + 1);
+            auto* actor = stock_placed_actor(world, source);
+            auto* box = object_field(actor, STR("Box"));
+            if (!actor || RC::to_utf8_string(actor->GetFullName()) != full ||
+                !exact(box, stock_box_type) || box->GetOuterPrivate() != actor)
+                return "stock_mushroom_waiting_exact_replica";
+            return stock_placed_press(seat, {actor, box, std::string{source},
+                RC::to_utf8_string(actor->GetClassPrivate()->GetPathName())}, stock_mushroom_flag);
+        }
+#endif
+        return "stock_mushroom_fixture_action_unavailable";
+    }
+}
+
+
+namespace
+{
+    constexpr auto lockpick_flag = "SILVERFISH_COOP_NATIVE_STOCK_LOCKPICK_PROOF";
+    constexpr auto lockpick_type = STR("/Game/Classes/Equipment/Eqp_LockPick_Hev.Eqp_LockPick_Hev_C");
+    constexpr auto lockpick_asset = STR("/Game/Classes/Equipment/Eqp_LockPick_Hev.Eqp_LockPick_Hev");
+    constexpr std::string_view lockpick_guid_text{"825C2B1216A1475AACD0D8A241B37176"};
+    constexpr MerchantGuid lockpick_guid{0x825c2b12, 0x16a1475a, 0xacd0d8a2, 0x41b37176};
+    struct LockpickWitness
+    {
+        U::FWeakObjectPtr world, pawn, save, locker;
+        U::FVector position;
+        U::FRotator facing;
+        double chance{};
+        int slot{-1}, previous{-1};
+        std::size_t approach{};
+    };
+    LockpickWitness lockpick_witness;
+
+    bool stock_lockpick_fixture_enabled()
+    {
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+        static const bool permitted = zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_LOCKPICK_PROOF");
+        return permitted;
+#else
+        return false;
+#endif
+    }
+
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+    bool stock_lockpick_seed(const MerchantItems& items, U::FStructProperty* layout, U::AActor* pawn, U::UObject* save,
+        U::UClass* type, U::FScriptArrayHelper& slots, int index)
+    {
+        auto* item = slots.GetRawPtr(index);
+        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* pack = items.array(save, STR("PlayerBackpack"));
+        if (!pack || !defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            items.type(item) || items.identity(item) != MerchantGuid{}) return false;
+        U::FScriptArrayHelper backpack(pack, pack->ContainerPtrToValuePtr<void>(save));
+        if (backpack.Num() > stock_merchant_row_limit) return false;
+        for (int cursor = 0; cursor < backpack.Num(); ++cursor)
+            if (items.identity(backpack.GetRawPtr(cursor)) == lockpick_guid) return false;
+        for (int cursor = 0; cursor < slots.Num(); ++cursor)
+            if (items.identity(slots.GetRawPtr(cursor)) == lockpick_guid) return false;
+        const auto free_row = [layout](void* row) { layout->DestroyAndFreeValue(row); };
+        std::unique_ptr<void, decltype(free_row)> staged{layout->AllocateAndInitializeValue(), free_row};
+        if (!staged || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) ||
+            items.type(staged.get()) != type || object_field(pawn, STR("Save")) != save ||
+            index >= slots.Num() || slots.GetRawPtr(index) != item || items.type(item)) return false;
+        std::memcpy(items.guid->ContainerPtrToValuePtr<void>(staged.get()), lockpick_guid.data(), sizeof(lockpick_guid));
+        items.rounds->SetPropertyValueInContainer(staged.get(), 2);
+        layout->CopyCompleteValue(item, staged.get());
+        return layout->Identical(item, staged.get());
+    }
+
+    std::string stock_lockpick_primary(const Seat& seat, U::AActor* pawn, U::UObject* locker, const FixtureVector& center)
+    {
+        auto* tool = object_field(pawn, STR("EquipedItem"));
+        if (!exact(tool, lockpick_type) || !bool_field(locker, STR("Locked"), true) ||
+            silverfish::native_guest_item::local_equipped_identity(pawn, tool) != lockpick_guid_text)
+            return "stock_lockpick_waiting_equipped_tool";
+        auto* action = tool->GetFunctionByNameInChain(U::FName{STR("Use_Item_Primary"), U::FNAME_Find});
+        auto* held = field<U::FBoolProperty>(action, STR("Held"));
+        auto* variance = field<U::FDoubleProperty>(action, STR("VarianceScaler"));
+        struct { bool held{}; double variance{}; } args;
+        if (!action || action->GetOuterPrivate() != tool->GetClassPrivate() || action->GetNumParms() != 2 ||
+            action->GetParmsSize() != sizeof(args) || action->GetReturnProperty() ||
+            action->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !held || !variance ||
+            held->GetOffset_Internal() != 0 || variance->GetOffset_Internal() != 8 ||
+            !held->HasAnyPropertyFlags(U::CPF_Parm) || !variance->HasAnyPropertyFlags(U::CPF_Parm) ||
+            held->HasAnyPropertyFlags(U::CPF_OutParm) || variance->HasAnyPropertyFlags(U::CPF_OutParm))
+            return "stock_lockpick_fixture_primary_schema";
+
+        auto* controller = seat.controller.Get();
+        auto* camera = object_field(pawn, STR("Camera"));
+        const auto prior_control = stock_melee_control_rotation(controller);
+        auto* relative = field<U::FStructProperty>(camera, STR("RelativeRotation"));
+        const auto position = zone_fixture_vector(camera, melee_fixture_location);
+        if (!position || !prior_control || !relative || relative->GetSize() != sizeof(FixtureVector) ||
+            relative->GetStruct().Get() != find<U::UScriptStruct>(melee_fixture_rotator))
+            return "stock_lockpick_fixture_camera_schema";
+        const auto original = pawn->K2_GetActorRotation();
+        auto facing = original;
+        melee_fixture::StockCameraPose original_camera;
+        std::memcpy(original_camera.rotation.data(), relative->ContainerPtrToValuePtr<void>(camera), sizeof(FixtureVector));
+
+        const double dx = center[0] - (*position)[0], dy = center[1] - (*position)[1];
+        constexpr double degrees = 180. / std::numbers::pi;
+        if (std::hypot(dx, dy, center[2] - (*position)[2]) > 240.)
+            return "stock_lockpick_fixture_focus_miss";
+        facing.SetPitch(0.);
+        facing.SetYaw(std::atan2(dy, dx) * degrees);
+        facing.SetRoll(0.);
+        const auto eye = pawn->K2_SetActorRotation(facing, false) ?
+            zone_fixture_vector(camera, melee_fixture_location) : std::nullopt;
+        bool dispatched{}, targeted{};
+        if (eye)
+        {
+            const double x = center[0] - (*eye)[0], y = center[1] - (*eye)[1], z = center[2] - (*eye)[2];
+            const FixtureVector aim{std::atan2(z, std::hypot(x, y)) * degrees, std::atan2(y, x) * degrees, 0.};
+            melee_fixture::StockCameraPose previous;
+            if (stock_melee_control(controller, aim) &&
+                melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{aim, {}}, previous) &&
+                stock_melee_focus(pawn, locker))
+            {
+                held->SetPropertyValueInContainer(&args, true);
+                tool->ProcessEvent(action, &args);
+                dispatched = true;
+                targeted = live(tool) && object_field(tool, STR("TargetActor")) == locker &&
+                    object_field(tool, STR("LockRef")) == locker;
+                if (live(tool))
+                {
+                    held->SetPropertyValueInContainer(&args, false);
+                    tool->ProcessEvent(action, &args);
+                }
+            }
+        }
+        if (!pawn->K2_SetActorRotation(original, false) || !stock_melee_control(controller, *prior_control) ||
+            !melee_fixture::restore_stock_camera_pose(camera, original_camera))
+            return "stock_lockpick_fixture_camera_restore_unverified";
+        (void)stock_melee_focus(pawn, locker);
+        if (!dispatched) return "stock_lockpick_fixture_focus_miss";
+        return targeted ? "stock-lockpick-started" : "stock_lockpick_fixture_exact_target_unverified";
+    }
+#endif
+
+    std::string stock_lockpick_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+#if defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* local = U::Cast<U::AActor>(seat.pawn.Get());
+        const bool host = role == Role::host;
+        if (!stock_lockpick_fixture_enabled() || session::world_package(world) != stock_merchant_map ||
+            !stock_actor(local, world, host ? 3 : 2) || !bool_field(local, STR("Dead"), false))
+            return "stock_lockpick_fixture_scope_unavailable";
+        auto* pawn = local;
+        auto* save = object_field(local, STR("Save"));
+        if (host)
+        {
+            save = stock_placed_guest_save(seat, request.pawn, pawn);
+            if (!save) return "stock_lockpick_waiting_bound_guest";
+        }
+        else if (save != object_field(seat.instance.Get(), STR("SaveSlot_Ref")))
+            return "stock_lockpick_fixture_guest_save_unavailable";
+
+        const auto path = world->GetPathName() + STR(":PersistentLevel.LootLocker_Small_BP_C_0");
+        auto* locker = find<U::AActor>(path.c_str());
+        auto* box = object_field(locker, STR("Box"));
+        auto* locked = field<U::FBoolProperty>(locker, STR("Locked"));
+        auto* chance = field<U::FDoubleProperty>(locker, STR("Pick Chance"));
+        const auto center = zone_fixture_vector(box, melee_fixture_location);
+        auto* type = load_fixture_item_class(lockpick_type, lockpick_asset);
+        const MerchantItems items;
+        auto* array = items.array(save, STR("PlayerEquipment"));
+        auto* layout = array ? U::CastField<U::FStructProperty>(array->GetInner()) : nullptr;
+        auto* selected = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+        if (!live(locker) || !locker->HasAnyFlags(U::RF_WasLoaded) ||
+            silverfish::shared_loot::authored_crate_world(locker) != world ||
+            !silverfish::shared_loot::authored_profile(locker) || !exact(box, stock_box_type) ||
+            box->GetOuterPrivate() != locker || !locked || !chance || !center || !type || !items.valid() ||
+            !layout || !selected || locker->GetPathName() != path)
+            return "stock_lockpick_fixture_locker_schema";
+        U::FScriptArrayHelper slots(array, array->ContainerPtrToValuePtr<void>(save));
+        if (slots.Num() < 8 || slots.Num() > 64) return "stock_lockpick_fixture_slot_schema";
+
+        auto& proof = lockpick_witness;
+        const bool current = proof.world.Get() == world && proof.pawn.Get() == pawn && proof.save.Get() == save &&
+            proof.locker.Get() == locker && proof.slot >= 4 && proof.slot < 8;
+        if ((host && request.action == 146) || (!host && request.action == 147))
+        {
+            if (!bool_field(locker, STR("Looted"), false)) return "stock_lockpick_fixture_locker_already_looted";
+            if (!current)
+            {
+                int index = -1;
+                if (host)
+                {
+                    const auto previous = selected->GetPropertyValueInContainer(save);
+                    for (int slot = 4; slot < 8; ++slot)
+                        if (slot != previous && !items.type(slots.GetRawPtr(slot))) { index = slot; break; }
+                }
+                else if (request.pawn.size() == 1 && request.pawn.front() >= '4' && request.pawn.front() <= '7')
+                    index = request.pawn.front() - '0';
+                const int previous = selected->GetPropertyValueInContainer(save);
+                if (index < 4 || index >= 8 || previous < 0 || previous >= 8 || previous == index)
+                    return "stock_lockpick_fixture_seed_refused";
+                const auto* existing = slots.GetRawPtr(index);
+                const bool projected = !host && items.identity(existing) == lockpick_guid &&
+                    items.type(existing) == type && items.rounds->GetPropertyValueInContainer(existing) == 2;
+                if (!projected && !stock_lockpick_seed(items, layout, pawn, save, type, slots, index))
+                    return "stock_lockpick_fixture_seed_refused";
+                proof = {world, pawn, save, locker, pawn->K2_GetActorLocation(), pawn->K2_GetActorRotation(),
+                         chance->GetPropertyValueInContainer(locker), index, previous};
+                locked->SetPropertyValueInContainer(locker, true);
+                chance->SetPropertyValueInContainer(locker, 1.0);
+            }
+            if (host)
+            {
+                const auto approach = stock_board_approach(seat, request, locker, *center, "stock-lockpick-approach",
+                                                            &proof.approach);
+                if (!approach.starts_with("stock-lockpick-approach\t")) return approach;
+                return std::format("stock-lockpick-staged\t{}\t{}\t{}", proof.slot, lockpick_guid_text,
+                                   RC::to_utf8_string(locker->GetPathName()));
+            }
+            if (selected->GetPropertyValueInContainer(save) != proof.slot && !stock_melee_select(pawn, proof.slot))
+                return "stock_lockpick_fixture_select_refused";
+            return selected->GetPropertyValueInContainer(save) == proof.slot &&
+                silverfish::native_guest_item::local_equipped_identity(pawn, object_field(pawn, STR("EquipedItem"))) ==
+                    lockpick_guid_text ? "stock-lockpick-equipped" : "stock_lockpick_waiting_equipped_tool";
+        }
+        if (!current) return "stock_lockpick_fixture_not_staged";
+        const auto* row = slots.GetRawPtr(proof.slot);
+        if (items.identity(row) != lockpick_guid || items.type(row) != type)
+            return "stock_lockpick_fixture_inventory_identity_changed";
+        if (request.action == 148)
+        {
+            auto* holding = object_field(pawn, STR("EquipedItem"));
+            auto* ammo = field<U::FIntProperty>(holding, STR("Ammo"));
+            return std::format("stock-lockpick-state\t{}\t{}\t{}\t{}\t{}",
+                locked->GetPropertyValueInContainer(locker) ? 1 : 0,
+                bool_field(locker, STR("Looted"), true) ? 1 : 0,
+                items.rounds->GetPropertyValueInContainer(row),
+                selected->GetPropertyValueInContainer(save) == proof.slot && exact(holding, lockpick_type) && ammo ?
+                    ammo->GetPropertyValueInContainer(holding) : -1, proof.slot);
+        }
+        if (!host && request.action == 149) return stock_lockpick_primary(seat, pawn, locker, *center);
+        if (!host && request.action == 151 && !locked->GetPropertyValueInContainer(locker))
+            return stock_placed_press(seat, {locker, box, RC::to_utf8_string(path),
+                RC::to_utf8_string(locker->GetClassPrivate()->GetPathName())}, lockpick_flag);
+        if (request.action == 150)
+        {
+            if (selected->GetPropertyValueInContainer(save) == proof.slot &&
+                (!stock_melee_select(pawn, proof.previous) || selected->GetPropertyValueInContainer(save) == proof.slot))
+                return "stock_lockpick_fixture_restore_selection_unverified";
+            auto* remove = slots.GetRawPtr(proof.slot);
+            if (items.identity(remove) != lockpick_guid || items.type(remove) != type)
+                return "stock_lockpick_fixture_restore_inventory_changed";
+            const auto free_row = [layout](void* value) { layout->DestroyAndFreeValue(value); };
+            std::unique_ptr<void, decltype(free_row)> empty{layout->AllocateAndInitializeValue(), free_row};
+            if (!empty) return "stock_lockpick_fixture_restore_schema";
+            layout->CopyCompleteValue(remove, empty.get());
+            chance->SetPropertyValueInContainer(locker, proof.chance);
+            if (host)
+            {
+                if (!pawn->K2_TeleportTo(proof.position, proof.facing))
+                    return "stock_lockpick_fixture_restore_position_unverified";
+                silverfish::weather_reflection::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            }
+            proof = {};
+            return "stock-lockpick-restored";
+        }
+#endif
+        return "stock_lockpick_fixture_action_unavailable";
     }
 }

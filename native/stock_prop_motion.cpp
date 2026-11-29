@@ -1,5 +1,6 @@
 #include "stock_prop_motion.hpp"
 
+#include "anomaly_fields.hpp"
 #include "campaign_npc.hpp"
 
 #include "host_resume.hpp"
@@ -41,6 +42,7 @@ namespace
     constexpr auto save_type = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
     constexpr auto prop_type = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
     constexpr auto core_type = STR("/Game/Classes/Actors/MindCore_BP.MindCore_BP_C");
+    constexpr auto item_type = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
     constexpr auto maximum_frequency = 15.0f;
     constexpr auto marker_type = STR("/Script/Engine.TargetPoint");
     constexpr double runtime_reference_height = 393216.;
@@ -115,8 +117,10 @@ namespace
         auto* prop = find<U::UClass>(prop_type);
         auto* core = find<U::UClass>(core_type);
         auto* mesh = find<U::UClass>(STR("/Script/Engine.StaticMeshComponent"));
-        if (!prop || !actor->IsA(prop) || (core && actor->IsA(core)) || !mesh ||
-            !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world)) return nullptr;
+        if (!silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world)) return nullptr;
+        if (!prop || !actor->IsA(prop))
+            return silverfish::native_anomaly_fields::ordinary_flare_capsule(world, actor, host);
+        if ((core && actor->IsA(core)) || !mesh) return nullptr;
         auto* root = object_field(actor, STR("RootComponent"));
         return live(root) && root->IsA(mesh) && root->GetOuterPrivate() == actor &&
             object_field(actor, STR("PropMesh")) == root ? root : nullptr;
@@ -127,7 +131,9 @@ namespace
         if (!live(actor)) return nullptr;
         const bool eligible = actor->HasAnyFlags(U::RF_WasLoaded) ? flag(actor, STR("bNetLoadOnClient")) == true
             : flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true;
-        return eligible ? prop_root(actor, world) : nullptr;
+        if (!eligible) return nullptr;
+        if (auto* box = silverfish::native_stock_prop_motion::authored_item_body(world, actor, true)) return box;
+        return prop_root(actor, world);
     }
 
     bool simulating(U::UObject* root)
@@ -222,9 +228,13 @@ namespace
         auto* root = grip.root.Get();
         auto* pawn = grip.pawn.Get();
         auto* handle = grip.handle.Get();
+        const bool uses_only_handle = root &&
+            (silverfish::native_anomaly_fields::ordinary_flare_capsule(world, actor, true) == root ||
+             silverfish::native_stock_prop_motion::authored_item_body(world, actor, true) == root);
         if (!root || rigid_root(actor, world) != root || !live(handle) || object_field(pawn, STR("PhysicsHandle")) != handle ||
-            object_field(handle, STR("GrabbedComponent")) == root || flag(actor, STR("BeingHeld")) != false ||
-            object_field(actor, STR("Holding Actor")) || flag(actor, STR("bReplicates")) != true ||
+            object_field(handle, STR("GrabbedComponent")) == root ||
+            (!uses_only_handle && (flag(actor, STR("BeingHeld")) != false || object_field(actor, STR("Holding Actor")))) ||
+            flag(actor, STR("bReplicates")) != true ||
             flag(actor, STR("bReplicateMovement")) != true) return;
         engine::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
     }
@@ -252,6 +262,23 @@ namespace
 
 namespace silverfish::native_stock_prop_motion
 {
+    U::UObject* authored_item_body(U::UWorld* world, U::UObject* actor, bool host)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+            flag(actor, STR("bNetLoadOnClient")) != true || flag(actor, STR("bActorIsBeingDestroyed")) != false ||
+            flag(actor, STR("Physics")) != true) return nullptr;
+        auto* role = member<U::FByteProperty>(actor, STR("Role"));
+        auto* base = find<U::UClass>(item_type);
+        if (!role || !base || !actor->IsA(base)) return nullptr;
+        const int net_role = role->GetPropertyValueInContainer(actor);
+        // A guest's loaded level instance may be local until the host first publishes it.
+        if ((host ? net_role != 3 : net_role != 0 && net_role != 1 && net_role != 3) ||
+            !native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world)) return nullptr;
+        auto* box = object_field(actor, STR("Box"));
+        return exact(box, STR("/Script/Engine.BoxComponent")) && box->GetOuterPrivate() == actor &&
+            object_field(actor, STR("RootComponent")) == box && engine::owner(box) == actor ? box : nullptr;
+    }
+
     U::UObject* runtime_body(U::UWorld* world, U::UObject* actor, bool host)
     {
         return U::IsInGameThreadRaw() && live(actor) && !actor->HasAnyFlags(U::RF_WasLoaded) &&
@@ -384,6 +411,18 @@ namespace silverfish::native_stock_prop_motion
             })) loot_births.emplace_back(actor);
     }
 
+    bool ordinary_host_holds_item(U::UWorld* world, U::UObject* actor, U::UObject* save)
+    {
+        if (!U::IsInGameThreadRaw() || !held || held->world.Get() != world || held->actor.Get() != actor ||
+            held->save.Get() != save || native_save_scope::selected_id() != held->scope) return false;
+        auto* box = authored_item_body(world, actor, true);
+        auto* pawn = held->pawn.Get();
+        auto* handle = held->handle.Get();
+        return box && box == held->root.Get() && live(pawn) && object_field(pawn, STR("Save")) == save &&
+            live(handle) && object_field(pawn, STR("PhysicsHandle")) == handle &&
+            object_field(pawn, STR("HeldObject")) == actor && object_field(handle, STR("GrabbedComponent")) == box;
+    }
+
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope)
     {
         if (!U::IsInGameThreadRaw()) return;
@@ -436,9 +475,13 @@ namespace silverfish::native_stock_prop_motion
 
         auto* root = rigid_root(actor, snapshot.world);
         auto* handle = object_field(local.actor, STR("PhysicsHandle"));
+        const bool uses_only_handle = root &&
+            (silverfish::native_anomaly_fields::ordinary_flare_capsule(snapshot.world, actor, true) == root ||
+             authored_item_body(snapshot.world, actor, true) == root);
         if (!root || !exact(handle, STR("/Script/Engine.PhysicsHandleComponent")) || handle->GetOuterPrivate() != local.actor ||
-            object_field(handle, STR("GrabbedComponent")) != root || flag(actor, STR("BeingHeld")) != true ||
-            object_field(actor, STR("Holding Actor")) != local.actor || !simulating(root)) return;
+            object_field(handle, STR("GrabbedComponent")) != root ||
+            (!uses_only_handle && (flag(actor, STR("BeingHeld")) != true || object_field(actor, STR("Holding Actor")) != local.actor)) ||
+            !simulating(root)) return;
         held.emplace(Grip{snapshot.world, snapshot.driver, snapshot.controller, local.actor, local.save,
             actor, root, handle, std::string{scope}, publish_rigid_motion(actor)});
     }

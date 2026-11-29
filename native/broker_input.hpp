@@ -16,6 +16,8 @@ namespace silverfish::native_broker_input
         std::span<const std::wstring_view> issue_flags;
         int response_index{};
         bool scientist{};
+        const wchar_t* conversation_root{};
+        const wchar_t* response_prerequisite{};
     };
 
     void install_hooks();

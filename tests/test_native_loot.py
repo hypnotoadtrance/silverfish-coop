@@ -37,6 +37,68 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         await self.check_reported_unlock("unlocked:1", {"remaining": 1, "reported_remaining": 0},
                                          "native_guest_lockpick_stack_reconciled", reported_remaining=0, remaining=1)
 
+    async def test_resident_report_retries_the_same_operation_without_checkpoint(self):
+        crate = next(name for name in CRATES if lockable_container(name, OBSERVATORY))
+        character, pawn, guid, epoch = "guest", "Player_FP_C exact guest", "A" * 32, "e" * 32
+        game = {"state": "hosting", "map": OBSERVATORY, "extra": "keep the full snapshot"}
+        host = SimpleNamespace(
+            native_loot_input=True, zone_epoch=epoch, stopping=False, transitioning=False,
+            native_checkpoint_unsafe=False, native_pickup=Mock(), control=Mock(), last_game=game,
+            native_recipients=lambda: {character: {"connected": True, "pawn": pawn}},
+            party={"players": {character: {"downed": False, "native_inventory": {guid: {"quantity": 1}}}},
+                   "pending_spawns": {}, "receipts": {}},
+        )
+        receipt = {"state": "hosting", "map": OBSERVATORY, "ack": {"message": "unlocked:0"}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[TimeoutError(), receipt]))
+        target = "@".join((epoch, crate, guid, "1", "1", "1", "crate"))
+        retain = AsyncMock()
+        with patch("tools.silverfish.native_inventory.retain_guest_save", retain):
+            result = await native_loot.settle_lockpick(host, bridge, character, target, OPERATION, resident=True)
+            self.assertIs(await native_loot.settle_lockpick(host, bridge, character, target, OPERATION, resident=True),
+                          result)
+        args = (native_loot.LOCKPICK_RESIDENT, crate, pawn, character, OPERATION, OBSERVATORY, guid, "1", "1", "1", "crate")
+        self.assertEqual(bridge.command.await_args_list, [call(*args, timeout=2, update_status=False)] * 2)
+        self.assertIs(host.last_game, game)
+        self.assertFalse(result[native_loot.LOCKPICK_RESULT]["locked"])
+        self.assertFalse(host.party["players"][character]["native_inventory"])
+        retain.assert_not_awaited()
+        host.native_pickup.forget_committed_row.assert_called_once_with(character, guid)
+
+    def test_resident_crate_unlocks_are_published_only_from_the_current_host_map(self):
+        crate = next(name for name, area in CRATES.items() if area == OBSERVATORY
+                     and name.endswith(":PersistentLevel.LootLocker_Small_BP_C_0"))
+        foreign = next(name for name in CRATES if lockable_container(name, CROSSROADS))
+        rows = (("native-resident-crate-unlocked", OBSERVATORY, crate),
+                ("native-resident-crate-unlocked", OBSERVATORY, crate),
+                ("native-resident-crate-unlocked", CROSSROADS, foreign),
+                ("native-resident-crate-unlocked", OBSERVATORY, foreign))
+        bridge = runtime.Bridge(None, None)
+
+        def parse(role, phase):
+            head = (("schema", "1"), ("session", role, phase, OBSERVATORY, "1", "0"))
+            return bridge._parse_status("".join("\t".join(row) + "\n" for row in (*head, *rows)))
+
+        self.assertEqual(parse("host", "hosting")[native_loot.CRATE_UNLOCKS], [crate])
+        self.assertNotIn(native_loot.CRATE_UNLOCKS, parse("client", "connected"))
+
+    async def test_resident_crate_unlock_projects_once_to_the_current_guest(self):
+        crate = next(name for name in CRATES if lockable_container(name, OBSERVATORY))
+        visit = ("a" * 32, "e" * 32, OBSERVATORY, f"Player_FP_C {OBSERVATORY}.Player_FP_C_0")
+        save = "b" * 32
+        frame = {"visit": visit[1], "actors": [crate]}
+        fields = ("0" * 32, native_loot.LOCKPICK_PROJECT, visit[2], "@".join((*visit[:2], save, visit[3])), crate)
+        raw = f"native-stock-interaction-reply\t1\t{fields[0]}\tconnected\t{visit[2]}\t8\t{visit[3]}\taccepted\tunlocked\n{crate}\n"
+        proof = runtime.Bridge._local_stock_interaction_reply(raw, fields)
+        bridge = SimpleNamespace(command=AsyncMock(return_value=proof))
+        client = SimpleNamespace(stock_interaction_scope=lambda: visit, last_game={"save_scope": save}, bridge=bridge)
+        view = native_loot.CrateUnlockView()
+        await view.project(client, {**frame, "visit": "f" * 32}, visit)
+        bridge.command.assert_not_awaited()
+        await view.project(client, frame, visit)
+        view.next_projection = 0
+        await view.project(client, frame, visit)
+        bridge.command.assert_awaited_once_with(*fields[1:], timeout=2, update_status=False)
+
     async def check_reported_unlock(self, ack, outcome, event, **details):
         crate = next(name for name in CRATES if name.startswith("LootLocker_Small_BP_C ")
                      and CRATES[name] == OBSERVATORY)

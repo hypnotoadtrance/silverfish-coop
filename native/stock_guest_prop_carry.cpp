@@ -1,5 +1,6 @@
 #include "stock_guest_prop_carry.hpp"
 
+#include "anomaly_fields.hpp"
 #include "content_paths.hpp"
 #include "campaign_npc.hpp"
 #include "guest_join.hpp"
@@ -73,7 +74,7 @@ namespace
         std::uint64_t sequence{};
         std::optional<Pose> sample;
         Clock::time_point next_sample{};
-        bool unread{};
+        bool unread{}, flare{}, authored_item{};
     };
 
     enum class CallSite { event, internal, script };
@@ -151,6 +152,7 @@ namespace
     U::UObject* rigid_root(U::UObject* actor, U::UWorld* world)
     {
         if (live(actor) && !actor->HasAnyFlags(U::RF_WasLoaded)) return corpses::runtime_body(world, actor, false);
+        if (auto* box = corpses::authored_item_body(world, actor, false)) return box;
         if (!live(actor) || flag(actor, STR("bNetLoadOnClient")) != true ||
             flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
         const auto current_role = role(actor);
@@ -203,6 +205,9 @@ namespace
             object_field(handle, STR("GrabbedComponent")) != root || root->GetOuterPrivate() != actor) return false;
         if (current.corpse)
             return object_field(actor, STR("Mesh")) == root && flag(actor, STR("Alive")) == false;
+        if (current.flare)
+            return silverfish::native_anomaly_fields::ordinary_flare_capsule(actor->GetWorld(), actor, false) == root;
+        if (current.authored_item) return corpses::authored_item_body(actor->GetWorld(), actor, false) == root;
         return object_field(actor, STR("PropMesh")) == root && object_field(actor, STR("RootComponent")) == root;
     }
 
@@ -358,8 +363,10 @@ namespace
         }
         else
         {
-            if (flag(actor, STR("BeingHeld")) != true ||
-                object_field(actor, STR("Holding Actor")) != pawn || !simulating(root)) return;
+            candidate.flare = silverfish::native_anomaly_fields::ordinary_flare_capsule(world, actor, false) == root;
+            candidate.authored_item = corpses::authored_item_body(world, actor, false) == root;
+            if ((!candidate.flare && !candidate.authored_item && (flag(actor, STR("BeingHeld")) != true ||
+                object_field(actor, STR("Holding Actor")) != pawn)) || !simulating(root)) return;
             if (actor->HasAnyFlags(U::RF_WasLoaded))
             {
                 auto path = placement_path(static_cast<U::AActor*>(actor), world);

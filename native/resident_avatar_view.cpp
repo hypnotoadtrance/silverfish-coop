@@ -623,7 +623,7 @@ std::optional<view::Components> view::components(U::UWorld* world, std::int32_t 
     auto* head = entry->head.Get();
     return reflect::live(pawn) && pawn->GetWorld() == world && reflect::live(body) ?
         std::optional{Components{pawn, body, head, entry->owns_body,
-            entry->owns_body ? entry->eyes.current(head) : nullptr}} : std::nullopt;
+            entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get()}} : std::nullopt;
 }
 
 bool view::set_eye_look(const Components& rig)

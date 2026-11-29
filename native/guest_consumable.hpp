@@ -1,5 +1,7 @@
 #pragma once
 
+#include "loot_escrow.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -50,6 +52,14 @@ namespace silverfish::native_guest_consumable
 
     bool qualifies_mail_package(RC::Unreal::UClass* type);
     bool qualifies_missing_contact_package(RC::Unreal::UClass* type);
+    struct SealedResult
+    {
+        std::string status;
+        std::vector<loot_escrow::StockRow> awards;
+        int wallet{}, reputation{};
+    };
+    SealedResult open_resident_sealed_package(RC::Unreal::UObject* pawn, RC::Unreal::UObject* recipient,
+        RC::Unreal::UObject* stock, std::string_view guid, int quantity, bool confirmed);
     bool qualifies_stock_container(RC::Unreal::UClass* type);
     void install_hooks();
     void uninstall_hooks();

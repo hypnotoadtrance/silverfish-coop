@@ -15,6 +15,8 @@ namespace silverfish::native_weapon_cues
     unsigned play(RC::Unreal::AActor* pawn, std::string_view weapon,
         const std::array<double, 3>& point, const std::array<double, 3>& rotation,
         double scale, double volume, double pitch_shift);
+    bool play_impact(RC::Unreal::AActor* pawn, std::string_view asset,
+        const std::array<double, 3>& point, bool npc);
 }
 
 namespace silverfish::native_guest_lightning

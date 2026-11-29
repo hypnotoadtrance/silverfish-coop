@@ -2,6 +2,7 @@
 
 #include "guest_item.hpp"
 #include "guest_join.hpp"
+#include "guest_primary_input.hpp"
 #include "title_startup.hpp"
 
 #include <Unreal/AActor.hpp>
@@ -250,7 +251,11 @@ std::string reload_view::play(U::UWorld* world, std::string_view visit, std::str
         static_assert(offsetof(Args, looping) == 8);
         // The engine drives the stock clip and its authored animation notifies.
         rig->ProcessEvent(animation, &args);
-        if (playback.rig.Get() == rig && live(rig) && is_playing(rig, playing)) return path;
+        if (playback.rig.Get() == rig && live(rig) && is_playing(rig, playing))
+        {
+            silverfish::native_guest_primary_input::observe_weapon_cycle(rig, clip);
+            return path;
+        }
     }
     catch (const std::exception&) {}
     restore(world);

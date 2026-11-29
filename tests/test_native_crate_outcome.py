@@ -40,6 +40,15 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows, (self.item["guid"], self.item["class_path"], "(Ammo=1)"))
         return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
 
+    def test_only_resident_lane_accepts_lockable_crate_rolls(self):
+        crate = next(name for name, area in native_loot.CRATES.items() if area == OBSERVATORY
+                     and name.endswith(":PersistentLevel.LootLocker_Small_BP_C_0"))
+        body = transfer.report_body(self.epoch, crate, {**self.outcome, "trait_calls": 1})
+        self.assertTrue(transfer.supported(crate, OBSERVATORY, resident=True))
+        self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["crate"], crate)
+        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+            transfer.decode_report(body, OBSERVATORY)
+
     async def test_first_report_wins_and_a_retry_does_not_import_twice(self):
         operation = "a" * 32
         body = transfer.report_body(self.epoch, self.crate, self.outcome)
@@ -137,6 +146,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay = {}
         current = session, self.epoch, character.hex, OBSERVATORY, "guest pawn", 7, self.crate
         client.bridge = SimpleNamespace(local_bridge=object(), input_namespace=uuid.UUID(int=2),
+                                        native_crate_inputs=lambda: [],
                                         resident_crate_presses=lambda: [
                                             (*current[:1], "f" * 32, *current[2:]),
                                             (*current[:2], "c" * 32, *current[3:]),

@@ -7,6 +7,7 @@
 #include "stock_board_view.hpp"
 #include "content_paths.hpp"
 #include "critter_view.hpp"
+#include "resident_critter.hpp"
 #include "guest_join.hpp"
 #include "host_resume.hpp"
 #include "mosby_station_input.hpp"
@@ -269,6 +270,15 @@ namespace
     struct ResidentInteraction
     {
         Scope binding;
+        struct Sewer
+        {
+            Unreal::FWeakObjectPtr menu;
+            std::array<Unreal::FWeakObjectPtr, sewer_offer_count> choices{};
+            silverfish::native_interaction_input::ResidentSewerPress pending;
+            std::uint64_t last{};
+            bool inside{}, dialogue{}, awaiting{};
+            Clock::time_point expires{};
+        } sewer;
         Unreal::FWeakObjectPtr save;
         std::string session, visit, map, scope;
         std::array<Receipt, pending_limit> receipts{};
@@ -831,16 +841,21 @@ namespace
         stock_board_action = {{++wire_sequence, now + receipt_lifetime}, log, std::move(id), redeem};
     }
 
-    bool exact_dialogue_actor(const DialogueProfile& profile, Unreal::UObject* actor, Unreal::UObject* component)
+    bool exact_dialogue_actor(const DialogueProfile& profile, Unreal::UObject* world,
+        Unreal::UObject* actor, Unreal::UObject* component)
     {
-        auto* world = scope.world.Get();
         auto* destroying = field<Unreal::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-        return !scope.host && live(world) && world->GetPathName() == profile.world
+        return live(world) && world->GetPathName() == profile.world
             && live(actor) && actor->GetClassPrivate() == find<Unreal::UClass>(profile.actor_class)
             && actor->GetPathName() == profile.actor && destroying && !destroying->GetPropertyValueInContainer(actor)
             && static_cast<Unreal::AActor*>(actor)->GetWorld() == world && live(component)
             && component->GetClassPrivate() == find<Unreal::UClass>(profile.component_class)
             && component->GetOuterPrivate() == actor && component == object_field(actor, profile.component);
+    }
+
+    bool exact_dialogue_actor(const DialogueProfile& profile, Unreal::UObject* actor, Unreal::UObject* component)
+    {
+        return !scope.host && exact_dialogue_actor(profile, scope.world.Get(), actor, component);
     }
 
     void intercept_dialogue(Iteration& call, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters)
@@ -903,6 +918,49 @@ namespace
         return true;
     }
 
+    bool resident_sewer_ready(Unreal::UObject* pawn)
+    {
+        return !resident.binding.host && resident.map == "/Game/Classes/Maps/Maps_Dungeons/Cistern_P" &&
+            silverfish::native_interaction_input::resident_loose_pickup_active(pawn);
+    }
+
+    bool stock_sewer_overlap(Unreal::UObject* pawn)
+    {
+        namespace engine = silverfish::weather_reflection;
+        auto* world = resident.binding.world.Get();
+        auto* actor = find<Unreal::UObject>(sewer_volume);
+        auto* box = object_field(actor, STR("Box"));
+        if (!exact_dialogue_actor(sewer_dialogue, world, actor, box) ||
+            actor->GetOuterPrivate() != object_field(world, STR("PersistentLevel"))) return false;
+        engine::Call query{box, STR("/Script/Engine.PrimitiveComponent:IsOverlappingActor"), 2, sizeof(void*) + 1};
+        if (!query.target)
+            query = {box, STR("/Script/Engine.PrimitiveComponent:IsOverlappingActor"), 2, sizeof(void*) * 2};
+        auto* result = query.param<Unreal::FBoolProperty>(STR("ReturnValue"), sizeof(void*), 1, true);
+        if (!result || !query.object(STR("Other"), 0, STR("/Script/Engine.Actor"))) return false;
+        query.copy_at(0, pawn);
+        query.invoke(box);
+        return result->GetPropertyValueInContainer(query.data.data());
+    }
+
+    bool record_resident_sewer_choice(Unreal::UObject* menu, Unreal::UObject* button, bool dialogue)
+    {
+        namespace route = silverfish::native_interaction_input;
+        auto& state = resident.sewer;
+        if (!menu || menu != state.menu.Get() || dialogue != state.dialogue) return false;
+        auto* pawn = resident.binding.pawn.Get();
+        if (!resident_sewer_ready(pawn) || !state.inside || top_menu_for(resident.binding.controller.Get()) != menu ||
+            state.awaiting || state.pending.sequence || resident_sequence == max_sequence ||
+            !stock_sewer_overlap(pawn)) return true;
+        const auto entry = std::ranges::find_if(state.choices, [&](const auto& choice) { return choice.Get() == button; });
+        if (entry != state.choices.end())
+        {
+            state.pending = {++resident_sequence, dialogue ? route::SewerInput::response : route::SewerInput::offer,
+                static_cast<int>(entry - state.choices.begin()) + 1};
+            state.expires = Clock::now() + receipt_lifetime;
+        }
+        return true;
+    }
+
     void intercept_sewer_trade(Iteration& call, Unreal::UObject* card, Unreal::UFunction* function, const void* parameters)
     {
         if (!card || !function || call.OriginalFunctionCallPrevented()) return;
@@ -929,6 +987,7 @@ namespace
             function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
         // A detached stock screen never runs the local inventory-spending Blueprint.
         call.PreventOriginalFunctionCall();
+        if (call.OriginalFunctionCallPrevented() && record_resident_sewer_choice(screen, card, false)) return;
         const auto now = Clock::now();
         if (!call.OriginalFunctionCallPrevented() || screen != sewer_trade.screen.Get() || scope.host ||
             now >= sewer_trade.expires || now >= scope.expires || !live_scope(scope) || !standing(scope.pawn.Get()) ||
@@ -1029,15 +1088,18 @@ namespace
 
     void intercept_castaway_response(Iteration& call, Unreal::UObject* response, Unreal::UFunction* function, const void* args)
     {
-        auto* screen = castaway_menu.screen.Get();
-        if (!screen || !response || !function || call.OriginalFunctionCallPrevented()) return;
+        auto* castaway = castaway_menu.screen.Get();
+        auto* resident_menu = resident.sewer.dialogue ? resident.sewer.menu.Get() : nullptr;
+        if ((!castaway && !resident_menu) || !response || !function || call.OriginalFunctionCallPrevented()) return;
         static const Unreal::FName click{STR("BndEvt__PlayerResponce_Widget_Button_0_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature")};
         static const Unreal::FName graph{STR("ExecuteUbergraph_PlayerResponce_Widget")};
         const auto name = function->GetFName();
         if (name != click && name != graph) return;
         auto* type = find<Unreal::UClass>(castaway_response_class);
-        if (!type || !live(response) || response->GetClassPrivate() != type ||
-            function->GetOuterPrivate() != type || object_field(response, STR("ParentWidget_Ref")) != screen) return;
+        if (!type || !live(response) || response->GetClassPrivate() != type || function->GetOuterPrivate() != type) return;
+        auto* screen = object_field(response, STR("ParentWidget_Ref"));
+        const bool sewer = screen && screen == resident_menu;
+        if (!screen || (!sewer && screen != castaway)) return;
         if (name == graph)
         {
             auto* entry = input<Unreal::FIntProperty>(function, STR("EntryPoint"), 0);
@@ -1046,6 +1108,11 @@ namespace
         }
         else if (function->GetNumParms() || function->GetParmsSize() || function->GetReturnProperty()) return;
         call.PreventOriginalFunctionCall();
+        if (sewer)
+        {
+            if (call.OriginalFunctionCallPrevented()) (void)record_resident_sewer_choice(screen, response, true);
+            return;
+        }
         const auto now = Clock::now();
         if (!call.OriginalFunctionCallPrevented() || !castaway_screen_active(screen) || now >= scope.expires ||
             dialogue_sequence == max_sequence || castaway_menu.pending.sequence) return;
@@ -1388,6 +1455,7 @@ namespace
 
     void record_resident_ignition(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
     void intercept_resident_loose_pickup(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
+    void intercept_resident_tape_station(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void intercept_resident_broker_station(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void observe_resident_broker_response(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
 
@@ -1395,6 +1463,7 @@ namespace
         Unreal::FFrame* frame = nullptr)
     {
         intercept_resident_loose_pickup(iteration, actor, function, parameters, frame);
+        intercept_resident_tape_station(iteration, actor, function, parameters, frame);
         intercept_resident_broker_station(iteration, actor, function, parameters, frame);
         observe_resident_broker_response(iteration, actor, function, parameters);
         record_resident_ignition(iteration, actor, function, parameters);
@@ -1635,14 +1704,20 @@ namespace
     {
         static const Unreal::FName interact{STR("SendInteractionToActor"), Unreal::FNAME_Add};
         if (!function || function->GetFName() != interact || !parameters || !live(actor) ||
-            iteration.OriginalFunctionCallPrevented() || function != find<Unreal::UFunction>(item_interaction) ||
+            iteration.OriginalFunctionCallPrevented() ||
             function->GetNumParms() != 2 || function->GetParmsSize() != 2 * sizeof(void*) ||
             function->GetReturnProperty() || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net))
             return;
 
         namespace input_route = silverfish::native_interaction_input;
+        namespace critter = silverfish::resident_critter;
         auto* pawn = resident.binding.pawn.Get();
         if (!input_route::resident_loose_pickup_active(pawn) || !resident_stock_interact_caller(pawn, frame)) return;
+        const bool critter_pickup = critter::stock_interaction(actor, function);
+        constexpr auto money_interaction =
+            STR("/Game/Classes/Items/Item_Money_Master.Item_Money_Master_C:SendInteractionToActor");
+        if (!critter_pickup && function != find<Unreal::UFunction>(item_interaction) &&
+            function != find<Unreal::UFunction>(money_interaction)) return;
         auto* player = input<Unreal::FObjectProperty>(function, STR("Player"), 0);
         auto* hit = input<Unreal::FObjectProperty>(function, STR("HitComponent"), sizeof(void*));
         if (!player || player->GetPropertyClass().Get() != pawn->GetClassPrivate() || !hit ||
@@ -1653,6 +1728,18 @@ namespace
         if (!component || object_field(pawn, STR("InteractionTarget_Component")) != component ||
             !holding || !holding->GetPropertyValueInContainer(pawn)) return;
         auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
+        if (critter_pickup)
+        {
+            const auto source = critter::focused(world, component);
+            if (!source && resident.binding.host) return;
+            iteration.PreventOriginalFunctionCall();
+            if (iteration.OriginalFunctionCallPrevented() && source && source->actor == actor)
+            {
+                (void)record_loose_pickup(component, Clock::now());
+                resident.event_press = {};
+            }
+            return;
+        }
         const auto source = silverfish::native_authored_pickup::resident_source(world, component);
         if (!source || source->actor != actor || source->box != component)
             return;
@@ -1667,6 +1754,39 @@ namespace
     {
         return {static_cast<Unreal::UWorld*>(resident.binding.world.Get()), resident.binding.driver.Get(),
             resident.binding.server.Get(), resident.binding.controller.Get(), pawn, resident.save.Get()};
+    }
+
+    void intercept_resident_tape_station(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function,
+        const void* parameters, Unreal::FFrame* frame)
+    {
+        static const Unreal::FName interact{STR("SendInteractionToActor"), Unreal::FNAME_Add};
+        if (resident.binding.host || !resident.binding.generation || !function || function->GetFName() != interact ||
+            !parameters || !live(actor) || iteration.OriginalFunctionCallPrevented() ||
+            function->GetOuterPrivate() != actor->GetClassPrivate() || function->GetNumParms() != 2 ||
+            function->GetParmsSize() != 2 * sizeof(void*) || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+        namespace inputs = silverfish::native_interaction_input;
+        auto* pawn = resident.binding.pawn.Get();
+        if (!inputs::resident_loose_pickup_active(pawn) || !resident_stock_interact_caller(pawn, frame)) return;
+        auto* player = input<Unreal::FObjectProperty>(function, STR("Player"), 0);
+        auto* part = input<Unreal::FObjectProperty>(function, STR("HitComponent"), sizeof(void*));
+        if (!player || player->GetPropertyClass().Get() != pawn->GetClassPrivate() || !part ||
+            part->GetPropertyClass().Get() != find<Unreal::UClass>(STR("/Script/Engine.SceneComponent")) ||
+            player->GetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(parameters)) != pawn) return;
+        auto* focus = part->GetObjectPropertyValue(part->ContainerPtrToValuePtr<void>(parameters));
+        auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
+        if (!focus || focus->GetOuterPrivate() != actor || object_field(pawn, STR("InteractionTarget_Component")) != focus ||
+            silverfish::mosby_station_input::resident_profile(world, pawn, focus, function).empty() ||
+            !inputs::resident_interaction_in_reach(pawn, actor, focus)) return;
+        const auto now = Clock::now();
+        prune_resident_presses(now);
+        if (resident.count == pending_limit || resident_sequence == max_sequence) return;
+        iteration.PreventOriginalFunctionCall();
+        if (!iteration.OriginalFunctionCallPrevented()) return;
+        resident.receipts[(resident.first + resident.count) % pending_limit] = {
+            ++resident_sequence, now + receipt_lifetime, focus};
+        ++resident.count;
+        resident.event_press = {};
     }
 
     void intercept_resident_broker_station(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function,
@@ -3890,6 +4010,69 @@ namespace silverfish::native_interaction_input
         return true;
     }
 
+    std::optional<ResidentSewerPress> peek_resident_sewer(Unreal::UObject* pawn)
+    {
+        if (!resident_sewer_ready(pawn)) return {};
+        auto& state = resident.sewer;
+        if (!stock_sewer_overlap(pawn))
+        {
+            state = {};
+            return {};
+        }
+        if (!state.inside && resident_sequence != max_sequence && !top_menu_for(resident.binding.controller.Get()))
+        {
+            state.inside = true;
+            state.pending = {++resident_sequence, SewerInput::enter};
+            state.expires = Clock::now() + receipt_lifetime;
+        }
+        if (!state.pending.sequence) return {};
+        if (Clock::now() >= state.expires)
+        {
+            state.pending = {};
+            return {};
+        }
+        return state.pending;
+    }
+
+    bool consume_resident_sewer(std::uint64_t serial)
+    {
+        auto& state = resident.sewer;
+        if (!serial || state.pending.sequence != serial || Clock::now() >= state.expires) return false;
+        state.last = serial;
+        state.pending = {};
+        state.awaiting = true;
+        return true;
+    }
+
+    bool bind_resident_sewer_menu(Unreal::UObject* pawn, std::uint64_t trigger, Unreal::UObject* menu,
+        bool dialogue, std::span<Unreal::UObject* const> choices)
+    {
+        auto& state = resident.sewer;
+        if (!resident_sewer_ready(pawn) || !state.inside || !stock_sewer_overlap(pawn) || !trigger ||
+            trigger != state.last || !live(menu) || top_menu_for(resident.binding.controller.Get()) != menu ||
+            menu->GetWorld() != resident.binding.world.Get() ||
+            menu->GetClassPrivate() != find<Unreal::UClass>(dialogue ? castaway_screen_class : sewer_screen_class) ||
+            (!dialogue && object_field(menu, STR("Shop"))) || choices.size() != (dialogue ? 2 : sewer_offer_count)) return false;
+        auto* type = find<Unreal::UClass>(dialogue ? castaway_response_class : sewer_card_class);
+        if (!type) return false;
+        std::array<Unreal::FWeakObjectPtr, sewer_offer_count> vetted{};
+        for (std::size_t index = 0; index < choices.size(); ++index)
+        {
+            auto* choice = choices[index];
+            if (!choice && !dialogue) continue;
+            if (!live(choice) || choice->GetClassPrivate() != type ||
+                object_field(choice, dialogue ? STR("ParentWidget_Ref") : STR("ParentWidget")) != menu) return false;
+            for (std::size_t prior = 0; prior < index; ++prior)
+                if (vetted[prior].Get() == choice) return false;
+            vetted[index] = choice;
+        }
+        state.menu = menu;
+        state.dialogue = dialogue;
+        state.choices = vetted;
+        state.awaiting = false;
+        return true;
+    }
+
     void clear_resident_interaction()
     {
         release_resident_prop_movement();
@@ -3927,12 +4110,16 @@ namespace silverfish::native_interaction_input
             actor && component && interaction_in_reach(pawn, actor, component);
     }
 
+    bool is_resident_pawn(Unreal::UObject* pawn, bool host)
+    {
+        return pawn && available() && resident.binding.host == host && Clock::now() < resident.binding.expires &&
+            resident.binding.pawn.Get() == pawn && live_scope(resident.binding) && resident_visit_matches();
+    }
+
     bool guest_interaction_in_reach(Unreal::UObject* pawn, Unreal::UObject* actor, Unreal::UObject* component)
     {
         if (!pawn || !actor || !component || !standing(pawn)) return false;
-        const bool current_resident = !resident.binding.host && Clock::now() < resident.binding.expires &&
-            resident.binding.pawn.Get() == pawn && live_scope(resident.binding) && resident_visit_matches();
-        return (current_resident || current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) == pawn) &&
+        return (is_resident_pawn(pawn, false) || current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) == pawn) &&
             interaction_in_reach(pawn, actor, component);
     }
 

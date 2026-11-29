@@ -742,6 +742,69 @@ namespace
 #endif
     }
 
+    std::string stock_party_release_crossroads_fall(U::UWorld* world, U::AActor* local, U::AActor* victim)
+    {
+        constexpr auto volume_path = STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.KillVolume_BP_C_0");
+        auto* volume = U::Cast<U::AActor>(party_calls::find(volume_path));
+        auto* box = object_field(volume, STR("Box"));
+        if (!exact(volume, STR("/Game/Classes/Actors/KillVolume_BP.KillVolume_BP_C")) || !stock_actor(volume, world, 3) ||
+            volume->GetLevel() != object_field(world, STR("PersistentLevel")) ||
+            !exact(box, STR("/Script/Engine.BoxComponent")) || box->GetOuterPrivate() != volume)
+            return "stock_party_fall_volume_unavailable";
+        const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        const auto extent = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+        if (!point || !extent || std::abs((*point)[2] + 22574.027039) > 1. ||
+            (*extent)[2] <= 0. || (*extent)[2] > 1000. || std::min((*extent)[0], (*extent)[1]) < 1000.)
+            return "stock_party_fall_volume_unavailable";
+        auto* movement = object_field(victim, STR("CharacterMovement"));
+        auto* helper_movement = object_field(local, STR("CharacterMovement"));
+        auto* capsule = object_field(victim, STR("CapsuleComponent"));
+        const auto grounded = [](U::UObject* component, U::AActor* pawn) {
+            if (!exact(component, STR("/Script/Engine.CharacterMovementComponent")) || component->GetOuterPrivate() != pawn)
+                return false;
+            auto* mode = field<U::FByteProperty>(component, STR("MovementMode"));
+            const auto value = mode ? mode->GetPropertyValueInContainer(component) : 0;
+            return value == 1 || value == 2;
+        };
+        const auto start = victim->K2_GetActorLocation();
+        const auto helper = local->K2_GetActorLocation();
+        const auto top = (*point)[2] + (*extent)[2];
+        if (!grounded(movement, victim) || !grounded(helper_movement, local) ||
+            !(start.Z() > top + 400.) || !(helper.Z() > top + 400.) ||
+            party_fixture::downed(world, victim) || party_fixture::downed(world, local) ||
+            live(object_field(victim, STR("HeldObject"))))
+            return "stock_party_fall_waiting_standing_floor";
+        if (!exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != victim)
+            return "stock_party_fall_capsule_unavailable";
+        party_calls::Call half{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, sizeof(float)};
+        auto* height = half.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+        party_calls::Call stop{movement, STR("/Script/Engine.MovementComponent:StopMovementImmediately"), 0, 0};
+        party_calls::Call falling{movement, STR("/Script/Engine.CharacterMovementComponent:SetMovementMode"), 2, 2};
+        party_calls::Call notify{victim, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
+        if (!height || !stop.target || !notify.target || !falling.param<U::FByteProperty>(STR("NewMovementMode"), 0, 1) ||
+            !falling.param<U::FByteProperty>(STR("NewCustomMode"), 1, 1)) return "stock_party_fall_movement_unavailable";
+        half.invoke(capsule);
+        const auto clearance = height->GetPropertyValueInContainer(half.data.data());
+        if (!(clearance > 0.f && clearance <= 200.f)) return "stock_party_fall_capsule_unavailable";
+        const auto facing = victim->K2_GetActorRotation();
+        const U::FVector release{(*point)[0], (*point)[1], top + clearance + 120.};
+        if (!victim->K2_TeleportTo(release, facing)) return "stock_party_fall_release_refused";
+        const auto moved = victim->K2_GetActorLocation();
+        if (!(std::hypot(moved.X()-release.X(), moved.Y()-release.Y()) <= 10. &&
+            std::abs(moved.Z()-release.Z()) <= 10.))
+            return victim->K2_TeleportTo(start, facing) ? "stock_party_fall_release_unverified" : "stock_party_fall_restore_unverified";
+        stop.invoke(movement);
+        falling.copy_at(0, std::uint8_t{3}); // Stock MOVE_Falling enters the authored Box on an engine tick.
+        falling.invoke(movement);
+        auto* mode = field<U::FByteProperty>(movement, STR("MovementMode"));
+        if (!mode || mode->GetPropertyValueInContainer(movement) != 3)
+            return victim->K2_TeleportTo(start, facing) ? "stock_party_fall_movement_unverified" : "stock_party_fall_restore_unverified";
+        notify.invoke(victim);
+        return std::format("stock-party-fall-released\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}",
+            RC::to_utf8_string(victim->GetFullName()), RC::to_utf8_string(volume->GetFullName()),
+            moved.X(), moved.Y(), moved.Z());
+    }
+
     std::string stock_party_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -750,9 +813,13 @@ namespace
         auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
         const bool host = role == Role::host;
         const auto area = session::world_package(world);
+        const bool fall = request.action >= 175 && request.action <= 177;
+        if (fall && area != stock_party_crossroads) return "stock_party_fall_wrong_map";
+        const bool posture = request.action == 102 || (fall && request.action == 176);
+        const bool revive = request.action == 103 || (fall && request.action == 177);
         const bool travel = area == stock_party_crossroads && stock_party_wipe_travel_fixture_enabled() &&
             (request.action == 101 || request.action == 102 || (request.action >= 104 && request.action <= 108));
-        if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel) ||
+        if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel && !fall) ||
             !exact(local, stock_party_pawn) || !stock_actor(local, world, host ? 3 : 2) ||
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";
@@ -768,7 +835,7 @@ namespace
             if (host) return "stock_party_primary_guest_only";
             return stock_party_primary_proof(world, local, canonical, request.pawn);
         }
-        if (request.action >= 104)
+        if (request.action >= 104 && !fall)
         {
             if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
             if (request.action == 130) return stock_party_bone(world, local, request.pawn);
@@ -789,7 +856,7 @@ namespace
             if (peer == owners.end() || !exact(peer->pawn, stock_party_pawn) || !stock_actor(peer->pawn, world, 3) ||
                 peer->save == canonical || !exact(peer->save, stock_party_save) ||
                 object_field(peer->pawn, STR("Save")) != peer->save) return "stock_party_fixture_guest_save_unavailable";
-            if (request.action == 103 && std::ranges::any_of(owners, [&](const auto& other) {
+            if (revive && std::ranges::any_of(owners, [&](const auto& other) {
                 return other.pawn != peer->pawn && stock_party_distance(local, other.pawn) <= 250.;
             })) return "stock_party_fixture_revive_target_ambiguous";
             pawn = peer->pawn;
@@ -812,7 +879,7 @@ namespace
                 !bool_field(local, STR("Dead"), false)) return "stock_party_wipe_host_fatal_unverified";
             return "stock-party-wipe-host-fatal\t" + name;
         }
-        if (request.action == 102)
+        if (posture)
         {
             auto* crouch = field<U::FBoolProperty>(pawn, STR("bIsCrouched"));
             auto* weapon = field<U::FBoolProperty>(pawn, STR("IsWeaponBlocked"));
@@ -827,6 +894,8 @@ namespace
         if (!host || pawn == local || dead->GetPropertyValueInContainer(pawn) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || live(object_field(local, STR("HeldObject"))))
             return "stock_party_fixture_host_action_unavailable";
+        if (fall && request.action == 175)
+            return before > 0. ? stock_party_release_crossroads_fall(world, local, pawn) : "stock_party_fall_waiting_standing_floor";
         if (request.action == 101)
         {
             const auto host_hp = health->GetPropertyValueInContainer(canonical);
@@ -843,7 +912,7 @@ namespace
                 health->GetPropertyValueInContainer(save), dead->GetPropertyValueInContainer(pawn) ? 1 : 0);
         }
 
-        if (request.action != 103 || !party_fixture::downed(world, pawn) || !(stock_party_distance(local, pawn) <= 225.))
+        if (!revive || !party_fixture::downed(world, pawn) || !(stock_party_distance(local, pawn) <= 225.))
             return "stock_party_fixture_revive_target_unavailable";
         auto* camera = object_field(local, STR("Camera"));
         const auto eye = zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));

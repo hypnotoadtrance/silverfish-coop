@@ -42,7 +42,7 @@
     std::optional<appearance::Descriptor> resident_avatar_row(std::string_view raw,
         std::string_view session, std::string_view visit, std::string_view map)
     {
-        const auto columns = raw.size() <= avatar_row_limit ? split_fixed_fields<17>(raw, '|') : std::nullopt;
+        const auto columns = raw.size() <= avatar_row_limit ? split_fixed_fields<19>(raw, '|') : std::nullopt;
         if (!columns) return {};
         const auto& fields = *columns;
         const auto player = title_number<std::int32_t>(fields[0]);
@@ -50,8 +50,20 @@
         const auto eye = title_number<int>(fields[2]);
         const auto tail = title_number<int>(fields[3]);
         const auto held = title_number<int>(fields[4]);
+        const auto lighter = title_number<int>(fields[17]);
+        const auto beam = split_fixed_fields<3>(fields[18], ',');
+        if (!beam) return {};
+        const auto held_light = title_number<unsigned>((*beam)[0]);
+        const auto offhand_light = title_number<unsigned>((*beam)[1]);
+        const auto visor_light = title_number<unsigned>((*beam)[2]);
+        using silverfish::resident_flashlight::last_token;
+        using silverfish::resident_flashlight::regular_off;
+        using silverfish::resident_flashlight::regular_on;
         if (!player || *player < 0 || !revision || !*revision || !eye || *eye < -1 || *eye > 20 ||
-            !tail || *tail < 0 || *tail > 2 || !held || *held < 0 || *held > 4) return {};
+            !tail || *tail < 0 || *tail > 2 || !held || *held < 0 || *held > 4 ||
+            !lighter || *lighter < 0 || *lighter > 3 || !held_light || *held_light > last_token ||
+            !offhand_light || (*offhand_light && *offhand_light != regular_off && *offhand_light != regular_on) ||
+            !visor_light || *visor_light > last_token || ((*held_light || *offhand_light) && !*held)) return {};
         appearance::Descriptor result;
         result.session = session;
         result.visit = visit;
@@ -90,7 +102,13 @@
             if (part != "-") *gear[index] = part;
         }
         const int expected_tail = fields[11] != "-" ? 1 : fields[12] != "-" ? 2 : 0;
-        if (*tail != expected_tail || (*held == 0) != result.look.held_class.empty()) return {};
+        if (*tail != expected_tail || (*held == 0) != result.look.held_class.empty() ||
+            (*visor_light && result.look.helmet.empty()) ||
+            (*lighter && (result.look.held_kind != appearance::Held::utility ||
+                          result.look.held_class != silverfish::resident_lighter::item))) return {};
+        result.look.lighter = static_cast<silverfish::resident_lighter::Mode>(*lighter);
+        result.look.flashlight = {static_cast<std::uint8_t>(*held_light), static_cast<std::uint8_t>(*offhand_light),
+            static_cast<std::uint8_t>(*visor_light)};
         return result;
     }
 
@@ -160,6 +178,8 @@
                 row.status.append("|").append(part.empty() ? "-" : part);
             for (const auto& part : {std::string_view{look.armor}, std::string_view{look.helmet}, std::string_view{look.held_class}})
                 row.status.append("|").append(part.empty() ? "-" : part);
+            std::format_to(std::back_inserter(row.status), "|{}|{},{},{}", static_cast<int>(look.lighter),
+                look.flashlight.held, look.flashlight.offhand, look.flashlight.visor);
             row.status.push_back('\n');
             row.revision = descriptor->revision;
         }

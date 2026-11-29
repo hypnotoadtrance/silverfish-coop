@@ -1,8 +1,11 @@
 """Verify a resident guest's stock first-open and the shared typed loot outcome."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from hashlib import sha256
+import os
 import re
+import time
 
 from tools.silverfish import native_crate_outcome, native_loot, native_world_loot, party, runtime
 from tools.silverfish.travel import OBSERVATORY
@@ -16,6 +19,7 @@ CLAIM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_CLAIM_PROOF"
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
 COMPLETE = "b-stock-crate-proof.json"
 CLAIM_COMPLETE = "b-stock-crate-claim-proof.json"
+FRAME_SAMPLE_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
 
 
 async def wait_message(shared, name, identity, *, timeout=12):
@@ -42,6 +46,37 @@ async def run_optional(shared, identity, side, run, *, name="crate", area=OBSERV
     await run_stock_optional(shared, identity, side, run, name=name, area=area)
 
 
+@asynccontextmanager
+async def sample_guest_ticks(fixture):
+    sample = {}
+    if os.environ.get(FRAME_SAMPLE_FLAG) != "1":
+        yield sample
+        return
+
+    start = await fixture.action(178)
+    assert start == b"stock-crate-frame-sample-started", start
+    try:
+        yield sample
+    finally:
+        # Include the next frame after the result was applied.
+        try:
+            await asyncio.sleep(.14)
+            result = (await fixture.action(179)).decode("ascii").split("\t")
+            assert result[0] == "stock-crate-frame-sample" and len(result) == 8, result
+            intervals, p50, p99, longest, max_pre, max_engine, viewport_frames = map(int, result[1:])
+            assert intervals > 0 and 0 < p50 <= p99 <= longest and min(max_pre, max_engine, viewport_frames) >= 0, result
+            sample["engine_tick"] = {"intervals": intervals, "p50_us": p50, "p99_us": p99, "max_us": longest,
+                "max_pre_us": max_pre, "max_engine_us": max_engine, "viewport_frames": viewport_frames}
+        except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
+            sample["engine_tick_error"] = repr(error)
+
+
+def elapsed_ms(request_unix, result_unix):
+    # Both timestamps come from the same guest process and include its fixture dispatch.
+    assert result_unix >= request_unix, (request_unix, result_unix)
+    return round((result_unix - request_unix) * 1000, 3)
+
+
 def local_roll(control, operation=None):
     rows = [row for row in worker_events(control) if row.get("event") == "native_loot_locally_rolled"
             and row.get("crate") == CRATE and (operation is None or operation == row.get("operation_id"))]
@@ -65,18 +100,22 @@ async def guest(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-crate-ready.json", identity)
     for side in (1, 2):
         await wait_message(shared, f"b-stock-crate-stage-{side}.json", identity)
-        for _ in range(15):
-            pressed = await fixture.action(12)
-            if pressed not in RETRY:
-                break
-            await asyncio.sleep(.1)
-        assert pressed == PRESSED or pressed in RETRY, pressed
+        async with sample_guest_ticks(fixture) as sample:
+            for _ in range(15):
+                requested = time.time()
+                pressed = await fixture.action(12)
+                if pressed not in RETRY:
+                    break
+                await asyncio.sleep(.1)
+            assert pressed == PRESSED or pressed in RETRY, pressed
+            if pressed == PRESSED:
+                rolled = await wait_for(lambda: local_roll(client.control), "the exact stock local crate roll")
+                sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
         runtime.write_json(shared / f"a-stock-crate-press-{side}.json",
                            {**identity, "result": pressed.decode("ascii")})
         if pressed == PRESSED:
             break
     assert pressed == PRESSED, pressed
-    rolled = await wait_for(lambda: local_roll(client.control), "the exact stock local crate roll")
     host = await wait_message(shared, "b-stock-crate-adopted.json", identity, timeout=14)
     roll = await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(CRATE),
                           "the authenticated local crate outcome")
@@ -86,7 +125,8 @@ async def guest(shared, fixture, client, identity):
     assert rolled["outcome_source"] in {"memory_input", "bridge_command"}, rolled
     assert (await fixture.action(9)).startswith(b"crate\t1\t")
     assert fingerprint(client.bridge.process.profile) == initial
-    runtime.write_json(shared / "a-stock-crate-adopted.json", {**identity, "roll": roll, "local_event": rolled})
+    runtime.write_json(shared / "a-stock-crate-adopted.json", {**identity, "roll": roll,
+                       "local_event": rolled, "timing": sample})
 
 
 async def host(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -124,6 +164,7 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
     runtime.write_json(shared / COMPLETE, {**identity, "pid": engine.pid, "verified": True, "roll": roll,
                                          "accepted": adopted, "local_event": peer["local_event"],
+                                         "timing": peer["timing"],
                                          "request_hash": request_hash, "checkpoint_unchanged": True})
 
 
@@ -149,12 +190,6 @@ async def guest_claim(shared, fixture, client, identity):
     assert current_scope() and party.REQUEST_ID.fullmatch(projection_epoch or ""), (scope, projection_epoch)
     assert (replica["map"], replica["epoch"], replica["pawn"], replica["class_path"], replica["id"]) == (
         OBSERVATORY, projection_epoch, identity["pawn"], item["class_path"], projected), replica
-    pressed = await fixture.action(13, replica["actor"])
-    assert pressed == PRESSED, pressed
-    applied = await wait_message(shared, "b-stock-crate-claim-accepted.json", identity, timeout=12)
-    claim = applied["claim"]
-    assert claim["guid"] == item["guid"] and claim["claimed_by"] == identity["character"]
-
     def retired():
         assert current_scope() and client.world_loot.epoch == projection_epoch, (scope, projection_epoch)
         current = client.gameplay.get(native_loot.STATE_KEY, {}).get(CRATE, {})
@@ -164,15 +199,26 @@ async def guest_claim(shared, fixture, client, identity):
             return True
         return None
 
-    await wait_for(retired, "the claimed stock item retired on the guest", timeout=12)
-    evidence = {"projected_actor": replica["actor"], "projection_epoch": projection_epoch, "retired": True}
-    if guid := applied.get("inventory_guid"):
-        def pickup_event():
-            return next((row for row in worker_events(client.control)
-                         if row.get("event") == "native_pickup_inventory_applied"
-                         and row.get("operation_id") == claim["operation_id"] and row.get("guid") == guid), None)
+    async with sample_guest_ticks(fixture) as sample:
+        requested = time.time()
+        pressed = await fixture.action(13, replica["actor"])
+        assert pressed == PRESSED, pressed
+        applied = await wait_message(shared, "b-stock-crate-claim-accepted.json", identity, timeout=12)
+        claim = applied["claim"]
+        assert claim["guid"] == item["guid"] and claim["claimed_by"] == identity["character"]
+        await wait_for(retired, "the claimed stock item retired on the guest", timeout=12)
+        sample["input_to_pickup_retired_ms"] = elapsed_ms(requested, time.time())
+        guid = applied.get("inventory_guid")
+        if guid:
+            def pickup_event():
+                return next((row for row in worker_events(client.control)
+                             if row.get("event") == "native_pickup_inventory_applied"
+                             and row.get("operation_id") == claim["operation_id"] and row.get("guid") == guid), None)
 
-        event = await wait_for(pickup_event, "the exact typed guest stock pickup result", timeout=8)
+            event = await wait_for(pickup_event, "the exact typed guest stock pickup result", timeout=8)
+            sample["input_to_inventory_applied_ms"] = elapsed_ms(requested, event["time_unix"])
+    evidence = {"projected_actor": replica["actor"], "projection_epoch": projection_epoch, "retired": True, "timing": sample}
+    if guid:
         assert event["outcome"] in {"added", "present", "merged"}
         tag, _, text = (await fixture.action(14, guid)).partition(b"\t")
         assert tag == b"inventory" and text.startswith(b"(") and text.endswith(b")"), (tag, text)

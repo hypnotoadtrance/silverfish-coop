@@ -70,6 +70,17 @@ class NativeSprattTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
                     host.checkpoint_native.assert_not_awaited()
 
+    async def test_resident_unverified_receipt_warns_once_and_leaves_stock_journal_authoritative(self):
+        with tempfile.TemporaryDirectory() as temp:
+            host = self.host(self.proof(Path(temp), callback="0"))
+        host.zone_epoch = "1" * 32
+        await spratt.observe(host, object(), resident=True)
+        await spratt.observe(host, object(), resident=True)
+        host.control.event.assert_called_once()
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+        self.assertNotIn(spratt.QUEST, host.party.get("native_quests", {}))
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_unrelated_actor_and_wrong_map_do_not_produce_objective(self):
         with tempfile.TemporaryDirectory() as temp:
             for game in (self.proof(Path(temp), target=TARGET.replace("NPC_Spratt", "NPC_Lenny")),
