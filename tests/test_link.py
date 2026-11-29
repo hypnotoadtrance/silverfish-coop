@@ -239,6 +239,54 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client_after["game_packets_queued"], 0)
         self.assertEqual(host_after["game_packets_queued"], 0)
 
+    async def test_heartbeat_timing_matches_admitted_echoes_and_detaches(self):
+        with self.assertRaisesRegex(LinkError, "requires one admitted gameplay seat"):
+            with link.measure_heartbeat_timing(self.client):
+                pass
+
+        self.assertTrue((await self.connect_guest())["accepted"])
+        client = self.client._protocol
+        host = self.host._protocols[self.request["guest_id"]]
+        transports = client._transport, host._transport
+
+        with (link.measure_heartbeat_timing(self.client) as guest_frame,
+              link.measure_heartbeat_timing(self.host) as host_frame):
+            with self.assertRaisesRegex(LinkError, "already being measured"):
+                with link.measure_heartbeat_timing(self.host):
+                    pass
+            async with asyncio.timeout(2):
+                while not any(row["queued_ns"] and row["received_ns"] for row in guest_frame()):
+                    await asyncio.sleep(.01)
+            guest = next(row for row in guest_frame() if row["queued_ns"] and row["received_ns"])
+            peer = next(row for row in host_frame() if row["sequence"] == guest["sequence"])
+            times = [
+                guest["queued_ns"], guest["udp_handoff_first_ns"], guest["udp_handoff_last_ns"],
+                peer["udp_received_ns"], peer["received_ns"], peer["queued_ns"],
+                peer["udp_handoff_first_ns"], peer["udp_handoff_last_ns"],
+                guest["udp_received_ns"], guest["received_ns"],
+            ]
+            self.assertEqual(times, sorted(times))
+            self.assertGreaterEqual(guest["udp_handoff_count"], 1)
+            self.assertGreaterEqual(peer["udp_handoff_count"], 1)
+
+        captured_guest, captured_host = guest_frame(), host_frame()
+        self.assertIsNone(client._heartbeat_timing)
+        self.assertIsNone(host._heartbeat_timing)
+        self.assertEqual((client._transport, host._transport), transports)
+        acks = self.client.statistics()["keepalive_probes_acked"]
+        async with asyncio.timeout(2):
+            while self.client.statistics()["keepalive_probes_acked"] <= acks:
+                await asyncio.sleep(.01)
+        self.assertEqual(guest_frame(), captured_guest)
+        self.assertEqual(host_frame(), captured_host)
+
+    def test_heartbeat_timing_retains_only_the_recent_rows(self):
+        trace = link._HeartbeatTimingTrace()
+        limit = link._HEARTBEAT_TIMING_HISTORY
+        for sequence in range(limit + 3):
+            trace.row(sequence).queued_ns = 1
+        self.assertEqual([row["sequence"] for row in trace.frame()], list(range(3, limit + 3)))
+
     async def test_heartbeat_continues_after_eight_missing_echoes(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         host = self.host._protocols[self.request["guest_id"]]
@@ -917,7 +965,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         guest = self.client._protocol
         host = self.host._protocols[self.request["guest_id"]]
         random = Random(7)
-        game_packets = (random.randbytes(link._FRAGMENT_SIZE), random.randbytes(123))
+        game_packet = random.randbytes(link._FRAGMENT_SIZE)
+        game_only_budget = 1064
         request = link._encode_action({"action": "snapshot", "zone_epoch": "9" * 32})
         reply = random.randbytes(2 * link._SNAPSHOT_RESERVATION_BYTES)
 
@@ -928,22 +977,20 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 pending = quic._datagrams_pending
                 now = protocol._loop.time()
 
-                def queue_game_packets():
-                    for packet in game_packets:
-                        protocol.forward_game_packet(packet)
-
                 def send_with_budget(byte_count):
                     with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + byte_count):
                         protocol.transmit()
 
-                # Give the real aioquic writer one MTU of flight allowance.
-                # These two DATAGRAM frames fill it without leaving room for STREAM.
+                # This allowance fits the encrypted game packet with two bytes to spare.
+                # Keep background ACKs and flow-limit advertisements out of the fixture.
                 with (patch.object(protocol._loop, "time", return_value=now) as clock,
                       patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+                      patch.object(quic, "_write_ack_frame"),
+                      patch.object(quic, "_write_connection_limits"),
                       patch.object(protocol._transport, "sendto"),
                       patch.object(protocol, "_transmit_soon") as reschedule):
-                    queue_game_packets()
-                    with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + 1200):
+                    protocol.forward_game_packet(game_packet)
+                    with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + game_only_budget):
                         protocol._send_action_stream(stream_id, payload, snapshot=True)
                     stream = quic._streams[stream_id]
                     remote_limit = stream.max_stream_data_remote
@@ -952,14 +999,14 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(protocol._stats.snapshot_priority_passes, 0)
 
                     clock.return_value += link.STATE_INTERVAL
-                    queue_game_packets()
+                    protocol.forward_game_packet(game_packet)
                     with patch.object(quic, "_remote_max_data", quic._remote_max_data_used):
-                        send_with_budget(1200)
+                        send_with_budget(game_only_budget)
                     self.assertEqual(stream.sender.highest_offset, 0)
                     self.assertFalse(pending)
                     self.assertEqual(protocol._stats.snapshot_priority_passes, 0)
 
-                    queue_game_packets()
+                    protocol.forward_game_packet(game_packet)
                     actual_transmit = link.QuicConnectionProtocol.transmit
 
                     def control_only_reservation(sender):
@@ -968,18 +1015,18 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
                     with patch.object(link.QuicConnectionProtocol, "transmit", autospec=True,
                                       side_effect=control_only_reservation) as transmit:
-                        send_with_budget(1200)
+                        send_with_budget(game_only_budget)
                     self.assertEqual(transmit.call_count, 2)
                     self.assertEqual(stream.sender.highest_offset, 0)
                     self.assertFalse(pending)
                     self.assertEqual(protocol._stats.snapshot_priority_passes, 0)
 
-                    queue_game_packets()
+                    protocol.forward_game_packet(game_packet)
                     reschedule.reset_mock()
                     send_with_budget(budget)
                     self.assertEqual(stream.sender.highest_offset, min(len(payload), link._SNAPSHOT_RESERVATION_BYTES))
                     self.assertEqual(stream.max_stream_data_remote, remote_limit)
-                    self.assertEqual(len(pending), 2)
+                    self.assertEqual(len(pending), 1)
                     self.assertEqual(protocol._stats.snapshot_priority_passes, 1)
                     reschedule.assert_called_once_with()
 

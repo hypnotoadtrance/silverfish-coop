@@ -462,11 +462,13 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
     assert armed == b"stock-crossroads-frame-sample-started", armed
     frame_error = None
     try:
-        first = transport.statistics()
-        started = time.monotonic_ns()
-        await asyncio.sleep(6)
-        last = transport.statistics()
-        finished = time.monotonic_ns()
+        with link.measure_heartbeat_timing(transport) as heartbeat_frame:
+            first = transport.statistics()
+            started = time.monotonic_ns()
+            await asyncio.sleep(6)
+            last = transport.statistics()
+            finished = time.monotonic_ns()
+            heartbeat_timing = heartbeat_frame()
     finally:
         try:
             interval_frame = await _crossroads_frame_action(fixture, 153)
@@ -498,6 +500,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         "quic_send_bps": round(8 * delta["quic_payload_bytes_sent"] / seconds),
         "quic_receive_bps": round(8 * delta["quic_payload_bytes_received"] / seconds),
         "window_start_ns": started, "window_end_ns": finished,
+        "heartbeat_timing": heartbeat_timing,
     }
     if guest:
         echoes = delta["keepalive_probes_acked"]
@@ -2616,7 +2619,8 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, character
             async with asyncio.timeout(12):
                 while True:
                     reply = await fixture.action(action, argument)
-                    if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting"):
+                    if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting",
+                                     b"stock_drop_waiting_inventory_view", b"stock_drop_waiting_inventory_input"):
                         assert reply == expected, (action, argument, reply)
                         return
                     await asyncio.sleep(.08)

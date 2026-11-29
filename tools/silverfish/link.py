@@ -41,7 +41,8 @@ from .udp_ownership import verify_loopback_socket
 
 __all__ = [
     "ClientLink", "HostLink", "LinkError", "ServerIdentity",
-    "checkpoint_action_timeout", "load_server_identity", "make_server_identity", "start_client", "start_host",
+    "checkpoint_action_timeout", "load_server_identity", "make_server_identity", "measure_heartbeat_timing",
+    "start_client", "start_host",
 ]
 
 _ALPN = "silverfish-coop-direct/1"
@@ -132,6 +133,7 @@ _IDLE_TIMEOUT = 12.0
 _CATALOG_KEEPALIVE_INTERVAL = 3.0
 _MAX_CATALOG_KEEPALIVE_PROBES = 8
 _GAME_HEARTBEAT_HISTORY = 64
+_HEARTBEAT_TIMING_HISTORY = 256
 _MAX_GAME_PACKET = 65507
 _FRAGMENT_SIZE = 1024
 _SNAPSHOT_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
@@ -734,6 +736,82 @@ class _MeasuredDatagramTransport:
         return getattr(self._transport, name)
 
 
+@dataclass(slots=True)
+class _HeartbeatTimingRow:
+    sequence: int
+    queued_ns: int | None = None
+    received_ns: int | None = None
+    udp_received_ns: int | None = None
+    udp_handoff_first_ns: int | None = None
+    udp_handoff_last_ns: int | None = None
+    udp_handoff_count: int = 0
+    udp_write_buffer_max_bytes: int | None = None
+
+
+@dataclass(slots=True)
+class _HeartbeatHandoff:
+    first_ns: int | None = None
+    last_ns: int | None = None
+    count: int = 0
+    buffer_max: int | None = None
+
+
+class _HeartbeatTimingTrace:
+    def __init__(self) -> None:
+        self.rows: dict[int, _HeartbeatTimingRow] = {}
+        self.udp_received_ns: int | None = None
+        self.handoff: _HeartbeatHandoff | None = None
+
+    def row(self, sequence: int) -> _HeartbeatTimingRow:
+        row = self.rows.get(sequence)
+        if row is None:
+            if len(self.rows) >= _HEARTBEAT_TIMING_HISTORY:
+                self.rows.pop(next(iter(self.rows)))
+            row = self.rows[sequence] = _HeartbeatTimingRow(sequence)
+        return row
+
+    def received(self, sequence: int, at_ns: int) -> None:
+        row = self.row(sequence)
+        row.received_ns = at_ns
+        row.udp_received_ns = self.udp_received_ns
+
+    def finish_handoff(self, sequence: int, departed: bool) -> None:
+        handoff, self.handoff = self.handoff, None
+        if departed and handoff is not None:
+            row = self.row(sequence)
+            row.udp_handoff_first_ns = handoff.first_ns
+            row.udp_handoff_last_ns = handoff.last_ns
+            row.udp_handoff_count = handoff.count
+            row.udp_write_buffer_max_bytes = handoff.buffer_max
+
+    def frame(self) -> list[dict[str, int | None]]:
+        return [asdict(self.rows[sequence]) for sequence in sorted(self.rows)]
+
+
+class _HeartbeatTimingTransport:
+    def __init__(self, transport: _MeasuredDatagramTransport, trace: _HeartbeatTimingTrace) -> None:
+        self._transport = transport
+        self._trace = trace
+
+    def sendto(self, data: bytes, address: Address | None = None) -> None:
+        handoff = self._trace.handoff
+        if handoff is None:
+            self._transport.sendto(data, address)
+            return
+        at_ns = perf_counter_ns()
+        self._transport.sendto(data, address)
+        if handoff.first_ns is None:
+            handoff.first_ns = at_ns
+        handoff.last_ns = at_ns
+        handoff.count += 1
+        if (buffer_size := getattr(self._transport, "get_write_buffer_size", None)) is not None:
+            with suppress(NotImplementedError):
+                handoff.buffer_max = max(handoff.buffer_max or 0, buffer_size())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._transport, name)
+
+
 class _LinkProtocol(QuicConnectionProtocol):
     def __init__(self, stats: _TransportStatistics, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -750,6 +828,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._interaction_streams: dict[int, tuple[int, float]] = {}
         self._snapshot_streams: dict[int, tuple[int, float]] = {}
         self._snapshot_reservation_at = 0.
+        self._heartbeat_timing: _HeartbeatTimingTrace | None = None
         trace = self._quic._quic_logger
         self._packet_mix_trace = trace if isinstance(trace, _PacketMixTrace) else None
 
@@ -757,11 +836,16 @@ class _LinkProtocol(QuicConnectionProtocol):
         super().connection_made(_MeasuredDatagramTransport(transport, self._stats))
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
+        timing = self._heartbeat_timing
+        if timing is not None:
+            timing.udp_received_ns = perf_counter_ns()
         self._stats.quic_datagrams_received += 1
         self._stats.quic_payload_bytes_received += len(data)
         try:
             super().datagram_received(data, addr)
         finally:
+            if timing is not None:
+                timing.udp_received_ns = None
             if self._packet_mix_trace is not None:
                 self._packet_mix_trace.finish_receive()
 
@@ -959,12 +1043,23 @@ class _LinkProtocol(QuicConnectionProtocol):
             oldest = min(snapshots, key=lambda stream_id: (self._snapshot_streams[stream_id][1], stream_id))
             if self._transmit_snapshot_reservation(oldest, pending, now):
                 return
+        timing = self._heartbeat_timing
+        pulse = None
+        if timing is not None:
+            for index, frame in enumerate(pending):
+                if frame.startswith(_HEARTBEAT_HEADER):
+                    sequence, = _HEARTBEAT_SEQUENCE.unpack_from(frame, len(_HEARTBEAT_HEADER))
+                    pulse = index, sequence
+                    timing.handoff = _HeartbeatHandoff()
+                    break
         try:
             super().transmit()
         finally:
             # aioquic consumes only the front of the pending datagram queue.
             pending = self._quic._datagrams_pending
             departed = len(self._game_enqueued) - len(pending)
+            if pulse is not None:
+                timing.finish_handoff(pulse[1], departed > pulse[0])
             if departed:
                 stats = self._stats
                 waited = 0.
@@ -1088,8 +1183,14 @@ class _HostProtocol(_LinkProtocol):
                 if (self.guest_id is not None and self.host._protocols.get(self.guest_id) is self
                         and len(payload) == _HEARTBEAT_SEQUENCE.size):
                     sequence, = _HEARTBEAT_SEQUENCE.unpack(payload)
-                    if sequence > self._latest_heartbeat and self._queue_presentation(_HEARTBEAT_HEADER, payload):
-                        self._latest_heartbeat = sequence
+                    if sequence > self._latest_heartbeat:
+                        timing = self._heartbeat_timing
+                        if timing is not None:
+                            timing.received(sequence, perf_counter_ns())
+                        if self._queue_presentation(_HEARTBEAT_HEADER, payload):
+                            self._latest_heartbeat = sequence
+                            if timing is not None:
+                                timing.row(sequence).queued_ns = perf_counter_ns()
                 return
             if event.data.startswith(_DROP_POSE_HEADER):
                 self.host._receive_drop_pose(self, event.data[_FRAGMENT_HEADER.size:])
@@ -1869,7 +1970,10 @@ class _ClientProtocol(_LinkProtocol):
         sent_ns = self._keepalive_probes.pop(sequence, None)
         if sent_ns is None:
             return
-        elapsed_us = (perf_counter_ns() - sent_ns) // 1000
+        received_ns = perf_counter_ns()
+        elapsed_us = (received_ns - sent_ns) // 1000
+        if self._heartbeat_timing is not None and self.game_access:
+            self._heartbeat_timing.received(sequence, received_ns)
         self._stats.keepalive_probes_acked += 1
         self._stats.keepalive_rtt_total_us += elapsed_us
         self._stats.keepalive_rtt_over_100ms += elapsed_us > 100_000
@@ -1897,7 +2001,9 @@ class _ClientProtocol(_LinkProtocol):
                     self._stats.keepalive_ticks_congested += 1
                     continue
                 self._quic.send_ping(uid)
-            self._keepalive_probes[uid] = perf_counter_ns()
+            sent_ns = self._keepalive_probes[uid] = perf_counter_ns()
+            if self._heartbeat_timing is not None and self.game_access:
+                self._heartbeat_timing.row(uid).queued_ns = sent_ns
             self._stats.keepalive_probes_queued += 1
             self.transmit()
 
@@ -2252,6 +2358,30 @@ class ClientLink:
             finally:
                 if self._transport is not None:
                     self._transport.close()
+
+
+@contextmanager
+def measure_heartbeat_timing(transport: ClientLink | HostLink) -> Iterator[Callable[[], list[dict[str, int | None]]]]:
+    """Trace one admitted gameplay seat without changing the heartbeat wire format."""
+    if isinstance(transport, ClientLink):
+        protocol = transport._protocol
+    else:
+        active = [peer for guest_id, peer in transport._protocols.items()
+                  if transport.connected(guest_id) and peer.game_access]
+        protocol = active[0] if len(active) == 1 else None
+    if protocol is None or not protocol.authorized or not protocol.game_access or protocol.terminated:
+        raise LinkError("heartbeat tracing requires one admitted gameplay seat")
+    if protocol._heartbeat_timing is not None:
+        raise LinkError("heartbeat timing is already being measured")
+    trace = _HeartbeatTimingTrace()
+    original = protocol._transport
+    protocol._heartbeat_timing = trace
+    protocol._transport = _HeartbeatTimingTransport(original, trace)
+    try:
+        yield trace.frame
+    finally:
+        protocol._transport = original
+        protocol._heartbeat_timing = None
 
 
 async def start_client(

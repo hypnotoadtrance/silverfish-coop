@@ -2,6 +2,7 @@
 #include "datasilo_lift.hpp"
 #include "interaction_input.hpp"
 #include "subway_valve.hpp"
+#include "weather_reflection.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
 
@@ -18,7 +19,6 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
-#include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
@@ -26,6 +26,7 @@ namespace
 {
     namespace U = RC::Unreal;
     namespace Power = silverfish::native_stock_power;
+    using silverfish::weather_reflection::find;
     namespace terminal = silverfish::native_datasilo_lift;
     namespace valve = silverfish::native_subway_valve;
     using Lamp = Power::LampCondition;
@@ -52,11 +53,6 @@ namespace
     constexpr auto primitive = STR("/Script/Engine.PrimitiveComponent");
     constexpr auto scene = STR("/Script/Engine.SceneComponent");
     constexpr auto max_actors = 512u;
-
-    template<class T> T* find(const U::TCHAR* path)
-    {
-        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
 
     template<class T> T* field(U::UObject* object, const U::TCHAR* name)
     {

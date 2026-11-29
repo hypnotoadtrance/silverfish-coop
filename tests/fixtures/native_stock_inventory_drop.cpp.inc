@@ -427,8 +427,10 @@ namespace
         const int units = spec->name == "stardust" ? 2 : 1;
         if (request.action == 134)
         {
-            if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0 ||
-                !seed_scripted_item(pawn, save, type, items, *guid, units))
+            // A same-map warp can retain the stock inventory from the previous item.
+            if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
+                return stock_drop_menu_state(seat, "close");
+            if (!seed_scripted_item(pawn, save, type, items, *guid, units))
                 return "stock_scripted_fixture_seed_unverified";
             return "stock-scripted-travel-seeded";
         }
