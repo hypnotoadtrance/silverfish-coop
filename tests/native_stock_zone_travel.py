@@ -60,6 +60,7 @@ STOCK_STASH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STASH_PROOF"
 STOCK_JAMMER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF"
 STOCK_GUEST_CLOCK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"
 CROSSROADS_TRANSPORT_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
+CROSSROADS_STATUS_MEMORY_TRIAL = False
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
@@ -447,6 +448,11 @@ async def _crossroads_frame_action(fixture, action):
 
 
 async def sample_crossroads_transport(shared, fixture, worker, identity, side):
+    from collections import deque
+    from contextlib import ExitStack
+
+    from tools.silverfish import control as control_module
+
     guest = side == "a"
     transport = worker.transport if guest else worker.relay
     assert isinstance(transport, link.ClientLink if guest else link.HostLink)
@@ -460,36 +466,7 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         return (admitted and (frame.get("state"), frame.get("map")) == ("connected" if guest else "hosting", CROSSROADS)
                 and (session, worker.zone_epoch) == (identity["session"], identity["visit"]))
 
-    # Let the post-travel traffic settle before taking two in-memory snapshots.
-    await asyncio.sleep(1)
-    assert current_visit(), "The exact Crossroads visit is unavailable"
-    armed = await _crossroads_frame_action(fixture, 152)
-    assert armed == b"stock-crossroads-frame-sample-started", armed
-    frame_error = None
-    try:
-        # A late Pause offer on one seat must not make the two transport
-        # windows measure different portions of the visit.
-        scope = {key: identity[key] for key in ("pid", "session", "visit", "map")}
-        peer = "b" if guest else "a"
-        runtime.write_json(shared / f"{side}-stock-crossroads-frame-armed.json", scope)
-        await message(shared / f"{peer}-stock-crossroads-frame-armed.json",
-                      lambda row: row == scope, timeout=4.5)
-        assert current_visit(), "The Crossroads visit changed before the shared sample"
-        with link.measure_heartbeat_timing(transport) as heartbeat_frame:
-            first = transport.statistics()
-            started = time.monotonic_ns()
-            await asyncio.sleep(6)
-            last = transport.statistics()
-            finished = time.monotonic_ns()
-            heartbeat_timing = heartbeat_frame()
-    finally:
-        try:
-            interval_frame = await _crossroads_frame_action(fixture, 153)
-        except (AssertionError, RuntimeError, TimeoutError, OSError) as error:
-            frame_error = error
-    assert current_visit(), "The Crossroads visit changed during the transport sample"
-    assert first["schema_version"] == last["schema_version"] == 1, (first, last)
-
+    scope = {key: identity[key] for key in ("pid", "session", "visit", "map")}
     counters = (
         "quic_payload_bytes_sent", "quic_payload_bytes_received", "quic_datagrams_sent", "quic_datagrams_received",
         "quic_timer_callbacks", "quic_timer_late_over_20ms", "quic_timer_late_over_100ms",
@@ -502,25 +479,140 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         "keepalive_rtt_total_us", "keepalive_rtt_over_100ms",
         "relay_queue_evicted_frames", "relay_queue_expired_frames",
     )
-    delta = {key: last[key] - first[key] for key in counters}
-    assert all(value >= 0 for value in delta.values()), delta
-    assert min(delta["quic_datagrams_sent"], delta["quic_datagrams_received"]) > 0, delta
-    seconds = (finished - started) / 1e9
-    result = {
-        **identity, "verified": False, "transport_verified": True,
-        "load": "settled idle", "connection": "private QUIC pair",
-        "sample_seconds": round(seconds, 3), "counters": delta, "network_target_hz": round(1 / link.STATE_INTERVAL, 2),
-        "quic_send_bps": round(8 * delta["quic_payload_bytes_sent"] / seconds),
-        "quic_receive_bps": round(8 * delta["quic_payload_bytes_received"] / seconds),
-        "window_start_ns": started, "window_end_ns": finished,
-        "heartbeat_timing": heartbeat_timing,
-    }
-    if guest:
-        echoes = delta["keepalive_probes_acked"]
-        result["keepalive_queued_hz"] = round(delta["keepalive_probes_queued"] / seconds, 2)
-        result["keepalive_acknowledged_hz"] = round(echoes / seconds, 2)
-        result["mean_keepalive_rtt_us"] = round(delta["keepalive_rtt_total_us"] / echoes) if echoes else None
-        result["last_keepalive_rtt_us"] = last["keepalive_rtt_us"] if echoes else None
+
+    async def collect(*, memory_trial=False):
+        loop = asyncio.get_running_loop()
+        interval = link.STATE_INTERVAL
+        callback_lateness_us = []
+        slow_spans = deque(maxlen=48)
+        publications = {"written": 0, "bypassed": 0}
+        status_path = worker.control.run / "status.json"
+        control_write = control_module.write_json
+
+        def call_measured(name, operation, *args, expected_wait=0., **kwargs):
+            start, cpu = time.monotonic_ns(), time.thread_time_ns()
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                elapsed_us = (time.monotonic_ns() - start) // 1000
+                expected_us = round(expected_wait * 1e6)
+                if elapsed_us - expected_us >= 10_000:
+                    slow_spans.append({"operation": name, "start_ns": start, "wall_us": elapsed_us,
+                                       "cpu_us": (time.thread_time_ns() - cpu) // 1000,
+                                       "expected_wait_us": expected_us})
+
+        def status_write(path, value):
+            if path != status_path:
+                return control_write(path, value)
+            if (memory_trial and not guest and value.get("active") is True
+                    and (value.get("generation"), value.get("zone_epoch"), value.get("role"), value.get("state"))
+                    == (scope["session"], scope["visit"], "host", "hosting")
+                    and value.get("game", {}).get("map") == CROSSROADS):
+                publications["bypassed"] += 1
+                return
+            publications["written"] += 1
+            return call_measured("control.write_json(status.json)", control_write, path, value)
+
+        def sample_callback(deadline):
+            nonlocal callback
+            late = max(0., loop.time() - deadline)
+            callback_lateness_us.append(round(late * 1e6))
+            next_tick = deadline + interval * (1 + int(late / interval))
+            callback = loop.call_at(next_tick, sample_callback, next_tick)
+
+        with ExitStack() as probes:
+            if CROSSROADS_STATUS_MEMORY_TRIAL:
+                probes.enter_context(patch.object(control_module, "write_json", status_write))
+                if not guest:
+                    publish = worker.publish_host_status
+
+                    def publish_status(*args, **kwargs):
+                        return call_measured("Host.publish_host_status", publish, *args, **kwargs)
+
+                    probes.enter_context(patch.object(worker, "publish_host_status", publish_status))
+                selector = getattr(loop, "_selector", None)
+                if selector is not None:
+                    wait = selector.select
+
+                    def select(timeout=None):
+                        if timeout is None:
+                            return wait(timeout)
+                        return call_measured("event_loop.select", wait, timeout, expected_wait=timeout)
+
+                    probes.enter_context(patch.object(selector, "select", select))
+            if memory_trial:
+                ready = shared / "a-stock-crossroads-status-memory-ready.json"
+                clock = shared / "b-stock-crossroads-status-memory-clock.json"
+                if guest:
+                    runtime.write_json(ready, scope)
+                    offered = await message(clock, lambda row: all(row.get(key) == value for key, value in scope.items())
+                                            and type(row.get("start_ns")) is int, timeout=8)
+                    start_ns = offered["start_ns"]
+                else:
+                    await message(ready, lambda row: row == scope, timeout=8)
+                    start_ns = time.monotonic_ns() + 350_000_000
+                    runtime.write_json(clock, {**scope, "start_ns": start_ns})
+                delay = (start_ns - time.monotonic_ns()) / 1e9
+                assert -1.0 <= delay <= .5, "The second timing window lost its paired start"
+                await asyncio.sleep(max(0., delay))
+            assert current_visit(), "The Crossroads visit changed before the shared sample"
+            counts_before = publications.copy()
+            slow_spans.clear()
+            with link.measure_heartbeat_timing(transport) as heartbeat_frame:
+                first = transport.statistics()
+                started = time.monotonic_ns()
+                first_tick = loop.time() + interval
+                callback = loop.call_at(first_tick, sample_callback, first_tick)
+                try:
+                    await asyncio.sleep(6)
+                finally:
+                    callback.cancel()
+                last = transport.statistics()
+                finished = time.monotonic_ns()
+                heartbeat_timing = heartbeat_frame()
+        assert current_visit(), "The Crossroads visit changed during the transport sample"
+        assert first["schema_version"] == last["schema_version"] == 1, (first, last)
+        delta = {key: last[key] - first[key] for key in counters}
+        assert all(value >= 0 for value in delta.values()), delta
+        assert min(delta["quic_datagrams_sent"], delta["quic_datagrams_received"]) > 0, delta
+        seconds = (finished - started) / 1e9
+        result = {
+            **identity, "verified": memory_trial, "transport_verified": True,
+            "load": "settled idle", "connection": "private QUIC pair",
+            "sample_seconds": round(seconds, 3), "counters": delta, "network_target_hz": round(1 / interval, 2),
+            "quic_send_bps": round(8 * delta["quic_payload_bytes_sent"] / seconds),
+            "quic_receive_bps": round(8 * delta["quic_payload_bytes_received"] / seconds),
+            "window_start_ns": started, "window_end_ns": finished, "heartbeat_timing": heartbeat_timing,
+            "event_loop": type(loop).__name__, "worker_callback_lateness_us": callback_lateness_us,
+        }
+        if CROSSROADS_STATUS_MEMORY_TRIAL:
+            result.update(status_publications={key: count - counts_before[key] for key, count in publications.items()},
+                          slow_worker_spans=list(slow_spans), status_memory_trial=memory_trial)
+        if guest:
+            echoes = delta["keepalive_probes_acked"]
+            result["keepalive_queued_hz"] = round(delta["keepalive_probes_queued"] / seconds, 2)
+            result["keepalive_acknowledged_hz"] = round(echoes / seconds, 2)
+            result["mean_keepalive_rtt_us"] = round(delta["keepalive_rtt_total_us"] / echoes) if echoes else None
+            result["last_keepalive_rtt_us"] = last["keepalive_rtt_us"] if echoes else None
+        return result
+
+    # Let the post-travel traffic settle and arm the existing rendered frame sample.
+    await asyncio.sleep(1)
+    assert current_visit(), "The exact Crossroads visit is unavailable"
+    armed = await _crossroads_frame_action(fixture, 152)
+    assert armed == b"stock-crossroads-frame-sample-started", armed
+    frame_error = None
+    try:
+        peer = "b" if guest else "a"
+        runtime.write_json(shared / f"{side}-stock-crossroads-frame-armed.json", scope)
+        await message(shared / f"{peer}-stock-crossroads-frame-armed.json",
+                      lambda row: row == scope, timeout=4.5)
+        result = await collect()
+    finally:
+        try:
+            interval_frame = await _crossroads_frame_action(fixture, 153)
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as error:
+            frame_error = error
     try:
         if frame_error is not None:
             raise frame_error
@@ -535,9 +627,14 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         result["verified"] = True
     except (AssertionError, RuntimeError, ValueError, TimeoutError, OSError) as error:
         result["frame_error"] = repr(error)
-        raise
+        frame_error = error
     finally:
         runtime.write_json(shared / f"{side}-stock-crossroads-transport-proof.json", result)
+    if CROSSROADS_STATUS_MEMORY_TRIAL:
+        comparison = await collect(memory_trial=True)
+        runtime.write_json(shared / f"{side}-stock-crossroads-status-memory-proof.json", comparison)
+    if frame_error is not None:
+        raise frame_error
 
 
 async def prove_stock_jammer_projection(shared, worker, identity, side):
@@ -2908,7 +3005,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             from ._native_stock_door_live_fixture import run_optional
 
             await run_optional(shared, identity, "a", sample_crossroads_transport(shared, fixture, client, identity, "a"),
-                               name="crossroads-transport", timeout=26)
+                               name="crossroads-transport", timeout=44 if CROSSROADS_STATUS_MEMORY_TRIAL else 26)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -2966,7 +3063,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="crossroads-fall", timeout=60)
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
-    if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):
+    combat_ready = os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared)
+    if combat_ready:
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "a", prove_guest_reload(shared, fixture, client, identity),
@@ -2979,8 +3077,6 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="shot", area=OBSERVATORY)
             await run_optional(shared, identity, "a", prove_guest_shot_contact(shared, fixture, client, identity),
                                name="shot-contact", area=OBSERVATORY)
-            await run_optional(shared, identity, "a", prove_guest_melee_contact(shared, fixture, client, identity),
-                               name="melee", area=OBSERVATORY)
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
         identity = await scripted_stock_guest(shared, fixture, client, identity, name, role_frame)
     if os.environ.get("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") == "1":
@@ -2997,6 +3093,38 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             else:
                 await run_optional(shared, identity, "a", prove_guest_wipe(shared, fixture, client, identity),
                                    name="wipe", area=OBSERVATORY, timeout=85)
+    if combat_ready and os.environ.get(STOCK_FIRE_FLAG) == "1":
+        async def late_melee():
+            # Complete the other proofs before a stock sweep can anger a nearby NPC.
+            assert identity["map"] == OBSERVATORY, identity
+            assert (client.bridge.process.pid, client.invite["character_id"]) == (
+                identity["pid"], identity["character"]), identity
+            previous = client.last_game.get("sequence", 0)
+
+            def ready():
+                frame = client.last_game
+                pawn = frame.get("pawns", {}).get("local", {}).get("name")
+                if ((client.host_session, client.zone_epoch, frame.get("map"), frame.get("save_scope"),
+                     frame.get("state"), frame.get("mode"), frame.get("server_connection")) ==
+                        (identity["session"], identity["visit"], OBSERVATORY, identity["scope"],
+                         "connected", "client", True)
+                        and frame.get("sequence", 0) > previous and named_actor(OBSERVATORY, pawn, "Player_FP_C")):
+                    return frame
+                return None
+
+            frame = await wait_for(ready, "a fresh admitted guest pawn before the final melee check", timeout=8)
+            identity.update(pawn=frame["pawns"]["local"]["name"],
+                            sequence=role_frame(frame, "guest", client.bridge))
+            runtime.write_json(shared / "a-stock-melee-ready.json",
+                               {key: identity[key] for key in ("pid", "session", "visit", "map", "scope",
+                                                              "character", "pawn", "sequence")})
+            await message(shared / "b-stock-melee-bound.json", lambda row: quick_slot_match(identity, row)
+                          and (row.get("guest_pid"), row.get("character"), row.get("guest_pawn")) ==
+                          (identity["pid"], identity["character"], identity["pawn"])
+                          and named_actor(OBSERVATORY, row.get("host_guest_pawn"), "Player_FP_C"), timeout=14)
+            await prove_guest_melee_contact(shared, fixture, client, identity)
+
+        await run_optional(shared, identity, "a", late_melee(), name="melee", area=identity["map"])
     return identity
 
 
@@ -3039,7 +3167,7 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
         staged = await _stock_melee_fixture(fixture, 89, "local", "stock-melee-guest-staged", 3)
         assert staged == [guid, target], staged
         await message(shared / "b-stock-melee-held.json", match, timeout=10)
-        start = len(worker_events(client.control))
+        started = time.time()
         for lane in range(4):
             approach = await message(shared / f"b-stock-melee-approach-{lane}.json", match, timeout=8)
 
@@ -3057,8 +3185,9 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
                 break
         else:
             raise AssertionError(f"No stock toolbox approach cleared the melee sweep: {used!r}")
-        contact = await wait_for(lambda: next((event for event in worker_events(client.control)[start:]
-                                               if event.get("event", "").startswith("native_melee_contact_")), None),
+        contact = await wait_for(lambda: next((event for event in worker_events(client.control)
+                                               if event.get("time_unix", 0) >= started
+                                               and event.get("event", "").startswith("native_melee_contact_")), None),
                                  "the guest's stock melee contact relay", timeout=10)
         assert contact["event"] == "native_melee_contact_relayed", contact
         runtime.write_json(shared / "a-stock-melee-contact.json",
@@ -3362,7 +3491,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             from ._native_stock_door_live_fixture import run_optional
 
             await run_optional(shared, guest, "b", sample_crossroads_transport(shared, fixture, host, guest, "b"),
-                               name="crossroads-transport", timeout=26)
+                               name="crossroads-transport", timeout=44 if CROSSROADS_STATUS_MEMORY_TRIAL else 26)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -3426,7 +3555,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="crossroads-fall", timeout=60)
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
-    if os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared):
+    combat_ready = os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared)
+    if combat_ready:
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, guest, "b", prove_host_reload(shared, fixture, engine, host, guest,
@@ -3442,9 +3572,6 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_shot_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                                name="shot-contact", area=OBSERVATORY)
-            await run_optional(shared, guest, "b",
-                               prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
-                               name="melee", area=OBSERVATORY)
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
         pawn, guest = await scripted_stock_host(shared, fixture, engine, host, identity, guest,
                                                 character, checkpoint, bound)
@@ -3464,4 +3591,43 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     shared, guest, "b", prove_host_wipe(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                     name="wipe", area=OBSERVATORY, timeout=85,
                 )
+    if combat_ready and os.environ.get(STOCK_FIRE_FLAG) == "1":
+        async def late_melee():
+            nonlocal pawn
+            assert guest["map"] == OBSERVATORY and engine.pid == identity["pid"] != guest["pid"], guest
+            guest_ready = await message(
+                shared / "a-stock-melee-ready.json",
+                lambda row: quick_slot_match(guest, row)
+                and (row.get("pid"), row.get("character"), row.get("scope")) == (
+                    guest["pid"], character, guest["scope"])
+                and row.get("sequence", 0) >= guest["sequence"]
+                and named_actor(OBSERVATORY, row.get("pawn"), "Player_FP_C"),
+                timeout=12,
+            )
+            previous = host.last_game.get("sequence", 0)
+
+            def ready():
+                frame = host.last_game
+                target = bound()
+                if ((host.control.generation, host.zone_epoch, frame.get("map"), frame.get("save_scope"),
+                     frame.get("state"), frame.get("mode"), frame.get("server_connection"), frame.get("remote_clients")) ==
+                        (session, guest["visit"], OBSERVATORY, identity["scope"], "hosting", "host", False, 1)
+                        and not host.transitioning and frame.get("sequence", 0) > previous
+                        and named_actor(OBSERVATORY, target, "Player_FP_C")
+                        and target != frame.get("pawns", {}).get("local", {}).get("name")):
+                    return target
+                return None
+
+            pawn = await wait_for(ready, "the fresh detached guest mirror before the final melee check", timeout=8)
+            guest.update(pawn=guest_ready["pawn"], sequence=guest_ready["sequence"], host_guest_pawn=pawn)
+            downed = {owner: host.party["players"].get(owner, {}).get("downed") for owner in ("host", character)}
+            assert (downed == {"host": False, character: False} and host.party["wipe"] is None
+                    and not host.party["pending_spawns"]), ("unsafe melee after party recovery", downed,
+                                                          bool(host.party["wipe"]), bool(host.party["pending_spawns"]))
+            runtime.write_json(shared / "b-stock-melee-bound.json",
+                               {**guest_ready, "pid": engine.pid, "guest_pid": guest_ready["pid"],
+                                "guest_pawn": guest_ready["pawn"], "host_guest_pawn": pawn})
+            await prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint)
+
+        await run_optional(shared, guest, "b", late_melee(), name="melee", area=guest["map"])
     return pawn
