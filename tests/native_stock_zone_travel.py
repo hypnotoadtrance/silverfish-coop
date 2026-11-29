@@ -44,6 +44,7 @@ STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
+STOCK_PLACED_PICKUP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PLACED_PICKUP_PROOF"
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
 STORM_LIGHTNING = STORM_ROOT + "LightningStorm_BP.LightningStorm_BP_C"
@@ -1731,6 +1732,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="board", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_simmi(shared, fixture, client, identity),
                            name="simmi", area=OBSERVATORY)
+    if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
+
+        await run_optional(shared, identity, "a", prove_guest_placed_pickup(shared, fixture, client, identity),
+                           name="placed-pickup", area=OBSERVATORY, timeout=65)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
@@ -2019,6 +2026,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                                                 checkpoint, engine), name="board", area=OBSERVATORY)
         await run_optional(shared, guest, "b", prove_host_simmi(shared, fixture, host, guest, character, pawn,
                                                                 checkpoint, engine), name="simmi", area=OBSERVATORY)
+    if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup
+
+        await run_optional(shared, guest, "b",
+                           prove_host_placed_pickup(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                           name="placed-pickup", area=OBSERVATORY, timeout=65)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest
