@@ -1532,25 +1532,33 @@ async def stock_host_prop_fixture(fixture, action):
 
 
 async def host_prop_at(fixture, target, origin, *, distance=70):
-    async with asyncio.timeout(10):
-        while True:
-            pose = await stock_host_prop_fixture(fixture, 94)
-            if (math.dist(pose["location"], origin) > 15
-                    and math.dist(pose["location"], target["location"]) <= distance):
-                return pose
-            await asyncio.sleep(.1)
+    pose = None
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                pose = await stock_host_prop_fixture(fixture, 94)
+                if (pose["role"] == 1 and not pose["local_grip"] and math.dist(pose["location"], origin) > 15
+                        and math.dist(pose["location"], target["location"]) <= distance):
+                    return pose
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Host typewriter did not reach the guest's stock replica: {pose!r}") from error
 
 
 async def prove_guest_host_prop(shared, fixture, client, identity):
+    from ._native_stock_guest_prop_proof_fixture import await_stock_guest_prop_approach
+
     match = lambda row: quick_slot_match(identity, row)
     initial = fingerprint(client.bridge.process.profile)
     origin = await stock_host_prop_fixture(fixture, 94)
     assert not origin["held"] and not origin["local_grip"], origin
     runtime.write_json(shared / "a-stock-host-prop-initial.json", {**identity, "pose": origin})
+    staged = await message(shared / "b-stock-host-prop-observer-stage.json", match, timeout=12)
+    where = await await_stock_guest_prop_approach(client, staged["position"])
+    runtime.write_json(shared / "a-stock-host-prop-observer-ready.json", {**identity, "position": where})
 
     held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
     observed = await host_prop_at(fixture, held["pose"], origin["location"])
-    assert not observed["local_grip"] and observed["role"] != 3, observed
     runtime.write_json(shared / "a-stock-host-prop-held.json", {**identity, "pose": observed})
 
     dropped = await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
@@ -1561,7 +1569,9 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     })
 
 
-async def prove_host_local_prop(shared, fixture, engine, identity, checkpoint):
+async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpoint):
+    from ._native_stock_guest_prop_proof_fixture import restore_stock_guest_prop, stage_stock_guest_prop
+
     match = lambda row: quick_slot_match(identity, row)
     revision = checkpoint(engine)["revision"]
     initial = fingerprint(engine.profile, engine.session_directory)
@@ -1569,31 +1579,56 @@ async def prove_host_local_prop(shared, fixture, engine, identity, checkpoint):
     guest = await message(shared / "a-stock-host-prop-initial.json", match, timeout=10)
     assert origin["role"] == 3 and not origin["held"] and not origin["local_grip"], origin
     assert math.dist(origin["location"], guest["pose"]["location"]) < 30, (origin, guest)
-    await stock_host_prop_fixture(fixture, 93)
+
+    failure = None
     try:
-        async with asyncio.timeout(8):
+        position = await stage_stock_guest_prop(fixture, pawn)
+        runtime.write_json(shared / "b-stock-host-prop-observer-stage.json", {
+            **identity, "position": position, "host_guest_pawn": pawn,
+        })
+        ready = await message(shared / "a-stock-host-prop-observer-ready.json", match, timeout=10)
+        assert math.dist(ready["position"], position) < 65, ready
+        await stock_host_prop_fixture(fixture, 93)
+        try:
+            async with asyncio.timeout(8):
+                while True:
+                    held = await stock_host_prop_fixture(fixture, 94)
+                    if (held["held"] and held["local_grip"] and held["replicated"] and held["movement"]
+                            and math.dist(held["location"], origin["location"]) > 15):
+                        break
+                    await asyncio.sleep(.1)
+            runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
+            await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
+        finally:
+            await stock_host_prop_fixture(fixture, 95)
+        async with asyncio.timeout(6):
+            previous = held
             while True:
-                held = await stock_host_prop_fixture(fixture, 94)
-                if (held["held"] and held["local_grip"] and held["replicated"] and held["movement"]
-                        and math.dist(held["location"], origin["location"]) > 15):
+                await asyncio.sleep(.15)
+                current = await stock_host_prop_fixture(fixture, 94)
+                assert not current["held"] and not current["local_grip"], current
+                if math.dist(current["location"], previous["location"]) <= 4:
                     break
-                await asyncio.sleep(.1)
-        runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
-        await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
+                previous = current
+        runtime.write_json(shared / "b-stock-host-prop-dropped.json", {**identity, "pose": current})
+        remote = await message(shared / "a-stock-host-prop-proof.json", match, timeout=12)
+        assert remote["verified"] is True
+    except BaseException as error:
+        failure = error
+        raise
     finally:
-        await stock_host_prop_fixture(fixture, 95)
-    async with asyncio.timeout(6):
-        previous = held
-        while True:
-            await asyncio.sleep(.15)
-            current = await stock_host_prop_fixture(fixture, 94)
-            assert not current["held"] and not current["local_grip"], current
-            if math.dist(current["location"], previous["location"]) <= 4:
-                break
-            previous = current
-    runtime.write_json(shared / "b-stock-host-prop-dropped.json", {**identity, "pose": current})
-    remote = await message(shared / "a-stock-host-prop-proof.json", match, timeout=12)
-    assert remote["verified"] is True and checkpoint(engine)["revision"] == revision
+        try:
+            restored = await restore_stock_guest_prop(fixture, pawn)
+            if failure is None:
+                assert restored == "stock-guest-prop-stage-restored\trestored", restored
+            elif restored not in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"):
+                failure.add_note(f"Host typewriter observer cleanup returned {restored!r}")
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as cleanup:
+            if failure is None:
+                raise
+            failure.add_note(f"Host typewriter observer cleanup failed with {cleanup!r}")
+
+    assert checkpoint(engine)["revision"] == revision
     assert fingerprint(engine.profile, engine.session_directory) == initial
     runtime.write_json(shared / "b-stock-host-prop-proof.json", {
         **identity, "verified": True, "origin": origin, "held": held, "dropped": current,
@@ -2011,13 +2046,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if index == 1 and os.environ.get(STOCK_HOST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
-            await run_optional(shared, guest, "b", prove_host_local_prop(shared, fixture, engine, guest, checkpoint),
+            await run_optional(shared, guest, "b", prove_host_local_prop(shared, fixture, engine, guest, pawn, checkpoint),
                                name="host-prop")
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_guest_prop_proof_fixture import prove_host_stock_guest_prop
 
-            await run_optional(shared, guest, "b", prove_host_stock_guest_prop(shared, fixture, engine, guest, checkpoint),
+            await run_optional(shared, guest, "b", prove_host_stock_guest_prop(shared, fixture, engine, guest, pawn, checkpoint),
                                name="guest-prop")
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})

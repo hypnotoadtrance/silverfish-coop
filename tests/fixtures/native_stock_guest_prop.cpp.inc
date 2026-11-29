@@ -1,9 +1,12 @@
 // Included only by the private stock zone build, after native_stock_host_prop.cpp.inc.
 namespace
 {
-    bool stock_guest_prop_fixture_enabled()
+    constexpr auto guest_prop_proof_flag = L"SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF";
+
+    bool stock_guest_prop_fixture_enabled(unsigned action)
     {
-        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF");
+        return zone_fixture_enabled() && (enabled(guest_prop_proof_flag) ||
+            ((action == 97 || action == 100) && stock_host_prop_fixture_enabled()));
     }
 
     struct GuestPropStage
@@ -53,11 +56,11 @@ namespace
         auto* local = U::Cast<U::AActor>(seat.pawn.Get());
         auto* controller = seat.controller.Get();
         const bool host = role == Role::host;
-        if (!stock_guest_prop_fixture_enabled() || !world || session::world_package(world) != host_prop_map ||
+        if (!stock_guest_prop_fixture_enabled(request.action) || !world || session::world_package(world) != host_prop_map ||
             !stock_actor(local, world, host ? 3 : 2) || !bool_field(local, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 ||
             object_field(local, STR("Controller")) != controller ||
-            (!host && request.pawn != "local") ||
+            (!host && (request.pawn != "local" || !enabled(guest_prop_proof_flag))) ||
             (host && request.action != 96 && request.action != 97 && request.action != 100))
             return "stock_guest_prop_fixture_scope_unavailable";
 
@@ -110,15 +113,16 @@ namespace
                 return "stock-guest-prop-stage-restored\tno-stage";
             if (witness.guest.Get() && (witness.guest.Get() != pawn || witness.actor.Get() != actor))
                 return "stock_guest_prop_fixture_stage_owner_changed";
-            if (*held || holder || !empty_grip) return "stock_guest_prop_fixture_stage_body_busy";
             if (request.action == 100)
             {
+                if (holder == pawn || !empty_grip) return "stock_guest_prop_fixture_stage_body_busy";
                 if (!pawn->K2_TeleportTo(witness.original, witness.facing))
                     return "stock_guest_prop_fixture_stage_restore_unverified";
                 melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
                 witness = {};
                 return "stock-guest-prop-stage-restored\trestored";
             }
+            if (*held || holder || !empty_grip) return "stock_guest_prop_fixture_stage_body_busy";
 
             const bool retry = witness.guest.Get() == pawn;
             if (!retry) witness = {world, pawn, actor, pawn->K2_GetActorLocation(), pawn->K2_GetActorRotation()};

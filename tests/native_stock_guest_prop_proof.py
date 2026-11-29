@@ -40,11 +40,32 @@ def _numbers(fields):
     return numbers
 
 
+async def stage_stock_guest_prop(fixture, pawn):
+    stage = (await _fixture(fixture, 97, pawn)).split("\t")
+    assert len(stage) == 5 and stage[:2] == ["stock-guest-prop-staged", ACTOR], stage
+    return _numbers(stage[2:])
+
+
+async def restore_stock_guest_prop(fixture, pawn):
+    return await _fixture(fixture, 100, pawn)
+
+
+async def await_stock_guest_prop_approach(client, position):
+    def approached():
+        point = client.last_game.get("pawns", {}).get("local", {}).get("location")
+        return point if point and math.dist(point, position) < 65 else None
+
+    return await wait_for(approached, "the guest's stock typewriter approach", timeout=6)
+
+
 async def _body(fixture, pawn):
     report = await _fixture(fixture, 96, pawn)
     row = report.split("\t")
     assert (len(row) == 17 and row[:2] == ["stock-guest-prop-sample", ACTOR] and row[13] in {"guest", "other", "-"}
-            and all(row[i] in {"0", "1"} for i in (11, 12, 14, 15)) and row[16] in {"1", "2", "3"}), report
+            and all(row[i] in {"0", "1"} for i in (11, 12, 14, 15)) and row[16] in {"0", "1", "2", "3"}), report
+    if row[16] == "0":
+        # A placed body can remain a local map actor until the stock channel opens.
+        assert pawn == "local" and row[14:16] == ["0", "0"], report
     values = _numbers(row[2:11])
     return {
         "actor": row[1], "position": values[:3], "rotation": values[3:6], "velocity": values[6:9],
@@ -111,11 +132,7 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
         for attempt in range(ATTEMPTS):
             staged = await _read(shared, f"b-stock-guest-prop-stage-{attempt}", identity)
 
-            def approached():
-                point = client.last_game.get("pawns", {}).get("local", {}).get("location")
-                return point and math.dist(point, staged["position"]) < 65
-
-            await wait_for(approached, "the guest's stock typewriter approach", timeout=5)
+            await await_stock_guest_prop_approach(client, staged["position"])
             reply = await _fixture(fixture, 98)
             _write(shared, f"a-stock-guest-prop-attempt-{attempt}", identity, reply=reply)
             if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
@@ -125,6 +142,7 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
         held = await _observe(fixture, "local", _held, "guest stock grip")
         _write(shared, "a-stock-guest-prop-held", identity, pose=held, grip=grip)
         await _read(shared, "b-stock-guest-prop-held", identity)
+        await _observe(fixture, "local", lambda pose: _held(pose) and pose["role"] == 1, "guest replica stock grip")
 
         assert await _fixture(fixture, 99) == f"stock-guest-prop-turned\t{ACTOR}"
         turned_target = await wait_for(lambda: _stock_target(client, grip["grab"], grip["pose"][:3]),
@@ -152,7 +170,8 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
 
     await wait_for(lambda: _stock_target(client, grip["grab"]) is None,
                    "retirement of the released typewriter grip", timeout=5)
-    dropped = await _settle(fixture, "local", lambda pose: math.dist(pose["position"], origin["position"]) > 15)
+    dropped = await _settle(fixture, "local", lambda pose: pose["role"] == 1
+                            and math.dist(pose["position"], origin["position"]) > 15)
     _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped)
     remote = await _read(shared, "b-stock-guest-prop-proof", identity)
     assert remote["verified"] is True and _body_converged(dropped, remote["dropped"], distance=35), remote
@@ -161,9 +180,8 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
            dropped=dropped, grab_serial=grip["grab"], guest_files_unchanged=True)
 
 
-async def prove_host_stock_guest_prop(shared, fixture, engine, identity, checkpoint):
+async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, checkpoint):
     assert identity["map"] == CROSSROADS
-    pawn = identity["pawn"]
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)
     control = fixture.worker.control
@@ -181,9 +199,8 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, checkpo
     failure = None
     try:
         for attempt in range(ATTEMPTS):
-            stage = (await _fixture(fixture, 97, pawn)).split("\t")
-            assert len(stage) == 5 and stage[:2] == ["stock-guest-prop-staged", ACTOR], stage
-            _write(shared, f"b-stock-guest-prop-stage-{attempt}", identity, position=_numbers(stage[2:]))
+            position = await stage_stock_guest_prop(fixture, pawn)
+            _write(shared, f"b-stock-guest-prop-stage-{attempt}", identity, position=position, host_guest_pawn=pawn)
             opened = await _read(shared, f"a-stock-guest-prop-attempt-{attempt}", identity)
             reply = opened["reply"]
             if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
@@ -218,7 +235,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, checkpo
         raise
     finally:
         try:
-            restored = await _fixture(fixture, 100, pawn)
+            restored = await restore_stock_guest_prop(fixture, pawn)
             if failure is None:
                 assert restored == "stock-guest-prop-stage-restored\trestored", restored
             elif restored not in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"):
@@ -231,6 +248,6 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, checkpo
     assert checkpoint(engine)["revision"] == revision
     assert fingerprint(engine.profile, engine.session_directory) == before
     _write(shared, "b-stock-guest-prop-proof", identity, verified=True, origin=origin, held=held, turned=turned,
-           dropped=dropped, grab=grab, release=release, checkpoint_unchanged=True)
+           dropped=dropped, grab=grab, release=release, host_guest_pawn=pawn, checkpoint_unchanged=True)
     guest = await _read(shared, "a-stock-guest-prop-proof", identity)
     assert guest["verified"] is True and guest["grab_serial"] == serial and guest["guest_files_unchanged"] is True, guest
