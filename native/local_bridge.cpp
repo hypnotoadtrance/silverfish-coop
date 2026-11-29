@@ -430,7 +430,7 @@ namespace
     {
         if (resident_loot_command(action)) return 69;
         if (action == NativeCommand::resident_storm) return 18;
-        if (action == NativeCommand::resident_prop_host) return 23;
+        if (action == NativeCommand::resident_prop_host) return 24;
         return action == NativeCommand::resident_world_view ? 27 : 17;
     }
 
@@ -4241,34 +4241,34 @@ namespace
         std::string_view status, RC::Unreal::UEngine* engine)
     {
         const bool grabbing = fields.size() > 4 && fields[4] == "grab";
-        if (!claim_native_command(ticket, NativeCommand::resident_prop_host, grabbing ? fields.size() == 16 :
-            (fields.size() == 11 || fields.size() == 23) && (fields[4] == "drop" || fields[4] == "throw"))) return;
+        if (!claim_native_command(ticket, NativeCommand::resident_prop_host, grabbing ? fields.size() == 17 :
+            (fields.size() == 12 || fields.size() == 24) && (fields[4] == "drop" || fields[4] == "throw"))) return;
         namespace host = silverfish::native_host_resume;
         namespace guests = silverfish::native_host_guest_save;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = observation::world_package(world);
         const auto sequence = unsigned_field(fields[5]);
         const auto pitch = title_number<double>(fields[6]), yaw = title_number<double>(fields[7]);
-        const auto scope = fields.last(3);
+        const auto scope = fields.last(4);
         const auto reply = [&](std::string_view error, std::optional<host_prop::Result> result = {}) {
             publish_prop_carry_reply(ticket, fields, "hosting", area, fields[5], error, std::move(result));
         };
         if (!world || !resident_status_sequence(status) || !native_scope_id(fields[2]) ||
-            !native_scope_id(scope[0]) || !native_scope_id(scope[1]) || !sequence || *sequence <= 0 ||
+            !native_scope_id(scope[0]) || !native_scope_id(scope[1]) || !native_scope_id(scope[2]) || !sequence || *sequence <= 0 ||
             *sequence >= (1ll << 53) || !pitch || !yaw || !std::isfinite(*pitch) || !std::isfinite(*yaw) ||
             std::abs(*pitch) > 89.9 || std::abs(*yaw) > 180)
             return reply("stock_prop_carry_arguments");
 
         const auto live = host::observe_ordinary(world, std::nullopt);
-        if (!live || live->phase != observation::Phase::hosting || live->generation != scope[0] || !live->roster ||
+        if (!live || live->phase != observation::Phase::hosting || live->scope != scope[2] || !live->roster ||
             !live->connection || live->connection->pawns.empty()) return reply("stock_prop_carry_host_scope");
         const auto& roster = *live->roster;
         const auto member = std::ranges::find(roster.guests, fields[3], &observation::RosterMember::pawn_name);
         auto* canonical = live->connection->pawns.front().save;
-        auto* detached = guests::find_live(roster, canonical, live->scope, scope[2], fields[3]);
+        auto* detached = guests::find_live(roster, canonical, scope[2], scope[3], fields[3]);
         if (!detached || member == roster.guests.end() || member->state != observation::RosterMemberState::ready)
             return reply("stock_prop_carry_guest_scope");
-        const host_prop::Scope seat{world, member->pawn, detached, canonical, scope[0], scope[1], live->scope, scope[2], fields[2]};
+        const host_prop::Scope seat{world, member->pawn, detached, canonical, scope[0], scope[1], scope[2], scope[3], fields[2]};
         const auto serial = static_cast<std::uint64_t>(*sequence);
         host_prop::Result result;
         if (grabbing)
@@ -4280,7 +4280,7 @@ namespace
         else
         {
             std::optional<host_prop::BodyPose> solved;
-            if (fields.size() == 23)
+            if (fields.size() == 24)
             {
                 const auto location = parse_prop_axes(fields.subspan(8, 3).first<3>(), 1.0e7);
                 const auto rotation = parse_prop_axes(fields.subspan(11, 3).first<3>(), 360);

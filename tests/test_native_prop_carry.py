@@ -90,26 +90,27 @@ class CarrierPoseTests(unittest.TestCase):
 class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
     async def test_resident_placed_grab_and_throw_use_one_visit_and_memory_bridge(self):
         epoch, lease, session, character = "1" * 32, "2" * 32, "3" * 32, str(uuid.uuid4())
+        scope = "4" * 32
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
         placement = f"{area}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
         kind = "/Game/Assets/Props/Prop_TypeWriter.Prop_TypeWriter_C"
         pawn, actor = "exact guest pawn", f"Prop_TypeWriter_C {placement}"
         service = SimpleNamespace(
-            zone_epoch=epoch, last_game={"state": "hosting", "map": area},
+            zone_epoch=epoch, last_game={"state": "hosting", "map": area, "save_scope": scope},
             resident_native_host=True, control=Mock(generation=session),
         )
         host = carry.Host(service)
 
         async def execute(action, token, player, edge, serial, *_payload, timeout, update_status):
             self.assertEqual((action, token, player, timeout, update_status), (carry.ACTION, lease, pawn, 4, False))
-            self.assertEqual(_payload[-3:], (session, epoch, character))
+            self.assertEqual(_payload[-4:], (session, epoch, scope, character))
             proof = dict(lease=lease, sequence=int(serial), edge=edge, pawn=pawn, actor=actor)
             result = {"map": area, "sequence": 22, carry.PROOF: proof, carry.REPLY_BYTES: 240}
             if edge == "grab":
-                self.assertEqual(_payload[2:-3], (kind, "40.0", "0.0", "3.0", placement))
+                self.assertEqual(_payload[2:-4], (kind, "40.0", "0.0", "3.0", placement))
                 result[carry.HELD] = {lease: dict(serial=1, pawn=pawn, actor=actor, remaining=1100)}
             else:
-                self.assertEqual(_payload[2:-3], ("0.0",) * 12)
+                self.assertEqual(_payload[2:-4], ("0.0",) * 12)
                 proof["release_pose_applied"] = True
             return result
 
@@ -118,7 +119,11 @@ class ResidentCarryTests(unittest.IsolatedAsyncioTestCase):
             request = f"{epoch}@{lease}@grab@1@0@0@{kind}@40@0@3"
             with self.assertRaisesRegex(party.RuleError, "unavailable_target"):
                 await host.operate(bridge, character, request)
+            service.last_game.pop("save_scope")
+            with self.assertRaisesRegex(party.RuleError, "scope_changed"):
+                await host.operate(bridge, character, f"{request}@{placement}")
             bridge.command.assert_not_awaited()
+            service.last_game["save_scope"] = scope
             start = await host.operate(bridge, character, f"{request}@{placement}")
             self.assertEqual(start[carry.FILTER]["actor"], actor)
             self.assertEqual(host.aim(bridge, character, f"{epoch}@{lease}@1@40@2@3@0@0@0"), {"ok": True})

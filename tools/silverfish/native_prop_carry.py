@@ -327,10 +327,14 @@ class Host:
         if getattr(self.service, "resident_native_host", False):
             if "placement" not in identity or bridge.local_bridge is None:
                 raise party.RuleError("native_prop_carry_unavailable_target")
+            scope = self.service.last_game.get("save_scope")
+            if not _token(scope):
+                raise party.RuleError("native_prop_carry_guest_scope_changed")
             snapshot = await bridge.command(
-                *command, self.service.control.generation, epoch, character, timeout=4, update_status=False,
+                *command, self.service.control.generation, epoch, scope, character, timeout=4, update_status=False,
             )
-            if self.service.zone_epoch != epoch or self._pawn(character) != pawn:
+            if (self.service.zone_epoch != epoch or self.service.last_game.get("save_scope") != scope
+                    or self._pawn(character) != pawn):
                 raise party.RuleError("native_prop_carry_guest_scope_changed")
         else:
             snapshot = await bridge.command(*command, timeout=4)
