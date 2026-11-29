@@ -18,6 +18,9 @@ RELEASE_REQUEST = "b-stock-guest-prop-release-request"
 HOLD_REQUEST = "b-stock-guest-prop-hold-request"
 HOLD_WINDOW_NS = 3_000_000_000
 HOLD_PAIR_GAP_NS = 150_000_000
+MAX_HOLD_SAMPLES = 32
+# Allow 1 KiB per bounded body and handle sample and 4 KiB for the visit and grip metadata.
+HOLD_MANIFEST_BYTES = (MAX_HOLD_SAMPLES + 4) * 1024
 
 
 def _matches(identity, row):
@@ -30,6 +33,24 @@ def _write(shared, name, identity, **fields):
 
 async def _read(shared, name, identity, *, timeout=9):
     return await message(shared / f"{name}.json", lambda row: _matches(identity, row), timeout=timeout)
+
+
+async def _read_guest_hold_samples(shared, identity):
+    path = shared / "a-stock-guest-prop-hold-samples.json"
+
+    def read():
+        try:
+            row = runtime.read_json(path, limit=HOLD_MANIFEST_BYTES)
+        except (FileNotFoundError, PermissionError):
+            return None
+        if not _matches(identity, row):
+            return None
+        samples = row.get("samples")
+        if not isinstance(samples, list) or len(samples) > MAX_HOLD_SAMPLES:
+            raise ValueError("Invalid stock typewriter hold sample count")
+        return row
+
+    return await wait_for(read, path.name, timeout=9)
 
 
 async def _read_host_grip(shared, name, identity):
@@ -175,7 +196,7 @@ async def _hold_samples(fixture, pawn, start_ns, lease_state):
     samples, previous = [], None
     try:
         async with asyncio.timeout(max(0, (deadline - time.monotonic_ns()) / 1e9)):
-            while len(samples) < 32:
+            while len(samples) < MAX_HOLD_SAMPLES:
                 began = time.monotonic_ns()
                 pose = await _body(fixture, pawn)
                 ended = time.monotonic_ns()
@@ -355,7 +376,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         samples = await _hold_samples(fixture, pawn, start_ns, host_lease)
         _write(shared, "b-stock-guest-prop-hold-samples", identity, lease=lease, serial=serial,
                start_ns=start_ns, samples=samples)
-        guest_samples = await _read(shared, "a-stock-guest-prop-hold-samples", identity)
+        guest_samples = await _read_guest_hold_samples(shared, identity)
         assert (guest_samples["lease"], guest_samples["serial"], guest_samples["start_ns"]) == (
             lease, serial, start_ns), guest_samples
         pairs = _paired_hold_samples(samples, guest_samples["samples"])
