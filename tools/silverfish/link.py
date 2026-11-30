@@ -534,6 +534,7 @@ class _TransportStatistics:
     keepalive_probes_queued: int = 0
     keepalive_probes_acked: int = 0
     keepalive_ticks_congested: int = 0
+    heartbeat_frames_replaced: int = 0
     keepalive_rtt_total_us: int = 0
     keepalive_rtt_over_100ms: int = 0
     game_packets_queued: int = 0
@@ -542,6 +543,7 @@ class _TransportStatistics:
     game_wire_payload_bytes_received: int = 0
     game_packets_compressed: int = 0
     game_fragments_queued: int = 0
+    game_fragments_queued_native: int = 0
     game_fragments_received: int = 0
     game_fragments_received_native: int = 0
     game_fragments_rejected: int = 0
@@ -1120,23 +1122,32 @@ class _LinkProtocol(QuicConnectionProtocol):
         # Evict the oldest queued packet as a group when the path is congested.
         # Unreal implements its own reliability above this datagram transport.
         stats = self._stats
+        first_game = int(bool(pending and pending[0].startswith(_HEARTBEAT_HEADER)))
         before = len(pending)
-        while len(pending) + count > _MAX_QUEUED_FRAMES:
-            evicted = pending.popleft()[:6]
-            while pending and pending[0][:6] == evicted:
-                pending.popleft()
-        dropped = before - len(pending)
-        for _ in range(dropped):
-            self._game_enqueued.popleft()
-        stats.relay_queue_evicted_frames += dropped
+        while len(pending) - first_game + count > _MAX_QUEUED_FRAMES:
+            packet = pending[first_game][:6]
+            del pending[first_game]
+            del self._game_enqueued[first_game]
+            # Control and presentation frames share a zero-size header prefix.
+            # Only genuine fragments of the same Unreal packet form a group.
+            if packet[4:] != b"\0\0":
+                while len(pending) > first_game and pending[first_game].startswith(packet):
+                    del pending[first_game]
+                    del self._game_enqueued[first_game]
+        stats.relay_queue_evicted_frames += before - len(pending)
         if not pending:
             self._next_game_expiry = now + _GAME_QUEUE_AGE
         packet_id = self._next_packet_id
         self._next_packet_id = (packet_id + 1) % 2**32
-        for index in range(count):
-            start = index * _FRAGMENT_SIZE
-            frame = _FRAGMENT_HEADER.pack(packet_id, len(data), index | flag)
-            self._quic.send_datagram_frame(frame + data[start:start + _FRAGMENT_SIZE])
+        if _native_game_datagram is not None:
+            frames = _native_game_datagram.fragment(packet_id, data, flag)
+            pending.extend(frames)
+            stats.game_fragments_queued_native += len(frames)
+        else:
+            for index in range(count):
+                start = index * _FRAGMENT_SIZE
+                frame = _FRAGMENT_HEADER.pack(packet_id, len(data), index | flag)
+                self._quic.send_datagram_frame(frame + data[start:start + _FRAGMENT_SIZE])
         self._game_enqueued.extend([now] * count)
         stats.game_packets_queued += 1
         stats.game_payload_bytes_queued += original_size
@@ -1161,8 +1172,22 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._expire_game_queue(now)
         pending = self._quic._datagrams_pending
         frame = header + data
-        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER, _DROP_POSE_HEADER,
-                      _HEARTBEAT_HEADER):
+        heartbeat_pending = bool(pending and pending[0].startswith(_HEARTBEAT_HEADER))
+        if header == _HEARTBEAT_HEADER:
+            if len(data) != _HEARTBEAT_SEQUENCE.size:
+                return False
+            # Keep the latest heartbeat eligible even when gameplay fills its queue.
+            if heartbeat_pending:
+                pending[0], self._game_enqueued[0] = frame, now
+                self._stats.heartbeat_frames_replaced += 1
+            else:
+                if not pending:
+                    self._next_game_expiry = now + _GAME_QUEUE_AGE
+                pending.appendleft(frame)
+                self._game_enqueued.appendleft(now)
+                self._stats.relay_queue_max_frames = max(self._stats.relay_queue_max_frames, len(pending))
+            return True
+        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER, _DROP_POSE_HEADER):
             key = frame[:len(header) + _DROP_POSE_KEY_SIZE] if header == _DROP_POSE_HEADER else header
             for index, queued in enumerate(pending):
                 if queued.startswith(key):
@@ -1174,7 +1199,7 @@ class _LinkProtocol(QuicConnectionProtocol):
                     elif header == _AVATAR_POSE_HEADER:
                         self._stats.avatar_pose_datagrams_replaced += 1
                     return True
-        if len(pending) >= _MAX_QUEUED_FRAMES:
+        if len(pending) - heartbeat_pending >= _MAX_QUEUED_FRAMES:
             if header == _WEAPON_SHOT_HEADER:
                 self._stats.weapon_cues_rejected_full_queue += 1
             return False

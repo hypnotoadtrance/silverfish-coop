@@ -424,6 +424,64 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.client.statistics()["relay_queue_expired_frames"], link._MAX_QUEUED_FRAMES)
             self.assertFalse(protocol._quic._datagrams_pending)
 
+    async def test_full_game_queue_keeps_latest_heartbeat_and_evicts_only_oldest_presentation(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.client._protocol
+        pending = protocol._quic._datagrams_pending
+        now = protocol._loop.time()
+        pose = link._PROP_POSE_HEADER + b"prop"
+        avatar = link._AVATAR_POSE_HEADER + b"avatar"
+        hammer = link._WEAPON_SHOT_HEADER + b"hammer"
+        pulse = link._HEARTBEAT_SEQUENCE.pack
+        with (patch.object(protocol, "_transmit_soon"),
+              patch.object(protocol._loop, "time", return_value=now) as clock):
+            for header, payload in ((link._PROP_POSE_HEADER, b"prop"), (link._AVATAR_POSE_HEADER, b"avatar"),
+                                    (link._WEAPON_SHOT_HEADER, b"hammer")):
+                self.assertTrue(protocol._queue_presentation(header, payload))
+            for index in range(link._MAX_QUEUED_FRAMES - 3):
+                protocol.forward_game_packet(bytes([index]))
+            before = list(pending)
+            self.assertEqual(before[:3], [pose, avatar, hammer])
+            self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, pulse(10)))
+            self.assertEqual(len(pending), link._MAX_QUEUED_FRAMES + 1)
+            self.assertEqual(list(pending)[1:], before)
+
+            protocol.forward_game_packet(b"next Unreal packet")
+            self.assertEqual(list(pending)[1:3], [avatar, hammer])
+            self.assertEqual(protocol._stats.relay_queue_evicted_frames, 1)
+            self.assertEqual(len(pending), len(protocol._game_enqueued))
+
+            clock.return_value += link.STATE_INTERVAL
+            self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, pulse(11)))
+            self.assertEqual(pending[0], link._HEARTBEAT_HEADER + pulse(11))
+            self.assertEqual(protocol._stats.heartbeat_frames_replaced, 1)
+            protocol._expire_game_queue(now + link._GAME_QUEUE_AGE + .001)
+            self.assertEqual(list(pending), [link._HEARTBEAT_HEADER + pulse(11)])
+            self.assertEqual(list(protocol._game_enqueued), [clock.return_value])
+
+    async def test_heartbeat_uses_a_send_budget_too_small_for_the_queued_game_fragments(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.client._protocol
+        quic = protocol._quic
+        pending = quic._datagrams_pending
+        packet = secrets.token_bytes(link._FRAGMENT_SIZE)
+        now = protocol._loop.time()
+        with (patch.object(protocol._loop, "time", return_value=now),
+              patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+              patch.object(quic, "_write_ack_frame"),
+              patch.object(quic, "_write_connection_limits"),
+              patch.object(protocol, "_transmit_soon"),
+              patch.object(protocol._transport, "sendto") as send):
+            protocol.forward_game_packet(packet)
+            game_pending = list(pending)
+            self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, link._HEARTBEAT_SEQUENCE.pack(10)))
+            with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + 160):
+                protocol.transmit()
+            self.assertEqual(list(pending), game_pending)
+            self.assertEqual(list(protocol._game_enqueued), [now])
+            self.assertEqual(send.call_count, 1)
+            self.assertLess(len(send.call_args.args[0]), 160)
+
     async def test_prop_pose_replaces_pending_pose_without_growing_the_queue(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         protocol = self.client._protocol

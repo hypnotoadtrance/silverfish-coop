@@ -27,6 +27,8 @@ LINK_COUNTERS = (
     "game_payload_bytes_queued",
     "game_wire_payload_bytes_queued",
     "game_wire_payload_bytes_received",
+    "game_fragments_queued",
+    "game_fragments_queued_native",
     "game_fragments_received",
     "game_fragments_received_native",
     "game_payload_bytes_delivered",
@@ -60,6 +62,7 @@ LINK_COUNTERS = (
     "keepalive_probes_queued",
     "keepalive_probes_acked",
     "keepalive_ticks_congested",
+    "heartbeat_frames_replaced",
     "keepalive_rtt_total_us",
     "keepalive_rtt_over_100ms",
 )

@@ -20,6 +20,19 @@ namespace silverfish::game_datagram
     constexpr double assembly_lifetime = 1.0;
     static_assert((max_packet_size + fragment_size - 1) / fragment_size <= 64);
 
+    inline void write_header(std::uint8_t* frame, std::uint32_t packet,
+                             std::uint16_t size, std::uint16_t index) noexcept
+    {
+        frame[0] = static_cast<std::uint8_t>(packet >> 24);
+        frame[1] = static_cast<std::uint8_t>(packet >> 16);
+        frame[2] = static_cast<std::uint8_t>(packet >> 8);
+        frame[3] = static_cast<std::uint8_t>(packet);
+        frame[4] = static_cast<std::uint8_t>(size >> 8);
+        frame[5] = static_cast<std::uint8_t>(size);
+        frame[6] = static_cast<std::uint8_t>(index >> 8);
+        frame[7] = static_cast<std::uint8_t>(index);
+    }
+
     enum class Result : std::uint32_t { rejected, pending, complete, compressed };
     struct Receipt
     {

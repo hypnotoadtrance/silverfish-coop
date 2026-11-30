@@ -55,6 +55,15 @@ class NativeGameDatagramTests(unittest.TestCase):
         self.assertEqual(stats.reassembly_expired_packets, link._MAX_ASSEMBLIES)
         self.assertEqual(stats.game_packets_reassembled, 5)
 
+    def test_outgoing_wire_frames_match_at_fragment_and_packet_boundaries(self):
+        rng = random.Random(14)
+        for packet_id in (0, 1, 2**32 - 1):
+            for size in (1, 17, 1023, 1024, 1025, 2048, 2049, link._MAX_GAME_PACKET):
+                data = rng.randbytes(size)
+                for flag in (0, link._COMPRESSED_FRAGMENT):
+                    self.assertEqual(self.codec.fragment(packet_id, data, flag),
+                                     tuple(frames(packet_id, data, compressed=bool(flag))))
+
     def test_independent_connections_keep_distinct_packet_id_scopes(self):
         first = self.codec.open_receiver()
         second = self.codec.open_receiver()
