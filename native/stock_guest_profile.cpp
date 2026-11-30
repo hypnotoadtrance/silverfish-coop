@@ -635,11 +635,16 @@ namespace
             if (armor && armor->GetMetaClass().Get() == base &&
                 armor->GetObjectPropertyValue(armor->ContainerPtrToValuePtr<void>(preset->data)) == expected) return true;
         }
-        auto* map = field<U::FMapProperty>(options.type, STR("Starting_Armor_109_62DBA26E4A5E2A9843D8FB9F8A3D9B76"));
-        auto* armor = map ? U::CastField<U::FClassProperty>(map->GetValueProp()) : nullptr;
-        return armor && armor->GetMetaClass().Get() == base && authored_map_contains(options, map, [&](const void* pair) {
-            return armor->GetObjectPropertyValue(armor->ContainerPtrToValuePtr<void>(pair)) == expected;
-        });
+        auto* array = field<U::FArrayProperty>(options.type, STR("Starting_Armor_109_62DBA26E4A5E2A9843D8FB9F8A3D9B76"));
+        auto* armor = array ? U::CastField<U::FClassProperty>(array->GetInner()) : nullptr;
+        if (!armor || armor->GetMetaClass().Get() != base || armor->GetArrayDim() != 1 ||
+            armor->GetOffset_Internal() != 0 || armor->GetSize() != sizeof(U::UObject*)) return false;
+        U::FScriptArrayHelper outfits(array, array->ContainerPtrToValuePtr<void>(options.data));
+        const int count = outfits.Num();
+        if (count < 0 || count > 128) return false;
+        for (int index = 0; index < count; ++index)
+            if (armor->GetObjectPropertyValue(outfits.GetRawPtr(index)) == expected) return true;
+        return false;
     }
 
     bool set_character(const Character& stock, const Wire& wire, const Character& options, const std::optional<Character>& preset)

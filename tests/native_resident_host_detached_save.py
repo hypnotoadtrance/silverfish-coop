@@ -53,6 +53,11 @@ CREATOR_APPEARANCE = (
 )
 CREATOR_PROFILE = "kit2|Fem_02|1.0000|Looking_Around_Slow|-|Patch_RedStar|WeirdLuck|M_NPC_Freelancer"
 STARTER_BAG = b"Random_GearBag_Starter.Random_GearBag_Starter_C"
+ARMORED_CREATOR_PROFILE = (
+    "kit3|Fem_02|1.0000|Looking_Around_Slow|Armor_ExpiditionLight|Patch_RedStar|WeirdLuck|M_NPC_Freelancer"
+)
+CREATOR_WEIRD_BAG = b"/Game/Classes/Items/HyperRandom_GearBag_Starter.HyperRandom_GearBag_Starter_C"
+CREATOR_ARMOR = b"/Game/Classes/Armor_Items/Armor_ExpiditionLight.Armor_ExpiditionLight_C"
 
 
 def fingerprint(profile, campaign=None):
@@ -157,10 +162,12 @@ async def verify_creator_bootstrap(client):
     assert all(expected in profile for expected in (
         CREATOR_NAME.encode(), b"WeirdLuck", b"Fem_02", b"SM_Head_UV_01",
     )), profile[:1024]
-    bags = [item for item in items if STARTER_BAG in item]
+    bags = [item for item in items if CREATOR_WEIRD_BAG in item]
     assert len(bags) == 1 and bags[0].startswith(b"item\tbackpack\t"), bags
+    armor = [item.split(b"\t", 5) for item in items if item.startswith(b"item\tarmor\t")]
+    assert len(armor) == 1 and armor[0][2] == b"0" and armor[0][4] == CREATOR_ARMOR, armor
     return {"profile_sha256": sha256(profile).hexdigest(), "starter_row_sha256": sha256(bags[0]).hexdigest(),
-            "verified": True}
+            "armor_row_sha256": sha256(b"\t".join(armor[0])).hexdigest(), "verified": True}
 
 
 def worker_events(control, *, since=None):
@@ -402,7 +409,9 @@ async def observe_host(work, engine, host, *, pause_exit=None):
             status = host.store.status()
             state = character_state(status, character)
             assert not state.get("native_guest_save") and not status["leases"], status["leases"]
-            assert (state.get("creator_appearance"), state.get("creator_profile")) == (CREATOR_APPEARANCE, CREATOR_PROFILE)
+            assert (state.get("creator_appearance"), state.get("creator_profile")) == (
+                CREATOR_APPEARANCE, ARMORED_CREATOR_PROFILE,
+            )
             await host.store.checkpoint_async(status["world"], {},
                                              unleased_states={character: dict(state, health=STARTING_HEALTH)})
             baseline = fingerprint(profile, campaign)
@@ -576,7 +585,7 @@ async def verify_guest(title):
         if label == "first":
             created = await service._character_catalog(
                 connection.session(), CREATOR_NAME, uuid.uuid4().hex,
-                appearance=CREATOR_APPEARANCE, profile=CREATOR_PROFILE,
+                appearance=CREATOR_APPEARANCE, profile=ARMORED_CREATOR_PROFILE,
             )
             assert created["ok"] and created["character"]["name"] == CREATOR_NAME, created
             character = created["character"]["character_id"]
