@@ -16,6 +16,8 @@ namespace silverfish::stock_door_fixture
 #endif
     std::string_view press_with_focus(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
         const char*, std::string&);
+    std::string_view focus_only(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
+        const char*, std::string&);
 }
 
 namespace
@@ -310,7 +312,7 @@ namespace
     };
 
     std::string stock_crate_approach(U::AActor* guest, U::UObject* host, U::UObject* crate, U::UObject* box,
-                                    const FixtureVector& point, bool retry)
+                                    const FixtureVector& point, bool retry, std::optional<int> exact_turn = {})
     {
         constexpr auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
         auto* capsule = object_field(guest, STR("CapsuleComponent"));
@@ -344,6 +346,7 @@ namespace
         {
             for (int turn : turns)
             {
+                if (exact_turn && (turn != *exact_turn || distance != 125.)) continue;
                 const double angle = bearing + turn * std::numbers::pi / 180.;
                 const double x = point[0] + distance * std::cos(angle), y = point[1] + distance * std::sin(angle);
                 if (retry && std::hypot(x - original.X(), y - original.Y()) < 65.) continue;
@@ -462,20 +465,34 @@ namespace
             return "runtime_crate_fixture_pickup_box_unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!center) return "runtime_crate_fixture_pickup_center_unavailable";
+        const bool focus_only = verb == "pickup-check" || verb.starts_with("pickup-check-");
+        if (focus_only && session::world_package(world) != stock_crossroads_crate_map)
+            return "runtime_crate_fixture_pickup_focus_scope_unavailable";
         const bool approach_only = verb.starts_with("pickup-approach-");
         const auto side = approach_only ? verb.substr(16) : verb.starts_with("pickup-focus-") ? verb.substr(13) : "";
         std::string placement = "current";
-        if (side.size() == 1 && side.front() >= '0' && side.front() <= '3')
+        if (verb.starts_with("pickup-check-"))
+        {
+            constexpr std::array turns{0, 45, -45, 90, -90, 135, -135, 180};
+            const auto angle = verb.substr(13);
+            if (angle.size() != 1 || angle.front() < '0' || angle.front() > '7')
+                return "runtime_crate_fixture_pickup_verb_unavailable";
+            placement = stock_crate_approach(pawn, pawn, item, box, *center, false,
+                                            turns[static_cast<std::size_t>(angle.front() - '0')]);
+            if (placement != "stock_crate_approach_positioned") return placement;
+        }
+        else if (side.size() == 1 && side.front() >= '0' && side.front() <= '3')
         {
             std::size_t next = static_cast<std::size_t>(side.front() - '0');
             ZoneFixtureRequest local{request.token, "local", request.action, request.serial};
             placement = stock_board_approach(seat, local, item, *center, "runtime-crate-pickup-positioned", &next);
             if (approach_only || !placement.starts_with("runtime-crate-pickup-positioned\t")) return placement;
         }
-        else if (verb != "pickup-focus") return "runtime_crate_fixture_pickup_verb_unavailable";
+        else if (verb != "pickup-focus" && !focus_only) return "runtime_crate_fixture_pickup_verb_unavailable";
 
         std::string hit = "none";
-        const auto result = silverfish::stock_door_fixture::press_with_focus(pawn, box, *center, stock_crate_flag, hit);
+        const auto result = focus_only ? silverfish::stock_door_fixture::focus_only(pawn, box, *center, stock_crate_flag, hit)
+            : silverfish::stock_door_fixture::press_with_focus(pawn, box, *center, stock_crate_flag, hit);
         const auto location = pawn->K2_GetActorLocation();
         return std::format("runtime-crate-pickup-focus\t{}\t{}\t{:.1f},{:.1f},{:.1f}\t{:.1f},{:.1f},{:.1f}",
             result, hit, location.X(), location.Y(), location.Z(), (*center)[0], (*center)[1], (*center)[2]);

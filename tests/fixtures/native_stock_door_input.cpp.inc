@@ -136,7 +136,7 @@ namespace silverfish::stock_door_fixture
             : "stock_reload_hold_did_not_open";
     }
 
-    template <bool host>
+    template <bool host, bool dispatch = true>
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
                                         const char* private_flag, std::string* aimed_focus = nullptr
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
@@ -165,17 +165,20 @@ namespace silverfish::stock_door_fixture
             return host || (Clock::now() < binding.expires && resident_visit_matches());
         };
         if (!current()) return host ? unready("door_fixture_stock_scope_changed") : "door_fixture_guest_input_not_ready";
-        if constexpr (!host) prune_resident_presses(Clock::now());
         auto* action = binding.action.Get();
         auto* held = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
         ValueFactory factory;
-        if (event_depth || (!host && (resident.count || resident_sequence == max_sequence)))
-            return unready("door_fixture_stock_input_busy");
-        if (!held) return unready("door_fixture_stock_held_field_unavailable");
-        if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");
-        if (!binding.completed.function.Get()) return unready("door_fixture_stock_completed_wrapper_unavailable");
-        if (!factory.bind(action, binding.started.value->GetStruct().Get()))
-            return unready("door_fixture_stock_input_value_unavailable");
+        if constexpr (dispatch)
+        {
+            if constexpr (!host) prune_resident_presses(Clock::now());
+            if (event_depth || (!host && (resident.count || resident_sequence == max_sequence)))
+                return unready("door_fixture_stock_input_busy");
+            if (!held) return unready("door_fixture_stock_held_field_unavailable");
+            if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");
+            if (!binding.completed.function.Get()) return unready("door_fixture_stock_completed_wrapper_unavailable");
+            if (!factory.bind(action, binding.started.value->GetStruct().Get()))
+                return unready("door_fixture_stock_input_value_unavailable");
+        }
 
         auto* camera = object_field(pawn, STR("Camera"));
         auto* trace = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:LookTrace"));
@@ -243,23 +246,27 @@ namespace silverfish::stock_door_fixture
         std::string_view result = "door_fixture_stock_focus_missed_exact_knob";
         if (component == knob)
         {
-            const auto before = resident_sequence;
-            factory.dispatch(pawn, action, binding.started, true
+            if constexpr (!dispatch) result = "stock_focus_matched";
+            else
+            {
+                const auto before = resident_sequence;
+                factory.dispatch(pawn, action, binding.started, true
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
-                , timing ? &timing->dispatched_us : nullptr
+                    , timing ? &timing->dispatched_us : nullptr
 #endif
-                );
-            if (!current()) return "door_fixture_input_owner_changed";
-            factory.dispatch(pawn, action, binding.completed, false);
-            if (!current()) return "door_fixture_input_owner_changed";
-            held->SetPropertyValueInContainer(pawn, false);
-            result = (host || (resident_sequence == before + 1 && resident.count == 1 &&
-                resident.receipts[resident.first].focus.Get() == knob))
-                ? "stock_interact_pressed" : "door_fixture_exact_press_not_recorded";
+                    );
+                if (!current()) return "door_fixture_input_owner_changed";
+                factory.dispatch(pawn, action, binding.completed, false);
+                if (!current()) return "door_fixture_input_owner_changed";
+                held->SetPropertyValueInContainer(pawn, false);
+                result = (host || (resident_sequence == before + 1 && resident.count == 1 &&
+                    resident.receipts[resident.first].focus.Get() == knob))
+                    ? "stock_interact_pressed" : "door_fixture_exact_press_not_recorded";
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
-            if constexpr (!host)
-                if (timing && result == "stock_interact_pressed") timing->sequence = resident_sequence;
+                if constexpr (!host)
+                    if (timing && result == "stock_interact_pressed") timing->sequence = resident_sequence;
 #endif
+            }
         }
         restore.set(camera, saved);
         pawn->ProcessEvent(trace, nullptr);
@@ -286,6 +293,12 @@ namespace silverfish::stock_door_fixture
                                      const char* private_flag, std::string& focus)
     {
         return press_stock<false>(pawn, knob, target, private_flag, &focus);
+    }
+
+    std::string_view focus_only(U::UObject* pawn, U::UObject* box, const std::array<double, 3>& target,
+                                const char* private_flag, std::string& focus)
+    {
+        return press_stock<false, false>(pawn, box, target, private_flag, &focus);
     }
 
     std::string_view press_host(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,

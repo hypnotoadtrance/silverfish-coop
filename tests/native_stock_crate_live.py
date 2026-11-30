@@ -726,6 +726,43 @@ async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, l
         raise
 
 
+async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, phase, before=None):
+    item, projected = select_claim(roll)
+    replica = client.last_game.get(native_world_loot.KEY, {}).get(projected)
+    scope = (identity["session"], identity["visit"], identity["map"], identity["pawn"])
+    assert client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == identity["scope"]
+    assert replica and (replica["id"], replica["class_path"], replica["pawn"], replica["map"], replica["epoch"]) == (
+        projected, item["class_path"], identity["pawn"], identity["map"], client.world_loot.epoch), replica
+    actor = replica["actor"]
+    candidates = (before["side"],) if before else range(8)
+    attempts = []
+    selected = None
+    try:
+        for side in candidates:
+            raw = (await fixture.action(197, f"pickup-check-{side}|{actor}")).decode("ascii", errors="backslashreplace")
+            observation = {"side": side, "readback": raw}
+            attempts.append(observation)
+            if raw.startswith("crate_fixture_stock_approach_not_found:"):
+                continue
+            fields = raw.split("\t")
+            assert len(fields) == 5 and fields[0] == "runtime-crate-pickup-focus", raw
+            _, result, hit, *positions = fields
+            approach, target = (tuple(map(float, value.split(","))) for value in positions)
+            assert all(len(point) == 3 and all(map(math.isfinite, point)) for point in (approach, target)), raw
+            observation.update(approach=approach, target=target, focus=hit)
+            if result == "stock_focus_matched":
+                assert hit == actor.rsplit(".", 1)[-1] + ".Box", (actor, raw)
+                selected = observation
+                break
+            assert result in {"door_fixture_stock_focus_missed_exact_knob", "door_fixture_guest_not_at_knob"}, raw
+    finally:
+        runtime.write_json(shared / f"a-stock-streamed-runtime-crate-focus-{phase}.json", {
+            **identity, "actor": actor, "crate": roll["crate"], "guid": item["guid"], "projection": projected,
+            "attempts": attempts, "selected": selected,
+        })
+    return selected
+
+
 async def guest_runtime(shared, fixture, client, identity, *, stream=None, level=None):
     stem = "stock-streamed-runtime-crate" if stream else "stock-runtime-crate"
     area = identity["map"]
@@ -782,6 +819,7 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
                    "the exact runtime crate item projections", timeout=8)
     runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll, "projected": sorted(projected)})
     if stream:
+        focus_before = await streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, "before-hide")
         away = await wait_message(shared, f"b-{stem}-hide-ready.json", identity)
         await await_stock_guest_prop_approach(client, away["position"], identity=identity, tolerance=35,
                                               label="a safe pose outside the streamed crate level")
@@ -800,6 +838,12 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
                                               label="the same streamed crate pickup approach")
         await wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll)
         runtime.write_json(shared / f"a-{stem}-shown.json", {**identity, "crate": crate, "roll": roll})
+        focus_after = await streamed_runtime_pickup_focus(
+            shared, fixture, client, identity, roll, "after-show", before=focus_before)
+        assert focus_after, f"The restored Toolbox item had no exact stock pickup focus (before hide: {focus_before!r})"
+        if focus_before:
+            assert math.dist(focus_before["approach"], focus_after["approach"]) <= 3., (focus_before, focus_after)
+            assert math.dist(focus_before["target"], focus_after["target"]) <= .5, (focus_before, focus_after)
     claim = await guest_claim(shared, fixture, client, identity, stem=stem, roll=roll)
     await wait_message(shared, f"b-{stem}-retired.json", identity)
     await wait_for(lambda: crate not in client.last_game.get("native_loot_crates", {})
