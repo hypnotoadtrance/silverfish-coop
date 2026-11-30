@@ -141,8 +141,9 @@ class FakeSteam:
         return callbacks
 
     def receive_datagrams(self):
-        messages, self.messages = self.messages, []
-        return messages
+        capacity = steamworks._MAX_DATAGRAMS
+        messages, self.messages = self.messages[:capacity], self.messages[capacity:]
+        return messages, len(messages) == capacity
 
     def close(self):
         self.closed = True
@@ -186,7 +187,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         def read_batch():
             packets = burst[:batch_size]
             del burst[:batch_size]
-            return packets
+            return packets, len(packets) == batch_size
 
         def poll_callbacks():
             callbacks.append(len(arrived))
@@ -221,6 +222,121 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(tunnel.pending_invites.get_nowait(), LOBBY + 1)
         roster.assert_called_once()
+
+    async def test_sdk_filtered_batch_drains_and_refreshes_roster_before_reading_again(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+        tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+        platform.members.update((HOST, GUEST))
+        current = Mock()
+        tunnel._host_flows[GUEST, 1] = relay._HostFlow(current, relay.time.monotonic())
+        waits = []
+        packet = _HEADER.pack(_MAGIC, LOBBY, 1)
+        update = struct.pack("<QQQI4x", LOBBY, OUTSIDER, OUTSIDER, 1)
+
+        def read():
+            if not waits:
+                return [(GUEST, packet + b"first")], True
+            self.assertEqual(waits, [0])
+            self.assertIn(OUTSIDER, tunnel._members)
+            return [(GUEST, packet + b"second")], False
+
+        async def sleep(interval):
+            waits.append(interval)
+            if interval == 0:
+                platform.members.add(OUTSIDER)
+                api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, update, 0))
+            else:
+                tunnel.close()
+
+        with (patch.object(api, "receive_datagrams", side_effect=read),
+              patch.object(relay.asyncio, "sleep", side_effect=sleep)):
+            await tunnel.run()
+        self.assertEqual([call.args for call in current.sendto.call_args_list], [(b"first",), (b"second",)])
+        self.assertEqual(waits, [0, relay._POLL_INTERVAL])
+        self.assertEqual(tunnel.pressure_counters()["full_receive_batches"], 1)
+
+    async def test_slow_new_peer_socket_does_not_delay_an_established_peer(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+        tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+        platform.members.update((HOST, GUEST, OUTSIDER))
+        established = Mock()
+        tunnel._host_flows[GUEST, 1] = relay._HostFlow(established, relay.time.monotonic())
+        pending = Mock()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def open_endpoint(protocol, *, remote_addr):
+            self.assertEqual(remote_addr, tunnel._host)
+            started.set()
+            await release.wait()
+            return pending, protocol()
+
+        incoming = [bytes([index]) for index in range(relay._MAX_OPENING_PACKETS + 1)]
+        api.messages.extend((OUTSIDER, _HEADER.pack(_MAGIC, LOBBY, 2) + payload) for payload in incoming)
+        api.messages.append((GUEST, _HEADER.pack(_MAGIC, LOBBY, 1) + b"combat"))
+        with patch.object(asyncio.get_running_loop(), "create_datagram_endpoint", side_effect=open_endpoint) as bind:
+            runner = asyncio.create_task(tunnel.run())
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                established.sendto.assert_called_once_with(b"combat")
+                pending.sendto.assert_not_called()
+                task = tunnel._opening_host_flows[OUTSIDER, 2].task
+                release.set()
+                await asyncio.wait_for(asyncio.shield(task), 1)
+                self.assertIs(tunnel._host_flows[OUTSIDER, 2].transport, pending)
+                self.assertEqual([call.args[0] for call in pending.sendto.call_args_list], incoming[:-1])
+                self.assertEqual(tunnel.pressure_counters()["receive_unforwarded_messages"], 1)
+                self.assertEqual(tunnel.pressure_counters()["receive_unforwarded_bytes"], _HEADER.size + 1)
+                bind.assert_awaited_once()
+            finally:
+                tunnel.close()
+                await asyncio.wait_for(runner, 1)
+
+    async def test_roster_removal_discards_a_socket_that_completes_after_cancellation(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+        tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+        platform.members.update((HOST, GUEST))
+        tunnel._refresh_roster()
+        self.addCleanup(tunnel.close)
+        started = asyncio.Event()
+        late = Mock()
+
+        async def bind(protocol, **_):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return late, protocol()
+
+        packet = _HEADER.pack(_MAGIC, LOBBY, 1) + b"old session"
+        with patch.object(asyncio.get_running_loop(), "create_datagram_endpoint", side_effect=bind):
+            tunnel._receive(GUEST, packet)
+            opening = tunnel._opening_host_flows[GUEST, 1]
+            await asyncio.wait_for(started.wait(), 1)
+            platform.members.remove(GUEST)
+            tunnel._callback(steamworks.LOBBY_CHAT_UPDATE,
+                             struct.pack("<QQQI4x", LOBBY + 1, GUEST, GUEST, 2), 0)
+            self.assertIs(tunnel._opening_host_flows[GUEST, 1], opening)
+            tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, b"short callback", 0)
+            self.assertIs(tunnel._opening_host_flows[GUEST, 1], opening)
+            tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0)
+            self.assertFalse(tunnel._opening_host_flows)
+            self.assertNotIn(GUEST, tunnel._members)
+            # A quick rejoin cannot make the previous opening eligible again.
+            platform.members.add(GUEST)
+            tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 1), 0)
+            await asyncio.wait_for(asyncio.shield(opening.task), 1)
+        late.close.assert_called_once()
+        late.sendto.assert_not_called()
+        self.assertNotIn((GUEST, 1), tunnel._host_flows)
+        self.assertEqual(tunnel.pressure_counters()["receive_unforwarded_messages"], 1)
+        self.assertEqual(tunnel.pressure_counters()["receive_unforwarded_bytes"], len(packet))
 
     async def test_retry_reuses_timed_out_join_and_recovers_its_missing_callback(self):
         platform = Platform()
@@ -394,15 +510,16 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             "game_build": "test-build",
         }
         catalog_request = dict(request, catalog=True, guest_id="steam-catalog")
+        newcomer_request = dict(request, guest_id="steam-newcomer", character_id="newcomer-character")
 
         def admit(candidate):
             if candidate == catalog_request:
                 return {"accepted": True, "game_access": False, "catalog_version": 1}
-            if candidate == request:
-                return {"accepted": True, "character_id": request["character_id"]}
+            if candidate in (request, newcomer_request):
+                return {"accepted": True, "character_id": candidate["character_id"]}
             return {"accepted": False, "reason": "unexpected_guest"}
 
-        relay = await link.start_host("127.0.0.1", 0, *host_address, identity, admit)
+        relay = await link.start_host("127.0.0.1", 0, *host_address, identity, admit, max_game_guests=2)
         self.addAsyncCleanup(relay.close)
         await host.host(relay.address[1], fingerprint=fingerprint)
         route = await guest.join(LOBBY)
@@ -417,12 +534,36 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             route.host, route.port, identity.certificate_pem, request,
         ))["accepted"])
         self.assertTrue(relay.connected(request["guest_id"]))
-        data, reply = secrets.token_bytes(4097), secrets.token_bytes(4097)
-        unreal_guest.sendto(data, client.address)
-        forwarded, source = await host_inbox.receive()
-        self.assertEqual(forwarded, data)
-        unreal_host.sendto(reply, source)
-        self.assertEqual(await guest_inbox.receive(), (reply, client.address))
+        newcomer_tunnel = await self.start(platform.client(OUTSIDER))
+        newcomer_route = await newcomer_tunnel.join(LOBBY)
+        newcomer = await link.start_client()
+        self.addAsyncCleanup(newcomer.close)
+        started, finish_opening = asyncio.Event(), asyncio.Event()
+        open_endpoint = asyncio.get_running_loop().create_datagram_endpoint
+
+        async def pause_new_steam_flow(protocol, *args, **kwargs):
+            if kwargs.get("remote_addr") == relay.address:
+                started.set()
+                await finish_opening.wait()
+            return await open_endpoint(protocol, *args, **kwargs)
+
+        with patch.object(asyncio.get_running_loop(), "create_datagram_endpoint", side_effect=pause_new_steam_flow):
+            entering = asyncio.create_task(newcomer.connect(
+                newcomer_route.host, newcomer_route.port, identity.certificate_pem, newcomer_request,
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                data, reply = secrets.token_bytes(4097), secrets.token_bytes(4097)
+                unreal_guest.sendto(data, client.address)
+                forwarded, source = await host_inbox.receive()
+                self.assertEqual(forwarded, data)
+                unreal_host.sendto(reply, source)
+                self.assertEqual(await guest_inbox.receive(), (reply, client.address))
+                self.assertFalse(entering.done())
+            finally:
+                finish_opening.set()
+                admitted = await asyncio.wait_for(entering, 2)
+            self.assertTrue(admitted["accepted"])
         poses = asyncio.Queue()
         relay.set_prop_pose_handler(lambda guest_id, packet: poses.put_nowait((guest_id, packet)))
         pose = b"\xab" * 58

@@ -90,12 +90,15 @@ class SteamworksTests(unittest.TestCase):
         self.assertEqual(api.join_lobby(17), 25)
         created = struct.pack("<i4xQ", 1, 42)
         invited = struct.pack("<QQ", 43, 44)
+        roster = struct.pack("<QQQI4x", 43, 44, 44, 1)
         dll.results.update({24: created, 25: None})
         dll.callbacks.extend([(703, struct.pack("<QiI", 999, 513, 16)),
                               (703, struct.pack("<QiI", 24, 513, 16)), (333, invited),
-                              (703, struct.pack("<QiI", 25, 504, 24)), (500, b"other")])
-        self.assertEqual(api.poll_callbacks(), [(513, created, 24), (333, invited, 0), (504, b"", 25)])
-        self.assertEqual(dll.SteamAPI_ManualDispatch_FreeLastCallback.call_count, 5)
+                              (703, struct.pack("<QiI", 25, 504, 24)), (500, b"other"),
+                              (steamworks.LOBBY_CHAT_UPDATE, roster)])
+        self.assertEqual(api.poll_callbacks(), [(513, created, 24), (333, invited, 0), (504, b"", 25),
+                                                (steamworks.LOBBY_CHAT_UPDATE, roster, 0)])
+        self.assertEqual(dll.SteamAPI_ManualDispatch_FreeLastCallback.call_count, 6)
         self.assertEqual(dll.SteamAPI_ManualDispatch_GetAPICallResult.call_count, 2)
 
     def test_creates_each_steam_lobby_type_explicitly(self):
@@ -162,16 +165,18 @@ class SteamworksTests(unittest.TestCase):
         peer = 76561198000000003
         one = steamworks._MessagePrefix(data=C.addressof(payload), size=7)
         one.peer.data[:8] = peer.to_bytes(8, "little")
-        oversize = steamworks._MessagePrefix(data=C.addressof(payload), size=steamworks.MAX_DATAGRAM + 1)
+        oversized = [steamworks._MessagePrefix(data=C.addressof(payload), size=steamworks.MAX_DATAGRAM + 1)
+                     for _ in range(steamworks._MAX_DATAGRAMS - 1)]
 
         def receive(messages, channel, out, capacity):
             out[0] = C.pointer(one)
-            out[1] = C.pointer(oversize)
-            return 2
+            for index, invalid in enumerate(oversized, 1):
+                out[index] = C.pointer(invalid)
+            return capacity
 
         dll.SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel.side_effect = receive
-        self.assertEqual(api.receive_datagrams(), [(peer, b"abc\x00def")])
-        self.assertEqual(dll.SteamAPI_SteamNetworkingMessage_t_Release.call_count, 2)
+        self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
+        self.assertEqual(dll.SteamAPI_SteamNetworkingMessage_t_Release.call_count, steamworks._MAX_DATAGRAMS)
 
     def test_presence_cleanup_does_not_modify_another_connect_key(self):
         dll = _Dll()

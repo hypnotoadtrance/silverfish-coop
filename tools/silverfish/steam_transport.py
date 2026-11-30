@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .runtime import MOD_VERSION
-from .steamworks import _MAX_DATAGRAMS
+from .steamworks import LOBBY_CHAT_UPDATE
 
 if TYPE_CHECKING:
     from .steamworks import Steamworks
@@ -29,11 +29,13 @@ _BUILD_KEY = "silverfishcoop-build"
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):{_FINGERPRINT.pattern}")
 _HEADER = struct.Struct("!4sQQ")
+_ROSTER_UPDATE = struct.Struct("<QQQI4x")
 _MAGIC = b"SFQ1"
 _MAX_PACKET = 4096 - _HEADER.size
 _MAX_MEMBERS = 5
 _PUBLIC_LIMIT = 12
 _MAX_PEER_FLOWS = 16
+_MAX_OPENING_PACKETS = 8
 _MAX_MEASURED_PEERS = 16
 _FLOW_IDLE = 45.0
 _LOBBY_TIMEOUT = 12.0
@@ -45,7 +47,6 @@ _CALLBACK_INVITE = 333
 _CALLBACK_FRIEND_JOIN = 337
 _CALLBACK_ENTER = 504
 _CALLBACK_MATCH_LIST = 510
-_CALLBACK_ROSTER = 506
 _CALLBACK_CREATED = 513
 _CALLBACK_SESSION_REQUEST = 1251
 
@@ -120,6 +121,12 @@ class _PeerTraffic:
     received_bytes: int = 0
 
 
+@dataclass(slots=True)
+class _OpeningHostFlow:
+    packets: list[bytes]
+    task: asyncio.Task[None] | None = None
+
+
 class _Udp(asyncio.DatagramProtocol):
     def __init__(self, receive: Callable[[bytes, tuple[str, int]], None]) -> None:
         self.receive = receive
@@ -148,6 +155,7 @@ class SteamTransport:
         self._members: set[int] = set()
         self._sessions: set[int] = set()
         self._host_flows: dict[tuple[int, int], _HostFlow] = {}
+        self._opening_host_flows: dict[tuple[int, int], _OpeningHostFlow] = {}
         self._guest_flows: dict[int, _GuestFlow] = {}
         self._guest_sources: dict[tuple[str, int], int] = {}
         self._calls: dict[int, _LobbyCall] = {}
@@ -395,6 +403,8 @@ class SteamTransport:
         for flow in self._host_flows.values():
             flow.transport.close()
         self._host_flows.clear()
+        for key in tuple(self._opening_host_flows):
+            self._cancel_opening_host_flow(key)
         self._guest_flows.clear()
         self._guest_sources.clear()
         self._members.clear()
@@ -447,6 +457,9 @@ class SteamTransport:
             if key[0] not in members:
                 flow.transport.close()
                 del self._host_flows[key]
+        for key in tuple(self._opening_host_flows):
+            if key[0] not in members:
+                self._cancel_opening_host_flow(key)
 
     def _send(self, peer: int, token: int, payload: bytes) -> None:
         if self._allowed(peer) and 0 < len(payload) <= _MAX_PACKET:
@@ -485,8 +498,8 @@ class SteamTransport:
             self._guest_flows[token].seen = now
         self._send(owner, token, payload)
 
-    async def _receive(self, peer: int, packet: bytes) -> None:
-        if not self._allowed(peer) or not _HEADER.size < len(packet) <= _HEADER.size + _MAX_PACKET:
+    def _receive(self, peer: int, packet: bytes) -> None:
+        if not _HEADER.size < len(packet) <= _HEADER.size + _MAX_PACKET or not self._allowed(peer):
             return
         magic, lobby, token = _HEADER.unpack_from(packet)
         if magic != _MAGIC or lobby != self.lobby or token == 0:
@@ -497,43 +510,83 @@ class SteamTransport:
             totals = self._peer_totals(peer)
             totals.received_messages += 1
             totals.received_bytes += len(packet)
+        payload = packet[_HEADER.size:]
         try:
-            forwarded = await self._forward_incoming(peer, token, packet[_HEADER.size:])
+            if self._forward_incoming(peer, token, payload):
+                return
         except OSError:
-            forwarded = False
-        if not forwarded:
-            self._pressure["receive_unforwarded_messages"] += 1
-            self._pressure["receive_unforwarded_bytes"] += len(packet)
+            pass
+        self._drop_incoming(payload)
 
-    async def _forward_incoming(self, peer: int, token: int, payload: bytes) -> bool:
-        now = time.monotonic()
+    def _drop_incoming(self, payload: bytes) -> None:
+        self._pressure["receive_unforwarded_messages"] += 1
+        self._pressure["receive_unforwarded_bytes"] += _HEADER.size + len(payload)
+
+    def _forward_incoming(self, peer: int, token: int, payload: bytes) -> bool:
         if self._host is not None:
             key = (peer, token)
-            flow = self._host_flows.get(key)
-            if flow is None:
-                peer_flows = [existing for existing in self._host_flows if existing[0] == peer]
-                if len(peer_flows) >= _MAX_PEER_FLOWS:
-                    oldest = min(peer_flows, key=lambda existing: self._host_flows[existing].seen)
-                    self._host_flows.pop(oldest).transport.close()
-                generation = self._generation
-                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                    lambda: _Udp(lambda data, _: self._host_udp(generation, key, data)), remote_addr=self._host,
-                )
-                if generation != self._generation:
-                    transport.close()
+            if (flow := self._host_flows.get(key)) is not None:
+                flow.seen = time.monotonic()
+                flow.transport.sendto(payload)
+            elif (opening := self._opening_host_flows.get(key)) is not None:
+                if len(opening.packets) >= _MAX_OPENING_PACKETS:
                     return False
-                flow = self._host_flows[key] = _HostFlow(transport, now)
-            flow.seen = now
-            flow.transport.sendto(payload)
+                opening.packets.append(payload)
+            else:
+                if sum(existing[0] == peer for existing in self._opening_host_flows) >= _MAX_PEER_FLOWS:
+                    return False
+                # A new loopback socket must never hold up already connected peers.
+                opening = self._opening_host_flows[key] = _OpeningHostFlow([payload])
+                opening.task = asyncio.create_task(self._open_host_flow(key, self._host, self._generation, opening))
             return True
-        elif self._guest is not None and (flow := self._guest_flows.get(token)) is not None:
-            flow.seen = now
+        if self._guest is not None and (flow := self._guest_flows.get(token)) is not None:
+            flow.seen = time.monotonic()
             self._guest.sendto(payload, flow.source)
             return True
         return False
 
-    def _host_udp(self, generation: int, key: tuple[int, int], payload: bytes) -> None:
-        if generation == self._generation and (flow := self._host_flows.get(key)) is not None:
+    async def _open_host_flow(self, key: tuple[int, int], host: tuple[str, int], generation: int,
+                              opening: _OpeningHostFlow) -> None:
+        flow = None
+        try:
+            try:
+                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: _Udp(lambda data, _: self._host_udp(key, flow, data)), remote_addr=host,
+                )
+            except (OSError, RuntimeError):
+                return
+            peer, _ = key
+            if (generation != self._generation or self._opening_host_flows.get(key) is not opening
+                    or not self._allowed(peer)):
+                transport.close()
+                return
+            peer_flows = [existing for existing in self._host_flows if existing[0] == peer]
+            if len(peer_flows) >= _MAX_PEER_FLOWS:
+                oldest = min(peer_flows, key=lambda existing: self._host_flows[existing].seen)
+                self._host_flows.pop(oldest).transport.close()
+            flow = self._host_flows[key] = _HostFlow(transport, time.monotonic())
+            for payload in opening.packets:
+                try:
+                    transport.sendto(payload)
+                except OSError:
+                    self._drop_incoming(payload)
+            opening.packets.clear()
+        finally:
+            if self._opening_host_flows.get(key) is opening:
+                del self._opening_host_flows[key]
+            for payload in opening.packets:
+                self._drop_incoming(payload)
+
+    def _cancel_opening_host_flow(self, key: tuple[int, int]) -> None:
+        opening = self._opening_host_flows.pop(key)
+        for payload in opening.packets:
+            self._drop_incoming(payload)
+        opening.packets.clear()
+        if opening.task is not None:
+            opening.task.cancel()
+
+    def _host_udp(self, key: tuple[int, int], flow: _HostFlow | None, payload: bytes) -> None:
+        if flow is not None and self._host_flows.get(key) is flow:
             flow.seen = time.monotonic()
             self._send(*key, payload)
 
@@ -587,8 +640,10 @@ class SteamTransport:
             connect, separator, _ = data[8:].partition(b"\x00")
             if separator and (match := re.fullmatch(rb"\+connect_lobby ([0-9]{1,20})", connect)):
                 self._invite(int(match[1]))
-        elif callback == _CALLBACK_ROSTER and self.lobby is not None:
-            self._refresh_roster()
+        elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
+            lobby, _, _, _ = _ROSTER_UPDATE.unpack(data)
+            if lobby == self.lobby:
+                self._refresh_roster()
         elif callback == _CALLBACK_SESSION_REQUEST:
             self._refresh_roster()
             peer = self.api.callback_peer(data)
@@ -614,10 +669,10 @@ class SteamTransport:
                     for handle, call in tuple(self._calls.items()):
                         if call.callback == _CALLBACK_ENTER and (result := self.api.take_join_result(handle)) is not None:
                             self._callback(*result)
-                packets = self.api.receive_datagrams()
+                packets, full = self.api.receive_datagrams()
                 for peer, packet in packets:
-                    await self._receive(peer, packet)
-                if self.lobby is not None and len(packets) == _MAX_DATAGRAMS:
+                    self._receive(peer, packet)
+                if self.lobby is not None and full:
                     self._pressure["full_receive_batches"] += 1
                     if drained_batches < _MAX_DRAIN_BATCHES - 1:
                         drained_batches += 1

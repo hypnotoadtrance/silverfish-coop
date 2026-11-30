@@ -12,6 +12,7 @@ from threading import get_ident
 APP_ID = 2941710
 LOBBY_CREATED = 513
 LOBBY_ENTER = 504
+LOBBY_CHAT_UPDATE = 506
 LOBBY_MATCH_LIST = 510
 LOBBY_JOIN_REQUESTED = 333
 RICH_PRESENCE_JOIN_REQUESTED = 337
@@ -22,7 +23,8 @@ MAX_DATAGRAM = 4096
 _STEAM_API_CALL_COMPLETED = 703
 _CALL_RESULT = struct.Struct("<QiI")
 _CALL_RESULT_SIZE = {LOBBY_CREATED: 16, LOBBY_ENTER: 24, LOBBY_MATCH_LIST: 4}
-_EVENTS = {LOBBY_ENTER, LOBBY_JOIN_REQUESTED, RICH_PRESENCE_JOIN_REQUESTED, SESSION_REQUEST, SESSION_FAILED}
+_EVENTS = {LOBBY_ENTER, LOBBY_JOIN_REQUESTED, RICH_PRESENCE_JOIN_REQUESTED, LOBBY_CHAT_UPDATE,
+           SESSION_REQUEST, SESSION_FAILED}
 _MAX_CALLBACKS = 128
 _MAX_DATAGRAMS = 64
 _MAX_PENDING_CALLS = 32
@@ -412,12 +414,13 @@ class Steamworks:
         flags = _SEND_UNRELIABLE_NO_NAGLE | _SEND_AUTO_RESTART_BROKEN_SESSION
         return self._send(self._messages, C.byref(self._identity(peer)), payload, len(data), flags, _COOP_CHANNEL) == _RESULT_OK
 
-    def receive_datagrams(self) -> list[tuple[int, bytes]]:
+    def receive_datagrams(self) -> tuple[list[tuple[int, bytes]], bool]:
+        """Return the copied datagrams and whether the SDK filled its receive batch."""
         self._require_open()
         batch = _MessageBatch()
         count = self._receive(self._messages, _COOP_CHANNEL, batch, _MAX_DATAGRAMS)
         if not 0 < count <= _MAX_DATAGRAMS:
-            return []
+            return [], False
         try:
             received = []
             for message in batch[:count]:
@@ -426,7 +429,7 @@ class Steamworks:
                 frame = message.contents
                 if frame.data and 0 < frame.size <= MAX_DATAGRAM and (peer := self._get_peer(C.byref(frame.peer))):
                     received.append((peer, C.string_at(frame.data, frame.size)))
-            return received
+            return received, count == _MAX_DATAGRAMS
         finally:
             for message in batch[:count]:
                 if message:
