@@ -102,7 +102,7 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
     if resident and crate in host.party.get(native_loot.STATE_KEY, {}):
         replenish = getattr(host, "resident_crate_replenishment", None)
         if replenish is not None:
-            await replenish.sync(host, bridge, crate=crate)
+            await replenish.require_resolved(host, bridge, crate)
             if (host.stopping or host.transitioning or host.native_checkpoint_unsafe or host.party["wipe"]
                     or area != host.last_game.get("map") or outcome["epoch"] != host.zone_epoch
                     or native_loot._scope(host, character) != pawn):
@@ -121,7 +121,7 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
         raise party.RuleError("operation_id_conflict")
     if existing := rolls.get(crate):
         if crate in native_loot._replenished(host.last_game, rolls):
-            raise party.RuleError("native_loot_replenishment_pending")
+            raise party.RuleError(native_loot.REPLENISHMENT_PENDING)
         return {"native_loot_roll": native_loot.public_roll(existing)}
     slot = native_host_save.new_slot()
     arguments = tuple(value for item, text in zip(outcome["items"], outcome["typed"], strict=True)

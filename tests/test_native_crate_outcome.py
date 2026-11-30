@@ -113,6 +113,43 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
             await transfer.accept(self.host, self.bridge, "guest", body, operation)
         self.bridge.command.assert_awaited_once()
 
+    async def test_guest_first_open_holds_the_old_roll_until_stock_revisit_is_resolved(self):
+        observer = native_loot.ResidentCrateReplenishment()
+        self.host.resident_crate_replenishment = observer
+        self.host.resident_native_host = True
+        self.host.last_game.update(save_scope="5" * 32, pawns={"local": {"name": "host pawn"}})
+        old = transfer.observed_roll(self.crate, OBSERVATORY, "host", "a" * 32, self.outcome)
+        self.host.party[native_loot.STATE_KEY] = {self.crate: old}
+        self.assertEqual(native_loot.published_for_host(self.host, OBSERVATORY), {})
+
+        statuses = iter((None, {self.crate: "unavailable"}, {self.crate: "replenished"}))
+
+        async def native(action, *args, **options):
+            if action == native_loot.REPLENISHMENT_CHECK:
+                self.assertEqual(args[-1], self.crate)
+                return {native_loot.REPLENISHMENT_RESULTS: next(statuses)}
+            self.assertEqual(action, transfer.ADOPT)
+            pawn, crate, slot, character, *rows = args
+            self.assertEqual(character, "guest")
+            return await self.adopt(action, pawn, crate, slot, *rows)
+
+        self.bridge.command.side_effect = native
+        body = transfer.report_body(self.epoch, self.crate, self.outcome)
+        operation = "b" * 32
+        await observer.sync(self.host, self.bridge)
+        with self.assertRaisesRegex(party.RuleError, native_loot.REPLENISHMENT_PENDING):
+            await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(native_loot.published_for_host(self.host, OBSERVATORY), {})
+        self.assertEqual(self.host.party[native_loot.STATE_KEY][self.crate], old)
+        result = await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(result["native_loot_roll"]["id"], operation)
+        self.assertEqual(self.host.party[native_loot.RETIRED], {old["id"]: self.crate})
+        self.assertEqual(native_loot.published_for_host(self.host, OBSERVATORY), {self.crate: result["native_loot_roll"]})
+        self.assertEqual([call.args[0] for call in self.bridge.command.await_args_list],
+                         [native_loot.REPLENISHMENT_CHECK] * 3 + [transfer.ADOPT])
+        self.assertEqual([call.kwargs.get("skip_if_busy") for call in self.bridge.command.await_args_list],
+                         [True, False, False, None])
+
     async def test_resident_crate_adoption_and_claim_settle_once_in_memory(self):
         await self.check_resident_adoption_and_claim()
 
@@ -189,13 +226,26 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[
             RuntimeError("native_loot_crate_input_scope_unavailable"), projected,
         ]))
-        old, cursor = await native_world_loot.project_resident_runtime_crate(bridge, game, rolls, "scope", "")
+        old, cursor = await native_world_loot.project_resident_crate(bridge, game, rolls, "scope", "")
         self.assertIs(old, game)
         self.assertEqual((cursor, bridge.command.await_count), (stale, 1))
-        snapshot, cursor = await native_world_loot.project_resident_runtime_crate(bridge, game, rolls, "scope", cursor)
+        snapshot, cursor = await native_world_loot.project_resident_crate(bridge, game, rolls, "scope", cursor)
         self.assertIs(snapshot, projected)
         self.assertEqual((cursor, bridge.command.await_count), (ready, 2))
         self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], [stale, ready])
+
+    async def test_resident_projection_exhausts_only_the_matching_persistent_stock_roll(self):
+        recorded = self.crate
+        untouched = next(crate for crate, area in native_loot.CRATES.items() if area == OBSERVATORY and crate != recorded)
+        game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": "guest pawn"}},
+                "native_loot_crates": {name: {"state": "ready"} for name in (untouched, recorded)}}
+        reply = {**game, "native_loot_crates": {recorded: {"state": "exhausted", "map": OBSERVATORY, "crate": recorded}}}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=reply))
+        rolls = {recorded: {"map": OBSERVATORY, "crate": recorded}}
+        self.assertEqual(await native_world_loot.project_resident_crate(bridge, game, rolls, "scope", ""),
+                         (reply, recorded))
+        bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
+                                                timeout=1, update_status=False, skip_if_busy=True)
 
     async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
         session, character = "d" * 32, uuid.UUID(int=1)
@@ -277,6 +327,17 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "native_loot_outcome_unavailable"):
             await client.open_stock_crate(scope, "b" * 32, self.crate, 8)
         client.gameplay_action.assert_not_awaited()
+
+        operation = "c" * 32
+        receipt = {"native_loot_roll": transfer.observed_roll(self.crate, OBSERVATORY, str(character),
+                                                             operation, self.outcome)}
+        client.bridge.command.reset_mock()
+        client.gameplay_action.side_effect = [party.RuleError(native_loot.REPLENISHMENT_PENDING), receipt]
+        self.assertEqual(await client.open_stock_crate(scope, operation, self.crate, 9, {"outcome": self.outcome}), receipt)
+        first, second = client.gameplay_action.await_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[:2], (transfer.REPORT, operation))
+        client.bridge.command.assert_not_awaited()
 
     def test_resident_crate_and_pickup_inputs_keep_separate_scoped_queues(self):
         bridge = runtime.Bridge(None, None)

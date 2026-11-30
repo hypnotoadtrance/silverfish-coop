@@ -1059,14 +1059,15 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         other = dict(old_claim, id="3" * 32, result={"native_loot_crate": LEGACY_CRATE})
         host.party["receipts"]["host"] = [old_claim, other]
         native = SimpleNamespace(command=AsyncMock(side_effect=[
-            {native_loot.REPLENISHED: [OTHER_CRATE]}, {"ack": {"message": "stock loot escrows released"}},
+            {native_loot.REPLENISHMENT_RESULTS: {OTHER_CRATE: "replenished", LEGACY_CRATE: "retained"}},
+            {"ack": {"message": "stock loot escrows released"}},
         ]))
         replenishment = native_loot.ResidentCrateReplenishment()
         await replenishment.sync(host, native)
         await replenishment.sync(host, native)
         self.assertEqual(native.command.await_args_list, [
             call(native_loot.REPLENISHMENT_CHECK, CROSSROADS, scope, visit, PAWN, OTHER_CRATE, LEGACY_CRATE,
-                 timeout=.75, update_status=False),
+                 timeout=.75, update_status=False, skip_if_busy=True),
             call("native-loot-release-escrows", slot, update_status=False),
         ])
         self.assertEqual(host.party[native_loot.STATE_KEY], {LEGACY_CRATE: untouched})
@@ -1086,7 +1087,7 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
 
         async def reply(*_, **_kwargs):
             host.zone_epoch = "5" * 32
-            return {native_loot.REPLENISHED: [OTHER_CRATE]}
+            return {native_loot.REPLENISHMENT_RESULTS: {OTHER_CRATE: "replenished"}}
 
         bridge = SimpleNamespace(command=AsyncMock(side_effect=reply))
         await native_loot.ResidentCrateReplenishment().sync(host, bridge)
@@ -1108,7 +1109,7 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                 async def command(action, *args, **_):
                     command_calls.append(action)
                     if action == native_loot.REPLENISHMENT_CHECK:
-                        return {native_loot.REPLENISHED: [OTHER_CRATE]}
+                        return {native_loot.REPLENISHMENT_RESULTS: {OTHER_CRATE: "replenished"}}
                     self.assertEqual(args, (slot,))
                     self.assertNotIn(OTHER_CRATE, host.party[native_loot.STATE_KEY])
                     self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: OTHER_CRATE})
@@ -1144,12 +1145,19 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         host = self.host(CROSSROADS, ledger)
         host.zone_epoch, host.resident_native_host = "3" * 32, True
         host.last_game["save_scope"] = "4" * 32
-        bridge = SimpleNamespace(command=AsyncMock(return_value={native_loot.REPLENISHED: []}))
+        async def reply(_action, *_scope_and_names, **_):
+            return {native_loot.REPLENISHMENT_RESULTS: {name: "unavailable" for name in _scope_and_names[4:]}}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=reply))
         observer = native_loot.ResidentCrateReplenishment()
         for _ in range(3):
             await observer.sync(host, bridge)
         self.assertEqual([args.args[5:] for args in bridge.command.await_args_list], [tuple(names[:8]), tuple(names[8:])])
         self.assertEqual(host.party[native_loot.STATE_KEY], ledger)
+        host.last_game["native_loot_crates"] = {names[0]: {"state": "ready"}}
+        await observer.sync(host, bridge)
+        self.assertEqual(bridge.command.await_args.args[5:], (names[0],))
+        self.assertEqual(observer.pending(host), {name: row["id"] for name, row in ledger.items()})
 
     def test_snapshot_reads_multiple_exact_crates_with_legacy_field(self):
         unsupported = full_name(CROSSROADS, "LootCrate_Small_BP_C_99999")

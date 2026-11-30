@@ -1208,7 +1208,7 @@ class Host:
                 and time.monotonic() - self.last_seen < 2
                 and (jammer := self.last_game.get(native_flood_jammer.RESIDENT_STATE))):
             view[native_flood_jammer.RESIDENT_STATE] = {"map": area, "epoch": self.zone_epoch, "state": jammer}
-        if rolls := native_loot.published(self.party.get(native_loot.STATE_KEY, {}), area, game=self.last_game):
+        if rolls := native_loot.published_for_host(self, area):
             view[native_loot.STATE_KEY] = rolls
         if locks := self.last_game.get(native_loot.VEHICLE_LOCKS):
             view[native_loot.VEHICLE_LOCKS] = locks
@@ -3340,7 +3340,7 @@ class Host:
                 roll = reply.get("native_loot_roll")
                 if isinstance(roll, dict) and crate_visit == (self.last_game.get("map"), self.zone_epoch):
                     area, _ = crate_visit
-                    rolls = native_loot.published(self.party.get(native_loot.STATE_KEY, {}), area, game=self.last_game)
+                    rolls = native_loot.published_for_host(self, area)
                     # A replay can still return its original receipt after the roll has changed.
                     if rolls.get(roll.get("crate")) == roll:
                         reply[native_loot.ROLL_REVISION] = self.crate_publication.observe(rolls, crate_visit)
@@ -5358,7 +5358,7 @@ class Host:
         source = "resident_stock_input"
         try:
             if crate in self.party.get(native_loot.STATE_KEY, {}):
-                await self.resident_crate_replenishment.sync(self, bridge, crate=crate)
+                await self.resident_crate_replenishment.require_resolved(self, bridge, crate)
                 current = self.last_game
                 if (self.zone_epoch != epoch or seat != (current.get("save_scope"), current.get("map"),
                         current.get("pawns", {}).get("local", {}).get("name"))):
@@ -5370,7 +5370,7 @@ class Host:
                 # A peer can submit the stock result before this local press reaches the ledger.
                 raise party.RuleError("native_loot_crate_already_open")
         except (OSError, RuntimeError, ValueError) as error:
-            if str(error) == "native_loot_bridge_busy" and not self.native_checkpoint_unsafe:
+            if str(error) in ("native_loot_bridge_busy", native_loot.REPLENISHMENT_PENDING) and not self.native_checkpoint_unsafe:
                 self.resident_crate_press = (sequence, crate, expires)
                 return
             self.control.event("native_stock_crate_interaction_rejected", sequence=sequence,
@@ -5455,7 +5455,7 @@ class Host:
                     self.control.event("native_resident_inventory_drop_refused", reason=str(error))
         rows = self.resident_drops.view(self, "host")
         game = self.last_game
-        rolls = native_loot.published(self.party.get(native_loot.STATE_KEY, {}), area, game=game)
+        rolls = native_loot.published_for_host(self, area)
         try:
             projected = await self.world_loot.sync(
                 bridge, game, rolls, self.control.generation, epoch, active=True, resident=metadata, player_drops=rows,
@@ -7700,12 +7700,23 @@ class Client:
                            outcome_source="memory_input" if from_input else "bridge_command", **timing)
         settled = None
         try:
-            try:
-                result = await self.gameplay_action(native_crate_outcome.REPORT, operation, report)
-            except ValueError as error:
-                if (resident or not str(error).startswith("native_loot_import_") or self.stock_interaction_scope() != scope):
-                    raise
-                result = await self.gameplay_action("native-loot-open", operation, crate)
+            for attempt in range(4):
+                if self.stock_interaction_scope() != scope:
+                    raise party.RuleError("native_loot_outcome_scope_unavailable")
+                try:
+                    result = await self.gameplay_action(native_crate_outcome.REPORT, operation, report)
+                except ValueError as error:
+                    if resident:
+                        if str(error) != native_loot.REPLENISHMENT_PENDING or attempt == 3:
+                            raise
+                        # The exact stock roll already exists locally. Retransmit
+                        # its receipt while the host finishes checking the visit.
+                        await asyncio.sleep(.05)
+                        continue
+                    if not str(error).startswith("native_loot_import_") or self.stock_interaction_scope() != scope:
+                        raise
+                    result = await self.gameplay_action("native-loot-open", operation, crate)
+                break
             accepted = result.get("native_loot_roll")
             if not isinstance(accepted, dict) or (accepted.get("map"), accepted.get("crate")) != (area, crate):
                 raise RuntimeError("The host returned a different crate outcome")
