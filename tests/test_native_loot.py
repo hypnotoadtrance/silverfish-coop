@@ -3,6 +3,7 @@ import re
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -826,6 +827,49 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                                                 "3", "4", "5", "defer-save", "host", timeout=6)
         host.queue_guest_save.assert_not_called()
         host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_host_pickup_settles_the_observed_shared_roll_regardless_of_opener(self):
+        area, scope, epoch = CROSSROADS, "1" * 32, "2" * 32
+        pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        item = {**ITEM, "ammo": -1, "transform": {"position": [3, 4, 5], "rotation": [0, 0, 0], "scale": [1, 1, 1]}}
+        slot, origin = "SFCoop_" + "3" * 32, "4" * 32
+        identity = native_world_loot.crate_identity(origin, item["guid"])
+        for opener in ("host", "guest"):
+            with self.subTest(opener=opener):
+                roll = {"id": origin, "map": area, "crate": OTHER_CRATE, "opener": opener, "items": [item],
+                        "escrow": {"slot": slot, "map": area, "pending": True}}
+                host = self.host(area, {OTHER_CRATE: roll})
+                host.zone_epoch, host.resident_native_host = epoch, True
+                host.last_game = self.game(area, save_scope=scope, pawns={"local": {"name": pawn}})
+                host.control.generation = "5" * 32
+                host.resident_drop_inputs = []
+                host.resident_drops = SimpleNamespace(reconcile=AsyncMock(), view=Mock(return_value={}))
+                view = native_world_loot.Projection()
+                view.epoch, view.seat = "6" * 32, ("hosting", area, pawn)
+                view.items[identity] = native_world_loot.Item(identity, item["class_path"], item["transform"],
+                    native_world_loot.CRATE_CLAIM, f"{item['guid']}@{OTHER_CRATE}", 0)
+                view.retire_claim = AsyncMock(side_effect=lambda _, game, *_args, **_kwargs: game)
+                view.sync = AsyncMock(side_effect=lambda _, game, *_args, **_kwargs: game)
+                host.world_loot = view
+                raw_press = (scope, area, pawn, (view.epoch, identity, 7))
+                proof = {"action": "claim", "map": area, "pawn": pawn, "crate": OTHER_CRATE, "escrow_slot": slot,
+                         "ok": True, "invoked": True, "retained": True, "status": "claimed"}
+                bridge = SimpleNamespace(
+                    local_bridge=object(), input_namespace=uuid.NAMESPACE_OID,
+                    resident_host_drop_births=Mock(return_value=[]), resident_drop_motion=Mock(return_value=[]),
+                    resident_host_drop_presses=Mock(return_value=[raw_press]),
+                    command=AsyncMock(return_value={
+                        "state": "hosting", "map": area, native_loot.CLAIM_REPLY_BYTES: 200, "native_loot": proof,
+                        "native_pickup_inventory_row": {"guid": item["guid"], "text": "(Amount=1)"},
+                    }),
+                )
+                await Host.service_resident_inventory_drops(host, bridge)
+                await Host.service_resident_inventory_drops(host, bridge)
+                bridge.command.assert_awaited_once_with("native-loot-claim", pawn, OTHER_CRATE, item["guid"], slot,
+                                                        "3", "4", "5", "defer-save", "host", timeout=6)
+                view.retire_claim.assert_awaited_once()
+                self.assertEqual(host.party[native_loot.STATE_KEY][OTHER_CRATE]["items"][0]["claimed_by"], "host")
+                host.checkpoint_native.assert_not_awaited()
 
     async def test_resident_host_stock_press_refuses_stale_seat_and_retries_only_unsubmitted_open(self):
         host = self.host(CROSSROADS)

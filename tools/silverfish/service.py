@@ -5430,7 +5430,7 @@ class Host:
                     if not origin or native_world_loot.crate_identity(origin, guid) != target[1]:
                         raise party.RuleError("native_loot_origin_changed")
                     operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:stock-crate-claim:{target}").hex
-                    result = await native_loot.perform(self, bridge, "host", "claim", f"{claim}@{origin}@{epoch}",
+                    result = await native_loot.perform(self, bridge, "host", "claim", f"{claim}@-@{epoch}",
                                                        operation, defer_save=True, resident=True)
                     self.control.event("local_interaction", operation_id=operation, **result)
                     # The authoritative stock save was already updated by the claim.
