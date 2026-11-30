@@ -8869,6 +8869,26 @@ class Client:
         except (OSError, RuntimeError, ValueError, link.LinkError) as error:
             self.control.event("native_resident_inventory_drop_motion_deferred", reason=str(error))
 
+    def publish_resident_drop_motion(self, scope, selected, drop_requests) -> None:
+        poses = []
+        try:
+            for visit, save_scope, _, identity, awake, transform in self.bridge.resident_drop_motion(scope[2]):
+                if visit != scope or save_scope != selected:
+                    continue
+                packet = resident_drops.pack_pose(scope[1], identity, time.monotonic_ns(), awake, transform)
+                poses.append((identity, awake, packet))
+        finally:
+            if poses:
+                send_batch = getattr(self.transport, "send_drop_poses", None)
+                send_pose = getattr(self.transport, "send_drop_pose", None) if send_batch is None else None
+                if send_batch is not None:
+                    send_batch(tuple(packet for _, _, packet in poses))
+                for identity, awake, packet in poses:
+                    if send_pose is not None:
+                        send_pose(packet)
+                    if not awake and identity not in drop_requests:
+                        drop_requests[identity] = asyncio.create_task(self.report_resident_drop_settled(scope, packet))
+
     @staticmethod
     async def wait_stock_input(ready: asyncio.Event | None) -> None:
         if ready is None:
@@ -8961,15 +8981,7 @@ class Client:
                                 operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:{save_scope}:stock-drop:{serial}").hex
                                 if operation not in drop_requests:
                                     drop_requests[operation] = asyncio.create_task(self.finish_resident_drop_report(scope, operation, target))
-                        for visit, save_scope, _, identity, awake, transform in self.bridge.resident_drop_motion(scope[2]):
-                            if visit != scope or save_scope != selected:
-                                continue
-                            packet = resident_drops.pack_pose(scope[1], identity, time.monotonic_ns(), awake, transform)
-                            send_pose = getattr(self.transport, "send_drop_pose", None)
-                            if send_pose is not None:
-                                send_pose(packet)
-                            if not awake and identity not in drop_requests:
-                                drop_requests[identity] = asyncio.create_task(self.report_resident_drop_settled(scope, packet))
+                        self.publish_resident_drop_motion(scope, selected, drop_requests)
                     for operation, target in placed_pickups:
                         key = scope, target
                         if key not in pickups and len(pickups) < _LOCAL_STOCK_INPUT_BACKLOG:

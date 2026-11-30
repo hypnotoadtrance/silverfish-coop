@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from aioquic.quic.events import ConnectionTerminated, DatagramFrameReceived, StreamDataReceived
 from cryptography.hazmat.primitives import serialization
 
-from tools.silverfish import link, party
+from tools.silverfish import link, native_resident_inventory_drop, party
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.link import (
     LinkError,
@@ -450,6 +450,27 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.host.send_drop_poses((first + b"relayed",), lambda owner: owner == guest)
         await asyncio.wait_for(woke.wait(), 1)
         self.assertEqual([packet for _, packet in self.client.take_drop_poses()], [first + b"relayed"])
+
+    async def test_guest_drop_pose_batch_flushes_once_and_delivers_each_stock_pose(self):
+        guest = self.request["guest_id"]
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.client._protocol
+        received = asyncio.Queue()
+        self.host.set_drop_pose_handler(lambda owner, payload: received.put_nowait((owner, payload)))
+        epoch = "a" * 32
+        poses = tuple(
+            native_resident_inventory_drop.pack_pose(epoch, f"{index:032x}", index, index != 8, {
+                "position": [14 + index, 165, -321], "rotation": [15, 25, 35], "scale": [1, 1, 1],
+            })
+            for index in range(1, 9)
+        )
+        for batch in ((poses[0],), poses):
+            with patch.object(protocol, "transmit", wraps=protocol.transmit) as transmit:
+                self.client.send_drop_poses(batch)
+                transmit.assert_called_once_with()
+            for pose in batch:
+                self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, pose))
+            self.assertTrue(received.empty())
 
     async def test_relay_expiry_keeps_new_packets_and_replacement_poses(self):
         self.assertTrue((await self.connect_guest())["accepted"])

@@ -2430,6 +2430,27 @@ class ClientLink:
     def send_drop_pose(self, data: bytes) -> bool:
         return self._send_pose(_DROP_POSE_HEADER, data)
 
+    def send_drop_poses(self, frames: Sequence[bytes]) -> None:
+        protocol = self._protocol
+        if protocol is None or self._closed or protocol.session_end is not None:
+            return
+
+        queued = False
+        try:
+            for data in frames:
+                if not isinstance(data, bytes) or not 0 < len(data) <= _FRAGMENT_SIZE:
+                    continue
+                if protocol._queue_presentation(_DROP_POSE_HEADER, data):
+                    queued = True
+                elif queued:
+                    # Give the full queue a send pass before refusing a pose from this batch.
+                    queued = False
+                    protocol.transmit()
+                    queued = protocol._queue_presentation(_DROP_POSE_HEADER, data)
+        finally:
+            if queued:
+                protocol.transmit()
+
     def send_prop_pose(self, data: bytes) -> bool:
         """Queue one transient prop pose on the current authenticated game link."""
         return self._send_pose(_PROP_POSE_HEADER, data)
