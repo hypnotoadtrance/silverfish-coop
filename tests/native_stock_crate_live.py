@@ -153,9 +153,27 @@ def check_roll(roll, character, area, crate):
     assert (roll["map"], roll["crate"], roll["opener"]) == (area, crate, character), roll
     assert party.REQUEST_ID.fullmatch(roll["id"]) and isinstance(roll["lucky_looter"], bool)
     assert native_loot.valid_loot_trait_calls(crate, roll["trait_calls"]), roll
-    assert 0 < len(roll["items"]) <= native_loot.loot_capacity(crate), roll
+    minimum = 0 if (area, crate) == (CROSSROADS, CROSSROADS_CRATE) else 1
+    assert minimum <= len(roll["items"]) <= native_loot.loot_capacity(crate), roll
     ids = {row["guid"] for row in roll["items"]}
     assert len(ids) == len(roll["items"]) and all(native_loot.valid_guid(key) for key in ids), roll
+
+
+async def crate_lid_pose(fixture):
+    tag, *angles = (await fixture.action(9, "lid-pose")).decode("ascii").split("\t")
+    assert tag == "crate-lid-pose" and len(angles) == 3, (tag, angles)
+    pose = tuple(map(float, angles))
+    assert all(map(math.isfinite, pose)), pose
+    return pose
+
+
+async def wait_for_crate_lid_motion(fixture, before):
+    async with asyncio.timeout(3):
+        while True:
+            pose = await crate_lid_pose(fixture)
+            if any(abs(math.remainder(after - start, 360)) > 1 for start, after in zip(before, pose, strict=True)):
+                return pose
+            await asyncio.sleep(.025)
 
 
 async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate"):
@@ -163,6 +181,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
     stem = f"stock-{name}"
     initial = fingerprint(client.bridge.process.profile)
     assert await fixture.action(9) == b"crate\t0\t0"
+    lid_before = await crate_lid_pose(fixture) if (area, crate) == (CROSSROADS, CROSSROADS_CRATE) else None
     assert local_roll(client.control, crate) is None
     runtime.write_json(shared / f"a-{stem}-ready.json", identity)
     expected_scope = (identity["session"], identity["visit"], area, identity["pawn"])
@@ -174,13 +193,19 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
             await release_report.wait()
         return await gameplay_action(action, operation, target, *args, **kwargs)
 
-    def visible_preview(operation):
+    def pending_preview(operation):
         pending = client.provisional_crate_rolls.get(crate)
         if pending is None:
             return None
         scope, preview, settlement = pending
         assert scope == expected_scope and preview["id"] == operation and not settlement.done()
         assert crate not in client.gameplay.get(native_loot.STATE_KEY, {})
+        return preview
+
+    def visible_preview(operation):
+        preview = pending_preview(operation)
+        if preview is None:
+            return None
         replicas = client.last_game.get(native_world_loot.KEY, {})
         for row in preview["items"]:
             projected = native_world_loot.crate_identity(operation, row["guid"])
@@ -209,10 +234,22 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                     if pressed == PRESSED:
                         rolled = await wait_for(lambda: local_roll(client.control, crate), "the exact stock local crate roll")
                         sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
-                        actor = await wait_for(lambda: visible_preview(rolled["operation_id"]),
-                                               "the guest's stock loot before sending its report", timeout=5)
-                        sample["input_to_visible_loot_ms"] = elapsed_ms(requested, time.time())
-                        sample["actor_before_report"] = actor
+                        if rolled["item_count"] == 0:
+                            assert lid_before is not None, rolled
+                            lid_open = await wait_for_crate_lid_motion(fixture, lid_before)
+                            preview = pending_preview(rolled["operation_id"])
+                            assert preview is not None and preview["items"] == [], preview
+                            assert not any(item.claim_action == native_world_loot.CRATE_CLAIM
+                                           and (item.claim_target or "").endswith(f"@{crate}")
+                                           for item in client.world_loot.items.values())
+                            assert (await fixture.action(9)).startswith(b"crate\t1\t")
+                            sample["empty_stock_roll"] = {"lid_before": lid_before, "lid_open": lid_open,
+                                "input_to_lid_feedback_ms": elapsed_ms(requested, time.time())}
+                        else:
+                            actor = await wait_for(lambda: visible_preview(rolled["operation_id"]),
+                                                   "the guest's stock loot before sending its report", timeout=5)
+                            sample["input_to_visible_loot_ms"] = elapsed_ms(requested, time.time())
+                            sample["actor_before_report"] = actor
                         release_report.set()
                 runtime.write_json(shared / f"a-{stem}-press-{side}.json",
                                    {**identity, "result": pressed.decode("ascii")})

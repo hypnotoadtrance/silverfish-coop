@@ -475,6 +475,20 @@ namespace
         if (request.action == 9)
         {
             if (role == Role::client && request.pawn == "open-breakdown") return take_crate_breakdown(seat, crate);
+            if (crossroads && role == Role::client && request.pawn == "lid-pose")
+            {
+                auto* lid = object_field(crate, STR("SM_Prop_Cabinet_Small_Door_01"));
+                auto* rotation = field<U::FStructProperty>(lid, STR("RelativeRotation"));
+                std::array<double, 3> angles{};
+                if (!exact(lid, STR("/Script/Engine.StaticMeshComponent")) || lid->GetOuterPrivate() != crate ||
+                    !rotation || rotation->GetSize() != sizeof(angles) ||
+                    rotation->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator")))
+                    return "crate_fixture_lid_pose_unavailable";
+                std::memcpy(angles.data(), rotation->ContainerPtrToValuePtr<void>(lid), sizeof(angles));
+                if (!std::ranges::all_of(angles, [](double angle) { return std::isfinite(angle); }))
+                    return "crate_fixture_lid_pose_unavailable";
+                return std::format("crate-lid-pose\t{:.6f}\t{:.6f}\t{:.6f}", angles[0], angles[1], angles[2]);
+            }
             auto* looted = field<U::FBoolProperty>(crate, STR("Looted"));
             auto* value = field<U::FIntProperty>(crate, STR("SpawnedValue"));
             if (!looted || !value) return "crate_fixture_stock_state_unavailable";
