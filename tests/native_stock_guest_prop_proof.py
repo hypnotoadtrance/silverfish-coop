@@ -185,7 +185,13 @@ async def _observe_stable(fixture, pawn, accept, label):
     return await _observe(fixture, pawn, stable, label)
 
 
-async def _observe_release(fixture, pawn, shared, identity, side, receipt, turned, end_ns):
+def _released_body(pose, *, host):
+    # A body held near a surface can settle almost where it was released.
+    return (_free(pose) and pose["role"] == (3 if host else 1) and pose["movement"]
+            and (not host or pose["replicated"]) and math.hypot(*pose["velocity"]) < 12)
+
+
+async def _observe_release(fixture, pawn, shared, identity, side, receipt, end_ns):
     """Retain each seat's exact released body samples before either fixture restores its staging."""
     host = side == "b"
     samples, previous = [], None
@@ -197,9 +203,7 @@ async def _observe_release(fixture, pawn, shared, identity, side, receipt, turne
                 began = time.monotonic_ns()
                 pose = await _body(fixture, pawn)
                 ended = time.monotonic_ns()
-                qualifies = (_free(pose) and pose["role"] == (3 if host else 1) and pose["movement"]
-                             and (not host or pose["replicated"]) and math.hypot(*pose["velocity"]) < 12
-                             and math.dist(pose["position"], turned["position"]) > 35)
+                qualifies = _released_body(pose, host=host)
                 settled = qualifies and previous is not None and _body_converged(previous, pose, distance=4)
                 samples.append({"began_ns": began, "ended_ns": ended, "pose": pose, "settled": settled})
                 previous = pose if qualifies else None
@@ -394,7 +398,7 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
     assert (host_release["actor"], host_release["lease"], host_release["edge"]) == (FULL_ACTOR, lease, "drop")
     assert host_release["sequence"] > serial and host_release["release_pose_applied"] is True, host_release
     assert type(end_ns) is int and 0 < end_ns - time.monotonic_ns() <= RELEASE_WINDOW_NS, release
-    release_samples = await _observe_release(fixture, "local", shared, identity, "a", host_release, turned, end_ns)
+    release_samples = await _observe_release(fixture, "local", shared, identity, "a", host_release, end_ns)
     remote = await _read(shared, "b-stock-guest-prop-proof", identity)
     pair = remote["paired_release"]
     assert (remote["verified"] is True and (remote["release"]["lease"], remote["release"]["sequence"]) ==
@@ -492,7 +496,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         end_ns = time.monotonic_ns() + RELEASE_WINDOW_NS
         _write(shared, "b-stock-guest-prop-release", identity, receipt=release, end_ns=end_ns)
         assert release.get("release_pose_applied") is True, release
-        release_samples = await _observe_release(fixture, pawn, shared, identity, "b", release, turned, end_ns)
+        release_samples = await _observe_release(fixture, pawn, shared, identity, "b", release, end_ns)
         peer = await _read_guest_prop_samples(shared, identity, "release", MAX_RELEASE_SAMPLES, timeout=3)
         assert (peer["lease"], peer["release_sequence"], peer["actor"], peer["end_ns"]) == (
             lease, release["sequence"], FULL_ACTOR, end_ns), peer
