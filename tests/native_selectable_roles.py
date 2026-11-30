@@ -17,7 +17,8 @@ from tools.silverfish.travel import OBSERVATORY
 from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
 
 from ._native_resident_host_detached_save_fixture import (
-    CAMPAIGN, CREATOR_APPEARANCE, CREATOR_PROFILE, CREATOR_WATCHDOG, CREATOR_WATCHDOG_INPUT,
+    ARMORED_CREATOR_PROFILE, CAMPAIGN, CREATOR_APPEARANCE, CREATOR_ARMOR, CREATOR_PROFILE,
+    CREATOR_WATCHDOG, CREATOR_WATCHDOG_INPUT,
     CREATOR_WATCHDOG_PROOF, NEW_CAMPAIGN, SELECTABLE_SETTINGS, STOCK_HOST_CREATOR_FLAG, character_state, fingerprint,
     message, stock_pause_exit, wait_for, workspace,
 )
@@ -109,8 +110,18 @@ async def observe_host(work, engine, host, pause_exit):
     assert guest_pawn != pawn and host.last_game["remote_clients"] == 1
     current = checkpoint(engine)
     assert not character_state(current, character).get("native_guest_save"), current
+    admission = {}
+    if runtime.read_json(shared / SETTINGS).get("armored_guest") is True:
+        inventory = await engine.bridge.capture_guest_inventory(
+            evidence["session"], evidence["visit"], frame["map"], character, guest_pawn,
+        )
+        assert inventory.startswith(b"inventory-layout\t")
+        armor = [row.split(b"\t", 5) for row in inventory.splitlines() if row.startswith(b"item\tarmor\t")]
+        assert len(armor) == 1 and armor[0][2] == b"0" and armor[0][4] == CREATOR_ARMOR, armor
+        admission["starter_armor"] = armor[0][4].decode("ascii")
     runtime.write_json(shared / "b-guest-bound.json", {
         **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
+        **admission,
     })
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         guest_pawn = await travel_host(shared, engine, host, pause_exit, evidence, character, guest_pawn,
@@ -153,9 +164,18 @@ async def observe_guest(client, pause_exit):
     identity = {"pid": engine.pid, "character": character, "session": client.host_session, "visit": client.zone_epoch,
                 "scope": frame["save_scope"], "pawn": frame["pawns"]["local"]["name"], "sequence": sequence}
     runtime.write_json(shared / "a-guest-joined.json", identity)
-    await message(shared / "b-guest-bound.json", lambda row: (
+    admission = await message(shared / "b-guest-bound.json", lambda row: (
         row.get("character"), row.get("session"), row.get("visit")) == (
             character, identity["session"], identity["visit"]))
+    if runtime.read_json(shared / SETTINGS).get("armored_guest") is True:
+        assert admission.get("starter_armor") == CREATOR_ARMOR.decode("ascii"), admission
+        await wait_for(lambda: client.guest_inventory_bootstrap.ready(client),
+                       "the guest's projected stock starter outfit", timeout=18)
+        assert client.last_game["pawns"]["local"]["name"] == identity["pawn"]
+        assert client.last_game["save_scope"] == identity["scope"]
+        runtime.write_json(shared / "a-armored-guest-proof.json", {
+            **identity, "starter_armor": admission["starter_armor"], "host_pid": admission["pid"], "verified": True,
+        })
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         identity = await travel_guest(shared, client, pause_exit, identity, NAME, role_frame)
         if runtime.read_json(shared / SETTINGS).get("transport_recovery") is True:
@@ -309,9 +329,13 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(ports["b"]),
                                                             fingerprint=trust.fingerprint)
         assert not catalogue.characters
+        profile = CREATOR_PROFILE
+        if options.get("armored_guest") is True:
+            # Keep the standard starter bag used by subsequent stock inventory proofs.
+            profile = ARMORED_CREATOR_PROFILE.replace("kit3|", "kit2|", 1)
         catalogue = await join_settings.create_native(
             generation, catalogue.import_id, uuid.uuid4().hex,
-            GuestCharacter(NAME, CREATOR_APPEARANCE, CREATOR_PROFILE),
+            GuestCharacter(NAME, CREATOR_APPEARANCE, profile),
         )
         assert len(catalogue.characters) == 1
         character, name = catalogue.characters[0]
