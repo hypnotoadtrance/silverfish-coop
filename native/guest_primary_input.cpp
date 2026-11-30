@@ -1981,7 +1981,8 @@ namespace
         if (!player)
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
-            if (!placed_enemy(target) || !alive || !alive->GetPropertyValueInContainer(target)) return {};
+            if (!alive || !alive->GetPropertyValueInContainer(target) ||
+                (!placed_enemy(target) && !silverfish::campaign_npc::is_spawned_stock_npc(target))) return {};
             actor = items::shared_contact_identity(target);
             if (!actor.empty() && items::resident_projectile_mesh(target) == component)
             {
@@ -2677,7 +2678,9 @@ namespace silverfish::native_guest_primary_input
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             const auto actor = native_guest_item::shared_contact_identity(target);
-            if (!placed_enemy(target) || actor.empty() || !alive || !alive->GetPropertyValueInContainer(target) ||
+            const bool marked = env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") &&
+                actor.starts_with("npc:") && silverfish::campaign_npc::is_spawned_stock_npc(target);
+            if ((!placed_enemy(target) && !marked) || actor.empty() || !alive || !alive->GetPropertyValueInContainer(target) ||
                 !silverfish::campaign_npc::is_actor_in_visible_world(target, world))
                 return {false, "native_resident_shot_fixture_target_unavailable", before};
             const auto center = target->K2_GetActorLocation();

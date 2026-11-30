@@ -86,11 +86,12 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         raise ValueError("Invalid native projectile contact")
     firing, guid, actor, location, velocity, *details = parts
     player = native_guest_melee.player_identity(actor)
+    spawned = actor.startswith("npc:") and native_guest_melee.contact_identity(actor)
     if details:
         bone = details[0]
         missing_bone = bone == "-" and len(details) == 2
         valid_bone = _BONE.fullmatch(bone) and bone.lower() not in ("-", "none") and not any(ch in bone for ch in ";|@")
-        if player or not (missing_bone or valid_bone):
+        if player or spawned or not (missing_bone or valid_bone):
             raise ValueError("Invalid native projectile hit bone")
     if len(details) == 2:
         health = details[1].split(",")
@@ -100,7 +101,7 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
     point, motion = location.split(","), velocity.split(",")
     shot = native_inventory_layout._sequence(firing)
     if (not 0 < shot < sequence or not valid_guid(guid) or len(actor) > 256
-            or (actor_source_map(actor) is None and not player) or len(point) != 3
+            or (actor_source_map(actor) is None and not (player or spawned)) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")
@@ -164,9 +165,12 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_owner_unavailable")
         if self.quarantined.get(character) == visit:
             raise party.RuleError("native_weapon_shot_verification_required")
-        if (action == CONTACT and not native_guest_melee.player_identity(report[2])
-                and actor_source_map(report[2]) != visit.area):
-            raise party.RuleError("native_weapon_contact_target_scope")
+        if action == CONTACT:
+            actor = report[2]
+            # Native settlement resolves a spawned NPC reference to its live owner in this visit's world.
+            if (not actor.startswith("npc:") and not native_guest_melee.player_identity(actor)
+                    and actor_source_map(actor) != visit.area):
+                raise party.RuleError("native_weapon_contact_target_scope")
         player = host.party["players"].get(character)
         if (player is None or character in host.party["pending_spawns"]
                 or action == DIG and player.get("downed") is not False):

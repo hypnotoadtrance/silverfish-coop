@@ -18,6 +18,7 @@ CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
 SKELETAL_CONTACT = CONTACT + "|Spine1"
 DEFEAT_CONTACT = SKELETAL_CONTACT + "|35.135023,-7.297336"
 PLAYER_CONTACT = CONTACT.replace(TARGET, "player:42")
+SPAWNED_CONTACT = CONTACT.replace(TARGET, "npc:65535")
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "spine_02"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
@@ -36,6 +37,12 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(player_hit.target, f"{SESSION}@{EPOCH}@2@{PLAYER_CONTACT}")
         for invalid_id in ("player:-1", "player:0042", "player:2147483648"):
             self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, invalid_id))))
+        spawned_hit = combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT))
+        self.assertEqual(spawned_hit.target, f"{SESSION}@{EPOCH}@2@{SPAWNED_CONTACT}")
+        for invalid_id in ("npc:0", "npc:0001", "npc:65536", "npc:2.5", "npc:-3", "npc:forty"):
+            self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, invalid_id))))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|Spine1")))
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|-|12,-5")))
         melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
         self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
         self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(";750;0;", ";nan;0;"))))
@@ -107,6 +114,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
                 combat.ShotReceiptError("verify again"), {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
                 {**receipt, "effect": "hit"}, {**receipt, "effect": "-"}, {**receipt, "effect": "damaged"},
+                {**receipt, "effect": "damaged"},
             )) as dispatch,
         ):
             shot = f"{SESSION}@{EPOCH}@1@{SHOT}"
@@ -147,4 +155,11 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             result = await state.apply(host, bridge, "peer", OWNER, "8" * 32, player_hit, combat.CONTACT)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "damaged")
             self.assertEqual(dispatch.await_args.args[1][-1], PLAYER_CONTACT)
+            spawned_hit = f"{SESSION}@{EPOCH}@4@{SPAWNED_CONTACT}"
+            result = await state.apply(host, bridge, "peer", OWNER, "9" * 32, spawned_hit, combat.CONTACT)
+            self.assertEqual(result[combat.ContactInput.result_key]["effect"], "damaged")
+            self.assertEqual(dispatch.await_args.args[1], (combat.CONTACT, PAWN, OWNER, EPOCH, "4", SPAWNED_CONTACT))
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, "9" * 32, spawned_hit, combat.CONTACT),
+                             result)
+            self.assertEqual(dispatch.await_count, 7)
         self.assertFalse(host.stopping)
