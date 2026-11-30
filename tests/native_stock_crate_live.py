@@ -9,6 +9,7 @@ import math
 import os
 import re
 import time
+import traceback
 from unittest.mock import patch
 
 from tools.silverfish import native_crate_outcome, native_loot, native_world_loot, party, runtime
@@ -27,6 +28,10 @@ RUNTIME_TOOLBOX = "Loot_ToolBox_BP_C /Game/Classes/Actors/Lootables/Loot_ToolBox
 RUNTIME_SMALL_CABINET = (
     "LootCabnet_Small_BP_C /Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP_C runtime:"
 )
+CABINET_GROUND_STEM = "stock-streamed-runtime-small-cabinet-ground"
+CABINET_STANCE_ANGLES = (0, 30, -30, 55, -55)
+CABINET_GROUND_TOLERANCE = 35.
+CABINET_APPROACH_REFUSED = {b"door_fixture_stock_focus_missed_exact_knob", b"door_fixture_guest_not_at_knob"}
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
 CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_3"
 COMPLETE = "b-stock-crate-proof.json"
@@ -858,6 +863,133 @@ async def wait_for_small_cabinet_doors(fixture, crate):
         raise AssertionError(f"The two stock cabinet doors did not reach their open poses: {pose!r}") from error
 
 
+def cabinet_position(fields):
+    assert len(fields) == 3, fields
+    position = list(map(float, fields))
+    assert all(map(math.isfinite, position)), fields
+    return position
+
+
+async def cabinet_stage(shared, fixture, identity, pawn, stem, stance):
+    raw = (await fixture.action(197, f"cabinet-stage|{stance}|{pawn}")).decode("ascii", errors="backslashreplace")
+    row = {**identity, "stance": stance, "front_angle": CABINET_STANCE_ANGLES[stance], "raw": raw}
+    tag, *position = raw.split("\t")
+    if tag == "runtime-crate-staged":
+        row["position"] = cabinet_position(position)
+    runtime.write_json(shared / f"b-{stem}-stage-{stance}.json", row)
+    assert "position" in row or raw.startswith("crate_fixture_stock_approach_not_found:"), row
+    return row
+
+
+async def cabinet_press(shared, fixture, identity, crate, stem, stage):
+    attempts = []
+    row = {**identity, "stance": stage["stance"], "front_angle": stage["front_angle"], "attempts": attempts}
+    for _ in range(6):
+        raw = await fixture.action(197, f"cabinet-press|{crate}")
+        fields = raw.decode("ascii", errors="backslashreplace").split("\t")
+        witness = {"raw": fields}
+        attempts.append(witness)
+        runtime.write_json(shared / f"a-{stem}-press-{stage['stance']}-observed.json", row)
+        if fields[0] == "runtime-crate-cabinet-press":
+            assert len(fields) == 16, raw
+            witness.update(observed_actor=fields[2], observed_component=fields[3],
+                           position=cabinet_position(fields[4:7]), facing=cabinet_position(fields[7:10]),
+                           eye=cabinet_position(fields[10:13]), target=cabinet_position(fields[13:16]))
+            assert math.dist(witness["position"], stage["position"]) < 35., (stage, row)
+            result = fields[1].encode("ascii")
+        else:
+            result = raw
+        if result == PRESSED or result in CABINET_APPROACH_REFUSED or result not in RETRY:
+            break
+        await asyncio.sleep(.1)
+    row["result"] = result.decode("ascii", errors="backslashreplace")
+    if result == PRESSED:
+        assert re.search(r"[.:]Box$", witness["observed_component"]), row
+    runtime.write_json(shared / f"a-{stem}-press-{stage['stance']}.json", row)
+    # An exact-press ambiguity or ownership change may have dispatched; never choose another angle in that case.
+    assert result == PRESSED or result in RETRY, row
+    return result
+
+
+async def cabinet_ground(fixture, identity, *, host_pawn=None, client=None, original=None):
+    expected = host_pawn or identity["pawn"]
+    scope = identity["session"], identity["visit"], identity["map"], identity["pawn"]
+    raw = "out-of-scope"
+    try:
+        async with asyncio.timeout(7):
+            while True:
+                if client is None or client.stock_interaction_scope() == scope:
+                    raw = (await fixture.action(197, f"cabinet-ground|{host_pawn or 'local'}")).decode(
+                        "ascii", errors="backslashreplace")
+                    tag, *fields = raw.split("\t")
+                    if tag == "runtime-crate-cabinet-ground":
+                        name, mode, *xyz = fields
+                        assert (name, mode) in ((expected, "1"), (expected, "2")), raw
+                        position = cabinet_position(xyz)
+                        if original is None or math.dist(position, original) < CABINET_GROUND_TOLERANCE:
+                            return {"observed_pawn": name, "movement_mode": int(mode), "position": position}
+                    elif raw != "runtime_crate_fixture_cabinet_waiting_ground":
+                        raise AssertionError(raw)
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Cabinet ground did not settle for {expected} at {original}: {raw}") from error
+
+
+async def cabinet_ground_before(shared, fixture, identity, side, *, host_pawn=None, client=None):
+    other = "a" if side == "b" else "b"
+    before = await cabinet_ground(fixture, identity, host_pawn=host_pawn, client=client)
+    runtime.write_json(shared / f"{side}-{CABINET_GROUND_STEM}-before.json", {**identity, **before})
+    peer = await wait_message(shared, f"{other}-{CABINET_GROUND_STEM}-before.json", identity)
+    assert math.dist(before["position"], peer["position"]) < CABINET_GROUND_TOLERANCE, (before, peer)
+    return before
+
+
+async def cabinet_ground_after(shared, fixture, identity, side, before, *, host_pawn=None, client=None):
+    row = {**identity, "before": before, "verified": False}
+    path = shared / f"{side}-{CABINET_GROUND_STEM}-after.json"
+    try:
+        if host_pawn:
+            try:
+                destroyed = await fixture.action(197, "destroy")
+                row["destroy"] = destroyed.decode("ascii", errors="backslashreplace")
+                assert destroyed in (b"runtime-crate-destroyed", b"runtime-crate-already-absent"), row
+            finally:
+                restored = await fixture.action(197, f"restore-cabinet|{host_pawn}")
+                row["restore"] = restored.decode("ascii", errors="backslashreplace")
+                assert restored == b"runtime-crate-not-staged" or restored.startswith(b"runtime-crate-restored\t"), row
+        else:
+            # Host emits its local witness after publishing a stock correction to this exact autonomous pawn.
+            peer = await wait_message(shared, f"b-{CABINET_GROUND_STEM}-after.json", identity, timeout=13)
+            assert peer["verified"], peer
+        after = await cabinet_ground(fixture, identity, host_pawn=host_pawn, client=client, original=before["position"])
+        if not host_pawn:
+            assert math.dist(peer["after"]["position"], after["position"]) < CABINET_GROUND_TOLERANCE, (after, peer)
+        row.update(after=after, verified=True)
+    except BaseException as error:
+        row.update(error=repr(error), traceback="".join(traceback.format_exception(error))[-4000:])
+        raise
+    finally:
+        runtime.write_json(path, row)
+    if host_pawn:
+        peer = await wait_message(shared, f"a-{CABINET_GROUND_STEM}-after.json", identity, timeout=12)
+        assert peer["verified"] and math.dist(peer["after"]["position"], row["after"]["position"]) < (
+            CABINET_GROUND_TOLERANCE), (row, peer)
+
+
+async def require_cabinet_ground(shared, identity):
+    try:
+        before = runtime.read_json(shared / f"b-{CABINET_GROUND_STEM}-armed.json", limit=16_384)
+    except FileNotFoundError:
+        return
+    if any(before.get(key) != identity[key] for key in ("session", "visit", "map")):
+        return
+    host = await wait_message(shared, f"b-{CABINET_GROUND_STEM}-after.json", identity, timeout=2)
+    assert host["verified"], host
+    guest = await wait_message(shared, f"a-{CABINET_GROUND_STEM}-after.json", identity, timeout=2)
+    assert guest["verified"], guest
+    assert math.dist(host["after"]["position"], guest["after"]["position"]) < CABINET_GROUND_TOLERANCE, (host, guest)
+
+
 async def guest_runtime(shared, fixture, client, identity, *, stream=None, level=None, cabinet=False):
     stem, crate_prefix = runtime_case(level, cabinet)
     area = identity["map"]
@@ -895,10 +1027,19 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
         return await native_action(action, operation, target, *args, **kwargs)
 
     with patch.object(client, "gameplay_action", observe_report):
-        for side in (1, 2):
+        sides = range(nearby["stance"], len(CABINET_STANCE_ANGLES)) if cabinet else (1, 2)
+        for side in sides:
             stage = await wait_message(shared, f"b-{stem}-stage-{side}.json", identity)
+            if cabinet and "position" not in stage:
+                assert stage["raw"].startswith("crate_fixture_stock_approach_not_found:"), stage
+                continue
             await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
                                                   label="the exact runtime crate approach")
+            if cabinet:
+                pressed = await cabinet_press(shared, fixture, identity, crate, stem, stage)
+                if pressed == PRESSED:
+                    break
+                continue
             for _ in range(12):
                 pressed = await fixture.action(197, f"press|{crate}")
                 if pressed not in RETRY:
@@ -1027,16 +1168,37 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         })
         if level:
             # The streamed Dock is beyond the owner's stock net cull distance from the Crossroads arrival.
-            position = await runtime_crate_stage(fixture, pawn)
-            runtime.write_json(shared / f"b-{stem}-relevant.json", {**identity, "position": position})
+            if cabinet:
+                for first_stance in range(len(CABINET_STANCE_ANGLES)):
+                    first_stage = await cabinet_stage(shared, fixture, identity, pawn, stem, first_stance)
+                    if "position" in first_stage:
+                        break
+                assert "position" in first_stage, first_stage
+                runtime.write_json(shared / f"b-{stem}-relevant.json", first_stage)
+            else:
+                position = await runtime_crate_stage(fixture, pawn)
+                runtime.write_json(shared / f"b-{stem}-relevant.json", {**identity, "position": position})
         ready = await wait_message(shared, f"a-{stem}-ready.json", identity)
         assert ready["crate"] == crate, ready
-        for side, verb in ((1, "stage"), (2, "stage-alternate")):
-            position = await runtime_crate_stage(fixture, pawn, verb)
-            runtime.write_json(shared / f"b-{stem}-stage-{side}.json", {**identity, "position": position})
-            pressed = await wait_message(shared, f"a-{stem}-press-{side}.json", identity)
-            if pressed["result"] == PRESSED.decode("ascii"):
-                break
+        if cabinet:
+            for side in range(first_stance, len(CABINET_STANCE_ANGLES)):
+                stage = first_stage if side == first_stance else await cabinet_stage(shared, fixture, identity, pawn, stem, side)
+                if "position" not in stage:
+                    continue
+                position = stage["position"]
+                pressed = await wait_message(shared, f"a-{stem}-press-{side}.json", identity)
+                assert (pressed["stance"], pressed["front_angle"]) == (side, CABINET_STANCE_ANGLES[side]), pressed
+                result = pressed["result"].encode("ascii")
+                if result == PRESSED:
+                    break
+                assert result in RETRY, pressed
+        else:
+            for side, verb in ((1, "stage"), (2, "stage-alternate")):
+                position = await runtime_crate_stage(fixture, pawn, verb)
+                runtime.write_json(shared / f"b-{stem}-stage-{side}.json", {**identity, "position": position})
+                pressed = await wait_message(shared, f"a-{stem}-press-{side}.json", identity)
+                if pressed["result"] == PRESSED.decode("ascii"):
+                    break
         assert pressed["result"] == PRESSED.decode("ascii"), pressed
         open_approach = position
         retained = await wait_for(lambda: worker.party.get(native_loot.STATE_KEY, {}).get(crate),
@@ -1078,10 +1240,11 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         runtime.write_json(shared / f"b-{stem}-retired.json", {**identity, "crate": crate})
         finished = await wait_message(shared, f"a-{stem}-proof.json", identity)
     finally:
-        destroyed = await fixture.action(197, "destroy")
-        restored = await fixture.action(197, f"restore|{pawn}")
-        assert destroyed in (b"runtime-crate-destroyed", b"runtime-crate-already-absent"), destroyed
-        assert restored in (b"runtime-crate-restored", b"runtime-crate-not-staged"), restored
+        if not cabinet:
+            destroyed = await fixture.action(197, "destroy")
+            restored = await fixture.action(197, f"restore|{pawn}")
+            assert destroyed in (b"runtime-crate-destroyed", b"runtime-crate-already-absent"), destroyed
+            assert restored in (b"runtime-crate-restored", b"runtime-crate-not-staged"), restored
     assert finished["verified"] and finished["stale_report_refused"] and finished["roll"] == roll, finished
     if cabinet:
         assert all(small_cabinet_doors_open(finished["doors"][phase]) for phase in ("open", "restored")), finished

@@ -17,6 +17,8 @@ namespace silverfish::stock_door_fixture
 #endif
     std::string_view press_with_focus(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
         const char*, std::string&);
+    std::string_view press_with_exact_focus(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
+        const char*, std::array<std::string, 2>&);
     std::string_view focus_only(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
         const char*, std::string&);
 }
@@ -313,7 +315,8 @@ namespace
     };
 
     std::string stock_crate_approach(U::AActor* guest, U::UObject* host, U::UObject* crate, U::UObject* box,
-                                    const FixtureVector& point, bool retry, std::optional<int> exact_turn = {})
+                                    const FixtureVector& point, bool retry, std::optional<int> exact_turn = {},
+                                    std::optional<int> cabinet_turn = {})
     {
         constexpr auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
         auto* capsule = object_field(guest, STR("CapsuleComponent"));
@@ -335,18 +338,33 @@ namespace
         const auto facing = guest->K2_GetActorRotation();
         const auto original = guest->K2_GetActorLocation();
         const auto forward = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
-        const auto bearing = forward ? std::atan2((*forward)[1], (*forward)[0]) : 0.;
+        double bearing = forward ? std::atan2((*forward)[1], (*forward)[0]) : 0.;
+        if (cabinet_turn)
+        {
+            auto* actor = U::Cast<U::AActor>(crate);
+            if (!actor || !exact(actor, silverfish::authored_loot::small_cabinet.actor_class))
+                return "runtime_crate_fixture_cabinet_approach_schema_unavailable";
+            const auto rotation = actor->K2_GetActorRotation();
+            if (!std::isfinite(rotation.GetYaw()) ||
+                !(std::abs(rotation.GetPitch()) <= 1. && std::abs(rotation.GetRoll()) <= 1.))
+                return "runtime_crate_fixture_cabinet_approach_schema_unavailable";
+            // Both closed stock doors face +local Y. Box forward points across the cabinet.
+            bearing = (rotation.GetYaw() + 90. + *cabinet_turn) * std::numbers::pi / 180.;
+        }
         constexpr std::array turns{0, 45, -45, 90, -90, 135, -135, 180};
+        constexpr std::array distances{125., 155., 195., 225.};
+        constexpr std::array cabinet_distances{95., 125., 155., 195.};
         unsigned floor_count{}, moves{};
         auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
         const auto publish = [&] {
             if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
                 update->HasAnyFunctionFlags(U::FUNC_Native)) guest->ProcessEvent(update, nullptr);
         };
-        for (const double distance : {125., 155., 195., 225.})
+        for (const double distance : cabinet_turn ? cabinet_distances : distances)
         {
             for (int turn : turns)
             {
+                if (cabinet_turn && turn) continue;
                 if (exact_turn && (turn != *exact_turn || distance != 125.)) continue;
                 const double angle = bearing + turn * std::numbers::pi / 180.;
                 const double x = point[0] + distance * std::cos(angle), y = point[1] + distance * std::sin(angle);
@@ -359,9 +377,11 @@ namespace
                 ++moves;
                 const auto actual = guest->K2_GetActorLocation();
                 const auto eye = zone_fixture_vector(camera, location);
-                if (!eye || (*eye)[2] <= point[2] + (*extent)[2] + 12. ||
+                if (!eye || (!cabinet_turn && (*eye)[2] <= point[2] + (*extent)[2] + 12.) ||
                     std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - z) > 18. ||
-                    std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1], (*eye)[2] - point[2]) > 235.) continue;
+                    std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1], (*eye)[2] - point[2]) > 235. ||
+                    (cabinet_turn && std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1],
+                                               (*eye)[2] - point[2]) < 40.)) continue;
                 publish();
                 return "stock_crate_approach_positioned";
             }
@@ -450,7 +470,25 @@ namespace
         U::FVector original;
         U::FRotator facing;
         std::optional<std::pair<U::FVector, U::FRotator>> open_approach;
+        bool cabinet{};
     } runtime_crate_fixture;
+
+    std::string runtime_cabinet_ground(U::AActor* pawn)
+    {
+        auto* movement = object_field(pawn, STR("CharacterMovement"));
+        auto* mode = field<U::FByteProperty>(movement, STR("MovementMode"));
+        if (!exact(movement, STR("/Script/Engine.CharacterMovementComponent")) ||
+            movement->GetOuterPrivate() != pawn || !mode ||
+            !bool_field(pawn, STR("Dead"), false))
+            return "runtime_crate_fixture_cabinet_ground_schema_unavailable";
+        const auto value = mode->GetPropertyValueInContainer(movement);
+        if (value != 1 && value != 2) return "runtime_crate_fixture_cabinet_waiting_ground";
+        const auto position = pawn->K2_GetActorLocation();
+        if (!std::isfinite(position.X()) || !std::isfinite(position.Y()) || !std::isfinite(position.Z()))
+            return "runtime_crate_fixture_cabinet_ground_schema_unavailable";
+        return std::format("runtime-crate-cabinet-ground\t{}\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
+            RC::to_utf8_string(pawn->GetFullName()), value, position.X(), position.Y(), position.Z());
+    }
 
     bool runtime_fixture_class(U::UObject* actor)
     {
@@ -635,6 +673,7 @@ namespace
                 runtime_crate_fixture.world = world;
                 runtime_crate_fixture.crate = crate;
                 runtime_crate_fixture.level = crate->GetLevel();
+                runtime_crate_fixture.cabinet = cabinet;
                 return std::format("runtime-crate-spawned\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
                     RC::to_utf8_string(crate->GetFullName()), actual.X(), actual.Y(), actual.Z());
             }
@@ -735,8 +774,10 @@ namespace
         const std::string_view input{request.pawn};
         const auto divider = input.find('|');
         const auto verb = input.substr(0, divider);
-        const auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
+        auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
         if (staged.world.Get() != world) staged = {};
+        if (!host && map == stock_crossroads_crate_map && verb == "cabinet-ground" && argument == "local")
+            return runtime_cabinet_ground(pawn);
         if (!host && map == stock_crossroads_crate_map && verb == "stream-observe")
             return readback_streamed_runtime_crate(seat, world, argument);
         if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-")))
@@ -756,8 +797,19 @@ namespace
             staged.crate.Reset();
             return "runtime-crate-destroyed";
         }
+        std::optional<int> cabinet_turn;
+        if (host && verb == "cabinet-stage" && map == stock_crossroads_crate_map)
+        {
+            constexpr std::array turns{0, 30, -30, 55, -55};
+            const auto split = argument.find('|');
+            if (split != 1 || argument.front() < '0' || argument.front() > '4' || !staged.cabinet)
+                return "runtime_crate_fixture_cabinet_stage_scope_unavailable";
+            cabinet_turn = turns[argument.front() - '0'];
+            argument.remove_prefix(split + 1);
+        }
         if (host && (verb == "stage" || verb == "stage-alternate" || verb == "stage-claim" ||
-                     verb == "restore" || verb == "restore-stream"))
+                     verb == "restore" || verb == "restore-stream" || cabinet_turn ||
+                     (map == stock_crossroads_crate_map && (verb == "cabinet-ground" || verb == "restore-cabinet"))))
         {
             const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), pawn, 1);
             if (!roster.roster || roster.roster->guests.size() != 1) return "runtime_crate_fixture_roster_unavailable";
@@ -765,17 +817,21 @@ namespace
             auto* guest = peer.pawn;
             if (!stock_actor(guest, world, 3) || peer.state != session::RosterMemberState::ready || peer.pawn_name != argument)
                 return "runtime_crate_fixture_owner_changed";
-            if (verb == "restore" || verb == "restore-stream")
+            if (verb == "cabinet-ground") return runtime_cabinet_ground(guest);
+            if (verb == "restore" || verb == "restore-stream" || verb == "restore-cabinet")
             {
+                const bool finish = verb != "restore-stream";
+                if (verb == "restore-cabinet" && staged.world.Get() && !staged.cabinet)
+                    return "runtime_crate_fixture_cabinet_restore_scope_unavailable";
                 if (!staged.guest.Get())
                 {
-                    if (verb == "restore" && !live(staged.crate.Get())) staged = {};
+                    if (finish && !live(staged.crate.Get())) staged = {};
                     return "runtime-crate-not-staged";
                 }
                 if (staged.guest.Get() != guest || !stock_fixture_restore_guest_pose(seat, guest, staged.original, staged.facing))
                     return "runtime_crate_fixture_restore_unverified";
                 const auto actual = guest->K2_GetActorLocation();
-                if (verb == "restore" && !live(staged.crate.Get())) staged = {};
+                if (finish && !live(staged.crate.Get())) staged = {};
                 return verb == "restore" ? "runtime-crate-restored" :
                     std::format("runtime-crate-restored\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
             }
@@ -807,16 +863,23 @@ namespace
             }
             if (!live(crate) || !exact(box, stock_box_type) || box->GetOuterPrivate() != crate)
                 return "runtime_crate_fixture_stock_box_unavailable";
+            if (cabinet_turn && (!stock_fixture_stream_actor(crate, world, 3) ||
+                crate->GetLevel() != staged.level.Get() || crate->HasAnyFlags(U::RF_WasLoaded) ||
+                !bool_field(crate, STR("Looted"), false)))
+                return "runtime_crate_fixture_cabinet_stage_scope_unavailable";
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             if (!point) return "runtime_crate_fixture_stock_center_unavailable";
             if (!staged.guest.Get())
             {
+                if (cabinet_turn && !runtime_cabinet_ground(guest).starts_with("runtime-crate-cabinet-ground\t"))
+                    return "runtime_crate_fixture_cabinet_initial_ground_unverified";
                 staged.guest = guest;
                 staged.original = guest->K2_GetActorLocation();
                 staged.facing = guest->K2_GetActorRotation();
             }
             if (staged.guest.Get() != guest) return "runtime_crate_fixture_owner_changed";
-            const auto result = stock_crate_approach(guest, pawn, crate, box, *point, verb == "stage-alternate");
+            const auto result = stock_crate_approach(guest, pawn, crate, box, *point, verb == "stage-alternate",
+                {}, cabinet_turn);
             if (result != "stock_crate_approach_positioned") return result;
             if (!stock_fixture_publish_guest_pose(seat, guest)) return "runtime_crate_fixture_pose_unavailable";
             const auto actual = guest->K2_GetActorLocation();
@@ -861,11 +924,29 @@ namespace
         }
         if (verb == "observe")
             return bool_field(crate, STR("Looted"), true) ? "runtime-crate-exhausted" : "runtime-crate-ready";
-        if (verb != "press" || host || !bool_field(crate, STR("Looted"), false))
+        const bool cabinet_press = verb == "cabinet-press" && map == stock_crossroads_crate_map &&
+            exact(crate, silverfish::authored_loot::small_cabinet.actor_class);
+        if ((verb != "press" && !cabinet_press) || host || !bool_field(crate, STR("Looted"), false))
             return "runtime_crate_fixture_wrong_action";
         auto* box = object_field(crate, STR("Box"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != crate) return "runtime_crate_fixture_stock_box_unavailable";
         const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (cabinet_press && point)
+        {
+            const auto position = pawn->K2_GetActorLocation();
+            const auto rotation = pawn->K2_GetActorRotation();
+            auto* camera = object_field(pawn, STR("Camera"));
+            const auto eye = zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            if (!eye || camera->GetOuterPrivate() != pawn) return "runtime_crate_fixture_cabinet_camera_unavailable";
+            std::array<std::string, 2> focus{"-", "-"};
+            const auto result = silverfish::stock_door_fixture::press_with_exact_focus(pawn, box, *point,
+                stock_crate_flag, focus);
+            return std::format("runtime-crate-cabinet-press\t{}\t{}\t{}\t"
+                "{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}",
+                result, focus[0], focus[1], position.X(), position.Y(), position.Z(),
+                rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll(),
+                (*eye)[0], (*eye)[1], (*eye)[2], (*point)[0], (*point)[1], (*point)[2]);
+        }
         return point ? std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag))
                      : "runtime_crate_fixture_stock_center_unavailable";
     }

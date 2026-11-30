@@ -400,15 +400,31 @@ async def streamed_runtime_crate(shared, controller, stream, worker, identity, a
 
     level = actor.split(" ", 1)[1].rsplit(".", 1)[0]
     for cabinet, name in ((False, "streamed-runtime-crate"), (True, "streamed-runtime-small-cabinet")):
+        side = "b" if host else "a"
+        ground_args = {"host_pawn": host[2]} if host else {"client": worker}
+        if cabinet:
+            before = await crates.cabinet_ground_before(shared, controller, identity, side, **ground_args)
         if host:
             engine, character, pawn, checkpoint = host
-            side = "b"
             run = crates.host_runtime(shared, controller, engine, worker, identity, character, pawn, checkpoint,
                                       level=level, cabinet=cabinet)
         else:
-            side = "a"
             run = crates.guest_runtime(shared, controller, worker, identity, stream=stream, level=level, cabinet=cabinet)
-        await crates.run_optional(shared, identity, side, run, name=name, area=CROSSROADS)
+        try:
+            if cabinet and host:
+                runtime.write_json(shared / f"b-{crates.CABINET_GROUND_STEM}-armed.json", {**identity, **before})
+            await crates.run_optional(shared, identity, side, run, name=name, area=CROSSROADS)
+        finally:
+            if cabinet:
+                # A peer failure cancels the optional scenario, but never the requested pose restoration.
+                await crates.cabinet_ground_after(shared, controller, identity, side, before, **ground_args)
+
+
+async def require_streamed_cabinet_ground(shared, identity):
+    if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF") == "1":
+        from . import _native_stock_crate_live_fixture as crates
+
+        await crates.require_cabinet_ground(shared, identity)
 
 
 async def guest_streamed(shared, controller, client, identity):

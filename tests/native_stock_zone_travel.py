@@ -3623,7 +3623,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                          name="door-host")
             if os.environ.get(doors.STREAM_FLAG) == "1":
                 await doors.run_optional(shared, identity, "a", doors.guest_streamed(shared, fixture, client, identity),
-                                         name="door-stream", timeout=95)
+                                         name="door-stream", timeout=120)
+                await doors.require_streamed_cabinet_ground(shared, identity)
         if index == 1 and os.environ.get(STOCK_HOST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -4370,7 +4371,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             if os.environ.get(doors.STREAM_FLAG) == "1":
                 await doors.run_optional(shared, guest, "b",
                                          doors.host_streamed(shared, fixture, engine, host, guest, character, pawn, checkpoint),
-                                         name="door-stream", timeout=95)
+                                         name="door-stream", timeout=120)
+                await doors.require_streamed_cabinet_ground(shared, guest)
         if index == 1 and os.environ.get(STOCK_HOST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 

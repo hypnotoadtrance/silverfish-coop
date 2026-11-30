@@ -138,7 +138,8 @@ namespace silverfish::stock_door_fixture
 
     template <bool host, bool dispatch = true>
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
-                                        const char* private_flag, std::string* aimed_focus = nullptr
+                                        const char* private_flag, std::string* aimed_focus = nullptr,
+                                        std::array<std::string, 2>* exact_focus = nullptr
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
                                         , fixture::stock_crate_input_timing::Sample* timing = nullptr
 #endif
@@ -237,11 +238,20 @@ namespace silverfish::stock_door_fixture
         aim.set(camera, {std::atan2(dz, horizontal) * degrees, std::atan2(dy, dx) * degrees, 0.});
         pawn->ProcessEvent(trace, nullptr);
         auto* component = pressed_focus(pawn, false).Get();
-        if (aimed_focus)
+        if (aimed_focus || exact_focus)
         {
             auto* actor = live(component) ? component->GetOuterPrivate() : object_field(pawn, STR("ActorBeingLookedAt"));
-            *aimed_focus = live(actor) ? RC::to_utf8_string(actor->GetFName().ToString()).substr(0, 40) : "none";
-            if (live(component)) aimed_focus->append(".").append(RC::to_utf8_string(component->GetFName().ToString()));
+            if (aimed_focus)
+            {
+                *aimed_focus = live(actor) ? RC::to_utf8_string(actor->GetFName().ToString()).substr(0, 40) : "none";
+                if (live(component)) aimed_focus->append(".").append(RC::to_utf8_string(component->GetFName().ToString()));
+            }
+            if (exact_focus)
+            {
+                auto* reported = object_field(pawn, STR("InteractionTarget_Component"));
+                *exact_focus = {live(actor) ? RC::to_utf8_string(actor->GetFullName()) : "-",
+                                live(reported) ? RC::to_utf8_string(reported->GetFullName()) : "-"};
+            }
         }
         std::string_view result = "door_fixture_stock_focus_missed_exact_knob";
         if (component == knob)
@@ -285,7 +295,7 @@ namespace silverfish::stock_door_fixture
     {
         auto& timing = fixture::stock_crate_input_timing::sample;
         timing = {.submitted_us = submitted_us};
-        return press_stock<false>(pawn, knob, target, private_flag, nullptr, &timing);
+        return press_stock<false>(pawn, knob, target, private_flag, nullptr, nullptr, &timing);
     }
 #endif
 
@@ -299,6 +309,12 @@ namespace silverfish::stock_door_fixture
                                 const char* private_flag, std::string& focus)
     {
         return press_stock<false, false>(pawn, box, target, private_flag, &focus);
+    }
+
+    std::string_view press_with_exact_focus(U::UObject* pawn, U::UObject* box, const std::array<double, 3>& target,
+                                            const char* private_flag, std::array<std::string, 2>& focus)
+    {
+        return press_stock<false>(pawn, box, target, private_flag, nullptr, &focus);
     }
 
     std::string_view press_host(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
