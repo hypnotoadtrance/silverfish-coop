@@ -628,6 +628,45 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
     return evidence
 
 
+async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll):
+    expected = {native_world_loot.crate_identity(roll["id"], item["guid"]): item["guid"] for item in roll["items"]}
+    observed_states = set()
+
+    def visible_again():
+        game = client.last_game
+        crate_row = game.get("native_loot_crates", {}).get(crate, {})
+        state = crate_row.get("state", "absent")
+        observed_states.add(state)
+        return state == "exhausted" and expected.keys() <= game.get(native_world_loot.KEY, {}).keys()
+
+    try:
+        await wait_for(visible_again, "the same native stream crate and loot after show", timeout=12)
+    except AssertionError as error:
+        game = client.last_game
+        crate_rows = game.get("native_loot_crates", {})
+        pickup_rows = game.get(native_world_loot.KEY, {})
+        position = game.get("pawns", {}).get("local", {}).get("location")
+        witness = {**identity, "crate": crate, "level": level, "observed_scope": client.stock_interaction_scope(),
+                   "bridge_sequence": game.get("sequence"), "position": position,
+                   "crate_row": crate_rows.get(crate), "observed_crate_states": sorted(observed_states),
+                   "other_level_crates": [name for name in crate_rows if name != crate and name.partition("|")[2] == level][:4],
+                   "roll_id": client.gameplay.get(native_loot.STATE_KEY, {}).get(crate, {}).get("id"),
+                   "expected_pickups": expected, "visible_pickups": {
+                       guid: {"id": item, "actor": pickup_rows[item].get("actor")}
+                       for item, guid in expected.items() if item in pickup_rows}}
+        path = shared / "a-stock-streamed-runtime-crate-post-show-timeout.json"
+        try:
+            async with asyncio.timeout(2):
+                raw = await fixture.action(197, f"stream-observe|{crate}")
+            witness["native_observation"] = raw.decode("ascii", errors="backslashreplace").splitlines()
+        except (AssertionError, RuntimeError, TimeoutError, ValueError) as reason:
+            witness["native_observation_error"] = str(reason)
+        finally:
+            runtime.write_json(path, witness)
+        error.add_note(f"Post-show observations: {path.name}")
+        raise
+
+
 async def guest_runtime(shared, fixture, client, identity, *, stream=None, level=None):
     stem = "stock-streamed-runtime-crate" if stream else "stock-runtime-crate"
     area = identity["map"]
@@ -700,9 +739,7 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
         stage = await wait_message(shared, f"b-{stem}-claim-stage.json", identity)
         await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
                                               label="the same streamed crate pickup approach")
-        await wait_for(lambda: client.last_game.get("native_loot_crates", {}).get(crate, {}).get("state") == "exhausted"
-                       and projected <= client.last_game.get(native_world_loot.KEY, {}).keys(),
-                       "the same native stream crate and loot after show", timeout=12)
+        await wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll)
         runtime.write_json(shared / f"a-{stem}-shown.json", {**identity, "crate": crate, "roll": roll})
     claim = await guest_claim(shared, fixture, client, identity, stem=stem, roll=roll)
     await wait_message(shared, f"b-{stem}-retired.json", identity)

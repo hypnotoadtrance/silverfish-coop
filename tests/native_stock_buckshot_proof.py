@@ -15,6 +15,7 @@ from ._native_resident_host_detached_save_fixture import fingerprint, message, w
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF"
 PROOF = "b-stock-buckshot-proof.json"
 SHELLS = 2
+HYPERBALL_WAITING_HEALTH = "stock_hyperball_target_waiting_health"
 
 
 @dataclass(frozen=True)
@@ -52,15 +53,16 @@ def require_prior_shot(shared, identity):
 async def action(fixture, key, case, verb, guid="", *, host=False, retry=()):
     prefix = "buckshot-" if case == BUCKSHOT else "buckshot-hyperball-"
     payload = f"{key}|{prefix}{verb}" + (f"|{guid}" if guid else "")
+    last_reply = None
     try:
         async with asyncio.timeout(2.5):
             while True:
-                raw = (await fixture.action(77 if host else 76, payload)).decode("ascii")
-                if raw not in retry:
-                    return raw
+                last_reply = (await fixture.action(77 if host else 76, payload)).decode("ascii")
+                if last_reply not in retry:
+                    return last_reply
                 await asyncio.sleep(.05)
     except TimeoutError as error:
-        raise AssertionError(("Stock multi-projectile fixture action remained pending", case.name, verb, retry)) from error
+        raise AssertionError(("Stock multi-projectile fixture action remained pending", case.name, verb, last_reply)) from error
 
 
 async def magazine(fixture, key, case, guid, *, host=False):
@@ -256,7 +258,8 @@ async def verify_guest(shared, fixture, client, identity, key):
     await verify_guest_case(shared, fixture, client, identity, key, BUCKSHOT)
     ready = await receive(shared, identity, key, "b-stock-hyperball-target")
     target_key, health = hyperball_target(await action(fixture, key, HYPERBALL, "target-observe", ready["target_key"],
-        retry=("stock_hyperball_target_waiting_replica", "stock_hyperball_target_waiting_marker")), key)
+        retry=("stock_hyperball_target_waiting_replica", "stock_hyperball_target_waiting_marker",
+               HYPERBALL_WAITING_HEALTH)), key)
     assert target_key == ready["target_key"], ready
     witness(shared, identity, key, "a-stock-hyperball-target-observed", target_key=target_key, guest_health=health)
     await verify_guest_case(shared, fixture, client, identity, key, HYPERBALL)
@@ -274,7 +277,7 @@ async def verify_host(shared, fixture, host, engine, identity, pawn, key, checkp
     try:
         target_key, host_health = hyperball_target(await action(fixture, key, HYPERBALL, "target-ready", host=True,
             retry=("stock_npc_identity_waiting_marker", "stock_npc_identity_waiting_roster",
-                   "stock_hyperball_target_waiting_marker")), key)
+                   "stock_hyperball_target_waiting_marker", HYPERBALL_WAITING_HEALTH)), key)
         witness(shared, identity, key, "b-stock-hyperball-target", target_key=target_key, host_health=host_health)
         observed = await receive(shared, identity, key, "a-stock-hyperball-target-observed")
         assert observed["target_key"] == target_key and observed["guest_health"] > 0, observed

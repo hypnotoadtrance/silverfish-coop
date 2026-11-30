@@ -23,8 +23,9 @@ HOLD_TARGET_DISTANCE_CM = 1
 HOLD_TARGET_ANGLE_DEG = 1
 MAX_HOLD_SAMPLES = 32
 MAX_RELEASE_SAMPLES = 96
-# Allow 1 KiB per bounded body and handle sample and 4 KiB for the visit and grip metadata.
-HOLD_MANIFEST_BYTES = (MAX_HOLD_SAMPLES + 4) * 1024
+RELEASE_WINDOW_NS = 6_000_000_000
+RELEASE_SETTLED_TAIL_NS = 650_000_000
+RELEASE_LATEST_PAIR_NS = 300_000_000
 
 
 def _matches(identity, row):
@@ -39,22 +40,23 @@ async def _read(shared, name, identity, *, timeout=9):
     return await message(shared / f"{name}.json", lambda row: _matches(identity, row), timeout=timeout)
 
 
-async def _read_guest_hold_samples(shared, identity):
-    path = shared / "a-stock-guest-prop-hold-samples.json"
+async def _read_guest_prop_samples(shared, identity, phase, limit, *, timeout=9):
+    path = shared / f"a-stock-guest-prop-{phase}-samples.json"
 
     def read():
         try:
-            row = runtime.read_json(path, limit=HOLD_MANIFEST_BYTES)
+            # Allow 1 KiB per bounded pose plus 4 KiB for visit metadata.
+            row = runtime.read_json(path, limit=(limit + 4) * 1024)
         except (FileNotFoundError, PermissionError):
             return None
         if not _matches(identity, row):
             return None
         samples = row.get("samples")
-        if not isinstance(samples, list) or len(samples) > MAX_HOLD_SAMPLES:
-            raise ValueError("Invalid stock typewriter hold sample count")
+        if not isinstance(samples, list) or len(samples) > limit:
+            raise ValueError(f"Invalid stock typewriter {phase} sample count")
         return row
 
-    return await wait_for(read, path.name, timeout=9)
+    return await wait_for(read, path.name, timeout=timeout)
 
 
 async def _read_host_grip(shared, name, identity):
@@ -183,15 +185,14 @@ async def _observe_stable(fixture, pawn, accept, label):
     return await _observe(fixture, pawn, stable, label)
 
 
-async def _observe_release(fixture, pawn, shared, identity, side, receipt, turned, *, peer_drop=None):
+async def _observe_release(fixture, pawn, shared, identity, side, receipt, turned, end_ns):
     """Retain each seat's exact released body samples before either fixture restores its staging."""
     host = side == "b"
     samples, previous = [], None
-    dropped = None
     try:
-        # The host starts observing as soon as it accepts the stock drop. Give
-        # the guest time to receive that receipt and finish its own sample.
-        async with asyncio.timeout(9 if host else 7):
+        # A quiet pair of samples can precede another fall. Observe both seats
+        # until the same deadline before choosing a contemporaneous final pose.
+        async with asyncio.timeout(max(0., (end_ns - time.monotonic_ns()) / 1e9)):
             while len(samples) < MAX_RELEASE_SAMPLES:
                 began = time.monotonic_ns()
                 pose = await _body(fixture, pawn)
@@ -202,22 +203,13 @@ async def _observe_release(fixture, pawn, shared, identity, side, receipt, turne
                 settled = qualifies and previous is not None and _body_converged(previous, pose, distance=4)
                 samples.append({"began_ns": began, "ended_ns": ended, "pose": pose, "settled": settled})
                 previous = pose if qualifies else None
-                peer = peer_drop.result() if settled and peer_drop is not None and peer_drop.done() else None
-                if peer is not None:
-                    assert (peer["lease"], peer["release_sequence"]) == (receipt["lease"], receipt["sequence"]), peer
-                if settled and (peer_drop is None or peer and _body_converged(pose, peer["pose"], distance=35)):
-                    dropped = pose
-                    return dropped
                 await asyncio.sleep(.10)
     except TimeoutError:
         pass
     finally:
         _write(shared, f"{side}-stock-guest-prop-release-samples", identity, lease=receipt["lease"],
-               release_sequence=receipt["sequence"], actor=receipt["actor"], dropped=dropped, samples=samples)
-    last = samples[-1]["pose"] if samples else None
-    settled_count = sum(row["settled"] for row in samples)
-    raise AssertionError(f"Guest typewriter release did not settle and converge on seat {side}: "
-                         f"{settled_count}/{len(samples)} independently settled samples, last body {last!r}")
+               release_sequence=receipt["sequence"], actor=receipt["actor"], end_ns=end_ns, samples=samples)
+    return samples
 
 
 def _stock_target(client, serial=None, moved_from=None):
@@ -255,7 +247,7 @@ async def _hold_samples(fixture, pawn, start_ns, lease_state):
     return samples
 
 
-def _paired_hold_samples(host_samples, guest_samples):
+def _paired_body_samples(host_samples, guest_samples):
     def timed(samples):
         return [(index, (row["began_ns"] + row["ended_ns"]) // 2, row["pose"])
                 for index, row in enumerate(samples) if row["settled"]
@@ -277,6 +269,19 @@ def _paired_hold_samples(host_samples, guest_samples):
                                         if host_target and guest_target else None)})
         after = guest
     return pairs
+
+
+def _settled_release_pair(host_samples, guest_samples, pairs, end_ns):
+    recent = [pair for pair in pairs
+              if min(pair["host_ns"], pair["guest_ns"]) >= end_ns - RELEASE_SETTLED_TAIL_NS]
+    assert len(recent) >= 3, ("No sustained contemporaneous typewriter release readings", recent)
+    final = recent[-1]
+    assert min(final["host_ns"], final["guest_ns"]) >= end_ns - RELEASE_LATEST_PAIR_NS, final
+    assert all(pair["body_gap_cm"] <= 35 for pair in recent), ("Released typewriter bodies diverged", recent)
+    for name, samples in (("host", host_samples), ("guest", guest_samples)):
+        assert all(row["settled"] for row in samples[recent[0][name]:]), (
+            f"The {name} typewriter resumed movement during the final release readings", recent)
+    return final
 
 
 def _guest_pose_from_hold_pair(host_hold, guest_samples):
@@ -384,14 +389,25 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
 
     await wait_for(lambda: _stock_target(client, grip["grab"]) is None,
                    "retirement of the released typewriter grip", timeout=5)
-    host_release = (await _read(shared, "b-stock-guest-prop-release", identity))["receipt"]
+    release = await _read(shared, "b-stock-guest-prop-release", identity)
+    host_release, end_ns = release["receipt"], release["end_ns"]
     assert (host_release["actor"], host_release["lease"], host_release["edge"]) == (FULL_ACTOR, lease, "drop")
     assert host_release["sequence"] > serial and host_release["release_pose_applied"] is True, host_release
-    dropped = await _observe_release(fixture, "local", shared, identity, "a", host_release, turned)
+    assert type(end_ns) is int and 0 < end_ns - time.monotonic_ns() <= RELEASE_WINDOW_NS, release
+    release_samples = await _observe_release(fixture, "local", shared, identity, "a", host_release, turned, end_ns)
+    remote = await _read(shared, "b-stock-guest-prop-proof", identity)
+    pair = remote["paired_release"]
+    assert (remote["verified"] is True and (remote["release"]["lease"], remote["release"]["sequence"]) ==
+            (lease, host_release["sequence"]) and type(pair["guest"]) is int and
+            0 <= pair["guest"] < len(release_samples)), remote
+    local = release_samples[pair["guest"]]
+    dropped = local["pose"]
+    assert (local["settled"] and pair["guest_ns"] == (local["began_ns"] + local["ended_ns"]) // 2 and
+            end_ns - RELEASE_LATEST_PAIR_NS <= min(pair["guest_ns"], pair["host_ns"]) and
+            abs(pair["guest_ns"] - pair["host_ns"]) <= HOLD_PAIR_GAP_NS and
+            _body_converged(dropped, remote["dropped"], distance=35)), (pair, local, remote["dropped"])
     _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped, lease=lease,
            release_sequence=host_release["sequence"])
-    remote = await _read(shared, "b-stock-guest-prop-proof", identity)
-    assert remote["verified"] is True and _body_converged(dropped, remote["dropped"], distance=35), remote
     assert fingerprint(client.bridge.process.profile) == before
     _write(shared, "a-stock-guest-prop-proof", identity, verified=True, origin=origin, held=held, turned=turned,
            dropped=dropped, grab_serial=grip["grab"], guest_files_unchanged=True)
@@ -414,7 +430,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
     origin = await _observe_stable(
         fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3 and pose["replicated"] and pose["movement"],
         "host unheld body")
-    failure = grab = None
+    failure = grab = end_ns = None
     try:
         for attempt in range(ATTEMPTS):
             position = await stage_stock_guest_prop(fixture, pawn)
@@ -451,10 +467,10 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         samples = await _hold_samples(fixture, pawn, start_ns, host_lease)
         _write(shared, "b-stock-guest-prop-hold-samples", identity, lease=lease, serial=serial,
                start_ns=start_ns, samples=samples)
-        guest_samples = await _read_guest_hold_samples(shared, identity)
+        guest_samples = await _read_guest_prop_samples(shared, identity, "hold", MAX_HOLD_SAMPLES)
         assert (guest_samples["lease"], guest_samples["serial"], guest_samples["start_ns"]) == (
             lease, serial, start_ns), guest_samples
-        pairs = _paired_hold_samples(samples, guest_samples["samples"])
+        pairs = _paired_body_samples(samples, guest_samples["samples"])
         _write(shared, "b-stock-guest-prop-hold-pairs", identity, lease=lease, serial=serial, pairs=pairs)
         latest = pairs[-1] if pairs else None
         assert latest and min(latest["host_ns"], latest["guest_ns"]) >= start_ns + HOLD_WINDOW_NS - 650_000_000, (
@@ -473,15 +489,18 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         _write(shared, "b-stock-guest-prop-turned", identity, pose=turned)
         release = await wait_for(lambda: edge("drop", after=serial, lease=grab["lease"]),
                                  "the host to accept this guest's typewriter release", timeout=9)
-        _write(shared, "b-stock-guest-prop-release", identity, receipt=release)
+        end_ns = time.monotonic_ns() + RELEASE_WINDOW_NS
+        _write(shared, "b-stock-guest-prop-release", identity, receipt=release, end_ns=end_ns)
         assert release.get("release_pose_applied") is True, release
-        peer_drop = asyncio.create_task(_read(shared, "a-stock-guest-prop-dropped", identity))
-        try:
-            dropped = await _observe_release(fixture, pawn, shared, identity, "b", release, turned, peer_drop=peer_drop)
-        finally:
-            if not peer_drop.done():
-                peer_drop.cancel()
-            await asyncio.gather(peer_drop, return_exceptions=True)
+        release_samples = await _observe_release(fixture, pawn, shared, identity, "b", release, turned, end_ns)
+        peer = await _read_guest_prop_samples(shared, identity, "release", MAX_RELEASE_SAMPLES, timeout=3)
+        assert (peer["lease"], peer["release_sequence"], peer["actor"], peer["end_ns"]) == (
+            lease, release["sequence"], FULL_ACTOR, end_ns), peer
+        pairs = _paired_body_samples(release_samples, peer["samples"])
+        _write(shared, "b-stock-guest-prop-release-pairs", identity, lease=lease, release_sequence=release["sequence"],
+               end_ns=end_ns, pairs=pairs)
+        paired_release = _settled_release_pair(release_samples, peer["samples"], pairs, end_ns)
+        dropped = release_samples[paired_release["host"]]["pose"]
     except BaseException as error:
         failure = error
         try:
@@ -494,7 +513,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
             restored = await _restore_after_release(fixture, pawn)
             if failure is not None and grab is not None:
                 released = edge("drop", after=grab["sequence"], lease=grab["lease"])
-                _write(shared, "b-stock-guest-prop-release", identity, receipt=released, restored=restored)
+                _write(shared, "b-stock-guest-prop-release", identity, receipt=released, end_ns=end_ns, restored=restored)
             if failure is None:
                 assert restored == "stock-guest-prop-stage-restored\trestored", restored
             elif restored not in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"):
@@ -507,6 +526,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
     assert checkpoint(engine)["revision"] == revision
     assert fingerprint(engine.profile, engine.session_directory) == before
     _write(shared, "b-stock-guest-prop-proof", identity, verified=True, origin=origin, held=held, turned=turned,
-           dropped=dropped, grab=grab, release=release, host_guest_pawn=pawn, checkpoint_unchanged=True)
+           dropped=dropped, grab=grab, release=release, paired_release=paired_release, host_guest_pawn=pawn,
+           checkpoint_unchanged=True)
     guest = await _read(shared, "a-stock-guest-prop-proof", identity)
     assert guest["verified"] is True and guest["grab_serial"] == serial and guest["guest_files_unchanged"] is True, guest

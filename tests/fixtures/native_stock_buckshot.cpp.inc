@@ -90,17 +90,24 @@ namespace
         const auto marker = stock_identity_markers(world, number);
         if (!marker || !marker->count) return "stock_hyperball_target_waiting_marker";
         if (resolved_key == stock_identity_witness.key || (!key.empty() && resolved_key != key) ||
+            (!witness.key.empty() && witness.key != resolved_key) ||
             marker->count != 1 || !stock_actor(marker->actor, world, host ? 3 : 1) ||
             object_field(marker->actor, STR("Owner")) != actor ||
             npc_identity::resolve_resident_npc(world, resolved_key) != actor)
             return "stock_hyperball_target_identity_changed";
         auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
-        const double hp = health ? health->GetPropertyValueInContainer(actor) : 0.;
-        if (!std::isfinite(hp) || hp <= 0. || !bool_field(actor, STR("Alive"), true))
+        auto* alive = field<U::FBoolProperty>(actor, STR("Alive"));
+        if (!health || !alive) return "stock_hyperball_target_health_schema";
+        const double hp = health->GetPropertyValueInContainer(actor);
+        if (!std::isfinite(hp) || hp < 0.)
+            return std::format("stock_hyperball_target_invalid_health\t{:.8f}", hp);
+        if (!alive->GetPropertyValueInContainer(actor))
             return std::format("stock_hyperball_target_not_alive\t{:.8f}", hp);
         witness.actor = actor;
         witness.key = resolved_key;
         witness.spawned = true;
+        // The native marker can appear before stock initialization sets Health.
+        if (hp == 0.) return "stock_hyperball_target_waiting_health";
         return std::format("stock-hyperball-target\t{}\t{:.8f}", resolved_key, hp);
     }
 

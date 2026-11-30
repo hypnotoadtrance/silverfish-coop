@@ -573,6 +573,71 @@ namespace
         return std::format("runtime_crate_fixture_spawn_unverified:floor={},spawns={},last={}", floors, spawns, spawn_failure);
     }
 
+    std::string readback_streamed_runtime_crate(const Seat& seat, U::UWorld* world, std::string_view crate)
+    {
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+        auto* anchor = U::Cast<U::AActor>(stock_streamed_door_actor(seat));
+        if (!anchor || !stock_fixture_stream_level(anchor, world)) return "runtime-crate-stream-observation\tlevel-absent";
+        const auto divider = crate.find('|');
+        auto* level = anchor->GetLevel();
+        const auto level_path = RC::to_utf8_string(level->GetPathName());
+        if (divider == crate.npos || crate.substr(divider + 1) != level_path)
+            return std::format("runtime-crate-stream-observation\tlevel-mismatch\t{}", level_path);
+        const auto id_source = crate.substr(0, divider);
+        const auto serial = id_source.substr(id_source.rfind(':') + 1);
+        unsigned id{};
+        const auto number = std::from_chars(serial.data(), serial.data() + serial.size(), id);
+        if (!id || id > 65535 || number.ec != std::errc{} || number.ptr != serial.data() + serial.size())
+            return "runtime-crate-stream-observation\tidentity-unavailable";
+        const auto full_name = [](U::UObject* value) {
+            return live(value) ? RC::to_utf8_string(value->GetFullName()).substr(0, 350) : std::string{"-"};
+        };
+        const auto role_value = [](U::UObject* value) -> int {
+            auto* role = field<U::FByteProperty>(value, STR("Role"));
+            return role ? role->GetPropertyValueInContainer(value) : -1;
+        };
+        auto* resolved = silverfish::shared_loot::find_resident_crate(world, crate);
+        auto report = std::format("runtime-crate-stream-observation\t{}\tresolved={}", level_path, full_name(resolved));
+        std::vector<U::AActor*> actors;
+        if (auto* type = find<U::UClass>(silverfish::authored_loot::toolbox.actor_class))
+        {
+            U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+            unsigned observed{};
+            for (auto* actor : actors)
+            {
+                if (!live(actor) || actor->GetLevel() != level || actor->HasAnyFlags(U::RF_WasLoaded)) continue;
+                if (++observed > 3) break;
+                auto* spawned = field<U::FIntProperty>(actor, STR("SpawnedValue"));
+                auto* box = object_field(actor, STR("Box"));
+                report.append(std::format("\ntoolbox\t{}\trole={}\tlooted={}\tspawned={}\tbox={}", full_name(actor),
+                    role_value(actor), bool_field(actor, STR("Looted"), true),
+                    spawned ? spawned->GetPropertyValueInContainer(actor) : -1,
+                    exact(box, stock_box_type) && box->GetOuterPrivate() == actor));
+            }
+        }
+        if (auto* type = find<U::UClass>(STR("/Script/Engine.TargetPoint")))
+        {
+            actors.clear();
+            U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+            // Match only the current runtime crate's marker ordinal for this read-only proof.
+            constexpr double crate_marker_height = 458752.;
+            unsigned observed{};
+            for (auto* marker : actors)
+            {
+                if (!live(marker) || marker->GetClassPrivate() != type || marker->HasAnyFlags(U::RF_WasLoaded)) continue;
+                const auto delta = marker->K2_GetActorLocation().Z() - crate_marker_height - id;
+                if (!std::isfinite(delta) || std::abs(delta) >= .25) continue;
+                if (++observed > 3) break;
+                report.append(std::format("\nmarker\t{}\trole={}\towner={}",
+                    full_name(marker), role_value(marker), full_name(object_field(marker, STR("Owner")))));
+            }
+        }
+        return report;
+#else
+        return "runtime-crate-stream-observation\tfixture-unavailable";
+#endif
+    }
+
     std::string stock_runtime_crate_probe(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -588,6 +653,8 @@ namespace
         const auto verb = input.substr(0, divider);
         const auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
         if (staged.world.Get() != world) staged = {};
+        if (!host && map == stock_crossroads_crate_map && verb == "stream-observe")
+            return readback_streamed_runtime_crate(seat, world, argument);
         if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-")))
             return stock_runtime_crate_pickup(seat, request, world, pawn, verb, argument);
         if (verb == "spawn" && host && !staged.world.Get() &&
