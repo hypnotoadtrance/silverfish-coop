@@ -1044,7 +1044,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertIs(requests[-1][snapshot.FIELD_UPDATES], True)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.SCENE_FIELD_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1066,6 +1066,71 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
         self.assertEqual(client.gameplay, gameplay)
+
+    def test_scene_field_delta_reuses_scoped_baseline_without_repeating_saved_scene(self):
+        snapshot = gameplay_snapshot
+        epoch = "a" * 32
+        storm = "/Game/Classes/Weather/Storms/LightningStorm_BP.LightningStorm_BP_C"
+        scene = {
+            "active_map": OBSERVATORY, "saved_level": "Observitory_P", "entrance": "MainMenu",
+            "rest_level": "Observitory_P", "bed": "", "instance_seed": 162252.0, "game_seconds": 111009.743,
+            "weather_offset": -4909.0, "ongoing_storm": False, "artifact_area_count": 1.0,
+            "temporary_activation_count": 0.0, "storm_activation_count": 0.0, "storm_seed": 1390786806.0,
+            "storm_activated": False, "storm_class": storm, "status": "ok", "message": "",
+        }
+        world_view = {"map": OBSERVATORY, "mode": "sample", "epoch": epoch, "sequence": 20,
+                      "game_seconds": 111009.743, "sun_intensity": 290, "rain": 0}
+        world = {"native_scene": scene, "native_world_view": world_view, "native_seed": {"value": 42}}
+        gameplay = {"players": {}, "host_world": world}
+        host = snapshot.HostSnapshots()
+        client = snapshot.ClientSnapshots()
+        older_client = snapshot.ClientSnapshots()
+
+        def refresh(peer, base, fields, *, visit=epoch):
+            reply = host.encode(peer, "character", base, {
+                "ok": True, "zone_epoch": visit, "zone": OBSERVATORY, "viewer_role": "guest",
+                "travel_in_progress": False, "gameplay": deepcopy(gameplay),
+            }, row_updates=True, world_updates=True, field_updates=fields)
+            wire = service.link._encode_response(reply, snapshot=True)
+            return service.link._decode_response(wire)["result"], wire
+
+        first, _ = refresh("new", "", False)
+        older_first, _ = refresh("old", "", False)
+        del older_first[snapshot.SCENE_FIELD_UPDATES]
+        self.assertEqual(client.read(first), gameplay)
+        self.assertEqual(older_client.read(older_first), gameplay)
+        self.assertTrue(client.scene_field_updates)
+        self.assertFalse(older_client.scene_field_updates)
+        self.assertTrue(older_client.field_updates)
+        scene["game_seconds"] = 111010.25
+        world_view.update(sequence=21, game_seconds=111010.25)
+        del world["native_seed"]
+        abandoned, _ = refresh("new", client.base, snapshot.SCENE_FIELD_LEVEL)
+        self.assertNotIn(snapshot.SCENE_FIELD_UPDATES, abandoned)
+        self.assertEqual(abandoned[snapshot.DELTA][snapshot.FIELD_CHANGES], {
+            "native_scene": {"changed": {"game_seconds": 111010.25}, "removed": []},
+            "native_world_view": {"changed": {"sequence": 21, "game_seconds": 111010.25}, "removed": []},
+        })
+        self.assertEqual(abandoned[snapshot.DELTA][snapshot.ROW_CHANGES], {
+            "host_world": {"changed": {}, "removed": ["native_seed"]},
+        })
+        scene["game_seconds"] = 111010.753
+        world_view.update(sequence=22, game_seconds=111010.753)
+        latest, compact = refresh("new", client.base, snapshot.SCENE_FIELD_LEVEL)
+        legacy, full_scene = refresh("old", older_client.base, True)
+        self.assertNotIn("native_scene", legacy[snapshot.DELTA][snapshot.FIELD_CHANGES])
+        self.assertEqual(client.read(latest), gameplay)
+        self.assertEqual(older_client.read(legacy), gameplay)
+        self.assertTrue(client.scene_field_updates)
+        self.assertLess(len(compact), len(full_scene))
+
+        new_visit, _ = refresh("new", client.base, snapshot.SCENE_FIELD_LEVEL, visit="b" * 32)
+        self.assertNotIn(snapshot.DELTA, new_visit)
+        self.assertEqual(client.read(new_visit), gameplay)
+        with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+            client.read(latest)
+        self.assertIsNone(client.base)
+        self.assertFalse(client.scene_field_updates)
 
     def test_snapshot_rejects_a_field_update_that_overlaps_its_world_row(self):
         snapshot = gameplay_snapshot

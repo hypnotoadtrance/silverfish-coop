@@ -15,6 +15,8 @@ WORLD_UPDATES = "gameplay_world_updates"
 PLACEMENT_UPDATES = "gameplay_placement_updates"
 DROP_UPDATES = "gameplay_resident_drop_updates"
 FIELD_UPDATES = "gameplay_field_updates"
+SCENE_FIELD_UPDATES = "gameplay_scene_field_updates"
+SCENE_FIELD_LEVEL = 2
 ROW_CHANGES = "rows"
 FIELD_CHANGES = "fields"
 WORLD_SECTION = "host_world"
@@ -33,9 +35,11 @@ _TABLES = {
     "native_explosive_canisters": "props",
 }
 _SEQUENCED_TABLES = {"native_stock_doors", "native_stock_switches"}
+_SCENE_FIELD = "native_scene"
 _FIELD_PATHS = {
     "native_guest_health": ("native_guest_health", None),
     "native_world_view": (WORLD_SECTION, "native_world_view"),
+    _SCENE_FIELD: (WORLD_SECTION, _SCENE_FIELD),
 }
 
 
@@ -141,9 +145,11 @@ def _apply_rows(gameplay: dict, sections: dict) -> None:
                 gameplay[section]["sequence"] = patch["sequence"]
 
 
-def _extract_fields(old, changed, rows):
+def _extract_fields(old, changed, rows, *, scene_updates):
     patches = {}
     for key, (section, field) in _FIELD_PATHS.items():
+        if key == _SCENE_FIELD and not scene_updates:
+            continue
         if section not in old or (section not in changed and section not in rows):
             continue
         source = rows[section]["changed"] if section in rows else changed
@@ -220,7 +226,10 @@ class HostSnapshots:
                     if patch := _row_patch(section, old[section], changed[section]):
                         rows[section] = patch
                         del changed[section]
-            fields = _extract_fields(old, changed, rows) if field_updates and row_updates and world_updates else {}
+            scene_updates = type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
+            fields = {}
+            if row_updates and world_updates and (field_updates is True or scene_updates):
+                fields = _extract_fields(old, changed, rows, scene_updates=scene_updates)
             if rows or fields or len(changed) + len(removed) < len(current):
                 cached = _apply(old, _copy_frame(changed), removed)
                 _apply_rows(cached, _copy_frame(rows))
@@ -232,6 +241,10 @@ class HostSnapshots:
                 if fields:
                     reply[DELTA][FIELD_CHANGES] = fields
                 del reply["gameplay"]
+        if "gameplay" in reply:
+            # Extended field support is anchored to a full baseline. The legacy
+            # boolean and field paths stay available for earlier peers.
+            reply[SCENE_FIELD_UPDATES] = True
         revision = reply[REVISION] = uuid.uuid4().hex
         latest = _Snapshot(revision, scope, _copy_frame(current) if cached is None else cached)
         # Interactions can cancel an in-flight reply. Keep the acknowledged
@@ -255,6 +268,7 @@ class ClientSnapshots:
         self.placement_updates = False
         self.drop_updates = False
         self.field_updates = False
+        self.scene_field_updates = False
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -281,7 +295,8 @@ class ClientSnapshots:
             if "sequence" in rows and (section not in _SEQUENCED_TABLES or "sequence" not in previous_section
                                        or not _sequence(rows["sequence"])):
                 return None
-        if fields and (not self.field_updates or not fields.keys() <= _FIELD_PATHS.keys()):
+        if fields and (not self.field_updates or not fields.keys() <= _FIELD_PATHS.keys()
+                       or _SCENE_FIELD in fields and not self.scene_field_updates):
             return None
         for key, update in fields.items():
             section, field = _FIELD_PATHS[key]
@@ -318,6 +333,9 @@ class ClientSnapshots:
             self.placement_updates = self.row_updates and reply.get(PLACEMENT_UPDATES) is True
             self.drop_updates = self.row_updates and reply.get(DROP_UPDATES) is True
             self.field_updates = self.world_updates and reply.get(FIELD_UPDATES) is True
+            self.scene_field_updates = self.field_updates and (
+                self.scene_field_updates if DELTA in reply else reply.get(SCENE_FIELD_UPDATES) is True
+            )
             # Local optimistic actions can edit the displayed view before the next snapshot.
             return _copy_frame(gameplay)
         self.clear()

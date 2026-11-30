@@ -2889,7 +2889,7 @@ class Host:
                 world_updates=request.get(gameplay_snapshot.WORLD_UPDATES) is True,
                 placement_updates=request.get(gameplay_snapshot.PLACEMENT_UPDATES) is True,
                 drop_updates=request.get(gameplay_snapshot.DROP_UPDATES) is True,
-                field_updates=request.get(gameplay_snapshot.FIELD_UPDATES) is True,
+                field_updates=request.get(gameplay_snapshot.FIELD_UPDATES),
             )
         action = request.get("action")
         if action in (link.GUEST_LEAVE, link.GUEST_LEAVE_CONFIRM):
@@ -8025,7 +8025,9 @@ class Client:
             if self.gameplay_snapshots.drop_updates:
                 request[gameplay_snapshot.DROP_UPDATES] = True
             if self.gameplay_snapshots.field_updates:
-                request[gameplay_snapshot.FIELD_UPDATES] = True
+                request[gameplay_snapshot.FIELD_UPDATES] = (
+                    gameplay_snapshot.SCENE_FIELD_LEVEL if self.gameplay_snapshots.scene_field_updates else True
+                )
         if active:
             if events and (not resident or voice_changed):
                 request.update(voice_events=events, zone_epoch=self.zone_epoch)
