@@ -800,7 +800,7 @@ namespace
         if ((!crossroads && map != stock_crate_map) || !bool_field(pawn, STR("Dead"), false))
             return "crate_fixture_wrong_stock_world";
         if (role == Role::client && !crossroads && request.action == 13) return stock_crate_pickup(seat, request.pawn);
-        if (role == Role::client && !crossroads && request.action == 14) return stock_crate_inventory(seat, request.pawn);
+        if (role == Role::client && request.action == 14) return stock_crate_inventory(seat, request.pawn);
 
         auto& staged = crossroads_crate_stage;
         const bool restore = request.action == 187;
