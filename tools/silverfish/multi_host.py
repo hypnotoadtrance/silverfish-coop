@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import math
 import time
+from collections.abc import Iterator
 
 from . import link, party
 from .party_members import PartyMemberError, PartyMembers
@@ -110,6 +111,10 @@ class MultiHost(Host):
         if member and member.disconnected_at is None:
             return member.role, member.character_id
         return None
+
+    def native_request_peers(self) -> Iterator[str]:
+        return (member.guest_id for member in self.members.members
+                if member.ready and member.disconnected_at is None)
 
     def snapshot_for_guest(self, guest_id: str, role: str, world_start_only: bool = False) -> dict:
         result = super().snapshot_for_guest(guest_id, role, world_start_only)

@@ -16,6 +16,7 @@ from tools.silverfish import (
     runtime, service,
 )
 from tools.silverfish.authored_loot import full_name
+from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY, PLAYTEST_MAPS
 
 
@@ -2632,7 +2633,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
     def host_native_queue(self):
         host = service.Host.__new__(service.Host)
-        host.native_requests = asyncio.Queue()
+        host.native_requests = service.NativeRequestQueue(host.native_request_peers)
         host.native_request_ready = asyncio.Event()
         host.stopping = host.native_checkpoint_unsafe = host.transitioning = False
         host.party = {"wipe": None}
@@ -2644,6 +2645,79 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.pickup_audio.frame.return_value = None
         host.control = Mock()
         return host
+
+    async def test_host_reserves_two_requests_for_each_ready_guest(self):
+        host = MultiHost.__new__(MultiHost)
+        guests = [
+            SimpleNamespace(guest_id=f"guest{number}", ready=True, disconnected_at=None)
+            for number in range(1, 5)
+        ]
+        host.members = SimpleNamespace(members=guests)
+        host.native_requests = service.NativeRequestQueue(host.native_request_peers)
+        host.native_request_ready = asyncio.Event()
+
+        def start(guest, count):
+            tasks = [asyncio.create_task(host.enqueue_native_request(guest, {
+                "action": "native-pickup", "operation_id": f"{guest}-{index}",
+            })) for index in range(count)]
+            for task in tasks:
+                self.addAsyncCleanup(self.cancel_wait, task)
+            return tasks
+
+        burst = start("guest1", 8)
+        await asyncio.sleep(0)
+        self.assertEqual(host.native_requests.qsize(), 2)
+        self.assertEqual(await asyncio.gather(*burst[2:]), [
+            {"ok": False, "error": "native_actions_busy"},
+        ] * 6)
+        for guest in guests[1:]:
+            start(guest.guest_id, 2)
+        await asyncio.sleep(0)
+        self.assertEqual(host.native_requests.qsize(), 8)
+
+        received = []
+        while not host.native_requests.empty():
+            _, request, response = host.native_requests.get_nowait()
+            received.append(request["operation_id"])
+            response.set_result({"ok": True})
+        self.assertEqual(received, [f"{guest.guest_id}-{index}" for guest in guests for index in range(2)])
+
+        for guest in guests[1:]:
+            guest.disconnected_at = 100.0
+        guests[2].disconnected_at = None
+        guests[2].ready = False
+        start("guest1", 8)
+        await asyncio.sleep(0)
+        self.assertEqual(host.native_requests.qsize(), 8)
+
+    async def test_cancelled_host_requests_free_slots_and_do_not_use_a_dispatch(self):
+        host = self.host_native_queue()
+        bridge = Mock()
+        queued = [asyncio.get_running_loop().create_future() for _ in range(8)]
+        request = {"action": service.native_loose_pickup.CLAIM, "target": "item", "operation_id": "claim"}
+        for response in queued:
+            host.native_requests.put_nowait(("departed", request, response))
+        for response in queued:
+            response.cancel()
+
+        claim = AsyncMock(return_value={"claimed_by": "character-new"})
+        response = asyncio.create_task(host.enqueue_native_request("new", request))
+        self.addAsyncCleanup(self.cancel_wait, response)
+        await asyncio.sleep(0)
+        self.assertEqual(host.native_requests.qsize(), 1)
+        with patch.object(service.native_loose_pickup, "claim", claim):
+            await host.service_guest_native_requests(bridge)
+        self.assertEqual(await response, {"ok": True, "claimed_by": "character-new"})
+        self.assertFalse(host.native_request_ready.is_set())
+
+        pending = asyncio.create_task(host.enqueue_native_request("departed", request))
+        self.addAsyncCleanup(self.cancel_wait, pending)
+        await asyncio.sleep(0)
+        await self.cancel_wait(pending)
+        self.assertTrue(host.native_request_ready.is_set())
+        await host.service_guest_native_batch(bridge)
+        self.assertFalse(host.native_request_ready.is_set())
+        self.assertTrue(host.native_requests.empty())
 
     async def test_host_batches_ready_guests_in_fifo_without_overlapping_claims(self):
         host = self.host_native_queue()

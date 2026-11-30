@@ -11,7 +11,8 @@ import re
 import secrets
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
@@ -102,6 +103,7 @@ _TIMED_INTERACTIONS = (frozenset({"native-loot-inspect", "native-loot-open", "na
                                   native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS})
                        if os.environ.get("SILVERFISH_COOP_TITLE_FIXTURES") == "1" else frozenset())
 _NATIVE_REQUESTS_PER_PASS = 3
+_NATIVE_REQUEST_CAPACITY = 8
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
 _NATIVE_REQUEST_PASS_SECONDS = .025
 _LOCAL_STOCK_INPUT_BACKLOG = 64
@@ -298,6 +300,36 @@ def _set_host_dig_heartbeat(bridge: Bridge, timestamp: int) -> bool:
     return True
 
 
+class NativeRequestQueue:
+    """Bound the shared FIFO while reserving room for each ready guest's input."""
+
+    def __init__(self, peers: Callable[[], Iterable[str]]):
+        self._peers = peers
+        self._pending: deque[tuple[str, dict, asyncio.Future]] = deque()
+
+    def put_nowait(self, entry: tuple[str, dict, asyncio.Future]) -> None:
+        self._pending = deque(request for request in self._pending if not request[2].cancelled())
+        queued = Counter(guest for guest, _, _ in self._pending)
+        reserved = sum(max(0, _LOCAL_STOCK_PICKUP_REQUESTS - queued[peer])
+                       for peer in self._peers() if peer != entry[0])
+        if len(self._pending) >= _NATIVE_REQUEST_CAPACITY - reserved:
+            raise asyncio.QueueFull
+        self._pending.append(entry)
+
+    def get_nowait(self) -> tuple[str, dict, asyncio.Future]:
+        while self._pending:
+            entry = self._pending.popleft()
+            if not entry[2].cancelled():
+                return entry
+        raise asyncio.QueueEmpty
+
+    def empty(self) -> bool:
+        return not self._pending
+
+    def qsize(self) -> int:
+        return len(self._pending)
+
+
 class Host:
     map_preflight: native_map_preflight.Preflight | None = None
 
@@ -419,7 +451,7 @@ class Host:
         self.hazard_origin = None
         self.fall_origin = None
         self.native_pickup = NativePickup()
-        self.native_requests = asyncio.Queue(maxsize=8)
+        self.native_requests = NativeRequestQueue(self.native_request_peers)
         self.native_request_ready = asyncio.Event()
         self.stock_doors = native_stock_door.Interactions()
         self.gameplay_change_scope = None
@@ -3048,6 +3080,9 @@ class Host:
         self.native_request_ready.set()
         return await future
 
+    def native_request_peers(self) -> Iterable[str]:
+        return ()
+
     def guest_leave_pending(self, guest_id: str) -> bool:
         prior = self.prepared_guest_leaves.get(guest_id)
         return bool(guest_id in self.confirmed_guest_leaves or prior and prior.epoch == self.zone_epoch
@@ -3076,9 +3111,11 @@ class Host:
             await self.service_guest_native_requests(bridge)
 
     async def service_guest_native_requests(self, bridge: Bridge) -> None:
-        if self.native_requests.empty():
+        try:
+            guest_id, request, future = self.native_requests.get_nowait()
+        except asyncio.QueueEmpty:
+            self.native_request_ready.clear()
             return
-        guest_id, request, future = self.native_requests.get_nowait()
         if self.native_requests.empty():
             self.native_request_ready.clear()
         if future.cancelled():
