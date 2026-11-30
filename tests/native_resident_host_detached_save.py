@@ -163,7 +163,7 @@ async def verify_creator_bootstrap(client):
             "verified": True}
 
 
-def worker_events(control):
+def worker_events(control, *, since=None):
     if control._recent_events is not None:
         tail = control._event_tail(64)
     else:
@@ -177,7 +177,8 @@ def worker_events(control):
         except FileNotFoundError:
             return []
         tail = [json.loads(line) for line in lines if line.endswith(b"\n")]
-    return [row for row in tail if row.get("generation") == control.generation]
+    return [row for row in tail if row.get("generation") == control.generation
+            and (since is None or row.get("time_unix", 0) >= since)]
 
 
 async def stock_pause_exit(host, pause_exit, action, before, current, *, role="host"):

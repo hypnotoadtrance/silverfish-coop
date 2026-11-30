@@ -1065,7 +1065,7 @@ async def prove_guest_stash(shared, fixture, client, identity):
     initial = fingerprint(client.bridge.process.profile)
     assert await fixture.action(22, guid) == b"stock_reload_reserve_seeded"
     assert (await fixture.action(173, guid)).split(b"\t")[:3] == [b"stock-stash-state", b"1", b"0"]
-    baseline = len(worker_events(client.control))
+    baseline = time.time()
     opened = None
     for lane in range(4):
         runtime.write_json(shared / f"a-stock-stash-approach-{lane}.json", identity)
@@ -1083,7 +1083,7 @@ async def prove_guest_stash(shared, fixture, client, identity):
     try:
         moved = await fixture.action(172, guid)
         assert moved.split(b"\t")[:3] == [b"stock-stash-state", b"0", b"1"], moved
-        event = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+        event = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
                                              if row.get("event") == "native_inventory_layout_relayed"), None),
                                "the guest private stash layout receipt", timeout=8)
         runtime.write_json(shared / "a-stock-stash-moved.json",
@@ -1174,12 +1174,18 @@ async def prove_guest_reload(shared, fixture, client, identity):
 
 async def prove_host_reload(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     initial = package_save_fingerprint(engine)
-    baseline = len(worker_events(host.control))
     revision = checkpoint(engine)["revision"]
     weapon_guid = quick_slot_proof(shared)["host"]["guid"]
     reserve_guid = uuid.uuid4().hex.upper()
     seeded = await fixture.action(22, quick_slot_arguments(host, character, pawn, reserve_guid))
     assert seeded == b"stock_reload_reserve_seeded", seeded
+    def guest_observer_id():
+        if host.zone_epoch == identity["visit"] and host.last_game.get("map") == OBSERVATORY:
+            return host.last_game.get(native_footsteps.PLAYER_ROWS, {}).get(pawn)
+        return None
+
+    player = await wait_for(guest_observer_id, "the guest's admitted stock observer identity", timeout=5)
+    baseline = time.time()
     runtime.write_json(shared / "b-stock-reload-seed.json",
                        {**identity, "weapon_guid": weapon_guid, "reserve_guid": reserve_guid})
     evidence = await message(shared / "a-stock-reload-applied.json", lambda row: quick_slot_match(identity, row), timeout=23)
@@ -1194,10 +1200,11 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     assert units in sidearm[5] and units in stack[5], (sidearm, stack)
     clip = evidence["projection"]["clip"]
     assert clip, evidence
-    cycle = await wait_for(lambda: next((row for row in worker_events(host.control)[baseline:]
+    cycle = await wait_for(lambda: next((row for row in worker_events(host.control, since=baseline)
                                          if row.get("event") == "native_avatar_cycle_played"
-                                         and row.get("weapon") == QUICK_SLOT_PISTOL.decode()
-                                         and row.get("clip") == clip), None),
+                                         and host.zone_epoch == identity["visit"]
+                                         and (row.get("player_id"), row.get("weapon"), row.get("clip"))
+                                         == (player, QUICK_SLOT_PISTOL.decode(), clip)), None),
                            "the host's stock observer reload pose", timeout=5)
     assert checkpoint(engine)["revision"] == revision and package_save_fingerprint(engine) == initial
     runtime.write_json(shared / "b-stock-reload-proof.json",
@@ -1527,13 +1534,13 @@ async def prove_guest_personal_use(shared, fixture, client, identity):
     assert len(recipe_fields) == 3 and recipe_fields[:2] == [b"stock-blueprint-read", blueprint.encode("ascii")], recipe
     recipe_index = int(recipe_fields[2])
     assert recipe_index >= 0, recipe
-    baseline = len(worker_events(client.control))
+    baseline = time.time()
     stock = await fixture.action(24, guid)
     fields = stock.split(b"\t")
     assert fields[:2] == [b"stock-personal-use", guid.encode("ascii")], stock
     _, _, start, finish, remaining = fields
     assert float(finish) - float(start) > 1 and int(remaining) == 0, stock
-    outcome = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+    outcome = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
                                             if row.get("event", "").startswith("native_personal_consumable_")), None),
                              "personal use settlement from the native guest worker", timeout=10)
     assert outcome["event"] == "native_personal_consumable_relayed", outcome
@@ -1598,10 +1605,10 @@ async def prove_guest_ammo_kit(shared, fixture, client, identity):
         await asyncio.sleep(.6)
     else:
         raise AssertionError(f"The stock inventory did not reopen for the ammunition kit: {menu!r}")
-    baseline = len(worker_events(client.control))
+    baseline = time.time()
     stock = await fixture.action(33, kit)
     assert stock == b"stock-ammo-kit-use\t" + kit.encode("ascii"), stock
-    outcome = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+    outcome = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
                                             if row.get("event", "").startswith("native_container_item_use_")), None),
                              "native ammunition kit settlement", timeout=16)
     assert outcome["event"] == "native_container_item_use_relayed", outcome
@@ -1923,10 +1930,10 @@ async def prove_guest_weather_cue(shared, client, identity, kind):
     count = 2 if kind == "lightning" else 1
     effects = []
     for index in range(count):
-        baseline = len(worker_events(client.control))
+        baseline = time.time()
         runtime.write_json(shared / f"a-stock-{kind}-{index}-ready.json", identity)
         expected = await message(shared / f"b-stock-{kind}-{index}.json", match, timeout=10)
-        effect = await wait_for(lambda: next((row for row in worker_events(client.control)[baseline:]
+        effect = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
                                               if row.get("event") == f"native_weather_{kind}_played"
                                               and row.get("serial") == expected["serial"]), None),
                                 f"stock {kind} playback", timeout=8)
@@ -2062,7 +2069,7 @@ async def prove_guest_cooked_meal(shared, fixture, client, identity):
     await message(shared / "b-stock-cooked-meal-staged.json", lambda row: quick_slot_match(identity, row), timeout=12)
     local, _, ready = cook_state(await fixture.action(56, "seed"))
     assert local[0] == 55 and local[1] == 50 and ready == 0, (local, ready)
-    baseline = len(worker_events(client.control))
+    baseline = time.time()
     retry = {b"stock_cook_approach_not_arrived", b"zone_fixture_pause_lease_unavailable"}
     async with asyncio.timeout(8):
         while (ate := await fixture.action(55)) in retry:
@@ -2073,7 +2080,7 @@ async def prove_guest_cooked_meal(shared, fixture, client, identity):
     assert current[0] - float(before.split(",")[0]) > 1 and float(remaining) == 0, ate
 
     def outcomes():
-        return [row for row in worker_events(client.control)[baseline:]
+        return [row for row in worker_events(client.control, since=baseline)
                 if row.get("event", "").startswith("native_guest_cooked_meal")]
 
     settled = await wait_for(lambda: (rows := outcomes()) and rows[0],
@@ -2139,10 +2146,10 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     assert pressed == b"stock-shop-interact-pressed", pressed
     before = await merchant_guest_screen(fixture, client, guid)
     assert (before["rifles"], before["rounds"]) == (1, 4) and before["offers"] > 0, before
-    first_event = len(worker_events(client.control))
+    first_event = time.time()
 
     def outcome(name):
-        rows = worker_events(client.control)[first_event:]
+        rows = worker_events(client.control, since=first_event)
         failure = next((row for row in rows if row.get("event") in ("native_shop_view_rejected",
                        "native_shop_view_unload_refused", "native_shop_view_trade_refused")), None)
         assert failure is None, failure
@@ -2344,7 +2351,7 @@ async def prove_guest_board(shared, fixture, client, identity):
         return int(balance), int(earned)
 
     initial_xp = await live_xp()
-    start = len(worker_events(client.control))
+    start = time.time()
     turned_in = (await fixture.action(71, quest)).decode("utf-8")
     assert turned_in.startswith(f"stock-board-turnin-pressed\t{quest}\t"), turned_in
     done = await message(shared / "b-stock-board-completed.json",
@@ -2360,7 +2367,7 @@ async def prove_guest_board(shared, fixture, client, identity):
             await asyncio.sleep(.1)
 
     def completed():
-        return next((event for event in worker_events(client.control)[start:]
+        return next((event for event in worker_events(client.control, since=start)
                      if event.get("event") == "native_wire_board_interaction" and event.get("state") == "completed"
                      and event.get("quest") == quest and event.get("board") == menu["board"]), None)
 
@@ -2437,7 +2444,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
         return tuple(map(int, values))
 
     host_before, guest_before, wallet_before = await stock_balances()
-    start = len(worker_events(host.control))
+    start = time.time()
     objective = (await fixture.action(70, quest)).decode("utf-8")
     tag, identifier, before, expected, raw_cash, raw_xp = objective.split("\t")
     assert (tag, identifier, before, expected) == ("stock-board-objective-ready", quest, "1", "2"), objective
@@ -2451,7 +2458,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
                                      "the host stock journal after redemption", timeout=8)
 
     def guest_reward():
-        return next((row for row in worker_events(host.control)[start:]
+        return next((row for row in worker_events(host.control, since=start)
                      if row.get("event") == "native_resident_quest_xp_applied"
                      and row.get("character_id") == character), None)
 
@@ -2471,7 +2478,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
     assert host.party["economy"]["wallet"] == settled["wallet"], "The shared wallet changed on a duplicate turn-in"
     assert sum(row.get("event") == "native_board_contract_applied" and row.get("quest_id") == quest
                and row.get("step") == native_board_contract.COMPLETE
-               for row in worker_events(host.control)[start:]) == 1
+               for row in worker_events(host.control, since=start)) == 1
     runtime.write_json(shared / "b-stock-board-replay-verified.json", identity)
     for operation, expected in (("credit", wallet_after + 7), ("debit", wallet_after)):
         await wait_for(lambda: host.party["economy"]["wallet"] == expected,
@@ -2520,14 +2527,14 @@ async def prove_guest_simmi(shared, fixture, client, identity):
 async def prove_host_simmi(shared, fixture, host, identity, character, pawn, checkpoint, engine):
     match = lambda row: quick_slot_match(identity, row)
     baseline = checkpoint(engine)["revision"]
-    start = len(worker_events(host.control))
+    start = time.time()
     approach = (await fixture.action(66, pawn)).decode("utf-8")
     tag, x, y, z, before_xp, after_xp = approach.split("\t")
     assert tag == "stock-simmi-approach" and int(after_xp) == max(int(before_xp), 3), approach
     runtime.write_json(shared / "b-stock-simmi-ready.json", {**identity, "approach": [x, y, z]})
 
     def accepted():
-        return next((row for row in worker_events(host.control)[start:]
+        return next((row for row in worker_events(host.control, since=start)
                      if (row.get("event"), row.get("actor"), row.get("board"), row.get("quest_id"))
                      == ("native_board_contract_applied", character, SIMMI_BOARD, SIMMI_QUEST)), None)
 
