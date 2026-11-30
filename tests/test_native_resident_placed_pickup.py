@@ -575,6 +575,25 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge.command.await_count, 3)
             self.assertFalse(view._quest_placements)
 
+    async def test_terminal_quest_refusal_does_not_retry_the_same_actor_and_pose(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            pickup.PickupRefused("native_quest_placement_identity_unqualified"), {"status": "placed"},
+        ]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
+                                 last_game={"save_scope": SAVE}, gameplay_seen=100.)
+        view = pickup.GuestView()
+        with patch.object(pickup.time, "monotonic", return_value=100.):
+            await view.project_authored_quests(client, frame, scope)
+        with patch.object(pickup.time, "monotonic", return_value=101.):
+            await view.project_authored_quests(client, frame, scope)
+            bridge.command.assert_awaited_once()
+            changed = {**HANDOFF, "transform": {**DROP_POSE, "position": [1, 2, 3]}}
+            await view.project_authored_quests(client, {**frame, "items": {HANDOFF_SOURCE: changed}}, scope)
+            self.assertEqual(view._quest_placements[HANDOFF_SOURCE][0], changed)
+            self.assertEqual(bridge.command.await_count, 2)
+
     async def test_stale_publication_cannot_restore_confirmed_sources(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
         prior = "3"

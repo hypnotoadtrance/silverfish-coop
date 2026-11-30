@@ -45,6 +45,12 @@ _QUEST_RENEWAL = .8
 _QUEST_RETRY_SECONDS = .4
 _QUEST_MAX_AGE = 1.5
 _QUEST_COMMAND_TIMEOUT = .2
+_QUEST_TERMINAL_REFUSALS = frozenset((
+    "native_quest_placement_identity_unqualified",
+    "native_quest_placement_transform_unqualified",
+    "native_quest_placement_capacity_unavailable",
+    "native_quest_placement_retired",
+))
 _MAX_RESPAWNS = 2048
 _EMPTY_LEDGER = {}
 
@@ -298,14 +304,18 @@ class HostClaims:
         self._next_stock_probe = now + 1
         if self._retirements:
             source, (class_path, *arguments) = next(iter(self._retirements.items()))
+            terminal = False
             try:
                 retired = await bridge.command(VIEW, session, epoch, scope, area, pawn, source, class_path,
                                                *arguments, timeout=.25, update_status=False, skip_if_busy=True)
+            except PickupRefused as error:
+                terminal = str(error) in _QUEST_TERMINAL_REFUSALS
+                retired = {}
             except (OSError, RuntimeError, ValueError):
                 retired = {}
             if _host_visit(host) != visit or host.transitioning or native_loot._scope(host, "host") != pawn:
                 return
-            if retired.get("status") == "retired":
+            if terminal or retired.get("status") == "retired":
                 self._retirements.pop(source, None)
             else:
                 self._retirements.move_to_end(source)
@@ -550,6 +560,7 @@ class GuestView:
         self._quest_view = None
         self._quest_placements = {}
         self._quest_attempts = {}
+        self._quest_rejected = {}
         self._quest_projecting = False
 
     def _observe(self, client, scope):
@@ -569,6 +580,7 @@ class GuestView:
             self._quest_view = None
             self._quest_placements.clear()
             self._quest_attempts.clear()
+            self._quest_rejected.clear()
         return True
 
     @staticmethod
@@ -658,6 +670,8 @@ class GuestView:
         tracked = current | self._quest_placements.keys()
         for source in self._quest_attempts.keys() - tracked:
             del self._quest_attempts[source]
+        for source in self._quest_rejected.keys() - current:
+            del self._quest_rejected[source]
         due = []
         for source in tracked:
             attempt = self._quest_attempts.get(source, -float("inf"))
@@ -665,6 +679,8 @@ class GuestView:
                 continue
             previous, refreshed = self._quest_placements.get(source, (None, -float("inf")))
             row = items[source] if source in current else None
+            if row is not None and row == self._quest_rejected.get(source):
+                continue
             same = (row is not None and previous is not None and row["class_path"] == previous["class_path"]
                     and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"]))
             if not same or now - refreshed >= _QUEST_RENEWAL:
@@ -685,8 +701,16 @@ class GuestView:
                 await self._command(client, scope, source, selected["class_path"],
                                     "place-quest" if row is not None else "clear-quest", *arguments,
                                     timeout=_QUEST_COMMAND_TIMEOUT, skip_if_busy=True)
+            except PickupRefused as error:
+                if str(error) in _QUEST_TERMINAL_REFUSALS:
+                    if row is None:
+                        self._quest_placements.pop(source, None)
+                    else:
+                        self._quest_rejected[source] = row
+                continue
             except (OSError, RuntimeError, ValueError):
                 continue
+            self._quest_rejected.pop(source, None)
             if row is None:
                 self._quest_placements.pop(source, None)
                 self._quest_attempts.pop(source, None)
