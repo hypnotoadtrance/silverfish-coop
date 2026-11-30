@@ -2338,6 +2338,20 @@ namespace silverfish::shared_loot
             hit == opening->context.box && function == opening->schema.open;
     }
 
+    bool permits_stock_interaction(Unreal::UObject* crate, Unreal::UFunction* function, const void* args)
+    {
+        if (!opening || crate != opening->context.crate || function != opening->schema.open ||
+            !args || reinterpret_cast<Address>(args) % alignof(OpenParams) != 0 || !live(crate))
+            return false;
+
+        // These fields belong to the schema bound before the synchronous stock call.
+        const auto& schema = opening->schema;
+        if (!schema.opener || !schema.hit_component) return false;
+        auto* pawn = schema.opener->GetObjectPropertyValue(schema.opener->ContainerPtrToValuePtr<void>(args));
+        auto* hit = schema.hit_component->GetObjectPropertyValue(schema.hit_component->ContainerPtrToValuePtr<void>(args));
+        return permits_stock_interaction(crate, pawn, hit, function);
+    }
+
     bool permits_stock_script(Unreal::UObject* crate, Unreal::UFunction* function)
     {
         return opening && crate == opening->context.crate && function == opening->schema.script;

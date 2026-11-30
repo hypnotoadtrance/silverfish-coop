@@ -522,8 +522,14 @@ namespace
         const auto name = method->GetFName();
         const bool script = std::ranges::find(scripts, name) != scripts.end();
         if (name != open_name && !script) return;
+        namespace loot = silverfish::shared_loot;
         // The active loot transaction already qualified this exact stock call.
-        if (script && silverfish::shared_loot::permits_stock_script(crate, method)) return;
+        if (script)
+        {
+            if (loot::permits_stock_script(crate, method)) return;
+        }
+        else if (reinterpret_cast<std::uintptr_t>(args) % alignof(void*) != 0 ||
+                 loot::permits_stock_interaction(crate, method, args)) return;
         const auto* profile = silverfish::shared_loot::authored_profile(crate);
         if (!profile || method != find<U::UFunction>(script ? profile->stock_class->script : profile->stock_class->input)) return;
         auto* owner = find<U::UClass>(profile->stock_class->actor_class);

@@ -88,6 +88,7 @@ namespace silverfish::shared_loot
                               EscrowOwner& owner, ContainerActors& actors, bool consume);
     bool permits_stock_interaction(RC::Unreal::UObject* crate, RC::Unreal::UObject* pawn,
                                    RC::Unreal::UObject* hit, RC::Unreal::UFunction* function);
+    bool permits_stock_interaction(RC::Unreal::UObject* crate, RC::Unreal::UFunction* function, const void* args);
     bool permits_stock_script(RC::Unreal::UObject* crate, RC::Unreal::UFunction* function);
     void install_hooks();
     void uninstall_hooks();
