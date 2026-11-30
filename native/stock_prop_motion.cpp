@@ -11,18 +11,21 @@
 #include "zone_exit.hpp"
 
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/NameTypes.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
-#include <cmath>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -68,6 +71,16 @@ namespace
     std::deque<U::FWeakObjectPtr> loot_births;
     constexpr std::size_t max_queued_loot = 64;
     constexpr std::size_t loot_per_observation = 4;
+    constexpr std::size_t authored_per_observation = 4;
+    struct AuthoredProps
+    {
+        U::FWeakObjectPtr world, driver;
+        std::string scope;
+        std::vector<U::FWeakObjectPtr> levels;
+        std::deque<U::FWeakObjectPtr> pending;
+        Clock::time_point next_levels{};
+    } authored;
+
     struct RuntimeReferences
     {
         struct Entry { U::FWeakObjectPtr actor, marker; };
@@ -166,6 +179,75 @@ namespace
         if (!flags->GetPropertyValueInContainer(actor) || !moves->GetPropertyValueInContainer(actor)) return false;
         update.invoke(actor);
         return true;
+    }
+
+    void discover_authored_props(U::UWorld* world)
+    {
+        auto* persistent = object_field(world, STR("PersistentLevel"));
+        if (!live(persistent)) return;
+
+        std::vector<U::FWeakObjectPtr> visible{persistent};
+        auto* levels = member<U::FArrayProperty>(world, STR("Levels"));
+        auto* entry = levels ? U::CastField<U::FObjectProperty>(levels->GetInner()) : nullptr;
+        if (entry)
+        {
+            U::FScriptArrayHelper rows(levels, levels->ContainerPtrToValuePtr<void>(world));
+            for (int index = 0; index < rows.Num(); ++index)
+            {
+                auto* level = entry->GetObjectPropertyValue(rows.GetRawPtr(index));
+                if (level != persistent && live(level) && flag(level, STR("bIsVisible")) == true &&
+                    object_field(level, STR("OwningWorld")) == world) visible.emplace_back(level);
+            }
+        }
+        std::ranges::sort(visible, {}, [](const auto& level) { return level.Get(); });
+        if (std::ranges::equal(authored.levels, visible, [](const auto& before, const auto& after) {
+            return before.Get() == after.Get();
+        })) return;
+
+        const auto contains_level = [](const auto& levels, U::UObject* level) {
+            return std::ranges::any_of(levels, [level](const auto& entry) { return entry.Get() == level; });
+        };
+        std::vector<U::FWeakObjectPtr> added;
+        for (const auto& level : visible)
+            if (!contains_level(authored.levels, level.Get())) added.push_back(level);
+        auto* family = added.empty() ? nullptr : find<U::UClass>(prop_type);
+        if (!added.empty() && !family) return;
+
+        std::erase_if(authored.pending, [&](const auto& weak) {
+            auto* actor = static_cast<U::AActor*>(weak.Get());
+            return !live(actor) || !contains_level(visible, actor->GetLevel());
+        });
+        authored.levels = std::move(visible);
+        if (!family) return;
+
+        std::vector<U::AActor*> actors;
+        U::UGameplayStatics::GetAllActorsOfClass(world, family, actors);
+        for (auto* actor : actors)
+        {
+            if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) continue;
+            auto* level = actor->GetLevel();
+            if (actor->GetOuterPrivate() == level && contains_level(added, level))
+                authored.pending.emplace_back(actor);
+        }
+    }
+
+    void publish_authored_props(U::UWorld* world, U::UObject* locally_held)
+    {
+        for (std::size_t index = 0; index < authored_per_observation && !authored.pending.empty(); ++index)
+        {
+            const auto identity = authored.pending.front();
+            authored.pending.pop_front();
+            auto* actor = identity.Get();
+            if (!live(actor) || actor == locally_held || flag(actor, STR("bNetLoadOnClient")) != true ||
+                flag(actor, STR("BeingHeld")) != false || object_field(actor, STR("Holding Actor")) ||
+                (flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true)) continue;
+            auto* root = prop_root(actor, world);
+            if (!root) continue;
+            const U::FWeakObjectPtr body{root};
+            if (engine::owner(root) == actor && body.Get() == root && simulating(root) &&
+                identity.Get() == actor && body.Get() == root && object_field(actor, STR("PropMesh")) == root)
+                publish_rigid_motion(actor);
+        }
     }
 
     unsigned marker_reference(U::UObject* marker, const U::UClass* type, U::UWorld* world,
@@ -436,11 +518,15 @@ namespace silverfish::native_stock_prop_motion
         const auto& local = snapshot.pawns.front();
         auto* actor = object_field(local.actor, STR("HeldObject"));
         const auto now = Clock::now();
+        if (authored.world.Get() != snapshot.world || authored.driver.Get() != snapshot.driver || authored.scope != scope)
+            authored = {};
+        const bool discover_due = snapshot.clients > 0 && now >= authored.next_levels;
+        const bool authored_work = discover_due || (snapshot.clients > 0 && !authored.pending.empty());
         const bool prune_due = !references.entries.empty() &&
             (now >= references.next_prune || references.world.Get() != snapshot.world || references.scope != scope);
-        if (!actor && !held && loot_births.empty() && !prune_due) return;
+        if (!actor && !held && loot_births.empty() && !prune_due && !authored_work) return;
         const bool same_seat = held && held->matches(snapshot, local, scope);
-        if (same_seat && actor && held->actor.Get() == actor && loot_births.empty() && !prune_due) return;
+        if (same_seat && actor && held->actor.Get() == actor && loot_births.empty() && !prune_due && !authored_work) return;
         if (!admitted_host(snapshot, local, scope))
         {
             held.reset();
@@ -468,6 +554,15 @@ namespace silverfish::native_stock_prop_motion
             });
         }
         if (!loot_births.empty()) publish_stock_loot(snapshot.world);
+        if (discover_due)
+        {
+            authored.world = snapshot.world;
+            authored.driver = snapshot.driver;
+            authored.scope = scope;
+            authored.next_levels = now + std::chrono::milliseconds{250};
+            discover_authored_props(snapshot.world);
+        }
+        if (authored_work) publish_authored_props(snapshot.world, actor);
         if (same_seat && actor && held->actor.Get() == actor) return;
         if (same_seat) publish_release(*held, snapshot.world);
         held.reset();
@@ -490,6 +585,7 @@ namespace silverfish::native_stock_prop_motion
     {
         if (!U::IsInGameThreadRaw()) return;
         held.reset();
+        authored = {};
         loot_births.clear();
         loot_world.Reset();
         clear_references();
