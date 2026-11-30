@@ -2,8 +2,6 @@
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
 
-#include <Unreal/UFunctionStructs.hpp>
-
 #include <numbers>
 
 namespace silverfish::stock_door_fixture
@@ -56,57 +54,46 @@ namespace
         struct Phase
         {
             U::FWeakObjectPtr function;
-            const U::FFrame* frame{};
+            const void* invocation{};
             Clock::time_point started{};
             std::int64_t elapsed_ns{};
             unsigned source{}, calls{}, skipped{};
         };
-        struct NativeHooks
-        {
-            U::CallbackId pre{U::InvalidCallbackId}, post{U::InvalidCallbackId};
-        };
         U::FWeakObjectPtr world, pawn, crate, box, lid;
         std::array<Phase, crate_phase_count> phases;
-        std::array<Hooks::GlobalCallbackId, 4> scripts{Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID};
-        std::array<NativeHooks, crate_native_phases.size()> natives;
+        std::array<Hooks::GlobalCallbackId, 6> observers{
+            Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID};
         bool started{}, finished{};
     };
     thread_local CrateOpenBreakdown crate_breakdown;
 
     void retire_crate_breakdown()
     {
-        for (const auto hook : crate_breakdown.scripts)
+        for (const auto hook : crate_breakdown.observers)
             if (hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(hook);
-        for (std::size_t index = 0; index < crate_native_phases.size(); ++index)
-            if (auto* function = static_cast<U::UFunction*>(crate_breakdown.phases[crate_script_count + index].function.Get()))
-            {
-                const auto& hook = crate_breakdown.natives[index];
-                if (hook.pre != U::InvalidCallbackId) function->UnregisterHook(hook.pre);
-                if (hook.post != U::InvalidCallbackId) function->UnregisterHook(hook.post);
-            }
         crate_breakdown = {};
     }
 
-    bool crate_breakdown_argument(U::UFunction* function, U::FFrame& frame, const U::TCHAR* name, U::UObject* expected)
+    bool crate_breakdown_argument(U::UFunction* function, void* parameters, const U::TCHAR* name, U::UObject* expected)
     {
         const auto* argument = field<U::FObjectProperty>(function, name);
-        return expected && frame.Locals() && argument && argument->GetOffset_Internal() == 0 &&
+        return expected && parameters && argument && argument->GetOffset_Internal() == 0 &&
             argument->HasAnyPropertyFlags(U::CPF_Parm) && !argument->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) &&
-            argument->GetObjectPropertyValue(argument->ContainerPtrToValuePtr<void>(frame.Locals())) == expected;
+            argument->GetObjectPropertyValue(argument->ContainerPtrToValuePtr<void>(parameters)) == expected;
     }
 
-    void begin_crate_phase(CrateOpenBreakdown::Phase& phase, U::FFrame& frame, unsigned source)
+    void begin_crate_phase(CrateOpenBreakdown::Phase& phase, const void* invocation, unsigned source)
     {
-        if (phase.frame) return;
-        phase.frame = &frame;
+        if (phase.invocation) return;
+        phase.invocation = invocation;
         phase.source = source;
         phase.started = Clock::now();
     }
 
-    bool finish_crate_phase(CrateOpenBreakdown::Phase& phase, U::FFrame& frame, unsigned source, bool skipped)
+    bool finish_crate_phase(CrateOpenBreakdown::Phase& phase, const void* invocation, unsigned source, bool skipped)
     {
-        if (phase.frame != &frame || phase.source != source) return false;
-        phase.frame = nullptr;
+        if (phase.invocation != invocation || phase.source != source) return false;
+        phase.invocation = nullptr;
         if (skipped) ++phase.skipped;
         else
         {
@@ -123,7 +110,7 @@ namespace
         auto* function = frame.Node();
         auto& graph = crate_breakdown.phases.front();
         if (!crate || !function) return;
-        if (ending && finish_crate_phase(graph, frame, source, call.OriginalFunctionCallPrevented()))
+        if (ending && finish_crate_phase(graph, &frame, source, call.OriginalFunctionCallPrevented()))
         {
             crate_breakdown.finished = crate_breakdown.started;
             return;
@@ -135,17 +122,39 @@ namespace
                 entry->GetOffset_Internal() || !frame.Locals() || entry->GetPropertyValueInContainer(frame.Locals()) != 886)
                 return;
             crate_breakdown.started = true;
-            begin_crate_phase(graph, frame, source);
+            begin_crate_phase(graph, &frame, source);
             return;
         }
-        if (!graph.frame) return;
+        if (!graph.invocation) return;
         for (std::size_t index = 1; index < crate_script_count; ++index)
         {
             auto& phase = crate_breakdown.phases[index];
             if (phase.function.Get() != function) continue;
-            if (ending) finish_crate_phase(phase, frame, source, call.OriginalFunctionCallPrevented());
-            else if (index <= 3 ? owner == crate : crate_breakdown_argument(function, frame, STR("Actor"), crate))
-                begin_crate_phase(phase, frame, source);
+            if (ending) finish_crate_phase(phase, &frame, source, call.OriginalFunctionCallPrevented());
+            else if (index <= 3 ? owner == crate : crate_breakdown_argument(function, frame.Locals(), STR("Actor"), crate))
+                begin_crate_phase(phase, &frame, source);
+            return;
+        }
+    }
+
+    void crate_native_phase(Iteration& call, U::UObject* owner, U::UFunction* function, void* parameters, bool ending)
+    {
+        if (!U::IsInGameThreadRaw() || !function || !crate_breakdown.phases.front().invocation) return;
+        for (std::size_t index = 0; index < crate_native_phases.size(); ++index)
+        {
+            auto& phase = crate_breakdown.phases[crate_script_count + index];
+            if (phase.function.Get() != function) continue;
+            if (ending) finish_crate_phase(phase, &call, 2, call.OriginalFunctionCallPrevented());
+            else
+            {
+                auto* crate = crate_breakdown.crate.Get();
+                const bool matched = index == 0
+                    ? crate_breakdown_argument(function, parameters, STR("WorldContextObject"), crate)
+                    : index == 1
+                        ? owner == crate_breakdown.box.Get() && crate_breakdown_argument(function, parameters, STR("Object"), crate)
+                        : crate_breakdown_argument(function, parameters, STR("Component"), crate_breakdown.lid.Get());
+                if (matched) begin_crate_phase(phase, &call, 2);
+            }
             return;
         }
     }
@@ -170,8 +179,8 @@ namespace
                 crate_breakdown.phases[index].function = function;
         }
         if (!crate_breakdown.phases.front().function.Get()) return;
-        const auto label = Hooks::FCallbackOptions{false, false, STR("SilverfishCoopPrivate"), STR("Exact stock crate opening phases")};
-        crate_breakdown.scripts = {
+        const auto label = Hooks::FCallbackOptions{false, true, STR("SilverfishCoopPrivate"), STR("Exact stock crate opening phases")};
+        crate_breakdown.observers = {
             Hooks::RegisterProcessLocalScriptFunctionPreCallback(
                 [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, false, 0); }, label),
             Hooks::RegisterProcessLocalScriptFunctionPostCallback(
@@ -180,34 +189,23 @@ namespace
                 [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, false, 1); }, label),
             Hooks::RegisterProcessInternalPostCallback(
                 [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, true, 1); }, label),
+            Hooks::RegisterProcessEventPreCallback(
+                [](Iteration& call, U::UObject* owner, U::UFunction* function, void* parameters) {
+                    crate_native_phase(call, owner, function, parameters, false);
+                }, label),
+            Hooks::RegisterProcessEventPostCallback(
+                [](Iteration& call, U::UObject* owner, U::UFunction* function, void* parameters) {
+                    crate_native_phase(call, owner, function, parameters, true);
+                }, label),
         };
+        // Blueprint VM calls can bypass ProcessEvent. Such phases report zero
+        // observations without installing a replacement native function thunk.
         for (std::size_t index = 0; index < crate_native_phases.size(); ++index)
         {
             auto* function = find<U::UFunction>(crate_native_phases[index]);
-            if (!function || !function->GetFunc() || !function->HasAnyFunctionFlags(U::FUNC_Native) ||
-                function->HasAnyFunctionFlags(U::FUNC_Net) || function->GetReturnProperty()) continue;
-            auto& phase = crate_breakdown.phases[crate_script_count + index];
-            phase.function = function;
-            auto& hook = crate_breakdown.natives[index];
-            hook.pre = function->RegisterPreHook([index](U::UnrealScriptFunctionCallableContext& call, void*) {
-                if (!U::IsInGameThreadRaw() || !crate_breakdown.phases.front().frame) return;
-                auto& phase = crate_breakdown.phases[crate_script_count + index];
-                auto* function = static_cast<U::UFunction*>(phase.function.Get());
-                auto* crate = crate_breakdown.crate.Get();
-                if (!crate || !function || (call.TheStack.Node() != function && call.TheStack.CurrentNativeFunction() != function))
-                    return;
-                const bool matched = index == 0
-                    ? crate_breakdown_argument(function, call.TheStack, STR("WorldContextObject"), crate)
-                    : index == 1
-                        ? call.Context == crate_breakdown.box.Get() &&
-                            crate_breakdown_argument(function, call.TheStack, STR("Object"), crate)
-                        : crate_breakdown_argument(function, call.TheStack, STR("Component"), crate_breakdown.lid.Get());
-                if (matched) begin_crate_phase(phase, call.TheStack, 2);
-            });
-            hook.post = function->RegisterPostHook([index](U::UnrealScriptFunctionCallableContext& call, void*) {
-                if (U::IsInGameThreadRaw())
-                    finish_crate_phase(crate_breakdown.phases[crate_script_count + index], call.TheStack, 2, false);
-            });
+            if (function && function->HasAnyFunctionFlags(U::FUNC_Native) &&
+                !function->HasAnyFunctionFlags(U::FUNC_Net) && !function->GetReturnProperty())
+                crate_breakdown.phases[crate_script_count + index].function = function;
         }
     }
 
