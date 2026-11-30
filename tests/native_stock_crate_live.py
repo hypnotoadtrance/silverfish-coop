@@ -29,6 +29,8 @@ BREAKDOWN_PHASES = (
     "open_graph", "resolve_respawn", "affect_karma", "signal_opened", "temp_activation", "save_flag",
     "placement_id", "open_sound", "destroy_box", "lid_movement",
 )
+DISPATCH_INTERVALS = ("observed_pre_callbacks_us", "observed_original_us", "observed_post_callbacks_us")
+DISPATCH_GRAPH_INTERVALS = ("original_before_graph_us", "observed_graph_us", "original_after_graph_us")
 
 
 async def wait_message(shared, name, identity, *, timeout=12):
@@ -104,7 +106,8 @@ def elapsed_ms(request_unix, result_unix):
 
 def crate_open_breakdown(raw):
     fields = raw.decode("ascii").split("\t")
-    if (len(fields) != 2 + len(BREAKDOWN_PHASES) * 3 or fields[0] != "stock-crate-open-breakdown"
+    phase_end = 2 + len(BREAKDOWN_PHASES) * 3
+    if (len(fields) < phase_end or fields[0] != "stock-crate-open-breakdown"
             or fields[1] not in {"0", "1"}):
         raise ValueError(f"Invalid stock crate breakdown: {raw!r}")
     phases = {}
@@ -114,7 +117,29 @@ def crate_open_breakdown(raw):
         if min(calls, skipped, elapsed_ns) < 0 or (not calls and elapsed_ns):
             raise ValueError(f"Invalid stock crate phase {name}: {raw!r}")
         phases[name] = {"calls": calls, "skipped": skipped, "inclusive_us": round(elapsed_ns / 1000, 2)}
-    return {"open_graph_finished": fields[1] == "1", "phases": phases}
+    result = {"open_graph_finished": fields[1] == "1", "phases": phases}
+    if len(fields) == phase_end:
+        return result
+
+    extra = fields[phase_end:]
+    if len(extra) < 2 or extra[0] != "process-event-v1":
+        raise ValueError(f"Invalid stock crate dispatch breakdown: {raw!r}")
+    status = extra[1]
+    if status in {"unavailable", "unpaired", "unobserved", "prevented"} and len(extra) == 2:
+        result["process_event"] = {"status": status}
+        return result
+    names = DISPATCH_INTERVALS
+    if status == "split":
+        names += DISPATCH_GRAPH_INTERVALS
+    if status not in {"split", "outer"} or len(extra) != 2 + len(names):
+        raise ValueError(f"Invalid stock crate dispatch status: {raw!r}")
+    times = list(map(int, extra[2:]))
+    if min(times) < 0 or (status == "split" and (fields[1] != "1" or sum(times[3:]) != times[1])):
+        raise ValueError(f"Invalid stock crate dispatch intervals: {raw!r}")
+    result["process_event"] = {"status": status, **{
+        name: round(elapsed_ns / 1000, 2) for name, elapsed_ns in zip(names, times, strict=True)
+    }}
+    return result
 
 
 def local_roll(control, crate, operation=None):

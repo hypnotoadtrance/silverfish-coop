@@ -1,6 +1,7 @@
 // Included only by the private two-seat verification package.
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
+#include "../tests/fixtures/native_stock_crate_dispatch_timing.hpp"
 
 #include <numbers>
 
@@ -11,6 +12,7 @@ namespace silverfish::stock_door_fixture
 
 namespace
 {
+    namespace crate_dispatch = silverfish::fixture::stock_crate_dispatch_timing;
     constexpr std::string_view stock_crate_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr std::string_view stock_crossroads_crate_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr auto stock_crate_flag = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF";
@@ -69,6 +71,7 @@ namespace
 
     void retire_crate_breakdown()
     {
+        crate_dispatch::disarm();
         for (const auto hook : crate_breakdown.observers)
             if (hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(hook);
         crate_breakdown = {};
@@ -112,6 +115,7 @@ namespace
         if (!crate || !function) return;
         if (ending && finish_crate_phase(graph, &frame, source, call.OriginalFunctionCallPrevented()))
         {
+            if (!call.OriginalFunctionCallPrevented()) crate_dispatch::observe_graph_boundary(true);
             crate_breakdown.finished = crate_breakdown.started;
             return;
         }
@@ -123,6 +127,7 @@ namespace
                 return;
             crate_breakdown.started = true;
             begin_crate_phase(graph, &frame, source);
+            crate_dispatch::observe_graph_boundary(false);
             return;
         }
         if (!graph.invocation) return;
@@ -207,6 +212,9 @@ namespace
                 !function->HasAnyFunctionFlags(U::FUNC_Net) && !function->GetReturnProperty())
                 crate_breakdown.phases[crate_script_count + index].function = function;
         }
+        auto* open = find<U::UFunction>(
+            STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C:SendInteractionToActor"));
+        crate_dispatch::arm(crate, seat.pawn.Get(), box, open);
     }
 
     std::string take_crate_breakdown(const Seat& seat, U::UObject* crate)
@@ -216,6 +224,7 @@ namespace
         auto result = std::format("stock-crate-open-breakdown\t{}", crate_breakdown.finished ? 1 : 0);
         for (const auto& phase : crate_breakdown.phases)
             result.append(std::format("\t{}\t{}\t{}", phase.calls, phase.skipped, phase.elapsed_ns));
+        result.append(crate_dispatch::result());
         retire_crate_breakdown();
         return result;
     }
