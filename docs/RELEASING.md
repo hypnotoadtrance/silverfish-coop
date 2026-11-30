@@ -26,6 +26,8 @@ $sfVersion = "rc-$($sfRevision.Substring(0,7))"
 
 For a Lua-free foreground candidate, add `--native-foreground` and pass the clean gameplay DLL’s SHA-256 through `--cpp-addon-sha256`. Use the gameplay DLL and embedded runtime from the candidate's committed revision. The foreground ZIP contains the Steam runtime and starts from the stock title through the C++ add-ons. Use the private build with `--native-only` and the selected `--native-proof` flags for the isolated test pair. [Foreground activation and upgrade steps](../bootstrap/README.md#foreground-steam-development-package)
 
+After the patched UE4SS object-index build passes isolated startup and gameplay, a native foreground ZIP can bundle it by passing the exact DLL through --object-index-loader together with --include-loader. The packager verifies the alternate DLL's pinned hash itself. It keeps the upstream proxy, settings, and MIT license. The release notes should identify the modified loader. [Loader patch and build](../native/README.md#experimental-object-index-check)
+
 For a foreground upgrade test, start from a copied earlier co-op installation. Disable the earlier co-op Lua modules and move the two older activation descriptors out of the embedded mod directory as described in the upgrade steps. Keep the workspace and test the supported campaign load separately. Verify the final ZIP contains no Lua files or private fixtures. The isolated loopback pair covers Direct IP and gameplay. Confirm Steam invites, passwordless Public discovery, and joining again after a guest disconnect with two Steam accounts.
 
 ## Verify and publish

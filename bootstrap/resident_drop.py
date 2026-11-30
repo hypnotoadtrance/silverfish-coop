@@ -16,6 +16,8 @@ from .resident_install import _GAME_BUILD
 
 
 _SHIPPING_SHA256 = "1d7a6642748f8682798828d649d0fd8b855b92608f30e7428d12bdc6a290a454"
+# UE4SS v4.0.0 plus native/patches/ue4ss-v4-object-index-liveness.patch.
+_OBJECT_INDEX_LOADER_SHA256 = "a73e86a3560b660988efc4b227449e596561108511dd15602df9b48bbfc11d66"
 _BINARIES = runtime.SHIPPING.parent
 _MODS = _BINARIES / "ue4ss" / "Mods"
 _EMBEDDED = _MODS / install_stage.MOD
@@ -82,6 +84,11 @@ _STEAM_TRIAL = (
 _FULL_INSTALL = ("Use this ZIP for a first install or an update. It includes the pinned\n"
                  "UE4SS v4.0.0 loader. Updating with this\n"
                  "ZIP replaces bundled UE4SS files, including UE4SS-settings.ini.")
+_OBJECT_INDEX_INSTALL = (
+    "Use this ZIP for a first install or an update. It includes UE4SS v4.0.0\n"
+    "with the Silverfish Co-op object-index validation patch. Its MIT license\n"
+    "is included. Updating replaces the bundled loader and UE4SS-settings.ini."
+)
 _PRIVATE_NATIVE = """Project Silverfish Co-op | Private native-only test {version}
 
 Extract the SilverFish folder into a clean private stock replica.
@@ -160,7 +167,7 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
              embedded_addon: Path, embedded_runtime: Path, ue4ss: Path, signatures: Path | None = None,
              include_loader: bool = False, cpp_addon_sha256: str | None = None, steam_api: Path | None = None,
              native_only: bool = False, native_proof: tuple[str, ...] = (),
-             native_foreground: bool = False) -> dict:
+             native_foreground: bool = False, object_index_loader: Path | None = None) -> dict:
     """Package a committed gameplay and embedded runtime pair for a qualified stock executable.
 
     Accept the retired signatures argument for existing build commands. The pinned loader uses
@@ -172,6 +179,8 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         raise ValueError("Native-only proof options require the private package without the Steam redistributable")
     if native_foreground and steam_api is None:
         raise ValueError("The foreground native package requires the pinned Steamworks redistributable")
+    if object_index_loader is not None and not (native_foreground and include_loader):
+        raise ValueError("The object-index loader requires a complete native foreground ZIP")
     lua_free = native_only or native_foreground
     proofs = tuple(f"SILVERFISH_COOP_NATIVE_{name}_PROOF" for name in native_proof)
     if not set(proofs) <= runtime.PRIVATE_NATIVE_PROOFS:
@@ -208,7 +217,11 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
     if cpp_addon_sha256 is not None and cpp_addon_sha256 != gameplay_sha:
         raise ValueError("Gameplay add-on differs from the supplied build checksum")
     ue4ss = absolute(ue4ss)
-    loader = install_stock._pinned(ue4ss / runtime.CPP_RUNTIME_DLL, install_stock.UE4SS_OFFICIAL[runtime.CPP_RUNTIME_DLL])
+    if object_index_loader is None:
+        loader = install_stock._pinned(ue4ss / runtime.CPP_RUNTIME_DLL, install_stock.UE4SS_OFFICIAL[runtime.CPP_RUNTIME_DLL])
+    else:
+        loader = install_stock._pinned(absolute(object_index_loader), _OBJECT_INDEX_LOADER_SHA256)
+        release_bundle._pe(loader, dll=True, name="UE4SS object-index loader")
 
     scripts = {} if lua_free else {
         Path(name.removeprefix(_SCRIPT_SOURCE)): data for name, data in sources.items()
@@ -225,7 +238,10 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
         stage["private_native"] = True
     if native_foreground:
         stage["native_foreground"] = True
-    variant = _FULL_INSTALL if include_loader else _UPDATE
+    if object_index_loader is not None:
+        variant = _OBJECT_INDEX_INSTALL
+    else:
+        variant = _FULL_INSTALL if include_loader else _UPDATE
     if native_foreground:
         variant = variant + "\n\n" + _FOREGROUND_NATIVE
     instructions = (_PRIVATE_NATIVE.format(version=version) if native_only else
@@ -299,6 +315,7 @@ def main() -> None:
     parser.add_argument("--signatures", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--include-loader", action="store_true", help="include the pinned UE4SS loader")
     parser.add_argument("--cpp-addon-sha256")
+    parser.add_argument("--object-index-loader", type=Path, help="bundle the verified UE4SS object-index build")
     parser.add_argument("--steam-api", type=Path, help="include the pinned Windows x64 Valve Steamworks redistributable")
     native_mode = parser.add_mutually_exclusive_group()
     native_mode.add_argument("--native-only", action="store_true", help="build an inert native-only ZIP for private replicas")
