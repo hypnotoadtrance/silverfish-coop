@@ -1159,6 +1159,37 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_args.args[5:], (names[0],))
         self.assertEqual(observer.pending(host), {name: row["id"] for name, row in ledger.items()})
 
+    async def test_resident_replenishment_rechecks_late_stock_actor_without_player_input(self):
+        old = self.roll(CROSSROADS, OTHER_CRATE, OPERATION)
+        host = self.host(CROSSROADS, {OTHER_CRATE: old})
+        host.zone_epoch, host.resident_native_host = "3" * 32, True
+        host.last_game["save_scope"] = "4" * 32
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            {native_loot.REPLENISHMENT_RESULTS: {OTHER_CRATE: "unavailable"}},
+            {native_loot.REPLENISHMENT_RESULTS: {OTHER_CRATE: "unavailable"}},
+            {native_loot.REPLENISHMENT_RESULTS: {OTHER_CRATE: "replenished"}},
+        ]))
+        clock = Mock(return_value=100.)
+        observer = native_loot.ResidentCrateReplenishment()
+        host.resident_crate_replenishment = observer
+        with patch.object(native_loot, "time", SimpleNamespace(monotonic=clock)):
+            await observer.sync(host, bridge)
+            clock.return_value = 100.24
+            await observer.sync(host, bridge)
+            self.assertEqual(bridge.command.await_count, 1)
+            self.assertEqual(native_loot.published_for_host(host, CROSSROADS), {})
+            clock.return_value = 100.25
+            await observer.sync(host, bridge)
+            clock.return_value = 100.74
+            await observer.sync(host, bridge)
+            self.assertEqual(bridge.command.await_count, 2)
+            self.assertEqual(observer.pending(host), {OTHER_CRATE: OPERATION})
+            clock.return_value = 100.75
+            await observer.sync(host, bridge)
+        self.assertEqual(bridge.command.await_count, 3)
+        self.assertEqual(host.party[native_loot.STATE_KEY], {})
+        self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: OTHER_CRATE})
+
     def test_snapshot_reads_multiple_exact_crates_with_legacy_field(self):
         unsupported = full_name(CROSSROADS, "LootCrate_Small_BP_C_99999")
         data = [

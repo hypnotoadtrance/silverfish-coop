@@ -400,7 +400,7 @@ class ResidentCrateReplenishment:
     def __init__(self):
         self.scope = None
         self.remaining = {}
-        self.last_observed = {}
+        self.unavailable = {}
         self.retry_at = 0.
 
     def pending(self, host):
@@ -414,7 +414,7 @@ class ResidentCrateReplenishment:
             self.scope = scope
             self.remaining = {name: roll["id"] for name, roll in rolls_in_area(ledger, scope[0]).items()
                               if name in CRATES and "|" not in name}
-            self.last_observed.clear()
+            self.unavailable.clear()
             self.retry_at = 0.
         return {name: roll_id for name, roll_id in self.remaining.items() if ledger.get(name, {}).get("id") == roll_id}
 
@@ -432,11 +432,14 @@ class ResidentCrateReplenishment:
         background = crate is None
         stock = host.last_game.get("native_loot_crates", {})
         if background:
-            if time.monotonic() < self.retry_at:
+            now = time.monotonic()
+            if now < self.retry_at:
                 return
-            # Check an unavailable actor again when the stock observation changes.
-            requested = tuple(name for name in pending if name not in self.last_observed
-                              or stock.get(name, {}).get("state") != self.last_observed[name])[:8]
+            # The native seat may report the visit before its crate has completed BeginPlay.
+            # A missing actor need not send an input or change the snapshot to become ready.
+            requested = tuple(name for name in pending if name not in self.unavailable
+                              or stock.get(name, {}).get("state") != self.unavailable[name][0]
+                              or now >= self.unavailable[name][1])[:8]
         else:
             requested = (crate,) if crate in pending else ()
         if not requested:
@@ -458,12 +461,16 @@ class ResidentCrateReplenishment:
                    and (roll := ledger.get(name)) and roll["id"] == pending[name]}
         await _retire_replenished(host, bridge, expired, scope=scope, resident=True)
         if self.scope == scope and _replenishment_scope(host) == scope:
+            now = time.monotonic()
             for name, result in results.items():
                 if result == "unavailable":
-                    self.last_observed[name] = stock.get(name, {}).get("state")
+                    state = stock.get(name, {}).get("state")
+                    previous = self.unavailable.get(name)
+                    delay = min(previous[2] * 2, 16.) if previous and previous[0] == state else .25
+                    self.unavailable[name] = state, now + delay, delay
                 else:
                     self.remaining.pop(name, None)
-                    self.last_observed.pop(name, None)
+                    self.unavailable.pop(name, None)
             self.retry_at = 0.
 
 
