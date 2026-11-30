@@ -2,6 +2,7 @@
 #include "authored_loot_registry.hpp"
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 #include "../tests/fixtures/native_stock_crate_dispatch_timing.hpp"
 
@@ -445,9 +446,10 @@ namespace
 
     struct RuntimeCrateFixture
     {
-        U::FWeakObjectPtr world, crate, guest;
+        U::FWeakObjectPtr world, crate, guest, level;
         U::FVector original;
         U::FRotator facing;
+        std::optional<std::pair<U::FVector, U::FRotator>> open_approach;
     } runtime_crate_fixture;
 
     std::string stock_runtime_crate_pickup(const Seat& seat, const ZoneFixtureRequest& request, U::UWorld* world,
@@ -586,6 +588,7 @@ namespace
             {
                 runtime_crate_fixture.world = world;
                 runtime_crate_fixture.crate = crate;
+                runtime_crate_fixture.level = crate->GetLevel();
                 return std::format("runtime-crate-spawned\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
                     RC::to_utf8_string(crate->GetFullName()), actual.X(), actual.Y(), actual.Z());
             }
@@ -692,7 +695,8 @@ namespace
             staged.crate.Reset();
             return "runtime-crate-destroyed";
         }
-        if (host && (verb == "stage" || verb == "stage-alternate" || verb == "restore" || verb == "restore-stream"))
+        if (host && (verb == "stage" || verb == "stage-alternate" || verb == "stage-claim" ||
+                     verb == "restore" || verb == "restore-stream"))
         {
             const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), pawn, 1);
             if (!roster.roster || roster.roster->guests.size() != 1) return "runtime_crate_fixture_roster_unavailable";
@@ -709,8 +713,32 @@ namespace
                 return verb == "restore" ? "runtime-crate-restored" :
                     std::format("runtime-crate-restored\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
             }
-            auto* crate = staged.crate.Get();
+            auto* crate = U::Cast<U::AActor>(staged.crate.Get());
             auto* box = object_field(crate, STR("Box"));
+            if (verb == "stage-claim")
+            {
+                if (map != stock_crossroads_crate_map || !staged.open_approach || staged.guest.Get() != guest ||
+                    !stock_fixture_stream_actor(crate, world, 3) || crate->GetLevel() != staged.level.Get() ||
+                    crate->HasAnyFlags(U::RF_WasLoaded) || !exact(crate, silverfish::authored_loot::toolbox.actor_class) ||
+                    !bool_field(crate, STR("Looted"), true)) return "runtime_crate_fixture_claim_stage_scope_unavailable";
+                if (live(box))
+                {
+                    // A destroyed component can remain referenced until collection; it must no longer collide.
+                    namespace reflection = silverfish::weather_reflection;
+                    reflection::Call collision{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+                    auto* mode = collision.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+                    if (!exact(box, stock_box_type) || box->GetOuterPrivate() != crate || !mode)
+                        return "runtime_crate_fixture_claim_stage_trigger_unavailable";
+                    collision.invoke(box);
+                    if (mode->GetPropertyValueInContainer(collision.data.data()) != 0)
+                        return "runtime_crate_fixture_claim_stage_trigger_still_active";
+                }
+                const auto& [approach, facing] = *staged.open_approach;
+                if (!stock_fixture_restore_guest_pose(seat, guest, approach, facing))
+                    return "runtime_crate_fixture_claim_stage_pose_unverified";
+                const auto actual = guest->K2_GetActorLocation();
+                return std::format("runtime-crate-staged\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
+            }
             if (!live(crate) || !exact(box, stock_box_type) || box->GetOuterPrivate() != crate)
                 return "runtime_crate_fixture_stock_box_unavailable";
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
@@ -726,6 +754,8 @@ namespace
             if (result != "stock_crate_approach_positioned") return result;
             if (!stock_fixture_publish_guest_pose(seat, guest)) return "runtime_crate_fixture_pose_unavailable";
             const auto actual = guest->K2_GetActorLocation();
+            if (map == stock_crossroads_crate_map && bool_field(crate, STR("Looted"), false))
+                staged.open_approach.emplace(actual, guest->K2_GetActorRotation());
             return std::format("runtime-crate-staged\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
         }
         auto* crate = silverfish::shared_loot::find_resident_crate(world, argument);

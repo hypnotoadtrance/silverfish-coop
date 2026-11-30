@@ -939,6 +939,7 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
             if pressed["result"] == PRESSED.decode("ascii"):
                 break
         assert pressed["result"] == PRESSED.decode("ascii"), pressed
+        open_approach = position
         retained = await wait_for(lambda: worker.party.get(native_loot.STATE_KEY, {}).get(crate),
                                   "the authenticated runtime crate adoption", timeout=12)
         roll = native_loot.public_roll(retained)
@@ -958,8 +959,11 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
             assert hidden["crate"] == crate and worker.party[native_loot.STATE_KEY][crate]["id"] == roll["id"], hidden
             visible = await wait_message(shared, f"a-{stem}-visible.json", identity, timeout=18)
             assert visible["level"] == level, visible
-            position = await runtime_crate_stage(fixture, pawn)
-            runtime.write_json(shared / f"b-{stem}-claim-stage.json", {**identity, "position": position})
+            position = await runtime_crate_stage(fixture, pawn, "stage-claim")
+            assert math.dist(position, open_approach) < 35., (position, open_approach)
+            runtime.write_json(shared / f"b-{stem}-claim-stage.json", {
+                **identity, "position": position, "open_approach": open_approach,
+            })
             shown = await wait_message(shared, f"a-{stem}-shown.json", identity, timeout=18)
             assert (shown["crate"], shown["roll"]) == (crate, roll), shown
         claim = await host_claim(shared, fixture, engine, worker, identity, character, pawn, checkpoint,
