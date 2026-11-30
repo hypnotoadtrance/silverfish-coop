@@ -1,6 +1,7 @@
 """Drive stock travel and verify the two seats in their current private saves."""
 
 import asyncio
+from contextlib import contextmanager
 import ctypes
 from hashlib import sha256
 import math
@@ -51,6 +52,7 @@ STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_WORKBENCH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WORKBENCH_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
+STOCK_SPAWNED_NPC_SHOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
 STOCK_INVENTORY_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF"
 STOCK_SCRIPTED_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF"
@@ -552,6 +554,23 @@ def _crossroads_blueprint_timing(values, intervals, frame_sequence, max_engine, 
             "longest_frame": longest_frame, "longest_engine_frame": longest_engine}
 
 
+@contextmanager
+def _measure_crossroads_packet_mix(transport):
+    # Attach the existing Steam report's aggregate observer to the exact Direct IP seat for this window.
+    if isinstance(transport, link.ClientLink):
+        protocol = transport._protocol
+    else:
+        active = [peer for guest_id, peer in transport._protocols.items()
+                  if transport.connected(guest_id) and peer.game_access]
+        protocol = active[0] if len(active) == 1 else None
+    assert protocol is not None and protocol.authorized and protocol.game_access and not protocol.terminated
+    assert protocol._packet_mix_trace is None and protocol._quic._quic_logger is None
+    capture = link._PacketMixLogger()
+    trace = capture.start_trace(is_client=isinstance(transport, link.ClientLink), odcid=b"")
+    with patch.object(protocol._quic, "_quic_logger", trace), patch.object(protocol, "_packet_mix_trace", trace):
+        yield capture.counts.copy
+
+
 async def _sample_crossroads_transport_window(shared, fixture, worker, identity, side, *, mode="", trial_index=0):
     from collections import deque
     from contextlib import ExitStack
@@ -665,7 +684,9 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             assert current_visit(), "The Crossroads visit changed before the shared sample"
             counts_before = publications.copy()
             slow_spans.clear()
-            with link.measure_heartbeat_timing(transport) as heartbeat_frame:
+            with ExitStack() as window:
+                heartbeat_frame = window.enter_context(link.measure_heartbeat_timing(transport))
+                packet_mix = window.enter_context(_measure_crossroads_packet_mix(transport)) if not blueprint else None
                 first = transport.statistics()
                 started = time.monotonic_ns()
                 first_tick = loop.time() + interval
@@ -677,6 +698,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
                 last = transport.statistics()
                 finished = time.monotonic_ns()
                 heartbeat_timing = heartbeat_frame()
+                classified = packet_mix() if packet_mix else None
         assert current_visit(), "The Crossroads visit changed during the transport sample"
         assert first["schema_version"] == last["schema_version"] == 1, (first, last)
         delta = {key: last[key] - first[key] for key in counters}
@@ -692,6 +714,14 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             "window_start_ns": started, "window_end_ns": finished, "heartbeat_timing": heartbeat_timing,
             "event_loop": type(loop).__name__, "worker_callback_lateness_us": callback_lateness_us,
         }
+        if classified is not None:
+            for direction in ("sent", "received"):
+                classified_bytes = sum(value for key, value in classified.items()
+                                       if key.startswith(f"{direction}_") and key.endswith("_bytes"))
+                assert 0 < classified_bytes <= delta[f"quic_payload_bytes_{direction}"], (direction, classified, delta)
+                assert classified.get(f"{direction}_datagram_packets", 0) + classified.get(
+                    f"{direction}_mixed_packets", 0) > 0, classified
+            result["quic_packet_mix"] = classified
         if CROSSROADS_STATUS_MEMORY_TRIAL:
             result.update(status_publications={key: count - counts_before[key] for key, count in publications.items()},
                           slow_worker_spans=list(slow_spans), status_memory_trial=memory_trial)
@@ -2656,7 +2686,74 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
     })
 
 
-async def prove_guest_npc_identity(shared, fixture, identity):
+async def prove_guest_npc_ballistic(shared, fixture, client, identity, key):
+    match = lambda row: quick_slot_match(identity, row) and row["key"] == key
+    initial = fingerprint(client.bridge.process.profile)
+    baseline = await message(shared / "b-stock-npc-ballistic-baseline.json", match, timeout=12)
+    guid, target = baseline["guid"], f"npc:{int(key[-4:], 16)}"
+    stock = await fixture.action(76, f"{key}|fire|{guid}")
+    fields = stock.decode("ascii").split("\t")
+    assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == ["6", "5"], stock
+    sequence = int(fields[2])
+    runtime.write_json(shared / "a-stock-npc-ballistic-fired.json", {**identity, "key": key, "shot": sequence})
+    receipt = (await message(shared / "b-stock-npc-ballistic-applied.json", match, timeout=17))["contact"]
+    firing, item, actor, *_ = native_resident_combat.parse_body(
+        native_resident_combat.CONTACT, receipt["contact"], receipt["sequence"])
+    assert (firing, item, actor, receipt["effect"]) == (sequence, guid, target, "damaged"), receipt
+    requested = f"{identity['session']}@{identity['visit']}@{receipt['sequence']}@{receipt['contact']}"
+    replay = await client.gameplay_action(native_resident_combat.CONTACT, receipt["operation_id"], requested)
+    assert replay[native_resident_combat.ContactInput.result_key] == receipt, replay
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-npc-ballistic-replayed.json", {**identity, "key": key, "contact": receipt})
+
+
+async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key):
+    match = lambda row: quick_slot_match(identity, row) and row["key"] == key
+    checked = await message(shared / "b-stock-shot-contact-proof.json",
+                            lambda row: quick_slot_match(identity, row), timeout=5)
+    previous = checked["contact"]
+    _, guid, *_ = native_resident_combat.parse_body(native_resident_combat.CONTACT, previous["contact"], previous["sequence"])
+    target = f"npc:{int(key[-4:], 16)}"
+    assert checked["rounds_after"] == 6
+
+    async def health():
+        raw = await fixture.action(77, f"{key}|health")
+        fields = raw.decode("ascii").split("\t")
+        assert len(fields) == 4 and fields[:2] == ["stock-npc-identity-health", target] and fields[3] in {"0", "1"}, raw
+        return float(fields[2]), fields[3] == "1"
+
+    before, credited = await health()
+    assert math.isfinite(before) and before > 0 and not credited
+    runtime.write_json(shared / "b-stock-npc-ballistic-baseline.json", {**identity, "key": key, "guid": guid})
+    fired = await message(shared / "a-stock-npc-ballistic-fired.json", match, timeout=18)
+
+    def applied():
+        visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
+        if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+                identity["session"], identity["visit"], OBSERVATORY, pawn):
+            return None
+        shot = receipts.get(fired["shot"], (None, {}))[1].get(native_resident_combat.ShotInput.result_key)
+        if not shot or shot["shot"] != f"{guid}|6|5":
+            return None
+        for _, result in receipts.values():
+            contact = result.get(native_resident_combat.ContactInput.result_key)
+            if contact and contact["contact"].startswith(f"{fired['shot']}|{guid}|{target}|"):
+                return contact
+        return None
+
+    receipt = await wait_for(applied, "the settled contact on the same spawned NPC", timeout=14)
+    after, credited = await health()
+    assert 0 < after < before and credited and receipt["effect"] == "damaged", (before, after, credited, receipt)
+    runtime.write_json(shared / "b-stock-npc-ballistic-applied.json", {**identity, "key": key, "contact": receipt})
+    repeated = await message(shared / "a-stock-npc-ballistic-replayed.json", match, timeout=14)
+    assert repeated["contact"] == receipt and await health() == (after, True), repeated
+    runtime.write_json(shared / "b-stock-npc-ballistic-proof.json", {
+        **identity, "verified": True, "key": key, "target": target, "shot": fired["shot"], "contact": receipt,
+        "health_before": before, "health_after": after, "guest_credit": True, "rounds_before": 6, "rounds_after": 5,
+    })
+
+
+async def prove_guest_npc_identity(shared, fixture, identity, client=None):
     match = lambda row: quick_slot_match(identity, row)
     ready = await message(shared / "b-stock-npc-identity-ready.json", match, timeout=18)
     key = ready["key"]
@@ -2669,6 +2766,11 @@ async def prove_guest_npc_identity(shared, fixture, identity):
 
         await run_optional(shared, identity, "a", prove_guest_npc_barter(shared, fixture, identity, key),
                            name="npc-barter", area=OBSERVATORY)
+    if client is not None:
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key),
+                           name="npc-ballistic", area=OBSERVATORY)
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -2677,7 +2779,7 @@ async def prove_guest_npc_identity(shared, fixture, identity):
     })
 
 
-async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine):
+async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine, host=None, pawn=None):
     match = lambda row: quick_slot_match(identity, row)
     baseline = checkpoint(engine)["revision"]
     result = await await_npc_fixture(fixture, 75, "", "stock_npc_identity_waiting_roster",
@@ -2693,6 +2795,11 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine)
 
         await run_optional(shared, identity, "b", prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engine),
                            name="npc-barter", area=OBSERVATORY)
+    if host is not None:
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key),
+                           name="npc-ballistic", area=OBSERVATORY)
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
@@ -3290,7 +3397,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client),
                            name="rest", area=OBSERVATORY)
-    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity),
@@ -3443,6 +3550,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="shot", area=OBSERVATORY)
             await run_optional(shared, identity, "a", prove_guest_shot_contact(shared, fixture, client, identity),
                                name="shot-contact", area=OBSERVATORY)
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity, client),
+                           name="npc-identity", area=OBSERVATORY, timeout=130)
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
         identity = await scripted_stock_guest(shared, fixture, client, identity, name, role_frame)
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
@@ -3970,7 +4082,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b", prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host),
                            name="rest", area=OBSERVATORY)
-    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1":
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, guest, "b", prove_host_npc_identity(shared, fixture, guest, checkpoint, engine),
@@ -4186,6 +4298,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_shot_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                                name="shot-contact", area=OBSERVATORY)
+    if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_npc_identity(shared, fixture, guest, checkpoint, engine,
+                                                                      host, pawn),
+                           name="npc-identity", area=OBSERVATORY, timeout=130)
     if os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1":
         pawn, guest = await scripted_stock_host(shared, fixture, engine, host, identity, guest,
                                                 character, checkpoint, bound)

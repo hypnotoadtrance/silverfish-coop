@@ -200,6 +200,46 @@ namespace
             return ready_row("ready", key, actor);
         }
 
+        const std::string_view payload{request.pawn};
+        if (const auto separator = payload.find('|'); separator != std::string_view::npos &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF"))
+        {
+            const auto key = payload.substr(0, separator), verb = payload.substr(separator + 1);
+            const auto number = stock_identity_number(key);
+            const auto contact = std::format("npc:{}", number);
+            if (!number || witness.key != key || witness.retirement_requested ||
+                !stock_identity_actor(actor, world, role == Role::host ? 3 : 1) ||
+                npc_identity::resolve_resident_npc(world, key) != actor ||
+                silverfish::native_guest_item::shared_contact_identity(actor) != contact ||
+                !bool_field(actor, STR("Alive"), true)) return "stock_npc_identity_shot_target_unavailable";
+
+            if (request.action == 77 && role == Role::host && verb == "health")
+            {
+                const auto roster = session::observe_host_roster(world, stock_identity_map, seat.controller.Get(),
+                    U::Cast<U::AActor>(seat.pawn.Get()), 1);
+                auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+                if (!roster.roster || roster.roster->guests.size() != 1 || !health ||
+                    roster.roster->guests.front().state != session::RosterMemberState::ready)
+                    return "stock_npc_identity_shot_health_unavailable";
+                const auto value = health->GetPropertyValueInContainer(actor);
+                if (!std::isfinite(value) || value <= 0.) return "stock_npc_identity_shot_health_unavailable";
+                const auto credit = object_field(actor, STR("LastDamagedMe")) == roster.roster->guests.front().pawn;
+                return std::format("stock-npc-identity-health\t{}\t{:.8f}\t{}", contact, value, credit ? 1 : 0);
+            }
+            if (request.action == 76 && role == Role::client && verb.starts_with("fire|"))
+            {
+                auto* pawn = seat.pawn.Get();
+                auto* held = object_field(pawn, STR("EquipedItem"));
+                if (!live(held) || held->GetClassPrivate()->GetPathName() != quick_slot_pistol)
+                    return "stock_npc_identity_shot_sidearm_unavailable";
+                const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(
+                    pawn, object_field(pawn, STR("Save")), verb.substr(5), actor);
+                if (!shot.accepted) return std::string{shot.message};
+                return std::format("stock-npc-identity-shot\t{}\t{}\t{}\t{}", contact, shot.sequence, shot.before, shot.after);
+            }
+            return "stock_npc_identity_shot_wrong_action";
+        }
+
         const auto number = stock_identity_number(request.pawn);
         if (!number) return "stock_npc_identity_wrong_key";
         if (request.action == 76 && role == Role::client)
