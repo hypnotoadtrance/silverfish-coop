@@ -25,10 +25,13 @@ GUEST_INPUT = b"native-resident-placed-pickup-guest\t"
 PENDING = "native_placed_pickup_reply_pending"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
-_VIEW_RESULTS = {"apply": {"added", "present", "merged"}, "retire": {"retired"}, "restore": {"restored"},
+_APPLIED = frozenset(("added", "present", "merged"))
+_VIEW_RESULTS = {"apply": _APPLIED, "apply-inventory": _APPLIED, "retire": {"retired"}, "restore": {"restored"},
+                 "replenish": {"replenished"},
                  "place": {"placed"}, "retire-streamed-host": {"retired"}, "place-quest": {"placed"},
                  "retire-quest-host": {"retired"}, "clear-quest": {"cleared"}}
-_VIEW_LENGTHS = {"apply": 13, "retire": 10, "restore": 10, "place": 11, "retire-streamed-host": 10,
+_VIEW_LENGTHS = {"apply": 13, "apply-inventory": 13, "retire": 10, "restore": 10, "replenish": 10,
+                 "place": 11, "retire-streamed-host": 10,
                  "place-quest": 12, "retire-quest-host": 11, "clear-quest": 11}
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
 _QUANTITY = re.compile(r"[1-9][0-9]{0,9}")
@@ -317,6 +320,7 @@ class HostClaims:
                 self._retirements.pop(source, None)
             else:
                 self._retirements.move_to_end(source)
+        ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
         try:
             observed = await bridge.command(RESPAWNS, scope, area, pawn, str(self._stock_revision),
                                             timeout=1, update_status=False, skip_if_busy=True)
@@ -324,7 +328,7 @@ class HostClaims:
             return
         if _host_visit(host) != visit or self._stock_visit != visit or host.transitioning:
             return
-        if observed["rows"] is not None:
+        if observed["rows"] is not None and host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER) is ledger:
             self._stock_respawns = observed["rows"]
             self._stock_revision = observed["revision"]
             self._publication = None
@@ -339,12 +343,21 @@ class HostClaims:
             return self._publication[2]
         items = ({source: class_path for source, (class_path, available) in self._stock_respawns.items() if not available}
                  if self._stock_visit == visit else {})
+        replenished = {}
         for source, row in ledger.items():
-            if row["map"] != area or source_map(source, row["class_path"]) != area:
+            class_path = row["class_path"]
+            if row["map"] != area or source_map(source, class_path) != area:
                 continue
-            if (row["mode"] in (0, 1) and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident")):
-                items[source] = row["class_path"]
+            if row.get("resident") and "|" in source and row["mode"] == 1:
+                if self._stock_available(visit, source, class_path):
+                    replenished[source] = class_path
+                else:
+                    items[source] = class_path
+            elif (row["mode"] in (0, 1) and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident")):
+                items[source] = class_path
         frame = {"session": session, "epoch": epoch, "map": area, "items": items}
+        if replenished:
+            frame["replenished"] = replenished
         self._publication = visit, ledger, frame
         return frame
 
@@ -394,9 +407,11 @@ class HostClaims:
                     raise party.RuleError("operation_id_conflict")
                 raise party.RuleError(PENDING)
             previous = host.party.get(native_loose_pickup.STATE, {}).get(source)
-            if previous and (previous["epoch"] == epoch or previous["mode"] == 2
-                             or previous["mode"] == 1 and not self._stock_available(visit, source, class_path)):
-                raise party.RuleError("native_placed_pickup_already_claimed")
+            if previous:
+                timed = previous["mode"] == 1
+                if (previous["mode"] == 2 or previous["epoch"] == epoch and not (timed and "|" in source)
+                        or timed and not self._stock_available(visit, source, class_path)):
+                    raise party.RuleError("native_placed_pickup_already_claimed")
             return await self._dispatch(host, bridge, claim)
 
     async def reconcile(self, host, bridge):
@@ -431,7 +446,7 @@ class HostClaims:
             dynamic = mushroom or claim.source.startswith("critter:")
             if dynamic and row["mode"] != 0:
                 raise PickupReplyError("Invalid native runtime pickup persistence mode")
-            if "|" in claim.source and row["mode"] != 2:
+            if "|" in claim.source and row["mode"] not in (1, 2):
                 raise PickupReplyError("Invalid native streamed pickup persistence mode")
             quest = row.get("quest")
             if claim.source in native_dead_drop.BY_OCCURRENCE and (row["mode"], row["status"]) != (2, "claimed"):
@@ -503,6 +518,9 @@ class HostClaims:
             host.queue_guest_save(owner, claim.pawn, game=claim.game)
         if candidate is not None:
             host.party = candidate
+        if row["mode"] == 1 and "|" in claim.source:
+            self._stock_respawns.pop(claim.source, None)
+            self._next_stock_probe = 0.0
         self._replays[claim.key] = claim.owner_source, result
         if len(self._replays) > _MAX_REPLAYS:
             self._replays.popitem(last=False)
@@ -555,6 +573,7 @@ class GuestView:
         self.pending = OrderedDict()
         self.retry_at = {}
         self._frame = None
+        self._replenished = {}
         self._quest_view = None
         self._quest_placements = {}
         self._quest_attempts = {}
@@ -575,6 +594,7 @@ class GuestView:
             self.pending.clear()
             self.retry_at.clear()
             self._frame = None
+            self._replenished.clear()
             self._quest_view = None
             self._quest_placements.clear()
             self._quest_attempts.clear()
@@ -582,9 +602,9 @@ class GuestView:
         return True
 
     @staticmethod
-    def _published(scope, frame):
+    def _published(scope, frame, key="items"):
         if (not isinstance(frame, dict) or (frame.get("session"), frame.get("epoch"), frame.get("map")) != scope[:3]
-                or not isinstance(rows := frame.get("items"), dict) or len(rows) > 4096):
+                or not isinstance(rows := frame.get(key), dict) or len(rows) > 4096):
             return {}
         return {source: item for source, item in rows.items() if source_map(source, item) == scope[2]}
 
@@ -604,11 +624,18 @@ class GuestView:
 
     async def project(self, client, frame):
         scope = client.stock_interaction_scope()
-        if not self._observe(client, scope):
+        if (not self._observe(client, scope) or not isinstance(frame, dict)
+                or (frame.get("session"), frame.get("epoch"), frame.get("map")) != scope[:3]):
             return
         if self._frame is not frame:
             self._frame = frame
-            for source, class_path in self._published(scope, frame).items():
+            retired = self._published(scope, frame)
+            self._replenished = {source: class_path for source, class_path in self._published(
+                scope, frame, "replenished").items() if "|" in source and source not in retired}
+            for source, class_path in self._replenished.items():
+                if self.confirmed.get(source) == class_path:
+                    self.pending[source] = class_path
+            for source, class_path in retired.items():
                 self.confirmed[source] = class_path
                 if self.hidden.get(source) != class_path:
                     self.pending[source] = class_path
@@ -618,7 +645,14 @@ class GuestView:
             if not self._observe(client, scope):
                 break
             try:
-                await self.retire(client, scope, source, class_path)
+                if self._replenished.get(source) == class_path:
+                    await self._command(client, scope, source, class_path, "replenish")
+                    self.confirmed.pop(source, None)
+                    self.hidden.pop(source, None)
+                    self.pending.pop(source, None)
+                    self.retry_at.pop(source, None)
+                else:
+                    await self.retire(client, scope, source, class_path)
             except (OSError, RuntimeError, ValueError):
                 if self._observe(client, scope) and source in self.pending:
                     self.retry_at[source] = time.monotonic() + _VIEW_RETRY_SECONDS
@@ -735,10 +769,14 @@ class GuestView:
     async def retire(self, client, scope, source, class_path):
         if not self._observe(client, scope) or source_map(source, class_path) != scope[2]:
             return False
+        if self._replenished.get(source) == class_path:
+            return False
         self.confirmed[source] = class_path
         self.pending[source] = class_path
         if self.hidden.get(source) != class_path:
             await self._command(client, scope, source, class_path, "retire")
+            if self._replenished.get(source) == class_path:
+                return False
             self.hidden[source] = class_path
         self.pending.pop(source, None)
         self.retry_at.pop(source, None)
@@ -751,9 +789,14 @@ class GuestView:
                 or (claim.get("map"), claim.get("epoch"), claim.get("owner")) !=
                    (scope[2], scope[1], client.invite.get("character_id"))):
             return None
-        self.confirmed[source] = class_path
         guid, _, text, prior = inventory
+        if self._replenished.get(source) == class_path:
+            status = await self._command(client, scope, source, class_path, "apply-inventory", guid, text, prior)
+            return {"pickup_inventory_result": status}
+        self.confirmed[source] = class_path
         status = await self._command(client, scope, source, class_path, "apply", guid, text, prior)
+        if self._replenished.get(source) == class_path:
+            return {"pickup_inventory_result": status}
         self.hidden[source] = class_path
         self.pending.pop(source, None)
         self.retry_at.pop(source, None)

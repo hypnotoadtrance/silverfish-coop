@@ -390,6 +390,52 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS, OTHER: CLASS})
         self.host.checkpoint_native.assert_not_awaited()
 
+    async def test_streamed_timed_pickup_can_be_reclaimed_after_stock_replenishes_in_same_visit(self):
+        request = pickup.target(EPOCH, STREAM_SOURCE, CLASS)
+        self.bridge.command.return_value = {**ITEM, "mode": 1}
+        first = await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, request, OTHER_OP)
+
+        self.bridge.command.return_value = {"revision": 2, "rows": {STREAM_SOURCE: (CLASS, True), SOURCE: (CLASS, False)}}
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        frame = self.worker.frame(self.host)
+        self.assertEqual(frame["items"], {SOURCE: CLASS})
+        self.assertEqual(frame["replenished"], {STREAM_SOURCE: CLASS})
+        self.assertEqual(await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION), first)
+
+        self.bridge.command.return_value = {**ITEM, "mode": 1, "guid": "B" * 32}
+        second = await self.worker.claim(self.host, self.bridge, FRIEND, request, OTHER_OP)
+        self.assertEqual(second[native_loose_pickup.PROOF]["guid"], "B" * 32)
+        frame = self.worker.frame(self.host)
+        self.assertEqual(frame["items"], {SOURCE: CLASS, STREAM_SOURCE: CLASS})
+        self.assertNotIn("replenished", frame)
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_streamed_timed_pickup_ignores_availability_sample_racing_the_claim(self):
+        reading, finish = asyncio.Event(), asyncio.Event()
+
+        async def reply(action, *_fields, **_options):
+            if action == pickup.RESPAWNS:
+                reading.set()
+                await finish.wait()
+                return {"revision": 2, "rows": {STREAM_SOURCE: (CLASS, True)}}
+            return {**ITEM, "mode": 1}
+
+        self.bridge.command.side_effect = reply
+        probe = asyncio.create_task(self.worker.refresh_respawns(self.host, self.bridge))
+        await reading.wait()
+        request = pickup.target(EPOCH, STREAM_SOURCE, CLASS)
+        await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        finish.set()
+        await probe
+        frame = self.worker.frame(self.host)
+        self.assertEqual(frame["items"], {STREAM_SOURCE: CLASS})
+        self.assertNotIn("replenished", frame)
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, FRIEND, request, OTHER_OP)
+
     async def test_late_join_sees_stock_hidden_source_without_a_coop_claim(self):
         self.bridge.command.return_value = {"revision": 2, "rows": {SOURCE: (CLASS, False)}}
         await self.worker.refresh_respawns(self.host, self.bridge)
@@ -494,6 +540,30 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_streamed_replenishment_restores_only_the_matching_source_and_late_inventory(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {STREAM_SOURCE: CLASS, SOURCE: CLASS}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[{"status": "retired"}, {"status": "retired"},
+                                                                  {"status": "replenished"}, {"status": "added"}]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 invite={"character_id": OWNER})
+        view = pickup.GuestView()
+        await view.project(client, frame)
+        available = {**frame, "items": {SOURCE: CLASS}, "replenished": {STREAM_SOURCE: CLASS, SOURCE: CLASS}}
+        await view.project(client, {**available, "epoch": NEXT_EPOCH})
+        self.assertEqual(view.hidden, {STREAM_SOURCE: CLASS, SOURCE: CLASS})
+        await view.project(client, available)
+        await view.project(client, dict(available))
+        self.assertEqual(view.hidden, {SOURCE: CLASS})
+        self.assertFalse(await view.retire(client, scope, STREAM_SOURCE, CLASS))
+        claim = {"actor": STREAM_SOURCE, "class_path": CLASS, "map": OBSERVATORY, "epoch": EPOCH, "owner": OWNER}
+        self.assertEqual(await view.present_claim(client, scope, claim, inventory=(GUID, CLASS, TEXT, "-")),
+                         {"pickup_inventory_result": "added"})
+        self.assertEqual([(call.args[6], call.args[8]) for call in bridge.command.await_args_list],
+                         [(STREAM_SOURCE, "retire"), (SOURCE, "retire"), (STREAM_SOURCE, "replenish"),
+                          (STREAM_SOURCE, "apply-inventory")])
+        self.assertEqual(view.hidden, {SOURCE: CLASS})
+
     async def test_late_join_retires_streamed_cash_without_hiding_the_persistent_twin(self):
         scope = SESSION, NEXT_EPOCH, OBSERVATORY, pawn(1)
         bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "retired"}))

@@ -12,6 +12,7 @@
 #include "loot_escrow.hpp"
 #include "mindcore.hpp"
 #include "stock_cash.hpp"
+#include "stock_temporary_activations.hpp"
 #include "stock_quest_journal.hpp"
 #include "quest_rewards.hpp"
 #include "resident_wallet.hpp"
@@ -1266,6 +1267,7 @@ namespace
     }
 
     using ResidentSource = silverfish::native_authored_pickup::ResidentSource;
+    using silverfish::stock_activations::TemporaryActivations;
     struct ResidentPreview
     {
         U::FWeakObjectPtr world;
@@ -1274,10 +1276,17 @@ namespace
     };
     std::array<std::optional<ResidentPreview>, 16> resident_previews;
 
+    struct StreamedClaim
+    {
+        std::string class_path;
+        std::unique_ptr<ResidentPreview> timed_visibility;
+        bool permanent{};
+    };
+
     struct ResidentStreamedClaims
     {
         U::FWeakObjectPtr world;
-        std::map<std::string, std::string, std::less<>> retired;
+        std::map<std::string, StreamedClaim, std::less<>> retired;
     } resident_streamed_claims;
     constexpr std::size_t max_resident_streamed_claims = 4096;
 
@@ -1343,7 +1352,7 @@ namespace
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if (mode < 0 || !type || (streamed && (mode != 2 || callback))) return false;
+        if (mode < 0 || !type || (streamed && (mode == 0 || callback || (cash && mode != 2)))) return false;
         if (!callback && quest && !quest->GetPropertyValueInContainer(item).IsNone())
             return !streamed && resident_authored_quest_id(world, item).has_value();
         const auto category = type->GetPropertyValueInContainer(item);
@@ -1655,9 +1664,30 @@ namespace
             resident_streamed_claims = {world, {}};
         auto& retired = resident_streamed_claims.retired;
         if (const auto prior = retired.find(source); prior != retired.end())
-            return prior->second == class_path;
+            return prior->second.class_path == class_path;
         if (retired.size() >= max_resident_streamed_claims) return false;
-        if (committed) retired.emplace(source, class_path);
+        if (committed) retired.emplace(source, StreamedClaim{std::string{class_path}});
+        return true;
+    }
+
+    bool apply_streamed_retirement(U::UWorld* world, U::AActor* actor, StreamedClaim& claim, bool visible_level)
+    {
+        if (resident_respawn_mode(actor) != 1)
+        {
+            if (!retire_resident_actor(world, actor, visible_level)) return false;
+            claim.permanent = true;
+            return true;
+        }
+        if (claim.permanent || !resident_placement(world, actor, visible_level)) return false;
+        if (auto preview = preview_for(world, actor); preview != resident_previews.end() && resident_retired(actor))
+        {
+            claim.timed_visibility = std::make_unique<ResidentPreview>(std::move(**preview));
+            preview->reset();
+        }
+        if (resident_retired(actor)) return true;
+        auto saved = std::make_unique<ResidentPreview>();
+        if (!hide_resident_actor(world, actor, *saved, visible_level)) return false;
+        claim.timed_visibility = std::move(saved);
         return true;
     }
 
@@ -1665,8 +1695,8 @@ namespace
     {
         const auto known = resident_streamed_claims.retired.find(source);
         if (known == resident_streamed_claims.retired.end() ||
-            known->second != RC::to_utf8_string(actor->GetClassPrivate()->GetPathName())) return;
-        (void)retire_resident_actor(world, actor, false);
+            known->second.class_path != RC::to_utf8_string(actor->GetClassPrivate()->GetPathName())) return;
+        (void)apply_streamed_retirement(world, actor, known->second, false);
     }
 
     void clear(Scope& scope)
@@ -2866,6 +2896,7 @@ namespace
         std::optional<bool> available;
     };
     std::map<std::string, ResidentRespawn, std::less<>> resident_respawns;
+    std::map<U::AActor*, U::FWeakObjectPtr> pending_streamed_respawns;
     std::uint64_t resident_respawn_revision{1};
     bool resident_respawns_dirty{};
 
@@ -2874,6 +2905,7 @@ namespace
         pending_host_respawns.clear();
         host_respawn_hidden.clear();
         resident_respawns.clear();
+        pending_streamed_respawns.clear();
         resident_respawn_revision = 1;
         resident_respawns_dirty = false;
     }
@@ -2922,6 +2954,52 @@ namespace
         return server ? RespawnSeat::Inactive : RespawnSeat::Host;
     }
 
+    void remember_resident_respawn(U::UWorld* world, U::AActor* actor, std::string source, std::string class_path)
+    {
+        if (respawn_world.Get() != world)
+        {
+            respawn_world = world;
+            reset_respawns();
+        }
+        if (const auto prior = resident_respawns.find(source); prior != resident_respawns.end())
+        {
+            prior->second.actor = actor;
+            if (prior->second.class_path != class_path) prior->second.available.reset();
+            prior->second.class_path = std::move(class_path);
+            resident_respawns_dirty = true;
+        }
+        else if (resident_respawns.size() < maximum_resident_respawns)
+        {
+            resident_respawns.emplace(std::move(source), ResidentRespawn{actor, std::move(class_path), {}});
+            resident_respawns_dirty = true;
+        }
+    }
+
+    std::wstring streamed_temporary_key(std::string_view source)
+    {
+        // Keep stock daily replenishment, with an identity that includes the streamed package.
+        return STR("SFCoopPickup|") + RC::to_wstring(source);
+    }
+
+    void observe_streamed_respawn(U::UWorld* world, U::AActor* actor)
+    {
+        if (resident_respawn_mode(actor) != 1 || respawn_seat(world, world->GetPathName()) != RespawnSeat::Host) return;
+        auto source = resident_binding(world, actor, false);
+        if (!source || !source->source.contains('|')) return;
+        auto* save = object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref"));
+        if (!exact(save, save_path)) return;
+        const TemporaryActivations activations{field<U::FArrayProperty>(save, STR("TempActivations"))};
+        if (!activations) return;
+        auto rows = activations.rows(save);
+        if (rows.Num() < 0 || rows.Num() > TemporaryActivations::max_count) return;
+        if (rows.Num() && activations.find(rows, streamed_temporary_key(source->source)) >= 0)
+        {
+            const U::FWeakObjectPtr observed{actor};
+            if (!retire_resident_actor(world, actor, false) || observed.Get() != actor) return;
+        }
+        remember_resident_respawn(world, actor, std::move(source->source), std::move(source->class_path));
+    }
+
     void begin_loose_respawn(Iteration& call, U::UObject* context, U::UFunction* function)
     {
         static const U::FName respawn_name{STR("HandleRespawn")};
@@ -2934,6 +3012,22 @@ namespace
         auto* mode = loose_respawn_mode(actor);
         if (!mode || (mode->GetPropertyValueInContainer(actor) == 0 &&
             !boolean(actor, STR("DespawnIfPlayerOwns"), true))) return;
+        if (mode->GetPropertyValueInContainer(actor) == 1)
+        {
+            auto* level = actor->GetLevel();
+            auto* world = U::Cast<U::UWorld>(object(level, STR("OwningWorld")));
+            if (live(world) && level != object(world, STR("PersistentLevel")))
+            {
+                const auto seat = respawn_seat(world, world->GetPathName());
+                if (seat != RespawnSeat::Inactive && resident_binding(world, actor, false))
+                {
+                    call.PreventOriginalFunctionCall();
+                    if (call.OriginalFunctionCallPrevented() && seat == RespawnSeat::Host)
+                        pending_streamed_respawns.insert_or_assign(actor, U::FWeakObjectPtr{actor});
+                    return;
+                }
+            }
+        }
         if (auto* resident_world = U::Cast<U::UWorld>(resident_streamed_claims.world.Get());
             resident_world && mode->GetPropertyValueInContainer(actor) == 2 &&
             actor->GetLevel() != object(resident_world, STR("PersistentLevel")) &&
@@ -2989,16 +3083,7 @@ namespace
         {
             // HandleRespawn can destroy this actor before the current map becomes playable.
             // Keep the qualified occurrence, never the raw object.
-            if (const auto old = resident_respawns.find(source); old != resident_respawns.end())
-            {
-                old->second.actor = actor;
-                resident_respawns_dirty = true;
-            }
-            else if (resident_respawns.size() < maximum_resident_respawns)
-            {
-                resident_respawns.emplace(source, ResidentRespawn{actor, RC::to_utf8_string(item), {}});
-                resident_respawns_dirty = true;
-            }
+            remember_resident_respawn(static_cast<U::UWorld*>(world), actor, source, RC::to_utf8_string(item));
         }
     }
 
@@ -4162,7 +4247,8 @@ namespace silverfish::native_authored_pickup
             for (auto& [source, stock] : resident_respawns)
             {
                 auto* actor = stock.actor.Get();
-                const bool available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false);
+                const bool available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false) &&
+                    (!source.contains('|') || resident_visible(actor));
                 if (stock.available != available)
                 {
                     stock.available = available;
@@ -4406,7 +4492,9 @@ namespace silverfish::native_authored_pickup
 
         auto* actor = binding->actor;
         const bool streamed = binding->source.contains('|');
-        if (streamed)
+        const auto mode = resident_respawn_mode(actor);
+        const bool streamed_timed = streamed && mode == 1;
+        if (streamed && !streamed_timed)
         {
             if (!track_resident_streamed_claim(world, source, class_path, false))
                 return {false, "native_placed_pickup_streamed_claim_scope_unavailable"};
@@ -4435,7 +4523,6 @@ namespace silverfish::native_authored_pickup
                 return {false, "native_placed_pickup_source_unavailable"};
             authored_quest_id = entry->quest;
         }
-        const auto mode = resident_respawn_mode(actor);
         const auto preview = preview_for(world, actor);
         const bool previewed = preview != resident_previews.end();
         if (!(previewed ? resident_retired(actor) : resident_visible(actor)))
@@ -4464,22 +4551,16 @@ namespace silverfish::native_authored_pickup
         resident_wallet::detail::Flags flags;
         U::UFunction* mark{};
         U::FName key;
-        U::FArrayProperty* temporary{};
-        U::FStrProperty* activation{};
+        const TemporaryActivations temporary{
+            mode == 1 ? field<U::FArrayProperty>(canonical, STR("TempActivations")) : nullptr};
         std::wstring activation_key;
         int temporary_before{};
         const auto temporary_state = [&]() -> std::pair<int, int> {
-            U::FScriptArrayHelper rows(temporary, temporary->ContainerPtrToValuePtr<void>(canonical));
+            auto rows = temporary.rows(canonical);
             const int count = rows.Num();
-            if (count < 0 || count > 8192) return {-1, -2};
-            int found = -1;
-            for (int index = 0; index < count; ++index)
-            {
-                const auto& value = activation->GetPropertyValue(rows.GetRawPtr(index));
-                if (value.Len() != static_cast<int>(activation_key.size()) || activation_key != *value) continue;
-                if (found >= 0) return {count, -2};
-                found = index;
-            }
+            if (count < 0 || count > TemporaryActivations::max_count) return {-1, -2};
+            const int found = temporary.find(rows, activation_key);
+            if (found >= 0 && temporary.find(rows, activation_key, found + 1) >= 0) return {count, -2};
             return {count, found};
         };
         if (dead_drop)
@@ -4488,34 +4569,34 @@ namespace silverfish::native_authored_pickup
             if (key.IsNone() || !flags.bind(canonical)) return {false, "native_placed_pickup_save_flag_schema"};
             if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
         }
-        else if (mode != 0 && !streamed && !authored_quest)
+        else if (mode == 1 && !authored_quest)
+        {
+            if (!streamed) mark = stock_resolve_save_mode();
+            activation_key = streamed ? streamed_temporary_key(binding->source)
+                                      : RC::to_wstring(stock_actor_save_flag(actor, world));
+            if (!temporary || (!streamed && !mark) || activation_key.empty() ||
+                saved_actor.Get() != actor || !same_save())
+                return {false, "native_placed_pickup_temp_activation_schema"};
+            const auto [count, index] = temporary_state();
+            if (count < 0 || count >= TemporaryActivations::max_count)
+                return {false, "native_placed_pickup_temp_activation_schema"};
+            if (index != -1) return {false, "native_placed_pickup_already_claimed"};
+            temporary_before = count;
+        }
+        else if (mode == 2 && !streamed && !authored_quest)
         {
             mark = stock_resolve_save_mode();
             const auto name = stock_actor_save_flag(actor, world);
             if (!mark || name.empty() || saved_actor.Get() != actor || !same_save())
                 return {false, "native_placed_pickup_save_flag_schema"};
-            if (mode == 1)
-            {
-                temporary = field<U::FArrayProperty>(canonical, STR("TempActivations"));
-                activation = temporary ? U::CastField<U::FStrProperty>(temporary->GetInner()) : nullptr;
-                if (!activation || activation->GetArrayDim() != 1 || activation->GetSize() != sizeof(U::FString))
-                    return {false, "native_placed_pickup_temp_activation_schema"};
-                activation_key = RC::to_wstring(name);
-                const auto [count, index] = temporary_state();
-                if (count < 0) return {false, "native_placed_pickup_temp_activation_schema"};
-                if (index != -1) return {false, "native_placed_pickup_already_claimed"};
-                temporary_before = count;
-            }
-            else
-            {
-                key = U::FName{RC::to_wstring(name).c_str()};
-                if (key.IsNone() || !flags.bind(canonical)) return {false, "native_placed_pickup_save_flag_schema"};
-                if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
-            }
+            key = U::FName{RC::to_wstring(name).c_str()};
+            if (key.IsNone() || !flags.bind(canonical)) return {false, "native_placed_pickup_save_flag_schema"};
+            if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
         }
 
         const auto marked = [&] {
             if (authored_quest) return true;
+            if (dead_drop) return flags.read(key) == 1;
             if (mode == 1)
             {
                 const auto [count, index] = temporary_state();
@@ -4551,6 +4632,14 @@ namespace silverfish::native_authored_pickup
                     actor->ProcessEvent(mark, nullptr);
                     if (!same_save() || !marked() || saved_actor.Get() != actor) return false;
                 }
+                if (streamed_timed)
+                {
+                    if (temporary_state() != std::pair{temporary_before, -1}) return false;
+                    attempted_flag = true;
+                    auto rows = temporary.rows(canonical);
+                    temporary.item->SetPropertyValue(rows.GetRawPtr(rows.AddValues(1)), U::FString{activation_key});
+                    if (!marked() || saved_actor.Get() != actor) return false;
+                }
                 if (previewed) return true;
                 attempted_hide = true;
                 return hide_resident_actor(world, actor, hidden);
@@ -4563,12 +4652,12 @@ namespace silverfish::native_authored_pickup
                 bool flag_restored = !attempted_flag;
                 if (attempted_flag && same_save())
                 {
-                    if (mode == 1)
+                    if (mode == 1 && !dead_drop)
                     {
                         const auto [count, index] = temporary_state();
                         if (count == temporary_before + 1 && index >= 0)
                         {
-                            U::FScriptArrayHelper rows(temporary, temporary->ContainerPtrToValuePtr<void>(canonical));
+                            auto rows = temporary.rows(canonical);
                             rows.RemoveValues(index, 1);
                         }
                         flag_restored = temporary_state() == std::pair{temporary_before, -1};
@@ -4597,7 +4686,9 @@ namespace silverfish::native_authored_pickup
                 resident_authored_quests.next_sample = {};
                 quest = std::move(authored_quest_id);
             }
-            if (streamed) (void)track_resident_streamed_claim(world, source, class_path, true);
+            if (streamed_timed)
+                remember_resident_respawn(world, static_cast<U::AActor*>(actor), binding->source, binding->class_path);
+            else if (streamed) (void)track_resident_streamed_claim(world, source, class_path, true);
             if (previewed) preview->reset();
             if (listener)
             {
@@ -4677,14 +4768,41 @@ namespace silverfish::native_authored_pickup
         if (!ready() || !U::UnrealInitializer::ShouldUseHashTables() || !U::FUObjectHashTables::IsAvailable() ||
             !track_resident_streamed_claim(world, source, class_path, false)) return false;
         const auto path = loose_actor_path(source, RC::to_utf8_string(world->GetPathName()));
+        auto& retired = resident_streamed_claims.retired;
+        auto [entry, inserted] = retired.try_emplace(std::string{source}, StreamedClaim{std::string{class_path}});
         if (auto* actor = silverfish::native_zone::find_streamed_level_actor(world, path, false))
         {
             const auto binding = resident_binding(world, actor, false);
             if (!binding || binding->source != source || binding->class_path != class_path ||
-                !retire_resident_actor(world, actor, false)) return false;
+                !apply_streamed_retirement(world, actor, entry->second, false))
+            {
+                if (inserted) retired.erase(entry);
+                return false;
+            }
         }
         // Stock reinitialization reapplies the qualified claim when an absent occurrence loads.
-        return track_resident_streamed_claim(world, source, class_path, true);
+        return true;
+    }
+
+    bool replenish_resident_streamed(U::UWorld* world, std::string_view source, std::string_view class_path)
+    {
+        if (!ready() || !live(world) || !source.contains('|') ||
+            loose_actor_path(source, RC::to_utf8_string(world->GetPathName())).empty()) return false;
+        if (resident_streamed_claims.world.Get() != world) return true;
+        auto& retired = resident_streamed_claims.retired;
+        const auto entry = retired.find(source);
+        if (entry == retired.end()) return true;
+        auto& claim = entry->second;
+        if (claim.permanent || claim.class_path != class_path) return false;
+        if (claim.timed_visibility)
+        {
+            auto& saved = *claim.timed_visibility;
+            auto* actor = U::Cast<U::AActor>(saved.visibility.actor.Get());
+            if (live(actor) && silverfish::native_zone::loaded_actor_level(actor, world) &&
+                !restore_resident_visibility(saved, false)) return false;
+        }
+        retired.erase(entry);
+        return true;
     }
 
     void maintain_resident_previews(U::UWorld* current)
@@ -4918,14 +5036,22 @@ namespace silverfish::native_authored_pickup
             }, {false, true, STR("SilverfishCoopNative"), STR("Release the placed pickup map-load scope")});
         callbacks[7] = Hook::RegisterBeginPlayPostCallback(
             [](Iteration&, U::AActor* actor) {
-                if (!ready() || resident_streamed_claims.retired.empty() || !live(actor) ||
-                    !actor->HasAnyFlags(U::RF_WasLoaded)) return;
-                auto* world = U::Cast<U::UWorld>(resident_streamed_claims.world.Get());
+                if (!ready() || (pending_streamed_respawns.empty() && resident_streamed_claims.retired.empty())) return;
+                bool timed = false;
+                if (const auto pending = pending_streamed_respawns.find(actor); pending != pending_streamed_respawns.end())
+                {
+                    timed = pending->second.Get() == actor;
+                    pending_streamed_respawns.erase(pending);
+                }
+                if ((!timed && resident_streamed_claims.retired.empty()) ||
+                    !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return;
                 auto* level = actor->GetLevel();
-                if (!live(world) || !live(level) || level == object(world, STR("PersistentLevel")) ||
-                    object(level, STR("OwningWorld")) != world) return;
-                reapply_resident_streamed_claim(world, actor,
-                    loose_source_key(actor->GetPathName(), world->GetPathName(), true));
+                auto* world = U::Cast<U::UWorld>(object(level, STR("OwningWorld")));
+                if (!live(world) || level == object(world, STR("PersistentLevel"))) return;
+                if (resident_streamed_claims.world.Get() == world && !resident_streamed_claims.retired.empty())
+                    reapply_resident_streamed_claim(world, actor,
+                        loose_source_key(actor->GetPathName(), world->GetPathName(), true));
+                if (timed) observe_streamed_respawn(world, actor);
             }, {false, false, STR("SilverfishCoopNative"), STR("Reapply claims after streamed pickup initialization")});
         const bool ok = std::ranges::all_of(callbacks, [](auto id) { return id != Hook::ERROR_ID; });
         if (!ok) uninstall_hooks();

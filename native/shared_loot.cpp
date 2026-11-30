@@ -12,6 +12,7 @@
 #include "stock_actor_reference.hpp"
 #include "stock_door.hpp"
 #include "stock_prop_motion.hpp"
+#include "stock_temporary_activations.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
@@ -235,36 +236,7 @@ namespace
         return mode->GetPropertyValueInContainer(crate);
     }
 
-    struct TemporaryActivations
-    {
-        Unreal::FArrayProperty* array{};
-        Unreal::FStrProperty* item{};
-        static constexpr int max_count = 8192;
-
-        explicit TemporaryActivations(Unreal::UObject* save)
-            : array(field<Unreal::FArrayProperty>(save, STR("TempActivations"))),
-              item(array ? Unreal::CastField<Unreal::FStrProperty>(array->GetInner()) : nullptr) {}
-
-        explicit operator bool() const
-        {
-            return item && item->GetArrayDim() == 1 && item->GetSize() == sizeof(Unreal::FString);
-        }
-
-        Unreal::FScriptArrayHelper rows(Unreal::UObject* save) const
-        {
-            return {array, array->ContainerPtrToValuePtr<void>(save)};
-        }
-
-        int find(Unreal::FScriptArrayHelper& rows, std::wstring_view key, int start = 0) const
-        {
-            for (int index = start; index < rows.Num(); ++index)
-            {
-                const auto& value = item->GetPropertyValue(rows.GetRawPtr(index));
-                if (value.Len() == static_cast<int>(key.size()) && key == *value) return index;
-            }
-            return -1;
-        }
-    };
+    using silverfish::stock_activations::TemporaryActivations;
 
     struct GuestCrateActivation
     {
@@ -275,7 +247,8 @@ namespace
 
         explicit GuestCrateActivation(const Context& open)
             : context(open), crate(open.crate), world(open.world), instance(open.instance),
-              save(open.stock), pawn(open.pawn), activations(open.stock) {}
+              save(open.stock), pawn(open.pawn),
+              activations(field<Unreal::FArrayProperty>(open.stock, STR("TempActivations"))) {}
 
         bool current() const
         {
@@ -291,7 +264,7 @@ namespace
 
         std::string_view capture()
         {
-            if (!activations || activations.item->GetOffset_Internal() != 0 || !current())
+            if (!activations || !current())
                 return "stock_guest_crate_activation_scope_unavailable";
             const auto id = silverfish::native_authored_pickup::pickup_flag(context.crate, context.world);
             if (id.empty() || !current()) return "stock_guest_crate_activation_scope_unavailable";
@@ -306,7 +279,7 @@ namespace
         bool remove_stock_write() const
         {
             if (!current()) return false;
-            const TemporaryActivations observed{context.stock};
+            const TemporaryActivations observed{field<Unreal::FArrayProperty>(context.stock, STR("TempActivations"))};
             if (!observed || observed.array != activations.array || observed.item != activations.item) return false;
             auto rows = observed.rows(context.stock);
             const auto count = rows.Num();
@@ -2253,7 +2226,7 @@ namespace silverfish::shared_loot
         if (!value || value->GetPropertyValueInContainer(crate) != 0 || !live(box) ||
             box->GetOuterPrivate() != crate || box->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.BoxComponent")) ||
             !query_collision_enabled(box)) return Result::unavailable;
-        const TemporaryActivations activations{save};
+        const TemporaryActivations activations{field<Unreal::FArrayProperty>(save, STR("TempActivations"))};
         if (!activations) return Result::unavailable;
         const Unreal::FWeakObjectPtr crate_ref{crate}, world_ref{world}, instance_ref{instance}, save_ref{save};
         const auto id = native_authored_pickup::pickup_flag(crate, world);

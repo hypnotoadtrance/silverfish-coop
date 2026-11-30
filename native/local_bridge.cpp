@@ -8784,6 +8784,8 @@ namespace
                 : placed_pickup::restore_resident(world, source, class_path)) ? "restored" : "error";
         if (verb == "retire")
             return retire() ? "retired" : "error";
+        if (verb == "replenish")
+            return placed_pickup::replenish_resident_streamed(world, source, class_path) ? "replenished" : "error";
         const auto before = title_number<int>(fields[12]);
         if (fields[12] != "-" && (!before || *before <= 0))
         {
@@ -8798,7 +8800,7 @@ namespace
             return "error";
         }
         // The world projection may have retired the actor before this row arrives.
-        return retire() ? status : "error";
+        return (verb == "apply-inventory" || retire()) ? status : "error";
     }
 
     void dispatch_placed_pickup(std::int64_t ticket, NativeCommand action,
@@ -8806,11 +8808,11 @@ namespace
     {
         const bool claiming = action == NativeCommand::resident_placed_claim;
         const bool valid = claiming ? fields.size() == 9 :
-            (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore" ||
+            (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore" || fields[9] == "replenish" ||
                                     fields[9] == "retire-streamed-host")) ||
             (fields.size() == 11 && (fields[9] == "place" || fields[9] == "clear-quest" || fields[9] == "retire-quest-host")) ||
             (fields.size() == 12 && fields[9] == "place-quest") ||
-            (fields.size() == 13 && fields[9] == "apply");
+            (fields.size() == 13 && (fields[9] == "apply" || fields[9] == "apply-inventory"));
         if (!claim_native_command(ticket, action, valid)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         std::string output;
