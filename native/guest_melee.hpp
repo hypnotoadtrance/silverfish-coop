@@ -7,7 +7,7 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UObject; class UWorld; }
+namespace RC::Unreal { class FName; class UObject; class UWorld; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_death
@@ -39,6 +39,7 @@ namespace silverfish::native_guest_melee
     };
 
     bool valid_contact_bone(std::string_view bone);
+    bool resolve_contact_bone(RC::Unreal::UObject* mesh, std::string_view bone, RC::Unreal::FName& resolved);
 
     struct ResidentContact
     {

@@ -1489,6 +1489,7 @@ namespace
     {
         std::string actor;
         ShotVector point, velocity;
+        std::string bone;
     };
 
     struct StockShot
@@ -1598,6 +1599,7 @@ namespace
         const auto& v = impact.velocity;
         auto body = std::format("{}|{}|{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f}",
             shot, shot_guid(guid), impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
+        if (!impact.bone.empty()) body.append("|").append(impact.bone);
         resident_shots.records.push_back({++resident_shot_sequence, std::move(body), true});
     }
 
@@ -1935,12 +1937,24 @@ namespace
         auto* target = live(component) ? U::Cast<U::AActor>(component->GetOuterPrivate()) : nullptr;
         auto* world = static_cast<U::UWorld*>(resident_shots.seat.world.Get());
         if (!target || target == pawn || !silverfish::campaign_npc::is_actor_in_visible_world(target, world)) return {};
+        namespace items = silverfish::native_guest_item;
         auto actor = silverfish::native_guest_melee::player_contact_identity(target);
+        std::string bone;
         if (actor.empty())
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             if (!placed_enemy(target) || !alive || !alive->GetPropertyValueInContainer(target)) return {};
-            actor = silverfish::native_guest_item::shared_contact_identity(target);
+            actor = items::shared_contact_identity(target);
+            if (!actor.empty() && items::resident_projectile_mesh(target) == component)
+            {
+                auto* bone_field = field<U::FNameProperty>(type, STR("BoneName"));
+                const auto name = bone_field ? bone_field->GetPropertyValueInContainer(data) : U::FName{};
+                if (!name.IsNone())
+                {
+                    auto token = RC::to_utf8_string(name.ToString());
+                    if (items::valid_resident_projectile_bone(token)) bone = std::move(token);
+                }
+            }
         }
         const auto point = read_stock_vector(field<U::FStructProperty>(type, STR("ImpactPoint")), data,
             STR("/Script/Engine.Vector_NetQuantize"));
@@ -1948,7 +1962,7 @@ namespace
             STR("/Script/CoreUObject.Vector"));
         if (actor.empty() || !point || !velocity ||
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
-        return ResidentImpact{std::move(actor), *point, *velocity};
+        return ResidentImpact{std::move(actor), *point, *velocity, std::move(bone)};
     }
 
     void log_fixture_impact(std::uint64_t sequence, U::UFunction* function, const void* arguments, bool reportable)

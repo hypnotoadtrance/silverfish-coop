@@ -178,10 +178,13 @@ namespace silverfish::native_guest_item
     };
 
     RC::Unreal::UClass* stock_resident_projectile(RC::Unreal::UObject* receiver);
+    RC::Unreal::UObject* resident_projectile_mesh(RC::Unreal::UObject* target);
+    bool valid_resident_projectile_bone(std::string_view bone);
     DetachedShot debit_detached_shot(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::string_view guid, int before, int after);
     std::string_view apply_detached_shot_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
-        RC::Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity);
+        RC::Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity,
+        std::string_view bone);
 
     struct ReloadAmmoDebit
     {

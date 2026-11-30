@@ -2266,21 +2266,6 @@ namespace
         return {};
     }
 
-    std::optional<U::FName> reported_skeleton_bone(U::UObject* component, const std::string& bone)
-    {
-        if (bone.empty()) return U::FName{};
-        const auto name = RC::to_generic_string(bone);
-        const U::FName resolved{name.c_str(), U::FNAME_Find};
-        if (resolved.IsNone()) return {};
-        silverfish::weather_reflection::Call index{component, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"),
-            2, sizeof(U::FName) + sizeof(int)};
-        auto* result = index.param<U::FIntProperty>(STR("ReturnValue"), sizeof(U::FName), sizeof(int), true);
-        if (!result || !index.param<U::FNameProperty>(STR("BoneName"), 0, sizeof(U::FName))) return {};
-        index.copy_at(0, resolved);
-        index.invoke(component);
-        return result->GetPropertyValueInContainer(index.data.data()) >= 0 ? std::optional{resolved} : std::nullopt;
-    }
-
     std::string_view copy_reported_melee_hit(U::UObject* target, const GuestMeleeContact& report,
         U::FStructProperty* result, void* destination, bool replay_point, U::UObject* expected_component)
     {
@@ -2307,9 +2292,10 @@ namespace
             return make_reported_melee_hit(target, component, contact, report.direction, {}, result, destination);
         if (report.bone)
         {
-            const auto bone = reported_skeleton_bone(component, *report.bone);
-            if (!bone) return "reported_contact_skeleton_bone_unavailable";
-            return make_reported_melee_hit(target, component, contact, report.direction, *bone, result, destination);
+            U::FName bone{};
+            if (!melee::resolve_contact_bone(component, *report.bone, bone))
+                return "reported_contact_skeleton_bone_unavailable";
+            return make_reported_melee_hit(target, component, contact, report.direction, bone, result, destination);
         }
 
         // Older Lua reports supply only the component, so retain their local
@@ -2611,6 +2597,27 @@ bool melee::valid_contact_bone(std::string_view bone)
     return bone.size() <= 127 && bone != "-" && std::ranges::all_of(bone, [](char ch) {
         return ch >= ' ' && ch <= '~' && ch != ';' && ch != '|' && ch != '@';
     });
+}
+
+bool melee::resolve_contact_bone(U::UObject* mesh, std::string_view bone, U::FName& resolved)
+{
+    if (bone.empty())
+    {
+        resolved = {};
+        return true;
+    }
+    const auto name = RC::to_generic_string(bone);
+    const U::FName existing{name.c_str(), U::FNAME_Find};
+    if (existing.IsNone()) return false;
+    silverfish::weather_reflection::Call index{mesh, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"),
+        2, sizeof(U::FName) + sizeof(int)};
+    auto* result = index.param<U::FIntProperty>(STR("ReturnValue"), sizeof(U::FName), sizeof(int), true);
+    if (!result || !index.param<U::FNameProperty>(STR("BoneName"), 0, sizeof(U::FName))) return false;
+    index.copy_at(0, existing);
+    index.invoke(mesh);
+    if (result->GetPropertyValueInContainer(index.data.data()) < 0) return false;
+    resolved = existing;
+    return true;
 }
 
 bool silverfish::native_guest_melee::ordinary_world(RC::Unreal::UWorld* world)

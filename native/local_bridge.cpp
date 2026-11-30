@@ -6735,7 +6735,15 @@ namespace
     {
         namespace items = silverfish::native_guest_item;
         auto& receipts = resident_shot_receipts;
-        const auto hit = contact ? split_fixed_fields<5>(body, '|') : std::nullopt;
+        auto hit_body = body;
+        std::string_view bone;
+        if (const auto skeletal = contact ? split_fixed_fields<6>(body, '|') : std::nullopt)
+        {
+            bone = skeletal->back();
+            if (!items::valid_resident_projectile_bone(bone)) return {"native_weapon_contact_payload"};
+            hit_body.remove_suffix(bone.size() + 1);
+        }
+        const auto hit = contact ? split_fixed_fields<5>(hit_body, '|') : std::nullopt;
         const auto shot = contact ? std::nullopt : split_fixed_fields<3>(body, '|');
         if (!hit && !shot) return {"native_weapon_shot_payload"};
         const std::span<const std::string_view> fields = contact ?
@@ -6762,7 +6770,7 @@ namespace
             auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(found->projectile.Get());
             if (!impact || !velocity || !projectile) return {"native_weapon_contact_payload"};
             const auto result = items::apply_detached_shot_contact(
-                guest.pawn, guest.save, projectile, fields[2], *impact, *velocity);
+                guest.pawn, guest.save, projectile, fields[2], *impact, *velocity, bone);
             const bool applied = result == "damaged" || result == "defeated";
             found->contact_operation = operation;
             found->contact_body = body;

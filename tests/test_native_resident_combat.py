@@ -15,6 +15,7 @@ OWNER = "77777777-7777-4777-8777-777777777777"
 GUID = "ABCDEF0123456789" * 2
 SHOT = f"{GUID}|8|7"
 CONTACT = f"1|{GUID}|{TARGET}|1,2,3|4000.25,0,-10"
+SKELETAL_CONTACT = CONTACT + "|Spine1"
 PLAYER_CONTACT = CONTACT.replace(TARGET, "player:42")
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "spine_02"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
@@ -62,6 +63,21 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(receipt.replace("damaged", "-"), fields)
 
+    def test_skeletal_projectile_contact_preserves_only_a_bounded_npc_bone(self):
+        def wire(body):
+            fields = combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, "2", body
+            return "\t".join(fields).encode("utf-8")
+
+        original = combat.parse_body(combat.CONTACT, CONTACT, 2)
+        self.assertEqual(len(original), 5)
+        for bone in ("Spine1", "Upper Spine-02", "A" * 127):
+            body = f"{CONTACT}|{bone}"
+            self.assertEqual(combat.parse_body(combat.CONTACT, body, 2), (*original, bone))
+            self.assertEqual(combat.parse_input(wire(body)).target, f"{SESSION}@{EPOCH}@2@{body}")
+        for bone in ("", "-", "nOnE", "A" * 128, "spine\n1", "spine\t1", "spine;1", "spine|1", "spine@1", "é"):
+            self.assertIsNone(combat.parse_input(wire(f"{CONTACT}|{bone}")))
+        self.assertIsNone(combat.parse_input(wire(PLAYER_CONTACT + "|Spine1")))
+
     async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
         host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,
                                stopping=False, party={"players": {OWNER: {"downed": False}},
@@ -83,10 +99,14 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             shot = f"{SESSION}@{EPOCH}@1@{SHOT}"
             shot_result = await state.apply(host, bridge, "peer", OWNER, OP, shot, combat.SHOT)
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, shot, combat.SHOT), shot_result)
-            contact = f"{SESSION}@{EPOCH}@2@{CONTACT}"
+            contact = f"{SESSION}@{EPOCH}@2@{SKELETAL_CONTACT}"
             result = await state.apply(host, bridge, "peer", OWNER, next_op, contact, combat.CONTACT)
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, next_op, contact, combat.CONTACT), result)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "defeated")
+            self.assertEqual(result[combat.ContactInput.result_key]["contact"], SKELETAL_CONTACT)
+            self.assertEqual(dispatch.await_args.args[1][-1], SKELETAL_CONTACT)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, next_op, contact.replace("Spine1", "Head"), combat.CONTACT)
             self.assertEqual(dispatch.await_args_list[0], dispatch.await_args_list[1])
             self.assertEqual(dispatch.await_count, 3)
             melee = f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}"

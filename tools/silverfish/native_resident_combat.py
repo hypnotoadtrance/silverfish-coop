@@ -21,6 +21,7 @@ MAX_MELEE_BODY = 768
 _MAX_RECEIPTS = 64
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
+_BONE = re.compile(r"[ -~]{1,127}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
@@ -81,15 +82,23 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         return guid, int(before), int(after)
     if action != CONTACT:
         raise ValueError("Unknown native stock shot report")
-    firing, guid, actor, location, velocity = parts
+    if len(parts) not in (5, 6):
+        raise ValueError("Invalid native projectile contact")
+    firing, guid, actor, location, velocity, *skeletal = parts
+    player = native_guest_melee.player_identity(actor)
+    if skeletal:
+        bone = skeletal[0]
+        if (player or not _BONE.fullmatch(bone) or bone.lower() in ("-", "none")
+                or any(ch in bone for ch in ";|@")):
+            raise ValueError("Invalid native projectile hit bone")
     point, motion = location.split(","), velocity.split(",")
     shot = native_inventory_layout._sequence(firing)
     if (not 0 < shot < sequence or not valid_guid(guid) or len(actor) > 256
-            or (actor_source_map(actor) is None and not native_guest_melee.player_identity(actor)) or len(point) != 3
+            or (actor_source_map(actor) is None and not player) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")
-    return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion))
+    return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion)), *skeletal
 
 
 def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:

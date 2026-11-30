@@ -403,7 +403,7 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     assert (initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest")
             and initial["mesh_simulating"] is False), initial
     prior_cues = {cue[0] for cue in host_hurt_cues(host, identity, pawn)}
-    cues, history = {}, []
+    cues, history, hit_bones = {}, [], []
     strike = None
     monitor = asyncio.create_task(watch_host_hurt(host, identity, pawn, prior_cues, cues))
     try:
@@ -415,6 +415,10 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
             proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
                                    "the exact guest projectile's delivered worker hit", timeout=7)
             assert proof["status"] == "applied"
+            contact = native_resident_combat.parse_body(native_resident_combat.CONTACT, proof["contact"],
+                                                         proof["sequence"])
+            if len(contact) == 6:
+                hit_bones.append(contact[-1])
             defeated = proof["effect"] == "defeated"
             if index == 1:
                 assert not defeated, "The first projectile left no live worker to retaliate"
@@ -485,11 +489,12 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     assert guest["loot"]["claimed"] == claim
     assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     marker = matching_ragdoll_marker(ragdoll, guest["ragdoll"])
-    verified = marker is not None and guest.get("corpse_marker") == marker
+    verified = bool(hit_bones) and marker is not None and guest.get("corpse_marker") == marker
     record(shared, "b-stock-dock-combat-proof", identity, verified=verified, worker=WORKER, shots=history,
-           hurt=hurt, corpse=ragdoll.get("worker", after_replay), corpse_marker=marker, ragdoll=ragdoll,
+           hit_bones=hit_bones, hurt=hurt, corpse=ragdoll.get("worker", after_replay), corpse_marker=marker, ragdoll=ragdoll,
            replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
            host_pid=engine.pid, host_guest_pawn=pawn, loadout=loadout, checkpoint_unchanged=True)
+    assert hit_bones, "The stock worker combat check did not exercise a reported skeletal hit"
     assert verified, (ragdoll, guest["ragdoll"])
 
 

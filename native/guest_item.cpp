@@ -1845,8 +1845,28 @@ namespace
         return test(shifted, 120.0) || test(*center, 120.0);
     }
 
+    bool restore_resident_projectile_bone(Unreal::UObject* target, Unreal::FStructProperty* hit, void* arguments,
+        std::string_view name)
+    {
+        namespace items = silverfish::native_guest_item;
+        auto* mesh = items::resident_projectile_mesh(target);
+        auto* type = hit->GetStruct().Get();
+        auto* component = field<Unreal::FWeakObjectProperty>(type, STR("Component"));
+        auto* bone = field<Unreal::FNameProperty>(type, STR("BoneName"));
+        Unreal::FName resolved{};
+        if (!mesh || !component || !bone || !items::valid_resident_projectile_bone(name) ||
+            !silverfish::native_guest_melee::resolve_contact_bone(mesh, name, resolved)) return false;
+
+        // The stock graph uses both the exact hit mesh and its bone for resistance and vital hits.
+        auto* result = hit->ContainerPtrToValuePtr<void>(arguments);
+        component->SetPropertyValueInContainer(result, Unreal::FWeakObjectPtr{mesh});
+        bone->SetPropertyValueInContainer(result, resolved);
+        return component->GetPropertyValueInContainer(result).Get() == mesh &&
+            bone->GetPropertyValueInContainer(result) == resolved;
+    }
+
     std::string_view apply_resident_contact(const Context& context, Unreal::UClass* projectile, std::string_view identity,
-        const AimVector& impact, const AimVector& velocity)
+        const AimVector& impact, const AimVector& velocity, std::string_view bone)
     {
         const auto bounded = [](const AimVector& values) {
             return std::ranges::all_of(values, [](double value) {
@@ -1900,6 +1920,8 @@ namespace
         auto* data = arguments.data.data();
         if (!resident_contact_component(context, target, impact, direction, call.hit, data))
             return "native_weapon_contact_component";
+        if (!bone.empty() && (player || !restore_resident_projectile_bone(target, call.hit, data, bone)))
+            return "native_weapon_contact_bone_unavailable";
         auto* channels = call.damage->ContainerPtrToValuePtr<void>(data);
         // The stock projectile sets every non-ballistic channel to zero.
         for (Unreal::TFieldIterator<Unreal::FProperty> member(call.damage->GetStruct().Get()); member; ++member)
@@ -5852,13 +5874,30 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
     return {false, commit(before) ? "native_weapon_shot_debit_rolled_back" : "mutation_unverified_guest_weapon_shot"};
 }
 
+Unreal::UObject* silverfish::native_guest_item::resident_projectile_mesh(Unreal::UObject* target)
+{
+    if (!Unreal::IsInGameThreadRaw() || !silverfish::campaign_npc::is_authored_stock_character_npc(target)) return nullptr;
+    auto* mesh = object(target, STR("Mesh"));
+    auto* skeletal = find<Unreal::UClass>(STR("/Script/Engine.SkeletalMeshComponent"));
+    return live(mesh) && skeletal && mesh->IsA(skeletal) && mesh->GetOuterPrivate() == target ? mesh : nullptr;
+}
+
+bool silverfish::native_guest_item::valid_resident_projectile_bone(std::string_view bone)
+{
+    const bool reserved = std::ranges::equal(bone, std::string_view{"none"}, [](char actual, char lower) {
+        return actual == lower || actual == lower - ('a' - 'A');
+    });
+    return !bone.empty() && !reserved && silverfish::native_guest_melee::valid_contact_bone(bone);
+}
+
 std::string_view silverfish::native_guest_item::apply_detached_shot_contact(Unreal::UObject* pawn, Unreal::UObject* save,
-    Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity)
+    Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity,
+    std::string_view bone)
 {
     Context context;
     if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !bind_detached_owner(context, pawn, save).empty())
         return "native_weapon_contact_owner_unavailable";
-    return apply_resident_contact(context, projectile, actor, impact, velocity);
+    return apply_resident_contact(context, projectile, actor, impact, velocity, bone);
 }
 
 silverfish::native_guest_item::LockpickAccounting silverfish::native_guest_item::settle_detached_lockpick(
