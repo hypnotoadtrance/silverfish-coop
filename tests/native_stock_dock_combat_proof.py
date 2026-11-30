@@ -152,6 +152,31 @@ def contact_for(host, identity, pawn, shot, guid):
     return None
 
 
+def projectile_details(proof, shot, guid):
+    contact = native_resident_combat.parse_body(native_resident_combat.CONTACT, proof["contact"], proof["sequence"])
+    assert contact[:3] == (shot, guid, WORKER), proof
+    bone = contact[5] if len(contact) >= 6 and contact[5] != "-" else None
+    if len(contact) != 7:
+        return bone, None
+    before, after = map(float, contact[6].split(","))
+    assert before > 0 >= after and proof["effect"] == "defeated", proof
+    return bone, {"before": before, "after": after}
+
+
+async def read_projectile_health(fixture, shot_index):
+    raw = await fixture_reply(fixture, 194, "projectile-health", timeout=3)
+    if raw in (b"dock_fixture_projectile_health_unavailable", b"dock_fixture_action_unavailable",
+               b"dock_fixture_worker_already_dead"):
+        return None
+    row = raw.decode("ascii").split("\t")
+    assert len(row) == 6 and row[0:2] == ["stock-dock-projectile-health", str(shot_index)] and row[4] in ("0", "1"), row
+    before, after = map(float, row[2:4])
+    resolve_health = None if row[5] == "-" else float(row[5])
+    assert math.isfinite(before) and math.isfinite(after) and before > after and before > 0, row
+    assert resolve_health is None or math.isfinite(resolve_health), row
+    return {"before": before, "after": after, "alive_after": row[4] == "1", "later_resolve_health": resolve_health}
+
+
 def host_hurt_cues(host, identity, pawn):
     member = host.native_recipients().get(identity["character"], {})
     game = host.last_game
@@ -415,10 +440,9 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
             proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
                                    "the exact guest projectile's delivered worker hit", timeout=7)
             assert proof["status"] == "applied"
-            contact = native_resident_combat.parse_body(native_resident_combat.CONTACT, proof["contact"],
-                                                         proof["sequence"])
-            if len(contact) == 6:
-                hit_bones.append(contact[-1])
+            bone, guest_defeat = projectile_details(proof, shot, guid)
+            if bone:
+                hit_bones.append(bone)
             defeated = proof["effect"] == "defeated"
             if index == 1:
                 assert not defeated, "The first projectile left no live worker to retaliate"
@@ -436,6 +460,15 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
             assert current["host_health"] == initial["host_health"], current
             assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
             row = dict(shot=shot, contact=proof, worker=current)
+            stock_health = await read_projectile_health(fixture, index)
+            if stock_health is not None:
+                row["stock_projectile_health"] = stock_health
+            if guest_defeat is not None:
+                assert current["alive"] is False and current["health"] <= 0, (proof, current)
+                row["guest_reported_defeat"] = guest_defeat
+                if stock_health and stock_health["alive_after"] and stock_health["after"] > 0:
+                    assert stock_health["later_resolve_health"] == 0, (proof, stock_health)
+                    row["resolved_after_stock_damage"] = True
             if not defeated:
                 row["next_position"] = await approach(fixture, "retreat", pawn)
             record(shared, f"b-stock-dock-shot-{index}", identity, **row)

@@ -14,6 +14,19 @@ namespace
         return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF");
     }
 
+    struct DockProjectileHealth
+    {
+        U::FWeakObjectPtr damage, resolve;
+        U::FObjectProperty* instigator{};
+        U::FDoubleProperty* health{};
+        const Iteration* invocation{};
+        const void* parameters{};
+        unsigned count{};
+        double entering{}, before{}, after{};
+        bool alive_after{};
+        std::optional<double> resolve_health;
+    };
+
     struct DockCombatWatch
     {
         U::FWeakObjectPtr world, driver, host, canonical, guest, detached, worker;
@@ -25,6 +38,7 @@ namespace
         double worker_baseline{}, damage_before{}, hit_before{}, hit_after{};
         unsigned retaliations{}, host_hits{};
         std::vector<std::string> drops;
+        DockProjectileHealth projectile;
 
         bool current() const
         {
@@ -132,6 +146,78 @@ namespace
         }
     }
 
+    void dock_projectile_health(const Iteration& call, U::UObject* worker, U::UFunction* function,
+                                void* parameters, bool ending)
+    {
+        auto& watch = dock_combat_watch;
+        auto& sample = watch.projectile;
+        if (!sample.health || !function || worker != watch.worker.Get() || !U::IsInGameThreadRaw()) return;
+        if (function == sample.resolve.Get() && !ending && !sample.invocation &&
+            sample.count && sample.alive_after && sample.after > 0. && watch.current() &&
+            !call.OriginalFunctionCallPrevented() && object_field(worker, STR("LastDamagedMe")) == watch.guest.Get())
+        {
+            const auto health = sample.health->GetPropertyValueInContainer(worker);
+            if (std::isfinite(health)) sample.resolve_health = health;
+        }
+        if (function != sample.damage.Get()) return;
+        if (!ending)
+        {
+            if (sample.invocation || !parameters || call.OriginalFunctionCallPrevented() || !watch.current() ||
+                !bool_field(worker, STR("Alive"), true) ||
+                sample.instigator->GetObjectPropertyValue(sample.instigator->ContainerPtrToValuePtr<void>(parameters)) !=
+                    watch.guest.Get()) return;
+            const auto health = sample.health->GetPropertyValueInContainer(worker);
+            if (!std::isfinite(health) || health <= 0.) return;
+            sample.invocation = &call;
+            sample.parameters = parameters;
+            sample.entering = health;
+            return;
+        }
+        if (sample.invocation != &call || sample.parameters != parameters) return;
+        sample.invocation = nullptr;
+        sample.parameters = nullptr;
+        if (call.OriginalFunctionCallPrevented() || !watch.current()) return;
+        const auto health = sample.health->GetPropertyValueInContainer(worker);
+        if (!std::isfinite(health)) return;
+        ++sample.count;
+        sample.before = sample.entering;
+        sample.after = health;
+        sample.alive_after = bool_field(worker, STR("Alive"), true);
+        sample.resolve_health.reset();
+    }
+
+    void dock_projectile_health_start(DockCombatWatch& watch, U::AActor* worker)
+    {
+        auto* damage = find<U::UFunction>(
+            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage"));
+        auto* resolve = find<U::UFunction>(
+            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:ResolveDeath"));
+        auto* source = field<U::FObjectProperty>(damage, STR("Instigator"));
+        auto* health = field<U::FDoubleProperty>(worker, STR("Health"));
+        if (!damage || !resolve || worker->GetFunctionByNameInChain(damage->GetFName()) != damage ||
+            worker->GetFunctionByNameInChain(resolve->GetFName()) != resolve ||
+            damage->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || damage->GetNumParms() != 7 ||
+            damage->GetReturnProperty() || !source || source->GetOffset_Internal() != 0x150 ||
+            !source->HasAnyPropertyFlags(U::CPF_Parm) || source->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
+            resolve->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || resolve->GetNumParms() ||
+            resolve->GetReturnProperty() || !health) return;
+        static const std::array callbacks{
+            Hooks::RegisterProcessEventPreCallback(
+                [](const Iteration& call, U::UObject* target, U::UFunction* function, void* parameters) {
+                    dock_projectile_health(call, target, function, parameters, false);
+                }, {false, true, STR("SilverfishPrivateDockCombat"), STR("Observe the exact worker hit and death entry")}),
+            Hooks::RegisterProcessEventPostCallback(
+                [](const Iteration& call, U::UObject* target, U::UFunction* function, void* parameters) {
+                    dock_projectile_health(call, target, function, parameters, true);
+                }, {false, true, STR("SilverfishPrivateDockCombat"), STR("Read worker health after stock damage")}),
+        };
+        if (std::ranges::find(callbacks, Hooks::ERROR_ID) != callbacks.end()) return;
+        watch.projectile.damage = damage;
+        watch.projectile.resolve = resolve;
+        watch.projectile.instigator = source;
+        watch.projectile.health = health;
+    }
+
     bool dock_combat_watch_start(U::UWorld* world, U::AActor* host, U::AActor* guest, U::AActor* worker, double health)
     {
         auto* damage = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage"));
@@ -180,6 +266,7 @@ namespace
         next.worker_baseline = health;
         next.expires = Clock::now() + std::chrono::seconds{105};
         if (!next.current()) return false;
+        dock_projectile_health_start(next, worker);
         dock_combat_watch = std::move(next);
         return true;
     }
@@ -349,6 +436,16 @@ namespace
             if (!remote_role || !replicates) return "dock_fixture_worker_replica_schema_unavailable";
             return std::format("stock-dock-replica\t{}\t{}\t{}", actor_role->GetPropertyValueInContainer(worker),
                 remote_role->GetPropertyValueInContainer(worker), replicates->GetPropertyValueInContainer(worker) ? 1 : 0);
+        }
+        if (host && request.action == 194 && verb == "projectile-health")
+        {
+            const auto& watch = dock_combat_watch;
+            const auto& sample = watch.projectile;
+            if (!watch.current() || watch.worker.Get() != worker || !sample.count)
+                return "dock_fixture_projectile_health_unavailable";
+            return std::format("stock-dock-projectile-health\t{}\t{:.6f}\t{:.6f}\t{}\t{}",
+                sample.count, sample.before, sample.after, sample.alive_after ? 1 : 0,
+                sample.resolve_health ? std::format("{:.6f}", *sample.resolve_health) : "-");
         }
         if (request.action == 194 && verb == "sample")
         {
