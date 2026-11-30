@@ -105,6 +105,9 @@ namespace
     constexpr auto npc_die_path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:Die");
     constexpr auto npc_damage_path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage");
     constexpr auto npc_death_path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:ResolveDeath");
+    constexpr auto npc_loot_path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:SpawnLoot");
+    constexpr auto npc_graph_path =
+        STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:ExecuteUbergraph_NPC_Master_BP");
     constexpr auto projectile_base = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C");
     constexpr auto projectile_calc = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C:CalcDmg");
     constexpr auto light_projectile = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Projectile_Pistol_Light.Projectile_Pistol_Light_C");
@@ -911,6 +914,7 @@ namespace
     {
         U::FWeakObjectPtr actor;
         Clock::time_point due, expires;
+        int corpse_bone_scan{};
     };
 
     struct IdentityBinding
@@ -935,7 +939,7 @@ namespace
 
     U::FWeakObjectPtr identity_serial_world;
     unsigned identity_serial{};
-    std::array identity_hooks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
+    std::array identity_hooks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
 
     bool identity_marker(U::UObject* actor)
     {
@@ -955,27 +959,66 @@ namespace
             (identities.seat == Seat::Host ? !connection : identities.seat == Seat::Client && server_connection(connection, driver));
     }
 
+    bool current_npc_role(U::UObject* npc, U::UWorld* world, Seat seat)
+    {
+        return byte_field(npc, STR("Role")) == (seat == Seat::Host ? 3 : 1) && in_level(npc, world, true);
+    }
+
     bool exact_runtime_npc(U::UObject* npc, U::UWorld* world, Seat seat)
     {
-        return silverfish::campaign_npc::is_spawned_stock_npc(npc) &&
-            byte_field(npc, STR("Role")) == (seat == Seat::Host ? 3 : 1) && in_level(npc, world, true);
+        return silverfish::campaign_npc::is_spawned_stock_npc(npc) && current_npc_role(npc, world, seat);
+    }
+
+    bool exact_identity_npc(U::UObject* npc, U::UWorld* world, Seat seat)
+    {
+        return (silverfish::campaign_npc::is_spawned_stock_npc(npc) ||
+                silverfish::campaign_npc::is_authored_stock_character_npc(npc)) &&
+            current_npc_role(npc, world, seat);
     }
 
     void enqueue_identity(U::AActor* actor)
     {
         if (!U::IsInGameThreadRaw() || identities.seat == Seat::Inactive || !live(actor)) return;
         const bool marker = identities.seat == Seat::Client && identity_marker(actor);
-        if (marker && byte_field(actor, STR("Role")) == 3) return;
-        if (!marker && (byte_field(actor, STR("Role")) != 3 || !silverfish::campaign_npc::is_spawned_stock_npc(actor)))
+        const bool authority = byte_field(actor, STR("Role")) == 3;
+        if ((marker && authority) || (!marker && !authority)) return;
+        if (!marker && !silverfish::campaign_npc::is_spawned_stock_npc(actor) &&
+            (identities.seat != Seat::Host || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+             !bool_field(actor, STR("Alive"), false) || !silverfish::campaign_npc::is_authored_stock_character_npc(actor)))
             return;
         auto* world = U::Cast<U::UWorld>(identities.world.Get());
         if (!in_level(actor, world, !marker)) return;
         const auto now = Clock::now();
         const auto same = std::ranges::find_if(identities.pending,
             [actor](const auto& entry) { return entry.actor.Get() == actor; });
-        if (same != identities.pending.end()) same->due = now;
+        if (same != identities.pending.end())
+        {
+            if (!actor->HasAnyFlags(U::RF_WasLoaded)) same->due = now;
+        }
         else if (identities.pending.size() < identity_capacity)
             identities.pending.push_back({actor, now, now + identity_lifetime});
+    }
+
+    void observe_authored_corpse(const Iteration& call, U::UObject* receiver, U::UFunction* function)
+    {
+        if (!U::IsInGameThreadRaw() || identities.seat != Seat::Host || !receiver || !function) return;
+        static const U::FName damage{STR("DealDamage")}, resolve{STR("ResolveDeath")}, die{STR("Die")},
+            loot{STR("SpawnLoot")}, graph{STR("ExecuteUbergraph_NPC_Master_BP")};
+        const auto name = function->GetFName();
+        if (name != damage && name != resolve && name != die && name != loot && name != graph) return;
+        if (call.OriginalFunctionCallPrevented() || identities.actors.contains(receiver) ||
+            !silverfish::campaign_npc::is_authored_stock_character_npc(receiver) ||
+            !bool_field(receiver, STR("Alive"), false)) return;
+
+        // Stock damage may enter directly, through Blueprint dispatch, or finish in the latent stock graph.
+        for (const U::UStruct* inherited = function; inherited; inherited = inherited->GetSuperStruct())
+        {
+            const auto path = inherited->GetPathName();
+            if (path != npc_damage_path && path != npc_death_path && path != npc_die_path &&
+                path != npc_loot_path && path != npc_graph_path) continue;
+            enqueue_identity(static_cast<U::AActor*>(receiver));
+            return;
+        }
     }
 
     constexpr double corpse_byte_angle = 360. / 256.;
@@ -1012,7 +1055,7 @@ namespace
         auto* marker = binding.marker.Get();
         auto* npc = binding.npc.Get();
         return live(marker) && in_level(marker, world) && object(marker, STR("Owner")) == npc &&
-            exact_runtime_npc(npc, world, identities.seat);
+            exact_identity_npc(npc, world, identities.seat);
     }
 
     void forget_identity(U::UObject* owner, bool retire_marker)
@@ -1030,7 +1073,12 @@ namespace
     void ending_identity(U::AActor* actor, U::EEndPlayReason reason)
     {
         if (!U::IsInGameThreadRaw() || identities.seat == Seat::Inactive || !actor) return;
-        if (identities.actors.contains(actor)) forget_identity(actor, reason == U::EEndPlayReason::Destroyed);
+        if (identities.actors.contains(actor))
+        {
+            forget_identity(actor, reason == U::EEndPlayReason::Destroyed ||
+                (reason == U::EEndPlayReason::RemovedFromWorld &&
+                    silverfish::campaign_npc::is_authored_stock_character_npc(actor)));
+        }
         else if (identity_marker(actor))
         {
             auto* npc = object(actor, STR("Owner"));
@@ -1101,11 +1149,27 @@ namespace
         return nullptr;
     }
 
-    U::AActor* spawn_identity_marker(U::AActor* npc, U::UWorld* world, unsigned number)
+    bool place_corpse_marker(U::AActor* marker, unsigned number,
+        const silverfish::native_stock_prop_motion::CorpseAnchor& anchor)
+    {
+        auto* frequency = field<U::FFloatProperty>(marker, STR("NetUpdateFrequency"));
+        if (!frequency) return false;
+        const auto code = anchor.bone + 1;
+        const U::FRotator facing{(code <= 60 ? code : code - 121) * corpse_byte_angle,
+            (number & 255u) * corpse_byte_angle, (number >> 8) * corpse_byte_angle};
+        if (!silverfish::native_actor_pose::set_location_rotation(marker, anchor.position,
+                {facing.GetPitch(), facing.GetYaw(), facing.GetRoll()}))
+            return false;
+        frequency->SetPropertyValueInContainer(marker, 20.f);
+        return true;
+    }
+
+    U::AActor* spawn_identity_marker(U::AActor* npc, U::UWorld* world, unsigned number,
+        const std::optional<silverfish::native_stock_prop_motion::CorpseAnchor>& corpse)
     {
         auto* marker = spawn_owner_reference(npc, world, identity_height + number);
         if (!marker) return nullptr;
-        if (marker_number(marker) == number)
+        if ((!corpse || place_corpse_marker(marker, number, *corpse)) && marker_number(marker) == number)
         {
             // Replication can expose this number even if a later check fails.
             identity_serial = number;
@@ -1115,23 +1179,39 @@ namespace
         return nullptr;
     }
 
-    bool publish_identity(U::AActor* npc, U::UWorld* world)
+    bool publish_identity(U::AActor* npc, U::UWorld* world, IdentityCandidate& candidate)
     {
-        if (!exact_runtime_npc(npc, world, Seat::Host) ||
-            (!bool_field(npc, STR("Alive"), true) && !silverfish::native_stock_prop_motion::corpse_mesh(npc, world))) return true;
+        namespace corpses = silverfish::native_stock_prop_motion;
+        if (!exact_identity_npc(npc, world, Seat::Host)) return true;
+        const bool authored = npc->HasAnyFlags(U::RF_WasLoaded);
+        const bool alive = bool_field(npc, STR("Alive"), true);
+        auto* mesh = alive ? nullptr : corpses::corpse_mesh(npc, world);
+        if ((authored && alive) || (!authored && !alive && !mesh)) return true;
         if (const auto found = identities.actors.find(npc); found != identities.actors.end())
         {
             if (binding_live(found->second, world)) return true;
             forget_identity(npc, true);
         }
         if (identity_serial == identity_id_limit || identities.actors.size() >= identity_capacity) return true;
-        if ((!bool_field(npc, STR("bReplicates"), true) || !bool_field(npc, STR("bReplicateMovement"), true) ||
+        // Authored corpses keep their stock replica and existing contact path.
+        std::optional<corpses::CorpseAnchor> corpse;
+        if (authored)
+        {
+            if (!bool_field(npc, STR("bReplicates"), true) || byte_field(npc, STR("RemoteRole")) != 1) return false;
+            if (mesh) corpse = corpses::corpse_anchor(mesh, -1, candidate.corpse_bone_scan);
+            if (!corpse) return false;
+        }
+        else if ((!bool_field(npc, STR("bReplicates"), true) || !bool_field(npc, STR("bReplicateMovement"), true) ||
              byte_field(npc, STR("RemoteRole")) != 1) && !Replication{}.apply(std::array<U::UObject*, 1>{npc}))
             return false;
         const auto number = identity_serial + 1;
-        auto* marker = spawn_identity_marker(npc, world, number);
+        auto* marker = spawn_identity_marker(npc, world, number, corpse);
         if (!marker) return false;
-        if (bind_identity(npc, marker, number, world)) return true;
+        if (bind_identity(npc, marker, number, world))
+        {
+            if (corpse) identities.actors.at(npc).corpse_bone = corpse->bone;
+            return true;
+        }
         marker->K2_DestroyActor();
         return false;
     }
@@ -1141,10 +1221,12 @@ namespace
         if (!identity_marker(marker) || !in_level(marker, world)) return true;
         auto* npc = U::Cast<U::AActor>(object(marker, STR("Owner")));
         const auto number = marker_number(marker);
-        if (!number && !silverfish::campaign_npc::is_spawned_stock_npc(npc)) return true;
-        if (byte_field(marker, STR("Role")) != 1 || !number || !exact_runtime_npc(npc, world, Seat::Client)) return false;
-        // The marker may arrive before the replicated actor enters its local ragdoll.
-        if (!bool_field(npc, STR("Alive"), true) && corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
+        const bool authored = silverfish::campaign_npc::is_authored_stock_character_npc(npc);
+        if (!number && !authored && !silverfish::campaign_npc::is_spawned_stock_npc(npc)) return true;
+        if (byte_field(marker, STR("Role")) != 1 || !number || !exact_identity_npc(npc, world, Seat::Client)) return false;
+        // A corpse marker can arrive before the owner's stock death property.
+        if ((authored || !bool_field(npc, STR("Alive"), true)) &&
+            corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
         return bind_identity(npc, marker, number, world);
     }
 
@@ -1199,14 +1281,7 @@ namespace
                 const auto& [x, y, z] = anchor->position;
                 if (binding.corpse_bone == anchor->bone &&
                     std::hypot(x - point.X(), y - point.Y(), z - point.Z()) <= 3.) continue;
-                auto* frequency = field<U::FFloatProperty>(marker, STR("NetUpdateFrequency"));
-                if (!frequency) continue;
-                frequency->SetPropertyValueInContainer(marker, 20.f);
-                const auto code = anchor->bone + 1;
-                const U::FRotator facing{(code <= 60 ? code : code - 121) * corpse_byte_angle,
-                    (binding.number & 255u) * corpse_byte_angle, (binding.number >> 8) * corpse_byte_angle};
-                if (!silverfish::native_actor_pose::set_location_rotation(marker, anchor->position,
-                        {facing.GetPitch(), facing.GetYaw(), facing.GetRoll()})) continue;
+                if (!place_corpse_marker(marker, binding.number, *anchor)) continue;
                 binding.corpse_bone = anchor->bone;
                 silverfish::weather_reflection::invoke_empty(marker, STR("/Script/Engine.Actor:ForceNetUpdate"));
             }
@@ -1247,7 +1322,7 @@ namespace
             {
                 if (active.seat == Seat::Host)
                 {
-                    if (publish_identity(actor, active.world)) continue;
+                    if (publish_identity(actor, active.world, entry)) continue;
                 }
                 else if (identity_marker(actor))
                 {
@@ -1292,7 +1367,19 @@ namespace
         identity_hooks[2] = Hook::RegisterEndPlayPreCallback(
             [](Iteration&, U::AActor* actor, U::EEndPlayReason reason) { ending_identity(actor, reason); },
             {false, false, owner, STR("Retire native NPC identities with their stock actors")});
-        if (std::ranges::find(identity_hooks, Hook::ERROR_ID) == identity_hooks.end()) return;
+        if (std::ranges::find(identity_hooks.begin(), identity_hooks.begin() + 3, Hook::ERROR_ID) ==
+            identity_hooks.begin() + 3)
+        {
+            identity_hooks[3] = Hook::RegisterProcessEventPostCallback(
+                [](Iteration& call, U::UObject* receiver, U::UFunction* function, void*) {
+                    observe_authored_corpse(call, receiver, function);
+                }, {false, true, owner, STR("Observe resolved authored NPC deaths after stock events")});
+            identity_hooks[4] = Hook::RegisterProcessInternalPostCallback(
+                [](Iteration& call, U::UObject* receiver, U::FFrame& frame, void*) {
+                    if (frame.Object() == receiver) observe_authored_corpse(call, receiver, frame.Node());
+                }, {false, true, owner, STR("Observe resolved authored NPC deaths after stock script continuation")});
+            return;
+        }
         for (auto& hook : identity_hooks)
         {
             if (hook != Hook::ERROR_ID) Hook::UnregisterCallback(hook);
@@ -2551,7 +2638,11 @@ namespace
     void on_post(Iteration& call, U::UObject* receiver, U::FFrame& frame, void*)
     {
         if (!hook_ready()) return;
-        if (identities.seat == Seat::Host) capture_npc_swing(call, receiver, frame);
+        if (identities.seat == Seat::Host)
+        {
+            capture_npc_swing(call, receiver, frame);
+            if (frame.Object() == receiver) observe_authored_corpse(call, receiver, frame.Node());
+        }
         if (watch_director)
             for (auto& phase : director_diagnostic.phases)
                 if (phase.director_frame == &frame) phase.director_frame = nullptr;
@@ -3528,6 +3619,15 @@ namespace silverfish::campaign_npc
     bool is_actor_in_visible_world(U::AActor* actor, U::UWorld* world)
     {
         return in_level(actor, world, true);
+    }
+
+    bool is_authored_stock_character_npc(U::UObject* actor)
+    {
+        if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return false;
+        static const U::FName character{STR("NPC_Master_BP_C")};
+        for (const U::UStruct* type = actor->GetClassPrivate(); type; type = type->GetSuperStruct())
+            if (type->GetFName() == character && type->GetPathName() == npc_base) return true;
+        return false;
     }
 
     bool is_spawned_stock_npc(U::UObject* actor)

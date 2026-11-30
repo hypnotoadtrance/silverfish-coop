@@ -9,7 +9,8 @@
 
     U::UObject* skeletal_npc_mesh(U::UObject* actor, U::UWorld* world)
     {
-        if (!U::IsInGameThreadRaw() || !silverfish::campaign_npc::is_spawned_stock_npc(actor) ||
+        if (!U::IsInGameThreadRaw() || (!silverfish::campaign_npc::is_spawned_stock_npc(actor) &&
+                !silverfish::campaign_npc::is_authored_stock_character_npc(actor)) ||
             !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world) ||
             flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
         auto* mesh = object_field(actor, STR("Mesh"));

@@ -23,6 +23,7 @@ namespace silverfish::session_observation
 
 namespace silverfish::campaign_npc
 {
+    bool is_authored_stock_character_npc(RC::Unreal::UObject* actor);
     bool is_spawned_stock_npc(RC::Unreal::UObject* actor);
     bool is_actor_in_visible_world(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     void observe_resident_identities(const session_observation::Snapshot&, session_observation::Seat, std::string_view visit);
