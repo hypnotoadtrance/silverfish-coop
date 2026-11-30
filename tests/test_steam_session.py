@@ -95,13 +95,15 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["overall"]["peak_receive_interval"], peak)
         self.assertEqual(result["overall"]["peak_send_interval"], peak)
 
-    def test_network_report_keeps_heartbeat_and_timer_deltas(self):
+    def test_network_report_keeps_heartbeat_timer_and_snapshot_deltas(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit"}
         totals = {"keepalive_probes_acked": 3, "keepalive_rtt_total_us": 198_000,
                   "keepalive_rtt_over_100ms": 1, "quic_timer_callbacks": 30,
-                  "quic_timer_late_over_20ms": 2, "quic_timer_late_over_100ms": 1}
+                  "quic_timer_late_over_20ms": 2, "quic_timer_late_over_100ms": 1,
+                  "snapshot_responses_encoded": 9, "snapshot_delta_responses": 7,
+                  "snapshot_responses_oversized": 1}
         report.sample(1, {**frame, "transport": dict.fromkeys(totals, 0)}, (0, 0, 0, 0, 2), {})
         report.sample(2, {**frame, "transport": {**totals, "keepalive_rtt_us": 25_000}},
                       (5, 1000, 3, 600, 2), {})
