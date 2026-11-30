@@ -61,6 +61,16 @@ async def read_worker(fixture):
             "position": position, "drops": row[16:]}
 
 
+def loadout_sample(raw):
+    row = raw.decode("ascii").split("\t")
+    assert len(row) == 4 and row[0] == "stock-dock-loadout", ("Dock sidearm preparation", raw)
+    _, guid, rounds, source = row
+    assert len(guid) == 32 and guid.isalnum() and source in ("seeded", "reused"), raw
+    rounds = int(rounds)
+    assert 4 <= rounds <= 8, raw
+    return {"guid": guid, "rounds": rounds, "source": source}
+
+
 async def wait_worker(fixture, check, description, *, timeout=8):
     last = None
     try:
@@ -117,28 +127,40 @@ async def drop_visibility(fixture, actor, visible):
 
 
 async def guest_fight(shared, fixture, client, identity):
-    from ._native_stock_zone_travel_fixture import observe_guest_sidearm, quick_slot_row
-
     before = fingerprint(client.bridge.process.profile)
+    request = await witness(shared, "b-stock-dock-loadout", identity, timeout=18)
+    loadout = request["loadout"]
+    guid, rounds = loadout["guid"], loadout["rounds"]
+    preparation = "seed-loadout" if loadout["source"] == "seeded" else "match-loadout"
+    own = loadout_sample(await fixture_reply(fixture, 193, f"{preparation}|{guid}",
+                                             retry=(b"dock_fixture_waiting_loadout_projection",)))
+    assert (own["guid"], own["rounds"]) == (guid, rounds), (own, loadout)
+    picked = await fixture_reply(fixture, 194, f"equip|{guid}")
+    ready_ammo = f"stock-dock-equip-ready\t{guid}\t{rounds}".encode("ascii")
+    assert picked in (b"dock_fixture_equip_dispatched", b"dock_fixture_waiting_equipped_ammo", ready_ammo), picked
+    confirmed = await fixture_reply(fixture, 194, f"read-equipped|{guid}", retry=(b"dock_fixture_waiting_",))
+    assert confirmed == ready_ammo, ("Stock sidearm selection/readback", confirmed)
+    record(shared, "a-stock-dock-loadout", identity, loadout=own, stock_equip=picked.decode("ascii"))
+
     ready = await witness(shared, "b-stock-dock-combat-ready", identity, timeout=19)
-    guid = ready["guid"]
-    quick_slot_row(await fixture.action(15, guid), guid, selected=False)
-    assert await fixture.action(16, guid) == b"stock_sidearm_started"
-    selected = await observe_guest_sidearm(fixture, client, identity, guid)
+    assert ready["guid"] == guid
     await guest_position(client, identity, ready["position"])
     first = await wait_worker(fixture, lambda row: row["alive"] and not row["corpse"], "live worker replica")
     previous_hurt = {row["serial"] for row in worker_events(client.control)
                      if row.get("event") == "native_guest_hurt_played"}
-    record(shared, "a-stock-dock-combat-loaded", identity, selected=selected, worker=first)
+    record(shared, "a-stock-dock-combat-loaded", identity, loadout=own, worker=first)
 
     position = ready["position"]
-    for index in range(1, 8):
+    for index in range(1, rounds + 1):
         await guest_position(client, identity, position)
         raw = await fixture_reply(fixture, 195, f"fire|{guid}", retry=(
-            b"native_resident_shot_fixture_target_lane_unavailable", b"native_guest_primary_fixture_scope_unavailable",
+            b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
+            b"native_resident_shot_fixture_input_busy",
         ))
-        tag, sequence, rounds, remaining = raw.decode("ascii").split("\t")
-        assert tag == "stock-dock-shot" and (int(rounds), int(remaining)) == (8 - index, 7 - index), raw
+        row = raw.decode("ascii").split("\t")
+        assert len(row) == 4 and row[0] == "stock-dock-shot", ("Stock Dock shot", raw)
+        _, sequence, mag_before, remaining = row
+        assert (int(mag_before), int(remaining)) == (rounds - index + 1, rounds - index), raw
         sequence = int(sequence)
         record(shared, f"a-stock-dock-shot-{index}", identity, shot=sequence, remaining=int(remaining))
         reply = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
@@ -157,7 +179,7 @@ async def guest_fight(shared, fixture, client, identity):
         if proof["effect"] == "defeated":
             break
     else:
-        raise AssertionError("The pinned stock worker survived the guest's seven-round magazine")
+        raise AssertionError(f"The pinned stock worker survived the guest's {rounds}-round magazine")
 
     corpse = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] == sample["corpse"],
                                "the same stock worker and ragdoll marker on the guest")
@@ -196,20 +218,25 @@ async def guest_fight(shared, fixture, client, identity):
 
 
 async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
-    from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged, quick_slot_arguments, quick_slot_row
+    from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
 
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)
     character = identity["character"]
-    guid = uuid.uuid4().hex.upper()
-    quick_slot_row(await fixture.action(15, quick_slot_arguments(host, character, pawn, guid)), guid, selected=False)
+    seed = uuid.uuid4().hex.upper()
+    loadout = loadout_sample(await fixture_reply(fixture, 193, f"loadout|{seed}|{pawn}",
+                                                 retry=(b"dock_fixture_waiting_",)))
+    guid, rounds = loadout["guid"], loadout["rounds"]
+    record(shared, "b-stock-dock-loadout", identity, loadout=loadout)
+    guest_loadout = await witness(shared, "a-stock-dock-loadout", identity, timeout=20)
+    assert (guest_loadout["loadout"]["guid"], guest_loadout["loadout"]["rounds"]) == (guid, rounds), guest_loadout
     position = await approach(fixture, "stage", pawn)
     initial = await read_worker(fixture)
     assert initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest"), initial
     record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial)
     await witness(shared, "a-stock-dock-combat-loaded", identity, timeout=20)
     history = []
-    for index in range(1, 8):
+    for index in range(1, rounds + 1):
         submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
         shot = submitted["shot"]
         proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
@@ -237,7 +264,7 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
         if defeated:
             break
     else:
-        raise AssertionError("The pinned stock worker survived the guest's seven-round magazine")
+        raise AssertionError(f"The pinned stock worker survived the guest's {rounds}-round magazine")
     hurt = await witness(shared, "a-stock-dock-hurt", identity)
     repeated = await witness(shared, "a-stock-dock-kill-replayed", identity, timeout=18)
     assert repeated["receipt"] == proof and repeated["corpse"]["corpse"] == current["corpse"]
@@ -274,7 +301,7 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     record(shared, "b-stock-dock-combat-proof", identity, verified=True, worker=WORKER, shots=history,
            hurt=hurt, corpse=after_replay, replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
-           host_pid=engine.pid, host_guest_pawn=pawn, checkpoint_unchanged=True)
+           host_pid=engine.pid, host_guest_pawn=pawn, loadout=loadout, checkpoint_unchanged=True)
 
 
 def actor_scope(row, source, route):

@@ -169,6 +169,98 @@ namespace
         return true;
     }
 
+    U::AActor* dock_combat_peer(const Seat& seat, std::string_view name)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        const auto roster = session::observe_host_roster(world, dock_combat_map, seat.controller.Get(), pawn, 1);
+        if (!roster.roster || roster.roster->guests.size() != 1) return nullptr;
+        const auto& remote = roster.roster->guests.front();
+        auto* peer = remote.pawn;
+        auto* detached = object_field(peer, STR("Save"));
+        return remote.state == session::RosterMemberState::ready && remote.pawn_name == name &&
+            stock_actor(peer, world, 3) && bool_field(peer, STR("Dead"), false) &&
+            exact(detached, stock_merchant_save) && detached != object_field(pawn, STR("Save")) ? peer : nullptr;
+    }
+
+    std::string dock_combat_loadout(U::AActor* pawn, std::string_view verb, std::string_view guid, bool host)
+    {
+        if (!live(pawn)) return "dock_fixture_waiting_detached_guest";
+        auto* save = object_field(pawn, STR("Save"));
+        const MerchantItems items;
+        auto* equipment = items.array(save, STR("PlayerEquipment"));
+        auto* backpack = items.array(save, STR("PlayerBackpack"));
+        auto* selection = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+        auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
+        const auto wanted = stock_merchant_identity(guid);
+        auto* pistol = load_fixture_item_class(quick_slot_pistol, STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"));
+        if (!items.valid() || !row || !backpack || !selection || !wanted || !live(pistol) ||
+            pistol->GetPathName() != quick_slot_pistol) return "dock_fixture_loadout_schema_unavailable";
+        U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        U::FScriptArrayHelper pack(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        if (slots.Num() < 8 || slots.Num() > 64 || pack.Num() < 0 || pack.Num() > stock_merchant_row_limit)
+            return "dock_fixture_loadout_stock_layout_unavailable";
+
+        constexpr int sidearm = 1;
+        auto* slot = slots.GetRawPtr(sidearm);
+        auto* type = items.type(slot);
+        auto actual = items.identity(slot);
+        bool seeded = false;
+        if (!type)
+        {
+            if (verb == "match-loadout") return "dock_fixture_waiting_loadout_projection";
+            if (verb == "equip" || verb == "read-equipped" || actual != MerchantGuid{})
+                return "dock_fixture_loadout_empty_sidearm";
+            for (auto* rows : {&pack, &slots})
+                for (int i = 0; i < rows->Num(); ++i)
+                    if (items.identity(rows->GetRawPtr(i)) == *wanted) return "dock_fixture_loadout_duplicate_guid";
+            auto* defaults = pistol->GetClassDefaultObject().Get();
+            const auto destroy = [row](void* data) { row->DestroyAndFreeValue(data); };
+            std::unique_ptr<void, decltype(destroy)> staged{row->AllocateAndInitializeValue(), destroy};
+            if (!staged || !merchant_calls::valid(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+                defaults->GetClassPrivate() != pistol ||
+                !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) ||
+                items.type(staged.get()) != pistol || !live(pawn) || object_field(pawn, STR("Save")) != save ||
+                slots.GetRawPtr(sidearm) != slot || items.type(slot) || items.identity(slot) != MerchantGuid{})
+                return "dock_fixture_loadout_stock_conversion_unavailable";
+            std::memcpy(items.guid->ContainerPtrToValuePtr<void>(staged.get()), wanted->data(), sizeof(MerchantGuid));
+            items.rounds->SetPropertyValueInContainer(staged.get(), 7);
+            row->CopyCompleteValue(slot, staged.get());
+            if (!row->Identical(slot, staged.get())) return "dock_fixture_loadout_stock_conversion_unverified";
+            type = items.type(slot);
+            actual = items.identity(slot);
+            seeded = true;
+        }
+        const auto rounds = items.rounds->GetPropertyValueInContainer(slot);
+        if (type != pistol || actual == MerchantGuid{} || (!host && actual != *wanted) || rounds < 4 || rounds > 8)
+            return std::format("dock_fixture_loadout_unusable_sidearm\t{}\t{}\t{}",
+                type ? RC::to_utf8_string(type->GetPathName()) : "-", stock_merchant_identity(actual), rounds);
+
+        if (verb == "equip" || verb == "read-equipped")
+        {
+            const auto current = selection->GetPropertyValueInContainer(save);
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            const auto encoded = stock_merchant_identity(actual);
+            if (current == sidearm && live(held) && held->GetClassPrivate() == pistol &&
+                melee_items::local_equipped_identity(pawn, held) == encoded)
+            {
+                auto* ammo = field<U::FIntProperty>(held, STR("Ammo"));
+                return ammo && ammo->GetPropertyValueInContainer(held) == rounds
+                    ? std::format("stock-dock-equip-ready\t{}\t{}", encoded, rounds) : "dock_fixture_waiting_equipped_ammo";
+            }
+            if (verb == "read-equipped") return "dock_fixture_waiting_sidearm";
+            if (current == sidearm && !live(held))
+            {
+                // A post-travel save may name the empty sidearm slot without a held actor.
+                // Clear that stale test selection before the ordinary equip callback.
+                selection->SetPropertyValueInContainer(save, -1);
+            }
+            return stock_melee_select(pawn, sidearm) ? "dock_fixture_equip_dispatched" : "dock_fixture_equip_unavailable";
+        }
+        return std::format("stock-dock-loadout\t{}\t{}\t{}", stock_merchant_identity(actual), rounds,
+            seeded ? "seeded" : "reused");
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -185,6 +277,16 @@ namespace
         const auto divider = request_text.find('|');
         const auto verb = request_text.substr(0, divider);
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
+        if (request.action == 193 && (verb == "loadout" || verb == "match-loadout" || verb == "seed-loadout"))
+        {
+            const auto separator = argument.find('|');
+            if (host ? verb != "loadout" || separator == argument.npos : verb == "loadout" || separator != argument.npos)
+                return "dock_fixture_loadout_argument";
+            return dock_combat_loadout(host ? dock_combat_peer(seat, argument.substr(separator + 1)) : pawn,
+                verb, argument.substr(0, separator), host);
+        }
+        if (!host && request.action == 194 && (verb == "equip" || verb == "read-equipped"))
+            return dock_combat_loadout(pawn, verb, argument, false);
         auto* worker = find<U::AActor>(dock_combat_worker);
         auto* base = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
         auto* actor_role = field<U::FByteProperty>(worker, STR("Role"));
@@ -257,15 +359,8 @@ namespace
         }
         if (!host || request.action != 193 || (verb != "stage" && verb != "retreat"))
             return "dock_fixture_action_unavailable";
-        const auto roster = session::observe_host_roster(world, dock_combat_map, controller, pawn, 1);
-        if (!roster.roster || roster.roster->guests.size() != 1) return "dock_fixture_waiting_detached_guest";
-        const auto& remote = roster.roster->guests.front();
-        auto* peer = remote.pawn;
-        auto* detached = object_field(peer, STR("Save"));
-        if (remote.state != session::RosterMemberState::ready || remote.pawn_name != argument ||
-            !stock_actor(peer, world, 3) || !bool_field(peer, STR("Dead"), false) ||
-            !exact(detached, stock_merchant_save) || detached == save)
-            return "dock_fixture_waiting_detached_guest";
+        auto* peer = dock_combat_peer(seat, argument);
+        if (!peer) return "dock_fixture_waiting_detached_guest";
         auto& watch = dock_combat_watch;
         const bool stage = verb == "stage";
         if (stage ? (watch.world.Get() == world || object_field(worker, STR("CombatTarget")) ||
