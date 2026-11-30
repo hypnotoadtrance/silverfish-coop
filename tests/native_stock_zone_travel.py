@@ -454,9 +454,6 @@ async def _crossroads_frame_action(fixture, action, mode=""):
 
 
 async def sample_crossroads_transport(shared, fixture, worker, identity, side):
-    if CROSSROADS_NATURAL_COLLECTION_TRIAL:
-        # Observe the first idle window after travel, when prior runs saw their largest hitch.
-        await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="gc")
     await _sample_crossroads_transport_window(shared, fixture, worker, identity, side)
     await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="walk")
     if CROSSROADS_BLUEPRINT_TIMING_TRIAL:
@@ -476,9 +473,10 @@ async def _crossroads_collection_control(shared, fixture, identity, side):
         return row.get("verified") is True and all(row.get(key) == value for key, value in scope.items())
 
     # Both seats must finish all timed windows before either requests collection.
-    last_window = "blueprint-4" if CROSSROADS_BLUEPRINT_TIMING_TRIAL else "walk"
-    for window in ("gc", last_window):
+    windows = ("transport", "walk", "blueprint-4") if CROSSROADS_BLUEPRINT_TIMING_TRIAL else ("transport", "walk")
+    for window in windows:
         await message(shared / f"{peer}-stock-crossroads-{window}-proof.json", matched, timeout=8, limit=128_000)
+    requested_ns = time.monotonic_ns()
     queued = await _crossroads_frame_action(fixture, 152, "gc-control-arm")
     assert queued == b"stock-crossroads-gc-control-queued", queued
     async with asyncio.timeout(8):
@@ -490,7 +488,7 @@ async def _crossroads_collection_control(shared, fixture, identity, side):
     assert receipt == b"stock-crossroads-gc-control-collected", receipt
     runtime.write_json(shared / f"{side}-stock-crossroads-gc-control.json",
                        {**scope, "native_pid": os.getpid(), "verified": True,
-                        "outside_timed_window": True, "same_stock_save_witness": True})
+                        "outside_timed_window": True, "same_stock_save_witness": True, "requested_ns": requested_ns})
     await message(shared / f"{peer}-stock-crossroads-gc-control.json", matched, timeout=8)
 
 
@@ -561,7 +559,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
     from tools.silverfish import control as control_module
 
     walk, blueprint = mode == "walk", mode.startswith("blueprint")
-    natural_collection = mode == "gc"
+    natural_collection = CROSSROADS_NATURAL_COLLECTION_TRIAL and not blueprint
     guest = side == "a"
     transport = worker.transport if guest else worker.relay
     assert isinstance(transport, link.ClientLink if guest else link.HostLink)
@@ -708,7 +706,8 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
     # Let the post-travel traffic settle and arm the existing rendered frame sample.
     await asyncio.sleep(1)
     assert current_visit(), "The exact Crossroads visit is unavailable"
-    armed = await _crossroads_frame_action(fixture, 152, mode)
+    sample_mode = ("walk-gc" if walk else "gc") if natural_collection else mode
+    armed = await _crossroads_frame_action(fixture, 152, sample_mode)
     assert armed == b"stock-crossroads-frame-sample-started", armed
     proof = f"{mode}-{trial_index}" if blueprint else mode or "transport"
     phase = proof if mode else "frame"
@@ -728,7 +727,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        count = 33 if walk else 53 if blueprint else 40 if natural_collection else 31
+        count = (33 if walk else 53 if blueprint else 31) + (9 if natural_collection else 0)
         assert tag == "stock-crossroads-frame-sample" and len(values) == count, interval_frame
         (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
          crate_roll, crate_receipt) = map(int, values[:13])
@@ -765,13 +764,13 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             "title_engine_cycles": title_engine_cycles, "title_between_cycles": title_between_cycles,
         }
         if walk:
-            result["max_walk_cm"] = distance = float(values[31])
-            result["walk_input_ticks"] = input_ticks = int(values[32])
+            result["max_walk_cm"] = distance = float(values[-2])
+            result["walk_input_ticks"] = input_ticks = int(values[-1])
             moved = 50 <= distance <= 450 and input_ticks >= 10 if guest else distance == input_ticks == 0
             assert moved, interval_frame
         if natural_collection:
             result["engine_tick"]["natural_collection"] = _crossroads_collection_timing(
-                values[31:], intervals, first_begin, last_end, sequence)
+                values[31:40], intervals, first_begin, last_end, sequence)
         if blueprint:
             result["engine_tick"]["script_dispatch"] = _crossroads_blueprint_timing(
                 values[31:], intervals, sequence, max_engine, engine)

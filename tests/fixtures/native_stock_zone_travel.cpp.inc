@@ -1758,7 +1758,7 @@ namespace
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         if (!world || session::world_package(world) != stock_overlaps[1].map)
             return "stock_crossroads_frame_sample_wrong_world";
-        const bool walk = request.pawn == "walk";
+        bool walk = request.pawn == "walk";
         using TickMode = silverfish::local_bridge::IsolatedTickMode;
         auto mode = TickMode::frame;
         if (request.pawn == "blueprint") mode = TickMode::script_dispatch;
@@ -1766,7 +1766,11 @@ namespace
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
         else if (request.pawn == "gc-control-arm" || request.pawn == "gc-control-read")
             return crossroads_collection_control_action(seat, lease, request.pawn == "gc-control-read");
-        else if (request.pawn == "gc") mode = TickMode::natural_collection;
+        else if (request.pawn == "gc" || request.pawn == "walk-gc")
+        {
+            mode = TickMode::natural_collection;
+            walk = request.pawn == "walk-gc";
+        }
 #endif
         else if (!request.pawn.empty() && !walk) return "stock_crossroads_frame_sample_invalid_mode";
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
