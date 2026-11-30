@@ -5,6 +5,7 @@
 #include "guest_join.hpp"
 #include "host_resume.hpp"
 #include "interaction_input.hpp"
+#include "session_observation.hpp"
 #include "transport_items.hpp"
 #include "stock_enemy_drops.hpp"
 #include "weather_reflection.hpp"
@@ -1261,6 +1262,18 @@ namespace
         return std::ranges::all_of(result, coordinate) ? std::optional{result} : std::nullopt;
     }
 
+    U::UObject* floor_sight_player(U::UObject* component, U::UObject* viewer)
+    {
+        if (!live(component)) return nullptr;
+        auto* player = component->GetOuterPrivate();
+        if (!live(player) || player == viewer || player->GetClassPrivate() != find<U::UClass>(pawn_path) ||
+            object(player, STR("CapsuleComponent")) != component ||
+            static_cast<U::AActor*>(player)->GetWorld() != static_cast<U::AActor*>(viewer)->GetWorld()) return nullptr;
+        auto* state = object(player, STR("PlayerState"));
+        auto* state_type = find<U::UClass>(STR("/Script/Engine.PlayerState"));
+        return live(state) && state_type && state->IsA(state_type) ? player : nullptr;
+    }
+
     bool clear_floor_sight(U::UObject* pawn, U::UObject* actor, const Position& eye, const Position& item)
     {
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
@@ -1306,8 +1319,19 @@ namespace
         ignored->SetObjectPropertyValue(ignored_actors.GetRawPtr(ignored_actors.AddValue()), actor);
         if (auto* held = object(pawn, STR("EquipedItem")); live(held))
             ignored->SetObjectPropertyValue(ignored_actors.GetRawPtr(ignored_actors.AddValue()), held);
-        library->ProcessEvent(fn, data);
-        return !hit_found->GetPropertyValueInContainer(data);
+        // A co-op player's capsule can cover an entire dropped item while it settles.
+        // Keep testing Visibility beyond the capsule so walls and props still block Nearby.
+        for (std::size_t skipped = 0; ; ++skipped)
+        {
+            library->ProcessEvent(fn, data);
+            if (!hit_found->GetPropertyValueInContainer(data)) return true;
+            if (skipped >= silverfish::session_observation::host_roster_limit) return false;
+            auto* component = field<U::FWeakObjectProperty>(hit->GetStruct().Get(), STR("Component"));
+            auto* blocker = component ? component->GetPropertyValueInContainer(hit->ContainerPtrToValuePtr<void>(data)).Get() : nullptr;
+            auto* player = floor_sight_player(blocker, pawn);
+            if (!player) return false;
+            ignored->SetObjectPropertyValue(ignored_actors.GetRawPtr(ignored_actors.AddValue()), player);
+        }
     }
 
     bool floor_box_visible(U::UObject* pawn, U::UObject* actor, U::UObject* box, const Position& eye)
