@@ -702,7 +702,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
                 # Older private packages have no frame timing export.
                 frame_capture = getattr(local_bridge, "SteamFrameTiming", None)
                 frames = None
-                if frame_capture is not None and not mode and not memory_trial:
+                if frame_capture is not None and not blueprint and not memory_trial:
                     frames = frame_capture.start(_current_startup(()).image)
                 if frames is not None:
                     window.callback(frames.close)

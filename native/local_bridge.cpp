@@ -5605,7 +5605,8 @@ namespace
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
-        const bool valid = rolling || projecting ? size == 4 : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
+        const bool valid = rolling ? size == 4 : projecting ? size == 5
+            : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
         if (!claim_native_command(ticket, action, valid)) return;
         const auto sequence = resident_status_sequence(status);
@@ -5639,8 +5640,9 @@ namespace
             auto tail = status.substr(status.find('\n') + 1);
             tail.remove_prefix(tail.find('\n') + 1);
             if (tail.starts_with("ack\t")) tail.remove_prefix(tail.find('\n') + 1);
-            const auto requested = split_fixed_fields<4>(fields[2], '@');
-            const auto observation = active && area == fields[1] && requested
+            const auto requested = split_fixed_fields<4>(fields[3], '@');
+            const auto crate = fields[4];
+            const auto observation = active && area == fields[2] && requested
                 ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
             const auto* connection = observation && observation->phase == session::Phase::connected && observation->connection
                 ? &*observation->connection : nullptr;
@@ -5648,7 +5650,7 @@ namespace
             const bool applied = visit && !connection->pawns.empty() &&
                 *requested == std::array{visit->session, visit->visit, visit->scope, std::string_view{connection->pawns.front().name}} &&
                 tail.starts_with("session\tclient\tconnected\t" + area + "\t") &&
-                loot::project_resident_runtime_crate(world, connection->pawns.front().actor, fields[3]);
+                loot::project_resident_runtime_crate(world, connection->pawns.front().actor, crate);
             observe_resident_ack(fields[0], applied ? save::TitleResult{true, true, "stock runtime crate projected"}
                 : save::TitleResult{false, false, "native_loot_crate_input_scope_unavailable"});
             append_loot_columns(output, {"schema", "1"});
@@ -5657,7 +5659,7 @@ namespace
             output.append(tail);
             if (applied)
             {
-                const auto prefix = "native-loot-crate-state\t" + std::string{fields[3]} + "\t";
+                const auto prefix = "native-loot-crate-state\t" + std::string{crate} + "\t";
                 const auto pos = output.find(prefix);
                 const auto row = prefix + "exhausted\t0\t-\t-\n";
                 if (pos == output.npos) output.append(row);
