@@ -1867,6 +1867,23 @@ namespace silverfish::shared_loot
         return retired;
     }
 
+    // These cooked ClearLoot graphs remove Box and animate the existing lids/doors
+    // without entering the spawner, unlock, or Resolve_Respawn branches.
+    static constexpr std::array runtime_stock_clear_families{
+        &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
+        &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
+    };
+
+    static std::optional<bool> owns_container_box(Unreal::UObject* actor, Unreal::UClass* type,
+        Unreal::UObject* box)
+    {
+        const auto owned = static_cast<Unreal::AActor*>(actor)->K2_GetComponentsByClass(type);
+        if (owned.Num() < 0 || owned.Num() > 16) return std::nullopt;
+        for (int index = 0; index < owned.Num(); ++index)
+            if (owned[index] == box) return true;
+        return false;
+    }
+
     static std::string_view exhaust_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor,
         Unreal::UObject* pawn, bool guest)
     {
@@ -1891,22 +1908,30 @@ namespace silverfish::shared_loot
             STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:Resolve_Respawn"));
         if (!looted || !spawned || spawned->GetPropertyValueInContainer(actor) != 0)
             return "native_loot_outcome_actor_schema_unavailable";
+        const bool already_looted = looted->GetPropertyValueInContainer(actor);
 
         Unreal::UFunction* clear{};
-        if (profile->runtime_id && profile->stock_class == &authored_loot::toolbox)
+        const auto* family = profile->stock_class;
+        if (profile->runtime_id && std::ranges::find(runtime_stock_clear_families, family) != runtime_stock_clear_families.end())
         {
-            // The stock Toolbox clear entry destroys its interaction trigger and
-            // opens the lid. It does not roll any loot or resolve respawn.
-            auto* stock_type = find<Unreal::UClass>(authored_loot::toolbox.actor_class);
+            auto* stock_type = find<Unreal::UClass>(family->actor_class);
             auto* mesh_type = find<Unreal::UClass>(STR("/Script/Engine.StaticMeshComponent"));
             auto* lid = object_field(actor, STR("SM_Prop_Cabinet_Small_Door_01"));
-            clear = find<Unreal::UFunction>(
-                STR("/Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP_C:ClearLoot"));
+            auto* box_property = field<Unreal::FObjectProperty>(actor, STR("Box"));
+            static const Unreal::FName clear_name{STR("ClearLoot"), Unreal::FNAME_Add};
+            clear = stock_type ? stock_type->GetFunctionByNameInChain(clear_name) : nullptr;
             if (!blueprint(clear, stock_type, 0) || clear->GetParmsSize() ||
                 actor->GetFunctionByNameInChain(clear->GetFName()) != clear || !mesh_type ||
-                !live(lid) || !lid->IsA(mesh_type) || lid->GetOuterPrivate() != actor)
+                !live(lid) || !lid->IsA(mesh_type) || lid->GetOuterPrivate() != actor ||
+                !box_type || !box_property || box_property->GetPropertyClass().Get() != box_type)
                 return "native_loot_outcome_presentation_unavailable";
-            if (guest && looted->GetPropertyValueInContainer(actor) && !live(box)) return {};
+            if (family->paired_doors)
+            {
+                auto* second = object_field(actor, STR("SM_Prop_Cabinet_Small_Door_02"));
+                if (!live(second) || second == lid || !second->IsA(mesh_type) || second->GetOuterPrivate() != actor)
+                    return "native_loot_outcome_presentation_unavailable";
+            }
+            if (guest && already_looted && (!live(box) || Unreal::FWeakObjectPtr{box}.Get(false) != box)) return {};
         }
 
         if (!live(box) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != actor ||
@@ -1916,24 +1941,37 @@ namespace silverfish::shared_loot
             respawn->GetNumParms() || respawn->GetParmsSize() || respawn->GetReturnProperty())
             return "native_loot_outcome_actor_schema_unavailable";
 
-        if (looted->GetPropertyValueInContainer(actor))
+        if (clear)
+        {
+            const auto owned = owns_container_box(actor, box_type, box);
+            if (owned != true)
+                return guest && already_looted && owned == false ? std::string_view{} :
+                    "native_loot_outcome_presentation_unavailable";
+        }
+        if (already_looted && (!guest || !clear))
             return guest && !query_collision_enabled(box) ? std::string_view{} : "native_loot_outcome_crate_already_open";
         const Unreal::FWeakObjectPtr actor_ref{actor}, box_ref{box};
         std::uint8_t disabled{};
         box->ProcessEvent(collision, &disabled);
         if (actor_ref.Get() != actor || box_ref.Get() != box || query_collision_enabled(box))
             return "mutation_unverified_native_loot_outcome_collision";
-        looted->SetPropertyValueInContainer(actor, true);
+        // Keep the guest row ready until the stock trigger is actually retired.
+        if (!guest || !clear) looted->SetPropertyValueInContainer(actor, true);
         if (!guest) actor->ProcessEvent(respawn, nullptr);
-        if (actor_ref.Get() != actor || !looted->GetPropertyValueInContainer(actor) ||
+        if (actor_ref.Get() != actor || ((!guest || !clear) && !looted->GetPropertyValueInContainer(actor)) ||
             object_field(instance, STR("SaveSlot_Ref")) != stock)
             return "mutation_unverified_native_loot_outcome_respawn";
         if (clear)
         {
             actor->ProcessEvent(clear, nullptr);
-            if (actor_ref.Get() != actor || !looted->GetPropertyValueInContainer(actor) ||
-                object_field(instance, STR("SaveSlot_Ref")) != stock)
+            if (actor_ref.Get() != actor || object_field(instance, STR("SaveSlot_Ref")) != stock)
                 return "mutation_unverified_native_loot_outcome_presentation";
+            auto* current_box = object_field(actor, STR("Box"));
+            if ((current_box && current_box != box) ||
+                (box_ref.Get(false) == box && owns_container_box(actor, box_type, box) != false))
+                return "mutation_unverified_native_loot_outcome_presentation";
+            if (guest) looted->SetPropertyValueInContainer(actor, true);
+            if (!looted->GetPropertyValueInContainer(actor)) return "mutation_unverified_native_loot_outcome_presentation";
         }
         return {};
     }
