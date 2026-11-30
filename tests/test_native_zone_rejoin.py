@@ -8,13 +8,89 @@ from tools.silverfish import gameplay_snapshot
 from tools.silverfish.link import ClientLink
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_guest_clock import WORLD_START
-from tools.silverfish.native_zone_rejoin import EmptyZoneRetry
-from tools.silverfish.runtime import MENU
+from tools.silverfish.native_zone_rejoin import EmptyZoneRetry, InitialEntryFailed, InitialEntryRetry
+from tools.silverfish.runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
 from tools.silverfish.service import Client, Host
 
 
 CITY = "/Game/Classes/Maps/Maps_OverWorld/City_01_P"
 BOROUGH = "/Game/Classes/Maps/Maps_SafeZones/Borough"
+
+
+class InitialEntryRetryTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.scope = "c" * 32
+        self.visit = "session", "city-epoch", CITY
+        self.retry = InitialEntryRetry()
+        self.client = SimpleNamespace(
+            host_session=self.visit[0], zone_epoch=self.visit[1], expected_zone=self.visit[2],
+            invite={"character_id": "cccccccc-cccc-cccc-cccc-cccccccccccc", "native_zones": True},
+            stopping=False, suspended=False, server_transitioning=False, needs_travel=True, game_visit=None,
+            native_return_reservation=None, native_return_retry_allowed=False,
+            guest_inventory_bootstrap=SimpleNamespace(hydrated=None), initial_entry_retry=self.retry,
+            transport=SimpleNamespace(game_access=True, connected=False),
+            bridge=SimpleNamespace(snapshot=Mock(), wait_for=AsyncMock()), control=SimpleNamespace(event=Mock()),
+            check_host_end=Mock(return_value=False), empty_zone_retry=Mock(),
+            leave_for_rejoin=AsyncMock(), open_game_link=AsyncMock(), _complete_game_link=Mock(),
+        )
+
+    def frame(self, sequence, *, title=False):
+        return {"map": MENU if title else self.client.expected_zone, "sequence": sequence,
+                "save_scope": self.scope, NATIVE_RESIDENT_GUEST_STATUS: True,
+                "state": "ready" if title else "joining", "mode": "idle" if title else "client",
+                "server_connection": False, "remote_clients": 0}
+
+    async def test_client_stops_after_three_proven_native_entries_and_title_returns(self):
+        async def wait_for(predicate, timeout):
+            self.assertFalse(predicate(entry))
+            self.assertTrue(predicate(connected))
+            return connected
+
+        self.client.bridge.wait_for.side_effect = wait_for
+        for attempt in range(3):
+            entry = self.frame(10 * attempt + 1)
+            connected = dict(entry, state="connected", sequence=entry["sequence"] + 1)
+            await Client.wait_game_link(self.client, 1, visit=self.visit, after_sequence=entry["sequence"])
+            self.client.bridge.snapshot.return_value = self.frame(10 * attempt + 3, title=True)
+            if attempt < 2:
+                await Client.reconcile_game(self.client)
+            else:
+                with self.assertRaises(InitialEntryFailed):
+                    await Client.reconcile_game(self.client)
+
+        self.assertTrue(self.client.stopping)
+        self.assertEqual(self.client.open_game_link.await_count, 2)
+        self.client.control.event.assert_called_once_with(
+            "native_guest_initial_attachment_failed", zone_epoch=self.visit[1], map=CITY, entries=3,
+        )
+
+    def test_empty_transport_retries_and_stale_or_foreign_title_do_not_consume_an_entry(self):
+        for sequence in range(1, 10):
+            self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(sequence, title=True)))
+        self.assertEqual(self.retry.failures, 0)
+        self.retry.observe_entry(self.client, self.visit, self.frame(10))
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(9, title=True)))
+        foreign_title = dict(self.frame(11, title=True), save_scope="d" * 32)
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, foreign_title))
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(12, title=True)))
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(13, title=True)))
+        self.assertEqual(self.retry.failures, 1)
+
+    def test_new_visit_resets_failures_and_warm_recovery_never_uses_the_cap(self):
+        for sequence in (1, 3):
+            self.retry.observe_entry(self.client, self.visit, self.frame(sequence))
+            self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(sequence + 1, title=True)))
+        self.assertEqual(self.retry.failures, 2)
+        self.client.zone_epoch, self.client.expected_zone = "borough-epoch", BOROUGH
+        visit = self.client.host_session, self.client.zone_epoch, self.client.expected_zone
+        self.retry.observe_entry(self.client, visit, self.frame(5))
+        self.assertFalse(self.retry.observe_return(self.client, visit, self.frame(6, title=True)))
+        self.assertEqual(self.retry.failures, 1)
+        self.client.guest_inventory_bootstrap.hydrated = (self.client.host_session, self.client.invite["character_id"])
+        for sequence in range(7, 17, 2):
+            self.retry.observe_entry(self.client, visit, self.frame(sequence))
+            self.assertFalse(self.retry.observe_return(self.client, visit, self.frame(sequence + 1, title=True)))
+        self.assertEqual(self.retry.failures, 1)
 
 
 class EmptyZoneRetryTests(IsolatedAsyncioTestCase):

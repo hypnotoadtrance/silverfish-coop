@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from .runtime import MENU
+from .runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
 
 if TYPE_CHECKING:
     from .service import Client
@@ -28,6 +28,47 @@ def reserved_return_frame(client: "Client", visit: tuple[str | None, str | None,
         return None
     snapshot = client.bridge.snapshot()
     return snapshot if preserves_private_scope(client, snapshot) else None
+
+
+class InitialEntryFailed(RuntimeError):
+    pass
+
+
+class InitialEntryRetry:
+    """Bound repeated stock map loads that never receive the first host attachment."""
+
+    limit = 3
+
+    def __init__(self) -> None:
+        self._visit = None
+        self._arrival_sequence = None
+        self.failures = 0
+
+    def _matches(self, client: "Client", visit, snapshot: dict) -> bool:
+        if self._visit != visit:
+            self._visit, self._arrival_sequence, self.failures = visit, None, 0
+        # Hydration is retained across stock pawn replacement, even after ready() becomes false.
+        if (client.guest_inventory_bootstrap.hydrated is not None
+                or snapshot.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
+                or not all(visit) or (client.host_session, client.zone_epoch, client.expected_zone) != visit):
+            return False
+        scope = client.invite["character_id"].replace("-", "")
+        return len(scope) == 32 and snapshot.get("save_scope") == scope and type(snapshot.get("sequence")) is int
+
+    def observe_entry(self, client: "Client", visit, snapshot: dict) -> None:
+        if ((snapshot.get("mode"), snapshot.get("map")) == ("client", visit[2])
+                and snapshot.get("state") in {"joining", "connected"} and self._matches(client, visit, snapshot)):
+            self._arrival_sequence = max(self._arrival_sequence or 0, snapshot["sequence"])
+
+    def observe_return(self, client: "Client", visit, snapshot: dict) -> bool:
+        if ((snapshot.get("mode"), snapshot.get("state"), snapshot.get("map")) != ("idle", "ready", MENU)
+                or snapshot.get("server_connection") is not False or snapshot.get("remote_clients") != 0
+                or not self._matches(client, visit, snapshot) or self._arrival_sequence is None
+                or snapshot["sequence"] <= self._arrival_sequence):
+            return False
+        self._arrival_sequence = None
+        self.failures += 1
+        return self.failures >= self.limit
 
 
 class EmptyZoneRetry:

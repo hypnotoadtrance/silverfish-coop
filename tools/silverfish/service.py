@@ -6789,6 +6789,7 @@ class Client:
         self.native_return_reservation: int | None = None
         self.native_return_retry_allowed = False
         self.empty_zone_retry = native_zone_rejoin.EmptyZoneRetry()
+        self.initial_entry_retry = native_zone_rejoin.InitialEntryRetry()
         self.game_visit: tuple[str, str, str] | None = None
         self.last_reload_intent = 0
         self.tube_reload = None
@@ -7005,6 +7006,14 @@ class Client:
                     and (after_sequence is None or state.get("sequence", -1) >= after_sequence)
                     and native_zone_rejoin.preserves_private_scope(self, state))
 
+        def finished(state):
+            if not native_zone_rejoin.may_join(self, visit):
+                return True
+            if (state.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                    and (after_sequence is None or state.get("sequence", -1) >= after_sequence)):
+                self.initial_entry_retry.observe_entry(self, visit, state)
+            return joined(state)
+
         async def follow_host():
             while native_zone_rejoin.may_join(self, visit):
                 await self.refresh_gameplay(project=False, wait=False)
@@ -7014,8 +7023,7 @@ class Client:
         # host's control state so another travel can supersede this attempt.
         watcher = asyncio.create_task(follow_host()) if getattr(self.transport, "connected", False) else None
         try:
-            connected = await self.bridge.wait_for(lambda state: not native_zone_rejoin.may_join(self, visit)
-                                                   or joined(state), timeout=timeout)
+            connected = await self.bridge.wait_for(finished, timeout=timeout)
             if native_zone_rejoin.may_join(self, visit) and joined(connected):
                 self._complete_game_link(connected)
         except TimeoutError:
@@ -7105,6 +7113,13 @@ class Client:
             await self.leave_for_rejoin(state)
         if not native_zone_rejoin.may_join(self, return_visit):
             return
+        if (self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                and self.initial_entry_retry.observe_return(self, return_visit, self.last_game)):
+            self.session_stop_reason = "native_guest_initial_attachment_failed"
+            self.stopping = True
+            self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2],
+                               entries=self.initial_entry_retry.failures)
+            raise native_zone_rejoin.InitialEntryFailed("The host could not attach this character after repeated map entries")
         reservation, epoch = self.native_return_reservation, self.zone_epoch
         early_retry = reservation is not None and self.native_return_retry_allowed
         try:
@@ -9762,6 +9777,8 @@ class Client:
                     and time.monotonic() >= self.next_retry):
                 try:
                     await self.recover()
+                except native_zone_rejoin.InitialEntryFailed:
+                    raise
                 except (OSError, RuntimeError) as error:
                     self.control.event("reconnect_retry", error_type=type(error).__name__, reason=str(error)[:200])
                     self.next_retry = time.monotonic() + self.auto_delay
