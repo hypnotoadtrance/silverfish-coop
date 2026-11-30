@@ -2517,10 +2517,21 @@ namespace silverfish::shared_loot
         auto* crate = object_field(spawner, STR("Container"));
         if (!live(crate) || graph.Object() != crate || spawner->GetOuterPrivate() != crate) return nullptr;
         const auto* stock = container_family(crate->GetClassPrivate());
-        if (!stock || graph.Node() != find<Unreal::UFunction>(stock->script)) return nullptr;
+        if (stock && graph.Node() != find<Unreal::UFunction>(stock->script)) return nullptr;
         auto* actor = Unreal::Cast<Unreal::AActor>(crate);
         auto* world = actor ? crate_level_world(actor) : nullptr;
         if (!crate_on_seat(crate, world, false, nullptr)) return nullptr;
+        if (!stock)
+        {
+            // Registered stock trunks use the same SpawnLoot/SpawnObject pair
+            // after ordinary Interact and after the stock pry continuation.
+            const auto* vehicle = resident_crate_profile(crate, world, true, true);
+            if (!vehicle || !authored_resident_vehicle(*vehicle) ||
+                graph.Node() != find<Unreal::UFunction>(vehicle->stock_class->script) ||
+                !std::ranges::any_of(vehicle->stock_class->spawner_names, [crate, spawner](const auto* name) {
+                    return object_field(crate, name) == spawner;
+                })) return nullptr;
+        }
         auto* driver = object_field(world, STR("NetDriver"));
         return live(driver) && object_field(driver, STR("World")) == world &&
             field<Unreal::FObjectProperty>(driver, STR("ServerConnection")) &&
