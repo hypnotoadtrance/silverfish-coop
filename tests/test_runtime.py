@@ -34,7 +34,7 @@ class LocalBridgeInputTests(unittest.TestCase):
         self.assertEqual(bridge.stock_door_presses(), [(*tokens, OBSERVATORY, pawn, 1, target)])
         self.assertFalse(bridge.stock_interaction_ready())
 
-    def test_host_fifo_routes_exact_stock_trunk_without_admitting_guest_rolls(self):
+    def test_fifo_routes_exact_host_and_guest_stock_trunk_presses(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
         crate, = (name for name, map_path in runtime.AUTHORED_CRATES.items()
                   if map_path == area and name.endswith(":PersistentLevel.StaticMeshActor_1937"))
@@ -54,7 +54,7 @@ class LocalBridgeInputTests(unittest.TestCase):
             row("native-resident-crate-press", session, visit, scope, area, pawn, "18", crate),
         ]))
         self.assertEqual(bridge.resident_host_crate_presses(), [(scope, area, pawn, 15, crate)])
-        self.assertEqual(bridge.resident_crate_presses(), [])
+        self.assertEqual(bridge.resident_crate_presses(), [(session, visit, scope, area, pawn, 18, crate, None)])
 
     def test_guest_reload_fifo_keeps_only_newest_fresh_matching_intent(self):
         bridge = runtime.Bridge(Path("unused"), None)

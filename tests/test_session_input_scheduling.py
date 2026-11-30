@@ -1830,7 +1830,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-    async def test_resident_guest_projects_exact_host_trunk_roll_without_accepting_guest_trunk_rolls(self):
+    async def test_resident_guest_projects_exact_host_and_guest_trunk_rolls(self):
         session, visit, scope = "a" * 32, "b" * 32, "c" * 32
         pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_2147480900"
         crate, = (name for name, area in native_loot.CRATES.items()
@@ -1851,7 +1851,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.world_loot.sync = AsyncMock(return_value=state)
 
         for roll, accepted in (
-                (host_roll, True), ({**host_roll, "opener": "guest"}, False),
+                (host_roll, True), ({**host_roll, "opener": "guest"}, True),
                 ({**host_roll, "lid_roll": 91.1}, False), ({**host_roll, "map": OBSERVATORY}, False),
                 ({**host_roll, "crate": stock_crate}, False)):
             with self.subTest(roll=roll):
@@ -1859,7 +1859,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 client.gameplay = {native_loot.STATE_KEY: {stock_crate: ordinary, crate: roll}}
                 await client.project_world_loot()
                 args = client.world_loot.sync.await_args
-                self.assertEqual(args.args[2], {stock_crate: ordinary, **({crate: host_roll} if accepted else {})})
+                self.assertEqual(args.args[2], {stock_crate: ordinary, **({crate: roll} if accepted else {})})
                 self.assertEqual(args.kwargs["resident"], "@".join((session, visit, scope, pawn)))
 
     async def test_resident_crate_inputs_wait_for_the_current_visit(self):

@@ -50,6 +50,7 @@ namespace silverfish::shared_loot
         int trait_calls{};
         bool invoked{}, looted{};
         std::optional<double> lid_roll;
+        bool vehicle{};
     };
 
     bool capturing_resident_vehicle_lid();
@@ -68,7 +69,9 @@ namespace silverfish::shared_loot
     const authored_loot::Profile* authored_profile(RC::Unreal::UObject* crate);
     bool is_known_resident_crate_press(RC::Unreal::UWorld* world, RC::Unreal::UObject* box, bool host = false);
     std::string resident_crate_press_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* box, bool host = false);
-    std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
+    std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
+        std::optional<double> vehicle_roll = {});
+    std::optional<double> settled_resident_guest_vehicle_lid(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name,
         bool include_vehicle = false);
     enum class CrateReplenishment { unavailable, retained, replenished };
@@ -81,7 +84,7 @@ namespace silverfish::shared_loot
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save);
     bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
-        RC::Unreal::UObject* pawn);
+        RC::Unreal::UObject* pawn, std::optional<double> vehicle_roll = {});
     bool project_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, std::string_view name,
         std::optional<double> vehicle_roll = {});
     void append_resident_host_vehicle_lid(std::string& frame, RC::Unreal::UWorld* world);

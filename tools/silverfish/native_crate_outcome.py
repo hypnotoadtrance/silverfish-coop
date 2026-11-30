@@ -23,6 +23,8 @@ class Refused(RuntimeError):
 
 
 def supported(crate, area, *, resident=False):
+    if resident and isinstance(crate, str) and native_loot.resident_vehicle(crate, area):
+        return True
     return (isinstance(crate, str) and isinstance(area, str) and crate_area(crate) == area
             and (not resident or crate in native_loot.CRATES or native_loot.runtime_crate(crate))
             and (not native_loot.lockable_container(crate, area)
@@ -41,11 +43,16 @@ def decode_report(target, area, *, resident=False):
         raise party.RuleError("native_loot_outcome_size")
     try:
         report = json.loads(target)
-        if not isinstance(report, dict) or report.keys() != {
-            "epoch", "crate", "lucky_looter", "trait_source", "trait_calls", "items", "typed",
-        }:
+        if not isinstance(report, dict):
             raise ValueError("Unexpected stock crate result")
-        crate, epoch = report["crate"], report["epoch"]
+        crate, epoch = report.get("crate"), report.get("epoch")
+        fields = {"epoch", "crate", "lucky_looter", "trait_source", "trait_calls", "items", "typed"}
+        if resident and isinstance(crate, str) and native_loot.resident_vehicle(crate, area):
+            fields.add("lid_roll")
+            if not native_loot.valid_lid_angle(native_loot.random_lid(crate), report.get("lid_roll")):
+                raise ValueError("Unqualified stock vehicle lid")
+        if report.keys() != fields:
+            raise ValueError("Unexpected stock crate result")
         if not supported(crate, area, resident=resident) or not isinstance(epoch, str) or not party.REQUEST_ID.fullmatch(epoch):
             raise ValueError("Unqualified stock crate result")
         lucky, source, calls = report["lucky_looter"], report["trait_source"], report["trait_calls"]
@@ -81,8 +88,11 @@ def decode_report(target, area, *, resident=False):
 
 
 def observed_roll(crate, area, character, operation, outcome):
-    return {"id": operation, "map": area, "crate": crate, "opener": character,
+    roll = {"id": operation, "map": area, "crate": crate, "opener": character,
             **{key: outcome[key] for key in ("lucky_looter", "trait_source", "trait_calls", "items")}}
+    if "lid_roll" in outcome:
+        roll["lid_roll"] = outcome["lid_roll"]
+    return roll
 
 
 async def accept(host, bridge, character, target, operation, *, resident=False):
@@ -127,7 +137,8 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
     arguments = tuple(value for item, text in zip(outcome["items"], outcome["typed"], strict=True)
                       for value in (item["guid"], item["class_path"], text))
     if resident:
-        arguments = (character, *arguments)
+        lid = (f"lid={outcome['lid_roll']:.6f}",) if "lid_roll" in outcome else ()
+        arguments = (character, *lid, *arguments)
     host.native_checkpoint_unsafe = True
     try:
         try:

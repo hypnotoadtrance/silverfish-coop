@@ -2508,7 +2508,11 @@ namespace
         std::string session, visit, crate, receipt, error;
         std::uint64_t sequence{};
         BridgeClock::time_point expiry;
-        bool sent{}, delivered{};
+        bool sent{}, delivered{}, needs_lid{};
+        RC::Unreal::FWeakObjectPtr vehicle;
+        std::optional<double> lid_roll;
+        BridgeClock::time_point lid_probe_started{};
+        std::optional<double> lid_probe;
     };
     thread_local std::deque<ResidentCrateRoll> resident_crate_rolls;
     thread_local std::uint64_t resident_early_stock_checked{};
@@ -2897,20 +2901,42 @@ namespace
         const auto error = roll ? std::string_view{roll->error} : std::string_view{};
         append_loot_columns(output, {"native-loot-outcome-reply", "1", request, "connected", area,
             crate, sequence, error.empty() ? "accepted" : "error", error.empty() ? state : error});
-        if (roll && error.empty()) output.append(roll->receipt);
+        if (roll && error.empty())
+        {
+            output.append(roll->receipt);
+            if (roll->lid_roll)
+                append_loot_columns(output, {"native-loot-lid-target", std::format("{:.6f}", *roll->lid_roll)});
+        }
     }
 
     bool publish_resident_crate_roll(ResidentCrateRoll& roll,
         const silverfish::native_guest_join::OrdinaryVisit& visit, std::string_view pawn)
     {
         if (roll.sent) return true;
+        if (roll.needs_lid && roll.error.empty() && !roll.lid_roll)
+        {
+            const auto now = BridgeClock::now();
+            const auto settled = loot::settled_resident_guest_vehicle_lid(
+                RC::Unreal::Cast<RC::Unreal::UWorld>(roll.world.Get()), roll.vehicle.Get());
+            if (!settled || !roll.lid_probe || std::abs(*settled - *roll.lid_probe) >= .002)
+            {
+                roll.lid_probe_started = now;
+                roll.lid_probe = settled;
+            }
+            else if (now - roll.lid_probe_started >= std::chrono::milliseconds{150}) roll.lid_roll = settled;
+            if (!roll.lid_roll)
+            {
+                if (roll.vehicle.Get() && now < roll.expiry - std::chrono::seconds{8}) return true;
+                roll.error = "mutation_unverified_native_loot_vehicle_lid";
+            }
+        }
         auto row = resident_input_prefix("native-resident-crate-press", visit, pawn);
         const auto sequence = std::to_string(roll.sequence);
         row.append(sequence).push_back('\t');
         append_status_field(row, roll.crate);
         row.push_back('\n');
         const auto press_size = row.size();
-        const auto payload_size = (roll.error.empty() ? roll.receipt : roll.error).size();
+        const auto payload_size = (roll.error.empty() ? roll.receipt : roll.error).size() + (roll.lid_roll ? 48 : 0);
         if (press_size > crate_outcome_input_limit || payload_size > crate_outcome_input_limit - press_size)
             return roll.sent = silverfish::local_bridge::queue_input(std::move(row));
         append_resident_crate_reply(row, sequence, visit.map, roll.crate, sequence, &roll);
@@ -2926,6 +2952,12 @@ namespace
     {
         ResidentCrateRoll stored{seat.world, seat.pawn, seat.save, std::string{visit.session}, std::string{visit.visit},
             roll.name, {}, roll.error, press.sequence, BridgeClock::now() + std::chrono::seconds{12}};
+        if (roll.vehicle)
+        {
+            stored.needs_lid = true;
+            stored.vehicle = roll.crate;
+            stored.lid_roll = roll.lid_roll;
+        }
         if (stored.error.empty())
         {
             loot::ContainerAddresses outputs{};
@@ -2988,7 +3020,7 @@ namespace
         auto* save = resident_doors.save.Get();
         if (!world || !save) return;
         const bool placed_pickup = press->placed_loose_pickup;
-        const bool crate = !placed_pickup && loot::is_known_resident_crate_press(world, press->component);
+        const bool crate = !placed_pickup && loot::is_known_resident_crate_press(world, press->component, true);
         if (!crate && !placed_pickup && !world_loot::owns_actor(press->component->GetOuterPrivate())) return;
         if ((!crate && (personal_use::resident_inventory_drop_pending() || world_loot::resident_nearby_pickup_pending())) ||
             world != silverfish::native_title_startup::command_world(engine) ||
@@ -5309,6 +5341,7 @@ namespace
         std::string pickup_flag;
         std::uint64_t host_press{};
         std::string host_open_reply;
+        std::optional<double> lid_roll;
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
 
@@ -5359,12 +5392,16 @@ namespace
         const auto pawn = fields[2], crate_name = fields[3], slot = fields[4], character = fields[5];
         if (!stock_generation(slot) || !guests::find_live(roster, stock, scope, character, pawn))
             return "native_loot_outcome_guest_scope_unavailable";
-        auto* crate = loot::find_resident_crate(roster.world, crate_name);
-        const auto capacity = loot::resident_crate_capacity(roster.world, crate);
-        if (!capacity || (fields.size() - 6) / 3 > capacity)
+        const bool vehicle = fields.size() > 6 && fields[6].starts_with("lid=");
+        const auto angle = vehicle ? title_number<double>(fields[6].substr(4)) : std::nullopt;
+        if (vehicle && !angle) return "native_loot_outcome_vehicle_lid_unavailable";
+        const auto rows_offset = vehicle ? 7u : 6u;
+        auto* crate = loot::find_resident_crate(roster.world, crate_name, vehicle);
+        const auto capacity = loot::resident_crate_capacity(roster.world, crate, angle);
+        if (!capacity || (fields.size() - rows_offset) / 3 > capacity)
             return "native_loot_outcome_crate_unavailable";
         std::vector<escrow::StockRow> rows;
-        for (std::size_t index = 6; index < fields.size(); index += 3)
+        for (std::size_t index = rows_offset; index < fields.size(); index += 3)
             rows.push_back({std::string{fields[index]}, std::string{fields[index + 1]}, std::string{fields[index + 2]}});
         if (const auto existing = find_resident_escrow(slot); existing != resident_escrows.end())
         {
@@ -5372,7 +5409,8 @@ namespace
                 return a.guid == b.guid && a.class_path == b.class_path && a.text == b.text;
             };
             return existing->adopted && escrow_belongs_to(*existing, roster, stock, scope) && existing->crate == crate_name &&
-                existing->character == character && existing->pawn == pawn && std::ranges::equal(existing->rows, rows, match)
+                existing->character == character && existing->pawn == pawn && existing->lid_roll == angle &&
+                std::ranges::equal(existing->rows, rows, match)
                 ? "" : "native_loot_outcome_escrow_conflict";
         }
 
@@ -5383,6 +5421,7 @@ namespace
         if (!prepared.save) return prepared.reason;
         ResidentEscrow entry{roster.world, instance, stock, prepared.save, std::string{scope}, std::string{slot},
             std::string{crate_name}, std::string{character}, std::string{pawn}, std::move(rows)};
+        entry.lid_roll = angle;
         resident_escrows.push_back(std::move(entry));
         if (!save::reference_detached_guest_save(instance, prepared.save, true))
         {
@@ -5390,7 +5429,7 @@ namespace
             return "native_loot_outcome_escrow_reference";
         }
         auto error = escrow::import_stock_rows(prepared.save, capacity, resident_escrows.back().rows);
-        if (error.empty()) error = loot::adopt_resident_crate(roster.world, crate, roster.pawn);
+        if (error.empty()) error = loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
         if (error.empty()) resident_escrows.back().adopted = true;
         else if (save::reference_detached_guest_save(instance, prepared.save, false)) resident_escrows.pop_back();
         return error;
@@ -5777,9 +5816,10 @@ namespace
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
+        const auto adopt_rows = adopting && size >= 7 && fields[6].starts_with("lid=") ? 7u : 6u;
         const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5 || size == 6
             : replenishment ? size >= 7 && size <= 14
-            : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
+            : adopting ? size >= adopt_rows && size <= adopt_rows + 21 && (size - adopt_rows) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
         if (!claim_native_command(ticket, action, valid)) return;
         const auto sequence = resident_status_sequence(status);
@@ -5803,6 +5843,7 @@ namespace
                     if (const auto result = std::ranges::find(resident_crate_rolls, *press, &ResidentCrateRoll::sequence);
                         result != resident_crate_rolls.end() && result->expiry > now && result->world.Get() == world &&
                         result->save.Get() == visit->save && result->pawn.Get() == connection.pawns.front().actor &&
+                        (result->sent || !result->needs_lid || result->lid_roll || !result->error.empty()) &&
                         result->session == visit->session && result->visit == visit->visit && result->crate == fields[2])
                         delivered = &*result;
             }

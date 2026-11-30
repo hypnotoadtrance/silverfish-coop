@@ -1101,10 +1101,19 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
     if (adopter or message == "unavailable") and len(rows) == 1:
         return result
     try:
-        if adopter or message != "rolled" or len(rows) < 2 or len(rows) % 2 or len(rows[1]) != 4:
+        if adopter or message != "rolled" or len(rows) < 2 or len(rows[1]) != 4:
             raise ValueError("Unexpected stock crate outcome structure")
         tag, lucky, source, calls = rows[1]
-        if tag != "loot-traits" or lucky not in ("0", "1") or (len(rows) - 2) // 2 > loot_capacity(crate):
+        lid = {}
+        if native_loot.resident_vehicle(crate, area):
+            if len(rows[-1]) != 2 or rows[-1][0] != native_loot.LID_TARGET_REPLY:
+                raise ValueError("Missing stock vehicle lid")
+            angle = _finite(rows.pop()[1])
+            if not native_loot.valid_lid_angle(native_loot.random_lid(crate), angle):
+                raise ValueError("Unqualified stock vehicle lid")
+            lid = {"lid_roll": angle}
+        if (len(rows) % 2 or tag != "loot-traits" or lucky not in ("0", "1")
+                or (len(rows) - 2) // 2 > loot_capacity(crate)):
             raise ValueError("Unexpected stock crate outcome traits")
         items, typed = [], []
         for item_row, typed_row in zip(rows[2::2], rows[3::2], strict=True):
@@ -1114,7 +1123,7 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
             items.append(_parse_stock_loot_item(item_row))
             typed.append(typed_row[2])
         result["outcome"] = {"lucky_looter": lucky == "1", "trait_source": source, "trait_calls": int(calls),
-                             "items": items, "typed": typed}
+                             "items": items, "typed": typed, **lid}
         return result
     except ValueError as error:
         raise RuntimeError("The stock crate outcome payload did not verify") from error
@@ -1645,8 +1654,7 @@ class Bridge:
             if (tag == "native-resident-crate-host" and re.fullmatch(r"[0-9a-f]{32}", scope) and scope != "0" * 32
                     and native_world_loot.pawn_matches(area, pawn)
                     and (sequence := _held_input_sequence(serial))
-                    and (native_crate_outcome.supported(crate, area, resident=True)
-                         or native_loot.resident_vehicle(crate, area))):
+                    and native_crate_outcome.supported(crate, area, resident=True)):
                 presses.append((scope, area, pawn, sequence, crate))
         return presses
 

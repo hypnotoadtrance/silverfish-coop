@@ -7722,6 +7722,11 @@ class Client:
                     raise party.RuleError("native_loot_outcome_scope_unavailable")
                 try:
                     result = await self.gameplay_action(native_crate_outcome.REPORT, operation, report)
+                except link.LinkError:
+                    if not resident or not native_loot.resident_vehicle(crate, area) or attempt == 3:
+                        raise
+                    # The original local roll and operation remain exact if a reply is lost.
+                    continue
                 except ValueError as error:
                     if resident:
                         if str(error) != native_loot.REPLENISHMENT_PENDING or attempt == 3:
@@ -9190,9 +9195,9 @@ class Client:
             if resident:
                 stock = {crate: roll for crate, roll in rolls.items()
                          if native_crate_outcome.supported(crate, area, resident=True)
-                         or (native_loot.resident_vehicle(crate, area) and isinstance(roll, dict)
-                             and (roll.get("map"), roll.get("crate"), roll.get("opener")) == (area, crate, "host")
-                             and native_loot.valid_lid_angle(native_loot.random_lid(crate), roll.get("lid_roll")))}
+                         and (not native_loot.resident_vehicle(crate, area)
+                              or isinstance(roll, dict) and (roll.get("map"), roll.get("crate")) == (area, crate)
+                              and native_loot.valid_lid_angle(native_loot.random_lid(crate), roll.get("lid_roll")))}
                 drops = gameplay.get(native_guest_drop_record.STATE, {})
                 take = getattr(self.transport, "take_drop_poses", None)
                 if isinstance(drops, dict) and take is not None:

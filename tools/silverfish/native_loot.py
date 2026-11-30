@@ -1207,7 +1207,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     if resident or resident_open:
         from .native_crate_outcome import supported
 
-        if not supported(crate, area, resident=True) and not resident_vehicle(crate, area):
+        if not supported(crate, area, resident=True):
             raise party.RuleError("native_loot_scope_unavailable")
     if pried and (action != "open" or (character != "host" and tool_receipt is None) or fixture_nonempty or not lockable_container(crate, area)):
         raise party.RuleError("native_loot_pry_receipt_unavailable")

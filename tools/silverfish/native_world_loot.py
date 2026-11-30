@@ -189,6 +189,7 @@ class ResidentCrateProjection:
         self.scope = scope
         self.cursor = ""
         self.projected = set()
+        self.vehicle_rolls = {}
         self.retry = {}
 
     async def sync(self, bridge, game, rolls, scope):
@@ -202,6 +203,16 @@ class ResidentCrateProjection:
         def needs_projection(crate):
             if native_loot.runtime_crate(crate):
                 return states.get(crate, {}).get("state") == "ready"
+            if native_loot.resident_vehicle(crate, area):
+                roll = rolls[crate]
+                generation = roll.get("id"), roll.get("lid_roll")
+                if not isinstance(generation[0], str) or not party.REQUEST_ID.fullmatch(generation[0]):
+                    return False
+                if self.vehicle_rolls.get(crate) == generation:
+                    return False
+                if crate in self.retry and self.retry[crate][2] != generation:
+                    del self.retry[crate]
+                return now >= self.retry.get(crate, (0.,))[0]
             # The ordinary native status enumerates runtime markers. A placed
             # crate has no marker, so qualify its exact actor in the command.
             return (crate in native_loot.CRATES and "|" not in crate and crate not in self.projected
@@ -227,7 +238,8 @@ class ResidentCrateProjection:
                 raise
             if crate in native_loot.CRATES:
                 delay = min(self.retry.get(crate, (0., .125))[1] * 2, 16.)
-                self.retry[crate] = time.monotonic() + delay, delay
+                generation = (rolls[crate].get("id"), angle) if lid else None
+                self.retry[crate] = time.monotonic() + delay, delay, generation
             self.cursor = crate
             return game
         if (reply.get("state"), reply.get("map"), reply.get("pawns", {}).get("local", {}).get("name")) != (
@@ -237,7 +249,10 @@ class ResidentCrateProjection:
         if lid and reply.get(native_loot.VEHICLE_LOCKS, {}).get(crate) is not False:
             raise RuntimeError("The stock trunk lock did not match its exhausted projection")
         if crate in native_loot.CRATES:
-            self.projected.add(crate)
+            if lid:
+                self.vehicle_rolls[crate] = rolls[crate].get("id"), angle
+            else:
+                self.projected.add(crate)
             self.retry.pop(crate, None)
         self.cursor = crate
         return reply

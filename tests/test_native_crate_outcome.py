@@ -74,6 +74,37 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         f"{runtime_crate(3)}|{OBSERVATORY}.Observitory_P:PersistentLevel"):
             self.assertFalse(transfer.supported(invalid, OBSERVATORY, resident=True), invalid)
 
+    async def test_resident_trunk_reports_preserve_the_first_exact_lid_and_escrow(self):
+        crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
+                  and name.endswith(":PersistentLevel.StaticMeshActor_1937"))
+        self.host.last_game["map"] = CROSSROADS
+        item = {**self.item, "actor": f"Item_Bandage_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Item_Bandage_C_11"}
+        outcome = {**self.outcome, "items": [item], "trait_calls": 1, "lid_roll": 87.125}
+        operation = "a" * 32
+        body = transfer.report_body(self.epoch, crate, outcome)
+
+        async def adopt(action, pawn, target, slot, character, lid, *rows, **options):
+            self.assertEqual((action, pawn, target, character, lid), (
+                transfer.ADOPT, "guest pawn", crate, "guest", "lid=87.125000"))
+            self.assertEqual(rows, (item["guid"], item["class_path"], "(Ammo=1)"))
+            return {"map": CROSSROADS, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = adopt
+        first = await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(first["native_loot_roll"]["lid_roll"], outcome["lid_roll"])
+        self.assertEqual(first["native_loot_roll"]["items"], [item])
+        self.assertTrue(self.host.party[native_loot.STATE_KEY][crate]["escrow"]["pending"])
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True), first)
+        contender = transfer.report_body(self.epoch, crate, {**outcome, "lid_roll": 89.0})
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", contender, "b" * 32, resident=True), first)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await transfer.accept(self.host, self.bridge, "guest", contender, operation, resident=True)
+        for invalid in (None, 91.01, True, "87.125"):
+            with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+                transfer.decode_report(transfer.report_body(self.epoch, crate, {**outcome, "lid_roll": invalid}),
+                                       CROSSROADS, resident=True)
+        self.bridge.command.assert_awaited_once()
+
     async def test_first_report_wins_and_a_retry_does_not_import_twice(self):
         operation = "a" * 32
         body = transfer.report_body(self.epoch, self.crate, self.outcome)
@@ -248,11 +279,11 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
                                                 timeout=1, update_status=False, skip_if_busy=True)
 
-    async def test_resident_vehicle_projects_only_the_host_lid_and_open_lock(self):
+    async def test_resident_vehicle_projects_the_confirmed_lid_and_open_lock(self):
         crate = next(name for name, area in native_loot.CRATES.items()
                      if area == CROSSROADS and name.startswith("Loot_Car_02_BP_C "))
-        # The host-only authoritative route does not turn guest reports into supported trunk rolls.
-        self.assertFalse(transfer.supported(crate, CROSSROADS, resident=True))
+        self.assertTrue(transfer.supported(crate, CROSSROADS, resident=True))
+        self.assertFalse(transfer.supported(crate, CROSSROADS))
         game = {"state": "connected", "map": CROSSROADS, "pawns": {"local": {"name": "guest pawn"}}}
         frame = {**game, "native_loot_crates": {crate: {"state": "exhausted", "map": CROSSROADS,
                                                      "crate": crate, "lid_roll": 89.0}}}
@@ -260,7 +291,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
             frame, {**frame, native_loot.VEHICLE_LOCKS: {crate: False}},
         ]))
         projection = native_world_loot.ResidentCrateProjection()
-        roll = {"map": CROSSROADS, "crate": crate}
+        roll = {"map": CROSSROADS, "crate": crate, "id": "a" * 32}
         for invalid in (None, 93.0):
             self.assertIs(await projection.sync(bridge, game, {crate: dict(roll, lid_roll=invalid)}, "scope"), game)
         bridge.command.assert_not_awaited()
@@ -272,6 +303,26 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_count, 2)
         bridge.command.assert_awaited_with("native-resident-crate-project", CROSSROADS, "scope", crate, "89.0",
                                           timeout=1, update_status=False, skip_if_busy=True)
+
+    async def test_contested_stock_trunk_replaces_the_earlier_provisional_lid(self):
+        crate = next(name for name, area in native_loot.CRATES.items()
+                     if area == CROSSROADS and name.startswith("Loot_Car_02_BP_C "))
+        game = {"state": "connected", "map": CROSSROADS, "pawns": {"local": {"name": "guest pawn"}}}
+        projection = native_world_loot.ResidentCrateProjection()
+
+        async def command(_action, area, _scope, target, angle, **_options):
+            return {**game, native_loot.VEHICLE_LOCKS: {target: False},
+                    "native_loot_crates": {target: {"map": area, "crate": target, "state": "exhausted",
+                                                    "lid_roll": float(angle)}}}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        stock = {"map": CROSSROADS, "crate": crate, "items": []}
+        local = {crate: {**stock, "id": "a" * 32, "opener": "guest", "lid_roll": 86.0}}
+        winner = {crate: {**stock, "id": "b" * 32, "opener": "friend", "lid_roll": 89.0}}
+        await projection.sync(bridge, game, local, "scope")
+        await projection.sync(bridge, game, winner, "scope")
+        self.assertIs(await projection.sync(bridge, game, winner, "scope"), game)
+        self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], ["86.0", "89.0"])
 
     async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
         session, character = "d" * 32, uuid.UUID(int=1)

@@ -60,6 +60,7 @@ namespace silverfish::shared_loot
     static std::string resident_container_name(RC::Unreal::UObject*, const authored_loot::Profile&);
     static RC::Unreal::UObject* find_runtime_container(RC::Unreal::UWorld*, std::string_view);
     static const authored_loot::Profile* resident_runtime_profile(RC::Unreal::UObject*);
+    namespace { bool authored_resident_vehicle(const authored_loot::Profile&); }
     static RC::Unreal::UWorld* stock_prop_container_world(RC::Unreal::UObject* spawner,
         RC::Unreal::FFrame& graph);
 }
@@ -521,7 +522,8 @@ namespace
         // An authored replica can run the ordinary stock roll on its own seat.
         // Replicated actors and authored external triggers retain the host route.
         if (guest && ((context.profile->stock_class->pry_entry &&
-                        (!resident || !read_bool(context.crate, STR("Locked"), false))) ||
+                        (!resident || (!authored_resident_vehicle(*context.profile) &&
+                            !read_bool(context.crate, STR("Locked"), false)))) ||
             silverfish::electronic_locker::is_electronic(*context.profile)))
             return "stock_guest_crate_requires_host";
         auto* value = field<Unreal::FIntProperty>(context.crate, STR("SpawnedValue"));
@@ -1955,6 +1957,32 @@ namespace silverfish::shared_loot
         };
         HostVehicleLid host_vehicle_lid;
 
+        struct GuestVehicleMotion
+        {
+            Unreal::FWeakObjectPtr actor;
+            Clock::time_point started{};
+            std::optional<double> target;
+        };
+        std::array<GuestVehicleMotion, 8> guest_vehicle_motions;
+
+        void remember_guest_vehicle_motion(Unreal::UObject* actor, std::optional<double> target)
+        {
+            const auto slot = std::ranges::min_element(guest_vehicle_motions, {}, &GuestVehicleMotion::started);
+            *slot = {actor, Clock::now(), target};
+        }
+
+        bool guest_vehicle_moving(Unreal::UObject* actor)
+        {
+            const auto active = std::ranges::find(guest_vehicle_motions, actor,
+                [](const auto& row) { return row.actor.Get(); });
+            if (active == guest_vehicle_motions.end()) return false;
+            const auto elapsed = Clock::now() - active->started;
+            if (!active->target) return elapsed < std::chrono::milliseconds{450};
+            const auto position = vehicle_lid_rotation(vehicle_lid(actor));
+            return elapsed < std::chrono::seconds{2} &&
+                (!position || std::abs(position->GetRoll() - *active->target) >= .01);
+        }
+
         struct VehicleLidTarget;
         thread_local VehicleLidTarget* active_vehicle_lid{};
         struct VehicleLidTarget
@@ -1988,13 +2016,13 @@ namespace silverfish::shared_loot
         }
 
         const authored_loot::Profile* resident_crate_at_box(Unreal::UWorld* world, Unreal::UObject* box,
-            bool known_only = false, bool host = false)
+            bool known_only = false, bool include_vehicle = false)
         {
             if (!live(box)) return nullptr;
             auto* actor = box->GetOuterPrivate();
-            const auto* profile = resident_crate_profile(actor, world, known_only, host);
+            const auto* profile = resident_crate_profile(actor, world, known_only, include_vehicle);
             if (!profile || object_field(actor, STR("Box")) != box ||
-                (profile->stock_class->pry_entry && !(host && authored_resident_vehicle(*profile)) &&
+                (profile->stock_class->pry_entry && !(include_vehicle && authored_resident_vehicle(*profile)) &&
                     !read_bool(actor, STR("Locked"), false))) return nullptr;
             return profile;
         }
@@ -2012,12 +2040,26 @@ namespace silverfish::shared_loot
         return profile ? resident_container_name(box->GetOuterPrivate(), *profile) : std::string{};
     }
 
-    std::size_t resident_crate_capacity(Unreal::UWorld* world, Unreal::UObject* crate)
+    std::size_t resident_crate_capacity(Unreal::UWorld* world, Unreal::UObject* crate, std::optional<double> vehicle_roll)
     {
         if (!Unreal::IsInGameThreadRaw() || !world) return 0;
-        const auto* profile = resident_crate_profile(crate, world);
-        if (!profile || !crate_on_seat(crate, world, false, profile) || !check_crate_settings(crate, profile)) return 0;
+        const auto* profile = resident_crate_profile(crate, world, false, vehicle_roll.has_value());
+        if (!profile || !crate_on_seat(crate, world, false, profile) ||
+            (vehicle_roll && !vehicle_roll_valid(*profile, *vehicle_roll)) || !check_crate_settings(crate, profile))
+            return 0;
         return profile->stock_class->slots;
+    }
+
+    std::optional<double> settled_resident_guest_vehicle_lid(Unreal::UWorld* world, Unreal::UObject* actor)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !actor || guest_vehicle_moving(actor)) return {};
+        const auto* profile = resident_crate_profile(actor, world, true, true);
+        if (!profile || !authored_resident_vehicle(*profile) || !crate_on_seat(actor, world, true, profile) ||
+            !read_bool(actor, STR("Looted"), true) || !read_bool(actor, STR("Locked"), false)) return {};
+        const auto rotation = vehicle_lid_rotation(vehicle_lid(actor));
+        if (!rotation || !vehicle_roll_valid(*profile, rotation->GetRoll()) ||
+            std::abs(rotation->GetPitch()) >= .05 || std::abs(rotation->GetYaw()) >= .05) return {};
+        return rotation->GetRoll();
     }
 
     Unreal::UObject* find_resident_crate(Unreal::UWorld* world, std::string_view name, bool include_vehicle)
@@ -2104,7 +2146,7 @@ namespace silverfish::shared_loot
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
             opening || !world || !live(press.component) || !live(press.pawn)) return {};
         auto* actor = press.component->GetOuterPrivate();
-        const auto* profile = resident_crate_at_box(world, press.component, false, !guest);
+        const auto* profile = resident_crate_at_box(world, press.component, false, true);
         if (!profile) return {};
         const auto current = native_interaction_input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
@@ -2112,6 +2154,7 @@ namespace silverfish::shared_loot
         if constexpr (!guest)
             if (!current->host_crate || !current->host_crate_published) return {};
         ResidentRoll report{actor, resident_container_name(actor, *profile)};
+        report.vehicle = authored_resident_vehicle(*profile);
         const auto trait_started = phases ? timing_us() : 0;
         if (phases)
         {
@@ -2129,10 +2172,9 @@ namespace silverfish::shared_loot
         const bool vehicle_pry = !guest && current->host_vehicle_pry && authored_resident_vehicle(*profile);
         const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile, phases};
         std::optional<VehicleLidTarget> target;
-        if constexpr (!guest)
-            if (authored_resident_vehicle(*profile))
-                if (auto* component = vehicle_lid(actor); component && native_stock_door::observe_component_motion())
-                    target.emplace(actor, component);
+        if (report.vehicle)
+            if (auto* component = vehicle_lid(actor); component && native_stock_door::observe_component_motion())
+                target.emplace(actor, component);
         const auto result = run_open<guest>(nullptr,
             {address(actor), address(press.pawn), address(press.component), address(save), address(save)},
             report.trait != "none", static_cast<std::int64_t>(press.sequence), false, vehicle_pry, 0, &resident);
@@ -2142,13 +2184,13 @@ namespace silverfish::shared_loot
         report.invoked = result.invoked;
         report.looted = result.looted;
         if (!result.ok) report.error = result.detail;
-        if constexpr (!guest)
-            if (result.ok && authored_resident_vehicle(*profile))
-            {
-                if (target) report.lid_roll = target->roll;
-                if (!report.lid_roll)
-                    host_vehicle_lid = {world, actor, report.name, Clock::now() + std::chrono::seconds{6}};
-            }
+        if (result.ok && report.vehicle)
+        {
+            if (target) report.lid_roll = target->roll;
+            if constexpr (guest) remember_guest_vehicle_motion(actor, report.lid_roll);
+            else if (!report.lid_roll)
+                host_vehicle_lid = {world, actor, report.name, Clock::now() + std::chrono::seconds{6}};
+        }
         return report;
     }
 
@@ -2319,17 +2361,13 @@ namespace silverfish::shared_loot
         return {};
     }
 
-    std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn)
-    {
-        return exhaust_resident_crate(world, actor, pawn, false);
-    }
-
-    static bool project_vehicle_lid(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn, double roll)
+    static bool project_vehicle_lid(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn,
+        double roll, bool guest)
     {
         auto* save = object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref"));
         const auto* profile = resident_crate_profile(actor, world, true, true);
-        if (!profile || !vehicle_roll_valid(*profile, roll) || !crate_on_seat(actor, world, true, profile) ||
-            !native_interaction_input::is_resident_pawn(pawn, false) || !live(save) ||
+        if (!profile || !vehicle_roll_valid(*profile, roll) || !crate_on_seat(actor, world, guest, profile) ||
+            !(guest ? native_interaction_input::is_resident_pawn(pawn, false) : authority(pawn, world)) || !live(save) ||
             object_field(pawn, STR("Save")) != save || !check_crate_settings(actor, profile)) return false;
 
         auto* lid = vehicle_lid(actor);
@@ -2357,6 +2395,7 @@ namespace silverfish::shared_loot
             !rotate.set_bool(STR("bTeleport"), 0x118, false)) return false;
         if (!locked->GetPropertyValueInContainer(actor) && looted->GetPropertyValueInContainer(actor) &&
             (!box_live || !query_collision_enabled(box)) && matches(vehicle_lid_rotation(lid))) return true;
+        if (guest && guest_vehicle_moving(actor)) return false;
 
         const Unreal::FWeakObjectPtr retained{actor}, retained_lid{lid}, retained_box{box};
         hit->InitializeValue_InContainer(rotate.data.data());
@@ -2376,11 +2415,34 @@ namespace silverfish::shared_loot
         return read_bool(actor, STR("Looted"), true) && read_bool(actor, STR("Locked"), false);
     }
 
+    std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn,
+        std::optional<double> vehicle_roll)
+    {
+        if (!vehicle_roll) return exhaust_resident_crate(world, actor, pawn, false);
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* stock = object_field(instance, STR("SaveSlot_Ref"));
+        auto* respawn = find<Unreal::UFunction>(
+            STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:Resolve_Respawn"));
+        auto* value = field<Unreal::FIntProperty>(actor, STR("SpawnedValue"));
+        if (!respawn || respawn->GetNumParms() || respawn->GetParmsSize() || respawn->GetReturnProperty() ||
+            !value || value->GetPropertyValueInContainer(actor) != 0 ||
+            !read_bool(actor, STR("Looted"), false) || object_field(actor, STR("As Game Instance FP")) != instance)
+            return "native_loot_outcome_vehicle_unavailable";
+        const Unreal::FWeakObjectPtr held_actor{actor}, held_stock{stock};
+        if (!project_vehicle_lid(world, actor, pawn, *vehicle_roll, false))
+            return "mutation_unverified_native_loot_outcome_vehicle";
+        actor->ProcessEvent(respawn, nullptr);
+        if (held_actor.Get() != actor || held_stock.Get() != stock ||
+            object_field(instance, STR("SaveSlot_Ref")) != stock || !read_bool(actor, STR("Looted"), true))
+            return "mutation_unverified_native_loot_outcome_respawn";
+        return {};
+    }
+
     bool project_resident_crate(Unreal::UWorld* world, Unreal::UObject* pawn, std::string_view name,
         std::optional<double> vehicle_roll)
     {
         auto* crate = find_resident_crate(world, name, vehicle_roll.has_value());
-        return crate && (vehicle_roll ? project_vehicle_lid(world, crate, pawn, *vehicle_roll) :
+        return crate && (vehicle_roll ? project_vehicle_lid(world, crate, pawn, *vehicle_roll, true) :
             exhaust_resident_crate(world, crate, pawn, true).empty());
     }
 
