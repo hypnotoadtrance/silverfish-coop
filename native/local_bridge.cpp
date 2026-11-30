@@ -5432,6 +5432,7 @@ namespace
         if (error.empty()) error = loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
         if (error.empty()) resident_escrows.back().adopted = true;
         else if (save::reference_detached_guest_save(instance, prepared.save, false)) resident_escrows.pop_back();
+        else if (vehicle) return "mutation_unverified_native_loot_outcome_escrow_release";
         return error;
     }
 

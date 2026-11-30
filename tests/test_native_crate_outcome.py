@@ -123,6 +123,35 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
             await transfer.accept(self.host, self.bridge, "guest", contender, operation)
         self.bridge.command.assert_awaited_once()
 
+    async def test_trunk_refusal_only_blocks_checkpoints_after_unverified_mutation(self):
+        crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
+                  and name.endswith(":PersistentLevel.StaticMeshActor_1937"))
+        self.host.last_game["map"] = CROSSROADS
+        body = transfer.report_body(self.epoch, crate, {
+            **self.outcome, "items": [], "typed": [], "trait_calls": 1, "lid_roll": 87.125,
+        })
+        for message, unsafe in (
+            ("native_loot_outcome_vehicle_projection_unavailable", False),
+            ("mutation_unverified_native_loot_outcome_vehicle", True),
+            ("mutation_unverified_native_loot_outcome_respawn", True),
+            ("mutation_unverified_native_loot_outcome_escrow_release", True),
+        ):
+            with self.subTest(message=message):
+                self.host.native_checkpoint_unsafe = False
+
+                def reject(action, pawn, target, slot, *args, **options):
+                    request = ("1", action, pawn, target, slot, *args)
+                    reply = (transfer.REPLY, "1", "1", "hosting", CROSSROADS, target, slot, "error", message)
+                    return runtime._parse_crate_outcome("\t".join(reply) + "\n", request)
+
+                self.bridge.command = AsyncMock(side_effect=reject)
+                with self.assertRaisesRegex(party.RuleError, message):
+                    await transfer.accept(self.host, self.bridge, "guest", body, "a" * 32, resident=True)
+                self.assertIs(self.host.native_checkpoint_unsafe, unsafe)
+                self.assertNotIn(crate, self.host.party.get(native_loot.STATE_KEY, {}))
+                self.assertNotIn("guest", self.host.party["receipts"])
+                self.bridge.command.assert_awaited_once()
+
     async def test_wrong_visit_and_ambiguous_items_do_not_touch_the_host_crate(self):
         body = transfer.report_body("f" * 32, self.crate, self.outcome)
         with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):

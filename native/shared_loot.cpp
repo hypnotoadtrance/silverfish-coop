@@ -2363,14 +2363,17 @@ namespace silverfish::shared_loot
         return {};
     }
 
-    static bool project_vehicle_lid(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn,
+    enum class VehicleProjection { refused, unverified, applied };
+
+    static VehicleProjection project_vehicle_lid(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn,
         double roll, bool guest)
     {
         auto* save = object_field(object_field(world, STR("OwningGameInstance")), STR("SaveSlot_Ref"));
         const auto* profile = resident_crate_profile(actor, world, true, true);
         if (!profile || !vehicle_roll_valid(*profile, roll) || !crate_on_seat(actor, world, guest, profile) ||
             !(guest ? native_interaction_input::is_resident_pawn(pawn, false) : authority(pawn, world)) || !live(save) ||
-            object_field(pawn, STR("Save")) != save || !check_crate_settings(actor, profile)) return false;
+            object_field(pawn, STR("Save")) != save || !check_crate_settings(actor, profile))
+            return VehicleProjection::refused;
 
         auto* lid = vehicle_lid(actor);
         auto* locked = field<Unreal::FBoolProperty>(actor, STR("Locked"));
@@ -2394,27 +2397,31 @@ namespace silverfish::shared_loot
             (!box_live && !looted->GetPropertyValueInContainer(actor)) || (box_live && !mode) ||
             !rotate.structure(STR("NewRotation"), 0, sizeof(desired), STR("/Script/CoreUObject.Rotator")) ||
             !hit || !hit->HasAnyPropertyFlags(Unreal::CPF_OutParm) || !rotate.set_bool(STR("bSweep"), 0x18, false) ||
-            !rotate.set_bool(STR("bTeleport"), 0x118, false)) return false;
+            !rotate.set_bool(STR("bTeleport"), 0x118, false)) return VehicleProjection::refused;
         if (!locked->GetPropertyValueInContainer(actor) && looted->GetPropertyValueInContainer(actor) &&
-            (!box_live || !query_collision_enabled(box)) && matches(vehicle_lid_rotation(lid))) return true;
-        if (guest && guest_vehicle_moving(actor)) return false;
+            (!box_live || !query_collision_enabled(box)) && matches(vehicle_lid_rotation(lid)))
+            return VehicleProjection::applied;
+        if (guest && guest_vehicle_moving(actor)) return VehicleProjection::refused;
 
         const Unreal::FWeakObjectPtr retained{actor}, retained_lid{lid}, retained_box{box};
         hit->InitializeValue_InContainer(rotate.data.data());
         rotate.copy_at(0, desired);
         rotate.invoke(lid);
         hit->DestroyValue_InContainer(rotate.data.data());
-        if (retained.Get() != actor || retained_lid.Get() != lid || !matches(vehicle_lid_rotation(lid))) return false;
+        if (retained.Get() != actor || retained_lid.Get() != lid || !matches(vehicle_lid_rotation(lid)))
+            return VehicleProjection::unverified;
         if (box_live)
         {
-            if (retained_box.Get() != box) return false;
+            if (retained_box.Get() != box) return VehicleProjection::unverified;
             mode->SetPropertyValueInContainer(disable.data.data(), 0);
             disable.invoke(box);
-            if (retained.Get() != actor || retained_box.Get() != box || query_collision_enabled(box)) return false;
+            if (retained.Get() != actor || retained_box.Get() != box || query_collision_enabled(box))
+                return VehicleProjection::unverified;
         }
         locked->SetPropertyValueInContainer(actor, false);
         looted->SetPropertyValueInContainer(actor, true);
-        return read_bool(actor, STR("Looted"), true) && read_bool(actor, STR("Locked"), false);
+        return read_bool(actor, STR("Looted"), true) && read_bool(actor, STR("Locked"), false)
+            ? VehicleProjection::applied : VehicleProjection::unverified;
     }
 
     std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn,
@@ -2431,7 +2438,9 @@ namespace silverfish::shared_loot
             !read_bool(actor, STR("Looted"), false) || object_field(actor, STR("As Game Instance FP")) != instance)
             return "native_loot_outcome_vehicle_unavailable";
         const Unreal::FWeakObjectPtr held_actor{actor}, held_stock{stock};
-        if (!project_vehicle_lid(world, actor, pawn, *vehicle_roll, false))
+        const auto projected = project_vehicle_lid(world, actor, pawn, *vehicle_roll, false);
+        if (projected == VehicleProjection::refused) return "native_loot_outcome_vehicle_projection_unavailable";
+        if (projected == VehicleProjection::unverified)
             return "mutation_unverified_native_loot_outcome_vehicle";
         actor->ProcessEvent(respawn, nullptr);
         if (held_actor.Get() != actor || held_stock.Get() != stock ||
@@ -2444,7 +2453,7 @@ namespace silverfish::shared_loot
         std::optional<double> vehicle_roll)
     {
         auto* crate = find_resident_crate(world, name, vehicle_roll.has_value());
-        return crate && (vehicle_roll ? project_vehicle_lid(world, crate, pawn, *vehicle_roll, true) :
+        return crate && (vehicle_roll ? project_vehicle_lid(world, crate, pawn, *vehicle_roll, true) == VehicleProjection::applied :
             exhaust_resident_crate(world, crate, pawn, true).empty());
     }
 
