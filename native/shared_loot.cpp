@@ -223,6 +223,98 @@ namespace
         bool red_lockbox_empty{};
     };
 
+    std::optional<int> crate_replenish_mode(Unreal::UObject* crate)
+    {
+        auto* mode = field<Unreal::FByteProperty>(crate, STR("Replenish_Mode"));
+        auto* type = find<Unreal::UEnum>(replenish_enum);
+        if (!mode || !type || mode->GetEnum().Get() != type) return {};
+        return mode->GetPropertyValueInContainer(crate);
+    }
+
+    struct TemporaryActivations
+    {
+        Unreal::FArrayProperty* array{};
+        Unreal::FStrProperty* item{};
+        static constexpr int max_count = 8192;
+
+        explicit TemporaryActivations(Unreal::UObject* save)
+            : array(field<Unreal::FArrayProperty>(save, STR("TempActivations"))),
+              item(array ? Unreal::CastField<Unreal::FStrProperty>(array->GetInner()) : nullptr) {}
+
+        explicit operator bool() const
+        {
+            return item && item->GetArrayDim() == 1 && item->GetSize() == sizeof(Unreal::FString);
+        }
+
+        Unreal::FScriptArrayHelper rows(Unreal::UObject* save) const
+        {
+            return {array, array->ContainerPtrToValuePtr<void>(save)};
+        }
+
+        int find(Unreal::FScriptArrayHelper& rows, std::wstring_view key, int start = 0) const
+        {
+            for (int index = start; index < rows.Num(); ++index)
+            {
+                const auto& value = item->GetPropertyValue(rows.GetRawPtr(index));
+                if (value.Len() == static_cast<int>(key.size()) && key == *value) return index;
+            }
+            return -1;
+        }
+    };
+
+    struct GuestCrateActivation
+    {
+        const Context& context;
+        Unreal::FWeakObjectPtr crate, world, instance, save, pawn;
+        TemporaryActivations activations;
+        std::wstring key;
+
+        explicit GuestCrateActivation(const Context& open)
+            : context(open), crate(open.crate), world(open.world), instance(open.instance),
+              save(open.stock), pawn(open.pawn), activations(open.stock) {}
+
+        bool current() const
+        {
+            return crate.Get() == context.crate && world.Get() == context.world && instance.Get() == context.instance &&
+                save.Get() == context.stock && pawn.Get() == context.pawn && context.save == context.stock &&
+                static_cast<Unreal::AActor*>(context.crate)->GetWorld() == context.world &&
+                static_cast<Unreal::AActor*>(context.pawn)->GetWorld() == context.world &&
+                object_field(context.world, STR("OwningGameInstance")) == context.instance &&
+                object_field(context.crate, STR("As Game Instance FP")) == context.instance &&
+                object_field(context.instance, STR("SaveSlot_Ref")) == context.stock &&
+                object_field(context.pawn, STR("Save")) == context.stock;
+        }
+
+        std::string_view capture()
+        {
+            if (!activations || activations.item->GetOffset_Internal() != 0 || !current())
+                return "stock_guest_crate_activation_scope_unavailable";
+            const auto id = silverfish::native_authored_pickup::pickup_flag(context.crate, context.world);
+            if (id.empty() || !current()) return "stock_guest_crate_activation_scope_unavailable";
+            key = RC::to_wstring(id);
+            auto rows = activations.rows(context.stock);
+            if (rows.Num() < 0 || rows.Num() >= TemporaryActivations::max_count)
+                return "stock_guest_crate_activation_scope_unavailable";
+            if (activations.find(rows, key) >= 0) return "stock_guest_crate_activation_already_present";
+            return {};
+        }
+
+        bool remove_stock_write() const
+        {
+            if (!current()) return false;
+            const TemporaryActivations observed{context.stock};
+            if (!observed || observed.array != activations.array || observed.item != activations.item) return false;
+            auto rows = observed.rows(context.stock);
+            const auto count = rows.Num();
+            if (count < 0 || count > TemporaryActivations::max_count) return false;
+            const auto index = observed.find(rows, key);
+            if (index < 0) return true;
+            if (observed.find(rows, key, index + 1) >= 0) return false;
+            rows.RemoveValues(index, 1);
+            return rows.Num() == count - 1;
+        }
+    };
+
     bool qualified_connection(const Context& context, Unreal::UObject* driver, Unreal::UClass* controller_type)
     {
         auto* players = field<Unreal::FArrayProperty>(context.instance, STR("LocalPlayers"));
@@ -1346,6 +1438,19 @@ namespace
             if (const auto failure = fixture.bind(context, schema); !failure.empty())
                 return open_receipt(false, failure);
         }
+        std::optional<GuestCrateActivation> guest_activation;
+        if constexpr (guest)
+        {
+            auto* crate_actor = static_cast<Unreal::AActor*>(context.crate);
+            if (resident && !context.profile->runtime_id && context.crate->HasAnyFlags(Unreal::RF_WasLoaded) &&
+                crate_actor->GetLevel() == object_field(context.world, STR("PersistentLevel")) &&
+                crate_replenish_mode(context.crate) == 1)
+            {
+                guest_activation.emplace(context);
+                if (const auto failure = guest_activation->capture(); !failure.empty())
+                    return open_receipt(false, failure);
+            }
+        }
         if (resident && !silverfish::native_interaction_input::consume_resident_interaction(guest_press))
             return open_receipt(false, "stock_guest_crate_input_unavailable");
         if (!resident && guest_press && !silverfish::native_loot_crate_input::consume_guest_open(
@@ -1381,6 +1486,11 @@ namespace
             timing->stock_returned = timing_us();
             if (phases) phases->stock_us = timing->stock_returned - timing->stock_started;
         }
+        // The stock call marks the local SaveSlot. The host adopts the roll and
+        // owns that key across visits, while the current guest actor stays looted.
+        if constexpr (guest)
+            if (guest_activation && !guest_activation->remove_stock_write())
+                scope.problem = "stock_guest_crate_activation_cleanup_unverified";
 
         const bool looted = crate_on_seat(context.crate, context.world, guest, context.profile) &&
             read_bool(context.crate, STR("Looted"), true);
@@ -1879,38 +1989,26 @@ namespace silverfish::shared_loot
             !authority(crate, world) || !crate->HasAnyFlags(Unreal::RF_WasLoaded) ||
             crate->GetLevel() != object_field(world, STR("PersistentLevel")) ||
             object_field(crate, STR("As Game Instance FP")) != instance) return Result::unavailable;
-        auto* mode = field<Unreal::FByteProperty>(crate, STR("Replenish_Mode"));
-        auto* type = find<Unreal::UEnum>(replenish_enum);
+        const auto mode = crate_replenish_mode(crate);
         auto* looted = field<Unreal::FBoolProperty>(crate, STR("Looted"));
         const auto enabled = replenish_enabled(save);
-        if (!mode || !type || mode->GetEnum().Get() != type || !looted || !enabled) return Result::unavailable;
-        const auto setting = mode->GetPropertyValueInContainer(crate);
-        if (setting > 2) return Result::unavailable;
-        if (setting != 1 || !*enabled || looted->GetPropertyValueInContainer(crate)) return Result::retained;
+        if (!mode || *mode > 2 || !looted || !enabled) return Result::unavailable;
+        if (*mode != 1 || !*enabled || looted->GetPropertyValueInContainer(crate)) return Result::retained;
         auto* value = field<Unreal::FIntProperty>(crate, STR("SpawnedValue"));
         auto* box = object_field(crate, STR("Box"));
         if (!value || value->GetPropertyValueInContainer(crate) != 0 || !live(box) ||
             box->GetOuterPrivate() != crate || box->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.BoxComponent")) ||
             !query_collision_enabled(box)) return Result::unavailable;
-        auto* activations = field<Unreal::FArrayProperty>(save, STR("TempActivations"));
-        auto* activation = activations ? Unreal::CastField<Unreal::FStrProperty>(activations->GetInner()) : nullptr;
-        if (!activation || activation->GetArrayDim() != 1 || activation->GetSize() != sizeof(Unreal::FString))
-            return Result::unavailable;
+        const TemporaryActivations activations{save};
+        if (!activations) return Result::unavailable;
         const Unreal::FWeakObjectPtr crate_ref{crate}, world_ref{world}, instance_ref{instance}, save_ref{save};
         const auto id = native_authored_pickup::pickup_flag(crate, world);
         if (id.empty() || crate_ref.Get() != crate || world_ref.Get() != world || instance_ref.Get() != instance ||
             save_ref.Get() != save || crate->GetWorld() != world || object_field(instance, STR("SaveSlot_Ref")) != save)
             return Result::unavailable;
-        const auto key = RC::to_wstring(id);
-        Unreal::FScriptArrayHelper rows(activations, activations->ContainerPtrToValuePtr<void>(save));
-        const auto count = rows.Num();
-        if (count < 0 || count > 8192) return Result::unavailable;
-        for (int index = 0; index < count; ++index)
-        {
-            const auto& value = activation->GetPropertyValue(rows.GetRawPtr(index));
-            if (value.Len() == static_cast<int>(key.size()) && key == *value) return Result::retained;
-        }
-        return Result::replenished;
+        auto rows = activations.rows(save);
+        if (rows.Num() < 0 || rows.Num() > TemporaryActivations::max_count) return Result::unavailable;
+        return activations.find(rows, RC::to_wstring(id)) < 0 ? Result::replenished : Result::retained;
     }
 
     template <bool guest>
