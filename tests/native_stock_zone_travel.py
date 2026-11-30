@@ -2916,10 +2916,22 @@ def stock_prop_enrolled_and_free(pose, *, host):
             and math.hypot(*pose["velocity"]) < 12)
 
 
+def stock_prop_rotation_quaternion(rotation):
+    # Match the pinned UE FRotator::Quaternion ordering and signs.
+    pitch, yaw, roll = (math.radians(math.remainder(axis, 360)) / 2 for axis in rotation)
+    cp, cy, cr = math.cos(pitch), math.cos(yaw), math.cos(roll)
+    sp, sy, sr = math.sin(pitch), math.sin(yaw), math.sin(roll)
+    return (cr * sp * sy - sr * cp * cy, cr * sp * cy - sr * cp * sy,
+            cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)
+
+
 def stock_prop_pose_matches(pose, other, *, distance=30, angle=15):
-    return (math.dist(pose["location"], other["location"]) <= distance
-            and all(abs(math.remainder(left - right, 360)) <= angle
-                    for left, right in zip(pose["rotation"], other["rotation"], strict=True)))
+    if math.dist(pose["location"], other["location"]) > distance:
+        return False
+    left = stock_prop_rotation_quaternion(pose["rotation"])
+    right = stock_prop_rotation_quaternion(other["rotation"])
+    # The absolute dot product gives the cosine of half the shortest rotation angle.
+    return abs(sum(a * b for a, b in zip(left, right, strict=True))) >= math.cos(math.radians(angle) / 2)
 
 
 async def settled_stock_host_prop(fixture, *, host, label, accepts=lambda pose: True,
