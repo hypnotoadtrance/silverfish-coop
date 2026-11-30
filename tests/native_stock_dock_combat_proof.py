@@ -89,13 +89,25 @@ async def wait_worker(fixture, check, description, *, timeout=8):
         raise AssertionError(f"No {description}. Last Dock worker readback was {last!r}") from error
 
 
-async def record_stock_ragdoll(shared, side, identity, fixture):
-    def ragdolled(row):
-        # PhysicsOnly and QueryAndPhysics both permit the stock body to simulate.
-        return not row["alive"] and row["mesh_simulating"] is True and row["mesh_collision"] in (2, 3)
+def stock_ragdoll_marker(row):
+    marker = row.get("corpse")
+    # PhysicsOnly and QueryAndPhysics both permit the stock body to simulate.
+    if (row.get("actor") == WORKER and row.get("alive") is False and type(marker) is int and marker > 0
+            and row.get("mesh_simulating") is True and row.get("mesh_collision") in (2, 3)):
+        return marker
+    return None
 
+
+def matching_ragdoll_marker(host, guest):
+    if host.get("verified") is not True or guest.get("verified") is not True:
+        return None
+    host_marker = stock_ragdoll_marker(host.get("worker", {}))
+    return host_marker if host_marker == stock_ragdoll_marker(guest.get("worker", {})) else None
+
+
+async def record_stock_ragdoll(shared, side, identity, fixture):
     try:
-        worker = await wait_worker(fixture, ragdolled, f"the {side} seat's exact stock worker ragdoll")
+        worker = await wait_worker(fixture, stock_ragdoll_marker, f"the {side} seat's exact marked stock worker ragdoll")
         result = {"verified": True, "worker": worker}
     except AssertionError as error:
         result = {"verified": False, "error": str(error)}
@@ -339,12 +351,14 @@ async def guest_fight(shared, fixture, client, identity):
     if isinstance(loot, BaseException):
         raise loot
     assert fingerprint(client.bridge.process.profile) == before
-    record(shared, "a-stock-dock-combat-proof", identity, verified=ragdoll["verified"],
-           corpse=ragdoll.get("worker"), ragdoll=ragdoll,
+    host_ragdoll = await witness(shared, "b-stock-dock-ragdoll", identity)
+    marker = matching_ragdoll_marker(host_ragdoll, ragdoll)
+    record(shared, "a-stock-dock-combat-proof", identity, verified=marker is not None,
+           corpse=ragdoll.get("worker"), corpse_marker=marker, ragdoll=ragdoll,
            hurt=hurt, loot=loot, no_save=True)
-    if not ragdoll["verified"]:
+    if marker is None:
         await witness(shared, "b-stock-dock-combat-proof", identity)
-        raise AssertionError(ragdoll["error"])
+        raise AssertionError(f"The Dock worker did not ragdoll with the same corpse marker: {host_ragdoll!r}, {ragdoll!r}")
 
 
 async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
@@ -446,9 +460,10 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     guest = await witness(shared, "a-stock-dock-combat-proof", identity, timeout=15)
     assert guest["loot"]["claimed"] == claim
     assert_checkpoint_unchanged(engine, checkpoint, revision, before)
-    verified = ragdoll["verified"] and guest["ragdoll"]["verified"]
+    marker = matching_ragdoll_marker(ragdoll, guest["ragdoll"])
+    verified = marker is not None and guest.get("corpse_marker") == marker
     record(shared, "b-stock-dock-combat-proof", identity, verified=verified, worker=WORKER, shots=history,
-           hurt=hurt, corpse=ragdoll.get("worker", after_replay), ragdoll=ragdoll,
+           hurt=hurt, corpse=ragdoll.get("worker", after_replay), corpse_marker=marker, ragdoll=ragdoll,
            replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
            host_pid=engine.pid, host_guest_pawn=pawn, loadout=loadout, checkpoint_unchanged=True)
     assert verified, (ragdoll, guest["ragdoll"])
