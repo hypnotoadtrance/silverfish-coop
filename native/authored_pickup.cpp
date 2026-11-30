@@ -1343,7 +1343,7 @@ namespace
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if (mode < 0 || !type || (streamed && (mode != 2 || cash || callback))) return false;
+        if (mode < 0 || !type || (streamed && (mode != 2 || callback))) return false;
         if (!callback && quest && !quest->GetPropertyValueInContainer(item).IsNone())
             return !streamed && resident_authored_quest_id(world, item).has_value();
         const auto category = type->GetPropertyValueInContainer(item);
@@ -4406,8 +4406,13 @@ namespace silverfish::native_authored_pickup
 
         auto* actor = binding->actor;
         const bool streamed = binding->source.contains('|');
-        if (streamed && !track_resident_streamed_claim(world, source, class_path, false))
-            return {false, "native_placed_pickup_streamed_claim_scope_unavailable"};
+        if (streamed)
+        {
+            if (!track_resident_streamed_claim(world, source, class_path, false))
+                return {false, "native_placed_pickup_streamed_claim_scope_unavailable"};
+            if (resident_streamed_claims.retired.contains(source))
+                return {false, "native_placed_pickup_already_claimed"};
+        }
         if (auto* box = native_stock_prop_motion::authored_item_body(world, actor, true);
             box && (native_stock_prop_motion::ordinary_host_holds_item(world, actor, canonical) ||
                 native_stock_host_guest_prop::ordinary_guest_holds_item(world, actor, canonical) ||

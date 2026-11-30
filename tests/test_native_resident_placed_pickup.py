@@ -19,7 +19,6 @@ SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
 OTHER = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_9"
 STREAM_ACTOR = "/Game/Classes/Maps/CoopObservatoryCopy.Observitory_P:PersistentLevel.Bandage_BP_C_2"
 STREAM_SOURCE = f"{OBSERVATORY}|{STREAM_ACTOR}"
-STREAM_OTHER = STREAM_SOURCE.replace("_C_2", "_C_9")
 CLASS = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
 CRITTER = f"critter:{OBSERVATORY}#41"
 FROG = "/Game/Classes/Items/Item_LiveFrog.Item_LiveFrog_C"
@@ -34,6 +33,7 @@ DROP_POSE = {"position": [17391, -16852, 474], "rotation": [3, 91, -1], "scale":
 ITEM = {"status": "claimed", "guid": GUID, "mode": 0, "text": TEXT}
 HANDOFF = {"class_path": HANDOFF_CLASS, "quest": HANDOFF_QUEST, "transform": DROP_POSE}
 CASH_SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{SMALL_STACK.class_name}_1"
+STREAM_CASH_SOURCE = STREAM_SOURCE.rsplit(".", 1)[0] + f".{SMALL_STACK.class_name}_1"
 CASH = {"status": "cash_credited", "mode": 2, "sequence": 20,
         "cash": {"amount": 42, "before": 10, "after": 52}}
 
@@ -82,8 +82,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(pickup.parse_target(target), (EPOCH, STREAM_SOURCE, CLASS))
         self.assertEqual(pickup.source_map(STREAM_SOURCE, CLASS), OBSERVATORY)
         self.assertNotEqual(target, pickup.target(EPOCH, SOURCE, CLASS))
+        cash_target = pickup.target(EPOCH, STREAM_CASH_SOURCE, SMALL_STACK.class_path)
+        self.assertEqual(pickup.parse_target(cash_target), (EPOCH, STREAM_CASH_SOURCE, SMALL_STACK.class_path))
+        self.assertEqual(pickup.source_map(STREAM_CASH_SOURCE, SMALL_STACK.class_path), OBSERVATORY)
+        self.assertNotEqual(cash_target, pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path))
         for source, item in ((f"{OBSERVATORY}|{SOURCE}", CLASS), (STREAM_ACTOR, CLASS),
-                             (STREAM_SOURCE + "|alias", CLASS), (STREAM_SOURCE, SMALL_STACK.class_path)):
+                             (STREAM_SOURCE + "|alias", CLASS), (STREAM_CASH_SOURCE + "|alias", SMALL_STACK.class_path)):
             with self.subTest(source=source, item=item), self.assertRaisesRegex(party.RuleError, "invalid_target"):
                 pickup.target(EPOCH, source, item)
 
@@ -196,7 +200,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
                 self.bridge.command.assert_awaited_once()
                 self.host.checkpoint_native.assert_not_awaited()
 
-    async def test_simultaneous_cash_pickups_credit_one_shared_wallet_and_replay_one_notice(self):
+    async def test_simultaneous_streamed_cash_pickups_credit_one_shared_wallet_and_replay_one_notice(self):
         entered, complete = asyncio.Event(), asyncio.Event()
         self.host.pickup_audio = native_pickup_audio.PickupAudio()
         self.host.last_game.update(sequence=17, native_wallet=10)
@@ -210,7 +214,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
             return CASH
 
         self.bridge.command.side_effect = cash_command
-        request = pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path)
+        request = pickup.target(EPOCH, STREAM_CASH_SOURCE, SMALL_STACK.class_path)
         winner = asyncio.create_task(self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION))
         await entered.wait()
         competing = asyncio.create_task(self.worker.claim(self.host, self.bridge, "host", request, OTHER_OP))
@@ -223,7 +227,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome[native_loose_pickup.PROOF]["wallet_credit"], CASH["cash"])
         self.assertEqual(self.host.party["economy"]["wallet"], 52)
         self.assertEqual(self.host.pickup_audio.frame(self.host.last_game, EPOCH)["cash"], {OPERATION: 42})
-        self.assertEqual(self.worker.frame(self.host)["items"], {CASH_SOURCE: SMALL_STACK.class_path})
+        self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_CASH_SOURCE: SMALL_STACK.class_path})
         self.assertTrue(self.host.pending_host_save)
         self.bridge.command.assert_awaited_once()
         self.bridge.remember_local_wallet.assert_called_once()
@@ -317,11 +321,17 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.command.assert_awaited_once()
 
     async def test_confirmed_streamed_claim_hydrates_only_the_current_host_visit_and_preserves_twins(self):
-        self.bridge.command.return_value = {**ITEM, "mode": 2}
-        for source, operation in ((STREAM_SOURCE, OPERATION), (STREAM_OTHER, OTHER_OP)):
-            result = await self.worker.claim(self.host, self.bridge, OWNER, pickup.target(EPOCH, source, CLASS), operation)
+        self.bridge.remember_local_wallet = Mock(side_effect=lambda game, receipt: {
+            **game, "native_wallet": receipt["native_wallet"],
+        })
+        self.bridge.command.side_effect = [{**ITEM, "mode": 2}, CASH]
+        for source, operation, class_path in (
+                (STREAM_SOURCE, OPERATION, CLASS), (STREAM_CASH_SOURCE, OTHER_OP, SMALL_STACK.class_path)):
+            result = await self.worker.claim(self.host, self.bridge, OWNER,
+                                             pickup.target(EPOCH, source, class_path), operation)
             self.assertEqual(result[native_loose_pickup.PROOF]["mode"], 2)
-        self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS, STREAM_OTHER: CLASS})
+        self.assertEqual(self.worker.frame(self.host)["items"],
+                         {STREAM_SOURCE: CLASS, STREAM_CASH_SOURCE: SMALL_STACK.class_path})
         self.host.zone_epoch = NEXT_EPOCH
         self.bridge.command.reset_mock()
         self.bridge.command.side_effect = [
@@ -329,11 +339,12 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
             {"status": "retired"}, {"revision": 0, "rows": None},
             {"status": "retired"}, {"revision": 0, "rows": None},
         ]
-        for expected in (STREAM_SOURCE, STREAM_OTHER, STREAM_SOURCE):
+        for expected, class_path in (
+                (STREAM_SOURCE, CLASS), (STREAM_CASH_SOURCE, SMALL_STACK.class_path), (STREAM_SOURCE, CLASS)):
             self.worker._next_stock_probe = 0
             await self.worker.refresh_respawns(self.host, self.bridge)
             visit_args = (pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, OBSERVATORY, pawn(0),
-                          expected, CLASS, "retire-streamed-host")
+                          expected, class_path, "retire-streamed-host")
             self.bridge.command.assert_any_await(*visit_args, timeout=.25, update_status=False, skip_if_busy=True)
             self.assertEqual(self.bridge.command.await_args_list[-2].args, visit_args)
             self.assertEqual(self.bridge.command.await_args_list[-1].args[0], pickup.RESPAWNS)
@@ -483,6 +494,24 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_late_join_retires_streamed_cash_without_hiding_the_persistent_twin(self):
+        scope = SESSION, NEXT_EPOCH, OBSERVATORY, pawn(1)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "retired"}))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+        view = pickup.GuestView()
+        frame = {"session": SESSION, "epoch": NEXT_EPOCH, "map": OBSERVATORY,
+                 "items": {STREAM_CASH_SOURCE: SMALL_STACK.class_path}}
+
+        await view.project(client, {**frame, "epoch": EPOCH})
+        bridge.command.assert_not_awaited()
+        await view.project(client, frame)
+        await view.project(client, dict(frame))
+
+        bridge.command.assert_awaited_once_with(
+            pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, OBSERVATORY, pawn(1), STREAM_CASH_SOURCE,
+            SMALL_STACK.class_path, "retire", timeout=1.5, update_status=False)
+        self.assertNotIn(CASH_SOURCE, view.confirmed)
+
     async def test_stock_mushroom_projection_encodes_a_claimable_exact_pose(self):
         area = CROSSROADS
         level = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"

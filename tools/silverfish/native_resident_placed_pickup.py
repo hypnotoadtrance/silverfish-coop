@@ -80,8 +80,6 @@ def source_map(source, class_path):
                 and class_path in _CRITTER_ITEMS else None)
     if source.startswith(native_mushrooms.SOURCE_PREFIX):
         return None if class_path in native_loot.CASH_RANGES else native_mushrooms.placed_source_map(source)
-    if "|" in source and class_path in native_loot.CASH_RANGES:
-        return None
     return actor_source_map(source)
 
 

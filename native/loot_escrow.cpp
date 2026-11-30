@@ -1510,8 +1510,8 @@ namespace silverfish::loot_escrow
             bool credit_started = false;
             try
             {
-                // Fence the one-shot source with its stock save flag and visibility
-                // before the original wallet helper credits the campaign.
+                // Settle the source before the stock wallet helper credits the campaign.
+                // The caller uses the co-op ledger for streamed placements.
                 if (owns_source() && source.apply() && owns_source() && source.settled() &&
                     wallet.flag_value(instance, STR("Player_Cash")) == balance)
                 {
