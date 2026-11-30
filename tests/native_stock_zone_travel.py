@@ -1119,7 +1119,10 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     await message(shared / "a-stock-stash-replayed.json", match, timeout=10)
     await retained()
     assert await fixture.action(173, guid) == own
-    assert fingerprint(engine.profile, engine.session_directory) == saved and checkpoint(engine)["revision"] == revision
+    current = fingerprint(engine.profile, engine.session_directory)
+    current_revision = checkpoint(engine)["revision"]
+    changes = sorted(name for name in saved.keys() | current.keys() if saved.get(name) != current.get(name))
+    assert not changes and current_revision == revision, (changes, revision, current_revision)
     runtime.write_json(shared / "b-stock-stash-proof.json", {**identity, "guid": guid, "verified": True,
                                                            "host_storage_unchanged": True, "checkpoint_unchanged": True})
 

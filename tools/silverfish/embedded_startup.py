@@ -491,7 +491,7 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
                 if cloud_backups is None:
                     await session
                 else:
-                    await cloud_backups.mirror_host(selected, session)
+                    await cloud_backups.backup_after_host(selected, session)
 
         def status():
             return control_status(selected / "run")

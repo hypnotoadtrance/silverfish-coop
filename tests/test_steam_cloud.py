@@ -1,10 +1,12 @@
 """Round-trip scoped host checkpoints through the Steam Auto-Cloud backup format."""
 
+import asyncio
 import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import uuid
 from zipfile import ZipFile
 
@@ -51,6 +53,29 @@ class CloudBackupTests(unittest.TestCase):
 
     def checkpoint(self, device, campaign):
         return service.menu_host_checkpoint(campaign, profile=device.profile, require_scoped=True)
+
+    def test_host_backup_publishes_the_latest_checkpoint_after_play_ends(self):
+        async def run():
+            active = True
+            to_thread = asyncio.to_thread
+
+            async def check_publish(callback):
+                self.assertFalse(active, "Cloud publication started during gameplay")
+                return await to_thread(callback)
+
+            async def host():
+                nonlocal active
+                await asyncio.sleep(0)
+                self.assertFalse(self.backup.exists())
+                active = False
+
+            with patch.object(asyncio, "to_thread", side_effect=check_publish) as dispatch:
+                await self.first.backup_after_host(self.campaign, host())
+                dispatch.assert_awaited_once()
+
+        asyncio.run(run())
+        with ZipFile(self.backup) as archive:
+            self.assertEqual(json.loads(archive.read("campaign.json")), self.checkpoint(self.first, self.campaign))
 
     def test_snapshot_contains_host_and_guest_and_restores_through_normal_save_reader(self):
         self.generation(self.first, b"unreferenced generation")

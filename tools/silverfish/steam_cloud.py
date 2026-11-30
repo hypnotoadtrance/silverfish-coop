@@ -23,7 +23,6 @@ _CHECKPOINT = "campaign.json"
 _DELETION = "deleted-campaign"
 _CAMPAIGN_KEY = re.compile(r"[0-9a-f]{32}\Z")
 _IDENTITY_LIMIT = 4096
-_BACKUP_INTERVAL = 20
 _MAX_CAMPAIGNS = 256
 _ERRORS = (OSError, CampaignError, BadZipFile, ValueError, OverflowError, EOFError, NotImplementedError, zlib.error)
 _LOG = logging.getLogger(__name__)
@@ -341,10 +340,8 @@ class CloudBackups:
 
         return CampaignStore.restore_backup(save, checkpoint, install, max_read_bytes=_MENU_CHECKPOINT_BYTES)
 
-    async def mirror_host(self, campaign, session):
-        """Keep a recent durable backup and flush the final checkpoint on a clean stop."""
-        finished = asyncio.Event()
-
+    async def backup_after_host(self, campaign, session):
+        """Archive the last durable checkpoint when hosting ends."""
         def publish():
             try:
                 self.publish(campaign)
@@ -353,18 +350,7 @@ class CloudBackups:
             except _ERRORS as error:
                 _LOG.warning("Could not back up hosted co-op campaign: %s", error)
 
-        async def mirror():
-            while not finished.is_set():
-                await asyncio.to_thread(publish)
-                try:
-                    await asyncio.wait_for(finished.wait(), _BACKUP_INTERVAL)
-                except TimeoutError:
-                    continue
-            await asyncio.to_thread(publish)
-
-        task = asyncio.create_task(mirror())
         try:
-            await session
+            return await session
         finally:
-            finished.set()
-            await task
+            await asyncio.to_thread(publish)
