@@ -82,15 +82,21 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         return guid, int(before), int(after)
     if action != CONTACT:
         raise ValueError("Unknown native stock shot report")
-    if len(parts) not in (5, 6):
+    if len(parts) not in (5, 6, 7):
         raise ValueError("Invalid native projectile contact")
-    firing, guid, actor, location, velocity, *skeletal = parts
+    firing, guid, actor, location, velocity, *details = parts
     player = native_guest_melee.player_identity(actor)
-    if skeletal:
-        bone = skeletal[0]
-        if (player or not _BONE.fullmatch(bone) or bone.lower() in ("-", "none")
-                or any(ch in bone for ch in ";|@")):
+    if details:
+        bone = details[0]
+        missing_bone = bone == "-" and len(details) == 2
+        valid_bone = _BONE.fullmatch(bone) and bone.lower() not in ("-", "none") and not any(ch in bone for ch in ";|@")
+        if player or not (missing_bone or valid_bone):
             raise ValueError("Invalid native projectile hit bone")
+    if len(details) == 2:
+        health = details[1].split(",")
+        if (len(health) != 2 or not all(_POINT.fullmatch(value) for value in health)
+                or not (0 < float(health[0]) <= 1e7 and -1e7 <= float(health[1]) <= 0)):
+            raise ValueError("Invalid native projectile defeat")
     point, motion = location.split(","), velocity.split(",")
     shot = native_inventory_layout._sequence(firing)
     if (not 0 < shot < sequence or not valid_guid(guid) or len(actor) > 256
@@ -98,7 +104,7 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")
-    return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion)), *skeletal
+    return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion)), *details
 
 
 def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:

@@ -1845,7 +1845,7 @@ namespace
         return test(shifted, 120.0) || test(*center, 120.0);
     }
 
-    bool restore_resident_projectile_bone(Unreal::UObject* target, Unreal::FStructProperty* hit, void* arguments,
+    void enrich_resident_projectile_bone(Unreal::UObject* target, Unreal::FStructProperty* hit, void* arguments,
         std::string_view name)
     {
         namespace items = silverfish::native_guest_item;
@@ -1855,18 +1855,43 @@ namespace
         auto* bone = field<Unreal::FNameProperty>(type, STR("BoneName"));
         Unreal::FName resolved{};
         if (!mesh || !component || !bone || !items::valid_resident_projectile_bone(name) ||
-            !silverfish::native_guest_melee::resolve_contact_bone(mesh, name, resolved)) return false;
+            !silverfish::native_guest_melee::resolve_contact_bone(mesh, name, resolved)) return;
 
-        // The stock graph uses both the exact hit mesh and its bone for resistance and vital hits.
-        auto* result = hit->ContainerPtrToValuePtr<void>(arguments);
+        // Keep the host's qualified stock hit until both skeletal fields verify together.
+        AimParameters staged;
+        staged.initialize(hit);
+        auto* original = hit->ContainerPtrToValuePtr<void>(arguments);
+        auto* result = hit->ContainerPtrToValuePtr<void>(staged.data.data());
+        hit->CopyCompleteValue(result, original);
         component->SetPropertyValueInContainer(result, Unreal::FWeakObjectPtr{mesh});
         bone->SetPropertyValueInContainer(result, resolved);
-        return component->GetPropertyValueInContainer(result).Get() == mesh &&
-            bone->GetPropertyValueInContainer(result) == resolved;
+        if (component->GetPropertyValueInContainer(result).Get() == mesh &&
+            bone->GetPropertyValueInContainer(result) == resolved)
+            hit->CopyCompleteValue(original, result);
+    }
+
+    void settle_reported_npc_defeat(Unreal::UObject* target, Unreal::UObject* pawn, Unreal::FDoubleProperty* health,
+        double surviving_health)
+    {
+        if (!live(pawn) || !authority(target) || !boolean(target, STR("Alive"), true) ||
+            object(target, STR("LastDamagedMe")) != pawn) return;
+        auto* resolve = find<Unreal::UFunction>(
+            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:ResolveDeath"));
+        if (!resolve || target->GetFunctionByNameInChain(resolve->GetFName()) != resolve ||
+            resolve->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || resolve->GetNumParms() != 0 ||
+            resolve->GetParmsSize() != 0 || resolve->GetReturnProperty()) return;
+
+        // Preserve the credited stock hit and let the normal terminal path handle loot and quest effects.
+        const Unreal::FWeakObjectPtr lifetime{target};
+        health->SetPropertyValueInContainer(target, 0.0);
+        target->ProcessEvent(resolve, nullptr);
+        if (auto* remaining = lifetime.Get(); live(remaining) && boolean(remaining, STR("Alive"), true) &&
+            health->GetPropertyValueInContainer(remaining) == 0.0)
+            health->SetPropertyValueInContainer(remaining, surviving_health);
     }
 
     std::string_view apply_resident_contact(const Context& context, Unreal::UClass* projectile, std::string_view identity,
-        const AimVector& impact, const AimVector& velocity, std::string_view bone)
+        const AimVector& impact, const AimVector& velocity, std::string_view bone, bool guest_defeat)
     {
         const auto bounded = [](const AimVector& values) {
             return std::ranges::all_of(values, [](double value) {
@@ -1920,8 +1945,8 @@ namespace
         auto* data = arguments.data.data();
         if (!resident_contact_component(context, target, impact, direction, call.hit, data))
             return "native_weapon_contact_component";
-        if (!bone.empty() && (player || !restore_resident_projectile_bone(target, call.hit, data, bone)))
-            return "native_weapon_contact_bone_unavailable";
+        if (player && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
+        if (!bone.empty()) enrich_resident_projectile_bone(target, call.hit, data, bone);
         auto* channels = call.damage->ContainerPtrToValuePtr<void>(data);
         // The stock projectile sets every non-ballistic channel to zero.
         for (Unreal::TFieldIterator<Unreal::FProperty> member(call.damage->GetStruct().Get()); member; ++member)
@@ -1943,9 +1968,17 @@ namespace
         if (!live(remaining)) return "defeated";
         if (player && (owner_lifetime.Get() != owner || object(remaining, STR("Save")) != owner))
             return "mutation_unverified_guest_weapon_contact";
-        const double after = health->GetPropertyValueInContainer(player ? owner : remaining);
+        double after = health->GetPropertyValueInContainer(player ? owner : remaining);
         if (!std::isfinite(after) || !std::isfinite(call.total->GetPropertyValueInContainer(data)))
             return "mutation_unverified_guest_weapon_contact";
+        if (guest_defeat && after > 0.0 && after < before)
+        {
+            settle_reported_npc_defeat(remaining, context.pawn, health, after);
+            remaining = lifetime.Get();
+            if (!live(remaining)) return "defeated";
+            after = health->GetPropertyValueInContainer(remaining);
+            if (!std::isfinite(after)) return "mutation_unverified_guest_weapon_contact";
+        }
         if (after <= 0 || (player ? boolean(remaining, STR("Dead"), true) : boolean(remaining, STR("Alive"), false)))
             return "defeated";
         return after < before ? "damaged" : "native_weapon_contact_no_damage";
@@ -5892,12 +5925,12 @@ bool silverfish::native_guest_item::valid_resident_projectile_bone(std::string_v
 
 std::string_view silverfish::native_guest_item::apply_detached_shot_contact(Unreal::UObject* pawn, Unreal::UObject* save,
     Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity,
-    std::string_view bone)
+    std::string_view bone, bool guest_defeat)
 {
     Context context;
     if (!Unreal::IsInGameThreadRaw() || !pawn || !save || !bind_detached_owner(context, pawn, save).empty())
         return "native_weapon_contact_owner_unavailable";
-    return apply_resident_contact(context, projectile, actor, impact, velocity, bone);
+    return apply_resident_contact(context, projectile, actor, impact, velocity, bone, guest_defeat);
 }
 
 silverfish::native_guest_item::LockpickAccounting silverfish::native_guest_item::settle_detached_lockpick(

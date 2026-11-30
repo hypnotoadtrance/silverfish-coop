@@ -6737,11 +6737,23 @@ namespace
         auto& receipts = resident_shot_receipts;
         auto hit_body = body;
         std::string_view bone;
-        if (const auto skeletal = contact ? split_fixed_fields<6>(body, '|') : std::nullopt)
+        bool guest_defeat = false;
+        if (const auto result = contact ? split_fixed_fields<7>(body, '|') : std::nullopt)
+        {
+            const auto health = split_fixed_fields<2>(result->back(), ',');
+            const auto before = health ? title_number<double>((*health)[0]) : std::nullopt;
+            const auto after = health ? title_number<double>((*health)[1]) : std::nullopt;
+            if (!before || !after || !(*before > 0 && *before <= 1.0e7 && *after >= -1.0e7 && *after <= 0) ||
+                (*result)[2].starts_with("player:")) return {"native_weapon_contact_payload"};
+            guest_defeat = true;
+            hit_body.remove_suffix(result->back().size() + 1);
+        }
+        if (const auto skeletal = contact ? split_fixed_fields<6>(hit_body, '|') : std::nullopt)
         {
             bone = skeletal->back();
-            if (!items::valid_resident_projectile_bone(bone)) return {"native_weapon_contact_payload"};
             hit_body.remove_suffix(bone.size() + 1);
+            if (guest_defeat && bone == "-") bone = {};
+            else if (!items::valid_resident_projectile_bone(bone)) return {"native_weapon_contact_payload"};
         }
         const auto hit = contact ? split_fixed_fields<5>(hit_body, '|') : std::nullopt;
         const auto shot = contact ? std::nullopt : split_fixed_fields<3>(body, '|');
@@ -6770,7 +6782,7 @@ namespace
             auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(found->projectile.Get());
             if (!impact || !velocity || !projectile) return {"native_weapon_contact_payload"};
             const auto result = items::apply_detached_shot_contact(
-                guest.pawn, guest.save, projectile, fields[2], *impact, *velocity, bone);
+                guest.pawn, guest.save, projectile, fields[2], *impact, *velocity, bone, guest_defeat);
             const bool applied = result == "damaged" || result == "defeated";
             found->contact_operation = operation;
             found->contact_body = body;

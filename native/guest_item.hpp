@@ -184,7 +184,7 @@ namespace silverfish::native_guest_item
         std::string_view guid, int before, int after);
     std::string_view apply_detached_shot_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         RC::Unreal::UClass* projectile, std::string_view actor, const ShotVector& impact, const ShotVector& velocity,
-        std::string_view bone);
+        std::string_view bone, bool guest_defeat);
 
     struct ReloadAmmoDebit
     {

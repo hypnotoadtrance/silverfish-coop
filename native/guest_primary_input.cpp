@@ -1483,13 +1483,20 @@ namespace
         STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C:CalcDmg");
     constexpr auto flight_window = std::chrono::seconds(3);
     constexpr std::size_t resident_shot_limit = 64;
+    constexpr double maximum_contact_health = 10'000'000.0;
     using ShotVector = silverfish::native_guest_item::ShotVector;
+
+    struct FatalNpcOutcome
+    {
+        double before, after;
+    };
 
     struct ResidentImpact
     {
         std::string actor;
         ShotVector point, velocity;
         std::string bone;
+        std::optional<FatalNpcOutcome> fatal;
     };
 
     struct StockShot
@@ -1511,6 +1518,24 @@ namespace
         Guid guid;
         std::uint64_t shot;
         Clock::time_point expires;
+    };
+
+    struct LocalNpcContact
+    {
+        U::FWeakObjectPtr target;
+        double before;
+    };
+
+    struct StockImpactCall
+    {
+        const U::UObject* projectile;
+        const U::UFunction* function;
+        const U::FFrame* frame;
+        ShotCall call;
+        unsigned depth{};
+        LocalNpcContact npc;
+        std::uint64_t report{};
+        bool has_bone{};
     };
 
     struct ShotRecord
@@ -1535,6 +1560,7 @@ namespace
         U::FWeakObjectPtr save;
         std::string session, visit, map, scope;
         std::optional<StockShot> active;
+        std::optional<StockImpactCall> contact;
         std::deque<PendingImpact> impacts;
         std::deque<ShotRecord> records;
         std::optional<FixtureImpactWitness> fixture_impact;
@@ -1592,15 +1618,25 @@ namespace
         return std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]);
     }
 
-    void queue_resident_impact(std::uint64_t shot, const Guid& guid, const ResidentImpact& impact)
+    void append_fatal_npc_outcome(std::string& body, bool has_bone, const FatalNpcOutcome& outcome)
     {
-        if (resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return;
+        const auto before = std::format("{:.8f}", outcome.before);
+        if (before == "0.00000000") return;
+        if (!has_bone) body.append("|-");
+        body.append(std::format("|{},{:.8f}", before, outcome.after));
+    }
+
+    std::uint64_t queue_resident_impact(std::uint64_t shot, const Guid& guid, const ResidentImpact& impact)
+    {
+        if (resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return 0;
         const auto& p = impact.point;
         const auto& v = impact.velocity;
         auto body = std::format("{}|{}|{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f}",
             shot, shot_guid(guid), impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
         if (!impact.bone.empty()) body.append("|").append(impact.bone);
+        if (impact.fatal) append_fatal_npc_outcome(body, !impact.bone.empty(), *impact.fatal);
         resident_shots.records.push_back({++resident_shot_sequence, std::move(body), true});
+        return resident_shot_sequence;
     }
 
     std::optional<ShotVector> read_stock_vector(U::FStructProperty* field, const void* value, const U::TCHAR* type)
@@ -1918,7 +1954,8 @@ namespace
         return false;
     }
 
-    std::optional<ResidentImpact> read_resident_impact(U::UObject* projectile, U::UFunction* function, const void* arguments)
+    std::optional<ResidentImpact> read_resident_impact(U::UObject* projectile, U::UFunction* function,
+        const void* arguments, std::optional<LocalNpcContact>& npc)
     {
         auto* pawn = resident_shots.seat.pawn.Get();
         if (!arguments || !live(projectile) || function != find<U::UFunction>(stock_impact_path) ||
@@ -1939,8 +1976,9 @@ namespace
         if (!target || target == pawn || !silverfish::campaign_npc::is_actor_in_visible_world(target, world)) return {};
         namespace items = silverfish::native_guest_item;
         auto actor = silverfish::native_guest_melee::player_contact_identity(target);
+        const bool player = !actor.empty();
         std::string bone;
-        if (actor.empty())
+        if (!player)
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             if (!placed_enemy(target) || !alive || !alive->GetPropertyValueInContainer(target)) return {};
@@ -1962,7 +2000,18 @@ namespace
             STR("/Script/CoreUObject.Vector"));
         if (actor.empty() || !point || !velocity ||
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
-        return ResidentImpact{std::move(actor), *point, *velocity, std::move(bone)};
+        if (!player && !resident_shots.contact && silverfish::campaign_npc::is_authored_stock_character_npc(target))
+        {
+            auto* role = field<U::FByteProperty>(target, STR("Role"));
+            auto* health = field<U::FDoubleProperty>(target, STR("Health"));
+            if (role && role->GetPropertyValueInContainer(target) == 1 && health)
+            {
+                const auto before = health->GetPropertyValueInContainer(target);
+                if (std::isfinite(before) && before > 0. && before <= maximum_contact_health)
+                    npc = LocalNpcContact{target, before};
+            }
+        }
+        return ResidentImpact{std::move(actor), *point, *velocity, std::move(bone), {}};
     }
 
     void log_fixture_impact(std::uint64_t sequence, U::UFunction* function, const void* arguments, bool reportable)
@@ -1986,12 +2035,24 @@ namespace
             live(component) ? component->GetName() : STR("-"), location[0], location[1], location[2], reportable);
     }
 
-    void capture_resident_contact(U::UObject* projectile, U::UFunction* function, const void* arguments)
+    void capture_resident_contact(Iteration& call, U::UObject* projectile, U::UFunction* function,
+        const void* arguments, ShotCall source, const U::FFrame* frame)
     {
+        auto& contact = resident_shots.contact;
+        if (contact && contact->projectile == projectile)
+        {
+            if (contact->call == source && contact->frame == frame && contact->function == function) ++contact->depth;
+            return;
+        }
+        if (call.OriginalFunctionCallPrevented()) return;
+
+        std::optional<LocalNpcContact> npc;
         if (auto& shot = resident_shots.active; shot && shot->projectile.Get() == projectile)
         {
-            if (!shot->impact) shot->impact = read_resident_impact(projectile, function, arguments);
+            if (shot->impact) return;
+            shot->impact = read_resident_impact(projectile, function, arguments, npc);
             log_fixture_impact(resident_shot_sequence + 1, function, arguments, shot->impact.has_value());
+            if (npc) contact = StockImpactCall{projectile, function, frame, source, 0, *npc};
             return;
         }
         auto& impacts = resident_shots.impacts;
@@ -2000,13 +2061,53 @@ namespace
             return candidate.expires > now && candidate.projectile.Get() == projectile;
         });
         if (shot == impacts.end()) return;
-        const auto impact = read_resident_impact(projectile, function, arguments);
+        const auto impact = read_resident_impact(projectile, function, arguments, npc);
         log_fixture_impact(shot->shot, function, arguments, impact.has_value());
         if (impact)
         {
-            queue_resident_impact(shot->shot, shot->guid, *impact);
+            const auto report = queue_resident_impact(shot->shot, shot->guid, *impact);
+            if (report && npc)
+                contact = StockImpactCall{projectile, function, frame, source, 0, *npc, report, !impact->bone.empty()};
             impacts.erase(shot);
         }
+    }
+
+    void finish_resident_contact(Iteration& call, U::UObject* projectile, U::UFunction* function,
+        ShotCall source, const U::FFrame* frame)
+    {
+        auto& contact = resident_shots.contact;
+        if (!contact || contact->projectile != projectile || contact->function != function ||
+            contact->call != source || contact->frame != frame || !U::IsInGameThreadRaw()) return;
+        if (contact->depth)
+        {
+            --contact->depth;
+            return;
+        }
+        const auto sample = *contact;
+        contact.reset();
+        if (call.OriginalFunctionCallPrevented() || !current_resident_shooter()) return;
+
+        auto* target = U::Cast<U::AActor>(sample.npc.target.Get());
+        auto* world = static_cast<U::UWorld*>(resident_shots.seat.world.Get());
+        if (!silverfish::campaign_npc::is_actor_in_visible_world(target, world) ||
+            object_field(target, STR("LastDamagedMe")) != resident_shots.seat.pawn.Get()) return;
+        auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
+        auto* health = field<U::FDoubleProperty>(target, STR("Health"));
+        if (!alive || alive->GetPropertyValueInContainer(target) || !health) return;
+        const auto after = health->GetPropertyValueInContainer(target);
+        if (!std::isfinite(after) || after < -maximum_contact_health || after > 0.) return;
+
+        const FatalNpcOutcome outcome{sample.npc.before, after};
+        if (sample.report)
+        {
+            auto& records = resident_shots.records;
+            const auto record = std::ranges::find(records, sample.report, &ShotRecord::sequence);
+            if (record != records.end() && record->contact)
+                append_fatal_npc_outcome(record->body, sample.has_bone, outcome);
+        }
+        else if (auto& active = resident_shots.active; active && active->impact &&
+            active->projectile.GetEvenIfUnreachable() == projectile)
+            active->impact->fatal = outcome;
     }
 
     void resident_shot_pre(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* arguments,
@@ -2035,7 +2136,7 @@ namespace
         if (resident_shots.session.empty()) return;
         if (name == impact_name)
         {
-            if (!call.OriginalFunctionCallPrevented()) capture_resident_contact(receiver, function, arguments);
+            capture_resident_contact(call, receiver, function, arguments, source, frame);
             return;
         }
         if (name != fire_name) return;
@@ -2093,6 +2194,7 @@ namespace
     void resident_shot_post(Iteration& call, U::UObject* receiver, U::UFunction* function, ShotCall source,
         const U::FFrame* frame = nullptr)
     {
+        finish_resident_contact(call, receiver, function, source, frame);
         auto& active = resident_shots.active;
         if (!active || active->fire != function || active->call != source || active->frame != frame ||
             !U::IsInGameThreadRaw() || active->receiver.Get() != receiver) return;
@@ -2217,7 +2319,8 @@ namespace
                 resident_shot_pre(call, receiver, frame.Node(), frame.Locals(), source, &frame);
         };
         const auto script_post = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
-            if (resident_shots.active) resident_shot_post(call, receiver, frame.Node(), source, &frame);
+            if (resident_shots.active || resident_shots.contact)
+                resident_shot_post(call, receiver, frame.Node(), source, &frame);
             end_shot_presentation(call);
             capture_swing_cue(call, receiver, frame.Node());
             if (!weapon_cue_source.map.empty() && frame.Object() == receiver && !call.OriginalFunctionCallPrevented())
@@ -2444,6 +2547,8 @@ namespace silverfish::native_guest_primary_input
             current.scope = visit->scope;
         }
 
+        // Geometry is already queued if a stock impact never reaches its matching post callback.
+        current.contact.reset();
         const auto now = Clock::now();
         if (auto& witness = current.fixture_impact; witness && (witness->saw_impact || now >= witness->expires))
         {
