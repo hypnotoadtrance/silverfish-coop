@@ -536,7 +536,7 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
 def select_claim(roll):
     cabinet = roll["crate"].startswith(RUNTIME_SMALL_CABINET)
     item = min(roll["items"], key=lambda candidate: (candidate["class_path"] in native_loot.CASH_RANGES,
-                                                     candidate["transform"]["position"][2] if cabinet else 0))
+                                                     -candidate["transform"]["position"][2] if cabinet else 0))
     return item, native_world_loot.crate_identity(roll["id"], item["guid"])
 
 
@@ -784,7 +784,7 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
                 observation = {"side": side, "input": verb, "actor": actor, "readback": raw,
                                "requested_unix": requested}
                 attempts.append(observation)
-                if raw == "runtime_crate_fixture_pickup_projection_unavailable" and phase == "after-show":
+                if raw == "runtime_crate_fixture_pickup_projection_unavailable":
                     if clock() >= deadline:
                         break
                     await asyncio.sleep(.08)
