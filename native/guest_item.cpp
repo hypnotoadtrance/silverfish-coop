@@ -6850,7 +6850,6 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
     Unreal::UObject* save, std::string_view body)
 {
     constexpr std::string_view scope_error = "native_personal_consumable_container_scope";
-    constexpr std::string_view conflict = "native_personal_consumable_container_conflict";
     constexpr std::string_view row_error = "native_personal_consumable_container_row";
     if (!Unreal::IsInGameThreadRaw()) return scope_error;
     const auto report = parse_container_report(body);
@@ -6867,11 +6866,13 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
     locations.emplace(report->source, -1);
     for (const auto& row : report->results)
         locations.emplace(row.guid, -1);
-    if (live_bag.Num() < 1 || live_bag.Num() > max_inventory) return conflict;
+    if (live_bag.Num() < 1 || live_bag.Num() > max_inventory)
+        return "native_personal_consumable_container_conflict_backpack_bounds";
     for (int index = 0; index < live_bag.Num(); ++index)
     {
         auto found = locations.find(inventory.identity(live_bag.GetRawPtr(index)));
-        if (found != locations.end() && std::exchange(found->second, index) != -1) return conflict;
+        if (found != locations.end() && std::exchange(found->second, index) != -1)
+            return "native_personal_consumable_container_conflict_duplicate_backpack_guid";
     }
     const auto conflicts_with_array = [&](Unreal::FArrayProperty* property, Unreal::UObject* owner, int limit) {
         Unreal::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(owner));
@@ -6884,20 +6885,27 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
     {
         if (locations.contains(inventory.identity(inventory.armor->ContainerPtrToValuePtr<void>(owner))) ||
             locations.contains(inventory.identity(inventory.helmet->ContainerPtrToValuePtr<void>(owner))) ||
-            conflicts_with_array(inventory.equipment, owner, max_bootstrap_equipment)) return conflict;
+            conflicts_with_array(inventory.equipment, owner, max_bootstrap_equipment))
+            return owner == save ? "native_personal_consumable_container_conflict_guest_equipment"
+                                 : "native_personal_consumable_container_conflict_host_equipment";
     }
-    if (conflicts_with_array(backpack, context.stock, max_inventory)) return conflict;
+    if (conflicts_with_array(backpack, context.stock, max_inventory))
+        return "native_personal_consumable_container_conflict_host_backpack";
     const auto source_index = locations.at(report->source);
-    if (source_index < 0) return conflict;
+    if (source_index < 0) return "native_personal_consumable_container_conflict_source_missing";
     const auto* source_row = live_bag.GetRawPtr(source_index);
     auto* source_type = Unreal::Cast<Unreal::UClass>(inventory.row_class(source_row));
     const bool starter = silverfish::native_guest_consumable::qualifies_starter_bag(source_type);
     auto* never_drop = field<Unreal::FBoolProperty>(inventory.type->GetStruct().Get(),
         STR("NeverDrop_21_57B44A714ED0B2B1776A5DA7627B4A8D"));
-    if ((!starter && !silverfish::native_guest_consumable::qualifies_stock_container(source_type)) ||
-        source_type->GetPathName() != RC::to_wstring(report->source_class) || !never_drop ||
-        (!starter && never_drop->GetPropertyValueInContainer(source_row)) ||
-        inventory.ammo->GetPropertyValueInContainer(source_row) != report->source_before) return conflict;
+    if (!starter && !silverfish::native_guest_consumable::qualifies_stock_container(source_type))
+        return "native_personal_consumable_container_conflict_source_unsupported";
+    if (source_type->GetPathName() != RC::to_wstring(report->source_class))
+        return "native_personal_consumable_container_conflict_source_class";
+    if (!never_drop || (!starter && never_drop->GetPropertyValueInContainer(source_row)))
+        return "native_personal_consumable_container_conflict_source_protected";
+    if (inventory.ammo->GetPropertyValueInContainer(source_row) != report->source_before)
+        return "native_personal_consumable_container_conflict_source_quantity";
 
     auto* base = inventory.item_class->GetMetaClass().Get();
     std::vector<Unreal::UClass*> rewards;
@@ -6954,22 +6962,28 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
             inventory.ammo->GetPropertyValueInContainer(typed.get()) != row.after ||
             value->GetPropertyValueInContainer(typed.get()) < 0) return row_error;
         const int index = locations.at(row.guid);
-        if ((index >= 0) != row.before.has_value()) return conflict;
+        if ((index >= 0) != row.before.has_value())
+            return index >= 0 ? "native_personal_consumable_container_conflict_reward_already_present"
+                              : "native_personal_consumable_container_conflict_reward_stack_missing";
         if (row.before)
         {
             const auto* previous = previous_bag.GetRawPtr(index);
-            if (inventory.row_class(previous) != type ||
-                inventory.ammo->GetPropertyValueInContainer(previous) != *row.before ||
-                never_drop->GetPropertyValueInContainer(previous) ||
-                !silverfish::drop_item_class::stacks(type).value_or(false) ||
-                !silverfish::loot_escrow::stock_stack_matches(pawn, inventory.type, previous, typed.get(), row.after - *row.before))
-                return conflict;
+            if (inventory.row_class(previous) != type)
+                return "native_personal_consumable_container_conflict_reward_stack_class";
+            if (inventory.ammo->GetPropertyValueInContainer(previous) != *row.before)
+                return "native_personal_consumable_container_conflict_reward_stack_quantity";
+            if (never_drop->GetPropertyValueInContainer(previous) ||
+                !silverfish::drop_item_class::stacks(type).value_or(false))
+                return "native_personal_consumable_container_conflict_reward_stack_ineligible";
+            if (!silverfish::loot_escrow::stock_stack_matches(pawn, inventory.type, previous, typed.get(), row.after - *row.before))
+                return "native_personal_consumable_container_conflict_reward_stack_result";
         }
         const int destination = index < 0 ? next_bag.AddValue() : index - (index > source_index ? 1 : 0);
         inventory.type->CopyCompleteValue(next_bag.GetRawPtr(destination), typed.get());
     }
 
-    if (!ownership_current(context) || !backpack->Identical(original.get(), bag)) return conflict;
+    if (!ownership_current(context)) return "native_personal_consumable_container_conflict_owner_changed";
+    if (!backpack->Identical(original.get(), bag)) return "native_personal_consumable_container_conflict_backpack_changed";
     backpack->CopyCompleteValue(bag, staged.get());
     if (ownership_current(context))
     {

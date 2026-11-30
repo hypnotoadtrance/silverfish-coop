@@ -85,8 +85,13 @@
         Door::Outcome pose{};
         pose.location = vector(location, source);
         pose.rotation = vector(rotation, source);
+        for (auto& axis : pose.rotation)
+        {
+            if (!std::isfinite(axis)) return nullptr;
+            axis = std::remainder(axis, 360.);
+        }
         const auto scale = vector(size, source);
-        if (!bounded(pose.location, 10000) || !bounded(pose.rotation, 360) || !bounded(scale, 100) ||
+        if (!bounded(pose.location, 10000) || !bounded(scale, 100) ||
             std::ranges::any_of(scale, [](double axis) { return std::abs(axis) < .0001; })) return nullptr;
 
         reflected::Call add{actor, STR("/Script/Engine.Actor:AddComponentByClass"), 5, 0x80};
