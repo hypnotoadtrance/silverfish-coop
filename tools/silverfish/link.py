@@ -154,6 +154,16 @@ _GAMEPLAY_CHANGE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 6)
 _DROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 7)
 _HEARTBEAT_HEADER = _FRAGMENT_HEADER.pack(0, 0, 8)
 _HEARTBEAT_SEQUENCE = struct.Struct("!Q")
+_DATAGRAM_FRAME_KINDS = {
+    _WEAPON_SHOT_HEADER: "weapon_shot",
+    _LOOT_MOTION_HEADER: "loot_motion",
+    _PROP_POSE_HEADER: "prop_pose",
+    _AVATAR_POSE_HEADER: "avatar_pose",
+    _FOOTSTEP_HEADER: "footstep",
+    _GAMEPLAY_CHANGE_HEADER: "gameplay_change",
+    _DROP_POSE_HEADER: "drop_pose",
+    _HEARTBEAT_HEADER: "heartbeat",
+}
 # The stock drop record begins with its version tag, visit and item identity.
 _DROP_POSE_KEY_SIZE = 36
 _GAMEPLAY_CHANGE_MAX_AGE = .25
@@ -330,6 +340,17 @@ class _PacketMixTrace(QuicLoggerTrace):
             kind = "ack_only" if kinds - {"padding"} == {"ack"} else "control_only"
         counts = self.capture.counts
         for key, amount in ((f"{direction}_{kind}_packets", 1), (f"{direction}_{kind}_bytes", length)):
+            counts[key] = counts.get(key, 0) + amount
+
+    def count_datagram_frame(self, direction: str, frame: bytes) -> None:
+        if len(frame) <= _FRAGMENT_HEADER.size:
+            kind = "unknown"
+        elif frame[4:6] != b"\0\0":
+            kind = "unreal_fragment"
+        else:
+            kind = _DATAGRAM_FRAME_KINDS.get(frame[:_FRAGMENT_HEADER.size], "unknown")
+        counts = self.capture.counts
+        for key, amount in ((f"{direction}_{kind}_frames", 1), (f"{direction}_{kind}_frame_bytes", len(frame))):
             counts[key] = counts.get(key, 0) + amount
 
     def log_event(self, *, category: str, event: str, data: dict) -> None:
@@ -1178,6 +1199,8 @@ class _LinkProtocol(QuicConnectionProtocol):
             if self._transmit_snapshot_reservation(oldest, pending, now):
                 return
         timing = self._heartbeat_timing
+        trace = self._packet_mix_trace
+        measured_frames = tuple(pending) if trace is not None and trace.capture.active and pending else ()
         pulse = None
         if timing is not None:
             for index, frame in enumerate(pending):
@@ -1194,6 +1217,11 @@ class _LinkProtocol(QuicConnectionProtocol):
             departed = len(self._game_enqueued) - len(pending)
             if pulse is not None:
                 timing.finish_handoff(pulse[1], departed > pulse[0])
+            if measured_frames and departed > 0:
+                # Count only frames that left QUIC's queue. Replaced, expired,
+                # or congestion-blocked frames do not count as sent.
+                for frame in measured_frames[:departed]:
+                    trace.count_datagram_frame("sent", frame)
             if departed:
                 stats = self._stats
                 waited = 0.
@@ -1231,6 +1259,11 @@ class _LinkProtocol(QuicConnectionProtocol):
         if self.authorized and self.game_access and not self.terminated:
             return self._reassembler.receive(event.data, self._loop.time())
         return None
+
+    def _measure_received_datagram(self, frame: bytes) -> None:
+        trace = self._packet_mix_trace
+        if trace is not None and trace.capture.active:
+            trace.count_datagram_frame("received", frame)
 
 
 class _HostProtocol(_LinkProtocol):
@@ -1312,6 +1345,7 @@ class _HostProtocol(_LinkProtocol):
                     action.deadline = None
                     self._actions.pop(event.stream_id)
         elif isinstance(event, events.DatagramFrameReceived):
+            self._measure_received_datagram(event.data)
             if event.data.startswith(_HEARTBEAT_HEADER):
                 payload = event.data[_FRAGMENT_HEADER.size:]
                 if (self.guest_id is not None and self.host._protocols.get(self.guest_id) is self
@@ -1979,6 +2013,7 @@ class _ClientProtocol(_LinkProtocol):
             if action is not None and not action.response.done():
                 action.response.set_exception(LinkError("application request stream closed"))
         elif isinstance(event, events.DatagramFrameReceived):
+            self._measure_received_datagram(event.data)
             header = event.data[:_FRAGMENT_HEADER.size]
             if header == _HEARTBEAT_HEADER:
                 payload = event.data[_FRAGMENT_HEADER.size:]

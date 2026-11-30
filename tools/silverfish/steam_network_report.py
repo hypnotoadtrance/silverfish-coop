@@ -82,7 +82,7 @@ class _Traffic:
     frame_timing: dict[str, int] = field(default_factory=dict)
     slowest_frame_interval: dict | None = None
 
-    def add(self, seconds, counters, rtt, group, link_activity, steam_activity, peers, packet_mix, frame_timing):
+    def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix, frame_timing):
         sent, send_bytes, received, receive_bytes = counters
         self.seconds += seconds
         self.samples += 1
@@ -99,7 +99,8 @@ class _Traffic:
         send_peak = seconds >= SAMPLE_SECONDS and (self.peak_send_bps is None or send_bps > self.peak_send_bps)
         receive_peak = seconds >= SAMPLE_SECONDS and (self.peak_receive_bps is None or receive_bps > self.peak_receive_bps)
         if send_peak or receive_peak or frame_peak:
-            interval = {"seconds": round(seconds, 3), "map": group[0], "lobby_members": group[1],
+            interval = {"seconds": round(seconds, 3), "started_unix_ms": window_ms[0], "ended_unix_ms": window_ms[1],
+                        "map": group[0], "lobby_members": group[1],
                         "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
                         "link_activity": link_activity, "steam_activity": steam_activity, "by_peer": peers}
             if packet_mix:
@@ -157,6 +158,7 @@ class _Report:
         self.total = _Traffic()
         self.groups = {}
         self.previous = None
+        self.epoch_offset = time.time() - time.monotonic()
 
     def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None):
         packets, lobby_members = counters[:4], counters[4]
@@ -204,8 +206,11 @@ class _Report:
             group = None, None
         if group not in self.groups:
             self.groups[group] = _Traffic()
-        self.groups[group].add(elapsed, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity, frame_timing)
-        self.total.add(elapsed, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity, frame_timing)
+        window_ms = (round((last_time + self.epoch_offset) * 1000), round((now + self.epoch_offset) * 1000))
+        self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
+                               peer_activity, mix_activity, frame_timing)
+        self.total.add(elapsed, window_ms, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity,
+                       frame_timing)
 
     def result(self, role, version):
         return {

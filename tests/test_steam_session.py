@@ -54,7 +54,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scanlines, b"".join(b"\0" + pixels[i:i + 128] for i in range(0, len(pixels), 128)))
 
     def test_network_report_groups_stable_samples_and_keeps_travel_traffic_in_totals(self):
-        report = steam_network_report._Report()
+        with patch.object(time, "time", return_value=1010), patch.object(time, "monotonic", return_value=10):
+            report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit"}
         first = {"keepalive_probes_acked": 7, "keepalive_rtt_us": 95_000,
@@ -89,7 +90,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stable["steam_activity"], {"full_receive_batches": 4})
         self.assertEqual(travel["steam_activity"], {"send_rejected_bytes": 100})
         self.assertEqual(result["overall"]["steam_activity"], {"full_receive_batches": 4, "send_rejected_bytes": 100})
-        peak = {"map": OBSERVATORY, "lobby_members": 3, "seconds": 1, "link_activity": stable["link_activity"],
+        peak = {"map": OBSERVATORY, "lobby_members": 3, "seconds": 1,
+                "started_unix_ms": 1_010_000, "ended_unix_ms": 1_011_000, "link_activity": stable["link_activity"],
                 "steam_activity": stable["steam_activity"], "sent_bytes": 200, "received_bytes": 900,
                 "heartbeat_rtt_us": 42_000, "by_peer": {}}
         self.assertEqual(result["overall"]["peak_receive_interval"], peak)
@@ -164,11 +166,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         report.sample(2, {**frame, "transport": totals}, (8, 800, 750, 820_000, 4),
                       {"receive_unforwarded_bytes": 5_000},
                       {"1": (3, 300, 500, 650_000), "2": (5, 500, 250, 170_000)},
-                      packet_mix={"received_datagram_bytes": 420_000, "sent_ack_only_packets": 6})
+                      packet_mix={"received_datagram_bytes": 420_000, "sent_ack_only_packets": 6,
+                                  "received_drop_pose_frame_bytes": 18_000, "received_prop_pose_frame_bytes": 7_000})
         report.sample(3, {**frame, "transport": totals}, (8, 800, 751, 820_150, 4),
                       {"receive_unforwarded_bytes": 5_000},
                       {"1": (3, 300, 500, 650_000), "2": (5, 500, 251, 170_150)},
                       packet_mix={"received_datagram_bytes": 420_000, "sent_ack_only_packets": 6,
+                                  "received_drop_pose_frame_bytes": 18_000, "received_prop_pose_frame_bytes": 7_000,
                                   "received_control_only_bytes": 150})
         overall = report.result("guest", VERSION)["overall"]
         self.assertEqual(overall["mean_relay_queue_wait_us"], 20_000)
@@ -177,9 +181,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peak["link_activity"], totals)
         self.assertEqual(peak["steam_activity"], {"receive_unforwarded_bytes": 5_000})
         self.assertEqual(peak["quic_packet_mix"],
-                         {"received_datagram_bytes": 420_000, "sent_ack_only_packets": 6})
+                         {"received_datagram_bytes": 420_000, "sent_ack_only_packets": 6,
+                          "received_drop_pose_frame_bytes": 18_000, "received_prop_pose_frame_bytes": 7_000})
         self.assertEqual(overall["quic_packet_mix"], {
             "received_datagram_bytes": 420_000, "sent_ack_only_packets": 6,
+            "received_drop_pose_frame_bytes": 18_000, "received_prop_pose_frame_bytes": 7_000,
             "received_control_only_bytes": 150,
         })
         self.assertEqual({peer: row["received_bytes"] for peer, row in peak["by_peer"].items()},
