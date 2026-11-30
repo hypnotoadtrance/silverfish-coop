@@ -10,6 +10,7 @@
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
 #include "stock_actor_reference.hpp"
+#include "stock_door.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
@@ -1954,6 +1955,22 @@ namespace silverfish::shared_loot
         };
         HostVehicleLid host_vehicle_lid;
 
+        struct VehicleLidTarget;
+        thread_local VehicleLidTarget* active_vehicle_lid{};
+        struct VehicleLidTarget
+        {
+            Unreal::FWeakObjectPtr actor, component;
+            std::optional<double> roll;
+            bool seen{};
+
+            VehicleLidTarget(Unreal::UObject* crate, Unreal::UObject* lid) : actor(crate), component(lid)
+            {
+                active_vehicle_lid = this;
+            }
+
+            ~VehicleLidTarget() { active_vehicle_lid = nullptr; }
+        };
+
         const authored_loot::Profile* resident_crate_profile(Unreal::UObject* actor, Unreal::UWorld* world,
             bool known_only = false, bool include_vehicle = false)
         {
@@ -2050,6 +2067,34 @@ namespace silverfish::shared_loot
         return activations.find(rows, RC::to_wstring(id)) < 0 ? Result::replenished : Result::retained;
     }
 
+    bool capturing_resident_vehicle_lid()
+    {
+        return active_vehicle_lid && opening;
+    }
+
+    void capture_resident_vehicle_lid(Unreal::UObject* actor, Unreal::UObject* component,
+        const std::array<double, 3>& location, const std::array<double, 3>& rotation, float seconds)
+    {
+        if (!capturing_resident_vehicle_lid() || !actor || !component) return;
+        auto& target = *active_vehicle_lid;
+        const auto& context = opening->context;
+        if (target.actor.Get() != actor || target.component.Get() != component || context.crate != actor ||
+            object_field(actor, STR("SM_Prop_Cabinet_Small_Door_01")) != component ||
+            component->GetOuterPrivate() != actor || std::abs(seconds - .3f) >= .002f ||
+            !vehicle_roll_valid(*context.profile, rotation[2]) ||
+            std::abs(rotation[0]) >= .05 || std::abs(rotation[1]) >= .05) return;
+        auto* relative = field<Unreal::FStructProperty>(component, STR("RelativeLocation"));
+        if (!relative || relative->GetSize() != sizeof(Unreal::FVector) ||
+            relative->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Vector"))) return;
+        const auto& actual = *relative->ContainerPtrToValuePtr<Unreal::FVector>(component);
+        if (!(std::hypot(actual.X() - location[0], actual.Y() - location[1], actual.Z() - location[2]) < .05))
+            return;
+        // Both cooked trunk classes dispatch one stock move for the exact lid.
+        if (target.seen) target.roll.reset();
+        else target.roll = rotation[2];
+        target.seen = true;
+    }
+
     template <bool guest>
     static std::optional<ResidentRoll> open_resident_crate_on_seat(Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, Unreal::UObject* save, ResidentOpenPhases* phases)
@@ -2083,6 +2128,11 @@ namespace silverfish::shared_loot
         }
         const bool vehicle_pry = !guest && current->host_vehicle_pry && authored_resident_vehicle(*profile);
         const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile, phases};
+        std::optional<VehicleLidTarget> target;
+        if constexpr (!guest)
+            if (authored_resident_vehicle(*profile))
+                if (auto* component = vehicle_lid(actor); component && native_stock_door::observe_component_motion())
+                    target.emplace(actor, component);
         const auto result = run_open<guest>(nullptr,
             {address(actor), address(press.pawn), address(press.component), address(save), address(save)},
             report.trait != "none", static_cast<std::int64_t>(press.sequence), false, vehicle_pry, 0, &resident);
@@ -2094,7 +2144,11 @@ namespace silverfish::shared_loot
         if (!result.ok) report.error = result.detail;
         if constexpr (!guest)
             if (result.ok && authored_resident_vehicle(*profile))
-                host_vehicle_lid = {world, actor, report.name, Clock::now() + std::chrono::seconds{6}};
+            {
+                if (target) report.lid_roll = target->roll;
+                if (!report.lid_roll)
+                    host_vehicle_lid = {world, actor, report.name, Clock::now() + std::chrono::seconds{6}};
+            }
         return report;
     }
 

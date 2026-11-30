@@ -49,7 +49,12 @@ namespace silverfish::shared_loot
         std::string_view trait;
         int trait_calls{};
         bool invoked{}, looted{};
+        std::optional<double> lid_roll;
     };
+
+    bool capturing_resident_vehicle_lid();
+    void capture_resident_vehicle_lid(RC::Unreal::UObject* actor, RC::Unreal::UObject* component,
+        const std::array<double, 3>& location, const std::array<double, 3>& rotation, float seconds);
 
     // The isolated fixture requests this for one exact resident press. Spawn
     // time is part of stock time, and an unreached phase retains its zero value.

@@ -5404,6 +5404,8 @@ namespace
             lucky ? roll->trait : "none", std::to_string(roll ? roll->trait_calls : 0), "0",
             std::to_string(rows.size()), roll && roll->invoked ? "1" : "0",
             accepted ? fields[4] : "-", "0", accepted ? "1" : "0"});
+        if (accepted && roll && roll->lid_roll)
+            append_loot_columns(output, {"native-loot-lid-target", std::format("{:.6f}", *roll->lid_roll)});
         for (const auto& row : rows) append_resident_loot_item(output, row);
         return output;
     }

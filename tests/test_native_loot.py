@@ -849,6 +849,37 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(host.party[native_loot.STATE_KEY][crate]["escrow"]["pending"])
                 host.checkpoint_native.assert_not_awaited()
 
+    async def test_resident_host_trunk_target_commits_without_waiting_for_animation(self):
+        crate = next(name for name, area in CRATES.items() if native_loot.resident_vehicle(name, area))
+        area, angle = CRATES[crate], 88.5
+        host = self.host(area)
+        host.resident_native_host = True
+        host.zone_epoch = "e" * 32
+        opening = host.last_game = self.game(area, sequence=15, save_scope="f" * 32)
+
+        async def open_crate(action, pawn, target, slot, memory, press, map_path, *, timeout):
+            self.assertEqual((action, pawn, target, memory, press, map_path),
+                             ("native-loot-open", PAWN, crate, "memory-escrow", "8", area))
+            return {"state": "hosting", "map": area, native_loot.OPEN_REPLY_BYTES: 200, "native_loot": {
+                "action": "open", "map": area, "pawn": pawn, "crate": target, "status": "opened",
+                "escrow_slot": slot, "ok": True, "invoked": True, "looted": True, "memory_escrow": True,
+                "trait_calls": 1, "items": [], "item_count": 0, "lucky_looter": False, "trait_source": "none",
+                "lid_target": angle,
+            }}
+
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=open_crate))
+        with patch.object(native_loot, "_settled_native_lid", AsyncMock()) as settle:
+            accepted = await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                                 defer_save=True, resident_press=8)
+            settle.assert_not_awaited()
+        self.assertIs(host.last_game, opening)
+        public = accepted["native_loot_roll"]
+        self.assertEqual(public["lid_roll"], angle)
+        self.assertNotIn("lid_source", public)
+        host.control.event.assert_called_once_with("native_loot_roll_accepted", **public,
+                                                   lid_source="stock_move_target", bridge_reply_bytes=200)
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_resident_host_claim_uses_selected_stock_save_once_without_guest_grant(self):
         area = CROSSROADS
         item = {**ITEM, "ammo": -1, "transform": {"position": [3, 4, 5], "rotation": [0, 0, 0], "scale": [1, 1, 1]}}

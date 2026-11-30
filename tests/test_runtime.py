@@ -615,6 +615,28 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
             await bridge.command(*request)
         self.assertIs(bridge._local_status, published)
 
+    def test_resident_host_trunk_open_accepts_one_qualified_stock_move_target(self):
+        crate = next(crate for crate, area in runtime.AUTHORED_CRATES.items()
+                     if native_loot.resident_vehicle(crate, area) and crate.startswith("Loot_Car_02_BP_C "))
+        area, pawn, slot = runtime.AUTHORED_CRATES[crate], "Player_FP_C exact participant", "stock-escrow"
+        request = ("r", "native-loot-open", pawn, crate, slot, "memory-escrow", "8", area)
+        row = ("native-loot", "open", area, crate, pawn, "1", "opened", "1", "0", "none", "1",
+               "0", "0", "1", slot, "0", "1")
+        header = "native-loot-open-reply\t1\nack\tr\taccepted\topened\n" + "\t".join(row) + "\n"
+        tag = native_loot.LID_TARGET_REPLY
+        parse = runtime._parse_local_stock_loot
+        reply = header + f"{tag}\t91.000000\n"
+        self.assertEqual(parse(reply, request, opening=True)["native_loot"]["lid_target"], 91.0)
+        self.assertNotIn("lid_target", parse(header, request, opening=True)["native_loot"])
+        for invalid in (f"{tag}\t91.000001\n", f"{tag}\tNaN\n", f"{tag}\t-\n",
+                        f"{tag}\t89\n{tag}\t90\n"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "malformed"):
+                parse(header + invalid, request, opening=True)
+        with self.assertRaisesRegex(RuntimeError, "malformed"):
+            parse(reply, request[:-2], opening=True)
+        with self.assertRaisesRegex(RuntimeError, "invalid scope"):
+            parse(reply, (*request[:-1], OBSERVATORY), opening=True)
+
     def test_resident_crate_replenishment_reply_is_bound_to_the_visit_and_asked_crate(self):
         crate = runtime.native_loot.CRATE
         area = runtime.AUTHORED_CRATES[crate]

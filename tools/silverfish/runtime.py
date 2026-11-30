@@ -1183,11 +1183,20 @@ def _parse_local_stock_loot(raw: str, request: tuple[str, ...], *, opening: bool
         raise RuntimeError("The local stock loot reply had an invalid inspection result")
     try:
         proof = _parse_stock_loot_receipt(row)
-        if proof["item_count"] != len(rows) - 3 or any(
-            len(item) != 14 or item[0] != "native-loot-item" for item in rows[3:]
+        items = rows[3:]
+        if items and items[0][0] == native_loot.LID_TARGET_REPLY:
+            target = items.pop(0)
+            lid = native_loot.random_lid(crate)
+            if (not resident_open or not proof["ok"] or not proof["invoked"] or not proof["looted"] or not lid
+                    or not native_loot.resident_vehicle(crate, proof["map"]) or len(target) != 2
+                    or not native_loot.valid_lid_angle(lid, angle := _finite(target[1]))):
+                raise ValueError("Invalid stock trunk lid target")
+            proof["lid_target"] = angle
+        if proof["item_count"] != len(items) or any(
+            len(item) != 14 or item[0] != "native-loot-item" for item in items
         ):
             raise ValueError("Incomplete stock loot item receipt")
-        proof["items"] = [_parse_stock_loot_item(item) for item in rows[3:]]
+        proof["items"] = [_parse_stock_loot_item(item) for item in items]
     except ValueError as error:
         raise RuntimeError("The local stock loot reply was malformed") from error
     return {"state": "hosting", "map": proof["map"], "native_loot": proof, "ack": {

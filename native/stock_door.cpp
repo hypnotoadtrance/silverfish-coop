@@ -1,4 +1,5 @@
 #include "stock_door.hpp"
+#include "shared_loot.hpp"
 #include "interaction_input.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
@@ -463,24 +464,31 @@ namespace
             move_hook = fn->RegisterPreHook(
                 [fn, component, location, rotation, duration, action, latent, link, target](
                     U::UnrealScriptFunctionCallableContext& call, void*) {
-                    if (!U::IsInGameThreadRaw() || (!dispatching && !local_host.world.Get()) ||
+                    if (!U::IsInGameThreadRaw()) return;
+                    const bool vehicle = silverfish::shared_loot::capturing_resident_vehicle_lid();
+                    const bool door = dispatching || local_host.world.Get();
+                    if ((!door && !vehicle) ||
                         (call.TheStack.Node() != fn && call.TheStack.CurrentNativeFunction() != fn)) return;
                     const auto* parameters = call.TheStack.Locals();
                     if (!parameters || *action->ContainerPtrToValuePtr<std::uint8_t>(parameters) != 0) return;
                     const auto* continuation = latent->ContainerPtrToValuePtr<void>(parameters);
                     // Cooked BasicDoor_Master open/close MoveComponentTo continuations.
                     const auto linkage = link->GetPropertyValueInContainer(continuation);
-                    if (linkage != 163 && linkage != 15) return;
+                    const bool door_continuation = door && (linkage == 163 || linkage == 15);
+                    if (!vehicle && !door_continuation) return;
                     const bool open = linkage == 163;
                     auto* actor = read_object(target, continuation);
                     auto* hinge = read_object(component, parameters);
-                    if (!actor || !hinge || (dispatching && (dispatching->actor.Get() != actor ||
-                        dispatching->hinge.Get() != hinge || dispatching->open != open))) return;
+                    if (!actor || !hinge) return;
                     const auto seconds = duration->GetPropertyValue(duration->ContainerPtrToValuePtr<float>(parameters));
                     const auto destination = vector(location, parameters);
                     const auto angles = vector(rotation, parameters);
                     if (!std::isfinite(seconds) || seconds < .06 || seconds > 3 ||
                         !bounded(destination, 10000) || !bounded(angles, 360)) return;
+                    if (vehicle)
+                        silverfish::shared_loot::capture_resident_vehicle_lid(actor, hinge, destination, angles, seconds);
+                    if (!door_continuation || (dispatching && (dispatching->actor.Get() != actor ||
+                        dispatching->hinge.Get() != hinge || dispatching->open != open))) return;
                     if (dispatching)
                     {
                         if (position_matches(destination, dispatching->pivot))
@@ -557,6 +565,11 @@ namespace
 
 namespace silverfish::native_stock_door
 {
+    bool observe_component_motion()
+    {
+        return U::IsInGameThreadRaw() && observe_stock_motion();
+    }
+
     bool qualified_seat(const Seat& seat)
     {
         return own_seat(seat);

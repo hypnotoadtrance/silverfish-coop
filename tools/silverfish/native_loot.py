@@ -49,6 +49,7 @@ FORCED_ROLL_STATUS = "opened_fixture_seeded"
 SPECIAL_MEMORY_CAPABILITY = "native_loot_special_memory"
 INSPECTION_BYTES = "native_loot_inspection_reply_bytes"
 OPEN_REPLY_BYTES = "native_loot_open_reply_bytes"
+LID_TARGET_REPLY = "native-loot-lid-target"
 CLAIM = "native-loot-claim"
 CLAIM_ORIGIN_PENDING = "native_loot_origin_pending"
 CLAIM_REPLY_HEADER = "native-pickup-claim-reply\t1\n"
@@ -1387,15 +1388,22 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
                     "trait_calls": proof["trait_calls"], "items": items, "escrow": frame}
             if runtime_crate(crate):
                 roll["runtime_visit"] = host.zone_epoch
+            lid_evidence = {}
             if lid := random_lid(crate):
-                # The compact resident open receipt carries stock outcome only. The
-                # authoritative game frame identifies the baseline for lid readback.
-                opening = host.last_game if resident_open else snapshot
-                settled = await _settled_native_lid(bridge, opening, crate, lid)
                 if resident_open and host.zone_epoch != epoch:
-                    raise RuntimeError("The stock trunk visit changed before lid settlement")
-                roll[lid[0]] = settled["native_loot_crates"][crate][lid[0]]
-                host.last_game, host.last_seen = settled, time.monotonic()
+                    raise RuntimeError("The stock trunk visit changed before lid confirmation")
+                angle = proof.get("lid_target")
+                if resident_open and valid_lid_angle(lid, angle):
+                    roll[lid[0]] = angle
+                    lid_evidence = {"lid_source": "stock_move_target"}
+                else:
+                    opening = host.last_game if resident_open else snapshot
+                    settled = await _settled_native_lid(bridge, opening, crate, lid)
+                    if resident_open and host.zone_epoch != epoch:
+                        raise RuntimeError("The stock trunk visit changed before lid settlement")
+                    roll[lid[0]] = settled["native_loot_crates"][crate][lid[0]]
+                    lid_evidence = {"lid_source": "settled_readback"}
+                    host.last_game, host.last_seen = settled, time.monotonic()
             if memory_escrow:
                 candidate = copy_pending_loot(host.party, STATE_KEY, KEY_UNLOCKS,
                                               character=character if tool_receipt else None)
@@ -1421,7 +1429,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             host.party = candidate
             host.native_checkpoint_unsafe = False
             if memory_escrow:
-                host.control.event("native_loot_roll_accepted", **result["native_loot_roll"],
+                host.control.event("native_loot_roll_accepted", **result["native_loot_roll"], **lid_evidence,
                                    bridge_reply_bytes=snapshot.get(OPEN_REPLY_BYTES))
             else:
                 host.control.event("native_loot_roll_committed", revision=revision, **result["native_loot_roll"])
