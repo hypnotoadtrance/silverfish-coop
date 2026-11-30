@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import zlib
 
 from tools.silverfish import (
-    direct_ip, embedded_startup, link, native_title_entry, runtime, service, steam_browser, steam_network_report, steam_session,
+    direct_ip, embedded_startup, link, native_title_entry, runtime, service, steam_browser,
+    steam_network_report, steam_session,
 )
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
@@ -238,6 +239,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         report = runtime.read_json(output)
         guest_report = runtime.read_json(guest_output)
         self.assertEqual(report["overall"]["received_messages"], 2)
+        self.assertNotIn("interaction_timing", report)
+        self.assertNotIn("interaction_timing", guest_report)
         self.assertEqual(report["overall"]["received_bytes"], len(payload) + len(visiting_payload) + 2 * _HEADER.size)
         self.assertEqual(report["overall"]["by_peer"]["1"]["received_bytes"], guest_report["overall"]["sent_bytes"])
         self.assertEqual(guest_report["overall"]["sent_messages"], 1)
@@ -260,6 +263,73 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(HOST), output.read_text())
         self.assertNotIn(str(GUEST), output.read_text())
         self.assertNotIn(str(GUEST + 20), output.read_text())
+
+    async def test_steam_timing_measures_stock_request_on_both_sides_of_the_tunnel(self):
+        _, host, _ = await self.start(HOST)
+        _, guest, _ = await self.start(GUEST)
+        reports = {}
+        for side, session in (("host", host), ("guest", guest)):
+            session.work = self.directory / side
+            session.work.mkdir()
+            (session.work / steam_network_report.ENABLE_FILE).touch()
+            reports[side] = session.work / steam_network_report.REPORT_FILE
+        identity = link.make_server_identity()
+        store = self.enterContext(CampaignStore(self.directory / "campaign"))
+        host_control = self.enterContext(Control(host.work / "run", resident=True))
+        guest_control = self.enterContext(Control(guest.work / "run", resident=True))
+        authority = service.Host(store, host_control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        epoch = "a" * 32
+        authority.last_game = {"state": "hosting", "map": OBSERVATORY}
+        authority.zone_epoch = epoch
+        authority.authenticated_guest = Mock(return_value=("guest", "fixture-character"))
+        request = {"guest_id": "fixture-guest", "credential": "x" * 32, "character_id": "fixture-character",
+                   "protocol_version": service.PROTOCOL, "game_build": BUILD}
+
+        def admit(payload):
+            if payload != request:
+                return {"accepted": False, "reason": "guest_unavailable"}
+            return {"accepted": True, "character_id": request["character_id"]}
+
+        async def dispatch():
+            await authority.native_request_ready.wait()
+            await authority.service_guest_native_requests(Mock())
+
+        loose = service.native_loose_pickup
+        self.enterContext(patch.object(loose, "claim", AsyncMock(return_value={"fixture": "private_item"})))
+        async with host.playing(role="host", network_run=host_control.run):
+            server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, admit,
+                                           on_request=authority.enqueue_native_request)
+            self.addAsyncCleanup(server.close)
+            await host.transport.host(server.address[1], fingerprint=sha256(identity.certificate_pem.encode()).hexdigest())
+            route = guest._route = await guest.transport.join(LOBBY)
+            async with asyncio.TaskGroup() as actions:
+                queued = actions.create_task(dispatch())
+                async with guest.playing(route.host, route.port, role="guest", network_run=guest_control.run):
+                    wire = await link.start_client()
+                    self.addAsyncCleanup(wire.close)
+                    answer = await wire.connect(route.host, route.port, identity.certificate_pem, request)
+                    self.assertTrue(answer["accepted"])
+                    client = service.Client(guest_control, wire, request, Mock())
+                    client.zone_epoch, client.expected_zone, client.host_session = epoch, OBSERVATORY, "session"
+                    client.last_game = {"state": "connected", "map": OBSERVATORY}
+                    target = f"loose:{OBSERVATORY}.Observitory_P:PersistentLevel.Case_Test_C_1"
+                    self.assertEqual(await client.gameplay_action(loose.CLAIM, "b" * 32, target),
+                                     {"fixture": "private_item"})
+                    await queued
+                    self.assertFalse(any(report.exists() for report in reports.values()))
+                    await wire.close()
+            await server.close()
+        host_timing, guest_timing = (runtime.read_json(reports[side])["interaction_timing"]
+                                     for side in ("host", "guest"))
+        self.assertEqual(host_timing["host_queue_wait"]["pickup"]["accepted"], 1)
+        self.assertEqual(host_timing["host_settlement"]["pickup"]["accepted"], 1)
+        self.assertEqual(guest_timing["guest_round_trip"]["pickup"]["accepted"], 1)
+        self.assertNotIn("guest_round_trip", host_timing)
+        self.assertNotIn("host_settlement", guest_timing)
+        for report in reports.values():
+            self.assertNotIn("private_item", report.read_text())
+            self.assertNotIn(request["guest_id"], report.read_text())
 
     async def start(self, peer, *, native_title=False):
         api = self.platform.client(peer)

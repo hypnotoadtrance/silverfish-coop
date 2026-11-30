@@ -10,7 +10,7 @@ from unittest.mock import ANY, AsyncMock, Mock, call, patch
 import uuid
 
 from tools.silverfish import (
-    gameplay_snapshot, guest_request_scope, guest_weapon_profiles, native_flashlight, native_guest_weapon,
+    gameplay_snapshot, guest_request_scope, guest_weapon_profiles, interaction_timing, native_flashlight, native_guest_weapon,
     native_loot, native_pickup_audio,
     native_player_avatar, native_stock_door, native_world_loot,
     runtime, service,
@@ -2645,6 +2645,79 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.pickup_audio.frame.return_value = None
         host.control = Mock()
         return host
+
+    async def test_report_separates_guest_pickup_reply_host_queue_and_settlement(self):
+        loose = service.native_loose_pickup
+        host = self.host_native_queue()
+        clock_ms = 0
+        queued = asyncio.Event()
+        target = f"loose:{OBSERVATORY}.Observitory_P:PersistentLevel.Case_Test_C_1"
+
+        async def request(payload, *, timeout):
+            nonlocal clock_ms
+            clock_ms = 10
+            queued.set()
+            reply = await host.enqueue_native_request("private-guest", payload)
+            clock_ms = 120
+            return reply
+
+        async def claim(*args):
+            nonlocal clock_ms
+            clock_ms = 80
+            return {"specimen": "private-item"}
+
+        client = self.guest(request)
+        client.transport.connected = True
+        client.zone_epoch, client.expected_zone, client.host_session = "a" * 32, OBSERVATORY, "session"
+        client.last_game = {"state": "connected", "map": OBSERVATORY}
+        with (interaction_timing.capture() as timing,
+              patch.object(interaction_timing, "perf_counter_ns", side_effect=lambda: clock_ms * 1_000_000),
+              patch.object(interaction_timing, "time_ns", return_value=1_234_000_000),
+              patch.object(loose, "claim", side_effect=claim)):
+            action = asyncio.create_task(client.gameplay_action(loose.CLAIM, "b" * 32, target))
+            self.addAsyncCleanup(self.cancel_wait, action)
+            await asyncio.wait_for(queued.wait(), .5)
+            clock_ms = 35
+            await host.service_guest_native_requests(Mock())
+            self.assertEqual(await action, {"specimen": "private-item"})
+        self.assertIsNone(interaction_timing.active.get())
+        measured = timing.result()
+        for stage, elapsed, bucket in (("guest_round_trip", 120_000, 5), ("host_queue_wait", 25_000, 1),
+                                       ("host_settlement", 45_000, 2)):
+            row = measured[stage]["pickup"]
+            self.assertEqual((row["accepted"], row["refused"], row["incomplete"]), (1, 0, 0))
+            self.assertEqual((row["mean_us"], row["max_us"], row["max_ended_unix_ms"]), (elapsed, elapsed, 1234))
+            self.assertEqual(sum(row["buckets"]), 1)
+            self.assertEqual(row["buckets"][bucket], 1)
+        self.assertNotIn("private", str(measured))
+        self.assertNotIn(target, str(measured))
+
+    async def test_timing_reports_busy_cancelled_and_refused_requests_separately(self):
+        host = self.host_native_queue()
+        host.native_requests = asyncio.Queue(maxsize=1)
+        action = service.native_loose_pickup.CLAIM
+        request = {"action": action, "target": "item", "operation_id": "claim"}
+        with interaction_timing.capture() as timing:
+            waiting = asyncio.create_task(host.enqueue_native_request("guest", request))
+            self.addAsyncCleanup(self.cancel_wait, waiting)
+            await host.native_request_ready.wait()
+            self.assertEqual(await host.enqueue_native_request("other", request),
+                             {"ok": False, "error": "native_actions_busy"})
+            await self.cancel_wait(waiting)
+            await host.service_guest_native_requests(Mock())
+            refusal = asyncio.create_task(host.enqueue_native_request("guest", request))
+            self.addAsyncCleanup(self.cancel_wait, refusal)
+            await host.native_request_ready.wait()
+            with patch.object(service.native_loose_pickup, "claim", side_effect=service.party.RuleError("already_claimed")):
+                await host.service_guest_native_requests(Mock())
+            self.assertEqual(await refusal, {"ok": False, "error": "already_claimed"})
+        measured = timing.result()
+        self.assertEqual(measured["host_queue_busy"], {"pickup": 1})
+        self.assertEqual(measured["host_queue_wait"]["pickup"]["incomplete"], 1)
+        self.assertEqual(measured["host_queue_wait"]["pickup"]["accepted"], 1)
+        self.assertEqual(measured["host_settlement"]["pickup"]["refused"], 1)
+        self.assertEqual(measured["host_settlement"]["pickup"]["accepted"], 0)
+        self.assertFalse(timing.pending)
 
     async def test_host_reserves_two_requests_for_each_ready_guest(self):
         host = MultiHost.__new__(MultiHost)

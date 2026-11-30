@@ -20,7 +20,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 
-from . import gameplay_snapshot, guest_request_scope, guest_weapon_profiles, native_board_contract
+from . import gameplay_snapshot, guest_request_scope, guest_weapon_profiles, interaction_timing, native_board_contract
 from . import (direct_ip, link, matrix_service, native_authored_pickup, native_blue, native_broker, native_computer_board, native_dialogue, native_downed_markers,
                native_dream, native_enemy_loot, native_enemy_shells, native_finite_shop, native_flood_jammer, native_lenny,
                native_gold, native_green, native_guest_armor, native_guest_clock, native_guest_consumable, native_guest_npc, native_guest_stack_drop,
@@ -102,6 +102,23 @@ _TIMED_INTERACTIONS = (frozenset({"native-loot-inspect", "native-loot-open", "na
                                   native_authored_pickup.ACTION, native_loose_pickup.CLAIM, native_loot.LOCKPICK,
                                   native_resident_placed_pickup.ACTION, *resident_drops.ACTIONS})
                        if os.environ.get("SILVERFISH_COOP_TITLE_FIXTURES") == "1" else frozenset())
+_INTERACTION_CATEGORIES = {
+    "native-loot-inspect": "container_inspect",
+    "native-loot-open": "container_open",
+    native_crate_outcome.REPORT: "container_open",
+    native_loot.CLAIM: "pickup",
+    native_authored_pickup.ACTION: "pickup",
+    native_loose_pickup.CLAIM: "pickup",
+    native_resident_placed_pickup.ACTION: "pickup",
+    native_stock_enemy_drops.CLAIM: "pickup",
+    native_loot.LOCKPICK: "lockpick",
+    native_stock_door.ACTION: "door",
+    native_stock_switch.ACTION: "device",
+    native_stock_switch.REPORT: "device",
+    native_resident_combat.SHOT: "weapon_shot",
+    native_resident_combat.CONTACT: "weapon_contact",
+    native_resident_combat.MELEE: "melee",
+}
 _NATIVE_REQUESTS_PER_PASS = 3
 _NATIVE_REQUEST_CAPACITY = 8
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
@@ -3071,14 +3088,27 @@ class Host:
 
     async def enqueue_native_request(self, guest_id: str, request: dict) -> dict:
         future = asyncio.get_running_loop().create_future()
+        timing = interaction_timing.active.get()
+        category = _INTERACTION_CATEGORIES.get(request["action"]) if timing else None
         try:
             self.native_requests.put_nowait((guest_id, request, future))
         except asyncio.QueueFull:
+            if category:
+                timing.host_busy(category)
             return {"ok": False, "error": "native_actions_busy"}
-        if request["action"] in _TIMED_INTERACTIONS:
-            self.control.event("host_interaction_queued", action=request["action"], operation_id=request["operation_id"])
-        self.native_request_ready.set()
-        return await future
+        if category:
+            timing.host_admitted(future, category)
+        accepted = None
+        try:
+            if request["action"] in _TIMED_INTERACTIONS:
+                self.control.event("host_interaction_queued", action=request["action"], operation_id=request["operation_id"])
+            self.native_request_ready.set()
+            reply = await future
+            accepted = reply.get("ok") is True
+            return reply
+        finally:
+            if category:
+                timing.host_returned(future, accepted)
 
     def native_request_peers(self) -> Iterable[str]:
         return ()
@@ -3120,6 +3150,8 @@ class Host:
             self.native_request_ready.clear()
         if future.cancelled():
             return
+        if timing := interaction_timing.active.get():
+            timing.host_started(future)
         action = request["action"]
         timed = action in _TIMED_INTERACTIONS
         crate_visit = self.last_game.get("map"), self.zone_epoch
@@ -7346,7 +7378,10 @@ class Client:
         timed = action in _TIMED_INTERACTIONS
         if timed:
             self.control.event("guest_interaction_sent", action=action, operation_id=operation_id)
-        reply = await self.transport.request(request, timeout=timeout)
+        timing = interaction_timing.active.get()
+        category = _INTERACTION_CATEGORIES.get(action) if timing else None
+        pending = self.transport.request(request, timeout=timeout)
+        reply = await (timing.guest_request(category, pending) if category else pending)
         if timed:
             self.control.event("guest_interaction_received", action=action, operation_id=operation_id, ok=reply.get("ok"))
         if not reply.get("ok"):

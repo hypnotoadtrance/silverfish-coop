@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 import time
 
+from . import interaction_timing
 from .control import resident_status
 from .link import measure_quic_packet_mix
 from .local_bridge import SteamFrameTiming
@@ -246,7 +247,8 @@ async def capture(work, run, transport, role):
             sample()
 
     try:
-        with transport.measure_peer_traffic(), measure_quic_packet_mix() as packet_mix:
+        with (transport.measure_peer_traffic(), measure_quic_packet_mix() as packet_mix,
+              interaction_timing.capture() as interactions):
             sample()
             watcher = asyncio.create_task(watch())
             try:
@@ -262,5 +264,8 @@ async def capture(work, run, transport, role):
         total = report.total
         if total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix or total.frame_timing:
             # The opt-in report is written once after the session, outside the engine thread.
+            result = report.result(role, transport.version)
+            if measured := interactions.result():
+                result["interaction_timing"] = measured
             with suppress(OSError):
-                await asyncio.to_thread(write_json, work / REPORT_FILE, report.result(role, transport.version))
+                await asyncio.to_thread(write_json, work / REPORT_FILE, result)
