@@ -154,6 +154,12 @@ class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(client.stopping)
 
     async def test_quic_orderly_end_is_generation_bound_and_survives_transport_close(self):
+        await self.verify_quic_end(False, "host_session_ended")
+
+    async def test_quic_interruption_is_distinct_from_orderly_end(self):
+        await self.verify_quic_end(True, "host_session_interrupted")
+
+    async def verify_quic_end(self, recovery, expected):
         identity = link.make_server_identity()
         request = {"protocol_version": 1, "game_build": "test", "guest_id": "guest",
                    "character_id": "scout", "credential": "authority"}
@@ -170,11 +176,16 @@ class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
         reply = await transport.connect(*relay.address, identity.certificate_pem, request)
         self.assertTrue(reply["accepted"])
         self.assertIsNone(transport.session_end)
-        self.assertEqual(await relay.announce_session_end(SESSION, 17), 1)
+        self.assertEqual(await relay.announce_session_end(SESSION, 17, recovery=recovery), 1)
         await relay.close()
         client = Client.__new__(Client)
         client.transport, client.host_session, client.control = transport, SESSION, Mock()
         client.stopping, client.session_stop_reason = False, None
+        client.host_session = EPOCH
+        self.assertFalse(client.check_host_end())
+        client.host_session = SESSION
+        self.assertTrue(client.check_host_end())
         self.assertTrue(client.check_host_end())
         self.assertTrue(client.stopping)
-        client.control.event.assert_called_once_with("host_session_ended", revision=17)
+        self.assertEqual(client.session_stop_reason, expected)
+        client.control.event.assert_called_once_with(expected, revision=17)

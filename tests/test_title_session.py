@@ -12,7 +12,7 @@ from tools.silverfish import native_title_entry, runtime, service, title_host_ca
 from tools.silverfish.control import Control
 from tools.silverfish.native_title_forms import Action, NativeTitleForms
 from tools.silverfish.title_form_model import Choice, Page
-from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE
+from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE, TitleHandoff
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession, host_plan, join_plan
 from tools.silverfish.travel import OBSERVATORY
 
@@ -554,6 +554,28 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("\trecover-host\n", self.descriptor_path.read_text(encoding="ascii"))
                     self.assertEqual(self.status()["last_failure"]["code"], "session_failed")
                     await self.stop(task)
+
+    async def test_native_recovery_button_claims_only_the_current_host_offer(self):
+        wire = Mock(lease=7)
+        forms = NativeTitleForms(wire, Mock(), self.directory)
+        forms.snapshot = self.bridge.snapshot
+        handoff = TitleHandoff(self.directory, in_memory=True)
+        snapshot = forms.snapshot()
+        plan = Mock()
+        self.assertTrue(handoff.refresh(snapshot, {"host": plan}, notice="recover-host"))
+        self.assertTrue(await forms.offer(handoff.generation, ("host",), snapshot,
+                                          notice="recover-host", can_resume_host=True))
+        self.assertTrue(forms._show_notice())
+        recovery = wire.reply.call_args.args[2]
+        self.assertEqual(recovery.focus, "resume-host")
+        self.assertEqual(recovery.choices[0], Choice("resume-host", "Resume Last Save"))
+        await forms._handle(Action(11, recovery.name, "resume-host", {}), handoff)
+        wire.reply.assert_called_with(7, 11, "launch")
+        self.assertIsNone(handoff.poll(forms.snapshot()))
+        claim = handoff.poll(forms.snapshot())
+        self.assertTrue(claim.recover_host)
+        self.assertIs(claim.binding, plan)
+        self.assertIsNone(handoff.poll(forms.snapshot()))
 
     async def test_resident_host_uses_its_live_bridge_while_the_title_file_stays_stale(self):
         saved = self.directory.resolve() / "game-user" / "Saved"

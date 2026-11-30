@@ -8,6 +8,7 @@ from .embedded_engine import owns_session_bridge
 
 
 ORDERLY_REASONS = ("guest_left", "host_session_ended")
+HOST_INTERRUPTED = "host_session_interrupted"
 OFFER_SECONDS = 5
 
 

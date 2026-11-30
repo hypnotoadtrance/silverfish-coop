@@ -49,3 +49,4 @@ class Selection:
     stock_resume: bool = False
     steam_access: str | None = None
     friendly_fire: bool = False
+    recover_host: bool = False

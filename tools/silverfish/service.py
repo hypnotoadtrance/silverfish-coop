@@ -6092,7 +6092,15 @@ def _host_dig_available(work: Path, authored: bool, persist_guest: bool, native_
                 staged_script(work, "native_host_dig_live.lua", "SilverfishRenewNativeHostDigScope"))
 
 
-def _require_resident_host_checkpoint(profile: Path, checkpoint: dict) -> None:
+def require_recovery_checkpoint(checkpoint: dict, expected: tuple[str, int]) -> None:
+    identity, revision = expected
+    if checkpoint["campaign_id"] != identity or checkpoint["revision"] < revision:
+        raise ValueError("The interrupted campaign checkpoint has changed")
+
+
+def _require_resident_host_checkpoint(profile: Path, checkpoint: dict, *, expected=None) -> None:
+    if expected is not None:
+        require_recovery_checkpoint(checkpoint, expected)
     world = checkpoint["world"]
     storage = native_host_save.checkpoint_profile(profile, checkpoint)
     area = world.get("map")
@@ -6166,11 +6174,13 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                     embedded_port: int | None = None, runtime_listener: bool = False,
                     resident_engine: EmbeddedEngine | None = None, direct_password: str | None = None,
                     stock_creator: bool = False, resume_existing: bool = False,
+                    expected_checkpoint: tuple[str, int] | None = None,
                     steam_session=None, steam_access: str | None = None, friendly_fire: bool = False) -> None:
     configure_friendly_fire = native_events and staged_script(work, "native_death.lua", "native-friendly-fire-rule")
     if steam_session is not None and (bind != "127.0.0.1" or steam_access not in ("invite", "friends", "public")):
         raise ValueError("Steam hosting requires a local listener and a Steam lobby access mode")
-    if resume_existing and (resident_engine is None or stock_creator or start_preset):
+    if (expected_checkpoint is not None and not resume_existing
+            or resume_existing and (resident_engine is None or stock_creator or start_preset)):
         raise ValueError("Resume requires the resident campaign and its existing checkpoint")
     if resident_engine is not None:
         if (embedded_port is not None or resident_engine.internal_port is None
@@ -6251,7 +6261,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
         save_directory, verify_world=verify_travel_checkpoint,
         verify_checkpoint=lambda checkpoint: native_host_save.verify_checkpoint(profile, checkpoint),
         require_existing=resume_existing,
-        verify_initial_checkpoint=partial(_require_resident_host_checkpoint, profile) if resume_existing else None,
+        verify_initial_checkpoint=(partial(_require_resident_host_checkpoint, profile, expected=expected_checkpoint)
+                                   if resume_existing else None),
         max_read_bytes=_MENU_CHECKPOINT_BYTES if resume_existing else None,
     ) as store:
         campaign = store.status()
@@ -6575,7 +6586,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                                 and (result == "failed" or controller.native_checkpoint_unsafe)
                                 and (revision := store.status()["revision"]) > 0):
                             with contextlib.suppress(OSError, RuntimeError):
-                                peers = await transport.announce_session_end(control.generation, revision)
+                                peers = await transport.announce_session_end(control.generation, revision, recovery=True)
                                 control.event("host_recovery_notified", revision=revision, peers_acknowledged=peers)
                         if native_guest and not resident_native and process.poll() is None:
                             with contextlib.suppress(OSError, RuntimeError):
@@ -7167,16 +7178,18 @@ class Client:
         return result
 
     def check_host_end(self) -> bool:
-        if self.session_stop_reason == "host_session_ended":
+        if self.session_stop_reason in ("host_session_ended", native_session_exit.HOST_INTERRUPTED):
             return True
         if self.stopping:
             return False
         notice = self.transport.session_end
         if notice and notice[0] == self.host_session:
-            self.session_stop_reason = "host_session_ended"
+            self.session_stop_reason = (native_session_exit.HOST_INTERRUPTED
+                                        if getattr(self.transport, "session_recovery", False) is True
+                                        else "host_session_ended")
             self.stopping = True
             with contextlib.suppress(OSError):
-                self.control.event("host_session_ended", revision=notice[1])
+                self.control.event(self.session_stop_reason, revision=notice[1])
             return True
         return False
 

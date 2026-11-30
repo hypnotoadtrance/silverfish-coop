@@ -94,11 +94,15 @@ def _qualified_campaign(campaign: Path, saved: Path, name: str) -> tuple[Path, d
     return selected, checkpoint
 
 
-def saved_campaign(campaign: Path, saved: Path, name: str) -> tuple[Path, str]:
+def saved_campaign(campaign: Path, saved: Path, name: str, *, expected_checkpoint=None) -> tuple[Path, str]:
     """Verify a named campaign against this title's active native save profile."""
     selected, checkpoint = _qualified_campaign(campaign, saved, name)
     if checkpoint["world"].get(DELETED) is True:
         raise ValueError("The selected co-op campaign was deleted")
+    if expected_checkpoint is not None:
+        from .service import require_recovery_checkpoint
+
+        require_recovery_checkpoint(checkpoint, expected_checkpoint)
     return selected, checkpoint["world"]["map"]
 
 

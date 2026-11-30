@@ -22,6 +22,7 @@ _NOTICES = {f"{kind}-{action}": action for kind in ("recover", "start") for acti
 LEASE_SECONDS = 10
 TOKEN = re.compile(r"[0-9a-f]{32}")
 _REQUEST = re.compile(rb"1\t([0-9a-f]{32})\t([0-9a-f]{32})\t(host|join)\r?\n")
+_RECOVER_HOST_REQUEST = re.compile(rb"7\t([0-9a-f]{32})\t([0-9a-f]{32})\thost\r?\n")
 _HOST_FIELDS = (rb"\t([0-9a-f]{32})\t([0-9a-f]{32})\thost\t([A-Za-z0-9_-]{0,64})"
                 rb"\t([A-Za-z0-9.:%_-]{0,64})\t([0-9]{0,5})")
 _HOST_REQUEST = re.compile(rb"2" + _HOST_FIELDS + rb"\r?\n")
@@ -66,6 +67,7 @@ class Claim:
     stock_resume: bool = False
     steam_access: str | None = None
     friendly_fire: bool = False
+    recover_host: bool = False
 
 
 def _stock_title(snapshot):
@@ -284,6 +286,8 @@ class TitleHandoff:
             return "stock_title_unready"
         if action == "join" and selection.join_settings:
             return self._queue_memory((2, generation, request, action, *selection.join_settings))
+        if action == "host" and selection.recover_host:
+            return self._queue_memory((7, generation, request, action))
         if action != "host" or not selection.host_settings or selection.stock_resume == selection.stock_creator:
             return "malformed_request"
         name, bind, port = selection.host_settings
@@ -319,10 +323,13 @@ class TitleHandoff:
                 return None
 
         host_settings = join_settings = direct_password = steam_access = None
-        stock_creator = stock_resume = friendly_fire = False
+        stock_creator = stock_resume = friendly_fire = recover_host = False
         choice = _REQUEST.fullmatch(data)
         if choice:
             generation, request_id, action = (field.decode("ascii") for field in choice.groups())
+        elif self._in_memory and (choice := _RECOVER_HOST_REQUEST.fullmatch(data)):
+            generation, request_id = (field.decode("ascii") for field in choice.groups())
+            action, recover_host = "host", True
         elif choice := _HOST_REQUEST.fullmatch(data):
             generation, request_id, campaign, bind, port = (field.decode("ascii") for field in choice.groups())
             action, host_settings = "host", (campaign, bind, port)
@@ -377,7 +384,7 @@ class TitleHandoff:
         if not self._in_memory and not _unlink(self.request_path):
             return None
         claim = Claim(action, request_id, generation, self._bindings[action], host_settings, join_settings,
-                      direct_password, stock_creator, stock_resume, steam_access, friendly_fire)
+                      direct_password, stock_creator, stock_resume, steam_access, friendly_fire, recover_host)
         self._claim = claim
         self.last_refusal = None
         self.close()

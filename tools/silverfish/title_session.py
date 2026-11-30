@@ -42,6 +42,7 @@ class SessionPlan:
     producer_pid: Callable[[Claim], int | None] | None = None
     resolve_claim: Callable[[Claim], "SessionPlan"] | None = None
     read_game: Callable[[], dict | None] | None = None
+    recover_host: Callable[[tuple[str, int]], "SessionPlan"] | None = None
 
 
 def _read_plan_status(plan: SessionPlan) -> dict:
@@ -180,6 +181,7 @@ class TitleSession:
         self._published = None
         self._last_failure = None
         self._notice = None
+        self._recover_host = None
         self._starting = False
         self._cancel_requested = False
         self._control = control
@@ -326,7 +328,8 @@ class TitleSession:
                                                 notice=self._notice)
                 if self._native_forms is not None:
                     offered = await self._native_forms.offer(self._handoff.generation if offered else None,
-                                                             actions, snapshot, notice=self._notice)
+                                                             actions, snapshot, notice=self._notice,
+                                                             can_resume_host=self._recover_host is not None)
                 if self._host_campaigns is not None:
                     generation = self._handoff.generation if offered else None
                     self._host_campaigns.poll(generation)
@@ -394,11 +397,16 @@ class TitleSession:
     async def _launch(self, claim: Claim, original_title: tuple) -> bool:
         from .service import NATIVE_RUNTIME_RETIREMENT_WAIT, NATIVE_RUNTIME_RETIRING
 
+        recover_host, self._recover_host = self._recover_host, None
         self._notice = None
         plan = claim.binding
         attempt = {key: getattr(claim, key) for key in ("action", "request_id", "generation")}
         try:
-            if claim.stock_resume:
+            if claim.recover_host:
+                if self._native_forms is None or claim.action != "host" or recover_host is None:
+                    raise ValueError("The previous host campaign is not available for recovery")
+                plan = await asyncio.to_thread(recover_host)
+            elif claim.stock_resume:
                 if claim.host_settings is None or plan.resolve_claim is None:
                     raise ValueError("The campaign was not offered for resume")
                 name = claim.host_settings[0]
@@ -583,13 +591,21 @@ class TitleSession:
                 reason = status.get("stop_reason")
                 if reason == "creator_cancelled" or (
                         retired and error is None and status["state"] == "stopped"
-                        and reason not in {"host_returned_to_title", "native_checkpoint_unsafe"}):
+                        and reason not in {"host_returned_to_title", "native_checkpoint_unsafe",
+                                           native_session_exit.HOST_INTERRUPTED}):
                     self._last_failure = None
                     self._publish("stopped", attempt=attempt)
                     return False
                 if retired:
                     self._notice = f"recover-{claim.action}"
                     error = "session_failed"
+                    if (reason == "host_returned_to_title" and claim.action == "host"
+                            and self._native_forms is not None and plan.recover_host is not None):
+                        campaign = status.get("campaign")
+                        if isinstance(campaign, dict):
+                            identity, revision = campaign.get("campaign_id"), campaign.get("revision")
+                            if isinstance(identity, str) and type(revision) is int and revision > 0:
+                                self._recover_host = partial(plan.recover_host, (identity, revision))
         if self._resident and not unsafe and not retired and error != "start_cancelled":
             self._notice = f"start-{claim.action}"
         self._last_failure = dict(attempt, code="cleanup_unverified" if unsafe else error)

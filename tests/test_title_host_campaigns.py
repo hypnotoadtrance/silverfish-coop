@@ -76,6 +76,19 @@ class SavedCampaignTests(unittest.TestCase):
         self.assertEqual(saved_campaign(self.campaign, self.saved, "Outpost"), (directory, area))
         self.assertEqual(slot.read_bytes(), before)
 
+    def test_recovery_refuses_a_replaced_campaign_or_an_older_checkpoint(self):
+        directory, slot = self.checkpoint("Recovery")
+        saved = CampaignStore.read_existing(directory / "save")
+        expected = saved["campaign_id"], saved["revision"]
+        before = slot.read_bytes()
+        self.assertEqual(saved_campaign(self.campaign, self.saved, "Recovery", expected_checkpoint=expected),
+                         (directory, CROSSROADS))
+        for different in ((str(uuid.uuid4()), expected[1]), (expected[0], expected[1] + 1)):
+            with self.assertRaisesRegex(ValueError, "interrupted campaign checkpoint has changed"):
+                saved_campaign(self.campaign, self.saved, "Recovery", expected_checkpoint=different)
+        self.assertEqual(slot.read_bytes(), before)
+        self.assertEqual(CampaignStore.read_existing(directory / "save"), saved)
+
     def test_manage_save_and_character_only_changes_the_selected_coop_checkpoint(self):
         directory, slot = self.checkpoint("Expedition")
         other, other_slot = self.checkpoint("Other")

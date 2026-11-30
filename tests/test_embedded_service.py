@@ -580,7 +580,8 @@ class EmbeddedServiceTests(unittest.IsolatedAsyncioTestCase):
         status = runtime.read_json(self.campaign / "run" / "status.json")
         self.assertEqual((status["state"], status["stop_reason"]), ("failed", "host_returned_to_title"))
         self.assertIs(status["cleanup_failed"], False)
-        transport.announce_session_end.assert_awaited_once_with(status["generation"], status["campaign"]["revision"])
+        transport.announce_session_end.assert_awaited_once_with(
+            status["generation"], status["campaign"]["revision"], recovery=True)
         self.assertIsNone(self.bridge.save_scope)
         self.assertEqual(self.events[-2][0], "leave")
         self.assertEqual(self.events[-1][0], "native-save-scope-release")

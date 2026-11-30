@@ -14,6 +14,43 @@ from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
 class EmbeddedTitlePlanTests(unittest.IsolatedAsyncioTestCase):
+    async def test_host_recovery_verifies_the_same_checkpoint_and_preserves_steam_settings(self):
+        work = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
+        campaign = work / "campaigns" / "trial"
+        saved = work / "saved"
+        checkpoint = ("d15eb3b4-5b00-4f2b-8b22-dfe8cbdcd015", 5)
+
+        @asynccontextmanager
+        async def playing(**_):
+            yield
+
+        steam = SimpleNamespace(playing=playing, pump=SimpleNamespace(done=lambda: False))
+        with (patch("tools.silverfish.title_host_campaigns.saved_campaign",
+                    return_value=(campaign, CROSSROADS)) as verify,
+              patch.object(runtime, "spare_udp_port", return_value=28101),
+              patch.object(startup, "EmbeddedEngine") as engine,
+              patch.object(service, "host_game", new_callable=AsyncMock) as host):
+            engine.return_value.observe_title = AsyncMock()
+            binding = startup._resident_host_plan(work, campaign, work / "bridge", saved, False, "0.0.0.0", 7777,
+                                                 host_options={}, steam=steam)
+            choice = Claim("host", "b" * 32, "c" * 32, binding, host_settings=("trial", "", ""),
+                           direct_password="test pass", stock_resume=True, steam_access="friends",
+                           friendly_fire=True)
+            plan = binding.resolve_claim(choice)
+            verify.reset_mock()
+            recovery = plan.recover_host(checkpoint)
+            verify.assert_called_once_with(campaign, saved, "trial", expected_checkpoint=checkpoint)
+            await recovery.start()
+            self.assertEqual(host.call_args.args, (work, campaign, "127.0.0.1", 0, False))
+            options = host.call_args.kwargs
+            self.assertTrue(options["resume_existing"] and options["friendly_fire"])
+            self.assertFalse(options["stock_creator"])
+            self.assertEqual((options["steam_access"], options["direct_password"], options["expected_checkpoint"]),
+                             ("friends", "test pass", checkpoint))
+            verify.side_effect = ValueError("The interrupted campaign checkpoint has changed")
+            with self.assertRaisesRegex(ValueError, "checkpoint has changed"):
+                plan.recover_host(checkpoint)
+
     async def test_resident_steam_host_uses_a_loopback_listener_and_a_separate_unreal_port(self):
         work = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
         campaign = work / "campaigns" / "trial"

@@ -28,7 +28,7 @@ _MULTIPLAYER = (
 )
 _NOTICE_TEXT = {
     "recover-host": "Session ended unexpectedly. Load your campaign to resume from the last save.",
-    "recover-join": "Session ended unexpectedly. Join the host again when ready.",
+    "recover-join": "The session ended unexpectedly. Rejoin after the host resumes the campaign.",
     "start-host": "Could not start the campaign. Review the Host settings and try again.",
     "start-join": "Could not join the campaign. Check the connection and try again.",
 }
@@ -239,6 +239,7 @@ class NativeTitleForms:
         self._page = None
         self._actions = ()
         self._notice = self._shown_notice = None
+        self._can_resume_host = False
         self._task = None
         self._creator = None
         self._join = JoinForms(settings, lambda: self._generation,
@@ -260,7 +261,7 @@ class NativeTitleForms:
         if menu is not None and menu["page"] not in ("unavailable", "scripted") and _isolated_stock_title(frame, self._saved):
             return {**frame, "save_scope": None}
 
-    async def offer(self, generation, actions, snapshot, *, notice=None):
+    async def offer(self, generation, actions, snapshot, *, notice=None, can_resume_host=False):
         lease = self._wire.lease
         if self._creator is None and self._lease and (lease != self._lease or generation != self._generation):
             await self.close()
@@ -270,6 +271,7 @@ class NativeTitleForms:
             return self._lease == lease and self._generation == generation
         self._generation, self._lease, self._actions = generation, lease, tuple(actions)
         self._notice = notice
+        self._can_resume_host = can_resume_host and notice == "recover-host" and "host" in actions
         bits = sum(_CHOICES[action] for action in actions)
         if self._steam is not None and "join" in actions:
             bits |= 4
@@ -291,6 +293,7 @@ class NativeTitleForms:
         self._generation = None
         self._actions = ()
         self._notice = self._shown_notice = None
+        self._can_resume_host = False
         if previous:
             self._wire.offer(previous, 0)
         task, self._task = self._task, None
@@ -317,6 +320,9 @@ class NativeTitleForms:
             return False
         routes = self._multiplayer_routes()
         choices = tuple(choice for choice in _MULTIPLAYER if choice.key in routes)
+        if self._can_resume_host:
+            choices = (Choice("resume-host", "Resume Last Save"), *choices)
+            focus = "resume-host"
         page = Page(_NOTICE_PAGE, "Multiplayer", (*choices, Choice("back", "Back")),
                     note=_NOTICE_TEXT[self._notice], focus=focus)
         if not self._wire.reply(self._lease, 0, page):
@@ -364,7 +370,10 @@ class NativeTitleForms:
     async def _handle(self, event, handoff):
         try:
             entry = self._page.name if self._page is not None else "multiplayer"
-            if (entry in ("multiplayer", _NOTICE_PAGE) and event.page == entry and not event.values
+            if (entry == event.page == _NOTICE_PAGE and event.key == "resume-host" and not event.values
+                    and self._can_resume_host):
+                result = Selection("host", recover_host=True)
+            elif (entry in ("multiplayer", _NOTICE_PAGE) and event.page == entry and not event.values
                     and event.key in self._multiplayer_routes()):
                 if event.key == "host" and self._host is not None:
                     self._side = "host"

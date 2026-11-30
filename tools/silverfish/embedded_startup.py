@@ -455,7 +455,7 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
         host_options = service.MENU_HOST_OPTIONS
 
     def host_plan(selected, bind, port, password="", *, creator_requested=False, resume_area=None,
-                  steam_access=None, friendly_fire=False):
+                  steam_access=None, friendly_fire=False, expected_checkpoint=None):
         if steam_access is not None:
             bind, port = "127.0.0.1", 0
         mode, area = (("resume", resume_area) if resume_area is not None
@@ -485,6 +485,7 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
                     work, selected, bind, port, headless, resident_engine=engine,
                     direct_password=password, stock_creator=use_creator, resume_existing=resume_area is not None,
                     max_guests=service.MENU_HOST_GUEST_LIMIT, friendly_fire=friendly_fire, **host_options,
+                    **({"expected_checkpoint": expected_checkpoint} if expected_checkpoint is not None else {}),
                     **({"start_preset": mode} if mode == "wanderer" and not use_creator else {}),
                     **({"steam_session": steam, "steam_access": steam_access} if steam_access is not None else {}),
                 )
@@ -511,7 +512,17 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
             return ((use_creator or initial.map == area) and game.get("save_scope") == initial.save_scope
                     and type(sequence) is int and sequence >= initial.sequence)
 
-        return SessionPlan(start, status, ready, read_game=lambda: engine.bridge.snapshot() if engine else None)
+        def recover_host(checkpoint):
+            if steam_access is not None and (steam is None or steam.pump.done()):
+                raise ValueError("Steam networking is unavailable")
+            recovered, area = saved_campaign(campaign, saved, selected.name, expected_checkpoint=checkpoint)
+            if recovered != selected:
+                raise ValueError("The saved campaign has changed")
+            return host_plan(recovered, bind, port, password, resume_area=area, steam_access=steam_access,
+                             friendly_fire=friendly_fire, expected_checkpoint=checkpoint)
+
+        return SessionPlan(start, status, ready, read_game=lambda: engine.bridge.snapshot() if engine else None,
+                           recover_host=recover_host)
 
     def resolve(claim):
         if claim.host_settings is None:

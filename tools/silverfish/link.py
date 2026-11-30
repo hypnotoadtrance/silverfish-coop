@@ -1778,11 +1778,14 @@ class HostLink:
         except Exception:
             _LOG.warning("Host link disconnect callback failed")
 
-    async def announce_session_end(self, session_id: str, revision: int) -> int:
+    async def announce_session_end(self, session_id: str, revision: int, *, recovery: bool = False) -> int:
         """Send the committed terminal outcome on the exact admitted peers' reliable streams."""
-        if not _valid_session_end(session_id, revision):
+        if not _valid_session_end(session_id, revision) or type(recovery) is not bool:
             raise ValueError("Invalid orderly session end")
-        body = _encode_action({"session_id": session_id, "revision": revision})
+        outcome = {"session_id": session_id, "revision": revision}
+        if recovery:
+            outcome["recover"] = True
+        body = _encode_action(outcome)
         recipients = []
         for protocol in tuple(self._protocols.values()):
             if protocol.authorized and protocol.game_access and not protocol.terminated:
@@ -1968,6 +1971,7 @@ class _ClientProtocol(_LinkProtocol):
         self._actions: dict[int, _OutgoingAction] = {}
         self._session_end_bytes = bytearray()
         self.session_end: tuple[str, int] | None = None
+        self.session_recovery = False
         self.avatar_pose: tuple[float, bytes] | None = None
         self.gameplay_change: tuple[float, str] | None = None
         self.keepalive_rtt_us = -1
@@ -2091,13 +2095,16 @@ class _ClientProtocol(_LinkProtocol):
         try:
             outcome = _decode_action(bytes(self._session_end_bytes))
             session, revision = outcome.get("session_id"), outcome.get("revision")
-            if (outcome.keys() != {"session_id", "revision"} or not _valid_session_end(session, revision)
+            recovery = outcome.pop("recover", False)
+            if (outcome.keys() != {"session_id", "revision"} or type(recovery) is not bool
+                    or not _valid_session_end(session, revision)
                     or self.response is None or session != self.response.get("session_id")):
                 raise LinkError("invalid session end notice")
         except LinkError:
             self.close(error_code=_APP_ERROR, reason_phrase="invalid session end notice")
             return
         self.session_end = (session, revision)
+        self.session_recovery = recovery
         self._send_action_stream(_END_SESSION_STREAM, _END_SESSION_ACK)
 
     async def request(self, body: bytes, timeout: float, *, snapshot: bool = False) -> Action:
@@ -2313,6 +2320,10 @@ class ClientLink:
     @property
     def session_end(self) -> tuple[str, int] | None:
         return self._protocol.session_end if self._protocol else None
+
+    @property
+    def session_recovery(self) -> bool:
+        return self._protocol is not None and self._protocol.session_recovery
 
     async def connect(
         self,
