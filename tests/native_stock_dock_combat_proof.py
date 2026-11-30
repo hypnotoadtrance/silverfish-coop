@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 from types import SimpleNamespace
 import uuid
 
@@ -17,6 +18,8 @@ from ._native_stock_door_live_fixture import run_optional
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF"
+RECONCILIATION_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_RECONCILIATION_PROOF"
+RECONCILIATION_SHOT = 2
 DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
@@ -177,6 +180,25 @@ async def read_projectile_health(fixture, shot_index):
     return {"before": before, "after": after, "alive_after": row[4] == "1", "later_resolve_health": resolve_health}
 
 
+async def prepare_host_reconciliation(fixture, pawn, before, healthy):
+    raw = await fixture_reply(fixture, 194, f"reconciliation-health|{pawn}")
+    row = raw.decode("ascii").split("\t")
+    assert len(row) == 3 and row[0] == "stock-dock-reconciliation-health", ("Dock host health preparation", raw)
+    observed_before, observed_healthy = map(float, row[1:])
+    assert 0 < observed_before == before < observed_healthy == healthy, (row, before, healthy)
+    return {"before": observed_before, "after": observed_healthy}
+
+
+def reconciliation_witness(prepared_host, prepared_guest, guest_defeat, stock_health, worker, credited):
+    if not prepared_host or not prepared_guest or not guest_defeat or not stock_health:
+        return False
+    return bool(credited and prepared_guest["before"] > prepared_guest["after"] == 1
+                and guest_defeat["before"] == prepared_guest["after"] and guest_defeat["after"] <= 0
+                and stock_health["before"] == prepared_host["after"] > stock_health["after"] > 0
+                and stock_health["alive_after"] is True and stock_health["later_resolve_health"] == 0
+                and worker["alive"] is False and worker["health"] <= 0 and worker["credit"] == "guest")
+
+
 def host_hurt_cues(host, identity, pawn):
     member = host.native_recipients().get(identity["character"], {})
     game = host.last_game
@@ -314,6 +336,8 @@ async def guest_fight(shared, fixture, client, identity):
 
     ready = await witness(shared, "b-stock-dock-combat-ready", identity, timeout=19)
     assert ready["guid"] == guid
+    reconciliation = os.environ.get(RECONCILIATION_FLAG) == "1"
+    assert bool(ready.get("reconciliation_requested")) == reconciliation, ready
     position = await guest_position(client, identity, ready["position"])
     first = await wait_worker(fixture, lambda row: row["alive"] and row["mesh_simulating"] is False,
                               "live worker replica with animation-driven mesh")
@@ -323,13 +347,18 @@ async def guest_fight(shared, fixture, client, identity):
 
     retreat = None
     last_host = ready
+    reconciled = None
     for index in range(1, rounds + 1):
+        prepare = reconciliation and index == RECONCILIATION_SHOT
+        if prepare:
+            assert last_host.get("host_reconciliation"), last_host
         if index > 1:
             # The host qualified the retreat lane. The stock trigger checks the actual
             # current sight and muzzle path, including movement after that placement.
             position = await wait_for(lambda: scoped_guest_position(client, identity),
                                       "the current local guest pose before the stock follow-up shot", timeout=2)
-        raw = await fixture_reply(fixture, 195, f"fire|{guid}", retry=(
+        fire = "fire-reconciliation" if prepare else "fire"
+        raw = await fixture_reply(fixture, 195, f"{fire}|{guid}", retry=(
             b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
             b"native_resident_shot_fixture_input_busy",
         ))
@@ -357,15 +386,22 @@ async def guest_fight(shared, fixture, client, identity):
                 diagnostic["guest_replica_error"] = str(error)
             record(shared, "a-stock-dock-premature-death", identity, **diagnostic)
         row = raw.decode("ascii").split("\t")
-        assert len(row) == 4 and row[0] == "stock-dock-shot", ("Stock Dock shot", raw)
-        _, sequence, mag_before, remaining = row
+        assert len(row) == (6 if prepare else 4) and row[0] == "stock-dock-shot", ("Stock Dock shot", raw)
+        _, sequence, mag_before, remaining, *staged = row
         assert (int(mag_before), int(remaining)) == (rounds - index + 1, rounds - index), raw
         sequence = int(sequence)
-        record(shared, f"a-stock-dock-shot-{index}", identity, shot=sequence, remaining=int(remaining),
-               guest_position=position, host_retreat=retreat)
+        shot_row = dict(shot=sequence, remaining=int(remaining), guest_position=position, host_retreat=retreat)
+        if prepare:
+            health_before, health_after = map(float, staged)
+            assert math.isfinite(health_before) and health_before > health_after == 1, raw
+            shot_row["guest_reconciliation"] = {"before": health_before, "after": health_after}
+        record(shared, f"a-stock-dock-shot-{index}", identity, **shot_row)
         last_host = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
         assert last_host["shot"] == sequence, last_host
         proof, sample, retreat = last_host["contact"], last_host["worker"], last_host.get("next_position")
+        if prepare:
+            reconciled = last_host.get("reconciliation")
+            assert reconciled and reconciled["verified"] and reconciled["guest"] == shot_row["guest_reconciliation"], last_host
         if proof["effect"] == "defeated":
             break
     else:
@@ -404,7 +440,7 @@ async def guest_fight(shared, fixture, client, identity):
     marker = matching_ragdoll_marker(host_ragdoll, ragdoll)
     record(shared, "a-stock-dock-combat-proof", identity, verified=marker is not None,
            corpse=ragdoll.get("worker"), corpse_marker=marker, ragdoll=ragdoll,
-           hurt=hurt, loot=loot, no_save=True)
+           hurt=hurt, loot=loot, no_save=True, reconciliation=reconciled)
     if marker is None:
         await witness(shared, "b-stock-dock-combat-proof", identity)
         raise AssertionError(f"The Dock worker did not ragdoll with the same corpse marker: {host_ragdoll!r}, {ragdoll!r}")
@@ -430,9 +466,12 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     prior_cues = {cue[0] for cue in host_hurt_cues(host, identity, pawn)}
     cues, history, hit_bones = {}, [], []
     strike = None
+    reconciliation = os.environ.get(RECONCILIATION_FLAG) == "1"
+    prepared_host = reconciled = None
     monitor = asyncio.create_task(watch_host_hurt(host, identity, pawn, prior_cues, cues))
     try:
-        record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial)
+        record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial,
+               reconciliation_requested=reconciliation)
         await witness(shared, "a-stock-dock-combat-loaded", identity, timeout=20)
         for index in range(1, rounds + 1):
             submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
@@ -469,10 +508,23 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
                 if stock_health and stock_health["alive_after"] and stock_health["after"] > 0:
                     assert stock_health["later_resolve_health"] == 0, (proof, stock_health)
                     row["resolved_after_stock_damage"] = True
-            if not defeated:
+            if reconciliation and index == RECONCILIATION_SHOT:
+                prepared_guest = submitted.get("guest_reconciliation")
+                reconciled = {
+                    "verified": reconciliation_witness(prepared_host, prepared_guest, guest_defeat, stock_health, current,
+                                                       defeated and row.get("resolved_after_stock_damage") is True),
+                    "host": prepared_host, "guest": prepared_guest, "shot": shot,
+                }
+                row["reconciliation"] = reconciled
+            elif not defeated:
                 row["next_position"] = await approach(fixture, "retreat", pawn)
+                if reconciliation:
+                    prepared_host = row["host_reconciliation"] = await prepare_host_reconciliation(
+                        fixture, pawn, current["health"], initial["health"])
             record(shared, f"b-stock-dock-shot-{index}", identity, **row)
             history.append(row)
+            if reconciled is not None:
+                assert reconciled["verified"], ("Dock staged stock projectile did not reconcile guest defeat", row)
             if defeated:
                 break
         else:
@@ -520,13 +572,15 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     record(shared, "b-stock-dock-loot-claimed", identity, claim=claim)
     guest = await witness(shared, "a-stock-dock-combat-proof", identity, timeout=15)
     assert guest["loot"]["claimed"] == claim
+    assert not reconciliation or reconciled and reconciled["verified"] and guest.get("reconciliation") == reconciled, guest
     assert_checkpoint_unchanged(engine, checkpoint, revision, before)
     marker = matching_ragdoll_marker(ragdoll, guest["ragdoll"])
     verified = bool(hit_bones) and marker is not None and guest.get("corpse_marker") == marker
     record(shared, "b-stock-dock-combat-proof", identity, verified=verified, worker=WORKER, shots=history,
            hit_bones=hit_bones, hurt=hurt, corpse=ragdoll.get("worker", after_replay), corpse_marker=marker, ragdoll=ragdoll,
            replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
-           host_pid=engine.pid, host_guest_pawn=pawn, loadout=loadout, checkpoint_unchanged=True)
+           host_pid=engine.pid, host_guest_pawn=pawn, loadout=loadout, checkpoint_unchanged=True,
+           reconciliation=reconciled)
     assert hit_bones, "The stock worker combat check did not exercise a reported skeletal hit"
     assert verified, (ragdoll, guest["ragdoll"])
 

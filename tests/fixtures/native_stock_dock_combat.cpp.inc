@@ -14,6 +14,13 @@ namespace
         return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF");
     }
 
+    bool dock_reconciliation_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_RECONCILIATION_PROOF");
+    }
+
+    constexpr double dock_guest_reconciliation_health = 1.;
+
     struct DockProjectileHealth
     {
         U::FWeakObjectPtr damage, resolve;
@@ -39,6 +46,7 @@ namespace
         unsigned retaliations{}, host_hits{};
         std::vector<std::string> drops;
         DockProjectileHealth projectile;
+        bool reconciliation_staged{};
 
         bool current() const
         {
@@ -473,11 +481,53 @@ namespace
             return result;
         }
         if (!living) return "dock_fixture_worker_already_dead";
-        if (!host && request.action == 195 && verb == "fire")
+        if (host && request.action == 194 && verb == "reconciliation-health")
         {
+            auto& watch = dock_combat_watch;
+            auto* peer = dock_combat_peer(seat, argument);
+            auto* max_health = field<U::FDoubleProperty>(worker, STR("Max_Health"));
+            if (!dock_reconciliation_fixture_enabled() || !peer || !max_health || !watch.current() ||
+                watch.worker.Get() != worker || watch.guest.Get() != peer || watch.reconciliation_staged ||
+                !watch.retaliations || watch.host_hits || watch.projectile.count != 1 ||
+                !watch.projectile.alive_after || watch.projectile.after != health || health <= 0. ||
+                object_field(worker, STR("LastDamagedMe")) != peer) return "dock_fixture_reconciliation_host_unqualified";
+            const auto healthy = max_health->GetPropertyValueInContainer(worker);
+            if (!std::isfinite(healthy) || healthy <= health || healthy > 10000.)
+                return "dock_fixture_reconciliation_stock_max_unavailable";
+            // Prepare a disposable test encounter and let the next real hit apply stock damage.
+            enemy_health->SetPropertyValueInContainer(worker, healthy);
+            if (enemy_health->GetPropertyValueInContainer(worker) != healthy || !alive->GetPropertyValueInContainer(worker))
+                return "dock_fixture_reconciliation_host_health_unverified";
+            watch.reconciliation_staged = true;
+            return std::format("stock-dock-reconciliation-health\t{:.6f}\t{:.6f}", health, healthy);
+        }
+        if (!host && request.action == 195 && (verb == "fire" || verb == "fire-reconciliation"))
+        {
+            const bool reconciliation = verb == "fire-reconciliation";
+            const auto worker_lifetime = U::FWeakObjectPtr{worker};
+            if (reconciliation)
+            {
+                if (!dock_reconciliation_fixture_enabled() || health <= dock_guest_reconciliation_health ||
+                    !bool_field(worker, STR("bReplicates"), true) || object_field(worker, STR("LastDamagedMe")) != pawn)
+                    return "dock_fixture_reconciliation_guest_unqualified";
+                enemy_health->SetPropertyValueInContainer(worker, dock_guest_reconciliation_health);
+                if (enemy_health->GetPropertyValueInContainer(worker) != dock_guest_reconciliation_health ||
+                    !alive->GetPropertyValueInContainer(worker))
+                    return "dock_fixture_reconciliation_guest_health_unverified";
+            }
             const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save, argument, worker);
-            if (!shot.accepted) return std::string{shot.message};
-            return std::format("stock-dock-shot\t{}\t{}\t{}", shot.sequence, shot.before, shot.after);
+            if (!shot.accepted)
+            {
+                // Restore the staged value on a refused input only while the exact body remains at that value.
+                if (reconciliation && worker_lifetime.Get() == worker && worker->GetWorld() == world &&
+                    alive->GetPropertyValueInContainer(worker) &&
+                    enemy_health->GetPropertyValueInContainer(worker) == dock_guest_reconciliation_health)
+                    enemy_health->SetPropertyValueInContainer(worker, health);
+                return std::string{shot.message};
+            }
+            auto reply = std::format("stock-dock-shot\t{}\t{}\t{}", shot.sequence, shot.before, shot.after);
+            if (reconciliation) reply.append(std::format("\t{:.6f}\t{:.6f}", health, dock_guest_reconciliation_health));
+            return reply;
         }
         if (!host || request.action != 193 || (verb != "stage" && verb != "retreat"))
             return "dock_fixture_action_unavailable";
