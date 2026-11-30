@@ -39,6 +39,7 @@ ENEMY_CLAIM = "native-enemy-loot-claim"
 _TARGET = re.compile(r"world-loot:([0-9a-f]{32}):([0-9a-f]{32})(?::([1-9][0-9]{0,15})(?::heard)?)?\Z")
 _MAX_VISIBLE = 64
 _VISIBILITY_RADIUS = 1800
+_WORLD_LOOT_REFRESH = .65
 _FALL_UNAVAILABLE = "stock_drop_projection_fall_unavailable"
 
 
@@ -414,6 +415,13 @@ def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drop
     return {item.identity: item for _, _, item in ordered[:_MAX_VISIBLE]}
 
 
+@dataclass
+class _LocalCrateOpen:
+    roll_id: str
+    visible_until: float
+    needs_frame: bool = True
+
+
 class Projection:
     def __init__(self):
         self.epoch = None
@@ -430,6 +438,18 @@ class Projection:
         self._falling = {}
         self._drop_previews = {}
         self._resident_crates = ResidentCrateProjection()
+        self._local_crate_scope = None
+        self._local_crate_opens = {}
+
+    def note_local_crate_open(self, generation, resident, roll):
+        area, crate = roll["map"], roll["crate"]
+        if native_loot.CRATES.get(crate) != area or "|" in crate or native_loot.resident_vehicle(crate, area):
+            return
+        scope = generation, resident
+        if self._local_crate_scope != scope:
+            self._local_crate_scope = scope
+            self._local_crate_opens.clear()
+        self._local_crate_opens[crate] = _LocalCrateOpen(roll["id"], time.monotonic() + _WORLD_LOOT_REFRESH)
 
     def preview_player_drop(self, visit, operation, action):
         row = {"drop_id": operation, "map": visit[2], "guid": action["guid"], "class_path": action["drop_class"],
@@ -528,15 +548,30 @@ class Projection:
             self._fall_scope = None
             self._drop_previews.clear()
             self._resident_crates.reset()
+            self._local_crate_scope = None
+            self._local_crate_opens.clear()
             return game
         area = game.get("map")
         pawn = game.get("pawns", {}).get("local", {}).get("name")
+        first_local_frames = ()
         if resident is not None:
             metadata = resident_scope(resident, area)
             if not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
                 return game
             if phase == "connected" and active and rolls:
-                game = await self._resident_crates.sync(bridge, game, rolls, resident, local_crates=local_crates)
+                openings = self._local_crate_opens if self._local_crate_scope == (generation, resident) else {}
+                local_opened = {crate: opening for crate, opening in openings.items()
+                                if rolls.get(crate, {}).get("id") == opening.roll_id}
+                now = time.monotonic()
+                local_previews = {crate: opening for crate, opening in local_opened.items()
+                                  if now < opening.visible_until}
+                first_local_frames = tuple(opening for opening in local_previews.values() if opening.needs_frame)
+                # Prioritize the first item frame over unrelated lid work. Once
+                # it lands the normal pass can apply any remaining lids.
+                if not first_local_frames:
+                    game = await self._resident_crates.sync(
+                        bridge, game, rolls, resident, local_crates=set(local_crates) | local_opened.keys())
+                local_crates = set(local_crates) | local_previews.keys()
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
             self.retired.clear()
@@ -601,10 +636,12 @@ class Projection:
         seat = (phase, area, pawn)
         signature = (epoch, seat, args if resident is None else (resident, *args))
         if not args and not game.get(KEY) and self.previous in (None, signature):
+            for opening in first_local_frames:
+                opening.needs_frame = False
             return game
-        if signature == self.previous and now < self.next_sync:
+        if signature == self.previous and now < self.next_sync and not first_local_frames:
             return game
-        self.next_sync = now + .65
+        self.next_sync = now + _WORLD_LOOT_REFRESH
         self.previous = signature
         request = (area, epoch, *args) if resident is None else (area, epoch, resident, *args)
         if timing is None:
@@ -628,6 +665,8 @@ class Projection:
         for identity, error in snapshot.get(ERROR_KEY, {}).items():
             if error["epoch"] == epoch and error["reason"] == _FALL_UNAVAILABLE:
                 self._falling.pop(identity, None)
+        for opening in first_local_frames:
+            opening.needs_frame = False
         self.epoch = epoch
         self.seat = seat
         self.last_error = None

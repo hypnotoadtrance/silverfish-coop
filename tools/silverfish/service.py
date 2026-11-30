@@ -7709,6 +7709,9 @@ class Client:
             return await unavailable()
         outcome, report = prepared
         local_roll = native_crate_outcome.observed_roll(crate, area, self.invite["character_id"], operation, outcome)
+        if resident and (metadata := self.resident_world_loot_metadata(scope)):
+            generation = f"{scope[0]}:{self.stack_drop_projection.admission}"
+            self.world_loot.note_local_crate_open(generation, metadata, local_roll)
         settlement = asyncio.get_running_loop().create_future()
         self.provisional_crate_rolls[crate] = scope, local_roll, settlement
         timing = {"worker_projection_wake_us": time.monotonic_ns() // 1000} if self.trace_crate_timing else {}

@@ -421,6 +421,8 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay = {}
         client.bridge = runtime.Bridge(None, None)
         client.bridge.command = AsyncMock(return_value={"outcome": self.outcome})
+        client.world_loot = native_world_loot.Projection()
+        client.stack_drop_projection = SimpleNamespace(admission=0)
         records = []
         client.bridge.local_bridge = SimpleNamespace(
             input_ready=lambda: bool(records),
@@ -518,6 +520,88 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bridge.resident_host_crate_ready())
         self.assertEqual(len(bridge.interactions()), 1)
         self.assertFalse(bridge.stock_interaction_ready())
+
+    async def test_confirmed_local_crate_keeps_its_first_item_frame_ahead_of_other_lids(self):
+        client, scope = self.confirmed_pickup_client()
+        client.invite["native_loot_input"] = True
+        client.last_game["pawns"]["local"]["location"] = [3000, 30, 50]
+        client.bridge.local_bridge = object()
+        client.transport = SimpleNamespace(connected=True, game_access=True, take_loot_motion=lambda: ())
+        client.stopping = client.needs_travel = client.server_transitioning = client.trace_crate_timing = False
+        client.gameplay_seen, client.world_loot_wake = time.monotonic(), asyncio.Event()
+        client.stack_drop_projection = SimpleNamespace(admission=0)
+        client.provisional_crate_rolls = {}
+        client.loot_motion_playback = SimpleNamespace(frame=lambda *args, **kwargs: None)
+        client.world_loot = native_world_loot.Projection()
+        metadata = client.resident_world_loot_metadata(scope)
+        other = next(crate for crate, area in native_loot.CRATES.items()
+                     if area == OBSERVATORY and crate.startswith("LootCabnet_Large_BP_C "))
+        operation, owner = "a" * 32, client.invite["character_id"]
+        local = transfer.observed_roll(self.crate, OBSERVATORY, owner, operation, self.outcome)
+        remote = transfer.observed_roll(other, OBSERVATORY, "host", "b" * 32, {**self.outcome, "items": []})
+        client.gameplay = {native_loot.STATE_KEY: {other: remote}}
+
+        async def confirm(action, nonce, target):
+            self.assertEqual((action, nonce), (transfer.REPORT, operation))
+            client.gameplay[native_loot.STATE_KEY][self.crate] = local
+            return {"native_loot_roll": local}
+
+        client.gameplay_action = AsyncMock(side_effect=confirm)
+        await client.open_stock_crate(scope, operation, self.crate, 1, {"outcome": self.outcome})
+        self.assertFalse(client.provisional_crate_rolls)
+        identity = native_world_loot.crate_identity(operation, self.item["guid"])
+        submitted = []
+
+        async def command(action, area, *args, **options):
+            self.assertEqual(area, OBSERVATORY)
+            submitted.append(action)
+            if action == native_world_loot.FRAME:
+                epoch, scoped, row = args
+                self.assertEqual(scoped, metadata)
+                self.assertTrue(row.startswith(identity + "|"))
+                if len(submitted) == 1:
+                    raise LocalCommandReplyUnavailable("missed first item frame")
+                return {native_world_loot.FRAME_REPLY: ("connected", area, scope[3]),
+                        native_world_loot.KEY: {identity: {"id": identity, "epoch": epoch}},
+                        native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {}}
+            self.assertEqual((action, args), ("native-resident-crate-project", (metadata, other)))
+            return {**client.last_game, "native_loot_crates": {
+                other: {"state": "exhausted", "map": OBSERVATORY, "crate": other}}}
+
+        client.bridge.command.side_effect = command
+        await client.project_world_loot()
+        await client.project_world_loot()
+        self.assertIn(identity, client.last_game[native_world_loot.KEY])
+        await client.project_world_loot()
+        self.assertEqual(submitted, [native_world_loot.FRAME, native_world_loot.FRAME, "native-resident-crate-project"])
+
+    async def test_winning_remote_roll_and_new_admission_ignore_old_local_crate_receipt(self):
+        client, scope = self.confirmed_pickup_client()
+        game = client.last_game
+        game["pawns"]["local"]["location"] = [12, 30, 50]
+        metadata = client.resident_world_loot_metadata(scope)
+        roll = transfer.observed_roll(self.crate, OBSERVATORY, client.invite["character_id"], "a" * 32, self.outcome)
+
+        async def command(action, area, *args, **options):
+            if action == "native-resident-crate-project":
+                self.assertEqual((area, args), (OBSERVATORY, (metadata, self.crate)))
+                return {**game, "native_loot_crates": {
+                    self.crate: {"state": "exhausted", "map": OBSERVATORY, "crate": self.crate}}}
+            self.assertEqual(action, native_world_loot.FRAME)
+            return {native_world_loot.FRAME_REPLY: ("connected", area, scope[3]),
+                    native_world_loot.KEY: {}, native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {}}
+
+        client.bridge.command.side_effect = command
+        for generation, winner in (("admission", {**roll, "id": "b" * 32, "opener": "host"}),
+                                   ("new-admission", roll)):
+            with self.subTest(generation=generation):
+                world_loot = native_world_loot.Projection()
+                world_loot.note_local_crate_open("admission", metadata, roll)
+                client.bridge.command.reset_mock()
+                await world_loot.sync(client.bridge, game, {self.crate: winner}, generation, self.epoch,
+                                      active=True, resident=metadata)
+                self.assertEqual([call.args[0] for call in client.bridge.command.await_args_list],
+                                 ["native-resident-crate-project", native_world_loot.FRAME])
 
     async def test_local_crate_preview_survives_stale_position_and_newer_same_visit_status(self):
         session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32
