@@ -278,7 +278,7 @@ namespace
         bool placed_loose_pickup{};
         bool broker_station{};
         std::string_view broker_offer;
-        bool host_crate{}, host_crate_published{}, host_vehicle_pry{};
+        bool host_crate{}, host_crate_published{}, host_vehicle_pry{}, guest_vehicle_pry{};
     };
 
     struct ResidentInteraction
@@ -295,6 +295,7 @@ namespace
         } sewer;
         Unreal::FWeakObjectPtr save;
         std::string session, visit, map, scope;
+        std::uint64_t lease_id{};
         std::array<Receipt, pending_limit> receipts{};
         std::array<Unreal::FWeakObjectPtr, silverfish::session_observation::host_roster_limit> peers{};
         std::size_t peers_count{};
@@ -366,7 +367,7 @@ namespace
     std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
     Scope scope;
     ResidentInteraction resident;
-    std::uint64_t resident_sequence{};
+    std::uint64_t resident_sequence{}, resident_lease_sequence{};
     PropCarryMovement prop_movement;
     ScopedInteraction wire_board, dialogue_input, valve_input, stash_input, lantern_input;
     ScopedInteraction lantern_ignition;
@@ -1628,6 +1629,7 @@ namespace
             resident.visit = visit;
             resident.map = snapshot.map;
             resident.scope = save_scope;
+            resident.lease_id = ++resident_lease_sequence;
         }
         else if (now >= current.expires) resident.first = resident.count = 0;
         current.expires = now + lease;
@@ -4080,7 +4082,7 @@ namespace silverfish::native_interaction_input
         const auto& press = resident.receipts[resident.first];
         return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
             press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published,
-            press.host_vehicle_pry};
+            press.host_vehicle_pry, press.guest_vehicle_pry};
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)
@@ -4136,6 +4138,25 @@ namespace silverfish::native_interaction_input
     bool record_resident_host_vehicle_pry(Unreal::UObject* pawn, Unreal::UObject* box)
     {
         return record_host_crate(pawn, box, true);
+    }
+
+    std::uint64_t resident_guest_interaction_generation(Unreal::UObject* pawn)
+    {
+        return is_resident_pawn(pawn, false) ? resident.lease_id : 0;
+    }
+
+    bool record_resident_guest_vehicle_pry(Unreal::UObject* pawn, Unreal::UObject* box, std::uint64_t generation)
+    {
+        if (!generation || resident_guest_interaction_generation(pawn) != generation ||
+            !live(box) || !resident_loose_pickup_active(pawn)) return false;
+        const auto now = Clock::now();
+        prune_resident_presses(now);
+        if (auto* pending = pending_loose_pickup(box); pending && pending->guest_vehicle_pry) return true;
+        if (resident.count == pending_limit || resident_sequence == max_sequence) return false;
+        auto& press = resident.receipts[(resident.first + resident.count) % pending_limit];
+        press = {.sequence = ++resident_sequence, .expires = now + receipt_lifetime, .focus = box, .guest_vehicle_pry = true};
+        ++resident.count;
+        return true;
     }
 
     void mark_resident_host_crate_published(std::uint64_t sequence)

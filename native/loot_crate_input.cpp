@@ -278,6 +278,16 @@ namespace
     U::FWeakObjectPtr unlock_world;
     std::deque<CrateUnlock> crate_unlocks;
 
+    struct GuestCrowbarPry
+    {
+        U::FWeakObjectPtr world, pawn, save, actor, box;
+        std::uint64_t generation{};
+        Clock::time_point expires{};
+        bool queued{};
+    };
+    thread_local std::deque<GuestCrowbarPry> guest_crowbar_pries;
+    thread_local U::FWeakObjectPtr crowbar_event;
+
     bool ready() { return U::IsInGameThreadRaw() && installed.load(std::memory_order_acquire); }
 
     Scope& scope_for(std::size_t index)
@@ -507,6 +517,61 @@ namespace
             pending_receipts.push_back(index);
     }
 
+    bool authored_vehicle(const silverfish::authored_loot::Profile& profile)
+    {
+        const auto* family = profile.stock_class;
+        return !profile.runtime_id && !profile.discovery_index &&
+            (family == &silverfish::authored_loot::car_01 || family == &silverfish::authored_loot::car_02);
+    }
+
+    constexpr auto crowbar_class = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Crowbar.MeleeWep_Crowbar_C");
+    constexpr auto crowbar_pry = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Master_BP.MeleeWep_Master_BP_C:PryLock");
+
+    void observe_crowbar_pry(Iteration& call, U::UObject* actor, U::UFunction* method, U::FFrame* frame)
+    {
+        if (!ready() || !actor || !method || call.OriginalFunctionCallPrevented()) return;
+        static const U::FName armed_name{STR("PryLock")};
+        static const U::FName pry_name{STR("PriedOpen_Lock")};
+        if (method->GetFName() == armed_name && !frame && exact(actor, crowbar_class) &&
+            method == find<U::UFunction>(crowbar_pry))
+        {
+            crowbar_event = actor;
+            return;
+        }
+        if (method->GetFName() != pry_name) return;
+        const auto* profile = silverfish::shared_loot::authored_profile(actor);
+        if (!profile || !authored_vehicle(*profile) || !stock_function(actor->GetClassPrivate(), method, 0, 0) ||
+            actor->GetFunctionByNameInChain(pry_name) != method || !boolean(actor, STR("Locked"), true) ||
+            !boolean(actor, STR("Looted"), false)) return;
+        auto* world = silverfish::shared_loot::authored_crate_world(actor);
+        if (!world) return;
+        const auto local = local_owner(world);
+        if (local.host || !local.pawn || object(local.pawn, STR("ActorBeingLookedAt")) != actor) return;
+        namespace input = silverfish::native_interaction_input;
+        const auto generation = input::resident_guest_interaction_generation(local.pawn);
+        if (!generation) return;
+        auto* tool = object(local.pawn, STR("EquipedItem"));
+        if (!exact(tool, crowbar_class) || object(tool, STR("Player_Ref")) != local.pawn) return;
+        bool stock_call = crowbar_event.Get() == tool;
+        auto* source = find<U::UFunction>(crowbar_pry);
+        for (int depth = 0; source && !stock_call && frame && depth < 6; ++depth, frame = frame->PreviousFrame())
+            stock_call = frame->Object() == tool && frame->Node() == source;
+        auto* box = stock_box(actor);
+        if (!stock_call || !silverfish::shared_loot::is_known_resident_crate_press(world, box, true) ||
+            !input::resident_interaction_in_reach(local.pawn, actor, box)) return;
+        auto* save = object(local.pawn, STR("Save"));
+        const auto selection = silverfish::native_guest_item::observe_local_equipment_selection(local.pawn, save);
+        if (!selection || selection->receiver != tool) return;
+        const auto now = Clock::now();
+        std::erase_if(guest_crowbar_pries, [now, generation](const auto& pry) {
+            return pry.expires <= now || pry.generation != generation || !pry.actor.Get();
+        });
+        if (guest_crowbar_pries.size() >= 8 ||
+            std::ranges::any_of(guest_crowbar_pries, [actor](const auto& pry) { return actor == pry.actor.Get(); }))
+            return;
+        guest_crowbar_pries.push_back({world, local.pawn, save, actor, box, generation, now + std::chrono::seconds{2}});
+    }
+
     void intercept(Iteration& call, U::UObject* crate, U::UFunction* method, const void* args, U::FFrame* frame)
     {
         if (!ready() || !crate || !method || !args || call.OriginalFunctionCallPrevented()) return;
@@ -555,9 +620,7 @@ namespace
         if (!ready_profile(crate, world)) return;
         namespace input = silverfish::native_interaction_input;
         const bool resident_host = local.host && input::is_resident_pawn(local.pawn, true);
-        const auto* family = profile->stock_class;
-        const bool vehicle = !profile->runtime_id && !profile->discovery_index &&
-            (family == &silverfish::authored_loot::car_01 || family == &silverfish::authored_loot::car_02);
+        const bool vehicle = authored_vehicle(*profile);
 
         if (script)
         {
@@ -604,6 +667,22 @@ namespace
                 active.pry_started = true;
             if (stock.pry_entry && point == stock.pry_entry)
             {
+                if (vehicle && !local.host)
+                {
+                    const auto pry = std::ranges::find_if(guest_crowbar_pries, [crate](const auto& entry) {
+                        return crate == entry.actor.Get();
+                    });
+                    if (pry != guest_crowbar_pries.end() && !pry->queued && now < pry->expires &&
+                        pry->world.Get() == world && pry->pawn.Get() == local.pawn &&
+                        pry->save.Get() == object(local.pawn, STR("Save")) && pry->box.Get() == stock_box(crate) &&
+                        boolean(crate, STR("Locked"), false) && boolean(crate, STR("Looted"), false) &&
+                        input::record_resident_guest_vehicle_pry(local.pawn, pry->box.Get(), pry->generation))
+                    {
+                        call.PreventOriginalFunctionCall();
+                        pry->queued = call.OriginalFunctionCallPrevented();
+                        return;
+                    }
+                }
                 // The stock pry delay ends in this independent roll entry.
                 // Capture it for the host before any stock items can spawn.
                 call.PreventOriginalFunctionCall();
@@ -1044,19 +1123,40 @@ namespace silverfish::native_loot_crate_input
         scope.tool_deadline = {};
         return true;
     }
+    bool consume_guest_vehicle_pry(U::UObject* crate, U::UObject* pawn)
+    {
+        if (!ready()) return false;
+        const auto pry = std::ranges::find_if(guest_crowbar_pries, [crate](const auto& entry) {
+            return crate == entry.actor.Get();
+        });
+        if (pry == guest_crowbar_pries.end() || !pry->queued || Clock::now() >= pry->expires ||
+            pry->pawn.Get() != pawn || pry->save.Get() != object(pawn, STR("Save")) ||
+            pry->box.Get() != stock_box(crate) || !boolean(crate, STR("Locked"), false) ||
+            native_interaction_input::resident_guest_interaction_generation(pawn) != pry->generation) return false;
+        guest_crowbar_pries.erase(pry);
+        return true;
+    }
+
     void install_hooks()
     {
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
         callbacks[0] = Hook::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* crate, U::UFunction* method, void* parameters) {
+                observe_crowbar_pry(call, crate, method, nullptr);
                 intercept(call, crate, method, parameters, nullptr);
                 begin_lockpick(call, crate, method, parameters);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate input")});
         callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* crate, U::FFrame& frame, void*) {
+                observe_crowbar_pry(call, crate, frame.Node(), &frame);
                 intercept(call, crate, frame.Node(), frame.Locals(), &frame);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate script")});
-        callbacks[2] = Hook::RegisterProcessEventPostCallback(finish_lockpick,
+        callbacks[2] = Hook::RegisterProcessEventPostCallback(
+            [](Iteration& call, U::UObject* actor, U::UFunction* method, void* parameters) {
+                if (ready() && actor && actor == crowbar_event.Get() && method == find<U::UFunction>(crowbar_pry))
+                    crowbar_event.Reset();
+                finish_lockpick(call, actor, method, parameters);
+            },
             {false, false, STR("SilverfishCoopNative"), STR("Read completed stock lockpick attempts")});
         if (std::ranges::find(callbacks, Hook::ERROR_ID) != callbacks.end())
         {
@@ -1099,6 +1199,8 @@ namespace silverfish::native_loot_crate_input
             discovered_scopes.clear();
             pending_receipts.clear();
             pending_lockpick = {};
+            guest_crowbar_pries.clear();
+            crowbar_event.Reset();
             lockpick_results.clear();
             resident_settlements.clear();
             unlock_world.Reset();

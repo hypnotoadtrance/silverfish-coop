@@ -1431,7 +1431,9 @@ namespace
             !argument<Unreal::FIntProperty>(schema.script, STR("EntryPoint"), false, 0)))
             return open_receipt(false, "stock_loot_deferred_open_schema_unavailable");
         if (pried && (!context.profile->stock_class->pry_entry ||
-            !silverfish::native_loot_crate_input::consume_vehicle_pry(context.crate, context.pawn)))
+            !(guest && resident
+                ? silverfish::native_loot_crate_input::consume_guest_vehicle_pry(context.crate, context.pawn)
+                : silverfish::native_loot_crate_input::consume_vehicle_pry(context.crate, context.pawn))))
             return open_receipt(false, "stock_loot_pry_receipt_unavailable");
         if (powered && (context.save != context.stock || !silverfish::electronic_locker::is_electronic(*context.profile) ||
             !silverfish::electronic_locker::consume_power_open(context.crate, *context.profile, power_receipt)))
@@ -2169,7 +2171,7 @@ namespace silverfish::shared_loot
             report.error = "native_loot_trait_schema_unavailable";
             return report;
         }
-        const bool vehicle_pry = !guest && current->host_vehicle_pry && authored_resident_vehicle(*profile);
+        const bool vehicle_pry = report.vehicle && (guest ? current->guest_vehicle_pry : current->host_vehicle_pry);
         const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile, phases};
         std::optional<VehicleLidTarget> target;
         if (report.vehicle)
