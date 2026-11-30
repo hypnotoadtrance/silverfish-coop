@@ -1485,7 +1485,7 @@ namespace
 
     std::optional<std::string> run_seeded_wipe_fixture(const ZoneFixtureRequest& request)
     {
-        if (request.action < 106 || request.action > 108 ||
+        if (((request.action < 106 || request.action > 108) && request.action != 188) ||
             !enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") || !wipe_fixture_lease ||
             request.token != wipe_fixture_lease->scene.token) return {};
         const auto& held = *wipe_fixture_lease;

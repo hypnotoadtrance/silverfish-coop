@@ -113,7 +113,7 @@ class StockZoneFixture:
         def submit():
             if action == 153:
                 token = self._crossroads_sample_token
-            elif 106 <= action <= 108 and self._wipe_token:
+            elif (106 <= action <= 108 or action == 188) and self._wipe_token:
                 token = self._wipe_token
             else:
                 token = offered()
