@@ -1923,7 +1923,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         session, epoch, selected = "a" * 32, "b" * 32, "c" * 32
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_2147480900"
         scope = (session, epoch, OBSERVATORY, pawn)
-        client.host_session, client.zone_epoch = session, epoch
+        client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
         client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
         client.stock_interaction_scope = Mock(return_value=scope)
         crate = native_loot.default_crate(OBSERVATORY)
@@ -1985,6 +1985,113 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.finish_resident_placed_pickup.assert_awaited_once_with(
             scope, ANY, service.native_resident_placed_pickup.target(epoch, source, class_path),
         )
+
+    async def test_resident_pickup_wake_keeps_current_receipts_until_the_worker_observes_the_exact_visit(self):
+        client = self.guest(AsyncMock())
+        client.bridge = bridge = runtime.Bridge(Path("unused"), None)
+        bridge.resident_guest_native_status = True
+        session, retired, active, selected = (key * 32 for key in "abcd")
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_2147480900"
+        current = session, active, OBSERVATORY, pawn
+        client.host_session, client.zone_epoch, client.expected_zone = session, active, OBSERVATORY
+        client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
+        client.stock_interaction_scope = Mock(return_value=None)
+        client.finish_stock_interaction = AsyncMock()
+        client.finish_resident_placed_pickup = AsyncMock()
+        source = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
+        item_class = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
+        projection, item = "e" * 32, "f" * 32
+        records = []
+        clock = [10.]
+        finished, advance = asyncio.Queue(), asyncio.Queue()
+
+        def publish(visit, sequence):
+            gate = session, visit, selected, OBSERVATORY, pawn
+            records.extend(("\t".join(("native-resident-world-loot-press", *gate, projection, item, str(sequence))).encode(),
+                            "\t".join(("native-resident-placed-pickup-guest", *gate, source, item_class, str(sequence))).encode()))
+
+        def drain(_limit):
+            result = records.copy()
+            records.clear()
+            return result
+
+        async def wait_for_next_pass(_ready):
+            finished.put_nowait(None)
+            await advance.get()
+
+        async def pass_once():
+            advance.put_nowait(None)
+            await asyncio.wait_for(finished.get(), 1)
+
+        bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records), read_input=Mock(side_effect=drain))
+        client.wait_stock_input = wait_for_next_pass
+        publish(retired, 1)
+        publish(active, 2)
+        with patch.object(service, "time", SimpleNamespace(monotonic=lambda: clock[0])):
+            worker = asyncio.create_task(client.run_stock_interactions(asyncio.Event()))
+            try:
+                await asyncio.wait_for(finished.get(), 1)
+                bridge.local_bridge.read_input.assert_called_once()
+                client.finish_stock_interaction.assert_not_awaited()
+                client.finish_resident_placed_pickup.assert_not_awaited()
+
+                # Stale status still reports the old visit on the same map.
+                client.stock_interaction_scope.return_value = (session, retired, OBSERVATORY, pawn)
+                await pass_once()
+                client.finish_stock_interaction.assert_not_awaited()
+                client.finish_resident_placed_pickup.assert_not_awaited()
+
+                # An observed visit with the wrong pawn or selected save must wait as well.
+                client.stock_interaction_scope.return_value = (*current[:3], pawn + "_old")
+                await pass_once()
+                client.stock_interaction_scope.return_value = current
+                client.last_game["save_scope"] = "0" * 32
+                await pass_once()
+                client.finish_stock_interaction.assert_not_awaited()
+                client.finish_resident_placed_pickup.assert_not_awaited()
+
+                client.last_game["save_scope"] = selected
+                await pass_once()
+                await asyncio.sleep(0)
+                placed = service.native_resident_placed_pickup.target(active, source, item_class)
+                client.finish_stock_interaction.assert_awaited_once_with(
+                    current, uuid.uuid5(bridge.input_namespace, f"{session}:{active}:stock-loot:{projection}:{item}:2").hex,
+                    f"world-loot:{projection}:{item}:2",
+                )
+                client.finish_resident_placed_pickup.assert_awaited_once_with(
+                    current, uuid.uuid5(bridge.input_namespace, f"{session}:{active}:{selected}:placed-pickup:2").hex, placed,
+                )
+
+                # Once the destination changes, an already buffered receipt cannot use the stale view.
+                client.stock_interaction_scope.return_value = None
+                del client.last_game["native_resident_guest_status"]
+                publish(active, 3)
+                await pass_once()
+                self.assertEqual(bridge.local_bridge.read_input.call_count, 2)
+                client.last_game["native_resident_guest_status"] = True
+                next_epoch = "1" * 32
+                client.zone_epoch = next_epoch
+                client.stock_interaction_scope.return_value = current
+                await pass_once()
+                await asyncio.sleep(0)
+                self.assertEqual(client.finish_stock_interaction.await_count, 1)
+                self.assertEqual(client.finish_resident_placed_pickup.await_count, 1)
+
+                # Fresh receipts for the next visit expire if the worker never observes it in time.
+                client.stock_interaction_scope.return_value = None
+                publish(next_epoch, 4)
+                await pass_once()
+                clock[0] += service._LOCAL_STOCK_PICKUP_SCOPE_GRACE + .01
+                client.stock_interaction_scope.return_value = (session, next_epoch, OBSERVATORY, pawn)
+                await pass_once()
+                await asyncio.sleep(0)
+                self.assertEqual(client.finish_stock_interaction.await_count, 1)
+                self.assertEqual(client.finish_resident_placed_pickup.await_count, 1)
+                self.assertEqual(bridge.local_bridge.read_input.call_count, 3)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
 
     async def test_resident_guest_skips_the_legacy_player_projection_lane(self):
         client = self.guest(AsyncMock())

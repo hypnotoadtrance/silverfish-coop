@@ -14,6 +14,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -104,6 +105,7 @@ _NATIVE_REQUESTS_PER_PASS = 3
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
 _NATIVE_REQUEST_PASS_SECONDS = .025
 _LOCAL_STOCK_INPUT_BACKLOG = 64
+_LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
 _LOCAL_STOCK_PICKUP_REQUESTS = 2
 # Cap early refreshes during bursts without changing the ordinary snapshot fallback.
 _GAMEPLAY_CHANGE_INTERVAL = link.STATE_INTERVAL
@@ -8747,22 +8749,39 @@ class Client:
         metadata = "@".join((session, epoch, scope, pawn))
         return metadata if native_world_loot.resident_scope(metadata, area) is not None else None
 
-    def resident_world_loot_inputs(self, visit):
-        scope = self.last_game.get("save_scope")
-        for session, epoch, selected, area, pawn, projection, identity, sequence in self.bridge.resident_world_loot_presses():
-            if visit == (session, epoch, area, pawn) and selected == scope:
-                operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:stock-loot:{projection}:{identity}:{sequence}")
-                yield operation.hex, f"world-loot:{projection}:{identity}:{sequence}"
+    def match_resident_pickup_presses(self, visit, deferred, arrivals):
+        if not deferred and not arrivals:
+            return
+        # Native join already used this authenticated destination. The worker's stock
+        # view of the same visit can arrive after a pickup wakes the mailbox reader.
+        expected = self.host_session, self.zone_epoch, self.expected_zone
+        ready = (*visit[:2], self.last_game.get("save_scope"), *visit[2:]) if visit else None
+        now = time.monotonic()
+        pending = (deferred.popleft() for _ in range(len(deferred)))
+        incoming = ((now + _LOCAL_STOCK_PICKUP_SCOPE_GRACE, row) for row in arrivals)
+        for deadline, row in chain(pending, incoming):
+            session, epoch, _, area, *_ = row
+            if deadline <= now or (session, epoch, area) != expected:
+                continue
+            if row[:5] == ready:
+                yield row
+            elif len(deferred) < _LOCAL_STOCK_INPUT_BACKLOG:
+                deferred.append((deadline, row))
 
-    def resident_placed_pickup_inputs(self, visit):
-        scope = self.last_game.get("save_scope")
-        for session, epoch, selected, area, pawn, source, class_path, sequence in self.bridge.resident_placed_pickup_presses():
-            if visit == (session, epoch, area, pawn) and selected == scope:
-                operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{scope}:placed-pickup:{sequence}").hex
-                try:
-                    yield operation, native_resident_placed_pickup.target(epoch, source, class_path)
-                except ValueError:
-                    continue
+    def resident_world_loot_inputs(self, visit, deferred):
+        rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_world_loot_presses())
+        for session, epoch, _, _, _, projection, identity, sequence in rows:
+            operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:stock-loot:{projection}:{identity}:{sequence}")
+            yield operation.hex, f"world-loot:{projection}:{identity}:{sequence}"
+
+    def resident_placed_pickup_inputs(self, visit, deferred):
+        rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_placed_pickup_presses())
+        for session, epoch, selected, _, _, source, class_path, sequence in rows:
+            operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{selected}:placed-pickup:{sequence}").hex
+            try:
+                yield operation, native_resident_placed_pickup.target(epoch, source, class_path)
+            except ValueError:
+                continue
 
     async def finish_resident_placed_pickup(self, scope, operation, target):
         _, source, class_path = native_resident_placed_pickup.parse_target(target)
@@ -8868,6 +8887,7 @@ class Client:
         ladder_worker = None
         ladder_visit = None
         pickups = {}
+        deferred_world_loot, deferred_placed_pickups = deque(), deque()
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
@@ -8910,7 +8930,12 @@ class Client:
                 self.prop_carry.poll_local_edges(scope)
                 inputs = self.bridge.interactions() if self.bridge.stock_interaction_ready(crates=False) else ()
                 door_sequences = {}
-                if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+                resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                if resident or getattr(self.bridge, "resident_guest_native_status", False) is True:
+                    pickup_visit = scope if resident else None
+                    world_loot = tuple(self.resident_world_loot_inputs(pickup_visit, deferred_world_loot))
+                    placed_pickups = tuple(self.resident_placed_pickup_inputs(pickup_visit, deferred_placed_pickups))
+                if resident:
                     inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])
                               and not native_world_loot.target_parts(edge[1])]
                     for operation, target, sequence in self.resident_stock_door_inputs(scope):
@@ -8918,7 +8943,7 @@ class Client:
                         door_sequences[operation] = sequence
                     inputs.extend(self.resident_power_inputs(scope))
                     inputs.extend(native_ladder.resident_inputs(self, scope))
-                    inputs.extend(self.resident_world_loot_inputs(scope))
+                    inputs.extend(world_loot)
                     for identity, sequence, station in self.bridge.resident_broker_presses():
                         if scope is not None and identity == (*scope[:2], self.last_game.get("save_scope"), *scope[2:]):
                             operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:broker:{sequence}").hex
@@ -8945,7 +8970,7 @@ class Client:
                                 send_pose(packet)
                             if not awake and identity not in drop_requests:
                                 drop_requests[identity] = asyncio.create_task(self.report_resident_drop_settled(scope, packet))
-                    for operation, target in self.resident_placed_pickup_inputs(scope):
+                    for operation, target in placed_pickups:
                         key = scope, target
                         if key not in pickups and len(pickups) < _LOCAL_STOCK_INPUT_BACKLOG:
                             pickups[key] = asyncio.create_task(self.finish_resident_placed_pickup(scope, operation, target))
