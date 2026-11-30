@@ -712,12 +712,11 @@ namespace
 
     void intercept_wire_board(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters)
     {
-        if (!actor || !function || !parameters || iteration.OriginalFunctionCallPrevented() ||
-            Clock::now() >= wire_board.expires) return;
+        if (!actor || !function || !parameters || iteration.OriginalFunctionCallPrevented()) return;
         static const Unreal::FName interaction{STR("SendInteractionToActor")};
         static const Unreal::FName script{STR("ExecuteUbergraph_BountyBoard_BP")};
         const auto name = function->GetFName();
-        if (name != interaction && name != script) return;
+        if ((name != interaction && name != script) || Clock::now() >= wire_board.expires) return;
         auto* pawn = wire_board.pawn.Get();
         if (!pawn || pawn != scope.pawn.Get() || !live_scope(scope) ||
             function->GetReturnProperty() ||
@@ -1258,10 +1257,10 @@ namespace
     void intercept_stash(Iteration& call, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters)
     {
         static const Unreal::FName interact{STR("SendInteractionToActor")};
-        const auto now = Clock::now();
         if (scope.host || !function || function->GetFName() != interact || !parameters ||
-            call.OriginalFunctionCallPrevented() || now >= stash_lease || now >= scope.expires ||
-            !live_scope(scope) || !stock_stash(actor)) return;
+            call.OriginalFunctionCallPrevented()) return;
+        const auto now = Clock::now();
+        if (now >= stash_lease || now >= scope.expires || !live_scope(scope) || !stock_stash(actor)) return;
         auto* player = input<Unreal::FObjectProperty>(function, STR("Player"), 0);
         auto* hit = input<Unreal::FObjectProperty>(function, STR("HitComponent"), sizeof(void*));
         auto* pawn_type = find<Unreal::UClass>(pawn_path);
@@ -1494,6 +1493,9 @@ namespace
     void route_interaction(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function, const void* parameters,
         Unreal::FFrame* frame = nullptr)
     {
+        static const Unreal::FName receive_tick{STR("ReceiveTick")};
+        if (function && function->GetFName() == receive_tick) return;
+
         intercept_resident_loose_pickup(iteration, actor, function, parameters, frame);
         intercept_resident_tape_station(iteration, actor, function, parameters, frame);
         intercept_resident_broker_station(iteration, actor, function, parameters, frame);
