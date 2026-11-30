@@ -22,6 +22,7 @@ from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 CLAIM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_CLAIM_PROOF"
 RUNTIME_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF"
+RUNTIME_TOOLBOX = "Loot_ToolBox_BP_C /Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP_C runtime:"
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
 CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_3"
 COMPLETE = "b-stock-crate-proof.json"
@@ -495,10 +496,11 @@ async def guest_runtime(shared, fixture, client, identity):
     initial = fingerprint(client.bridge.process.profile)
     staged = await wait_message(shared, "b-stock-runtime-crate-born.json", identity, timeout=10)
     crate = staged["crate"]
-    assert native_loot.runtime_crate(crate) and native_loot.crate_area(crate) == OBSERVATORY, crate
+    assert crate.startswith(RUNTIME_TOOLBOX) and native_loot.crate_area(crate) == OBSERVATORY, crate
     await wait_for(lambda: client.last_game.get("native_loot_crates", {}).get(crate, {}).get("state") == "ready",
                    "the exact native runtime crate owner reference", timeout=8)
-    assert await fixture.action(197, f"observe|{crate}") == b"runtime-crate-ready"
+    observed = await fixture.action(197, f"observe|{crate}")
+    assert observed == b"runtime-crate-ready", observed
     runtime.write_json(shared / "a-stock-runtime-crate-ready.json", {**identity, "crate": crate})
     native_action = client.gameplay_action
     request = None
@@ -532,7 +534,8 @@ async def guest_runtime(shared, fixture, client, identity):
     assert request is not None and request[1] == roll["id"], (request, roll)
     await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(crate) == roll,
                    "the shared native runtime crate roll", timeout=8)
-    assert await fixture.action(197, f"observe|{crate}") == b"runtime-crate-exhausted"
+    observed = await fixture.action(197, f"observe|{crate}")
+    assert observed == b"runtime-crate-exhausted", observed
     projected = {native_world_loot.crate_identity(roll["id"], item["guid"]) for item in roll["items"]}
     await wait_for(lambda: projected <= client.last_game.get(native_world_loot.KEY, {}).keys(),
                    "the exact runtime crate item projections", timeout=8)
@@ -559,21 +562,38 @@ async def guest_runtime(shared, fixture, client, identity):
 async def host_runtime(shared, fixture, engine, worker, identity, character, pawn, checkpoint):
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    assert await fixture.action(197, "spawn") == b"runtime-crate-spawned"
+    spawned = (await fixture.action(197, "spawn")).decode("ascii", errors="backslashreplace")
+    runtime.write_json(shared / "b-stock-runtime-crate-spawn.json", {**identity, "result": spawned})
+    assert spawned.startswith("runtime-crate-spawned\t"), spawned
     try:
-        async with asyncio.timeout(8):
-            crate = None
-            while crate is None:
-                for name in worker.last_game.get("native_loot_crates", {}):
-                    if native_loot.runtime_crate(name) and await fixture.action(197, f"identify|{name}") == b"runtime-crate-identified":
-                        crate = name
-                        break
-                if crate is None:
-                    await asyncio.sleep(.07)
-        assert crate not in worker.party.get(native_loot.STATE_KEY, {})
-        runtime.write_json(shared / "b-stock-runtime-crate-born.json", {**identity, "crate": crate})
+        _, spawned_actor, *xyz = spawned.split("\t")
+        assert spawned_actor.startswith(f"Loot_ToolBox_BP_C {OBSERVATORY}.") and len(xyz) == 3, spawned
+        position = list(map(float, xyz))
+        assert len(position) == 3 and all(map(math.isfinite, position)), spawned
+        observations = {}
+        try:
+            async with asyncio.timeout(8):
+                crate = None
+                while crate is None:
+                    for name in worker.last_game.get("native_loot_crates", {}):
+                        if not name.startswith(RUNTIME_TOOLBOX) or native_loot.crate_area(name) != OBSERVATORY:
+                            continue
+                        result = await fixture.action(197, f"identify|{name}")
+                        observations[name] = result.decode("ascii", errors="backslashreplace")
+                        if result == b"runtime-crate-identified":
+                            crate = name
+                            break
+                    if crate is None:
+                        await asyncio.sleep(.07)
+        except TimeoutError as error:
+            error.add_note(f"Runtime toolbox {spawned_actor} never bound to its native owner reference: {observations!r}")
+            raise
+        assert crate not in worker.party.get(native_loot.STATE_KEY, {}), crate
+        runtime.write_json(shared / "b-stock-runtime-crate-born.json", {
+            **identity, "crate": crate, "spawned_actor": spawned_actor, "spawned_position": position,
+        })
         ready = await wait_message(shared, "a-stock-runtime-crate-ready.json", identity)
-        assert ready["crate"] == crate
+        assert ready["crate"] == crate, ready
         for side, verb in ((1, "stage"), (2, "stage-alternate")):
             tag, *xyz = (await fixture.action(197, f"{verb}|{pawn}")).decode("ascii").split("\t")
             assert tag == "runtime-crate-staged" and len(xyz) == 3, (tag, xyz)
@@ -587,24 +607,28 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
                                   "the authenticated runtime crate adoption", timeout=12)
         roll = native_loot.public_roll(retained)
         check_roll(roll, character, OBSERVATORY, crate)
-        assert retained["runtime_visit"] == identity["visit"] and retained["escrow"]["pending"] is True
-        assert crate not in native_loot.checkpoint_party(worker.party).get(native_loot.STATE_KEY, {})
-        assert await fixture.action(197, f"observe|{crate}") == b"runtime-crate-exhausted"
+        assert retained["runtime_visit"] == identity["visit"] and retained["escrow"]["pending"] is True, retained
+        assert crate not in native_loot.checkpoint_party(worker.party).get(native_loot.STATE_KEY, {}), crate
+        observed = await fixture.action(197, f"observe|{crate}")
+        assert observed == b"runtime-crate-exhausted", observed
         runtime.write_json(shared / "b-stock-runtime-crate-adopted.json", {**identity, "roll": roll})
         guest = await wait_message(shared, "a-stock-runtime-crate-adopted.json", identity)
         assert guest["roll"] == roll and len(guest["projected"]) == len(roll["items"]), guest
         claim = await host_claim(shared, fixture, engine, worker, identity, character, pawn, checkpoint,
                                  stem="stock-runtime-crate", roll=roll)
-        assert worker.party[native_loot.STATE_KEY][crate]["runtime_visit"] == identity["visit"]
-        assert await fixture.action(197, "destroy") == b"runtime-crate-destroyed"
+        assert worker.party[native_loot.STATE_KEY][crate]["runtime_visit"] == identity["visit"], crate
+        destroyed = await fixture.action(197, "destroy")
+        assert destroyed == b"runtime-crate-destroyed", destroyed
         await wait_for(lambda: crate in worker.last_game.get(native_loot.RUNTIME_ENDED, {})
                        and crate not in worker.party.get(native_loot.STATE_KEY, {}),
                        "the host's exact native runtime crate retirement", timeout=8)
         runtime.write_json(shared / "b-stock-runtime-crate-retired.json", {**identity, "crate": crate})
         finished = await wait_message(shared, "a-stock-runtime-crate-proof.json", identity)
     finally:
-        assert await fixture.action(197, "destroy") in (b"runtime-crate-destroyed", b"runtime-crate-already-absent")
-        assert await fixture.action(197, f"restore|{pawn}") in (b"runtime-crate-restored", b"runtime-crate-not-staged")
+        destroyed = await fixture.action(197, "destroy")
+        restored = await fixture.action(197, f"restore|{pawn}")
+        assert destroyed in (b"runtime-crate-destroyed", b"runtime-crate-already-absent"), destroyed
+        assert restored in (b"runtime-crate-restored", b"runtime-crate-not-staged"), restored
     assert finished["verified"] and finished["stale_report_refused"] and finished["roll"] == roll, finished
     assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
     runtime.write_json(shared / "b-stock-runtime-crate-proof.json", {

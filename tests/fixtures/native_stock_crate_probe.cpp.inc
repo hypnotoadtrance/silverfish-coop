@@ -1,4 +1,5 @@
 // Included only by the private two-seat verification package.
+#include "authored_loot_registry.hpp"
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
 #include "../tests/fixtures/native_stock_crate_dispatch_timing.hpp"
@@ -435,43 +436,90 @@ namespace
         U::FRotator facing;
     } runtime_crate_fixture;
 
+    std::string spawn_runtime_crate_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn)
+    {
+        const auto path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
+        auto* anchor = U::Cast<U::AActor>(find<U::UObject>(path.c_str()));
+        if (!stock_actor(anchor, world, 3) || !anchor->HasAnyFlags(U::RF_WasLoaded) || anchor->GetPathName() != path ||
+            silverfish::shared_loot::authored_crate_world(anchor) != world)
+            return "runtime_crate_fixture_anchor_unavailable";
+        auto* box = object_field(anchor, STR("Box"));
+        if (!exact(box, stock_box_type) || box->GetOuterPrivate() != anchor)
+            return "runtime_crate_fixture_anchor_box_unavailable";
+        const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        const auto forward = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
+        const auto extent = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+        if (!center || !forward || !extent || std::hypot((*forward)[0], (*forward)[1]) < .9 ||
+            (*extent)[0] <= 0 || (*extent)[1] <= 0)
+            return "runtime_crate_fixture_anchor_geometry_unavailable";
+        const auto roster = session::observe_host_roster(world, stock_crate_map, seat.controller.Get(), pawn, 1);
+        if (!roster.roster || roster.roster->guests.size() != 1 ||
+            roster.roster->guests.front().state != session::RosterMemberState::ready)
+            return "runtime_crate_fixture_spawn_roster_unavailable";
+        auto* peer = roster.roster->guests.front().pawn;
+        if (!stock_actor(peer, world, 3)) return "runtime_crate_fixture_spawn_guest_unavailable";
+
+        // The Toolbox guarantees stock loot on both seats using its class default.
+        auto* type = load_fixture_item_class(silverfish::authored_loot::toolbox.actor_class,
+            STR("/Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP"));
+        auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
+        if (!defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            !bool_field(defaults, STR("GuaranteeSpawn"), true))
+            return "runtime_crate_fixture_stock_toolbox_defaults_unavailable";
+
+        CrateFixtureFloor floor;
+        if (!floor.qualified()) return "runtime_crate_fixture_spawn_floor_schema_unavailable";
+        const auto bearing = std::atan2((*forward)[1], (*forward)[0]);
+        const auto radius = std::clamp(std::max((*extent)[0], (*extent)[1]) + 145., 185., 235.);
+        constexpr std::array turns{0, 45, -45, 90, -90, 135, -135, 180};
+        // ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButDontSpawnIfColliding.
+        constexpr std::uint8_t safe_spawn = 3;
+        unsigned floors{}, spawns{};
+        for (const auto turn : turns)
+        {
+            const auto angle = bearing + turn * std::numbers::pi / 180.;
+            const auto x = (*center)[0] + radius * std::cos(angle), y = (*center)[1] + radius * std::sin(angle);
+            const auto support = floor.ground(peer, pawn, anchor, x, y, (*center)[2] + 30., (*center)[2] - 110.);
+            if (!support) continue;
+            ++floors;
+            const double z = *support + 2.;
+            auto* crate = stock_weather_spawn(world, pawn, type, U::FVector{x, y, z}, safe_spawn,
+                [](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), true); });
+            if (!live(crate)) continue;
+            ++spawns;
+            const auto actual = crate->K2_GetActorLocation();
+            auto* spawned_box = object_field(crate, STR("Box"));
+            if (stock_actor(crate, world, 3) && crate->GetClassPrivate() == type && crate->GetLevel() == anchor->GetLevel() &&
+                !crate->HasAnyFlags(U::RF_WasLoaded) && bool_field(crate, STR("Looted"), false) &&
+                exact(spawned_box, stock_box_type) && spawned_box->GetOuterPrivate() == crate &&
+                std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - z) <= 28.)
+            {
+                runtime_crate_fixture.world = world;
+                runtime_crate_fixture.crate = crate;
+                return std::format("runtime-crate-spawned\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
+                    RC::to_utf8_string(crate->GetFullName()), actual.X(), actual.Y(), actual.Z());
+            }
+            if (crate->GetWorld() == world && crate->GetClassPrivate() == type) crate->K2_DestroyActor();
+        }
+        return std::format("runtime_crate_fixture_spawn_unverified:floor={},spawns={}", floors, spawns);
+    }
+
     std::string stock_runtime_crate_probe(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         const bool host = role == Role::host;
         auto& staged = runtime_crate_fixture;
-        if (session::world_package(world) != stock_crate_map || !stock_actor(pawn, world, host ? 3 : 2) ||
-            !bool_field(pawn, STR("Dead"), false)) return "runtime_crate_fixture_wrong_seat";
+        if (session::world_package(world) != stock_crate_map) return "runtime_crate_fixture_wrong_map";
+        if (!stock_actor(pawn, world, host ? 3 : 2)) return "runtime_crate_fixture_wrong_pawn";
+        if (!bool_field(pawn, STR("Dead"), false)) return "runtime_crate_fixture_pawn_not_alive";
         const std::string_view input{request.pawn};
         const auto divider = input.find('|');
         const auto verb = input.substr(0, divider);
         const auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
         if (staged.world.Get() != world) staged = {};
         if (verb == "spawn" && host && argument.empty() && !staged.world.Get())
-        {
-            const auto path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
-            auto* anchor = U::Cast<U::AActor>(find<U::UObject>(path.c_str()));
-            const auto direction = zone_fixture_vector(anchor, STR("/Script/Engine.Actor:GetActorForwardVector"));
-            if (!stock_actor(anchor, world, 3) || !direction || !anchor->HasAnyFlags(U::RF_WasLoaded))
-                return "runtime_crate_fixture_anchor_unavailable";
-            const auto position = anchor->K2_GetActorLocation();
-            const U::FVector origin{position.X() + 180. * (*direction)[0], position.Y() + 180. * (*direction)[1], position.Z()};
-            auto* crate = stock_weather_spawn(world, pawn, anchor->GetClassPrivate(), origin, 3, [](U::AActor* actor) {
-                auto* property = field<U::FBoolProperty>(actor, STR("GuaranteeSpawn"));
-                if (!property) return false;
-                property->SetPropertyValueInContainer(actor, true);
-                return property->GetPropertyValueInContainer(actor);
-            });
-            if (!stock_actor(crate, world, 3) || crate->HasAnyFlags(U::RF_WasLoaded))
-            {
-                if (stock_actor(crate, world, 3)) crate->K2_DestroyActor();
-                return "runtime_crate_fixture_spawn_unverified";
-            }
-            staged.world = world;
-            staged.crate = crate;
-            return "runtime-crate-spawned";
-        }
+            return spawn_runtime_crate_fixture(seat, world, pawn);
         if (verb == "destroy" && host && argument.empty())
         {
             auto* crate = U::Cast<U::AActor>(staged.crate.Get());
