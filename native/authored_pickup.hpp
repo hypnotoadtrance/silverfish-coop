@@ -52,12 +52,17 @@ namespace silverfish::native_authored_pickup
     bool project_resident_quest_placement(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view visit, std::string_view source, std::string_view class_path,
         const std::array<double, 9>& pose);
+    std::string_view observe_resident_authored_quests(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        std::string_view visit, bool host);
+    std::string_view present_resident_authored_quest(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        std::string_view visit, std::string_view source, std::string_view class_path, std::string_view quest, bool host,
+        const std::array<double, 9>* pose);
     std::optional<ResidentSource> resident_nearby_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* screen,
         RC::Unreal::UObject* pawn, const std::array<std::uint32_t, 4>& guid);
     // The caller authenticates the current session/visit and exact host or detached guest save.
     loot_escrow::ClaimResult claim_resident(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, std::string_view source, std::string_view class_path,
-        int& respawn_mode);
+        int& respawn_mode, std::string& quest);
     bool preview_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     bool restore_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     bool retire_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);

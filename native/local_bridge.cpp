@@ -3472,6 +3472,7 @@ namespace
                     append_resident_guest_prop(frame, connection);
                     (void)placed_pickup::observe_resident_quest_placement(
                         connection.world, pawn.actor, visit->map, visit->visit, false);
+                    (void)placed_pickup::observe_resident_authored_quests(connection.world, pawn.actor, visit->visit, false);
                     append_resident_mindcore_guest(frame, seat, *visit, pawn.name);
                     append_resident_scientist_progress(frame, visit->map, visit->save);
                     if (resident_party_enabled())
@@ -4196,6 +4197,8 @@ namespace
                     append_resident_scientist_progress(frame, observation->map, save);
                     frame.append(placed_pickup::observe_resident_quest_placement(
                         connection.world, connection.pawns.front().actor, observation->map, scope, true));
+                    frame.append(placed_pickup::observe_resident_authored_quests(
+                        connection.world, connection.pawns.front().actor, scope, true));
                     frame.append(silverfish::native_lenny_quest::observe_resident_host(
                         *observation->roster, save, scope));
                     if (observation->map == mindcore::map)
@@ -8483,12 +8486,13 @@ namespace
         escrow::ClaimResult result;
         int respawn_mode{};
         std::int64_t status_sequence{};
+        std::string quest;
     };
 
     thread_local std::deque<PlacedPickupReceipt> placed_pickup_receipts;
 
     escrow::ClaimResult settle_placed_pickup(RC::Unreal::UWorld* world, std::span<const std::string_view> fields,
-                                            int& respawn_mode, std::int64_t& sequence)
+                                            int& respawn_mode, std::int64_t& sequence, std::string& quest)
     {
         namespace host = silverfish::native_host_resume;
         namespace guests = silverfish::native_host_guest_save;
@@ -8512,6 +8516,7 @@ namespace
             {
                 respawn_mode = prior->respawn_mode;
                 sequence = prior->status_sequence;
+                quest = prior->quest;
                 return prior->result;
             }
             return {false, "native_placed_pickup_operation_conflict"};
@@ -8542,7 +8547,7 @@ namespace
         if (mushroom) claimed = silverfish::resident_mushrooms::claim(world, claimant, save, local.save, source, class_path);
         else if (critter) claimed = silverfish::resident_critter::claim(world, claimant, save, local.save, source, class_path,
             escrow::claim_placed_stock_defaults);
-        else claimed = placed_pickup::claim_resident(world, claimant, save, local.save, source, class_path, respawn_mode);
+        else claimed = placed_pickup::claim_resident(world, claimant, save, local.save, source, class_path, respawn_mode, quest);
         if ((mushroom || critter) && claimed.accepted) respawn_mode = 0;
         if (!claimed.accepted && !claimed.status.starts_with("mutation_unverified_"))
         {
@@ -8553,6 +8558,7 @@ namespace
         receipt.result = std::move(claimed);
         receipt.respawn_mode = respawn_mode;
         receipt.status_sequence = sequence;
+        receipt.quest = quest;
         return receipt.result;
     }
 
@@ -8562,22 +8568,37 @@ namespace
         namespace items = silverfish::native_guest_item;
         const auto session = fields[2], visit = fields[3], scope = fields[4], area = fields[5], pawn = fields[6];
         const auto source = fields[7], class_path = fields[8], verb = fields[9];
-        if (verb == "retire-streamed-host")
+        if (verb == "retire-streamed-host" || verb == "retire-quest-host")
         {
-            error = "native_placed_pickup_scope_changed";
-            if (!native_scope_id(session) || !native_scope_id(visit) || !native_scope_id(scope) ||
-                !resident_party_host_target(world, area, scope, visit, "host", pawn)) return "error";
+            const bool quest = verb == "retire-quest-host";
+            error = quest ? "native_quest_placement_scope_changed" : "native_placed_pickup_scope_changed";
+            if (!native_scope_id(session) || !native_scope_id(visit) || !native_scope_id(scope)) return "error";
+            const auto target = resident_party_host_target(world, area, scope, visit, "host", pawn);
+            if (!target) return "error";
+            if (quest)
+            {
+                error = placed_pickup::present_resident_authored_quest(world, target->pawn, scope, source, class_path,
+                    fields[10], true, nullptr);
+                return error == "retired" ? "retired" : "error";
+            }
             error = "native_placed_pickup_visibility_unavailable";
             return placed_pickup::retire_resident_streamed(world, source, class_path) ? "retired" : "error";
         }
         const auto target = resident_party_guest_target(world, session, visit, area, scope, pawn);
-        error = "native_placed_pickup_scope_changed";
+        const bool quest_view = verb == "place-quest" || verb == "clear-quest";
+        error = quest_view ? "native_quest_placement_scope_changed" : "native_placed_pickup_scope_changed";
         if (!target) return "error";
         error = "native_placed_pickup_visibility_unavailable";
         const bool critter = silverfish::resident_critter::source(source);
-        if (verb == "place")
+        if (verb == "clear-quest")
         {
-            auto pose_text = fields[10];
+            error = placed_pickup::present_resident_authored_quest(world, target->pawn, visit, source, class_path,
+                fields[10], false, nullptr);
+            return error == "cleared" ? "cleared" : "error";
+        }
+        if (verb == "place" || verb == "place-quest")
+        {
+            auto pose_text = fields[quest_view ? 11 : 10];
             std::array<double, 9> pose{};
             for (std::size_t index = 0; index < pose.size(); ++index)
             {
@@ -8585,11 +8606,17 @@ namespace
                 const auto value = title_number<double>(pose_text.substr(0, comma));
                 if (!value || (comma == pose_text.npos) != (index + 1 == pose.size()))
                 {
-                    error = "native_placed_pickup_bad_transform";
+                    error = quest_view ? "native_quest_placement_transform_unqualified" : "native_placed_pickup_bad_transform";
                     return "error";
                 }
                 pose[index] = *value;
                 if (comma != pose_text.npos) pose_text.remove_prefix(comma + 1);
+            }
+            if (quest_view)
+            {
+                error = placed_pickup::present_resident_authored_quest(world, target->pawn, visit, source, class_path,
+                    fields[10], false, &pose);
+                return error == "placed" ? "placed" : "error";
             }
             return placed_pickup::project_resident_quest_placement(world, target->pawn, visit,
                 source, class_path, pose) ? "placed" : "error";
@@ -8627,7 +8654,8 @@ namespace
         const bool valid = claiming ? fields.size() == 9 :
             (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore" ||
                                     fields[9] == "retire-streamed-host")) ||
-            (fields.size() == 11 && fields[9] == "place") ||
+            (fields.size() == 11 && (fields[9] == "place" || fields[9] == "clear-quest" || fields[9] == "retire-quest-host")) ||
+            (fields.size() == 12 && fields[9] == "place-quest") ||
             (fields.size() == 13 && fields[9] == "apply");
         if (!claim_native_command(ticket, action, valid)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
@@ -8635,11 +8663,12 @@ namespace
         std::string_view error, status = "error";
         escrow::ClaimResult result{};
         int respawn_mode{};
+        std::string quest;
         auto sequence = resident_status_sequence(snapshot);
         if (!world || (claiming && sequence <= 0)) error = "native_placed_pickup_scope_changed";
         else if (claiming)
         {
-            result = settle_placed_pickup(world, fields, respawn_mode, sequence);
+            result = settle_placed_pickup(world, fields, respawn_mode, sequence, quest);
             if (result.accepted && result.inventory)
                 status = result.amount ? "merged" : "claimed";
             else if (result.accepted && result.status == "cash_credited")
@@ -8657,6 +8686,7 @@ namespace
         else if (claiming && result.inventory)
         {
             append_loot_columns(output, {"item", result.inventory->guid, std::to_string(respawn_mode), result.inventory->text});
+            if (status == "claimed" && !quest.empty()) append_loot_columns(output, {"quest", quest});
             if (status == "merged")
                 append_loot_columns(output, {"merge", std::to_string(result.amount), std::to_string(result.before),
                     std::to_string(result.after)});

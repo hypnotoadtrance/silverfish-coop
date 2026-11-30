@@ -503,6 +503,33 @@ namespace
         bool guest_retired{};
     };
     ResidentQuestPlacement resident_quest_placement;
+    struct ResidentAuthoredQuestActor
+    {
+        U::FWeakObjectPtr actor, box;
+        std::string class_path, quest;
+        DropPose baseline{}, applied{};
+        Clock::time_point expires{};
+        bool original_hidden{}, original_collision{}, projected{}, retired{};
+    };
+
+    struct ResidentAuthoredQuests
+    {
+        RC::StringType world_path;
+        Profile profile{};
+        Scope seat;
+        U::FWeakObjectPtr save;
+        std::string visit, rows, maintenance_after;
+        std::vector<U::FWeakObjectPtr> candidates;
+        std::map<std::string, ResidentAuthoredQuestActor, std::less<>> sources;
+        std::size_t next_candidate{};
+        Clock::time_point next_sample{}, next_maintenance{};
+        bool indexed{}, overflow{};
+    } resident_authored_quests;
+    constexpr std::size_t resident_authored_quest_candidates = 256;
+    constexpr std::size_t resident_authored_quest_rows = 32;
+    constexpr std::size_t resident_authored_quest_bytes = 16 * 1024;
+    constexpr auto resident_authored_quest_sampling = std::chrono::milliseconds(500);
+    constexpr auto resident_authored_quest_lease = std::chrono::milliseconds(2500);
     DropProjection drop_projection{};
     U::FWeakObjectPtr drop_settled_actor{};
     Clock::time_point drop_settles_at{};
@@ -1270,6 +1297,25 @@ namespace
     struct PickupListener;
     const PickupListener* pickup_listener(U::UObject* actor);
 
+    std::optional<U::FName> resident_authored_quest_id(U::UWorld* world, U::UObject* item)
+    {
+        if (!live(world) || !live(item)) return {};
+        const auto quest = quest_placement_id(item);
+        if (!quest || !item->HasAnyFlags(U::RF_WasLoaded) ||
+            !boolean(item, STR("bActorIsBeingDestroyed"), false) ||
+            !boolean(item, STR("bNetLoadOnClient"), true) || !source_box(item) ||
+            authored_scripted_path(item->GetPathName()) || authored_path(item->GetPathName())) return {};
+        if (generic_payload_fault(item, false)) return {};
+        auto* actor = static_cast<U::AActor*>(item);
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!live(level) || actor->GetWorld() != world || actor->GetLevel() != level || item->GetOuterPrivate() != level)
+            return {};
+        auto* type = field<U::FByteProperty>(item, STR("ItemType"));
+        if (!type) return {};
+        const auto category = type->GetPropertyValueInContainer(item);
+        return category <= 1 || (category >= 6 && category <= 11) ? quest : std::nullopt;
+    }
+
     bool resident_placement(U::UWorld* world, U::UObject* item, bool visible_level = true)
     {
         if (resident_quest_placement.seat.world.Get() == world &&
@@ -1296,8 +1342,9 @@ namespace
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if (mode < 0 || !type || (streamed && (mode != 2 || cash || callback)) ||
-            (!callback && quest && !quest->GetPropertyValueInContainer(item).IsNone())) return false;
+        if (mode < 0 || !type || (streamed && (mode != 2 || cash || callback))) return false;
+        if (!callback && quest && !quest->GetPropertyValueInContainer(item).IsNone())
+            return !streamed && resident_authored_quest_id(world, item).has_value();
         const auto category = type->GetPropertyValueInContainer(item);
         // Stock categories 2 to 5 can take the auto-equip branch. This path
         // handles the stock categories that always enter the backpack.
@@ -1326,6 +1373,17 @@ namespace
         return ResidentSource{item, source_box(item), std::move(source), std::move(class_path)};
     }
 
+    U::UObject* lookup_resident_persistent_actor(U::UWorld* world, std::string_view path)
+    {
+        auto* level = object(world, STR("PersistentLevel"));
+        if (!live(level) || level->GetOuterPrivate() != world || level->GetName() != STR("PersistentLevel")) return nullptr;
+        const auto leaf = RC::to_generic_string(path.substr(path.rfind('.') + 1));
+        const U::FName name{leaf.c_str(), U::FNAME_Find};
+        if (name.IsNone()) return nullptr;
+        // Use the level index. The general object finder may scan the global array on a miss.
+        return U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, level, name);
+    }
+
     std::optional<ResidentSource> lookup_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
     {
         if (!ready() || !U::UnrealInitializer::ShouldUseHashTables() || !live(world) ||
@@ -1338,15 +1396,7 @@ namespace
             if (!binding || binding->source != source || binding->class_path != class_path) return {};
             return binding;
         }
-        auto* level = object(world, STR("PersistentLevel"));
-        if (!live(level) || level->GetOuterPrivate() != world || level->GetName() != STR("PersistentLevel")) return {};
-
-        const auto leaf = RC::to_generic_string(path.substr(path.rfind('.') + 1));
-        const U::FName name{leaf.c_str(), U::FNAME_Find};
-        if (name.IsNone()) return {};
-        // The general object finder can scan the global object array on a miss.
-        auto* actor = U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, level, name);
-        auto binding = resident_binding(world, actor);
+        auto binding = resident_binding(world, lookup_resident_persistent_actor(world, path));
         if (!binding || binding->source != source || binding->class_path != class_path) return {};
         return binding;
     }
@@ -1408,6 +1458,178 @@ namespace
         }
         if (pending != resident_previews.end()) pending->reset();
         return true;
+    }
+
+    U::UObject* resident_quest_save(U::UWorld* world, U::UObject* pawn)
+    {
+        auto* save = object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref"));
+        return exact(save, save_path) && object(pawn, STR("Save")) == save ? save : nullptr;
+    }
+
+    bool resident_authored_quest_scope(U::UWorld* world, U::UObject* pawn, bool host)
+    {
+        const auto& state = resident_authored_quests;
+        return world && state.seat.world.Get() == world && state.seat.pawn.Get() == pawn &&
+            state.seat.host == host && local_scope(state.seat) && state.save.Get() &&
+            state.save.Get() == resident_quest_save(world, pawn);
+    }
+
+    bool resident_quest_identity(U::UWorld* world, const ResidentAuthoredQuestActor& entry)
+    {
+        auto* actor = entry.actor.Get();
+        const auto quest = resident_authored_quest_id(world, actor);
+        return quest && source_box(actor) == entry.box.Get() &&
+            RC::to_utf8_string(quest->ToString()) == entry.quest &&
+            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) == entry.class_path;
+    }
+
+    bool hide_resident_authored_quest(U::UWorld* world, ResidentAuthoredQuestActor& entry)
+    {
+        if (!resident_quest_identity(world, entry)) return false;
+        auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+        entry.expires = {};
+        if (!resident_retired(actor) && !retire_resident_actor(world, actor)) return false;
+        if (entry.projected && !set_quest_placement_pose(actor, entry.baseline)) return false;
+        entry.projected = false;
+        return true;
+    }
+
+    void clear_resident_authored_quests()
+    {
+        auto& state = resident_authored_quests;
+        if (!state.seat.host)
+        {
+            auto* world = U::Cast<U::UWorld>(state.seat.world.Get());
+            for (auto& [source, entry] : state.sources)
+            {
+                if (!hide_resident_authored_quest(world, entry)) continue;
+                auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+                if (!actor) continue;
+                actor->SetActorEnableCollision(entry.original_collision);
+                actor->SetActorHiddenInGame(entry.original_hidden);
+            }
+        }
+        state = {};
+    }
+
+    ResidentAuthoredQuestActor* bind_resident_authored_quest(U::UWorld* world, U::UObject* item)
+    {
+        auto& state = resident_authored_quests;
+        const auto quest = resident_authored_quest_id(world, item);
+        if (!quest) return nullptr;
+        const auto source = RC::to_utf8_string(item->GetPathName());
+        const auto class_path = RC::to_utf8_string(item->GetClassPrivate()->GetPathName());
+        const auto quest_name = RC::to_utf8_string(quest->ToString());
+        auto* box = source_box(item);
+        if (loose_actor_path(source, RC::to_utf8_string(state.world_path)).empty() ||
+            !silverfish::content_paths::item_class(std::string_view{class_path})) return nullptr;
+        if (const auto existing = state.sources.find(source); existing != state.sources.end())
+        {
+            auto& entry = existing->second;
+            return entry.actor.Get() == item && entry.box.Get() == box && entry.class_path == class_path &&
+                entry.quest == quest_name ? &entry : nullptr;
+        }
+        if (state.sources.size() >= resident_authored_quest_candidates)
+        {
+            state.overflow = true;
+            return nullptr;
+        }
+        auto* actor = static_cast<U::AActor*>(item);
+        const auto pose = read_drop_pose(actor);
+        if (!finite_drop_pose(pose)) return nullptr;
+        return &state.sources.emplace(source, ResidentAuthoredQuestActor{item, box, class_path,
+            quest_name, pose, {}, {}, hidden_drop(actor), actor->GetActorEnableCollision()}).first->second;
+    }
+
+    bool active_resident_authored_quest(U::UWorld* world, const ResidentAuthoredQuestActor& entry)
+    {
+        return !entry.retired && resident_quest_identity(world, entry) && role(entry.actor.Get()) == 3 &&
+            silverfish::native_quest_rewards::active_dead_drop(resident_authored_quests.save.Get(), entry.actor.Get());
+    }
+
+    ResidentAuthoredQuestActor* current_resident_authored_quest(U::UWorld* world, const ResidentSource& binding)
+    {
+        auto& state = resident_authored_quests;
+        if (state.seat.world.Get() != world) return nullptr;
+        const auto found = state.sources.find(binding.source);
+        return found != state.sources.end() && found->second.actor.Get() == binding.actor &&
+            found->second.box.Get() == binding.box && found->second.class_path == binding.class_path ? &found->second : nullptr;
+    }
+
+    void discover_resident_authored_quests(U::UWorld* world)
+    {
+        auto& state = resident_authored_quests;
+        if (!state.indexed)
+        {
+            auto* level = object(world, STR("PersistentLevel"));
+            if (!live(level) || !U::UnrealInitializer::ShouldUseHashTables() || !U::FUObjectHashTables::IsAvailable()) return;
+            auto* container = find<U::UClass>(quest_container_class);
+            // An unloaded class has no loaded instances. Exact view requests can bind later through the level index.
+            if (container)
+                U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(container, [&](U::UObjectBase* object) {
+                    auto* item = static_cast<U::UObject*>(object);
+                    if (!live(item) || item->GetOuterPrivate() != level || !item->HasAnyFlags(U::RF_WasLoaded)) return;
+                    auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
+                    if (!quest || quest->GetPropertyValueInContainer(item).IsNone()) return;
+                    if (state.candidates.size() < resident_authored_quest_candidates) state.candidates.emplace_back(item);
+                    else state.overflow = true;
+                });
+            state.indexed = true;
+        }
+        const auto limit = std::min(state.candidates.size(), state.next_candidate + loose_scan_limit);
+        const auto cutoff = Clock::now() + loose_scan_budget;
+        while (state.next_candidate < limit)
+        {
+            auto* item = state.candidates[state.next_candidate++].Get();
+            if (auto* entry = bind_resident_authored_quest(world, item); entry && !state.seat.host && !entry->projected &&
+                !resident_retired(item)) (void)hide_resident_authored_quest(world, *entry);
+            if (Clock::now() >= cutoff) break;
+        }
+    }
+
+    void maintain_resident_authored_quests(U::UWorld* world, Clock::time_point now)
+    {
+        auto& state = resident_authored_quests;
+        auto next = state.sources.upper_bound(state.maintenance_after);
+        const auto cutoff = Clock::now() + loose_scan_budget;
+        for (std::size_t count = 0; next != state.sources.end() && count < loose_scan_limit; ++count, ++next)
+        {
+            auto& [source, entry] = *next;
+            auto* actor = entry.actor.Get();
+            state.maintenance_after = source;
+            if (actor && (entry.retired || (!state.seat.host && (!entry.projected || now >= entry.expires))) &&
+                (entry.projected || !resident_retired(actor))) (void)hide_resident_authored_quest(world, entry);
+            if (Clock::now() >= cutoff) break;
+        }
+        if (next == state.sources.end()) state.maintenance_after.clear();
+    }
+
+    void complete_resident_quest_stock_reveal(U::UObject* item, U::UFunction* function)
+    {
+        static const U::FName ping{STR("Send_GlobalPing_ToActor")};
+        static const U::FName begin_play{STR("ReceiveBeginPlay")};
+        auto& state = resident_authored_quests;
+        if (!state.seat.profile || !function || (function->GetFName() != ping && function->GetFName() != begin_play) ||
+            !ready() || !live(item) || !item->HasAnyFlags(U::RF_WasLoaded)) return;
+        auto* world = U::Cast<U::UWorld>(state.seat.world.Get());
+        if (!world || item->GetOuterPrivate() != object(world, STR("PersistentLevel")) || !quest_placement_id(item) ||
+            !resident_authored_quest_scope(world, state.seat.pawn.Get(), state.seat.host) ||
+            item->GetClassPrivate()->GetFunctionByNameInChain(function->GetFName()) != function) return;
+        auto* entry = bind_resident_authored_quest(world, item);
+        if (!entry || (state.seat.host && !entry->retired)) return;
+        if (!entry->retired && entry->projected && Clock::now() < entry->expires &&
+            preview_for(world, item) == resident_previews.end())
+        {
+            auto* actor = static_cast<U::AActor*>(item);
+            if (set_quest_placement_pose(actor, entry->applied) && entry->actor.Get() == actor)
+            {
+                if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
+                if (hidden_drop(actor)) actor->SetActorHiddenInGame(false);
+                if (resident_visible(actor)) return;
+            }
+        }
+        if (!entry->projected || preview_for(world, item) == resident_previews.end())
+            (void)hide_resident_authored_quest(world, *entry);
     }
 
     bool track_resident_streamed_claim(U::UWorld* world, std::string_view source, std::string_view class_path,
@@ -1500,6 +1722,7 @@ namespace
     {
         settle_drop_projection();
         resident_quest_placement = {};
+        clear_resident_authored_quests();
         drop_settled_actor.Reset();
         drop_settles_at = {};
         for (auto& scope : scopes) clear(scope);
@@ -2039,7 +2262,7 @@ namespace
                 call.PreventOriginalFunctionCall();
                 return;
             }
-            if (qualified_drop_profile(world, selected.actor))
+            if (qualified_drop_profile(world, selected.actor) || resident_authored_quest_id(world, selected.actor))
             {
                 call.PreventOriginalFunctionCall();
                 return;
@@ -2748,7 +2971,8 @@ namespace
         }
         pending_host_respawns.emplace(source, path);
         if (mode->GetPropertyValueInContainer(actor) == 1 && !source.contains('|') &&
-            resident_placement(static_cast<U::UWorld*>(world), actor))
+            resident_placement(static_cast<U::UWorld*>(world), actor) &&
+            !resident_authored_quest_id(static_cast<U::UWorld*>(world), actor))
         {
             // HandleRespawn can destroy this actor before the current map becomes playable.
             // Keep the qualified occurrence, never the raw object.
@@ -4010,6 +4234,106 @@ namespace silverfish::native_authored_pickup
         return row;
     }
 
+    std::string_view observe_resident_authored_quests(U::UWorld* world, U::UObject* pawn,
+        std::string_view visit, bool host)
+    {
+        if (!ready() || !quest_placement_enabled() || !valid_drop_epoch(visit) || !live(world) || !live(pawn)) return {};
+        auto& state = resident_authored_quests;
+        const auto world_path = world->GetPathName();
+        const Profile profile{.world = world_path.c_str()};
+        Scope seat{world, pawn, nullptr, nullptr, object(pawn, STR("Controller")), object(world, STR("NetDriver")), &profile, host};
+        auto* save = resident_quest_save(world, pawn);
+        if (!save || !local_scope(seat)) return {};
+        if (state.visit != visit || state.save.Get() != save || !same_pickup_seat(state.seat, seat))
+        {
+            clear_resident_authored_quests();
+            state.world_path = world_path;
+            state.profile.world = state.world_path.c_str();
+            state.seat = seat;
+            state.seat.profile = &state.profile;
+            state.save = save;
+            state.visit = visit;
+        }
+        discover_resident_authored_quests(world);
+        const auto now = Clock::now();
+        if (!host || !state.indexed || state.next_candidate != state.candidates.size() || state.overflow) return {};
+        if (now < state.next_sample) return state.rows;
+        state.next_sample = now + resident_authored_quest_sampling;
+        state.rows = "native-authored-quest-sources\t1\n";
+        std::size_t published = 0;
+        const auto world_utf8 = RC::to_utf8_string(state.world_path);
+        for (const auto& [source, entry] : state.sources)
+        {
+            auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            if (!actor || !resident_visible(actor) || !active_resident_authored_quest(world, entry)) continue;
+            const auto pose = read_drop_pose(actor);
+            if (!valid_drop_pose(pose)) continue;
+            std::format_to(std::back_inserter(state.rows), "native-authored-quest-placement\t{}\t{}\t{}\t{}",
+                world_utf8, source, entry.quest, entry.class_path);
+            for (const double axis : pose) std::format_to(std::back_inserter(state.rows), "\t{:.6f}", axis);
+            state.rows.push_back('\n');
+            if (++published > resident_authored_quest_rows || state.rows.size() > resident_authored_quest_bytes)
+            {
+                state.rows.clear();
+                break;
+            }
+        }
+        return state.rows;
+    }
+
+    std::string_view present_resident_authored_quest(U::UWorld* world, U::UObject* pawn, std::string_view visit,
+        std::string_view source, std::string_view class_path, std::string_view quest, bool host,
+        const std::array<double, 9>* pose)
+    {
+        auto& state = resident_authored_quests;
+        if (!ready() || !quest_placement_enabled() || !resident_authored_quest_scope(world, pawn, host) ||
+            state.visit != visit) return "native_quest_placement_scope_changed";
+        const auto path = loose_actor_path(source, RC::to_utf8_string(state.world_path));
+        if (path.empty() || source != path || !silverfish::content_paths::item_class(class_path) ||
+            !silverfish::content_paths::quest_id(quest)) return "native_quest_placement_identity_unqualified";
+        if (pose && (host || !valid_drop_pose(*pose))) return "native_quest_placement_transform_unqualified";
+        if (!U::UnrealInitializer::ShouldUseHashTables() || !U::FUObjectHashTables::IsAvailable())
+            return "native_quest_placement_actor_pending";
+        auto* item = lookup_resident_persistent_actor(world, path);
+        if (!live(item)) return "native_quest_placement_actor_pending";
+        if (RC::to_utf8_string(item->GetPathName()) != source ||
+            RC::to_utf8_string(item->GetClassPrivate()->GetPathName()) != class_path)
+            return "native_quest_placement_identity_unqualified";
+        const auto id = resident_authored_quest_id(world, item);
+        if (!id || RC::to_utf8_string(id->ToString()) != quest) return "native_quest_placement_identity_unqualified";
+        auto* entry = bind_resident_authored_quest(world, item);
+        if (!entry) return "native_quest_placement_capacity_unavailable";
+        if (!pose)
+        {
+            if (!hide_resident_authored_quest(world, *entry)) return "native_quest_placement_view_unverified";
+            if (!host) return "cleared";
+            entry->retired = true;
+            state.rows.clear();
+            state.next_sample = {};
+            return "retired";
+        }
+        if (entry->retired) return "native_quest_placement_retired";
+        if (preview_for(world, item) != resident_previews.end()) return "native_quest_placement_actor_pending";
+        auto* actor = static_cast<U::AActor*>(item);
+        if (!entry->projected) entry->baseline = read_drop_pose(actor);
+        entry->projected = true;
+        const bool moved = set_quest_placement_pose(actor, *pose);
+        if (moved && entry->actor.Get() == actor)
+        {
+            if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
+            if (hidden_drop(actor)) actor->SetActorHiddenInGame(false);
+        }
+        if (!moved || !resident_quest_identity(world, *entry) || !resident_visible(actor) ||
+            !same_placement_pose(read_drop_pose(actor), *pose))
+        {
+            (void)hide_resident_authored_quest(world, *entry);
+            return "native_quest_placement_view_unverified";
+        }
+        entry->applied = *pose;
+        entry->expires = Clock::now() + resident_authored_quest_lease;
+        return "placed";
+    }
+
     bool project_resident_quest_placement(U::UWorld* world, U::UObject* pawn, std::string_view visit,
         std::string_view source, std::string_view class_path, const std::array<double, 9>& pose)
     {
@@ -4029,7 +4353,8 @@ namespace silverfish::native_authored_pickup
         if (!source || focus != source->box || (!resident_visible(source->actor) &&
             preview_for(world, source->actor) == resident_previews.end())) return {};
         const auto quest_drop = qualified_drop_profile(world, source->actor);
-        if (ordinary_persistent && (source->source.contains('|') || quest_drop || pickup_listener(source->actor) ||
+        const bool authored_quest = !quest_drop && resident_authored_quest_id(world, source->actor).has_value();
+        if (ordinary_persistent && (source->source.contains('|') || quest_drop || authored_quest || pickup_listener(source->actor) ||
             silverfish::stock_cash::is_family(source->actor->GetClassPrivate()))) return {};
         if (quest_drop)
         {
@@ -4037,6 +4362,15 @@ namespace silverfish::native_authored_pickup
             if ((placement.seat.host ? !drop_gate(placement.seat) :
                 placement.guest_retired || !drop_gate(placement.seat) ||
                 !same_drop_pose(read_drop_pose(static_cast<U::AActor*>(source->actor)), drop_projection.pose))) return {};
+        }
+        if (authored_quest)
+        {
+            const auto& state = resident_authored_quests;
+            const auto* entry = current_resident_authored_quest(world, *source);
+            if (!entry || entry->retired || !resident_authored_quest_scope(world, state.seat.pawn.Get(), state.seat.host) ||
+                (state.seat.host ? !active_resident_authored_quest(world, *entry) :
+                    !entry->projected || Clock::now() >= entry->expires || !resident_quest_identity(world, *entry) ||
+                    !same_placement_pose(read_drop_pose(static_cast<U::AActor*>(source->actor)), entry->applied))) return {};
         }
         return source;
     }
@@ -4055,9 +4389,10 @@ namespace silverfish::native_authored_pickup
     }
 
     loot_escrow::ClaimResult claim_resident(U::UWorld* world, U::UObject* pawn, U::UObject* save,
-        U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode)
+        U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode, std::string& quest)
     {
         respawn_mode = -1;
+        quest.clear();
         const auto binding = lookup_resident(world, source, class_path);
         if (!binding || !exact(pawn, pawn_path) || static_cast<U::AActor*>(pawn)->GetWorld() != world ||
             role(binding->actor) != 3)
@@ -4075,6 +4410,20 @@ namespace silverfish::native_authored_pickup
         const auto* dead_drop = qualified_drop_profile(world, actor);
         if (dead_drop && (!resident_quest_placement.seat.host || !drop_gate(resident_quest_placement.seat)))
             return {false, "native_placed_pickup_source_unavailable"};
+        const bool authored_quest = !dead_drop && resident_authored_quest_id(world, actor).has_value();
+        const auto current_authored_quest = [&]() -> ResidentAuthoredQuestActor* {
+            auto& state = resident_authored_quests;
+            return state.save.Get() == canonical && resident_authored_quest_scope(world, state.seat.pawn.Get(), true)
+                ? current_resident_authored_quest(world, *binding) : nullptr;
+        };
+        std::string authored_quest_id;
+        if (authored_quest)
+        {
+            const auto* entry = current_authored_quest();
+            if (!entry || !active_resident_authored_quest(world, *entry) || !in_range(pawn, actor))
+                return {false, "native_placed_pickup_source_unavailable"};
+            authored_quest_id = entry->quest;
+        }
         const auto mode = resident_respawn_mode(actor);
         const auto preview = preview_for(world, actor);
         const bool previewed = preview != resident_previews.end();
@@ -4128,7 +4477,7 @@ namespace silverfish::native_authored_pickup
             if (key.IsNone() || !flags.bind(canonical)) return {false, "native_placed_pickup_save_flag_schema"};
             if (flags.read(key)) return {false, "native_placed_pickup_already_claimed"};
         }
-        else if (mode != 0 && !streamed)
+        else if (mode != 0 && !streamed && !authored_quest)
         {
             mark = stock_resolve_save_mode();
             const auto name = stock_actor_save_flag(actor, world);
@@ -4155,6 +4504,7 @@ namespace silverfish::native_authored_pickup
         }
 
         const auto marked = [&] {
+            if (authored_quest) return true;
             if (mode == 1)
             {
                 const auto [count, index] = temporary_state();
@@ -4169,6 +4519,12 @@ namespace silverfish::native_authored_pickup
             .apply = [&] {
                 if (!same_save() || saved_actor.Get() != actor || resident_respawn_mode(actor) != mode ||
                     !(previewed ? resident_retired(actor) : resident_visible(actor))) return false;
+                if (authored_quest)
+                {
+                    const auto* entry = current_authored_quest();
+                    if (!entry || entry->quest != authored_quest_id || !active_resident_authored_quest(world, *entry) ||
+                        !in_range(pawn, actor)) return false;
+                }
                 if (dead_drop)
                 {
                     if (!drop_gate(resident_quest_placement.seat) || flags.read(key)) return false;
@@ -4220,9 +4576,16 @@ namespace silverfish::native_authored_pickup
         auto receipt = loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, actor, change);
         if (receipt.accepted)
         {
-            // The stock item uses mode 0, while the accepted quest objective
-            // belongs to this campaign's permanent one-claim ledger.
-            respawn_mode = dead_drop ? 2 : mode;
+            // Stock quest activation and ordinary save flags stay with the game.
+            // The co-op occurrence ledger owns the permanent retirement of a collected objective.
+            respawn_mode = dead_drop || authored_quest ? 2 : mode;
+            if (authored_quest)
+            {
+                if (auto* entry = current_authored_quest()) entry->retired = true;
+                resident_authored_quests.rows.clear();
+                resident_authored_quests.next_sample = {};
+                quest = std::move(authored_quest_id);
+            }
             if (streamed) (void)track_resident_streamed_claim(world, source, class_path, true);
             if (previewed) preview->reset();
             if (listener)
@@ -4285,7 +4648,17 @@ namespace silverfish::native_authored_pickup
         }
         if (source.contains('|')) return retire_resident_streamed(world, source, class_path);
         const auto binding = lookup_resident(world, source, class_path);
-        return binding && retire_resident_actor(world, binding->actor);
+        if (!binding) return false;
+        if (resident_authored_quest_id(world, binding->actor))
+        {
+            auto& state = resident_authored_quests;
+            if (!resident_authored_quest_scope(world, state.seat.pawn.Get(), false)) return false;
+            auto* entry = bind_resident_authored_quest(world, binding->actor);
+            if (!entry || !hide_resident_authored_quest(world, *entry)) return false;
+            entry->retired = true;
+            return true;
+        }
+        return retire_resident_actor(world, binding->actor);
     }
 
     bool retire_resident_streamed(U::UWorld* world, std::string_view source, std::string_view class_path)
@@ -4309,6 +4682,17 @@ namespace silverfish::native_authored_pickup
         if (!current || resident_streamed_claims.world.Get() != current)
             resident_streamed_claims = {current, {}};
         const auto now = Clock::now();
+        auto& quests = resident_authored_quests;
+        if (quests.seat.profile)
+        {
+            if (!current || quests.seat.world.Get() != current || !quests.seat.pawn.Get() || !quests.save.Get())
+                clear_resident_authored_quests();
+            else if (now >= quests.next_maintenance)
+            {
+                quests.next_maintenance = now + std::chrono::milliseconds(50);
+                maintain_resident_authored_quests(current, now);
+            }
+        }
         if (resident_quest_placement.seat.profile &&
             (resident_quest_placement.seat.world.Get() != current || !local_scope(resident_quest_placement.seat)))
         {
@@ -4497,11 +4881,15 @@ namespace silverfish::native_authored_pickup
             }, {false, false, STR("SilverfishCoopNative"), STR("Qualify authored loose pickup script")});
         callbacks[2] = Hook::RegisterProcessEventPostCallback(
             [](Iteration& call, U::UObject* context, U::UFunction* fn, void*) {
-                if (!call.OriginalFunctionCallPrevented()) complete_floor_projection(context, fn);
+                if (call.OriginalFunctionCallPrevented()) return;
+                complete_floor_projection(context, fn);
+                complete_resident_quest_stock_reveal(context, fn);
             }, {false, false, STR("SilverfishCoopNative"), STR("Display host loot stack counts in the stock inventory")});
         callbacks[3] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
             [](Iteration& call, U::UObject* context, U::FFrame& frame, void*) {
-                if (!call.OriginalFunctionCallPrevented()) complete_floor_projection(context, frame.Node());
+                if (call.OriginalFunctionCallPrevented()) return;
+                complete_floor_projection(context, frame.Node());
+                complete_resident_quest_stock_reveal(context, frame.Node());
             }, {false, false, STR("SilverfishCoopNative"), STR("Display host loot stack counts in the stock floor query")});
         callbacks[4] = Hook::RegisterProcessInternalPreCallback(
             [](Iteration& call, U::UObject* context, U::FFrame& frame, void*) {
