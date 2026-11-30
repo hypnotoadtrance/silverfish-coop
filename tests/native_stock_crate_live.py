@@ -584,7 +584,7 @@ async def press_runtime_crate_pickup(shared, fixture, identity, actor, stem):
         })
 
 
-async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", roll=None):
+async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", roll=None, pre_hide_focus=None):
     if roll is None:
         roll = runtime.read_json(shared / "a-stock-crate-adopted.json")["roll"]
     crate = roll["crate"]
@@ -614,7 +614,12 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
         return None
 
     async with sample_guest_ticks(fixture) as sample:
-        if native_loot.runtime_crate(crate):
+        if pre_hide_focus:
+            pressed = await streamed_runtime_pickup_focus(
+                shared, fixture, client, identity, roll, "after-show", before=pre_hide_focus)
+            assert pressed, f"The restored Toolbox item did not receive stock Interact from {pre_hide_focus!r}"
+            requested, input_source = pressed["requested_unix"], "interact"
+        elif native_loot.runtime_crate(crate):
             requested, input_source = await press_runtime_crate_pickup(shared, fixture, identity, replica["actor"], stem)
         else:
             requested = time.time()
@@ -744,19 +749,23 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
     replica = await wait_for(current_projection, "the exact streamed crate projection for stock focus", timeout=2)
     actor = replica["actor"]
     candidates = (before["side"],) if before else range(8)
+    action = "pickup-press" if before else "pickup-check"
+    accepted = PRESSED.decode("ascii") if before else "stock_focus_matched"
     attempts = []
     selected = None
     clock = asyncio.get_running_loop().time
     deadline = clock() + 1.2
     try:
         for side in candidates:
-            verb = f"pickup-check-{side}"
+            verb = f"{action}-{side}"
             while True:
                 # Primary status rows omit loot projections. Native action 197 still validates the actual actor.
                 if current := current_projection():
                     actor = current["actor"]
+                requested = time.time()
                 raw = (await fixture.action(197, f"{verb}|{actor}")).decode("ascii", errors="backslashreplace")
-                observation = {"side": side, "input": verb, "actor": actor, "readback": raw}
+                observation = {"side": side, "input": verb, "actor": actor, "readback": raw,
+                               "requested_unix": requested}
                 attempts.append(observation)
                 if raw == "runtime_crate_fixture_pickup_projection_unavailable" and phase == "after-show":
                     if clock() >= deadline:
@@ -774,7 +783,7 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
                 if before:
                     assert math.dist(before["approach"], approach) <= 3., (before, observation)
                     assert math.dist(before["target"], target) <= .5, (before, observation)
-                if result == "stock_focus_matched":
+                if result == accepted:
                     assert hit == actor.rsplit(".", 1)[-1] + ".Box", (actor, raw)
                     selected = observation
                     break
@@ -859,6 +868,7 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
     await wait_for(lambda: projected <= client.last_game.get(native_world_loot.KEY, {}).keys(),
                    "the exact runtime crate item projections", timeout=8)
     runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll, "projected": sorted(projected)})
+    focus_before = None
     if stream:
         focus_before = await streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, "before-hide")
         assert focus_before, "The Toolbox item had no exact stock pickup focus before hiding the level"
@@ -880,10 +890,7 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
                                               label="the same streamed crate pickup approach")
         await wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll)
         runtime.write_json(shared / f"a-{stem}-shown.json", {**identity, "crate": crate, "roll": roll})
-        focus_after = await streamed_runtime_pickup_focus(
-            shared, fixture, client, identity, roll, "after-show", before=focus_before)
-        assert focus_after, f"The restored Toolbox item had no exact stock pickup focus (before hide: {focus_before!r})"
-    claim = await guest_claim(shared, fixture, client, identity, stem=stem, roll=roll)
+    claim = await guest_claim(shared, fixture, client, identity, stem=stem, roll=roll, pre_hide_focus=focus_before)
     await wait_message(shared, f"b-{stem}-retired.json", identity)
     await wait_for(lambda: crate not in client.last_game.get("native_loot_crates", {})
                    and crate not in client.gameplay.get(native_loot.STATE_KEY, {})

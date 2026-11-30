@@ -467,16 +467,17 @@ namespace
             return "runtime_crate_fixture_pickup_box_unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!center) return "runtime_crate_fixture_pickup_center_unavailable";
-        const bool focus_only = verb == "pickup-check" || verb.starts_with("pickup-check-");
-        if (focus_only && session::world_package(world) != stock_crossroads_crate_map)
+        const bool focus_only = verb.starts_with("pickup-check-");
+        const bool exact_approach = focus_only || verb.starts_with("pickup-press-");
+        if (exact_approach && session::world_package(world) != stock_crossroads_crate_map)
             return "runtime_crate_fixture_pickup_focus_scope_unavailable";
         const bool approach_only = verb.starts_with("pickup-approach-");
         const auto side = approach_only ? verb.substr(16) : verb.starts_with("pickup-focus-") ? verb.substr(13) : "";
         std::string placement = "current";
-        if (verb.starts_with("pickup-check-"))
+        if (exact_approach)
         {
             constexpr std::array turns{0, 45, -45, 90, -90, 135, -135, 180};
-            const auto angle = verb.substr(13);
+            const auto angle = verb.substr(std::string_view{"pickup-check-"}.size());
             if (angle.size() != 1 || angle.front() < '0' || angle.front() > '7')
                 return "runtime_crate_fixture_pickup_verb_unavailable";
             placement = stock_crate_approach(pawn, pawn, item, box, *center, false,
@@ -490,12 +491,12 @@ namespace
             placement = stock_board_approach(seat, local, item, *center, "runtime-crate-pickup-positioned", &next);
             if (approach_only || !placement.starts_with("runtime-crate-pickup-positioned\t")) return placement;
         }
-        else if (verb != "pickup-focus" && !focus_only) return "runtime_crate_fixture_pickup_verb_unavailable";
+        else if (verb != "pickup-focus") return "runtime_crate_fixture_pickup_verb_unavailable";
 
+        const auto location = pawn->K2_GetActorLocation();
         std::string hit = "none";
         const auto result = focus_only ? silverfish::stock_door_fixture::focus_only(pawn, box, *center, stock_crate_flag, hit)
             : silverfish::stock_door_fixture::press_with_focus(pawn, box, *center, stock_crate_flag, hit);
-        const auto location = pawn->K2_GetActorLocation();
         return std::format("runtime-crate-pickup-focus\t{}\t{}\t{:.1f},{:.1f},{:.1f}\t{:.1f},{:.1f},{:.1f}",
             result, hit, location.X(), location.Y(), location.Z(), (*center)[0], (*center)[1], (*center)[2]);
     }
