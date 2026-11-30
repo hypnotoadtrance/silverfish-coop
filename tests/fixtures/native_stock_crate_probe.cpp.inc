@@ -10,6 +10,10 @@
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    std::string_view press_timed(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
+        const char*, std::int64_t);
+#endif
     std::string_view press_with_focus(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
         const char*, std::string&);
 }
@@ -809,6 +813,11 @@ namespace
         if (request.action == 12 && role == Role::client)
         {
             arm_crate_breakdown(seat, crate, box);
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            if (crossroads && request.crate_submit_us)
+                return std::string(silverfish::stock_door_fixture::press_timed(
+                    pawn, box, *point, stock_crate_flag, request.crate_submit_us));
+#endif
             return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
         }
         if (!guest) return "crate_fixture_wrong_role";

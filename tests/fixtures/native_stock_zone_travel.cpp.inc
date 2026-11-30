@@ -12,6 +12,9 @@
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
 #include "../tests/fixtures/native_stock_collection_witness.hpp"
 #endif
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+#include "../tests/fixtures/native_stock_crate_input_timing.hpp"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -54,6 +57,9 @@ namespace
         std::string token, pawn;
         unsigned action;
         std::uint64_t serial;
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        std::int64_t crate_submit_us{};
+#endif
     };
 
     struct StockOverlap
@@ -1676,6 +1682,12 @@ namespace
                     phases.admission_us, phases.trait_us, phases.qualify_us, phases.bind_us,
                     phases.stock_us, phases.spawn_us, phases.spawn_calls, phases.verify_us,
                     sample->crate_roll_dispatched_early ? 1 : 0);
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+                const auto timing = std::exchange(silverfish::fixture::stock_crate_input_timing::sample, {});
+                if (timing.sequence)
+                    row += std::format("\tcrate-input-v1\t{}\t{}\t{}\t{}", timing.sequence, timing.submitted_us,
+                        timing.dispatched_us, timing.enqueued_us);
+#endif
             }
             if (label == "stock-crossroads-frame-sample")
             {
@@ -1873,8 +1885,13 @@ namespace
         if (map != stock_overlaps[0].map && map != stock_overlaps[1].map)
             return "stock_crate_frame_sample_wrong_world";
         if (action == 178)
-            return silverfish::local_bridge::start_isolated_tick_sample()
-                ? "stock-crate-frame-sample-started" : "stock_crate_frame_sample_unavailable";
+        {
+            if (!silverfish::local_bridge::start_isolated_tick_sample()) return "stock_crate_frame_sample_unavailable";
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            silverfish::fixture::stock_crate_input_timing::sample = {};
+#endif
+            return "stock-crate-frame-sample-started";
+        }
         return finish_frame_sample("stock-crate-frame-sample");
     }
 #endif
@@ -2192,6 +2209,10 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     if (zone_fixture_request || zone_fixture_busy) return 0;
     const auto serial = ++zone_fixture_serial;
     zone_fixture_request.emplace(ZoneFixtureRequest{std::string(token, 32), pawn, action, serial});
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    if (action == 12 && pawn_name == "input-timing" && crossroads_frame_fixture_enabled())
+        zone_fixture_request->crate_submit_us = silverfish::fixture::stock_crate_input_timing::now_us();
+#endif
     return serial;
 }
 

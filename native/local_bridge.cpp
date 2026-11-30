@@ -139,10 +139,17 @@
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
 #include "../tests/fixtures/native_stock_collection_witness.hpp"
 #endif
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+#include "../tests/fixtures/native_stock_crate_input_timing.hpp"
+#endif
 
 namespace silverfish::local_bridge
 {
-    static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued);
+    static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        , std::uint64_t crate_sequence = 0
+#endif
+        );
 }
 
 namespace
@@ -2893,7 +2900,11 @@ namespace
         if (press_size > crate_outcome_input_limit || payload_size > crate_outcome_input_limit - press_size)
             return roll.sent = silverfish::local_bridge::queue_input(std::move(row));
         append_resident_crate_reply(row, sequence, visit.map, roll.crate, sequence, &roll);
-        return roll.sent = silverfish::local_bridge::queue_input_record(std::move(row), press_size, &roll.delivered);
+        return roll.sent = silverfish::local_bridge::queue_input_record(std::move(row), press_size, &roll.delivered
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            , roll.sequence
+#endif
+            );
     }
 
     void cache_resident_roll(const door::Seat& seat, const silverfish::native_guest_join::OrdinaryVisit& visit,
@@ -10339,7 +10350,11 @@ namespace silverfish::local_bridge
         native_stock_door::shutdown();
     }
 
-    static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued)
+    static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        , std::uint64_t crate_sequence
+#endif
+        )
     {
         std::lock_guard lock(mutex);
         const bool resident_crate_outcome = crate_press_size && crate_outcome_input_enabled &&
@@ -10364,6 +10379,14 @@ namespace silverfish::local_bridge
             ? crate_outcome_input_limit : input_limit;
         if (!attached || record.empty() || record.size() > limit || input.size() >= input_capacity) return false;
         input.emplace_back(std::move(record));
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        if (resident_crate_outcome && crate_sequence)
+        {
+            auto& timing = silverfish::fixture::stock_crate_input_timing::sample;
+            if (timing.sequence == crate_sequence && !timing.enqueued_us)
+                timing.enqueued_us = silverfish::fixture::stock_crate_input_timing::now_us();
+        }
+#endif
         if (crate_outcome_queued) *crate_outcome_queued = resident_crate_outcome;
         return true;
     }

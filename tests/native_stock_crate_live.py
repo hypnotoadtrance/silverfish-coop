@@ -79,16 +79,22 @@ async def sample_guest_ticks(fixture):
         try:
             await asyncio.sleep(.14)
             result = (await fixture.action(179)).decode("ascii").split("\t")
-            assert result[0] == "stock-crate-frame-sample" and len(result) == 24, result
+            assert result[0] == "stock-crate-frame-sample" and len(result) in (24, 29), result
             (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
              crate_roll, crate_receipt) = map(int, result[1:14])
-            sequence, admission, trait, qualify, bind, stock, spawn, spawn_calls, verify, early = map(int, result[14:])
+            sequence, admission, trait, qualify, bind, stock, spawn, spawn_calls, verify, early = map(int, result[14:24])
             assert intervals > 0 and 0 < p50 <= p99 <= longest, result
             assert min(max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
                        crate_roll, crate_receipt) >= 0, result
             assert engine <= max_engine and engine + between <= longest, result
             assert min(sequence, admission, trait, qualify, bind, stock, spawn, spawn_calls, verify) >= 0, result
             assert spawn <= stock and early in (0, 1), result
+            if len(result) == 29:
+                assert result[24] == "crate-input-v1", result
+                input_sequence, submitted_us, dispatched_us, enqueued_us = map(int, result[25:])
+                assert input_sequence > 0 and 0 < submitted_us <= dispatched_us, result
+                assert enqueued_us == 0 or dispatched_us <= enqueued_us, result
+                sample["native_input"] = (input_sequence, submitted_us, dispatched_us, enqueued_us)
             if sequence:
                 sample["crate_open"] = {
                     "sequence": sequence, "admission_us": admission, "trait_us": trait, "qualify_us": qualify,
@@ -179,7 +185,28 @@ def capture_local_projection_timing(client, visit, *, enabled):
         return
 
     original = client.control.event
-    drains, projections = deque(maxlen=8), deque(maxlen=8)
+    mailbox = client.bridge.local_bridge
+    read_input = mailbox.read_input
+    session, visit_id, area, pawn = visit
+    expected = (b"native-resident-crate-press", session.encode(), visit_id.encode(),
+                client.last_game["save_scope"].encode(), area.encode(), pawn.encode())
+    crate = CROSSROADS_CRATE.encode()
+    drains, projections, reads = deque(maxlen=8), deque(maxlen=8), deque(maxlen=8)
+
+    def read(limit=64):
+        began_us = time.monotonic_ns() // 1000
+        records = read_input(limit)
+        returned_us = time.monotonic_ns() // 1000
+        for raw in records:
+            if not raw.startswith(expected[0]):
+                continue
+            prefix, _, reply = raw.partition(b"\n")
+            row = prefix.split(b"\t")
+            if (len(row) == 8 and tuple(row[:6]) == expected and row[7] == crate
+                    and re.fullmatch(rb"[1-9][0-9]{0,19}", row[6])
+                    and reply.startswith(b"native-loot-outcome-reply\t")):
+                reads.append((int(row[6]), began_us, returned_us))
+        return records
 
     def collect(event, **fields):
         if event == "native_crate_input_timing":
@@ -203,12 +230,13 @@ def capture_local_projection_timing(client, visit, *, enabled):
         return original(event, **fields)
 
     # Reuse the worker's optional timing stamps without logging every frame.
-    with patch.object(client, "trace_crate_timing", True), patch.object(client.control, "event", collect):
-        yield drains, projections
+    with (patch.object(client, "trace_crate_timing", True), patch.object(client.control, "event", collect),
+          patch.object(mailbox, "read_input", read)):
+        yield drains, projections, reads
 
 
 def projection_intervals(capture, rolled, item, requested_us, observed_us):
-    drains, projections = capture
+    drains, projections, _ = capture
     operation = rolled["operation_id"]
     drain = next((row for row in drains if row["operation_id"] == operation), {})
     projection = next(((fields, visible_us) for op, identity, fields, visible_us in projections
@@ -229,6 +257,34 @@ def projection_intervals(capture, rolled, item, requested_us, observed_us):
     return {**result, "status": "complete", **{
         name: end - start for name, start, end in zip(names, times[:-1], times[1:], strict=True)
     }}
+
+
+def local_input_intervals(capture, native, requested_us, interaction):
+    sequence = interaction["sequence"]
+    if native is None:
+        return {"status": "native_input_timing_unavailable", "sequence": sequence}
+    drains, _, reads = capture
+    match = next(((began, returned) for press, began, returned in reads if press == sequence), None)
+    native_sequence, submitted_us, dispatched_us, enqueued_us = native
+    result = {"sequence": sequence}
+    if not match or native_sequence != sequence or not enqueued_us:
+        return {**result, "status": "unmatched_input"}
+    read_began_us, read_returned_us = match
+    times = requested_us, submitted_us, dispatched_us, enqueued_us, read_returned_us
+    if times != tuple(sorted(times)):
+        return {**result, "status": "unordered_input", "marks_us": times}
+    names = ("request_to_native_submit_us", "native_submit_to_stock_dispatch_us", "stock_dispatch_to_fifo_enqueue_us",
+             "fifo_enqueue_to_first_worker_read_us")
+    result.update(status="complete", **{
+        name: end - start for name, start, end in zip(names, times[:-1], times[1:], strict=True)
+    })
+    result["first_worker_read_call_us"] = read_returned_us - read_began_us
+    drain = next((row for row in drains if row["operation_id"] == interaction["operation_id"]
+                  and row["sequence"] == sequence), None)
+    if drain:
+        # Negative when the crate worker measures entry before it reads this same batch.
+        result["crate_worker_entry_minus_first_read_us"] = drain["worker_input_drained_us"] - read_returned_us
+    return result
 
 
 def check_roll(roll, character, area, crate):
@@ -313,7 +369,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                     for _ in range(15):
                         requested_us = time.monotonic_ns() // 1000
                         requested = time.time()
-                        pressed = await fixture.action(12)
+                        pressed = await fixture.action(12, "input-timing" if sample_projection else "")
                         if pressed not in RETRY:
                             break
                         await asyncio.sleep(.1)
@@ -371,6 +427,9 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
         assert timing and timing["max_crate_roll_us"] > 0 and timing["max_crate_receipt_us"] > 0, sample
         phase = sample.get("crate_open")
         assert phase and phase["sequence"] == interaction["sequence"] and phase["stock_us"] > 0, sample
+        if sample_projection:
+            sample["local_input"] = local_input_intervals(
+                projection_capture, sample.pop("native_input", None), requested_us, interaction)
         try:
             sample["stock_breakdown"] = crate_open_breakdown(await fixture.action(9, "open-breakdown"))
         except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:

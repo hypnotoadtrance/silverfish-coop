@@ -55,6 +55,9 @@
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
 #include "../tests/fixtures/native_blueprint_dispatch_timing.hpp"
 #endif
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+#include "../tests/fixtures/native_stock_crate_input_timing.hpp"
+#endif
 
 namespace
 {
@@ -3746,7 +3749,11 @@ namespace
             library->ProcessEvent(function, parameters);
         }
 
-        void dispatch(Unreal::UObject* pawn, Unreal::UObject* action, const Wrapper& wrapper, bool pressed) const
+        void dispatch(Unreal::UObject* pawn, Unreal::UObject* action, const Wrapper& wrapper, bool pressed
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            , std::int64_t* fixture_dispatch_us = nullptr
+#endif
+            ) const
         {
             alignas(std::max_align_t) std::array<std::byte, 0x40> factory{};
             alignas(std::max_align_t) std::array<std::byte, 0x30> parameters{};
@@ -3758,6 +3765,9 @@ namespace
             wrapper.elapsed->SetPropertyValueInContainer(parameters.data(), pressed ? 0.0f : 0.05f);
             wrapper.triggered->SetPropertyValueInContainer(parameters.data(), pressed ? 0.0f : 0.05f);
             wrapper.source->SetObjectPropertyValue(wrapper.source->ContainerPtrToValuePtr<void>(parameters.data()), action);
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            if (fixture_dispatch_us) *fixture_dispatch_us = silverfish::fixture::stock_crate_input_timing::now_us();
+#endif
             pawn->ProcessEvent(static_cast<Unreal::UFunction*>(wrapper.function.Get()), parameters.data());
         }
     };

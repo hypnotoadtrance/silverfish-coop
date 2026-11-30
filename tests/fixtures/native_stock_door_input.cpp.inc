@@ -138,7 +138,11 @@ namespace silverfish::stock_door_fixture
 
     template <bool host>
     static std::string_view press_stock(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
-                                        const char* private_flag, std::string* aimed_focus = nullptr)
+                                        const char* private_flag, std::string* aimed_focus = nullptr
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+                                        , fixture::stock_crate_input_timing::Sample* timing = nullptr
+#endif
+                                        )
     {
         const std::string_view flag{private_flag};
         const bool detail = host && (flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF" ||
@@ -240,7 +244,11 @@ namespace silverfish::stock_door_fixture
         if (component == knob)
         {
             const auto before = resident_sequence;
-            factory.dispatch(pawn, action, binding.started, true);
+            factory.dispatch(pawn, action, binding.started, true
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+                , timing ? &timing->dispatched_us : nullptr
+#endif
+                );
             if (!current()) return "door_fixture_input_owner_changed";
             factory.dispatch(pawn, action, binding.completed, false);
             if (!current()) return "door_fixture_input_owner_changed";
@@ -248,6 +256,10 @@ namespace silverfish::stock_door_fixture
             result = (host || (resident_sequence == before + 1 && resident.count == 1 &&
                 resident.receipts[resident.first].focus.Get() == knob))
                 ? "stock_interact_pressed" : "door_fixture_exact_press_not_recorded";
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            if constexpr (!host)
+                if (timing && result == "stock_interact_pressed") timing->sequence = resident_sequence;
+#endif
         }
         restore.set(camera, saved);
         pawn->ProcessEvent(trace, nullptr);
@@ -259,6 +271,16 @@ namespace silverfish::stock_door_fixture
     {
         return press_stock<false>(pawn, knob, target, private_flag);
     }
+
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    std::string_view press_timed(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                                const char* private_flag, std::int64_t submitted_us)
+    {
+        auto& timing = fixture::stock_crate_input_timing::sample;
+        timing = {.submitted_us = submitted_us};
+        return press_stock<false>(pawn, knob, target, private_flag, nullptr, &timing);
+    }
+#endif
 
     std::string_view press_with_focus(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
                                      const char* private_flag, std::string& focus)
