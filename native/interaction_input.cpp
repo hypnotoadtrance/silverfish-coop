@@ -49,6 +49,7 @@
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
@@ -192,7 +193,11 @@ namespace
     template <typename T>
     T* find(const Unreal::TCHAR* path)
     {
-        return Unreal::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
+        // A missing class or unloaded actor can be normal during interaction.
+        // Keep exact path lookup out of the global object-array fallback.
+        if (!Unreal::UnrealInitializer::ShouldUseHashTables()) return nullptr;
+        auto* object = Unreal::FUObjectHashTables::StaticFindObjectByPath(nullptr, path);
+        return Unreal::Cast<T>(object);
     }
 
     template <typename T>
