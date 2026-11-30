@@ -4,10 +4,12 @@
 #include "loot_crate_input.hpp"
 #include "electronic_locker.hpp"
 #include "enemy_loot.hpp"
+#include "host_resume.hpp"
 #include "loot_escrow.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
 #include "stock_actor_reference.hpp"
+#include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
@@ -54,6 +56,8 @@ namespace silverfish::shared_loot
     static std::string resident_container_name(RC::Unreal::UObject*, const authored_loot::Profile&);
     static RC::Unreal::UObject* find_runtime_container(RC::Unreal::UWorld*, std::string_view);
     static const authored_loot::Profile* resident_runtime_profile(RC::Unreal::UObject*);
+    static RC::Unreal::UWorld* stock_prop_container_world(RC::Unreal::UObject* spawner,
+        RC::Unreal::FFrame& graph);
 }
 
 namespace
@@ -70,6 +74,7 @@ namespace
     constexpr auto parent_class =
         STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C");
     constexpr auto child_class = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C");
+    constexpr auto prop_class = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
     constexpr auto pawn_class = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto controller_class = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C");
     constexpr auto instance_class = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
@@ -1115,14 +1120,53 @@ namespace
         return true;
     }
 
+    void capture_container_prop(Iteration& iteration, Unreal::UObject* spawner, Unreal::FFrame& frame)
+    {
+        if (iteration.OriginalFunctionCallPrevented() || !live(spawner) || frame.Object() != spawner) return;
+        auto* function = frame.Node();
+        auto* spawner_type = find<Unreal::UClass>(child_class);
+        auto* loot = frame.PreviousFrame();
+        if (!spawner_type || spawner->GetClassPrivate() != spawner_type ||
+            !blueprint(function, spawner_type, 6) || !loot || loot->Object() != spawner ||
+            loot->Node() != find<Unreal::UFunction>(spawn_path) || !loot->PreviousFrame()) return;
+
+        // SpawnLoot can leave a reused caller output untouched. Only SpawnObject
+        // owns the actual newly spawned actor and an explicit success result.
+        constexpr auto out_flags = static_cast<Unreal::EPropertyFlags>(Unreal::CPF_Parm | Unreal::CPF_OutParm);
+        auto* returned = field<Unreal::FObjectProperty>(function, STR("Object"));
+        auto* success = field<Unreal::FBoolProperty>(function, STR("Success"));
+        auto* actor_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        if (!returned || !success || !actor_type || returned->GetPropertyClass().Get() != actor_type ||
+            !returned->HasAllPropertyFlags(out_flags) || !success->HasAllPropertyFlags(out_flags)) return;
+        auto* success_value = find_output(frame, success);
+        auto* actor_value = find_output(frame, returned);
+        if (!success_value || !actor_value || success_value == actor_value ||
+            reinterpret_cast<Address>(actor_value) % alignof(void*) != 0 ||
+            !success->GetPropertyValue(success_value)) return;
+        auto* actor = returned->GetObjectPropertyValue(actor_value);
+        auto* prop_type = find<Unreal::UClass>(prop_class);
+        if (!live(actor) || !prop_type || !actor->IsA(prop_type) || actor->HasAnyFlags(Unreal::RF_WasLoaded)) return;
+
+        auto* world = silverfish::shared_loot::stock_prop_container_world(spawner, *loot->PreviousFrame());
+        if (world && authority(actor, world) &&
+            silverfish::native_zone::visible_actor_level(static_cast<Unreal::AActor*>(actor), world))
+            silverfish::native_stock_prop_motion::observe_stock_loot_birth(world, actor);
+    }
+
     void capture(Iteration& iteration, Unreal::UObject* object, Unreal::FFrame& frame, void*)
     {
-        if (!opening || !object || !installed.load(std::memory_order_acquire)) return;
-        if (frame.Node() == opening->schema.passive)
+        auto* function = frame.Node();
+        if (!object || !function || !installed.load(std::memory_order_acquire)) return;
+        static const Unreal::FName spawn_object{STR("SpawnObject"), Unreal::FNAME_Add};
+        if (function->GetFName() == spawn_object && Unreal::IsInGameThreadRaw() &&
+            silverfish::native_host_resume::ordinary_active())
+            capture_container_prop(iteration, object, frame);
+        if (!opening) return;
+        if (function == opening->schema.passive)
         {
             override_luck(*opening, iteration, object, frame);
         }
-        else if (frame.Node() == opening->schema.spawn)
+        else if (function == opening->schema.spawn)
         {
             capture_item(*opening, iteration, object, frame);
         }
@@ -2040,6 +2084,21 @@ namespace silverfish::shared_loot
             auto* world = actor->GetWorld();
             return live(world) && level == object_field(world, STR("PersistentLevel")) ? world : nullptr;
         }
+    }
+
+    static Unreal::UWorld* stock_prop_container_world(Unreal::UObject* spawner, Unreal::FFrame& graph)
+    {
+        auto* crate = object_field(spawner, STR("Container"));
+        if (!live(crate) || graph.Object() != crate || spawner->GetOuterPrivate() != crate) return nullptr;
+        const auto* stock = container_family(crate->GetClassPrivate());
+        if (!stock || graph.Node() != find<Unreal::UFunction>(stock->script)) return nullptr;
+        auto* actor = Unreal::Cast<Unreal::AActor>(crate);
+        auto* world = actor ? crate_level_world(actor) : nullptr;
+        if (!crate_on_seat(crate, world, false, nullptr)) return nullptr;
+        auto* driver = object_field(world, STR("NetDriver"));
+        return live(driver) && object_field(driver, STR("World")) == world &&
+            field<Unreal::FObjectProperty>(driver, STR("ServerConnection")) &&
+            !object_field(driver, STR("ServerConnection")) ? world : nullptr;
     }
 
     static const authored_loot::Profile* known_authored_profile(Unreal::UObject* crate,
