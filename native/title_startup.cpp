@@ -270,6 +270,7 @@ void silverfish::native_title_startup::install_hooks()
     if (travel_hook == Hooks::ERROR_ID) return;
     tick_hook = Hooks::RegisterEngineTickPostCallback(
         [](auto&, U::UEngine* engine, float, bool idle) {
+            const auto timing = local_bridge::begin_isolated_title_tick();
             if (!idle)
             {
                 native_title_guest_creator::tick(engine);
@@ -277,6 +278,7 @@ void silverfish::native_title_startup::install_hooks()
                 local_bridge::tick_native_title(engine);
             }
             sample(engine, idle);
+            if (timing.micros > 0) local_bridge::finish_isolated_title_tick(timing);
         },
         {false, true, mod_name, STR("Publish stock title readiness before command attachment")});
     if (tick_hook == Hooks::ERROR_ID)

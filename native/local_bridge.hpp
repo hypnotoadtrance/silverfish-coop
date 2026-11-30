@@ -29,9 +29,20 @@ namespace silverfish::local_bridge
         std::int64_t longest_frame_viewport_calls, longest_frame_viewport_us;
         std::uint64_t longest_frame_cycles, longest_frame_pre_cycles, longest_frame_engine_cycles;
         std::uint64_t longest_frame_between_cycles, longest_frame_viewport_cycles;
+        std::int64_t longest_frame_title_engine_us, longest_frame_title_between_us;
+        std::uint64_t longest_frame_title_engine_cycles, longest_frame_title_between_cycles;
     };
     bool start_isolated_tick_sample();
     std::optional<IsolatedTickSample> finish_isolated_tick_sample();
+
+    struct IsolatedTitleTickMark
+    {
+        std::int64_t frame_begin_us{}, micros{};
+        std::uint64_t cycles{};
+    };
+    [[nodiscard]] IsolatedTitleTickMark begin_isolated_title_tick();
+    void finish_isolated_title_tick(IsolatedTitleTickMark mark);
+
     void initialize();
     void install_native_dispatch();
     void uninstall_native_dispatch();

@@ -1614,12 +1614,14 @@ namespace
             }
             if (label == "stock-crossroads-frame-sample")
             {
-                row += std::format("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                row += std::format("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     sample->pid, sample->game_thread_tid, sample->first_frame_begin_us, sample->last_frame_end_us,
                     sample->longest_frame_sequence, sample->longest_frame_begin_us, sample->longest_frame_end_us,
                     sample->longest_frame_viewport_calls, sample->longest_frame_viewport_us,
                     sample->longest_frame_cycles, sample->longest_frame_pre_cycles, sample->longest_frame_engine_cycles,
-                    sample->longest_frame_between_cycles, sample->longest_frame_viewport_cycles);
+                    sample->longest_frame_between_cycles, sample->longest_frame_viewport_cycles,
+                    sample->longest_frame_title_engine_us, sample->longest_frame_title_between_us,
+                    sample->longest_frame_title_engine_cycles, sample->longest_frame_title_between_cycles);
             }
             return row;
         }

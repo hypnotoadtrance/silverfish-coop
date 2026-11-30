@@ -1387,6 +1387,7 @@ namespace
         std::int64_t viewport_calls{}, viewport_micros{};
         ULONG64 viewport_cycles{};
         std::int64_t begin_us{};
+        TickMark title_in_engine, title_after_engine;
     };
 
     struct EngineTickProfile
@@ -1402,6 +1403,7 @@ namespace
         std::int64_t viewport_calls{}, viewport_micros{};
         ULONG64 viewport_cycles{};
         std::int64_t viewport_frames{}, viewport_unpaired_frames{}, viewport_outside{};
+        TickMark title_in_engine, title_after_engine;
         BridgeClock::time_point isolated_deadline{};
         std::vector<std::int64_t> isolated_intervals;
         std::int64_t first_frame_begin_us{}, last_frame_end_us{};
@@ -1488,6 +1490,8 @@ namespace
             {
                 // Keep the boundaries of complete frames using the marks already sampled.
                 interval.begin_us = early.micros;
+                interval.title_in_engine = sample.title_in_engine;
+                interval.title_after_engine = sample.title_after_engine;
                 if (sample.isolated_intervals.empty()) sample.first_frame_begin_us = early.micros;
                 sample.last_frame_end_us = now.micros;
                 sample.isolated_intervals.push_back(interval.micros);
@@ -1500,6 +1504,7 @@ namespace
         }
         sample.early = now;
         sample.late = sample.post = {};
+        sample.title_in_engine = sample.title_after_engine = {};
         sample.viewport = nullptr;
         sample.viewport_start = {};
         sample.viewport_unpaired = false;
@@ -9688,6 +9693,27 @@ extern "C" __declspec(dllexport) void SilverfishBridgeCancelV1(std::int64_t tick
 
 namespace silverfish::local_bridge
 {
+    IsolatedTitleTickMark begin_isolated_title_tick()
+    {
+        const auto& sample = engine_profile;
+        if (!sampling_isolated_work() || sample.early.micros <= 0 || sample.late.micros < sample.early.micros)
+            return {};
+        const auto start = tick_mark();
+        return {sample.early.micros, start.micros, start.cycles};
+    }
+
+    void finish_isolated_title_tick(IsolatedTitleTickMark start)
+    {
+        auto& sample = engine_profile;
+        if (!sampling_isolated_work() || !start.micros || start.frame_begin_us != sample.early.micros ||
+            (sample.post.micros && sample.post.micros > start.micros)) return;
+        const auto end = tick_mark();
+        if (end.micros < start.micros || end.cycles < start.cycles) return;
+        auto& phase = sample.post.micros ? sample.title_after_engine : sample.title_in_engine;
+        phase.micros += end.micros - start.micros;
+        phase.cycles += end.cycles - start.cycles;
+    }
+
     bool publish_weapon_cue(std::string_view area, std::string_view record, int remaining_ms)
     {
         return enqueue_weapon_cue(area, record, remaining_ms);
@@ -9919,7 +9945,9 @@ namespace silverfish::local_bridge
             GetCurrentProcessId(), GetCurrentThreadId(), sample.first_frame_begin_us, sample.last_frame_end_us,
             longest.sequence, longest.begin_us, longest.begin_us + longest.micros,
             longest.viewport_calls, longest.viewport_micros,
-            longest.cycles, longest.pre_cycles, longest.engine_cycles, longest.between_cycles, longest.viewport_cycles};
+            longest.cycles, longest.pre_cycles, longest.engine_cycles, longest.between_cycles, longest.viewport_cycles,
+            longest.title_in_engine.micros, longest.title_after_engine.micros,
+            longest.title_in_engine.cycles, longest.title_after_engine.cycles};
     }
 
     void append_status_text(std::string& row, std::string_view text)
