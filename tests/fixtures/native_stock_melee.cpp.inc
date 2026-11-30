@@ -34,9 +34,9 @@ namespace
         U::FRotator original_facing;
         FixtureVector prop_origin{}, control_original{};
         melee_fixture::StockCameraPose original_camera;
-        std::string old_held;
+        std::string old_held, player_target;
         double health{}, peak_speed{}, peak_displacement{};
-        std::optional<double> original_health;
+        std::optional<double> original_health, original_regen;
         Clock::time_point next_cleanup_selection{};
         int selected{-1};
         std::size_t next_approach{};
@@ -193,7 +193,7 @@ namespace
     void stock_melee_fixture_sample()
     {
         auto& witness = melee_witness;
-        if (!witness.original_health || witness.health <= 0.) return;
+        if (!witness.player_target.empty() || !witness.original_health || witness.health <= 0.) return;
         auto* prop = static_cast<U::AActor*>(witness.prop.Get());
         if (!stock_actor(prop, static_cast<U::UWorld*>(witness.world.Get()), 3) ||
             !bool_field(prop, STR("BeingHeld"), false)) return;
@@ -218,6 +218,22 @@ namespace
         return object_field(pawn, STR("ActorBeingLookedAt")) == toolbox;
     }
 
+    std::optional<FixtureVector> melee_player_point(std::string_view text)
+    {
+        FixtureVector point{};
+        for (std::size_t axis = 0; axis < point.size(); ++axis)
+        {
+            const auto split = text.find(',');
+            if ((split == text.npos) != (axis + 1 == point.size())) return {};
+            const auto part = text.substr(0, split);
+            const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), point[axis]);
+            if (error != std::errc{} || end != part.data() + part.size() ||
+                !std::isfinite(point[axis]) || std::abs(point[axis]) > 1000000.) return {};
+            if (split != text.npos) text.remove_prefix(split + 1);
+        }
+        return point;
+    }
+
     std::string stock_melee_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -234,8 +250,18 @@ namespace
         auto* pawn = local;
         auto* save = canonical;
         auto owner = std::string_view{request.pawn};
+        std::string player_target;
+        std::optional<FixtureVector> player_point;
         if (host)
         {
+            if (owner.ends_with("|player"))
+            {
+                owner.remove_suffix(std::string_view{"|player"}.size());
+                player_target = melee_fixture::player_contact_identity(local);
+                if (player_target.empty()) return "stock_melee_fixture_host_player_identity_unavailable";
+                const auto position = local->K2_GetActorLocation();
+                player_point = FixtureVector{position.X(), position.Y(), position.Z() + 25.};
+            }
             const auto split = owner.find('|');
             const auto following = split == owner.npos ? owner.npos : owner.find('|', split + 1);
             if (following == owner.npos || owner.find('|', following + 1) != owner.npos)
@@ -253,17 +279,39 @@ namespace
                 return "stock_melee_fixture_detached_save_unavailable";
             owner = name;
         }
-        else if (role != Role::client || request.pawn != "local" || !melee_items::inventory_bootstrap_ready(save))
-            return "stock_melee_fixture_admitted_guest_required";
+        else
+        {
+            if (owner.starts_with("local|player:"))
+            {
+                owner.remove_prefix(std::string_view{"local|"}.size());
+                const auto split = owner.find('|');
+                const auto identity = owner.substr(0, split);
+                const auto id = identity.substr(std::string_view{"player:"}.size());
+                int value{};
+                const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), value);
+                if (split == owner.npos || error != std::errc{} || end != id.data() + id.size() || value < 0 ||
+                    !(player_point = melee_player_point(owner.substr(split + 1))))
+                    return "stock_melee_fixture_guest_player_target_invalid";
+                player_target = identity;
+                owner = "local";
+            }
+            if (role != Role::client || owner != "local" || !melee_items::inventory_bootstrap_ready(save))
+                return "stock_melee_fixture_admitted_guest_required";
+        }
 
         const bool stage = request.action == (host ? 88u : 89u);
         const bool cleanup = request.action == 92;
         if (!stage && !cleanup && request.action != (host ? 91u : 90u))
             return "stock_melee_fixture_action_unavailable";
-        auto* toolbox = find<U::AActor>(melee_fixture_target);
+        const bool player = !player_target.empty();
+        auto* toolbox = player ? nullptr : find<U::AActor>(melee_fixture_target);
         auto* mesh = object_field(toolbox, STR("PropMesh"));
-        auto* health = field<U::FDoubleProperty>(toolbox, STR("Health"));
-        if (!cleanup && (!exact(toolbox, melee_fixture_prop) || toolbox->GetWorld() != world ||
+        auto* health = player ? (host ? field<U::FDoubleProperty>(canonical, STR("PlayerHealth")) : nullptr)
+                              : field<U::FDoubleProperty>(toolbox, STR("Health"));
+        auto* regen = player && host ? field<U::FDoubleProperty>(canonical, STR("PlayerRegen")) : nullptr;
+        if (player && host && (!health || !regen || !bool_field(local, STR("Dead"), false)))
+            return "stock_melee_fixture_player_vitals_unavailable";
+        if (!player && !cleanup && (!exact(toolbox, melee_fixture_prop) || toolbox->GetWorld() != world ||
             !toolbox->HasAnyFlags(U::RF_WasLoaded) || !health || !live(mesh) || mesh->GetOuterPrivate() != toolbox ||
             !bool_field(toolbox, STR("BeingHeld"), false) ||
             (host && !stock_actor(toolbox, world, 3))))
@@ -285,9 +333,9 @@ namespace
                 melee_items::local_equipped_identity(pawn, held) == melee_fixture_guid_text;
         };
         auto& witness = melee_witness;
-        const auto label = RC::to_utf8_string(melee_fixture_target);
+        const auto label = player ? player_target : RC::to_utf8_string(melee_fixture_target);
         if ((!stage || witness.matches(world, pawn, save)) &&
-            (!witness.matches(world, pawn, save) || (!cleanup && !exact_slot())))
+            (!witness.matches(world, pawn, save) || witness.player_target != player_target || (!cleanup && !exact_slot())))
             return "stock_melee_fixture_exact_seed_unavailable";
         if (stage && !witness.matches(world, pawn, save))
         {
@@ -302,6 +350,7 @@ namespace
             witness.pawn = pawn;
             witness.save = save;
             witness.prop = toolbox;
+            witness.player_target = player_target;
             witness.selected = old_index;
             witness.old_held = old_guid;
             witness.original_pawn = pawn->K2_GetActorLocation();
@@ -365,29 +414,55 @@ namespace
             }
             if (host && witness.original_health)
             {
-                if (witness.prop.Get() != toolbox || !exact(toolbox, melee_fixture_prop) || !health)
+                auto* target_save = player ? canonical : static_cast<U::UObject*>(toolbox);
+                if (!health || (!player && (witness.prop.Get() != toolbox || !exact(toolbox, melee_fixture_prop))))
                     return "stock_melee_fixture_health_restore_unavailable";
-                health->SetPropertyValueInContainer(toolbox, *witness.original_health);
-                if (health->GetPropertyValueInContainer(toolbox) != *witness.original_health)
+                if (player && (!witness.original_regen || health->GetPropertyValueInContainer(canonical) <= 0.))
+                    return "stock_melee_fixture_player_vitals_restore_unavailable";
+                health->SetPropertyValueInContainer(target_save, *witness.original_health);
+                if (player) regen->SetPropertyValueInContainer(target_save, *witness.original_regen);
+                if (health->GetPropertyValueInContainer(target_save) != *witness.original_health ||
+                    (player && regen->GetPropertyValueInContainer(target_save) != *witness.original_regen))
                     return "stock_melee_fixture_health_restore_unverified";
             }
-            if (host && pawn->K2_TeleportTo(witness.original_pawn, witness.original_facing))
-                melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            if (host)
+            {
+                const bool restored = pawn->K2_TeleportTo(witness.original_pawn, witness.original_facing);
+                if (!restored && player)
+                    return "stock_melee_fixture_player_position_restore_unverified";
+                if (restored) melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            }
             witness = {};
             return std::format("stock-melee-clean\t{}", melee_fixture_guid_text);
         }
 
         if (witness.prop.Get() != toolbox) return "stock_melee_fixture_toolbox_changed";
-        const auto center = zone_fixture_vector(mesh, melee_fixture_location);
-        const double hp = health->GetPropertyValueInContainer(toolbox);
+        const auto center = player ? player_point : zone_fixture_vector(mesh, melee_fixture_location);
+        const double hp = player ? (host ? health->GetPropertyValueInContainer(canonical) : 1.)
+                                 : health->GetPropertyValueInContainer(toolbox);
         if (!center || !std::isfinite(hp) || hp <= 0. || hp > 1000000.)
             return "stock_melee_fixture_toolbox_state_unavailable";
         if (host && stage)
         {
             const ZoneFixtureRequest approach{request.token, std::string{owner}, request.action, request.serial};
-            const auto path = stock_board_approach(seat, approach, toolbox, *center,
+            const auto path = stock_board_approach(seat, approach, player ? local : toolbox, *center,
                 "stock-melee-approach", &witness.next_approach);
             if (!path.starts_with("stock-melee-approach\t")) return path;
+            if (player)
+            {
+                const double amount = regen->GetPropertyValueInContainer(canonical);
+                if (hp < 100. || !std::isfinite(amount) || amount < 0.) return "stock_melee_fixture_player_vitals_invalid";
+                if (!witness.original_health)
+                {
+                    witness.original_health = hp;
+                    witness.original_regen = amount;
+                }
+                witness.health = *witness.original_health;
+                return std::format("stock-melee-player-staged\t{}\t{}\t{:.8f}\t{:.8f}{}\t{:.4f}\t{:.4f}\t{:.4f}",
+                    melee_fixture_guid_text, label, witness.health, *witness.original_regen,
+                    std::string_view{path}.substr(std::string_view{"stock-melee-approach"}.size()),
+                    (*center)[0], (*center)[1], (*center)[2]);
+            }
             if (!witness.original_health) witness.original_health = hp;
             // Keep the authored toolbox alive long enough to read its stock impulse after the hit.
             const double baseline = std::max(hp, 1000.0);
@@ -402,6 +477,13 @@ namespace
         if (host)
         {
             if (witness.health <= 0.) return "stock_melee_fixture_host_motion_unavailable";
+            if (player)
+            {
+                const double amount = regen->GetPropertyValueInContainer(canonical);
+                if (!std::isfinite(amount) || amount < 0.) return "stock_melee_fixture_player_vitals_invalid";
+                return std::format("stock-melee-player-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{}",
+                    melee_fixture_guid_text, label, hp, amount, held_matches() ? 1 : 0);
+            }
             stock_melee_fixture_sample();
             return std::format("stock-melee-host-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{:.8f}\t{:.8f}\t{}",
                 melee_fixture_guid_text, label, witness.health, hp, witness.peak_displacement, witness.peak_speed,
@@ -453,11 +535,13 @@ namespace
         }
         // LookTrace can select the toolbox while the wider melee sweep hits an NPC beside it.
         auto* selected = melee_fixture::fixture_first_combo_contact(pawn, weapon);
-        if (!stock_melee_focus(pawn, toolbox) || selected != mesh)
+        auto* actor = live(selected) ? selected->GetOuterPrivate() : nullptr;
+        const bool exact_contact = player ? live(actor) && actor != pawn &&
+            melee_fixture::player_contact_identity(actor) == player_target : stock_melee_focus(pawn, toolbox) && selected == mesh;
+        if (!exact_contact)
         {
             restore_aim();
             if (witness.changed_aim) return "stock_melee_fixture_aim_restore_unverified";
-            auto* actor = live(selected) ? selected->GetOuterPrivate() : nullptr;
             const auto actual = live(actor) ? RC::to_utf8_string(actor->GetPathName()) : "-";
             return std::format("stock-melee-guest-attempt\t{}\t{}\tblocked\t{}", melee_fixture_guid_text, label, actual);
         }

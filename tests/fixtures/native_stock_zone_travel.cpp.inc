@@ -1622,6 +1622,19 @@ namespace
                     sample->longest_frame_between_cycles, sample->longest_frame_viewport_cycles,
                     sample->longest_frame_title_engine_us, sample->longest_frame_title_between_us,
                     sample->longest_frame_title_engine_cycles, sample->longest_frame_title_between_cycles);
+                if (const auto& dispatch = sample->script_dispatch; dispatch)
+                {
+                    row += std::format("\tscript-dispatch\t{}\t{}\t{}\t{}\t{}\t{}\t{}", dispatch->complete_frames,
+                        dispatch->unpaired_frames, dispatch->calls, dispatch->interaction_ticks,
+                        dispatch->pre_callbacks_ns, dispatch->dispatch_body_ns, dispatch->post_callbacks_ns);
+                    for (const auto* peak : {&dispatch->longest_frame, &dispatch->longest_engine_frame})
+                    {
+                        const auto frame = peak->value_or(silverfish::local_bridge::IsolatedScriptFrame{});
+                        row += std::format("\t{}\t{}\t{}\t{}\t{}\t{}\t{}", frame.sequence, frame.engine_us,
+                            frame.calls, frame.prevented_calls, frame.pre_callbacks_ns, frame.dispatch_body_ns,
+                            frame.post_callbacks_ns);
+                    }
+                }
             }
             return row;
         }
@@ -1678,7 +1691,11 @@ namespace
         if (!world || session::world_package(world) != stock_overlaps[1].map)
             return "stock_crossroads_frame_sample_wrong_world";
         const bool walk = request.pawn == "walk";
-        if (!request.pawn.empty() && !walk) return "stock_crossroads_frame_sample_invalid_mode";
+        using TickMode = silverfish::local_bridge::IsolatedTickMode;
+        auto mode = TickMode::frame;
+        if (request.pawn == "blueprint") mode = TickMode::script_dispatch;
+        else if (request.pawn == "blueprint-unfiltered") mode = TickMode::script_dispatch_unfiltered;
+        else if (!request.pawn.empty() && !walk) return "stock_crossroads_frame_sample_invalid_mode";
         const auto now = Clock::now();
         CrossroadsFrameSample sample{seat, lease, now + std::chrono::milliseconds{300}, now + std::chrono::seconds{12}, walk};
         if (walk && lease.role == Role::client)
@@ -1704,7 +1721,7 @@ namespace
             sample.add_movement = call;
             sample.force = force;
         }
-        if (!silverfish::local_bridge::start_isolated_tick_sample())
+        if (!silverfish::local_bridge::start_isolated_tick_sample(mode))
             return "stock_crossroads_frame_sample_unavailable";
         crossroads_frame_sample = std::move(sample);
         return "stock-crossroads-frame-sample-started";

@@ -62,6 +62,8 @@ STOCK_JAMMER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF"
 STOCK_GUEST_CLOCK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"
 CROSSROADS_TRANSPORT_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
 CROSSROADS_STATUS_MEMORY_TRIAL = False
+CROSSROADS_BLUEPRINT_TIMING_TRIAL = False
+CROSSROADS_TIMING_TIMEOUT = 26 + 18 * CROSSROADS_STATUS_MEMORY_TRIAL + 48 * CROSSROADS_BLUEPRINT_TIMING_TRIAL
 PARTY_RECOVERY_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
@@ -451,15 +453,47 @@ async def _crossroads_frame_action(fixture, action, mode=""):
 
 async def sample_crossroads_transport(shared, fixture, worker, identity, side):
     await _sample_crossroads_transport_window(shared, fixture, worker, identity, side)
-    await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, walk=True)
+    await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="walk")
+    if CROSSROADS_BLUEPRINT_TIMING_TRIAL:
+        modes = ("blueprint", "blueprint-unfiltered", "blueprint-unfiltered", "blueprint")
+        for index, mode in enumerate(modes, 1):
+            await _sample_crossroads_transport_window(shared, fixture, worker, identity, side,
+                                                     mode=mode, trial_index=index)
 
 
-async def _sample_crossroads_transport_window(shared, fixture, worker, identity, side, *, walk=False):
+def _crossroads_blueprint_timing(values, intervals, frame_sequence, max_engine, frame_engine):
+    assert values[0] == "script-dispatch", values
+    complete, unpaired, calls, ticks, pre_total, body_total, post_total = map(int, values[1:8])
+    assert 0 < complete <= intervals and unpaired >= 0 and complete + unpaired == intervals, values
+    assert calls > 0 and ticks > 0 and min(pre_total, body_total, post_total) >= 0, values
+
+    def peak(columns):
+        sequence, engine_us, count, prevented, pre, body, post = map(int, columns)
+        if sequence == 0:
+            assert unpaired and not any((engine_us, count, prevented, pre, body, post)), columns
+            return None
+        assert 1 <= sequence <= intervals and 0 <= prevented <= count <= calls, columns
+        assert 0 <= engine_us <= max_engine and min(pre, body, post) >= 0, columns
+        assert pre + body + post <= (engine_us + 1) * 1000, columns
+        return {"sequence": sequence, "engine_us": engine_us, "calls": count, "prevented_calls": prevented,
+                "pre_callbacks_ns": pre, "dispatch_body_ns": body, "post_callbacks_ns": post}
+
+    longest_frame, longest_engine = peak(values[8:15]), peak(values[15:])
+    assert longest_frame is None or (longest_frame["sequence"], longest_frame["engine_us"]) == (
+        frame_sequence, frame_engine), values
+    assert longest_engine is None or longest_engine["engine_us"] == max_engine, values
+    return {"complete_frames": complete, "unpaired_frames": unpaired, "calls": calls, "interaction_ticks": ticks,
+            "pre_callbacks_ns": pre_total, "dispatch_body_ns": body_total, "post_callbacks_ns": post_total,
+            "longest_frame": longest_frame, "longest_engine_frame": longest_engine}
+
+
+async def _sample_crossroads_transport_window(shared, fixture, worker, identity, side, *, mode="", trial_index=0):
     from collections import deque
     from contextlib import ExitStack
 
     from tools.silverfish import control as control_module
 
+    walk, blueprint = mode == "walk", mode.startswith("blueprint")
     guest = side == "a"
     transport = worker.transport if guest else worker.relay
     assert isinstance(transport, link.ClientLink if guest else link.HostLink)
@@ -606,10 +640,10 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
     # Let the post-travel traffic settle and arm the existing rendered frame sample.
     await asyncio.sleep(1)
     assert current_visit(), "The exact Crossroads visit is unavailable"
-    armed = await _crossroads_frame_action(fixture, 152, "walk" if walk else "")
+    armed = await _crossroads_frame_action(fixture, 152, mode)
     assert armed == b"stock-crossroads-frame-sample-started", armed
-    phase = "walk" if walk else "frame"
-    proof = "walk" if walk else "transport"
+    proof = f"{mode}-{trial_index}" if blueprint else mode or "transport"
+    phase = proof if mode else "frame"
     frame_error = None
     try:
         peer = "b" if guest else "a"
@@ -626,7 +660,8 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        assert tag == "stock-crossroads-frame-sample" and len(values) == (33 if walk else 31), interval_frame
+        count = 33 if walk else 53 if blueprint else 31
+        assert tag == "stock-crossroads-frame-sample" and len(values) == count, interval_frame
         (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
          crate_roll, crate_receipt) = map(int, values[:13])
         assert intervals > 0 and 0 < p50 <= p99 <= longest, interval_frame
@@ -666,13 +701,17 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             result["walk_input_ticks"] = input_ticks = int(values[32])
             moved = 50 <= distance <= 450 and input_ticks >= 10 if guest else distance == input_ticks == 0
             assert moved, interval_frame
+        if blueprint:
+            result["engine_tick"]["script_dispatch"] = _crossroads_blueprint_timing(
+                values[31:], intervals, sequence, max_engine, engine)
+            result["engine_tick"]["script_dispatch"]["unfiltered_interaction_tick"] = mode == "blueprint-unfiltered"
         result["verified"] = True
     except (AssertionError, RuntimeError, ValueError, TimeoutError, OSError) as error:
         result["frame_error"] = repr(error)
         frame_error = error
     finally:
         runtime.write_json(shared / f"{side}-stock-crossroads-{proof}-proof.json", result)
-    if CROSSROADS_STATUS_MEMORY_TRIAL and not walk:
+    if CROSSROADS_STATUS_MEMORY_TRIAL and not walk and not blueprint:
         comparison = await collect(memory_trial=True)
         runtime.write_json(shared / f"{side}-stock-crossroads-status-memory-proof.json", comparison)
     if frame_error is not None:
@@ -3167,7 +3206,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             from ._native_stock_door_live_fixture import run_optional
 
             await run_optional(shared, identity, "a", sample_crossroads_transport(shared, fixture, client, identity, "a"),
-                               name="crossroads-transport", timeout=44 if CROSSROADS_STATUS_MEMORY_TRIAL else 26)
+                               name="crossroads-transport", timeout=CROSSROADS_TIMING_TIMEOUT)
         if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
             from . import _native_stock_crate_live_fixture as crates
 
@@ -3291,8 +3330,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                           (identity["pid"], identity["character"], identity["pawn"])
                           and named_actor(OBSERVATORY, row.get("host_guest_pawn"), "Player_FP_C"), timeout=14)
             await prove_guest_melee_contact(shared, fixture, client, identity)
+            await run_optional(shared, identity, "a", prove_guest_melee_friendly_fire(shared, fixture, client, identity),
+                               name="melee-friendly-fire", area=OBSERVATORY, timeout=80)
 
-        await run_optional(shared, identity, "a", late_melee(), name="melee", area=identity["map"])
+        await run_optional(shared, identity, "a", late_melee(), name="melee", area=identity["map"], timeout=140)
+        assert_stock_melee_player_cleanup(shared, "a")
     return identity
 
 
@@ -3463,6 +3505,193 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         raise
     finally:
         await _stock_melee_cleanup(fixture, owner, guid, failure)
+
+
+async def prove_guest_melee_friendly_fire(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    initial = fingerprint(client.bridge.process.profile)
+    results = {}
+    for enabled in (False, True):
+        stem = f"stock-melee-player-{'on' if enabled else 'off'}"
+        ready = await message(shared / f"b-{stem}-ready.json", match, timeout=12)
+        guid, target = ready["guid"], ready["target"]
+        assert re.fullmatch(r"player:[0-9]+", target), ready
+        argument = f"local|{target}|" + ",".join(f"{axis:.4f}" for axis in ready["aim"])
+        runtime.write_json(shared / f"a-{stem}-started.json", identity)
+        try:
+            assert await _stock_melee_fixture(fixture, 89, argument, "stock-melee-guest-staged", 3) == [guid, target]
+            runtime.write_json(shared / f"a-{stem}-held.json", {**identity, "guid": guid, "target": target})
+            for lane in range(4):
+                approach = await message(shared / f"b-{stem}-approach-{lane}.json", match, timeout=9)
+                assert (approach["guid"], approach["target"], approach["aim"]) == (guid, target, ready["aim"])
+
+                def positioned():
+                    pawn = client.last_game.get("pawns", {}).get("local", {})
+                    point = pawn.get("location")
+                    if pawn.get("name") == identity["pawn"] and point and math.dist(point, approach["position"]) < 35:
+                        return point
+                    return None
+
+                before = await wait_for(positioned, "the guest's replicated stationary melee stance", timeout=6)
+                since = time.time()
+                reply = await _stock_melee_fixture(fixture, 90, argument, "stock-melee-guest-attempt", 5)
+                assert reply[:2] == [guid, target] and reply[2] in {"blocked", "tapped"}, reply
+                runtime.write_json(shared / f"a-{stem}-attempt-{lane}.json", {
+                    **identity, "result": reply[2], "detail": reply[3], "position": before,
+                })
+                if reply[2] == "tapped":
+                    break
+            else:
+                raise AssertionError(f"No guest sweep selected the exact host player: {reply!r}")
+
+            event = await wait_for(lambda: next((row for row in worker_events(client.control)
+                                   if row.get("time_unix", 0) >= since and row.get("event", "").startswith(
+                                       "native_melee_contact_")), None),
+                                   "the guest's stock melee contact to settle", timeout=10)
+            if enabled:
+                assert event["event"] == "native_melee_contact_relayed", event
+            else:
+                assert event["event"] == "native_melee_contact_rejected" and event.get("reason") == (
+                    "reported_contact_friendly_fire_disabled"), event
+            after = positioned()
+            assert after and math.dist(before, after) <= 10, (before, after)
+            runtime.write_json(shared / f"a-{stem}-contact.json", {**identity, "event": event, "target": target})
+            settled = await message(shared / f"b-{stem}-settled.json", match, timeout=14)
+            if enabled:
+                proof = settled["contact"]
+                assert (proof["sequence"], proof["operation_id"]) == (event["sequence"], event["operation_id"])
+                request = f"{identity['session']}@{identity['visit']}@{event['sequence']}@{proof['contact']}"
+                duplicate = await client.gameplay_action(native_resident_combat.MELEE, event["operation_id"], request)
+                assert duplicate[native_resident_combat.MeleeContactInput.result_key] == proof
+            runtime.write_json(shared / f"a-{stem}-checked.json", {**identity, "operation": event["operation_id"]})
+            results[stem] = {"event": event, "stationary_cm": math.dist(before, after), "host": settled["vitals"]}
+        finally:
+            try:
+                await _stock_melee_cleanup(fixture, argument, guid, None)
+            except Exception:
+                runtime.write_json(shared / "a-stock-melee-player-cleanup-failed.json", identity)
+                raise
+            runtime.write_json(shared / f"a-{stem}-cleaned.json", {**identity, "guid": guid})
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-melee-friendly-fire-proof.json", {**identity, "verified": True, "modes": results})
+
+
+async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    match = lambda row: quick_slot_match(identity, row)
+    scope = host.last_game["save_scope"]
+    owner = f"{scope}|{character}|{pawn}|player"
+    revision = checkpoint(engine)["revision"]
+    initial = fingerprint(engine.profile, engine.session_directory)
+    results = {}
+
+    async def rule(enabled):
+        result = await engine.bridge.command("native-resident-host-friendly-fire", scope, "1" if enabled else "0")
+        action = "enabled" if enabled else "disabled"
+        assert result.get("ack", {}).get("message") == f"native_friendly_fire_{action}", result.get("ack")
+
+    def receipt(event):
+        visit, receipts = host.resident_combat.melee_completed.get(character, (None, {}))
+        if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+                identity["session"], identity["visit"], OBSERVATORY, pawn):
+            return None
+        _, result = receipts.get(event["sequence"], (None, {}))
+        proof = result.get(native_resident_combat.MeleeContactInput.result_key)
+        return proof if proof and proof["operation_id"] == event["operation_id"] else None
+
+    async def stage():
+        guid, target, hp, regen, *coords = await _stock_melee_fixture(
+            fixture, 88, owner, "stock-melee-player-staged", 11)
+        position, aim = list(map(float, coords[:3])), list(map(float, coords[3:]))
+        return {**identity, "guid": guid, "target": target, "vitals": [float(hp), float(regen)],
+                "position": position, "aim": aim}
+
+    guid = "EBD502C901224172B283C30AF740991E"
+    try:
+        for enabled in (False, True):
+            stem = f"stock-melee-player-{'on' if enabled else 'off'}"
+            await rule(enabled)
+            runtime.write_json(shared / f"b-{stem}-started.json", identity)
+            try:
+                ready = await stage()
+                assert ready["guid"] == guid and re.fullmatch(r"player:[0-9]+", ready["target"]), ready
+                runtime.write_json(shared / f"b-{stem}-ready.json", ready)
+
+                async def vitals():
+                    item, player, hp, regen, held = await _stock_melee_fixture(
+                        fixture, 91, owner, "stock-melee-player-readback", 6)
+                    assert (item, player) == (guid, ready["target"]) and held in {"0", "1"}
+                    return [float(hp), float(regen)], held == "1"
+
+                await message(shared / f"a-{stem}-held.json", match)
+                async with asyncio.timeout(8):
+                    while not (await vitals())[1]:
+                        await asyncio.sleep(.08)
+                player = host.last_game.get(native_footsteps.PLAYER_ROWS, {}).get(pawn)
+                assert type(player) is int, player
+                since = time.time()
+                for lane in range(4):
+                    approach = ready if lane == 0 else await stage()
+                    assert all(approach[key] == ready[key] for key in ("guid", "target", "vitals", "aim")), approach
+                    runtime.write_json(shared / f"b-{stem}-approach-{lane}.json", approach)
+                    attempt = await message(shared / f"a-{stem}-attempt-{lane}.json", match, timeout=12)
+                    if attempt["result"] == "tapped":
+                        break
+                else:
+                    raise AssertionError(f"Stock melee never swept the exact host player: {attempt!r}")
+                report = await message(shared / f"a-{stem}-contact.json", match, timeout=12)
+                event, target = report["event"], ready["target"]
+                assert report["target"] == target
+                after, _ = await vitals()
+                contact = None
+                if enabled:
+                    contact = await wait_for(lambda: receipt(event), "the exact enrolled guest's player hit", timeout=5)
+                    assert contact["contact"].startswith(f"{guid}|{target};") and contact["effect"] == "hit", contact
+                    assert 0 < ready["vitals"][0] - after[0] < 80 and after[0] > 1, (ready, after)
+                else:
+                    assert receipt(event) is None and after == ready["vitals"], (ready, after, event)
+                cue = await wait_for(lambda: next((row for row in worker_events(host.control)
+                                      if row.get("event") == "native_avatar_melee_played" and row.get("player_id") == player
+                                      and row.get("time_unix", 0) >= since), None),
+                                     "the observer's real guest melee cue", timeout=5)
+                settled = {**identity, "contact": contact, "vitals": after, "avatar_clip": cue["clip"]}
+                runtime.write_json(shared / f"b-{stem}-settled.json", settled)
+                checked = await message(shared / f"a-{stem}-checked.json", match, timeout=10)
+                assert checked["operation"] == event["operation_id"]
+                replayed, _ = await vitals()
+                assert replayed[0] >= after[0] - .01 and math.isclose(replayed[1], after[1], abs_tol=.01), (after, replayed)
+                results[stem] = {"before": ready["vitals"], "after": after, "target": target,
+                                 "contact": contact, "avatar_clip": cue["clip"]}
+            finally:
+                try:
+                    await _stock_melee_cleanup(fixture, owner, guid, None)
+                except Exception:
+                    runtime.write_json(shared / "b-stock-melee-player-cleanup-failed.json", identity)
+                    raise
+                runtime.write_json(shared / f"b-{stem}-cleaned.json", {**identity, "guid": guid})
+            await message(shared / f"a-{stem}-cleaned.json", match, timeout=9)
+    finally:
+        try:
+            await rule(False)
+            runtime.write_json(shared / "b-stock-melee-player-rule-restored.json", identity)
+        except Exception:
+            runtime.write_json(shared / "b-stock-melee-player-cleanup-failed.json", identity)
+            raise
+    mirror = assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
+    runtime.write_json(shared / "b-stock-melee-friendly-fire-proof.json", {
+        **identity, "verified": True, "modes": results, "prior_checkpoint_mirror": mirror,
+    })
+
+
+def assert_stock_melee_player_cleanup(shared, side):
+    assert not (shared / f"{side}-stock-melee-player-cleanup-failed.json").is_file()
+    started = False
+    for mode in ("off", "on"):
+        stem = f"{side}-stock-melee-player-{mode}"
+        if (shared / f"{stem}-started.json").is_file():
+            started = True
+            assert (shared / f"{stem}-cleaned.json").is_file(), "The stock melee fixture left staged inventory or vitals"
+    if side == "b" and started:
+        assert (shared / "b-stock-melee-player-rule-restored.json").is_file(), "The stock melee rule was not restored"
 
 
 async def travel_host(shared, engine, host, pause_exit, identity, character, pawn, name, checkpoint, bound):
@@ -3677,7 +3906,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             from ._native_stock_door_live_fixture import run_optional
 
             await run_optional(shared, guest, "b", sample_crossroads_transport(shared, fixture, host, guest, "b"),
-                               name="crossroads-transport", timeout=44 if CROSSROADS_STATUS_MEMORY_TRIAL else 26)
+                               name="crossroads-transport", timeout=CROSSROADS_TIMING_TIMEOUT)
         if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
             from . import _native_stock_crate_live_fixture as crates
 
@@ -3820,6 +4049,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                {**guest_ready, "pid": engine.pid, "guest_pid": guest_ready["pid"],
                                 "guest_pawn": guest_ready["pawn"], "host_guest_pawn": pawn})
             await prove_host_melee_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint)
+            await run_optional(shared, guest, "b",
+                               prove_host_melee_friendly_fire(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                               name="melee-friendly-fire", area=OBSERVATORY, timeout=80)
 
-        await run_optional(shared, guest, "b", late_melee(), name="melee", area=guest["map"])
+        await run_optional(shared, guest, "b", late_melee(), name="melee", area=guest["map"], timeout=140)
+        assert_stock_melee_player_cleanup(shared, "b")
     return pawn
