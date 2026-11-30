@@ -1035,7 +1035,7 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party[native_loot.STATE_KEY], {LEGACY_CRATE: untouched})
         self.assertEqual(host.party[native_loot.RETIRED], {"1" * 32: OTHER_CRATE})
         host.checkpoint_native.assert_not_awaited()
-        self.assertIs(host.pending_host_save, False)
+        self.assertIsNone(host.pending_host_save)
         with self.assertRaisesRegex(party.RuleError, "roll_replenished"):
             await native_loot.perform(host, bridge, "host", "open", OTHER_CRATE, expired["id"])
         self.assertEqual(bridge.command.await_count, 2)
