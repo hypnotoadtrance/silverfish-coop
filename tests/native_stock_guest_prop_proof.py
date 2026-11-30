@@ -18,6 +18,9 @@ RELEASE_REQUEST = "b-stock-guest-prop-release-request"
 HOLD_REQUEST = "b-stock-guest-prop-hold-request"
 HOLD_WINDOW_NS = 3_000_000_000
 HOLD_PAIR_GAP_NS = 150_000_000
+HOLD_BODY_DISTANCE_CM = 65
+HOLD_TARGET_DISTANCE_CM = 1
+HOLD_TARGET_ANGLE_DEG = 1
 MAX_HOLD_SAMPLES = 32
 MAX_RELEASE_SAMPLES = 96
 # Allow 1 KiB per bounded body and handle sample and 4 KiB for the visit and grip metadata.
@@ -163,7 +166,7 @@ async def _observe(fixture, pawn, accept, label, *, timeout=7):
         raise AssertionError(f"Guest typewriter {label} timed out with body readback {seen!r}") from error
 
 
-def _body_converged(local, remote, *, distance=65):
+def _body_converged(local, remote, *, distance=HOLD_BODY_DISTANCE_CM):
     return math.dist(local["position"], remote["position"]) <= distance
 
 
@@ -276,6 +279,27 @@ def _paired_hold_samples(host_samples, guest_samples):
     return pairs
 
 
+def _guest_pose_from_hold_pair(host_hold, guest_samples):
+    pair = host_hold["paired"]
+    index = pair["guest"]
+    assert type(index) is int and 0 <= index < len(guest_samples), pair
+    sample = guest_samples[index]
+    began, ended = sample["began_ns"], sample["ended_ns"]
+    assert (sample["settled"] and sample["wire"] is not None and 0 <= ended - began <= HOLD_PAIR_GAP_NS
+            and pair["guest_ns"] == (began + ended) // 2
+            and abs(pair["host_ns"] - pair["guest_ns"]) <= HOLD_PAIR_GAP_NS), (pair, sample)
+    local, remote = sample["pose"], host_hold["pose"]
+    assert _body_converged(local, remote), ("The paired stock typewriter bodies diverged", pair, local, remote)
+    local_target, remote_target = local["handle_target"], remote["handle_target"]
+    if local_target is not None and remote_target is not None:
+        # Stock target transport rounds each coordinate and angle to a tenth.
+        assert (math.dist(local_target[:3], remote_target[:3]) <= HOLD_TARGET_DISTANCE_CM
+                and all(abs(math.remainder(left - right, 360)) <= HOLD_TARGET_ANGLE_DEG
+                        for left, right in zip(local_target[3:], remote_target[3:], strict=True))), (
+                            "The paired stock typewriter handle targets diverged", pair, local_target, remote_target)
+    return local
+
+
 async def prove_guest_stock_prop(shared, fixture, client, identity):
     assert identity["map"] == CROSSROADS
     before = fingerprint(client.bridge.process.profile)
@@ -323,11 +347,12 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
                start_ns=request["start_ns"], samples=samples)
         host_hold = await _read_host_grip(shared, "b-stock-guest-prop-held", identity)
         assert (host_hold["lease"], host_hold["serial"]) == (lease, serial), host_hold
+        paired_guest = _guest_pose_from_hold_pair(host_hold, samples)
         before_turn = await _observe_stable(fixture, "local",
                                             lambda pose: _held(pose) and pose["role"] == 1
-                                            and _stock_target(client, serial)
-                                            and _body_converged(pose, host_hold["pose"], distance=20),
-                                            f"the same guest stock grip near host hold {host_hold['pose']['position']}")
+                                            and guest_lease() is not None
+                                            and _body_converged(pose, paired_guest, distance=20),
+                                            f"the same guest stock grip near its paired hold {paired_guest['position']}")
 
         target_before_turn = _stock_target(client, serial)
         assert target_before_turn is not None, "The verified typewriter grip changed before camera motion"
@@ -434,7 +459,7 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
         latest = pairs[-1] if pairs else None
         assert latest and min(latest["host_ns"], latest["guest_ns"]) >= start_ns + HOLD_WINDOW_NS - 650_000_000, (
             "No contemporaneous settled typewriter readback at the end of the held pose")
-        assert latest["body_gap_cm"] <= 65., ("The contemporaneous stock typewriter bodies diverged", latest)
+        assert latest["body_gap_cm"] <= HOLD_BODY_DISTANCE_CM, ("The contemporaneous stock typewriter bodies diverged", latest)
         held = samples[latest["host"]]["pose"]
         _write(shared, "b-stock-guest-prop-held", identity, pose=held, lease=lease, serial=serial, paired=latest)
 
