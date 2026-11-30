@@ -109,8 +109,12 @@ namespace
     bool ordinary_door(U::UObject* door)
     {
         auto* type = door->GetClassPrivate();
+        static const U::FName base_name{STR("BasicDoor_Master_C")};
+        auto* parent = type;
+        while (parent && parent->GetFName() != base_name) parent = parent->GetSuperClass();
+        if (!parent) return false;
         auto* base = find<U::UClass>(base_type);
-        if (!type || !base || !type->IsChildOf(base)) return false;
+        if (!base || !type->IsChildOf(base)) return false;
         auto* root = object(door, STR("RootComponent"));
         auto* arrow = object(door, STR("Arrow"));
         auto* panel = object(door, STR("DoorMesh"));
@@ -139,7 +143,10 @@ namespace
     Seat seat(U::UObject* door, bool allow_ordinary = false)
     {
         if (!live(door)) return Seat::unavailable;
-        const bool special = door->GetClassPrivate() == find<U::UClass>(door_type) && door->GetPathName() == door_path;
+        static const U::FName special_name{STR("Door_Metal_Sliding_01_BP_C")};
+        auto* type = door->GetClassPrivate();
+        const bool special = type && type->GetFName() == special_name &&
+            type == find<U::UClass>(door_type) && door->GetPathName() == door_path;
         if (!special && !(allow_ordinary && ordinary_door(door))) return Seat::unavailable;
         auto* actor = static_cast<U::AActor*>(door);
         auto* world = special ? actor->GetWorld() : door_world(actor);

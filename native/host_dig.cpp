@@ -1115,9 +1115,9 @@ namespace
             call.PreventOriginalFunctionCall();
             return;
         }
-        if (name != interact_name || !exact(receiver, package_class) ||
-            (live_dig.state != LiveState::Contact && live_dig.state != LiveState::Unclaimed &&
-             live_dig.state != LiveState::Escrowed && live_dig.state != LiveState::Collecting)) return;
+        if (name != interact_name || (live_dig.state != LiveState::Contact && live_dig.state != LiveState::Unclaimed &&
+             live_dig.state != LiveState::Escrowed && live_dig.state != LiveState::Collecting) ||
+            !exact(receiver, package_class)) return;
         const auto ctx = bound_live();
         if (!ctx.world) return;
         settle_live_spawn(ctx);
