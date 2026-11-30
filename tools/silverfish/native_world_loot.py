@@ -679,7 +679,7 @@ class Projection:
             raise RuntimeError("The claimed stock world item did not verify retirement")
         if identity in snapshot.get(KEY, {}):
             raise RuntimeError("The claimed stock world item did not retire")
-        if resident is not None:
+        if resident is not None and self.epoch == epoch:
             self._remember_retirement(identity)
         return self._after_retirement(game, snapshot, identity)
 
@@ -717,7 +717,8 @@ class Projection:
             before, _, outcome = snapshot.get("ack", {}).get("message", "").partition("||")
             if before != "retired" or outcome not in ("added", "present", "merged"):
                 raise RuntimeError("The resident stock pickup inventory and actor did not verify")
-            self._remember_retirement(identity)
+            if self.epoch == epoch:
+                self._remember_retirement(identity)
             return {**self._after_retirement(game, snapshot, identity), "pickup_inventory_result": outcome}
 
         playback, control = seat.pickup_playback, seat.control

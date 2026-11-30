@@ -8,7 +8,7 @@ import uuid
 
 from tools.silverfish import link, native_crate_outcome as transfer, native_guest_ui, native_inventory_grant
 from tools.silverfish import native_loot, native_world_loot, party, runtime, service
-from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT
+from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT, LocalCommandReplyUnavailable
 from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_state, split_crate_input_outcomes
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -656,6 +656,103 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(identity, projection.retired)
         self.assertNotIn(identity, client.last_game[native_world_loot.KEY])
         self.assertEqual(client.guest_ui.pickup_revisions[guid], 1)
+
+    def confirmed_pickup_client(self):
+        owner = uuid.UUID(int=1)
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = "c" * 32, self.epoch, OBSERVATORY, pawn
+        client = service.Client.__new__(service.Client)
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": owner.hex,
+                            "pawns": {"local": {"name": pawn}}, NATIVE_RESIDENT_GUEST_STATUS: True}
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.invite = {"character_id": str(owner)}
+        client.bridge = SimpleNamespace(command=AsyncMock())
+        client.control = MagicMock()
+        client.guest_ui = native_guest_ui.GuestView()
+        client.stock_interaction_scope = lambda: scope
+        client.world_loot = SimpleNamespace(present_claim=AsyncMock(), retire_claim=AsyncMock())
+        return client, scope
+
+    async def test_confirmed_stack_pickups_retry_after_predecessor_arrives(self):
+        client, scope = self.confirmed_pickup_client()
+        metadata = client.resident_world_loot_metadata(scope)
+        owner = client.invite["character_id"]
+        guid, item_class = self.item["guid"], self.item["class_path"]
+        predecessor_needed = asyncio.Event()
+        count = 1
+
+        async def present(seat, bridge, loot, operation, cue, *, inventory, **options):
+            nonlocal count
+            _, _, row, before = inventory
+            if count != int(before):
+                predecessor_needed.set()
+                raise RuntimeError("native_inventory_grant_refused_stack")
+            count = int(row.removeprefix("(Ammo=").removesuffix(")"))
+            return {**client.last_game, "pickup_inventory_result": "merged"}
+
+        client.world_loot.present_claim.side_effect = present
+        source = SimpleNamespace(class_path=item_class)
+
+        async def pickup(after):
+            operation = str(after) * 32
+            claim = {**self.item, "claimed_by": owner, "stack_merge": {"before": after - 1}}
+            row = {"guid": guid, "text": f"(Ammo={after})", "owner": owner, "epoch": self.epoch,
+                   "map": OBSERVATORY, "revision": after, "previous_pickup": 0 if after == 2 else 2}
+            await client.present_confirmed_resident_pickup(
+                scope, operation, ("d" * 32, operation), source, metadata, claim, row)
+
+        later = asyncio.create_task(pickup(3))
+        try:
+            await asyncio.wait_for(predecessor_needed.wait(), timeout=1)
+            await pickup(2)
+        finally:
+            await asyncio.wait_for(later, timeout=1)
+
+        self.assertEqual(count, 3)
+        self.assertEqual(client.guest_ui.pickup_revisions[guid], 3)
+        self.assertEqual(client.guest_ui.pickup_covered, 3)
+        self.assertFalse(client.guest_ui.inventory_needs_refresh(client))
+        client.world_loot.retire_claim.assert_not_awaited()
+
+    async def test_confirmed_pickup_missing_inventory_retires_without_rolling_back_preview(self):
+        client, scope = self.confirmed_pickup_client()
+        owner = client.invite["character_id"]
+        guid = self.item["guid"]
+        source = SimpleNamespace(class_path=self.item["class_path"])
+        projected = {**client.last_game, "sequence": 2}
+        client.world_loot.retire_claim.return_value = projected
+        client.world_loot.items = {"f" * 32: source}
+        client.world_loot.claim_target = lambda game, loot: (native_loot.CLAIM, f"{guid}@{self.crate}")
+        client.claim_world_loot = AsyncMock(return_value={
+            "native_loot_claim": {**self.item, "claimed_by": owner}, "native_loot_crate": self.crate})
+        await client.finish_stock_interaction(scope, "a" * 32, f"world-loot:{'d' * 32}:{'f' * 32}:1")
+
+        self.assertIs(client.last_game, projected)
+        self.assertTrue(client.guest_ui.inventory_needs_refresh(client))
+        self.assertFalse(client.guest_ui.stock_refresh_ready(client))
+        client.world_loot.retire_claim.assert_awaited_once()
+        client.bridge.command.assert_not_awaited()
+        events = [call.args[0] for call in client.control.event.call_args_list]
+        self.assertIn("native_world_pickup_projection_deferred", events)
+        self.assertNotIn("interaction_rejected", events)
+        client.last_game = {**projected, NATIVE_RESIDENT_GUEST_STATUS: False}
+        self.assertTrue(client.guest_ui.stock_refresh_ready(client))
+
+    async def test_confirmed_pickup_does_not_retry_or_retire_after_visit_changes(self):
+        client, scope = self.confirmed_pickup_client()
+        metadata = client.resident_world_loot_metadata(scope)
+        claim = {**self.item, "claimed_by": client.invite["character_id"]}
+
+        async def submit(*args, **options):
+            client.stock_interaction_scope = lambda: None
+            raise LocalCommandReplyUnavailable("lost old visit command")
+
+        client.guest_ui.present_pickup = AsyncMock(side_effect=submit)
+        await client.present_confirmed_resident_pickup(
+            scope, "a" * 32, ("d" * 32, "f" * 32), self.item, metadata, claim, {})
+        client.guest_ui.present_pickup.assert_awaited_once()
+        client.world_loot.retire_claim.assert_not_awaited()
+        self.assertFalse(client.guest_ui.inventory_needs_refresh(client))
 
     def test_early_outcome_belongs_to_its_press_and_local_pawn(self):
         game = {"map": OBSERVATORY, "state": "connected", "pawns": {"local": {"name": "guest pawn"}}}

@@ -9493,34 +9493,67 @@ class Client:
                     raise ValueError("The party accepted a different stock crate roll")
                 settlement = None
 
-    async def present_resident_crate_pickup(self, scope, operation, loot, claim, source, metadata, inventory, result):
-        claimed = result.get("native_loot_claim", {})
-        guid = claimed.get("guid")
-        if (source is None or f"{guid}@{result.get('native_loot_crate')}" != claim
-                or claimed.get("class_path") != source.class_path
-                or claimed.get("claimed_by") != self.invite["character_id"]):
-            raise RuntimeError("The confirmed pickup did not match the requested stock crate item")
+    async def present_confirmed_resident_pickup(self, scope, operation, loot, source, metadata, claimed, inventory):
+        def current_visit():
+            return (self.stock_interaction_scope() == scope
+                    and self.resident_world_loot_metadata(scope) == metadata)
+
         game = self.last_game
+        projected = None
+        reason = None
         if isinstance(inventory, dict):
             present = partial(self.world_loot.present_claim, self, self.bridge, loot, operation, None,
                               generation=scope[0], source=source, resident=metadata)
+            for delay in (0, .05, .15, .30):
+                if delay:
+                    await asyncio.sleep(delay)
+                if not current_visit():
+                    return
+                game = self.last_game
+                try:
+                    projected, applied = await self.guest_ui.present_pickup(
+                        self, scope, operation, claimed, inventory, present)
+                except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
+                    reason = str(error) or type(error).__name__
+                    continue
+                except (OSError, RuntimeError, ValueError) as error:
+                    reason = str(error)
+                    # A later merge on this GUID can arrive before its predecessor.
+                    if reason == "native_inventory_grant_refused_stack":
+                        continue
+                    break
+                if applied:
+                    reason = None
+                else:
+                    projected = None
+                    reason = "The exact pickup inventory row did not apply"
+                break
+        elif not claimed.get("wallet_credit"):
+            reason = "The confirmed pickup did not contain its exact inventory row"
+        if not current_visit():
+            return
+        if reason is not None:
+            self.guest_ui.queue_stock_inventory(self)
+            self.control.event("native_world_pickup_projection_deferred", operation_id=operation, reason=reason)
+        if projected is None:
+            # The host already settled the claim. Keep the item retired even
+            # when local inventory presentation needs the next stock refresh.
+            game = self.last_game
             try:
-                projected, applied = await self.guest_ui.present_pickup(self, scope, operation, claimed, inventory, present)
-            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
-                if self.stock_interaction_scope() != scope or self.resident_world_loot_metadata(scope) != metadata:
-                    return result
-                projected, applied = await self.guest_ui.present_pickup(self, scope, operation, claimed, inventory, present)
-            if not applied:
-                if self.stock_interaction_scope() != scope:
-                    return result
-                raise RuntimeError("The resident stock crate pickup did not apply to the private inventory")
-        elif claimed.get("wallet_credit"):
-            projected = await self.world_loot.retire_claim(self.bridge, game, loot, resident=metadata)
-        else:
-            raise RuntimeError("The resident stock crate pickup did not return its exact item")
-        if (projected is not None and self.last_game is game and self.stock_interaction_scope() == scope
-                and self.resident_world_loot_metadata(scope) == metadata):
+                projected = await self.world_loot.retire_claim(self.bridge, game, loot, resident=metadata)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.control.event("native_world_loot_retirement_deferred", operation_id=operation, reason=str(error))
+        if projected is not None and self.last_game is game and current_visit():
             self.last_game = projected
+
+    async def present_resident_crate_pickup(self, scope, operation, loot, claim, source, metadata, inventory, result):
+        claimed = result.get("native_loot_claim")
+        if (not isinstance(claimed, dict) or source is None
+                or f"{claimed.get('guid')}@{result.get('native_loot_crate')}" != claim
+                or claimed.get("class_path") != source.class_path
+                or claimed.get("claimed_by") != self.invite["character_id"]):
+            raise RuntimeError("The confirmed pickup did not match the requested stock crate item")
+        await self.present_confirmed_resident_pickup(scope, operation, loot, source, metadata, claimed, inventory)
         return result
 
     async def apply_stock_interaction(self, scope, operation, target):
@@ -9548,27 +9581,18 @@ class Client:
                 inventory = result.pop(native_inventory_grant.PICKUP, None)
                 if resident and action in (native_guest_drop_record.PICKUP_ACTION, native_mushrooms.CLAIM):
                     if action == native_mushrooms.CLAIM:
-                        claimed = result.get(native_loose_pickup.PROOF, {})
+                        claimed = result.get(native_loose_pickup.PROOF)
                         _, marker, _ = native_resident_placed_pickup.parse_target(claim)
-                        matches = claimed.get("actor") == marker and claimed.get("owner") == self.invite["character_id"]
+                        matches = (isinstance(claimed, dict) and claimed.get("actor") == marker
+                                   and claimed.get("owner") == self.invite["character_id"])
                     else:
-                        claimed = result.get(native_guest_drop.RESULT, {})
-                        matches = claimed.get("drop_id") == claim and claimed.get("claimed_by") == self.invite["character_id"]
-                    if (not matches or not source or claimed.get("class_path") != source.class_path
-                            or not isinstance(inventory, dict)):
+                        claimed = result.get(native_guest_drop.RESULT)
+                        matches = (isinstance(claimed, dict) and claimed.get("drop_id") == claim
+                                   and claimed.get("claimed_by") == self.invite["character_id"])
+                    if not matches or source is None or claimed.get("class_path") != source.class_path:
                         raise RuntimeError("The confirmed world pickup did not match the requested item")
-                    present = partial(self.world_loot.present_claim, self, self.bridge, loot, operation, None,
-                                      generation=scope[0], source=source, resident=metadata)
-                    try:
-                        projected, applied = await self.guest_ui.present_pickup(
-                            self, scope, operation, claimed, inventory, present)
-                    except (OSError, RuntimeError, TimeoutError):
-                        self.guest_ui.queue_stock_inventory(self)
-                        raise
-                    if not applied:
-                        self.guest_ui.queue_stock_inventory(self)
-                    elif projected is not None and self.stock_interaction_scope() == scope:
-                        self.last_game = projected
+                    await self.present_confirmed_resident_pickup(
+                        scope, operation, loot, source, metadata, claimed, inventory)
                     return result
                 if resident:
                     return await self.present_resident_crate_pickup(scope, operation, loot, claim, source,
@@ -10010,7 +10034,7 @@ class Client:
                 .25, wake_if=lambda: self.gameplay_snapshot_ready() or self.gameplay_change_ready()
                 or (self.bridge.local_bridge is None and self.transport.weapon_shots_ready())
                 or self.transport.loot_motion_ready()
-                or (self.stock_inventory_job is None and self.guest_ui.stock_refresh_ready()), guest=True)
+                or (self.stock_inventory_job is None and self.guest_ui.stock_refresh_ready(self)), guest=True)
 
     def publish_gameplay_status(self, active: bool) -> None:
         fresh = active and time.monotonic() - self.gameplay_seen < 3

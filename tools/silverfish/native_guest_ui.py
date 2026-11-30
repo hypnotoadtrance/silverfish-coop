@@ -174,7 +174,11 @@ class GuestView:
             self.pending_stock_refresh = scope
             self.next_poll = 0.0
 
-    def stock_refresh_ready(self):
+    def stock_refresh_ready(self, client):
+        if client.last_game.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True:
+            # Resident guests reconcile through the stock inventory screen.
+            # A pending refresh alone cannot run or wake the update loop.
+            return False
         return ((self.request_for_stock is not None and self.request is not None and self.request.done())
                 or (self.pending_stock_refresh is not None and self.request is None))
 
@@ -202,7 +206,10 @@ class GuestView:
             return None, False
         if units:
             return None, False
-        previous = (claim.get("stack_merge") or {}).get("before")
+        merge = claim.get("stack_merge")
+        if merge is not None and not isinstance(merge, dict):
+            return None, False
+        previous = merge.get("before") if merge else None
         if previous is not None and (type(previous) is not int or not 0 < previous < 2**31):
             return None, False
         async with self.inventory_lock:
