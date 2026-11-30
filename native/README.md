@@ -16,6 +16,14 @@ $sfCppRuntime = Join-Path $sfConfig 'bin\UE4SS.dll'
 $sfCppAddon = Join-Path $sfConfig 'SilverfishCoopNative\main.dll'
 ```
 
+## Experimental object-index check
+
+A cold isolated launch of the rc-f1633ae test package reported 1,534 actors in UE4SS's object index and 1,468 in the object array. The loader disabled the index, so the co-op title never became ready. The array scan omits unreachable object slots. The index scan in the pinned loader counts those slots.
+
+The private patch applies the array's lifetime rule to the index's counts. It also requires each indexed object to match the pointer stored in its object-array slot. The layout, address, and exact package checks still apply. The patched Windows x64 loader matches the official DLL's 4,511 export names and ordinals. The original log did not record the unreachable count, so the cause of all 66 extra entries still needs an isolated startup measurement. [Pinned Unreal dependency patch](patches/ue4ss-v4-object-index-liveness.patch)
+
+To reproduce the private build, apply the patch with Git from the UE4SS checkout's deps/first/Unreal directory at 6f8683ffb1be2425e649fc3817189b99316cad0f, then build the loader with the pinned UE4SS toolchain above. Use a separate checkout and an isolated game replica. The current foreground ZIP still uses the official UE4SS v4.0.0 loader.
+
 ## Stage and verify
 
 Select a new workspace for `$sfCppLab`. The stage manifest records both DLL hashes and gives the C++ lab a distinct compatibility fingerprint. Use the UE4SS release folder and Silverfish signatures described in the main README for the loader package and configuration.

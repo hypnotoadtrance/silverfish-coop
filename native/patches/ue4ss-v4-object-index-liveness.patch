@@ -1,0 +1,73 @@
+--- a/src/UObjectHashTables.cpp
++++ b/src/UObjectHashTables.cpp
+@@ -243,10 +243,35 @@
+     namespace
+     {
++        struct FIndexedCount
++        {
++            int32 Live = 0;
++            int32 Unreachable = 0;
++            int32 Invalid = 0;
++
++            void Add(UObjectBase* Object)
++            {
++                const FUObjectItem* Item = Object ? Object->GetObjectItem() : nullptr;
++                if (!Item || Item->GetUObject() != Object)
++                {
++                    ++Invalid;
++                }
++                else if (Item->IsUnreachable())
++                {
++                    // ForEachUObject skips this same object-array flag.
++                    ++Unreachable;
++                }
++                else
++                {
++                    ++Live;
++                }
++            }
++        };
++
+         struct FHashProbe
+         {
+             int32 NumClasses = 0;
+-            int32 UClassCount = 0;
+-            int32 ActorDerivedCount = 0;
+-            int32 OuterCount = 0;
++            FIndexedCount UClassCount{};
++            FIndexedCount ActorDerivedCount{};
++            FIndexedCount OuterCount{};
+             UObject* CorePackage = nullptr;
+             UObject* ObjectClass = nullptr;
+@@ -269,10 +294,10 @@
+             {
+                 Out.NumClasses = Tables.NumClassEntries();
+-                Tables.ForEachObjectOfClass(ClassClass, [&](UObjectBase*) { ++Out.UClassCount; });
+-                Tables.ForEachObjectOfClassIncludingDerived(ActorClass, [&](UObjectBase*) { ++Out.ActorDerivedCount; });
++                Tables.ForEachObjectOfClass(ClassClass, [&](UObjectBase* Object) { Out.UClassCount.Add(Object); });
++                Tables.ForEachObjectOfClassIncludingDerived(ActorClass, [&](UObjectBase* Object) { Out.ActorDerivedCount.Add(Object); });
+                 Out.CorePackage = Tables.StaticFindObjectFastNoLock(nullptr, nullptr, CoreName);
+                 if (CorePackageFromArray)
+                 {
+-                    Tables.ForEachObjectWithOuter(CorePackageFromArray, [&](UObjectBase*) { ++Out.OuterCount; });
++                    Tables.ForEachObjectWithOuter(CorePackageFromArray, [&](UObjectBase* Object) { Out.OuterCount.Add(Object); });
+                     Out.ObjectClass = Tables.StaticFindObjectFastNoLock(nullptr, CorePackageFromArray, ObjectName);
+                 }
+@@ -436,7 +461,14 @@
+
+         FSelfTest Test{};
+-        Test.CompareCounts(STR("UClass instances"), Probe.UClassCount, HashMs, ArrayUClass, ArrayMs);
+-        Test.CompareCounts(STR("AActor instances including derived"), Probe.ActorDerivedCount, HashMs, ArrayActor, ArrayMs);
+-        Test.CompareCounts(STR("Objects with outer /Script/CoreUObject"), Probe.OuterCount, HashMs, ArrayOuter, ArrayMs);
++        Test.CompareCounts(STR("UClass instances"), Probe.UClassCount.Live, HashMs, ArrayUClass, ArrayMs);
++        Test.CompareCounts(STR("AActor instances including derived"), Probe.ActorDerivedCount.Live, HashMs, ArrayActor, ArrayMs);
++        Test.CompareCounts(STR("Objects with outer /Script/CoreUObject"), Probe.OuterCount.Live, HashMs, ArrayOuter, ArrayMs);
++        const auto Invalid = Probe.UClassCount.Invalid + Probe.ActorDerivedCount.Invalid + Probe.OuterCount.Invalid;
++        Output::send<LogLevel::Normal>(STR("[HashTables] Compared live entries. Unreachable class/actor/outer entries: {}/{}/{}; invalid entries: {}\n"),
++                                       Probe.UClassCount.Unreachable, Probe.ActorDerivedCount.Unreachable, Probe.OuterCount.Unreachable, Invalid);
++        if (Invalid != 0)
++        {
++            Test.Failed = true;
++        }
+         Test.CompareObjects(STR("Package /Script/CoreUObject"), Probe.CorePackage, CorePackage, HashMs, ArrayMs);
+         Test.CompareObjects(STR("Class /Script/CoreUObject.Object"), Probe.ObjectClass, ArrayObjectClass, HashMs, ArrayMs);
