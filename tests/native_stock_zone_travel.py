@@ -474,7 +474,7 @@ async def _crossroads_collection_control(shared, fixture, identity, side):
         return row.get("verified") is True and all(row.get(key) == value for key, value in scope.items())
 
     # Both rendered windows must have stopped before either process requests collection.
-    await message(shared / f"{peer}-stock-crossroads-gc-proof.json", matched, timeout=8)
+    await message(shared / f"{peer}-stock-crossroads-gc-proof.json", matched, timeout=8, limit=128_000)
     queued = await _crossroads_frame_action(fixture, 152, "gc-control-arm")
     assert queued == b"stock-crossroads-gc-control-queued", queued
     async with asyncio.timeout(8):

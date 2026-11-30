@@ -75,10 +75,10 @@ async def wait_for(read, label, *, timeout=15):
         raise AssertionError(f"The ordinary detached save proof timed out waiting for {label}") from error
 
 
-async def message(path, matches=lambda value: True, *, timeout=30):
+async def message(path, matches=lambda value: True, *, timeout=30, limit=16_384):
     def read():
         try:
-            row = runtime.read_json(path, limit=16_384)
+            row = runtime.read_json(path, limit=limit)
         except (FileNotFoundError, PermissionError):
             return None
         return row if matches(row) else None
