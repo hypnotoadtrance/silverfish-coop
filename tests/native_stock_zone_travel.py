@@ -454,6 +454,9 @@ async def _crossroads_frame_action(fixture, action, mode=""):
 
 
 async def sample_crossroads_transport(shared, fixture, worker, identity, side):
+    if CROSSROADS_NATURAL_COLLECTION_TRIAL:
+        # Observe the first idle window after travel, when prior runs saw their largest hitch.
+        await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="gc")
     await _sample_crossroads_transport_window(shared, fixture, worker, identity, side)
     await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="walk")
     if CROSSROADS_BLUEPRINT_TIMING_TRIAL:
@@ -462,7 +465,6 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
             await _sample_crossroads_transport_window(shared, fixture, worker, identity, side,
                                                      mode=mode, trial_index=index)
     if CROSSROADS_NATURAL_COLLECTION_TRIAL:
-        await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="gc")
         await _crossroads_collection_control(shared, fixture, identity, side)
 
 
@@ -473,8 +475,10 @@ async def _crossroads_collection_control(shared, fixture, identity, side):
     def matched(row):
         return row.get("verified") is True and all(row.get(key) == value for key, value in scope.items())
 
-    # Both rendered windows must have stopped before either process requests collection.
-    await message(shared / f"{peer}-stock-crossroads-gc-proof.json", matched, timeout=8, limit=128_000)
+    # Both seats must finish all timed windows before either requests collection.
+    last_window = "blueprint-4" if CROSSROADS_BLUEPRINT_TIMING_TRIAL else "walk"
+    for window in ("gc", last_window):
+        await message(shared / f"{peer}-stock-crossroads-{window}-proof.json", matched, timeout=8, limit=128_000)
     queued = await _crossroads_frame_action(fixture, 152, "gc-control-arm")
     assert queued == b"stock-crossroads-gc-control-queued", queued
     async with asyncio.timeout(8):
