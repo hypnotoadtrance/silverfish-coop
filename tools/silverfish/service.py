@@ -1111,7 +1111,7 @@ class Host:
                 readback[character] = health
         self.native_health_readback = self.zone_epoch, self.last_game.get("map"), readback
 
-    def public_gameplay(self) -> dict:
+    def public_gameplay(self, *, viewer: str | None = None) -> dict:
         view = party.public_state(self.party, self.roles(), test_fixtures=self.fixtures)
         if (self.native_health_readback and not self.transitioning and self.last_game.get("state") == "hosting"
                 and self.native_health_readback[:2] == (self.zone_epoch, self.last_game.get("map"))):
@@ -1145,12 +1145,16 @@ class Host:
             view[native_finite_shop.STOCK_REVISION] = {
                 "map": self.last_game.get("map"), "epoch": self.zone_epoch, "revisions": merchant_revisions,
             }
-        view["native_backpacks"] = native_inventory_death.visible_bags(self.party)
-        if self.last_game.get(native_guest_drop_record.CAPABILITY) == 1:
+        view["native_backpacks"] = native_inventory_death.visible_bags(self.party, viewer)
+        drop_capable = self.last_game.get(native_guest_drop_record.CAPABILITY) == 1
+        if drop_capable:
             view[native_guest_drop_record.CAPABILITY] = 1
-            view[native_guest_drop_record.STATE] = native_guest_drop.visible_drops(self.party, self.last_game.get("map"))
             if self.last_game.get(native_guest_drop_record.GENERIC_CAPABILITY) == 1:
                 view[native_guest_drop_record.GENERIC_CAPABILITY] = 1
+        if viewer is not None and self.resident_native_host:
+            view[native_guest_drop_record.STATE] = self.resident_drops.view(self, viewer)
+        elif drop_capable:
+            view[native_guest_drop_record.STATE] = native_guest_drop.visible_drops(self.party, self.last_game.get("map"))
         view[native_authored_pickup.STATE_KEY] = self.party.get(native_authored_pickup.STATE_KEY, {})
         if self.last_game.get("map") == native_authored_pickup.SCAV_BAR:
             view[native_authored_pickup.GOLD_BAG_VIEW] = (
@@ -2611,7 +2615,9 @@ class Host:
         # Startup only needs visit metadata and its clock receipt. Normal snapshots establish the gameplay baseline.
         if world_start_only:
             return reply
-        gameplay = self.public_gameplay()
+        roles = self.roles()
+        character = roles.get(role, "")
+        gameplay = self.public_gameplay(viewer=character)
         if self.resident_native_host and (recovery := self.resident_party.frame(self)) is not None:
             gameplay[native_resident_party.FRAME] = recovery
         if self.resident_native_host and (placed := self.resident_placed_pickups.frame(self)) is not None:
@@ -2636,15 +2642,10 @@ class Host:
             gameplay[native_inventory.UNEQUIP_CAPABILITY] = 1
         if self.last_game.get(native_inventory.UNEQUIP_WORN_CAPABILITY) == 1:
             gameplay[native_inventory.UNEQUIP_WORN_CAPABILITY] = 1
-        roles = self.roles()
-        character = roles.get(role, "")
-        if self.resident_native_host:
-            gameplay[native_guest_drop_record.STATE] = self.resident_drops.view(self, character)
         if self.last_game.get(native_resident_wipe.CAPABILITY) and (draft := self.resident_wipe.view(self, character)):
             gameplay[native_resident_wipe.FRAME] = draft
         if self.native_guest and self.native_profile and "shared_wallet" in gameplay:
             gameplay[native_wallet.ACK] = self.guest_wallet_receipts.get(character, [])
-        gameplay["native_backpacks"] = native_inventory_death.visible_bags(self.party, character)
         if self.prop_carry_bridge is not None and native_prop_carry.HELD in self.last_game:
             if confirmation := self.prop_carry.grip_confirmation(character):
                 gameplay[native_prop_carry.FILTER] = confirmation

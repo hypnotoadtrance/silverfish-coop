@@ -171,8 +171,8 @@ class MultiHost(Host):
                 }
         return result
 
-    def public_gameplay(self) -> dict:
-        view = super().public_gameplay()
+    def public_gameplay(self, *, viewer: str | None = None) -> dict:
+        view = super().public_gameplay(viewer=viewer)
         names = {role: entry.binding.pawn for role, entry in self.members.match_pawns(self.last_game).items()}
         if lead := self.last_game.get("pawns", {}).get("local", {}).get("name"):
             names["host"] = lead

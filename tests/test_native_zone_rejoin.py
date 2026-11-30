@@ -523,7 +523,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         host.roles = Mock(return_value={"guest": "guest-character"})
         host.party = {}
         host.prepared_guest_leaves, host.confirmed_guest_leaves = {}, set()
-        host.public_gameplay = Mock(side_effect=lambda: {"native_quests": {"example": {"step": 1}}})
+        host.public_gameplay = Mock(side_effect=lambda **_: {"native_quests": {"example": {"step": 1}}})
         host.crate_publication = SimpleNamespace(observe=Mock(return_value=0))
         host.gameplay_snapshots = gameplay_snapshot.HostSnapshots()
         return host

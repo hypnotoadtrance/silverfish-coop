@@ -867,6 +867,43 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guest.gameplay, gameplay)
         self.assertEqual(replies[-1][gameplay_snapshot.DELTA]["changed"][loose.QUEST_FRAME], section)
 
+    def test_snapshot_projects_private_bags_and_resident_drop_rows_once(self):
+        record = service.native_guest_drop_record
+        host = service.Host(SimpleNamespace(status=lambda: {"world": {}}), Mock(generation="a" * 32),
+                            "test", None, "127.0.0.1", 7777, False, None,
+                            native_backend="cpp", native_events=False, native_guest=False, native_zones=True)
+        host.roles = lambda: {"host": "host", "guest": "alice", "guest2": "bob"}
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, record.CAPABILITY: 1,
+                          service.NATIVE_RESIDENT_HOST_STATUS: True}
+        stash = {"position": {"map": OBSERVATORY, "location": [0, 0, 0]}, "count": 1, "claimed": False}
+        host.party["native_backpacks"] = {
+            "alice-bag": {"owner_id": "alice", **stash},
+            "bob-bag": {"owner_id": "bob", **stash},
+        }
+        drop = "a" * 32
+        host.party[record.STATE] = {drop: {
+            "owner": "alice", "guid": "B" * 32, "quantity": 1, "class_path": record.ITEM,
+            "map": OBSERVATORY, "location": [0, 0, 0], "claim_id": None,
+        }}
+        host.resident_drops.actors[drop] = (host.zone_epoch, "alice", "stock actor")
+        host.resident_drops.motion[drop] = 9, False
+        with (patch.object(service.native_guest_drop, "visible_drops",
+                           wraps=service.native_guest_drop.visible_drops) as drops,
+              patch.object(service.native_inventory_death, "visible_bags",
+                           wraps=service.native_inventory_death.visible_bags) as bags):
+            view = host.snapshot_for_guest("guest-id", "guest")["gameplay"]
+            drops.assert_called_once_with(host.party, OBSERVATORY)
+            bags.assert_called_once_with(host.party, "alice")
+        self.assertEqual(set(view["native_backpacks"]), {"alice-bag"})
+        self.assertEqual(view[record.STATE][drop]["local_actor"], "stock actor")
+        self.assertEqual(view[record.STATE][drop]["pose_sequence"], 9)
+        other = host.snapshot_for_guest("other-id", "guest2")["gameplay"]
+        self.assertEqual(set(other["native_backpacks"]), {"bob-bag"})
+        self.assertNotIn("local_actor", other[record.STATE][drop])
+        public = host.public_gameplay()
+        self.assertEqual(set(public["native_backpacks"]), {"alice-bag", "bob-bag"})
+        self.assertNotIn("pose_sequence", public[record.STATE][drop])
+
     async def test_resident_drop_updates_preserve_claims_and_fall_back_without_a_base(self):
         snapshot, record = gameplay_snapshot, service.native_guest_drop_record
         epoch = "a" * 32
