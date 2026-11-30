@@ -85,7 +85,7 @@ UE4SS still supplies access to the shipped game's reflected objects and function
 
 ### Python worker migration
 
-The target is a player ZIP with a C++ background worker and the current Unreal game-thread bridge. Python remains suitable for build, packaging, and test tools. The embedded worker now uses C++ to reassemble Unreal datagrams. QUIC, session coordination, and campaign persistence still use the current worker.
+The target is a player ZIP with a C++ background worker and the current Unreal game-thread bridge. Python remains suitable for build, packaging, and test tools. The embedded worker now uses C++ to frame outgoing and reassemble incoming Unreal datagrams. Control heartbeats reserve one queue slot and can use a send opportunity ahead of queued Unreal fragments. QUIC, session coordination, and campaign persistence still use the current worker.
 
 1. Give both workers the same test interface for network timing, action receipts, reconnects, and checkpoint revisions. Compare their outputs on captured inputs offline and reuse the stock actions and copied campaigns in the grouped runner.
 2. Port bounded codecs and transport components in stages. Use a native QUIC library and preserve Direct IP, Steam lobby behavior, public build checks, and the frame-independent 20 Hz heartbeat. Compare queue delays and traffic with the current worker under matching loads.
