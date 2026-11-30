@@ -519,13 +519,13 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bridge.interactions()), 1)
         self.assertFalse(bridge.stock_interaction_ready())
 
-    async def test_local_crate_readback_survives_newer_same_visit_status(self):
+    async def test_local_crate_preview_survives_stale_position_and_newer_same_visit_status(self):
         session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
         scope = session, self.epoch, OBSERVATORY, pawn
         metadata = "@".join((session, self.epoch, owner.hex, pawn))
         game = {"state": "connected", "map": OBSERVATORY, "save_scope": owner.hex, "sequence": 4,
-                "pawns": {"local": {"name": pawn, "location": [12, 30, 50]}}, NATIVE_RESIDENT_GUEST_STATUS: True}
+                "pawns": {"local": {"name": pawn, "location": [3000, 30, 50]}}, NATIVE_RESIDENT_GUEST_STATUS: True}
         next_frame = {**game, "sequence": 5, "native_health": {"current": 14}}
         roll = transfer.observed_roll(self.crate, OBSERVATORY, str(owner), operation, self.outcome)
         identity = native_world_loot.crate_identity(operation, self.item["guid"])

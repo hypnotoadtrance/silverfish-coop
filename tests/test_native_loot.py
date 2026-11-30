@@ -1067,6 +1067,26 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         transform["scale"] = [0., 1., 1.]
         self.assertEqual(native_world_loot.nearby(game, rolls, OPERATION, pinned={identity}), {})
 
+    def test_local_crate_preview_uses_the_stock_press_while_shared_loot_uses_cached_distance(self):
+        local = self.roll(CROSSROADS, OTHER_CRATE, "1" * 32)
+        remote = self.roll(CROSSROADS, LEGACY_CRATE, "2" * 32)
+        far_away = {"position": [3000., 0., 0.], "rotation": [0., 0., 0.], "scale": [1., 1., 1.]}
+        local["items"][0]["transform"] = far_away.copy()
+        remote["items"][0]["transform"] = far_away.copy()
+        rolls = {OTHER_CRATE: local, LEGACY_CRATE: remote}
+        pawns = {"local": {"name": f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_0",
+                           "location": [0., 0., 0.]}}
+        game = self.game(CROSSROADS, state="connected", pawns=pawns)
+        identity = native_world_loot.crate_identity(local["id"], ITEM["guid"])
+
+        self.assertEqual(native_world_loot.nearby(game, rolls, OPERATION, resident=True), {})
+        visible = native_world_loot.nearby(game, rolls, OPERATION, resident=True, local_crates={OTHER_CRATE})
+        self.assertEqual(set(visible), {identity})
+        self.assertEqual(visible[identity].claim_target, f"{ITEM['guid']}@{OTHER_CRATE}")
+        local["items"][0]["transform"]["scale"] = [0., 1., 1.]
+        self.assertEqual(native_world_loot.nearby(game, rolls, OPERATION, resident=True,
+                                                 local_crates={OTHER_CRATE}), {})
+
     def test_streamed_crate_items_follow_local_level_presence(self):
         crate = f"LootCrate_Small_BP_C {CROSSROADS}|/Game/Mods/Visit.Cistern_P:PersistentLevel.Crate"
         roll = self.roll(CROSSROADS, crate, "1" * 32)

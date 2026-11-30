@@ -369,7 +369,7 @@ def _quest_package(frame, area, zone):
 
 def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drops=None, stock_enemy_drops=None,
            mushroom_frame=None, enemy_motion=None, carried=None, quest_package=None, pinned=(), owned=(),
-           resident=False):
+           resident=False, local_crates=()):
     area = game.get("map")
     pawn = game.get("pawns", {}).get("local", {})
     origin = pawn.get("location")
@@ -400,11 +400,15 @@ def nearby(game, rolls, zone, *, enemy_frame=None, enemy_rolls=None, player_drop
         if item.carryable and distance > _VISIBILITY_RADIUS and other_origins:
             distance = min(math.dist(other, position) for other in other_origins)
         original = item.identity in owned
-        held = item.identity in pinned
-        if not original and not held and distance > _VISIBILITY_RADIUS:
+        # Stock Interact already confirmed the guest was at this crate. The
+        # position in the worker snapshot can still describe the prior location.
+        local_preview = (resident and local_crates and item.claim_action == CRATE_CLAIM
+                         and item.claim_target.partition("@")[2] in local_crates)
+        pinned_item = item.identity in pinned or local_preview
+        if not original and not pinned_item and distance > _VISIBILITY_RADIUS:
             continue
         if item_class_name(item.class_path) and valid_item_transform(item.transform):
-            priority = 0 if original else 1 if held else 2
+            priority = 0 if original else 1 if pinned_item else 2
             visible[item.identity] = (priority, distance, item)
     ordered = sorted(visible.values(), key=lambda entry: (entry[0], entry[1], entry[2].identity))
     return {item.identity: item for _, _, item in ordered[:_MAX_VISIBLE]}
@@ -563,7 +567,8 @@ class Projection:
                             player_drops=player_drops, stock_enemy_drops=stock_enemy_drops,
                             mushroom_frame=mushroom_frame, enemy_motion=enemy_motion, carried=carried,
                             quest_package=quest_package if phase == "connected" else None,
-                            pinned=self.moving_ids(area, zone), owned=owned, resident=resident is not None) if active else {}
+                            pinned=self.moving_ids(area, zone), owned=owned, resident=resident is not None,
+                            local_crates=local_crates) if active else {}
         for identity in self.retired:
             self.items.pop(identity, None)
         for identity in preview_ids & self.items.keys():
