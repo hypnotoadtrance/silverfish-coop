@@ -1013,10 +1013,11 @@ namespace
     bool set_quest_placement_pose(U::AActor* actor, const DropPose& pose)
     {
         if (same_placement_pose(read_drop_pose(actor), pose)) return true;
+        const U::FWeakObjectPtr witness{actor};
         if (!silverfish::native_actor_pose::set_location_rotation(
-            actor, {pose[0], pose[1], pose[2]}, {pose[3], pose[4], pose[5]})) return false;
+            actor, {pose[0], pose[1], pose[2]}, {pose[3], pose[4], pose[5]}) || witness.Get() != actor) return false;
         actor->SetActorScale3D(U::FVector{pose[6], pose[7], pose[8]});
-        return same_placement_pose(read_drop_pose(actor), pose);
+        return witness.Get() == actor && same_placement_pose(read_drop_pose(actor), pose);
     }
 
     bool hidden_drop(U::AActor* actor)
@@ -1487,8 +1488,14 @@ namespace
     {
         if (!resident_quest_identity(world, entry)) return false;
         auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+        const U::FWeakObjectPtr witness{actor};
         entry.expires = {};
-        if (!resident_retired(actor) && !retire_resident_actor(world, actor)) return false;
+        // Stock initialization can set these independently. Make the actor inert even after a partial projection.
+        if (!hidden_drop(actor)) actor->SetActorHiddenInGame(true);
+        if (witness.Get() != actor) return false;
+        if (actor->GetActorEnableCollision()) actor->SetActorEnableCollision(false);
+        if (witness.Get() != actor || !resident_retired(actor)) return false;
+        if (auto pending = preview_for(world, actor); pending != resident_previews.end()) pending->reset();
         if (entry.projected && !set_quest_placement_pose(actor, entry.baseline)) return false;
         entry.projected = false;
         return true;
@@ -4321,7 +4328,7 @@ namespace silverfish::native_authored_pickup
         if (moved && entry->actor.Get() == actor)
         {
             if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
-            if (hidden_drop(actor)) actor->SetActorHiddenInGame(false);
+            if (entry->actor.Get() == actor && hidden_drop(actor)) actor->SetActorHiddenInGame(false);
         }
         if (!moved || !resident_quest_identity(world, *entry) || !resident_visible(actor) ||
             !same_placement_pose(read_drop_pose(actor), *pose))
