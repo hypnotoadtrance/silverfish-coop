@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from types import SimpleNamespace
 import uuid
 
 from tools.silverfish import (
@@ -217,6 +218,47 @@ async def drop_visibility(fixture, actor, visible):
         raise AssertionError(f"The exact Dock drop visibility did not become {visible}: {actor}") from error
 
 
+async def guest_worker_pickup(shared, fixture, client, identity):
+    announced = await witness(shared, "b-stock-dock-loot", identity, timeout=18)
+    assert announced["source"] == WORKER, announced
+    drop = announced["drop"]
+    item_id = native_world_loot.player_drop_identity(drop["drop_id"])
+    projection_seen = False
+
+    def projected():
+        nonlocal projection_seen
+        row = client.last_game.get(native_world_loot.KEY, {}).get(item_id)
+        if (not row or client.stock_interaction_scope() != (identity["session"], identity["visit"], DOCK, identity["pawn"])
+                or (row.get("id"), row.get("epoch"), row.get("map"), row.get("pawn"), row.get("class_path"))
+                != (item_id, client.world_loot.epoch, DOCK, identity["pawn"], drop["class_path"])):
+            return None
+        if not projection_seen:
+            record(shared, "a-stock-dock-loot-projected", identity, drop=drop, replica=row)
+            projection_seen = True
+        return row if not row.get("moving") else None
+
+    item = await wait_for(projected, "the exact worker's settled stock loot replica", timeout=8)
+    await drop_visibility(fixture, item["actor"], True)
+    record(shared, "a-stock-dock-loot-ready", identity, drop_id=drop["drop_id"], replica=item, visible=True)
+    try:
+        pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
+            b"door_fixture_guest_input_not_ready", b"door_fixture_stock_input_not_ready",
+        ))
+    except AssertionError as error:
+        record(shared, "a-stock-dock-loot-press", identity, drop_id=drop["drop_id"], actor=item["actor"], error=str(error))
+        raise
+    record(shared, "a-stock-dock-loot-press", identity, drop_id=drop["drop_id"], actor=item["actor"],
+           reply=pressed.decode("utf-8"))
+    assert pressed == b"stock_interact_pressed", pressed
+    claim = (await witness(shared, "b-stock-dock-loot-claimed", identity, timeout=15))["claim"]
+    assert claim["drop_id"] == drop["drop_id"]
+    await drop_visibility(fixture, item["actor"], False)
+    row = await fixture_reply(fixture, 133, claim["inventory_guid"], retry=(b"stock_reload_fixture_row_missing",))
+    assert row.split(b"\t", 3)[:3] == [b"stock-reload-row", claim["inventory_guid"].encode("ascii"),
+                                       drop["class_path"].encode("ascii")], row[:300]
+    return {"actor": item["actor"], "claimed": claim}
+
+
 async def guest_fight(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     request = await witness(shared, "b-stock-dock-loadout", identity, timeout=18)
@@ -277,36 +319,29 @@ async def guest_fight(shared, fixture, client, identity):
     replay = await client.gameplay_action(native_resident_combat.CONTACT, proof["operation_id"], report)
     assert replay[native_resident_combat.ContactInput.result_key] == proof, replay
     record(shared, "a-stock-dock-kill-replayed", identity, authoritative_death=sample, receipt=proof)
-    ragdoll = await record_stock_ragdoll(shared, "a", identity, fixture)
 
-    announced = await witness(shared, "b-stock-dock-loot", identity, timeout=18)
-    drop = announced["drop"]
-    item_id = native_world_loot.player_drop_identity(drop["drop_id"])
+    # The fixture holds one response. Let the two observations progress independently
+    # while keeping each native request and its reply together.
+    action_lock = asyncio.Lock()
 
-    def projected():
-        row = client.last_game.get(native_world_loot.KEY, {}).get(item_id)
-        if (row and client.stock_interaction_scope() == (identity["session"], identity["visit"], DOCK, identity["pawn"])
-                and (row.get("epoch"), row.get("map"), row.get("pawn"), row.get("class_path"))
-                == (client.world_loot.epoch, DOCK, identity["pawn"], drop["class_path"])):
-            return row
-        return None
+    async def action(code, argument):
+        async with action_lock:
+            return await fixture.action(code, argument)
 
-    item = await wait_for(projected, "the exact worker's projected stock loot", timeout=8)
-    await drop_visibility(fixture, item["actor"], True)
-    pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
-        b"door_fixture_guest_input_not_ready", b"door_fixture_stock_input_not_ready",
-    ))
-    assert pressed == b"stock_interact_pressed", pressed
-    claim = (await witness(shared, "b-stock-dock-loot-claimed", identity, timeout=15))["claim"]
-    assert claim["drop_id"] == drop["drop_id"]
-    await drop_visibility(fixture, item["actor"], False)
-    row = await fixture_reply(fixture, 133, claim["inventory_guid"], retry=(b"stock_reload_fixture_row_missing",))
-    assert row.split(b"\t", 3)[:3] == [b"stock-reload-row", claim["inventory_guid"].encode("ascii"),
-                                       drop["class_path"].encode("ascii")], row[:300]
+    dock_fixture = SimpleNamespace(action=action)
+    ragdoll, loot = await asyncio.gather(
+        record_stock_ragdoll(shared, "a", identity, dock_fixture),
+        guest_worker_pickup(shared, dock_fixture, client, identity),
+        return_exceptions=True,
+    )
+    if isinstance(ragdoll, BaseException):
+        raise ragdoll
+    if isinstance(loot, BaseException):
+        raise loot
     assert fingerprint(client.bridge.process.profile) == before
     record(shared, "a-stock-dock-combat-proof", identity, verified=ragdoll["verified"],
            corpse=ragdoll.get("worker"), ragdoll=ragdoll,
-           hurt=hurt, loot={"actor": item["actor"], "claimed": claim}, no_save=True)
+           hurt=hurt, loot=loot, no_save=True)
     if not ragdoll["verified"]:
         await witness(shared, "b-stock-dock-combat-proof", identity)
         raise AssertionError(ragdoll["error"])
