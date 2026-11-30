@@ -943,8 +943,16 @@ class Host:
         if escrow_records:
             slots = []
             for (ledger, identity), frame in escrow_records.items():
-                escrow_owner = checkpoint_party[ledger] if identity is None else checkpoint_party[ledger][identity]
-                escrow_owner["escrow"] = frame
+                # Wipe and scripted travel can commit a copy before updating the live
+                # party. Keep the receipt on both copies so arrival cannot flush a
+                # source-world escrow after its native object has been released.
+                for state in (checkpoint_party, self.party):
+                    ledger_rows = state.get(ledger, {})
+                    owner = ledger_rows if identity is None else ledger_rows.get(identity, {})
+                    escrow = owner.get("escrow") or {}
+                    if (escrow.get("pending") is True and escrow.get("slot") == frame["slot"]
+                            and escrow.get("map") == frame["map"]):
+                        owner["escrow"] = frame
                 slots.append(frame["slot"])
             for start in range(0, len(slots), 16):
                 try:

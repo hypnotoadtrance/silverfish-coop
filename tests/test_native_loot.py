@@ -27,6 +27,91 @@ ITEM = {"actor": "stock Bandage", "class_path": "/Game/Classes/Items/Item_Bandag
 OPERATION = "f" * 32
 
 
+class LootCheckpointEscrowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wipe_candidate_promotes_source_escrows_before_destination_checkpoint(self):
+        for change in ("preserve", "replace", "commit-failure"):
+            with self.subTest(change=change):
+                await self.check_wipe_checkpoints(change)
+
+    async def check_wipe_checkpoints(self, change):
+        source_slot, drop_slot = "SFCoop_" + "3" * 32, "SFCoop_" + "4" * 32
+        source = {"slot": source_slot, "map": CROSSROADS, "pending": True}
+        drop = {"slot": drop_slot, "map": CROSSROADS, "pending": True}
+        saved = {**source, "sha256": "b" * 64, "size": 120}
+        saved.pop("pending")
+        saved_drop = {**drop, "sha256": "d" * 64, "size": 140}
+        saved_drop.pop("pending")
+        live = party.new_party()
+        live["wipe"] = {"id": "active-wipe"}
+        live[native_loot.STATE_KEY] = {OTHER_CRATE: {"escrow": source}}
+        drop_id = "5" * 32
+        drop_ledger = native_stock_enemy_drops.STATE
+        live[drop_ledger] = {drop_id: {"escrow": drop}}
+        source_party = party.load_party(live)
+        source_party["wipe"] = None
+        other_pending = {"slot": "SFCoop_" + "6" * 32, "map": CROSSROADS, "pending": True}
+
+        async def commit(proposed, **_):
+            self.assertIsNone(proposed["wipe"])
+            self.assertEqual(proposed[native_loot.STATE_KEY][OTHER_CRATE]["escrow"], saved)
+            self.assertEqual(proposed[drop_ledger][drop_id]["escrow"], saved_drop)
+            self.assertIsNotNone(live["wipe"])
+            if change == "replace":
+                live[native_loot.STATE_KEY][OTHER_CRATE]["escrow"] = other_pending
+            if change == "commit-failure":
+                raise RuntimeError("checkpoint failed")
+            return 7
+
+        host = SimpleNamespace(
+            party=live, native_profile=object(), allowed_maps={CROSSROADS, OBSERVATORY}, pending_host_save=None,
+            pending_guest_saves={}, resident_bags=SimpleNamespace(pending=False),
+            resident_placed_pickups=SimpleNamespace(pending=False), capture_guest_records=AsyncMock(return_value={}),
+            commit_checkpoint=AsyncMock(side_effect=commit),
+        )
+        host.last_game = {"state": "hosting", "map": CROSSROADS, "pawns": {"local": {"name": PAWN}}}
+
+        async def command(action, *arguments, **_):
+            frame = host.last_game.copy()
+            if action.startswith("native-host-save-capture"):
+                frame["native_host_save"] = {"state": "captured", "slot": arguments[0],
+                                             "map": frame["map"], "pawn": PAWN}
+            return frame
+
+        def record(_profile, slot, area, *, flush):
+            self.assertTrue(flush)
+            return {source_slot: saved, drop_slot: saved_drop}.get(slot, {"slot": slot, "map": area})
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        with (
+            patch.object(native_host_save, "record", side_effect=record),
+            patch("tools.silverfish.service.native_host_dig_live.checkpoint_pending", return_value=False),
+        ):
+            if change == "commit-failure":
+                with self.assertRaisesRegex(RuntimeError, "checkpoint failed"):
+                    await Host.checkpoint_native(host, bridge, source_party)
+                self.assertEqual(live[native_loot.STATE_KEY][OTHER_CRATE]["escrow"], source)
+                self.assertEqual(live[drop_ledger][drop_id]["escrow"], drop)
+                self.assertNotIn("native-loot-release-escrows", [entry.args[0] for entry in bridge.command.await_args_list])
+                return
+
+            self.assertEqual(await Host.checkpoint_native(host, bridge, source_party), 7)
+            self.assertEqual(live["wipe"], {"id": "active-wipe"})
+            self.assertEqual(source_party[native_loot.STATE_KEY][OTHER_CRATE]["escrow"], saved)
+            self.assertEqual(live[drop_ledger][drop_id]["escrow"], saved_drop)
+            if change == "replace":
+                self.assertEqual(live[native_loot.STATE_KEY][OTHER_CRATE]["escrow"], other_pending)
+                return
+            self.assertEqual(live[native_loot.STATE_KEY][OTHER_CRATE]["escrow"], saved)
+            host.last_game["map"] = OBSERVATORY
+            destination = party.load_party(live)
+            destination["wipe"] = None
+            self.assertEqual(await Host.checkpoint_native(host, bridge, destination), 7)
+            self.assertEqual([entry.args for entry in bridge.command.await_args_list
+                              if entry.args[0].startswith("native-loot-")],
+                             [("native-loot-flush-escrows", source_slot, drop_slot),
+                              ("native-loot-release-escrows", source_slot, drop_slot)])
+
+
 class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
     def test_resident_host_admits_authenticated_stock_lockpick_report(self):
         crate = full_name(OBSERVATORY, "LootLocker_Small_BP_C_0")
