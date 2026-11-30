@@ -23,15 +23,16 @@ namespace
 
     struct DockProjectileHealth
     {
-        U::FWeakObjectPtr damage, resolve;
+        U::FWeakObjectPtr damage, die;
         U::FObjectProperty* instigator{};
         U::FDoubleProperty* health{};
         const Iteration* invocation{};
+        const Iteration* die_invocation{};
         const void* parameters{};
         unsigned count{};
-        double entering{}, before{}, after{};
+        double entering{}, before{}, after{}, die_entering{};
         bool alive_after{};
-        std::optional<double> resolve_health;
+        std::optional<double> die_health;
     };
 
     struct DockCombatWatch
@@ -160,12 +161,25 @@ namespace
         auto& watch = dock_combat_watch;
         auto& sample = watch.projectile;
         if (!sample.health || !function || worker != watch.worker.Get() || !U::IsInGameThreadRaw()) return;
-        if (function == sample.resolve.Get() && !ending && !sample.invocation &&
-            sample.count && sample.alive_after && sample.after > 0. && watch.current() &&
-            !call.OriginalFunctionCallPrevented() && object_field(worker, STR("LastDamagedMe")) == watch.guest.Get())
+        if (function == sample.die.Get())
         {
+            if (ending)
+            {
+                if (sample.die_invocation != &call) return;
+                sample.die_invocation = nullptr;
+                if (!call.OriginalFunctionCallPrevented() && watch.current()) sample.die_health = sample.die_entering;
+                return;
+            }
+            // Observe the outer stock event. Its nested ResolveDeath can run through the Blueprint VM.
+            if (sample.invocation || sample.die_invocation || sample.die_health || !sample.count ||
+                !sample.alive_after || !(sample.before > sample.after && sample.after > 0.) || !watch.current() ||
+                call.OriginalFunctionCallPrevented() || !bool_field(worker, STR("Alive"), true) ||
+                object_field(worker, STR("LastDamagedMe")) != watch.guest.Get()) return;
             const auto health = sample.health->GetPropertyValueInContainer(worker);
-            if (std::isfinite(health)) sample.resolve_health = health;
+            if (!std::isfinite(health)) return;
+            sample.die_invocation = &call;
+            sample.die_entering = health;
+            return;
         }
         if (function != sample.damage.Get()) return;
         if (!ending)
@@ -191,24 +205,24 @@ namespace
         sample.before = sample.entering;
         sample.after = health;
         sample.alive_after = bool_field(worker, STR("Alive"), true);
-        sample.resolve_health.reset();
+        sample.die_health.reset();
     }
 
     void dock_projectile_health_start(DockCombatWatch& watch, U::AActor* worker)
     {
         auto* damage = find<U::UFunction>(
             STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage"));
-        auto* resolve = find<U::UFunction>(
-            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:ResolveDeath"));
+        auto* die = find<U::UFunction>(
+            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:Die"));
         auto* source = field<U::FObjectProperty>(damage, STR("Instigator"));
         auto* health = field<U::FDoubleProperty>(worker, STR("Health"));
-        if (!damage || !resolve || worker->GetFunctionByNameInChain(damage->GetFName()) != damage ||
-            worker->GetFunctionByNameInChain(resolve->GetFName()) != resolve ||
+        if (!damage || !die || worker->GetFunctionByNameInChain(damage->GetFName()) != damage ||
+            worker->GetFunctionByNameInChain(die->GetFName()) != die ||
             damage->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || damage->GetNumParms() != 7 ||
             damage->GetReturnProperty() || !source || source->GetOffset_Internal() != 0x150 ||
             !source->HasAnyPropertyFlags(U::CPF_Parm) || source->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
-            resolve->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || resolve->GetNumParms() ||
-            resolve->GetReturnProperty() || !health) return;
+            die->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || die->GetNumParms() ||
+            die->GetParmsSize() || die->GetReturnProperty() || !health) return;
         static const std::array callbacks{
             Hooks::RegisterProcessEventPreCallback(
                 [](const Iteration& call, U::UObject* target, U::UFunction* function, void* parameters) {
@@ -221,7 +235,7 @@ namespace
         };
         if (std::ranges::find(callbacks, Hooks::ERROR_ID) != callbacks.end()) return;
         watch.projectile.damage = damage;
-        watch.projectile.resolve = resolve;
+        watch.projectile.die = die;
         watch.projectile.instigator = source;
         watch.projectile.health = health;
     }
@@ -451,9 +465,9 @@ namespace
             const auto& sample = watch.projectile;
             if (!watch.current() || watch.worker.Get() != worker || !sample.count)
                 return "dock_fixture_projectile_health_unavailable";
-            return std::format("stock-dock-projectile-health\t{}\t{:.6f}\t{:.6f}\t{}\t{}",
+            return std::format("stock-dock-projectile-health\t{}\t{:.6f}\t{:.6f}\t{}\tdie\t{}",
                 sample.count, sample.before, sample.after, sample.alive_after ? 1 : 0,
-                sample.resolve_health ? std::format("{:.6f}", *sample.resolve_health) : "-");
+                sample.die_health ? std::format("{:.6f}", *sample.die_health) : "-");
         }
         if (request.action == 194 && verb == "sample")
         {

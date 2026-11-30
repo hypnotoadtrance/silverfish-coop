@@ -172,12 +172,13 @@ async def read_projectile_health(fixture, shot_index):
                b"dock_fixture_worker_already_dead"):
         return None
     row = raw.decode("ascii").split("\t")
-    assert len(row) == 6 and row[0:2] == ["stock-dock-projectile-health", str(shot_index)] and row[4] in ("0", "1"), row
+    assert (len(row) == 7 and row[0:2] == ["stock-dock-projectile-health", str(shot_index)]
+            and row[4] in ("0", "1") and row[5] == "die"), row
     before, after = map(float, row[2:4])
-    resolve_health = None if row[5] == "-" else float(row[5])
+    die_health = None if row[6] == "-" else float(row[6])
     assert math.isfinite(before) and math.isfinite(after) and before > after and before > 0, row
-    assert resolve_health is None or math.isfinite(resolve_health), row
-    return {"before": before, "after": after, "alive_after": row[4] == "1", "later_resolve_health": resolve_health}
+    assert die_health is None or math.isfinite(die_health), row
+    return {"before": before, "after": after, "alive_after": row[4] == "1", "later_die_health": die_health}
 
 
 async def prepare_host_reconciliation(fixture, pawn, before, healthy):
@@ -195,7 +196,7 @@ def reconciliation_witness(prepared_host, prepared_guest, guest_defeat, stock_he
     return bool(credited and prepared_guest["before"] > prepared_guest["after"] == 1
                 and guest_defeat["before"] == prepared_guest["after"] and guest_defeat["after"] <= 0
                 and stock_health["before"] == prepared_host["after"] > stock_health["after"] > 0
-                and stock_health["alive_after"] is True and stock_health["later_resolve_health"] == 0
+                and stock_health["alive_after"] is True and stock_health["later_die_health"] == 0
                 and worker["alive"] is False and worker["health"] <= 0 and worker["credit"] == "guest")
 
 
@@ -502,12 +503,13 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
             stock_health = await read_projectile_health(fixture, index)
             if stock_health is not None:
                 row["stock_projectile_health"] = stock_health
+            needs_stock_die = False
             if guest_defeat is not None:
                 assert current["alive"] is False and current["health"] <= 0, (proof, current)
                 row["guest_reported_defeat"] = guest_defeat
                 if stock_health and stock_health["alive_after"] and stock_health["after"] > 0:
-                    assert stock_health["later_resolve_health"] == 0, (proof, stock_health)
-                    row["resolved_after_stock_damage"] = True
+                    needs_stock_die = True
+                    row["resolved_after_stock_damage"] = stock_health["later_die_health"] == 0
             if reconciliation and index == RECONCILIATION_SHOT:
                 prepared_guest = submitted.get("guest_reconciliation")
                 reconciled = {
@@ -523,6 +525,8 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
                         fixture, pawn, current["health"], initial["health"])
             record(shared, f"b-stock-dock-shot-{index}", identity, **row)
             history.append(row)
+            if needs_stock_die:
+                assert row["resolved_after_stock_damage"], ("Dock stock Die did not complete after the nonlethal hit", row)
             if reconciled is not None:
                 assert reconciled["verified"], ("Dock staged stock projectile did not reconcile guest defeat", row)
             if defeated:
