@@ -13,7 +13,7 @@ import uuid
 
 from . import native_session_exit, native_title_entry, runtime
 from .control import Control
-from .embedded_engine import unowned_resident_title
+from .embedded_engine import _CREATOR_MAP, unowned_resident_title
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
 
@@ -78,6 +78,24 @@ def _ready(status: dict, action: str) -> bool:
         and game.get("server_connection") is (action == "join")
         and (action == "host" or status.get("link_connected") is True)
     )
+
+
+def _host_creator_progress(frame):
+    if not isinstance(frame, dict):
+        return None
+    creator = frame.get("native_stock_creator")
+    scope, sequence = frame.get("save_scope"), frame.get("sequence")
+    if (frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS) is not True
+            or (frame.get("mode"), frame.get("state"), frame.get("map")) != ("host", "opening", _CREATOR_MAP)
+            or frame.get("server_connection") is not False
+            or not isinstance(creator, dict) or creator.get("state") != "creating"
+            or not isinstance(scope, str) or not TOKEN.fullmatch(scope)
+            or type(sequence) is not int or sequence <= 0):
+        return None
+    slot = creator.get("working_slot")
+    if not isinstance(slot, str) or not re.fullmatch(r"SFCoopLive_[a-f0-9]{32}", slot):
+        return None
+    return scope, slot, sequence
 
 
 def host_plan(work: Path, campaign: Path, bind: str, port: int, *, headless: bool = False,
@@ -408,6 +426,7 @@ class TitleSession:
         started_wall, started = time.time(), time.monotonic()
         last_progress, deadline = started, started + self._startup_timeout
         progress, ready_at, child_generation = None, None, None
+        creator_sequence = 0
         runtime_wait_started = False
         error = "child_exited_before_ready"
         self._starting = True
@@ -440,9 +459,6 @@ class TitleSession:
                     error = "stock_title_changed"
                     break
                 now = time.monotonic()
-                if now >= deadline or now - last_progress >= self._stall_timeout:
-                    error = "startup_timeout" if now >= deadline else "startup_stalled"
-                    break
                 status = _read_plan_status(plan)
                 verified = _is_attempt(status, baseline, started_wall, claim.action, producer_pid())
                 if verified:
@@ -452,11 +468,19 @@ class TitleSession:
                     child_generation = status["generation"]
                 if verified and status.get("active") is True and status.get("state") in _PROGRESS:
                     game = status.get("game")
-                    if (self._resident and claim.action == "host" and status["state"] == "character_creation"
-                            and isinstance(game, dict) and isinstance(game.get("native_stock_creator"), dict)
-                            and game["native_stock_creator"].get("state") == "creating"
-                            and 0 <= time.time() - status["updated_unix"] <= 5):
-                        deadline = max(deadline, now + self._stall_timeout)
+                    if self._resident and claim.action == "host" and status["state"] == "character_creation":
+                        expected = _host_creator_progress(game)
+                        if expected is not None and read_game is not None:
+                            try:
+                                current = _host_creator_progress(read_game())
+                            except (OSError, RuntimeError, ValueError):
+                                current = None
+                            if (current is not None and current[:2] == expected[:2]
+                                    and current[2] >= expected[2] and current[2] > creator_sequence):
+                                # The child writes phase changes once. An advancing editor frame is live progress.
+                                creator_sequence = current[2]
+                                last_progress = now
+                                deadline = max(deadline, now + self._stall_timeout)
                     if (claim.action == "join" and status["state"] == "waiting_for_host"
                             and status.get("wait_reason") == NATIVE_RUNTIME_RETIRING
                             and 0 <= time.time() - status["updated_unix"] <= 5):
@@ -469,6 +493,9 @@ class TitleSession:
                     if progress != observed:
                         progress, last_progress = observed, now
                         self._publish("starting", attempt=attempt, progress=status["state"])
+                if now >= deadline or now - last_progress >= self._stall_timeout:
+                    error = "startup_timeout" if now >= deadline else "startup_stalled"
+                    break
                 if (verified and time.time() - status["updated_unix"] <= 12
                         and _ready(status, claim.action) and plan.ready(status)):
                     if ready_at is None:

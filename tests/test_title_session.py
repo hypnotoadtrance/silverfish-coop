@@ -12,7 +12,7 @@ from tools.silverfish import native_title_entry, runtime, service, title_host_ca
 from tools.silverfish.control import Control
 from tools.silverfish.native_title_forms import Action, NativeTitleForms
 from tools.silverfish.title_form_model import Choice, Page
-from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
+from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession, host_plan, join_plan
 from tools.silverfish.travel import OBSERVATORY
 
@@ -614,6 +614,79 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.bridge.frozen = False
             await self.wait(lambda: self.generation() and self.generation() != offer)
             self.assertIsNone(self.status()["last_failure"])
+
+    async def test_live_native_creator_extends_watchdog_while_progress_status_is_unchanged(self):
+        saved = self.directory / "game-user" / "Saved"
+        saved.mkdir(parents=True)
+        child = Child("host")
+        reader = Mock(return_value=None)
+        plan = SessionPlan(child.start, lambda: child.state, lambda _: True, read_game=reader)
+        session = TitleSession(self.bridge, {"host": plan}, resident=True, poll_interval=.005,
+                                   title_saved_directory=saved, on_title_ready=Mock())
+        session._wait_for_solo_return = AsyncMock()
+        claim = Claim("host", "a" * 32, "b" * 32, plan, stock_creator=True, steam_access="public")
+        frame = {runtime.NATIVE_RESIDENT_HOST_STATUS: True, "mode": "host", "state": "opening",
+                 "map": title_session._CREATOR_MAP, "server_connection": False, "sequence": 100,
+                 "save_scope": "c" * 32,
+                 "native_stock_creator": {"state": "creating", "map": None, "working_slot": "SFCoopLive_" + "d" * 32}}
+        elapsed = 0.
+        with patch.object(title_session, "time", Mock(wraps=time, monotonic=lambda: elapsed)):
+            task = asyncio.create_task(session._launch(claim, (1, None)))
+            self.addAsyncCleanup(self.stop, task)
+            await child.started.wait()
+            child.publish("character_creation", game=frame)
+            for i, elapsed in enumerate((0., 40., 80., 120., 160., 200.)):
+                reader.return_value = {**frame, "sequence": 101 + i}
+                reader.reset_mock()
+                await self.wait(lambda: reader.called or task.done())
+                self.assertFalse(task.done())
+                self.assertFalse(child.cleanup.is_set())
+                self.assertEqual(self.status()["progress"], "character_creation")
+            self.assertTrue(session.cancel_start())
+            self.assertFalse(await asyncio.wait_for(task, 1))
+        self.assertTrue(child.cleanup.is_set())
+        self.assertEqual(self.status()["last_failure"]["code"], "start_cancelled")
+
+    async def test_only_an_advancing_frame_from_the_bound_creator_can_extend_its_watchdog(self):
+        saved = self.directory / "game-user" / "Saved"
+        saved.mkdir(parents=True)
+        for mismatch in ("stale", "scope", "slot", "map", "state", "native"):
+            with self.subTest(mismatch=mismatch):
+                child = Child("host")
+                reader = Mock(return_value=None)
+                plan = SessionPlan(child.start, lambda: child.state, lambda _: True, read_game=reader)
+                session = TitleSession(self.bridge, {"host": plan}, resident=True, poll_interval=.005,
+                                   title_saved_directory=saved, on_title_ready=Mock())
+                session._wait_for_solo_return = AsyncMock()
+                claim = Claim("host", "a" * 32, "b" * 32, plan, stock_creator=True)
+                frame = {runtime.NATIVE_RESIDENT_HOST_STATUS: True, "mode": "host", "state": "opening",
+                         "map": title_session._CREATOR_MAP, "server_connection": False,
+                         "sequence": 100, "save_scope": "c" * 32,
+                         "native_stock_creator": {"state": "creating", "map": None,
+                                                  "working_slot": "SFCoopLive_" + "d" * 32}}
+                update = {"stale": {"sequence": 101}, "scope": {"save_scope": "e" * 32},
+                          "slot": {"native_stock_creator": {**frame["native_stock_creator"],
+                                                           "working_slot": "SFCoopLive_" + "e" * 32}},
+                          "map": {"map": OBSERVATORY}, "state": {"state": "hosting"},
+                          "native": {runtime.NATIVE_RESIDENT_HOST_STATUS: False}}[mismatch]
+                elapsed = 0.
+                with patch.object(title_session, "time", Mock(wraps=time, monotonic=lambda: elapsed)):
+                    task = asyncio.create_task(session._launch(claim, (1, None)))
+                    self.addAsyncCleanup(self.stop, task)
+                    await child.started.wait()
+                    child.publish("character_creation", game=frame)
+                    reader.return_value = {**frame, "sequence": 101}
+                    await self.wait(lambda: reader.called or task.done())
+                    self.assertTrue(reader.called)
+                    elapsed = 30.
+                    reader.return_value = {**frame, "sequence": 102, **update}
+                    reader.reset_mock()
+                    await self.wait(lambda: reader.called or task.done())
+                    self.assertFalse(task.done())
+                    elapsed = 61.
+                    self.assertFalse(await asyncio.wait_for(task, 1))
+                self.assertTrue(child.cleanup.is_set())
+                self.assertEqual(self.status()["last_failure"]["code"], "startup_stalled")
 
     async def test_refuses_a_stock_title_that_reports_the_wrong_effective_save_directory(self):
         saved = self.directory.resolve() / "game-user" / "Saved"
