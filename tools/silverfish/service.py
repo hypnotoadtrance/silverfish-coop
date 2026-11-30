@@ -9185,7 +9185,10 @@ class Client:
             generation = f"{session}:{self.stack_drop_projection.admission}"
             if resident:
                 stock = {crate: roll for crate, roll in rolls.items()
-                         if native_crate_outcome.supported(crate, area, resident=True)}
+                         if native_crate_outcome.supported(crate, area, resident=True)
+                         or (native_loot.resident_vehicle(crate, area) and isinstance(roll, dict)
+                             and (roll.get("map"), roll.get("crate"), roll.get("opener")) == (area, crate, "host")
+                             and native_loot.valid_lid_angle(native_loot.random_lid(crate), roll.get("lid_roll")))}
                 drops = gameplay.get(native_guest_drop_record.STATE, {})
                 take = getattr(self.transport, "take_drop_poses", None)
                 if isinstance(drops, dict) and take is not None:

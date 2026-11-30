@@ -34,6 +34,28 @@ class LocalBridgeInputTests(unittest.TestCase):
         self.assertEqual(bridge.stock_door_presses(), [(*tokens, OBSERVATORY, pawn, 1, target)])
         self.assertFalse(bridge.stock_interaction_ready())
 
+    def test_host_fifo_routes_exact_stock_trunk_without_admitting_guest_rolls(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        crate, = (name for name, map_path in runtime.AUTHORED_CRATES.items()
+                  if map_path == area and name.endswith(":PersistentLevel.StaticMeshActor_1937"))
+        pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_2147480900"
+        scope, session, visit = "a" * 32, "b" * 32, "c" * 32
+
+        def row(*fields):
+            return "\t".join(fields).encode("ascii")
+
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge.local_bridge = Mock(input_ready=Mock(side_effect=[True, False, False]),
+                                   read_input=Mock(return_value=[
+            row("native-resident-crate-host", scope, area, pawn, "15", crate),
+            row("native-resident-crate-host", scope, area, pawn, "16", crate + "_unlisted"),
+            row("native-resident-crate-host", scope, OBSERVATORY, pawn, "17", crate),
+            row("native-resident-crate-host", scope, area, pawn, "0", crate),
+            row("native-resident-crate-press", session, visit, scope, area, pawn, "18", crate),
+        ]))
+        self.assertEqual(bridge.resident_host_crate_presses(), [(scope, area, pawn, 15, crate)])
+        self.assertEqual(bridge.resident_crate_presses(), [])
+
     def test_guest_reload_fifo_keeps_only_newest_fresh_matching_intent(self):
         bridge = runtime.Bridge(Path("unused"), None)
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"

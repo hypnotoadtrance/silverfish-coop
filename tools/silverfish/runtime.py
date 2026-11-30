@@ -1645,7 +1645,8 @@ class Bridge:
             if (tag == "native-resident-crate-host" and re.fullmatch(r"[0-9a-f]{32}", scope) and scope != "0" * 32
                     and native_world_loot.pawn_matches(area, pawn)
                     and (sequence := _held_input_sequence(serial))
-                    and native_crate_outcome.supported(crate, area, resident=True)):
+                    and (native_crate_outcome.supported(crate, area, resident=True)
+                         or native_loot.resident_vehicle(crate, area))):
                 presses.append((scope, area, pawn, sequence, crate))
         return presses
 

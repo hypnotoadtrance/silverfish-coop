@@ -1830,6 +1830,38 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    async def test_resident_guest_projects_exact_host_trunk_roll_without_accepting_guest_trunk_rolls(self):
+        session, visit, scope = "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_2147480900"
+        crate, = (name for name, area in native_loot.CRATES.items()
+                  if area == CROSSROADS and name.endswith(":PersistentLevel.StaticMeshActor_1937"))
+        stock_crate = full_name(CROSSROADS, "LootCrate_Small_BP_C_3")
+        ordinary = {"id": "d" * 32, "map": CROSSROADS, "crate": stock_crate, "opener": "guest", "items": []}
+        host_roll = {"id": "e" * 32, "map": CROSSROADS, "crate": crate,
+                     "opener": "host", "lid_roll": 87.25, "items": []}
+        client = self.guest(AsyncMock())
+        state = {"state": "connected", "map": CROSSROADS, "sequence": 1, "save_scope": scope,
+                 service.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": pawn}}}
+        client.last_game = state
+        client.host_session, client.zone_epoch, client.expected_zone = session, visit, CROSSROADS
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.invite["native_loot_input"] = True
+        client.transport.connected = client.transport.game_access = True
+        client.transport.take_loot_motion = lambda: []
+        client.world_loot.sync = AsyncMock(return_value=state)
+
+        for roll, accepted in (
+                (host_roll, True), ({**host_roll, "opener": "guest"}, False),
+                ({**host_roll, "lid_roll": 91.1}, False), ({**host_roll, "map": OBSERVATORY}, False),
+                ({**host_roll, "crate": stock_crate}, False)):
+            with self.subTest(roll=roll):
+                client.gameplay_seen = service.time.monotonic()
+                client.gameplay = {native_loot.STATE_KEY: {stock_crate: ordinary, crate: roll}}
+                await client.project_world_loot()
+                args = client.world_loot.sync.await_args
+                self.assertEqual(args.args[2], {stock_crate: ordinary, **({crate: host_roll} if accepted else {})})
+                self.assertEqual(args.kwargs["resident"], "@".join((session, visit, scope, pawn)))
+
     async def test_resident_crate_inputs_wait_for_the_current_visit(self):
         client = self.guest(AsyncMock())
         client.invite["native_loot_input"] = True
