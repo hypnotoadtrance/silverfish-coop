@@ -1464,6 +1464,10 @@ async def host_stock_trunk(shared, fixture, engine, host, identity, pawn, checkp
         public = native_loot.public_roll(roll)
         assert (roll["id"], roll["opener"], roll["map"]) == (event["operation_id"], "host", CROSSROADS)
         assert roll["escrow"]["pending"] and "lid_roll" in public
+        lid_evidence, = [row for row in worker_events(host.control, since=started)
+                         if row["event"] == "native_loot_roll_accepted" and row.get("id") == roll["id"]]
+        assert (lid_evidence.get("crate"), lid_evidence.get("lid_roll")) == (crate, public["lid_roll"]), lid_evidence
+        assert lid_evidence.get("lid_source") in {"stock_move_target", "settled_readback"}, lid_evidence
         actual = await stock_trunk_opened(fixture, leaf, public)
         runtime.write_json(shared / f"b-{TRUNK_STEM}-opened.json", {**identity, "roll": public, "stock": actual})
         peer = await wait_message(shared, f"a-{TRUNK_STEM}-observed.json", identity, timeout=24)
@@ -1487,6 +1491,6 @@ async def host_stock_trunk(shared, fixture, engine, host, identity, pawn, checkp
     mirror = assert_checkpoint_unchanged(engine, checkpoint, baseline, files)
     runtime.write_json(shared / f"b-{TRUNK_STEM}-proof.json", {
         **identity, "verified": True, "host_pid": engine.pid, "leaf": leaf, "stock_press": PRESSED.decode("ascii"),
-        "event": event, "before": stock, "after": actual, "roll": public, "restored": restored,
-        "checkpoint_revision": baseline, "checkpoint_unchanged": True, "prior_checkpoint_mirror": mirror,
+        "event": event, "lid_evidence": lid_evidence, "before": stock, "after": actual,
+        "roll": public, "restored": restored, "checkpoint_revision": baseline, "checkpoint_unchanged": True, "prior_checkpoint_mirror": mirror,
     })
