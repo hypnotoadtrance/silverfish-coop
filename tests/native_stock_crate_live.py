@@ -25,6 +25,10 @@ CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLe
 COMPLETE = "b-stock-crate-proof.json"
 CLAIM_COMPLETE = "b-stock-crate-claim-proof.json"
 FRAME_SAMPLE_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
+BREAKDOWN_PHASES = (
+    "open_graph", "resolve_respawn", "affect_karma", "signal_opened", "temp_activation", "save_flag",
+    "placement_id", "open_sound", "destroy_box", "lid_movement",
+)
 
 
 async def wait_message(shared, name, identity, *, timeout=12):
@@ -96,6 +100,21 @@ def elapsed_ms(request_unix, result_unix):
     # Both timestamps come from the same guest process and include its fixture dispatch.
     assert result_unix >= request_unix, (request_unix, result_unix)
     return round((result_unix - request_unix) * 1000, 3)
+
+
+def crate_open_breakdown(raw):
+    fields = raw.decode("ascii").split("\t")
+    if (len(fields) != 2 + len(BREAKDOWN_PHASES) * 3 or fields[0] != "stock-crate-open-breakdown"
+            or fields[1] not in {"0", "1"}):
+        raise ValueError(f"Invalid stock crate breakdown: {raw!r}")
+    phases = {}
+    for offset, name in enumerate(BREAKDOWN_PHASES):
+        first = 2 + offset * 3
+        calls, skipped, elapsed_ns = map(int, fields[first:first + 3])
+        if min(calls, skipped, elapsed_ns) < 0 or (not calls and elapsed_ns):
+            raise ValueError(f"Invalid stock crate phase {name}: {raw!r}")
+        phases[name] = {"calls": calls, "skipped": skipped, "inclusive_us": round(elapsed_ns / 1000, 2)}
+    return {"open_graph_finished": fields[1] == "1", "phases": phases}
 
 
 def local_roll(control, crate, operation=None):
@@ -197,6 +216,10 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
         assert timing and timing["max_crate_roll_us"] > 0 and timing["max_crate_receipt_us"] > 0, sample
         phase = sample.get("crate_open")
         assert phase and phase["sequence"] == interaction["sequence"] and phase["stock_us"] > 0, sample
+        try:
+            sample["stock_breakdown"] = crate_open_breakdown(await fixture.action(9, "open-breakdown"))
+        except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
+            sample["stock_breakdown_error"] = repr(error)
     assert (await fixture.action(9)).startswith(b"crate\t1\t")
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll,

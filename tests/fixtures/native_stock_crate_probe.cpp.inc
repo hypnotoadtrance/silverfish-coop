@@ -2,6 +2,8 @@
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
 
+#include <Unreal/UFunctionStructs.hpp>
+
 #include <numbers>
 
 namespace silverfish::stock_door_fixture
@@ -30,6 +32,194 @@ namespace
     {
         static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF");
         return allowed;
+    }
+
+    constexpr std::array crate_script_phases{
+        STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C:ExecuteUbergraph_LootCrate_Small_BP"),
+        STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:Resolve_Respawn"),
+        STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:AffectKarma"),
+        STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:Event_SignalOpened"),
+        STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:AddActor_ToTempActivations"),
+        STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:AddActor_ToSaveFlag"),
+        STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:Calc_UniqueID"),
+    };
+    constexpr std::array crate_native_phases{
+        STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"),
+        STR("/Script/Engine.ActorComponent:K2_DestroyComponent"),
+        STR("/Script/Engine.KismetSystemLibrary:MoveComponentTo"),
+    };
+    constexpr auto crate_script_count = crate_script_phases.size();
+    constexpr auto crate_phase_count = crate_script_count + crate_native_phases.size();
+
+    struct CrateOpenBreakdown
+    {
+        struct Phase
+        {
+            U::FWeakObjectPtr function;
+            const U::FFrame* frame{};
+            Clock::time_point started{};
+            std::int64_t elapsed_ns{};
+            unsigned source{}, calls{}, skipped{};
+        };
+        struct NativeHooks
+        {
+            U::CallbackId pre{U::InvalidCallbackId}, post{U::InvalidCallbackId};
+        };
+        U::FWeakObjectPtr world, pawn, crate, box, lid;
+        std::array<Phase, crate_phase_count> phases;
+        std::array<Hooks::GlobalCallbackId, 4> scripts{Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID};
+        std::array<NativeHooks, crate_native_phases.size()> natives;
+        bool started{}, finished{};
+    };
+    thread_local CrateOpenBreakdown crate_breakdown;
+
+    void retire_crate_breakdown()
+    {
+        for (const auto hook : crate_breakdown.scripts)
+            if (hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(hook);
+        for (std::size_t index = 0; index < crate_native_phases.size(); ++index)
+            if (auto* function = static_cast<U::UFunction*>(crate_breakdown.phases[crate_script_count + index].function.Get()))
+            {
+                const auto& hook = crate_breakdown.natives[index];
+                if (hook.pre != U::InvalidCallbackId) function->UnregisterHook(hook.pre);
+                if (hook.post != U::InvalidCallbackId) function->UnregisterHook(hook.post);
+            }
+        crate_breakdown = {};
+    }
+
+    bool crate_breakdown_argument(U::UFunction* function, U::FFrame& frame, const U::TCHAR* name, U::UObject* expected)
+    {
+        const auto* argument = field<U::FObjectProperty>(function, name);
+        return expected && frame.Locals() && argument && argument->GetOffset_Internal() == 0 &&
+            argument->HasAnyPropertyFlags(U::CPF_Parm) && !argument->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) &&
+            argument->GetObjectPropertyValue(argument->ContainerPtrToValuePtr<void>(frame.Locals())) == expected;
+    }
+
+    void begin_crate_phase(CrateOpenBreakdown::Phase& phase, U::FFrame& frame, unsigned source)
+    {
+        if (phase.frame) return;
+        phase.frame = &frame;
+        phase.source = source;
+        phase.started = Clock::now();
+    }
+
+    bool finish_crate_phase(CrateOpenBreakdown::Phase& phase, U::FFrame& frame, unsigned source, bool skipped)
+    {
+        if (phase.frame != &frame || phase.source != source) return false;
+        phase.frame = nullptr;
+        if (skipped) ++phase.skipped;
+        else
+        {
+            phase.elapsed_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - phase.started).count();
+            ++phase.calls;
+        }
+        return true;
+    }
+
+    void crate_script_phase(Iteration& call, U::UObject* owner, U::FFrame& frame, bool ending, unsigned source)
+    {
+        if (!U::IsInGameThreadRaw() || crate_breakdown.finished) return;
+        auto* crate = crate_breakdown.crate.Get();
+        auto* function = frame.Node();
+        auto& graph = crate_breakdown.phases.front();
+        if (!crate || !function) return;
+        if (ending && finish_crate_phase(graph, frame, source, call.OriginalFunctionCallPrevented()))
+        {
+            crate_breakdown.finished = crate_breakdown.started;
+            return;
+        }
+        if (!ending && !crate_breakdown.started && owner == crate && function == graph.function.Get())
+        {
+            auto* entry = field<U::FIntProperty>(function, STR("EntryPoint"));
+            if (call.OriginalFunctionCallPrevented() || !entry || !entry->HasAnyPropertyFlags(U::CPF_Parm) ||
+                entry->GetOffset_Internal() || !frame.Locals() || entry->GetPropertyValueInContainer(frame.Locals()) != 886)
+                return;
+            crate_breakdown.started = true;
+            begin_crate_phase(graph, frame, source);
+            return;
+        }
+        if (!graph.frame) return;
+        for (std::size_t index = 1; index < crate_script_count; ++index)
+        {
+            auto& phase = crate_breakdown.phases[index];
+            if (phase.function.Get() != function) continue;
+            if (ending) finish_crate_phase(phase, frame, source, call.OriginalFunctionCallPrevented());
+            else if (index <= 3 ? owner == crate : crate_breakdown_argument(function, frame, STR("Actor"), crate))
+                begin_crate_phase(phase, frame, source);
+            return;
+        }
+    }
+
+    void arm_crate_breakdown(const Seat& seat, U::UObject* crate, U::UObject* box)
+    {
+        static const bool enabled = ::enabled(L"SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF");
+        if (!enabled || crate_breakdown.crate.Get() == crate) return;
+        retire_crate_breakdown();
+        auto* lid = object_field(crate, STR("SM_Prop_Cabinet_Small_Door_01"));
+        if (!exact(crate, STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C")) ||
+            !live(lid) || lid->GetOuterPrivate() != crate) return;
+        crate_breakdown.world = seat.world;
+        crate_breakdown.pawn = seat.pawn;
+        crate_breakdown.crate = crate;
+        crate_breakdown.box = box;
+        crate_breakdown.lid = lid;
+        for (std::size_t index = 0; index < crate_script_count; ++index)
+        {
+            auto* function = find<U::UFunction>(crate_script_phases[index]);
+            if (function && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+                crate_breakdown.phases[index].function = function;
+        }
+        if (!crate_breakdown.phases.front().function.Get()) return;
+        const auto label = Hooks::FCallbackOptions{false, false, STR("SilverfishCoopPrivate"), STR("Exact stock crate opening phases")};
+        crate_breakdown.scripts = {
+            Hooks::RegisterProcessLocalScriptFunctionPreCallback(
+                [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, false, 0); }, label),
+            Hooks::RegisterProcessLocalScriptFunctionPostCallback(
+                [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, true, 0); }, label),
+            Hooks::RegisterProcessInternalPreCallback(
+                [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, false, 1); }, label),
+            Hooks::RegisterProcessInternalPostCallback(
+                [](Iteration& call, U::UObject* owner, U::FFrame& frame, void*) { crate_script_phase(call, owner, frame, true, 1); }, label),
+        };
+        for (std::size_t index = 0; index < crate_native_phases.size(); ++index)
+        {
+            auto* function = find<U::UFunction>(crate_native_phases[index]);
+            if (!function || !function->GetFunc() || !function->HasAnyFunctionFlags(U::FUNC_Native) ||
+                function->HasAnyFunctionFlags(U::FUNC_Net) || function->GetReturnProperty()) continue;
+            auto& phase = crate_breakdown.phases[crate_script_count + index];
+            phase.function = function;
+            auto& hook = crate_breakdown.natives[index];
+            hook.pre = function->RegisterPreHook([index](U::UnrealScriptFunctionCallableContext& call, void*) {
+                if (!U::IsInGameThreadRaw() || !crate_breakdown.phases.front().frame) return;
+                auto& phase = crate_breakdown.phases[crate_script_count + index];
+                auto* function = static_cast<U::UFunction*>(phase.function.Get());
+                auto* crate = crate_breakdown.crate.Get();
+                if (!crate || !function || (call.TheStack.Node() != function && call.TheStack.CurrentNativeFunction() != function))
+                    return;
+                const bool matched = index == 0
+                    ? crate_breakdown_argument(function, call.TheStack, STR("WorldContextObject"), crate)
+                    : index == 1
+                        ? call.Context == crate_breakdown.box.Get() &&
+                            crate_breakdown_argument(function, call.TheStack, STR("Object"), crate)
+                        : crate_breakdown_argument(function, call.TheStack, STR("Component"), crate_breakdown.lid.Get());
+                if (matched) begin_crate_phase(phase, call.TheStack, 2);
+            });
+            hook.post = function->RegisterPostHook([index](U::UnrealScriptFunctionCallableContext& call, void*) {
+                if (U::IsInGameThreadRaw())
+                    finish_crate_phase(crate_breakdown.phases[crate_script_count + index], call.TheStack, 2, false);
+            });
+        }
+    }
+
+    std::string take_crate_breakdown(const Seat& seat, U::UObject* crate)
+    {
+        if (crate_breakdown.world.Get() != seat.world.Get() || crate_breakdown.pawn.Get() != seat.pawn.Get() ||
+            crate_breakdown.crate.Get() != crate) return "stock_crate_breakdown_scope_unavailable";
+        auto result = std::format("stock-crate-open-breakdown\t{}", crate_breakdown.finished ? 1 : 0);
+        for (const auto& phase : crate_breakdown.phases)
+            result.append(std::format("\t{}\t{}\t{}", phase.calls, phase.skipped, phase.elapsed_ns));
+        retire_crate_breakdown();
+        return result;
     }
 
     struct CrateFixtureFloor
@@ -277,6 +467,7 @@ namespace
             return "crate_fixture_stock_actor_unavailable";
         if (request.action == 9)
         {
+            if (role == Role::client && request.pawn == "open-breakdown") return take_crate_breakdown(seat, crate);
             auto* looted = field<U::FBoolProperty>(crate, STR("Looted"));
             auto* value = field<U::FIntProperty>(crate, STR("SpawnedValue"));
             if (!looted || !value) return "crate_fixture_stock_state_unavailable";
@@ -289,7 +480,10 @@ namespace
         const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!point) return "crate_fixture_stock_center_unavailable";
         if (request.action == 12 && role == Role::client)
+        {
+            arm_crate_breakdown(seat, crate, box);
             return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
+        }
         if (!guest) return "crate_fixture_wrong_role";
         if (crossroads && !staged.world.Get())
             staged = {world, driver, guest, peer_connection, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
