@@ -12,7 +12,7 @@ import uuid
 
 from tools.silverfish import direct_ip, link, native_host_save, native_inventory, runtime, service, steam_cloud
 from tools.silverfish.campaign import CampaignStore
-from tools.silverfish.control import Control
+from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.embedded_engine import EmbeddedEngine, _current_startup, assert_private_saved_tree
 from tools.silverfish.local_bridge import _loaded_bridge_library
 from tools.silverfish.title_form_model import Selection
@@ -36,6 +36,10 @@ HOST_CREATOR_PRELINK = "native-host-creator-prelink.json"
 HOST_CREATOR_END = "native-host-creator-end.json"
 HOST_CREATOR_RESULT = "native-host-creator-proof.json"
 HOST_CREATOR_ERROR = "native-host-creator-error.json"
+CREATOR_WATCHDOG = "creator_watchdog"
+CREATOR_WATCHDOG_INPUT = "a-host-creator-watchdog-input.json"
+CREATOR_WATCHDOG_PROOF = "a-host-creator-watchdog-proof.json"
+SELECTABLE_SETTINGS = "native-selectable-role-settings.json"
 HOST_EDITOR = "/Game/Classes/Maps/CharacterSelect_Map_P"
 TUTORIAL_DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 STARTING_HEALTH = 83
@@ -246,6 +250,9 @@ async def launch_stock_host_creator(work, engine, scope, *, on_progress):
     bridge = engine.bridge
     assert engine.session_directory == campaign and engine.profile == scope.profile
     assert bridge.resident_host_native_status and bridge.local_bridge is not None
+    options = (await message(shared / SELECTABLE_SETTINGS)
+               if os.environ.get("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF") == "1" else {})
+    watchdog = options.get(CREATOR_WATCHDOG) is True
     before = fingerprint(engine.profile)
     mounted = asyncio.get_running_loop().create_future()
     actions = []
@@ -260,8 +267,8 @@ async def launch_stock_host_creator(work, engine, scope, *, on_progress):
         frame = await asyncio.wait_for(mounted, 25)
         assert not await asyncio.to_thread(owns_udp_port, engine.pid, engine.internal_port)
         assert fingerprint(engine.profile) == before
-        options = await message(shared / SETTINGS)
-        assert not await asyncio.to_thread(owns_udp_port, engine.pid, options["port"])
+        port = options["ports"]["a"] if watchdog else (await message(shared / SETTINGS))["port"]
+        assert not await asyncio.to_thread(owns_udp_port, engine.pid, port)
 
         async def press(action, expected):
             reply = await bridge.command("native-resident-host-creator-fixture", scope.id, action, timeout=7)
@@ -278,6 +285,12 @@ async def launch_stock_host_creator(work, engine, scope, *, on_progress):
                     if str(error) != "stock_creator_menu_unavailable":
                         raise
                     await asyncio.sleep(.05)
+        if watchdog:
+            proof = await observe_creator_watchdog(engine, frame, port)
+            assert fingerprint(engine.profile) == before
+            await press("cancel", "stock_back_invoked")
+            runtime.write_json(shared / CREATOR_WATCHDOG_INPUT, {**proof, "stock_inputs": actions})
+            return frame
         for action, expected in (("preset", "page=4"), ("next", "page=3")):
             await press(action, expected)
         assert fingerprint(engine.profile) == before
@@ -287,8 +300,12 @@ async def launch_stock_host_creator(work, engine, scope, *, on_progress):
     async with asyncio.TaskGroup() as tasks:
         editor = tasks.create_task(drive())
         hosted = await engine.create_stock_host(scope, on_progress=progress)
-        assert hosted is not None, "The stock host editor cancelled before finishing"
+        if not watchdog:
+            assert hosted is not None, "The stock host editor cancelled before finishing"
     start = editor.result()
+    if watchdog:
+        assert hosted is None, "Stock Back did not cancel this host creator"
+        return None
     creator = hosted["native_stock_creator"]
     slot, area = creator["working_slot"], creator["map"]
     assert start["native_stock_creator"]["working_slot"] == slot and area in {TUTORIAL_DOCK, OBSERVATORY}, hosted
@@ -302,6 +319,45 @@ async def launch_stock_host_creator(work, engine, scope, *, on_progress):
         "hosting_sequence": hosted["sequence"], "other_game_saves_unchanged": True,
     })
     return hosted
+
+
+async def observe_creator_watchdog(engine, opened, port):
+    """Observe advancing native frames past the old title deadline while phase status stays stale."""
+    bridge = engine.bridge
+    scope, slot = opened["save_scope"], opened["native_stock_creator"]["working_slot"]
+    run = engine.session_directory / "run"
+    phase = control_status(run)
+    assert (phase["pid"], phase["state"], phase["active"]) == (engine.pid, "character_creation", True), phase
+    assert phase["game"]["save_scope"] == scope and phase["game"]["native_stock_creator"]["working_slot"] == slot
+    previous = opened["sequence"]
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    samples = []
+    for _ in range(8):
+        await asyncio.sleep(8)
+        elapsed = loop.time() - started
+        frame = bridge.snapshot()
+        assert bridge.status_source == "memory" and frame and engine.poll() is None
+        assert (frame.get(runtime.NATIVE_RESIDENT_HOST_STATUS), frame["mode"], frame["state"],
+                frame["map"], frame["server_connection"], frame["save_scope"]) == (
+                    True, "host", "opening", HOST_EDITOR, False, scope), frame
+        editor = frame["native_stock_creator"]
+        assert (editor["state"], editor["working_slot"]) == ("creating", slot), editor
+        assert frame["sequence"] > previous, (frame["sequence"], previous)
+        previous = frame["sequence"]
+        samples.append({"elapsed_seconds": round(elapsed, 3), "sequence": previous})
+        phase_now = control_status(run)
+        assert (phase_now["pid"], phase_now["generation"], phase_now["active"], phase_now["state"],
+                phase_now["updated_unix"], phase_now["game"]["sequence"]) == (
+                    engine.pid, phase["generation"], True, "character_creation", phase["updated_unix"],
+                    phase["game"]["sequence"]), phase_now
+    assert elapsed > 60 and phase_now["stale"] is True, (elapsed, phase_now)
+    assert not await asyncio.to_thread(owns_udp_port, engine.pid, engine.internal_port)
+    assert not await asyncio.to_thread(owns_udp_port, engine.pid, port)
+    return {"pid": engine.pid, "generation": phase["generation"], "scope": scope, "working_slot": slot,
+            "map": HOST_EDITOR, "wait_seconds": round(elapsed, 3), "native_samples": samples,
+            "phase_sequence": phase["game"]["sequence"], "phase_unchanged": True,
+            "phase_stale": True, "listener_unopened": True}
 
 
 def verify_stock_host_creator_prelink(work, engine, host, port):

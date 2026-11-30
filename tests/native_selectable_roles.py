@@ -8,21 +8,24 @@ import uuid
 
 from tools.silverfish import direct_ip, native_host_save, runtime, service
 from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.control import status as control_status
 from tools.silverfish.embedded_engine import EmbeddedEngine, assert_private_saved_tree
 from tools.silverfish.title_form_model import GuestCharacter, Selection
 from tools.silverfish.title_handoff import Claim, _isolated_stock_title
+from tools.silverfish.title_session import TitleSession
 from tools.silverfish.travel import OBSERVATORY
 from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
 
 from ._native_resident_host_detached_save_fixture import (
-    CAMPAIGN, CREATOR_APPEARANCE, CREATOR_PROFILE, character_state, fingerprint,
+    CAMPAIGN, CREATOR_APPEARANCE, CREATOR_PROFILE, CREATOR_WATCHDOG, CREATOR_WATCHDOG_INPUT,
+    CREATOR_WATCHDOG_PROOF, NEW_CAMPAIGN, SELECTABLE_SETTINGS, STOCK_HOST_CREATOR_FLAG, character_state, fingerprint,
     message, stock_pause_exit, wait_for, workspace,
 )
 from ._native_stock_zone_travel_fixture import STOCK_ZONE_TRAVEL_FLAG, travel_guest, travel_host
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF"
-SETTINGS = "native-selectable-role-settings.json"
+SETTINGS = SELECTABLE_SETTINGS
 NEUTRAL = runtime.NATIVE_RESIDENT_TITLE_STATUS
 ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RESIDENT_GUEST_STATUS}
 NAME = "Selectable role scout"
@@ -174,6 +177,44 @@ async def observe_guest(client, pause_exit):
     runtime.write_json(shared / "a-guest-quit.json", {**identity, "pause": pause, "revision": departure["revision"]})
 
 
+async def prove_creator_watchdog(title, host, shared, work, saved, port, initial):
+    """Run the packaged start/cancel supervisor against the normal native host plan."""
+    campaign = work / "campaigns" / NEW_CAMPAIGN
+    assert not campaign.exists()
+    assert not (shared / CREATOR_WATCHDOG_INPUT).exists() and not (shared / CREATOR_WATCHDOG_PROOF).exists()
+    before = stock_files(title)
+    supervisor = TitleSession(title.bridge, {"host": host}, resident=True, title_saved_directory=saved,
+                              on_title_ready=lambda: None)
+    claim = Claim("host", uuid.uuid4().hex, uuid.uuid4().hex, host,
+                  host_settings=(NEW_CAMPAIGN, "127.0.0.1", str(port)), stock_creator=True)
+    original_title = _isolated_stock_title(title.bridge.snapshot(), saved)
+    assert original_title and original_title[0] >= initial
+    assert STOCK_HOST_CREATOR_FLAG not in os.environ
+    os.environ[STOCK_HOST_CREATOR_FLAG] = "1"
+    try:
+        assert await supervisor._launch(claim, original_title) is False
+    finally:
+        os.environ.pop(STOCK_HOST_CREATOR_FLAG)
+    status = supervisor._published
+    assert status["state"] == "stopped" and status["last_failure"] is None, status
+    assert status["attempt"] == {"action": "host", "generation": claim.generation, "request_id": claim.request_id}
+    stopped = control_status(campaign / "run")
+    inputs = runtime.read_json(shared / CREATOR_WATCHDOG_INPUT)
+    assert (stopped["pid"], stopped["generation"], stopped["state"], stopped["stop_reason"], stopped["active"]) == (
+        title.pid, inputs["generation"], "stopped", "creator_cancelled", False), stopped
+    assert inputs["pid"] == title.pid and inputs["wait_seconds"] > 60
+    assert stock_files(title) == before and not await asyncio.to_thread(owns_udp_port, title.pid, port)
+    frame = title.bridge.snapshot()
+    returned = _isolated_stock_title(frame, saved)
+    assert title.poll() is None and returned and returned[0] > inputs["stock_inputs"][-1]["sequence"]
+    assert frame.get(NEUTRAL) is True and frame.get("save_scope") is None
+    proof = {**inputs, "verified": True, "transport": "Direct IP", "public_steam_verified": False,
+             "title_attempt": status["attempt"], "stop_reason": stopped["stop_reason"],
+             "returned_sequence": returned[0], "stock_saves_unchanged": True}
+    runtime.write_json(shared / CREATOR_WATCHDOG_PROOF, proof)
+    return proof
+
+
 async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
     """Take real resident plans while the observer never acquires the command lane."""
     shared, replica = context(work)
@@ -222,6 +263,15 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         ports = options["ports"]
         assert set(ports) == {"a", "b"} and ports["a"] != ports["b"] and all(type(p) is int and 0 < p <= 65535
                                                                           for p in ports.values())
+        watchdog = None
+        if options.get(CREATOR_WATCHDOG) is True:
+            stage = "creator_watchdog"
+            if replica == "a":
+                watchdog = await prove_creator_watchdog(title, host, shared, work, saved, ports["a"], initial)
+                initial = await neutral(watchdog["returned_sequence"])
+            else:
+                await message(shared / CREATOR_WATCHDOG_PROOF,
+                              lambda row: row.get("verified") is True and row["pid"] != pid, timeout=125)
         selection = Selection("host", host_settings=(CAMPAIGN, "127.0.0.1", str(ports[replica])), stock_resume=True)
 
         async def start_host(label, prior):
@@ -293,6 +343,7 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             "pid": pid, "first_host": first, "guest": guest, "second_host": second,
             "neutral_sequences": [initial, after_host, after_guest, after_resume],
             "guest_did_not_change_host_or_stock_saves": True, "solo_save_unchanged": True,
+            **({CREATOR_WATCHDOG: watchdog} if watchdog else {}),
         })
     except Exception as error:
         runtime.write_json(shared / f"{replica}-role-error.json", {
