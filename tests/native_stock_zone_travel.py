@@ -2917,11 +2917,11 @@ def stock_prop_enrolled_and_free(pose, *, host):
 
 
 def stock_prop_rotation_quaternion(rotation):
-    # Match the pinned UE FRotator::Quaternion ordering and signs.
+    # Convert Unreal's yaw around +Z, pitch around -Y, and roll around -X.
     pitch, yaw, roll = (math.radians(math.remainder(axis, 360)) / 2 for axis in rotation)
     cp, cy, cr = math.cos(pitch), math.cos(yaw), math.cos(roll)
-    sp, sy, sr = math.sin(pitch), math.sin(yaw), math.sin(roll)
-    return (cr * sp * sy - sr * cp * cy, cr * sp * cy - sr * cp * sy,
+    sp, sy, sr = -math.sin(pitch), math.sin(yaw), -math.sin(roll)
+    return (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
             cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy)
 
 
