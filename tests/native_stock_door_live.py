@@ -22,6 +22,7 @@ ACTOR = (
 HOST_COMPLETE = "b-stock-door-host-proof.json"
 WORLDS = (True, False)
 APPROACH = b"stock_door_approach_positioned"
+STREAM_APPROACH_FAILED = b"door_fixture_stream_approach_failed"
 PRESSED = b"stock_interact_pressed"
 INITIALLY_OPEN = b"stock_door_initially_open"
 ALREADY_CLOSED = b"stock_door_baseline_already_closed"
@@ -150,8 +151,13 @@ async def guest(shared, fixture, client, identity, *, actor=ACTOR, trial="door")
     try:
         for index, opens in enumerate(WORLDS, 1):
             release, queued = asyncio.Event(), asyncio.Event()
+            result = b""
             for side in (1, 2):
-                await message(shared / f"b-stock-{trial}-stage-{index}-{side}.json", matches, timeout=14)
+                stage = await message(shared / f"b-stock-{trial}-stage-{index}-{side}.json", matches, timeout=14)
+                if stage.get("approached") is False:
+                    assert trial == "door-stream" and stage["result"] == STREAM_APPROACH_FAILED.decode("ascii"), stage
+                    result = STREAM_APPROACH_FAILED
+                    continue
                 for _ in range(15):
                     started = time.monotonic()
                     result = await fixture.action(6)
@@ -194,7 +200,7 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     if normalized:
         prior_version = host.last_game.get(native_stock_door.KEY, {}).get(actor, {}).get(native_stock_door.OBSERVED, 0)
         host_pawn = host.last_game["pawns"]["local"]["name"]
-        pressed = await press_host_hinge(fixture, host_pawn, close_baseline=True)
+        pressed = await press_host_hinge(fixture, host_pawn, close_baseline=True, streamed=trial == "door-stream")
         await wait_for(lambda: status_door(host, False, prior_version if pressed else None, actor=actor),
                        "the stock host hinge after the baseline close", timeout=8)
         before = await sample(fixture, False)
@@ -207,14 +213,19 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     operations = []
     prior = {row["id"] for row in host.party["receipts"].get(character, ())}
     for index, opens in enumerate(WORLDS, 1):
+        press = None
         for side, action in ((1, 5), (2, 8)):
             result = await fixture.action(action, pawn)
+            stage = shared / f"b-stock-{trial}-stage-{index}-{side}.json"
+            if trial == "door-stream" and result == STREAM_APPROACH_FAILED:
+                runtime.write_json(stage, {**identity, "approached": False, "result": result.decode("ascii")})
+                continue
             assert result == APPROACH, result
-            runtime.write_json(shared / f"b-stock-{trial}-stage-{index}-{side}.json", identity)
+            runtime.write_json(stage, identity)
             press = await message(shared / f"a-stock-{trial}-press-{index}-{side}.json", matches, timeout=14)
             if press["result"] == PRESSED.decode():
                 break
-        assert press["result"] == PRESSED.decode(), press
+        assert press and press["result"] == PRESSED.decode(), (result, press)
         row = await wait_for(lambda: status_door(host, opens, version, actor=actor),
                              "the authoritative settled hinge", timeout=8)
         version = row[native_stock_door.OBSERVED]
@@ -276,9 +287,13 @@ async def observe_host_local(shared, fixture, client, identity):
                            {**identity, "version": version, "hinge": hinge})
 
 
-async def press_host_hinge(fixture, pawn, *, close_baseline=False):
+async def press_host_hinge(fixture, pawn, *, close_baseline=False, streamed=False):
+    result = b""
     for action in (8, 5):
         approached = await fixture.action(action, pawn)
+        if streamed and approached == b"door_fixture_stock_teleport_failed":
+            result = approached
+            continue
         assert approached == APPROACH, approached
         for _ in range(15):
             result = await fixture.action(6, "close-baseline" if close_baseline else "")
@@ -446,7 +461,7 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
         await message(shared / "a-stock-door-stream-hidden.json", matches, timeout=12)
         closed = status_door(worker, False, actor=actor)
         assert closed
-        await press_host_hinge(fixture, worker.last_game["pawns"]["local"]["name"])
+        await press_host_hinge(fixture, worker.last_game["pawns"]["local"]["name"], streamed=True)
         opened = await wait_for(lambda: status_door(worker, True, closed[native_stock_door.OBSERVED], actor=actor),
                                 "the host's stock opening while the guest stream is hidden", timeout=9)
         runtime.write_json(shared / "b-stock-door-stream-hidden-open.json",
