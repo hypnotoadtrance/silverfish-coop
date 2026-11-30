@@ -468,6 +468,84 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bridge.interactions()), 1)
         self.assertFalse(bridge.stock_interaction_ready())
 
+    async def test_local_crate_readback_survives_newer_same_visit_status(self):
+        session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = session, self.epoch, OBSERVATORY, pawn
+        metadata = "@".join((session, self.epoch, owner.hex, pawn))
+        game = {"state": "connected", "map": OBSERVATORY, "save_scope": owner.hex, "sequence": 4,
+                "pawns": {"local": {"name": pawn, "location": [12, 30, 50]}}, NATIVE_RESIDENT_GUEST_STATUS: True}
+        next_frame = {**game, "sequence": 5, "native_health": {"current": 14}}
+        roll = transfer.observed_roll(self.crate, OBSERVATORY, str(owner), operation, self.outcome)
+        identity = native_world_loot.crate_identity(operation, self.item["guid"])
+        submitted, resume = asyncio.Event(), asyncio.Event()
+
+        async def command(payload, timeout, **options):
+            nonce, action, area, projected, scoped, row = payload.decode().strip().split("\t")
+            self.assertEqual((action, area, scoped), (native_world_loot.FRAME, OBSERVATORY, metadata))
+            self.assertTrue(row.startswith(identity + "|"))
+            submitted.set()
+            await resume.wait()
+            return (f"{native_world_loot.FRAME_REPLY}\t1\t{nonce}\tconnected\t{area}\t{pawn}\t{projected}\t"
+                    f"accepted\tstock world loot synchronized\n{native_world_loot.ROW}\t{area}\t{projected}\t{identity}\t"
+                    f"{pawn}\t{self.item['actor']}\t0\t{self.item['class_path']}\n")
+
+        bridge = runtime.Bridge(None, None)
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        client = service.Client.__new__(service.Client)
+        client.last_game, client.bridge = game, bridge
+        client.invite = {"native_loot_input": True}
+        client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+        client.transport = SimpleNamespace(connected=True, game_access=True, take_loot_motion=lambda: ())
+        client.stopping = client.needs_travel = client.server_transitioning = client.trace_crate_timing = False
+        client.gameplay, client.gameplay_seen = {}, time.monotonic()
+        client.guest_inventory_bootstrap = SimpleNamespace(ready=lambda _: True)
+        client.loot_motion_playback = SimpleNamespace(frame=lambda *args, **kwargs: None)
+        client.stack_drop_projection = SimpleNamespace(admission=0)
+        client.world_loot = native_world_loot.Projection()
+        client.world_loot._resident_crates.reset(metadata)
+        client.world_loot._resident_crates.projected.add(self.crate)
+        settling = asyncio.get_running_loop().create_future()
+        client.provisional_crate_rolls = {self.crate: (scope, roll, settling)}
+
+        projection = asyncio.create_task(client.project_world_loot())
+        try:
+            await asyncio.wait_for(submitted.wait(), timeout=1)
+            client.last_game = next_frame
+        finally:
+            resume.set()
+            await projection
+
+        observed = client.last_game
+        self.assertEqual(observed["sequence"], 5)
+        self.assertEqual(observed["native_health"], next_frame["native_health"])
+        self.assertEqual(observed[native_world_loot.KEY][identity]["actor"], self.item["actor"])
+        bridge.local_bridge.command.assert_awaited_once()
+
+        raw_status = {**next_frame, "sequence": 6}
+        client.last_game = raw_status
+        client._retain_local_crate_readbacks(observed)
+        self.assertEqual(client.last_game, {**raw_status, native_world_loot.KEY: observed[native_world_loot.KEY]})
+
+        # A newer native row wins, and a different save or resolved pickup cannot revive the old actor.
+        existing = {**observed[native_world_loot.KEY][identity], "sequence": 3}
+        client.last_game = {**raw_status, native_world_loot.KEY: {identity: existing}}
+        client._retain_local_crate_readbacks(observed)
+        self.assertEqual(client.last_game[native_world_loot.KEY][identity], existing)
+        for refused_status in ({**raw_status, "save_scope": "b" * 32},
+                               {**raw_status, "pawns": {"local": {"name": pawn.replace("_1", "_2")}}}):
+            client.last_game = refused_status
+            client._retain_local_crate_readbacks(observed)
+            self.assertIs(client.last_game, refused_status)
+        client.world_loot.retired.add(identity)
+        client.last_game = raw_status
+        client._retain_local_crate_readbacks(observed)
+        self.assertIs(client.last_game, raw_status)
+        client.world_loot.retired.clear()
+        settling.set_result(roll)
+        client._retain_local_crate_readbacks(observed)
+        self.assertIs(client.last_game, raw_status)
+
     async def test_resident_projected_pickup_reuses_exact_typed_claim_after_link_timeout(self):
         session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"

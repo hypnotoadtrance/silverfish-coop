@@ -9161,6 +9161,37 @@ class Client:
         while not self.stopping:
             await self.dispatch_stock_interaction(*(await queue.get()))
 
+    def _retain_local_crate_readbacks(self, observed):
+        current = self.last_game
+        rows = observed.get(native_world_loot.KEY)
+        if (not rows or current.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
+                or observed.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
+                or observed.get("save_scope") != current.get("save_scope")):
+            return
+        visit = self.stock_interaction_scope()
+        if (visit is None or self.world_loot.seat != ("connected", *visit[2:])
+                or (observed.get("state"), observed.get("map"), observed.get("pawns", {}).get("local", {}).get("name"))
+                != ("connected", *visit[2:])):
+            return
+        visible = current.get(native_world_loot.KEY, {})
+        missing = {}
+        for scope, roll, settlement in self.provisional_crate_rolls.values():
+            if scope != visit or settlement.done():
+                continue
+            for item in roll["items"]:
+                identity = native_world_loot.crate_identity(roll["id"], item["guid"])
+                if identity in visible or identity in self.world_loot.retired or identity not in self.world_loot.items:
+                    continue
+                receipt = rows.get(identity)
+                if receipt and (receipt["id"], receipt["epoch"], receipt["map"], receipt["pawn"],
+                                receipt["class_path"]) == (identity, self.world_loot.epoch, *visit[2:],
+                                                           item["class_path"]):
+                    missing[identity] = receipt
+        if missing:
+            # The scoped native frame applies these actors without returning a full game status.
+            # Keep only the still-pending local roll's readbacks as ordinary status advances.
+            self.last_game = {**current, native_world_loot.KEY: {**visible, **missing}}
+
     async def project_world_loot(self) -> None:
         timing = {"worker_frame_start_us": time.monotonic_ns() // 1000} if self.trace_crate_timing else None
         game = self.last_game
@@ -9234,9 +9265,11 @@ class Client:
                          and self.resident_world_loot_metadata(scope) == metadata)
                     and (current.get("map"), current.get("state")) == (area, game.get("state"))
                     and current.get("pawns", {}).get("local", {}).get("name")
-                    == game.get("pawns", {}).get("local", {}).get("name")
-                    and snapshot.get("sequence", 0) >= current.get("sequence", 0)):
-                self.last_game = snapshot
+                    == game.get("pawns", {}).get("local", {}).get("name")):
+                if snapshot.get("sequence", 0) >= current.get("sequence", 0):
+                    self.last_game = snapshot
+                elif resident and self.provisional_crate_rolls:
+                    self._retain_local_crate_readbacks(snapshot)
         finally:
             if timing is not None and "bridge_ticket" in timing:
                 self.control.event("native_crate_projection_timing", map=area, **timing)
@@ -9770,7 +9803,9 @@ class Client:
                 raise RuntimeError(f"Client game exited with code {self.bridge.process.returncode}")
             state = self.bridge.snapshot()
             if state is not None:
-                self.last_game = state
+                observed, self.last_game = self.last_game, state
+                if self.provisional_crate_rolls:
+                    self._retain_local_crate_readbacks(observed)
             await self.service_requests()
             if self.stopping or self.check_host_end():
                 break
