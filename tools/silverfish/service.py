@@ -1175,8 +1175,10 @@ class Host:
                 and native_authored_pickup._displayed(self.last_game, native_authored_pickup.GOLD_BAG).get("state") == "available")
         if self.last_game.get(native_loose_pickup.CAPABILITY) == 1:
             hidden = view[native_loose_pickup.STATE] = self.loose_pickups.hidden(self)
-            if (placements := native_loose_pickup.quest_frame(self, hidden)) is not None:
+            if not self.resident_native_host and (placements := native_loose_pickup.quest_frame(self, hidden)) is not None:
                 view[native_loose_pickup.QUEST_FRAME] = placements
+        if self.resident_native_host and (placements := self.resident_placed_pickups.quest_frame(self)) is not None:
+            view[native_loose_pickup.QUEST_FRAME] = placements
         if mushrooms := native_mushrooms.frame(self.last_game, self.zone_epoch):
             view[native_mushrooms.KEY] = mushrooms
         if package := native_host_dig_live.package_frame(self):
@@ -8284,6 +8286,8 @@ class Client:
                 await self.resident_placed_pickup_view.project(self, placed)
             if placement := self.gameplay.get(native_dead_drop.FRAME):
                 await self.resident_placed_pickup_view.project_quest(self, placement, visit)
+            if (placements := self.gameplay.get(native_loose_pickup.QUEST_FRAME)) is not None:
+                await self.resident_placed_pickup_view.project_authored_quests(self, placements, visit)
             if acid := self.gameplay.get(native_anomaly_effects.ACID_POOLS):
                 await self.acid_pool_playback.project_resident(self, acid, visit)
             if fixed := self.gameplay.get(native_anomaly_effects.FIXED_EXPLOSIVES):

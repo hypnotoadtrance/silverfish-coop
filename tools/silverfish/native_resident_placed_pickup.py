@@ -26,8 +26,10 @@ PENDING = "native_placed_pickup_reply_pending"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
 _VIEW_RESULTS = {"apply": {"added", "present", "merged"}, "retire": {"retired"}, "restore": {"restored"},
-                 "place": {"placed"}, "retire-streamed-host": {"retired"}}
-_VIEW_LENGTHS = {"apply": 13, "retire": 10, "restore": 10, "place": 11, "retire-streamed-host": 10}
+                 "place": {"placed"}, "retire-streamed-host": {"retired"}, "place-quest": {"placed"},
+                 "retire-quest-host": {"retired"}, "clear-quest": {"cleared"}}
+_VIEW_LENGTHS = {"apply": 13, "retire": 10, "restore": 10, "place": 11, "retire-streamed-host": 10,
+                 "place-quest": 12, "retire-quest-host": 11, "clear-quest": 11}
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
 _QUANTITY = re.compile(r"[1-9][0-9]{0,9}")
 _COUNTER = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -37,6 +39,12 @@ _CRITTER_ITEMS = frozenset(f"/Game/Classes/Items/Item_{item}.Item_{item}_C"
 _MAX_REPLAYS = 4 * party.RECENT_ACTIONS
 _VIEW_BATCH = 8
 _VIEW_RETRY_SECONDS = .5
+_QUEST_LIMIT = 32
+_QUEST_BATCH = 4
+_QUEST_RENEWAL = .8
+_QUEST_RETRY_SECONDS = .4
+_QUEST_MAX_AGE = 1.5
+_QUEST_COMMAND_TIMEOUT = .2
 _MAX_RESPAWNS = 2048
 _EMPTY_LEDGER = {}
 
@@ -69,6 +77,12 @@ def source_map(source, class_path):
     if "|" in source and class_path in native_loot.CASH_RANGES:
         return None
     return actor_source_map(source)
+
+
+def _quest_source(area, source, class_path, quest):
+    return (native_loose_pickup._quest_source(area, source, class_path, quest)
+            and "|" not in source and source not in native_dead_drop.BY_OCCURRENCE
+            and class_path not in native_dead_drop.ITEM_CLASSES)
 
 
 def parse_target(value):
@@ -143,7 +157,9 @@ def parse_reply(raw, request):
         raise PickupReplyError("Invalid native placed pickup outcome")
     if action == VIEW and len(rows) == 1:
         return {"status": status}
-    if action != ACTION or len(rows) != (3 if status == "merged" else 2):
+    if action != ACTION or len(rows) < 2 or len(rows) > 3:
+        raise PickupReplyError("Incomplete native placed pickup outcome")
+    if (status == "merged" and len(rows) != 3) or (status == "cash_credited" and len(rows) != 2):
         raise PickupReplyError("Incomplete native placed pickup outcome")
     item = rows[1]
     if status == "cash_credited":
@@ -160,6 +176,12 @@ def parse_reply(raw, request):
     result = {"status": status, "guid": item[1], "mode": int(item[2]), "text": item[3]}
     if status == "merged":
         result["merge"] = _merge(rows[2])
+    elif len(rows) == 3:
+        metadata = rows[2]
+        if (result["mode"] != 2 or len(metadata) != 2 or metadata[0] != "quest"
+                or not _quest_source(request[3], request[7], request[8], metadata[1])):
+            raise PickupReplyError("Invalid native quest pickup metadata")
+        result["quest"] = metadata[1]
     return result
 
 
@@ -240,8 +262,8 @@ class HostClaims:
         self._stock_visit = None
         self._stock_revision = 0
         self._stock_respawns = {}
-        self._streamed_scope = None
-        self._streamed_claims = OrderedDict()
+        self._retirement_scope = None
+        self._retirements = OrderedDict()
         self._next_stock_probe = 0.0
 
     def _stock_available(self, visit, source, class_path):
@@ -262,29 +284,31 @@ class HostClaims:
         pawn = native_loot._scope(host, "host")
         if not named_actor(area, pawn, "Player_FP_C"):
             return
-        if self._streamed_scope != (visit, pawn):
-            self._streamed_scope = visit, pawn
-            self._streamed_claims = OrderedDict(
-                (source, row["class_path"])
-                for source, row in host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER).items()
-                if "|" in source and row.get("resident") and row["mode"] == 2 and row["map"] == area
-                and source_map(source, row["class_path"]) == area
-            )
+        if self._retirement_scope != (visit, pawn):
+            self._retirement_scope = visit, pawn
+            self._retirements.clear()
+            for source, row in host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER).items():
+                if not row.get("resident") or row["mode"] != 2 or row["map"] != area:
+                    continue
+                class_path = row["class_path"]
+                if "|" in source and source_map(source, class_path) == area:
+                    self._retirements[source] = class_path, "retire-streamed-host"
+                elif _quest_source(area, source, class_path, row.get("quest")):
+                    self._retirements[source] = class_path, "retire-quest-host", row["quest"]
         self._next_stock_probe = now + 1
-        if self._streamed_claims:
-            source, class_path = next(iter(self._streamed_claims.items()))
+        if self._retirements:
+            source, (class_path, *arguments) = next(iter(self._retirements.items()))
             try:
                 retired = await bridge.command(VIEW, session, epoch, scope, area, pawn, source, class_path,
-                                               "retire-streamed-host", timeout=.25, update_status=False,
-                                               skip_if_busy=True)
+                                               *arguments, timeout=.25, update_status=False, skip_if_busy=True)
             except (OSError, RuntimeError, ValueError):
                 retired = {}
             if _host_visit(host) != visit or host.transitioning or native_loot._scope(host, "host") != pawn:
                 return
             if retired.get("status") == "retired":
-                self._streamed_claims.pop(source, None)
+                self._retirements.pop(source, None)
             else:
-                self._streamed_claims.move_to_end(source)
+                self._retirements.move_to_end(source)
         try:
             observed = await bridge.command(RESPAWNS, scope, area, pawn, str(self._stock_revision),
                                             timeout=1, update_status=False, skip_if_busy=True)
@@ -315,6 +339,21 @@ class HostClaims:
         frame = {"session": session, "epoch": epoch, "map": area, "items": items}
         self._publication = visit, ledger, frame
         return frame
+
+    def quest_frame(self, host):
+        visit = _host_visit(host)
+        if not visit or host.transitioning or host.native_checkpoint_unsafe:
+            return None
+        _, epoch, area, _ = visit
+        sources = host.last_game.get(native_loose_pickup.QUEST_SOURCES)
+        if (not isinstance(sources, dict) or len(sources) > _QUEST_LIMIT
+                or time.monotonic() - host.last_seen >= _QUEST_MAX_AGE):
+            return None
+        ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
+        return {"map": area, "epoch": epoch, "items": {
+            source: row for source, row in sources.items()
+            if ledger.get(source, {}).get("mode") != 2
+        }}
 
     async def claim(self, host, bridge, owner, value, operation):
         async with self._lock:
@@ -386,8 +425,15 @@ class HostClaims:
                 raise PickupReplyError("Invalid native runtime pickup persistence mode")
             if "|" in claim.source and row["mode"] != 2:
                 raise PickupReplyError("Invalid native streamed pickup persistence mode")
+            quest = row.get("quest")
             if claim.source in native_dead_drop.BY_OCCURRENCE and (row["mode"], row["status"]) != (2, "claimed"):
                 raise PickupReplyError("Invalid native single-claim quest placement receipt")
+            if "quest" in row and ((row["mode"], row["status"]) != (2, "claimed")
+                                   or not _quest_source(area, claim.source, claim.class_path, quest)):
+                raise PickupReplyError("Invalid native authored quest placement receipt")
+            observed = claim.game.get(native_loose_pickup.QUEST_SOURCES, {}).get(claim.source)
+            if observed and (quest, claim.class_path) != (observed["quest"], observed["class_path"]):
+                raise PickupReplyError("Native authored quest placement changed identity")
         except PickupRefused as error:
             if not str(error).startswith("mutation_unverified_"):
                 self.pending = None
@@ -409,6 +455,8 @@ class HostClaims:
         owner = claim.owner
         record = {"actor": claim.source, "class_path": claim.class_path, "map": area, "epoch": epoch,
                   "owner": owner, "mode": row["mode"], "resident": True}
+        if quest is not None:
+            record["quest"] = quest
         credit = row.get("cash")
         if credit is None:
             record["guid"] = row["guid"]
@@ -500,6 +548,9 @@ class GuestView:
         self.retry_at = {}
         self._frame = None
         self._quest_view = None
+        self._quest_placements = {}
+        self._quest_attempts = {}
+        self._quest_projecting = False
 
     def _observe(self, client, scope):
         if not scope or client.stock_interaction_scope() != scope:
@@ -516,6 +567,8 @@ class GuestView:
             self.retry_at.clear()
             self._frame = None
             self._quest_view = None
+            self._quest_placements.clear()
+            self._quest_attempts.clear()
         return True
 
     @staticmethod
@@ -525,12 +578,13 @@ class GuestView:
             return {}
         return {source: item for source, item in rows.items() if source_map(source, item) == scope[2]}
 
-    async def _command(self, client, scope, source, class_path, verb, *args):
+    async def _command(self, client, scope, source, class_path, verb, *args, **bridge_options):
         if source_map(source, class_path) != scope[2] or not self._observe(client, scope):
             raise party.RuleError("native_placed_pickup_guest_scope_unavailable")
         session, epoch, area, pawn, save = self.scope
+        options = {"timeout": 1.5, "update_status": False, **bridge_options}
         reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, source, class_path, verb,
-                                            *args, timeout=1.5, update_status=False)
+                                            *args, **options)
         status = reply.get("status") if isinstance(reply, dict) else None
         if status not in _VIEW_RESULTS[verb]:
             raise PickupReplyError("Invalid native placed pickup guest outcome")
@@ -581,6 +635,63 @@ class GuestView:
         except (OSError, RuntimeError, ValueError):
             # A missing stock copy can still initialize while the visit is loading.
             return
+
+    async def project_authored_quests(self, client, frame, scope):
+        if (self._quest_projecting or not self._observe(client, scope) or not isinstance(frame, dict)
+                or (frame.get("epoch"), frame.get("map")) != scope[1:3]
+                or not isinstance(items := frame.get("items"), dict) or len(items) > _QUEST_LIMIT
+                or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE):
+            return
+        for source, row in items.items():
+            if (not isinstance(row, dict) or not _quest_source(scope[2], source, row.get("class_path"), row.get("quest"))
+                    or not valid_item_transform(row.get("transform"))):
+                return
+        self._quest_projecting = True
+        try:
+            await self._project_authored_quests(client, scope, items)
+        finally:
+            self._quest_projecting = False
+
+    async def _project_authored_quests(self, client, scope, items):
+        now = time.monotonic()
+        current = items.keys() - self.confirmed.keys()
+        tracked = current | self._quest_placements.keys()
+        for source in self._quest_attempts.keys() - tracked:
+            del self._quest_attempts[source]
+        due = []
+        for source in tracked:
+            attempt = self._quest_attempts.get(source, -float("inf"))
+            if now - attempt < _QUEST_RETRY_SECONDS:
+                continue
+            previous, refreshed = self._quest_placements.get(source, (None, -float("inf")))
+            row = items[source] if source in current else None
+            same = (row is not None and previous is not None and row["class_path"] == previous["class_path"]
+                    and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"]))
+            if not same or now - refreshed >= _QUEST_RENEWAL:
+                due.append((attempt, source, row, previous))
+
+        for _, source, row, previous in sorted(due)[:_QUEST_BATCH]:
+            if not self._observe(client, scope) or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE:
+                break
+            if row is not None and source in self.confirmed:
+                continue
+            self._quest_attempts[source] = time.monotonic()
+            selected = row if row is not None else previous
+            arguments = [selected["quest"]]
+            if row is not None:
+                pose = row["transform"]
+                arguments.append(",".join(f"{axis:.6f}" for axis in (*pose["position"], *pose["rotation"], *pose["scale"])))
+            try:
+                await self._command(client, scope, source, selected["class_path"],
+                                    "place-quest" if row is not None else "clear-quest", *arguments,
+                                    timeout=_QUEST_COMMAND_TIMEOUT, skip_if_busy=True)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if row is None:
+                self._quest_placements.pop(source, None)
+                self._quest_attempts.pop(source, None)
+            elif source not in self.confirmed:
+                self._quest_placements[source] = row, time.monotonic()
 
     async def retire(self, client, scope, source, class_path):
         if not self._observe(client, scope) or source_map(source, class_path) != scope[2]:

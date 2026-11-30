@@ -2,7 +2,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_inventory_grant, native_loose_pickup, native_mushrooms, native_pickup_audio, native_world_loot, party
 from tools.silverfish import native_resident_placed_pickup as pickup
@@ -23,9 +23,16 @@ STREAM_OTHER = STREAM_SOURCE.replace("_C_2", "_C_9")
 CLASS = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
 CRITTER = f"critter:{OBSERVATORY}#41"
 FROG = "/Game/Classes/Items/Item_LiveFrog.Item_LiveFrog_C"
+SMUGGLER = "/Game/Classes/Maps/Maps_SafeZones/Shop_Smuggler_P"
+HANDOFF_CLASS = "/Game/Classes/Items/Key_Items/Case_HandOff_01.Case_HandOff_01_C"
+HANDOFF_SOURCE = f"{SMUGGLER}.Shop_Smuggler_P:PersistentLevel.Case_HandOff_01_C_1"
+HANDOFF_QUEST = "Clct_HandOff_01"
+HANDOFF_LEVEL = f"{SMUGGLER}.Shop_Smuggler_P:PersistentLevel"
+HANDOFF_PAWN = f"Player_FP_C {HANDOFF_LEVEL}.Player_FP_C_0"
 GUID, TEXT = "A" * 32, "(Ammo=7)"
 DROP_POSE = {"position": [17391, -16852, 474], "rotation": [3, 91, -1], "scale": [1, 1, 1]}
 ITEM = {"status": "claimed", "guid": GUID, "mode": 0, "text": TEXT}
+HANDOFF = {"class_path": HANDOFF_CLASS, "quest": HANDOFF_QUEST, "transform": DROP_POSE}
 CASH_SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{SMALL_STACK.class_name}_1"
 CASH = {"status": "cash_credited", "mode": 2, "sequence": 20,
         "cash": {"amount": 42, "before": 10, "after": 52}}
@@ -101,6 +108,19 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(pickup.parse_reply(acknowledgment, view), {"status": "retired"})
         with self.assertRaises(pickup.PickupReplyError):
             pickup.parse_reply(acknowledgment, (*view[:-1], "restore"))
+
+    def test_authored_quest_metadata_requires_a_sealed_persistent_claim(self):
+        request = ("1", pickup.ACTION, SAVE, SMUGGLER, OWNER, HANDOFF_PAWN, OPERATION, HANDOFF_SOURCE, HANDOFF_CLASS)
+        header = f"{pickup.REPLY}\t1\t1\t{pickup.ACTION}\tclaimed\t-\n"
+        item = f"item\t{GUID}\t2\t{TEXT}\n"
+        quest = f"quest\t{HANDOFF_QUEST}\n"
+        self.assertEqual(pickup.parse_reply(header + item + quest, request),
+                         {**ITEM, "mode": 2, "quest": HANDOFF_QUEST})
+        for body in (item.replace("\t2\t", "\t0\t") + quest, item + "quest\tUnexpected Id\n", item + quest + quest):
+            with self.subTest(body=body), self.assertRaises(pickup.PickupReplyError):
+                pickup.parse_reply(header + body, request)
+        with self.assertRaises(pickup.PickupReplyError):
+            pickup.parse_reply(header + item + quest, (*request[:3], OBSERVATORY, *request[4:]))
 
     def test_stock_respawn_census_checks_exact_occurrences_scope_and_revision(self):
         request = ("1", pickup.RESPAWNS, SAVE, OBSERVATORY, pawn(0), "0")
@@ -317,7 +337,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.bridge.command.assert_any_await(*visit_args, timeout=.25, update_status=False, skip_if_busy=True)
             self.assertEqual(self.bridge.command.await_args_list[-2].args, visit_args)
             self.assertEqual(self.bridge.command.await_args_list[-1].args[0], pickup.RESPAWNS)
-        self.assertFalse(self.worker._streamed_claims)
+        self.assertFalse(self.worker._retirements)
 
         self.host.last_game["pawns"]["local"]["name"] = pawn(3)
         self.bridge.command.reset_mock()
@@ -371,6 +391,38 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(bridge=self.bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
         await view.project(client, frame)
         self.assertEqual(view.hidden, {SOURCE: CLASS})
+
+    async def test_authored_quest_claim_survives_a_revisit_and_suppresses_stale_placement_rows(self):
+        self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN}})
+        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {HANDOFF_SOURCE: HANDOFF}
+        self.host.last_seen = time.monotonic()
+        frame = self.worker.quest_frame(self.host)
+        self.assertEqual(frame, {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}})
+        self.bridge.command.return_value = {**ITEM, "mode": 2, "quest": HANDOFF_QUEST}
+        request = pickup.target(EPOCH, HANDOFF_SOURCE, HANDOFF_CLASS)
+        claimed = await self.worker.claim(self.host, self.bridge, "host", request, OPERATION)
+        self.assertEqual(claimed[native_loose_pickup.PROOF]["quest"], HANDOFF_QUEST)
+        self.assertEqual(await self.worker.claim(self.host, self.bridge, "host", request, OPERATION), claimed)
+        self.bridge.command.assert_awaited_once()
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {})
+        self.host.zone_epoch = NEXT_EPOCH
+        self.bridge.command.side_effect = [{"status": "retired"}, {"revision": 1, "rows": {}}]
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        self.bridge.command.assert_any_await(
+            pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, HANDOFF_SOURCE, HANDOFF_CLASS,
+            "retire-quest-host", HANDOFF_QUEST, timeout=.25, update_status=False, skip_if_busy=True)
+        with self.assertRaisesRegex(party.RuleError, "already_claimed"):
+            await self.worker.claim(self.host, self.bridge, "host", pickup.target(NEXT_EPOCH, HANDOFF_SOURCE, HANDOFF_CLASS), OTHER_OP)
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {})
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_unavailable_quest_census_is_distinct_from_a_complete_empty_visit(self):
+        self.host.last_seen = time.monotonic()
+        self.assertIsNone(self.worker.quest_frame(self.host))
+        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {}
+        self.assertEqual(self.worker.quest_frame(self.host), {"map": OBSERVATORY, "epoch": EPOCH, "items": {}})
+        self.host.last_seen -= 2
+        self.assertIsNone(self.worker.quest_frame(self.host))
 
     async def test_lost_native_reply_reconciles_exact_operation_before_unblocking_competing_claim(self):
         async def dispatch(*_args, **_kwargs):
@@ -491,6 +543,37 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
         await view.project_quest(client, drop.frame(NEXT_EPOCH, DROP_POSE), scope)
         self.assertEqual(bridge.command.await_count, 2)
         self.assertEqual(view.hidden, {drop.occurrence: drop.class_path})
+
+    async def test_generic_quest_view_retries_transient_then_clears_once_after_confirmed_claim(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            LocalCommandNotSubmitted(), {"status": "placed"}, {"status": "cleared"},
+        ]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 gameplay_seen=100.)
+        view = pickup.GuestView()
+        with patch.object(pickup.time, "monotonic", return_value=100.):
+            await view.project_authored_quests(client, {**frame, "epoch": NEXT_EPOCH}, scope)
+            bridge.command.assert_not_awaited()
+            await view.project_authored_quests(client, frame, scope)
+            await view.project_authored_quests(client, frame, scope)
+            self.assertNotIn(HANDOFF_SOURCE, view._quest_placements)
+            bridge.command.assert_awaited_once()
+        with patch.object(pickup.time, "monotonic", return_value=100.5):
+            await view.project_authored_quests(client, frame, scope)
+            await view.project_authored_quests(client, None, scope)
+            self.assertEqual(view._quest_placements[HANDOFF_SOURCE][0], HANDOFF)
+            self.assertEqual(bridge.command.await_count, 2)
+        with patch.object(pickup.time, "monotonic", return_value=101.):
+            view.confirmed[HANDOFF_SOURCE] = HANDOFF_CLASS
+            await view.project_authored_quests(client, frame, scope)
+            await view.project_authored_quests(client, frame, scope)
+            bridge.command.assert_awaited_with(
+                pickup.VIEW, SESSION, EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, HANDOFF_SOURCE, HANDOFF_CLASS,
+                "clear-quest", HANDOFF_QUEST, timeout=.2, update_status=False, skip_if_busy=True)
+            self.assertEqual(bridge.command.await_count, 3)
+            self.assertFalse(view._quest_placements)
 
     async def test_stale_publication_cannot_restore_confirmed_sources(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
