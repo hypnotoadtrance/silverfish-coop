@@ -140,7 +140,7 @@ Check guest status from another terminal. A ready gameplay session reports `stat
 
 ## Rejoin and resume
 
-If a guest unexpectedly reaches the title while the host keeps playing, the mod tries to reconnect that guest to the same character. If the host reaches the title and cleanup succeeds, the co-op menu offers **Host Game** again. Choose **Load Game** to reopen the last saved campaign, then have guests rejoin with the same characters. If the host game fully closes, relaunch it first. Changes after the last save may be lost.
+If a guest unexpectedly reaches the title while the host keeps playing, the mod tries to reconnect that guest to the same character. If the host reaches the title unexpectedly and the co-op menu offers **Resume Last Save**, select it to reopen that campaign with the previous host settings. Direct IP guests can use the same address and port. Steam opens a new lobby with the previous access settings, so send a fresh invite or have guests join the new lobby. If the game closes or the shortcut is unavailable, relaunch if needed, then choose **Host Game** and **Load Game**. Changes after the last save may be lost.
 
 Leave both games running during a brief network interruption. The guest can retry automatically. The host reserves the character for 90 seconds. The reserved pawn still counts for party travel and other active-player checks. Reconnecting within that window restores control of the same pawn if Unreal still has the connection.
 
