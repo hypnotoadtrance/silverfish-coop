@@ -31,6 +31,8 @@ BREAKDOWN_PHASES = (
 )
 DISPATCH_INTERVALS = ("observed_pre_callbacks_us", "observed_original_us", "observed_post_callbacks_us")
 DISPATCH_GRAPH_INTERVALS = ("original_before_graph_us", "observed_graph_us", "original_after_graph_us")
+SCRIPT_PRE_SPANS = ("wrapper_local", "wrapper_internal", "graph_local", "graph_internal")
+UNOBSERVED_SPAN = {"unavailable", "unpaired", "unobserved", "prevented"}
 
 
 async def wait_message(shared, name, identity, *, timeout=12):
@@ -125,20 +127,37 @@ def crate_open_breakdown(raw):
     if len(extra) < 2 or extra[0] != "process-event-v1":
         raise ValueError(f"Invalid stock crate dispatch breakdown: {raw!r}")
     status = extra[1]
-    if status in {"unavailable", "unpaired", "unobserved", "prevented"} and len(extra) == 2:
+    if status in UNOBSERVED_SPAN and len(extra) == 2:
         result["process_event"] = {"status": status}
         return result
     names = DISPATCH_INTERVALS
     if status == "split":
         names += DISPATCH_GRAPH_INTERVALS
-    if status not in {"split", "outer"} or len(extra) != 2 + len(names):
+    dispatch_end = 2 + len(names)
+    if status not in {"split", "outer"} or len(extra) < dispatch_end:
         raise ValueError(f"Invalid stock crate dispatch status: {raw!r}")
-    times = list(map(int, extra[2:]))
+    times = list(map(int, extra[2:dispatch_end]))
     if min(times) < 0 or (status == "split" and (fields[1] != "1" or sum(times[3:]) != times[1])):
         raise ValueError(f"Invalid stock crate dispatch intervals: {raw!r}")
     result["process_event"] = {"status": status, **{
         name: round(elapsed_ns / 1000, 2) for name, elapsed_ns in zip(names, times, strict=True)
     }}
+    vm = extra[dispatch_end:]
+    if vm:
+        if len(vm) != 1 + 3 * len(SCRIPT_PRE_SPANS) or vm[0] != "vm-pre-v1":
+            raise ValueError(f"Invalid stock crate VM timing: {raw!r}")
+        sections = {}
+        for offset, section in enumerate(SCRIPT_PRE_SPANS):
+            state, first, last = vm[1 + offset * 3:4 + offset * 3]
+            start, stop = int(first), int(last)
+            sections[section] = {"status": state}
+            if state == "observed" and 0 <= start <= stop <= times[1]:
+                sections[section].update(start_from_pre_tail_us=round(start / 1000, 2),
+                                         end_from_pre_tail_us=round(stop / 1000, 2),
+                                         pre_callbacks_us=round((stop - start) / 1000, 2))
+            elif state not in UNOBSERVED_SPAN or start or stop:
+                raise ValueError(f"Invalid stock crate VM timing span {section}: {raw!r}")
+        result["process_event"]["vm_pre"] = sections
     return result
 
 

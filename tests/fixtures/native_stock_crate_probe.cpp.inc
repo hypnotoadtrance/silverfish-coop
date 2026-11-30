@@ -109,6 +109,7 @@ namespace
     void crate_script_phase(Iteration& call, U::UObject* owner, U::FFrame& frame, bool ending, unsigned source)
     {
         if (!U::IsInGameThreadRaw() || crate_breakdown.finished) return;
+        if (!ending) crate_dispatch::observe_script_tail(source, call, owner, frame);
         auto* crate = crate_breakdown.crate.Get();
         auto* function = frame.Node();
         auto& graph = crate_breakdown.phases.front();
@@ -214,7 +215,8 @@ namespace
         }
         auto* open = find<U::UFunction>(
             STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C:SendInteractionToActor"));
-        crate_dispatch::arm(crate, seat.pawn.Get(), box, open);
+        crate_dispatch::arm(crate, seat.pawn.Get(), box, open,
+                            U::Cast<U::UFunction>(crate_breakdown.phases.front().function.Get()));
     }
 
     std::string take_crate_breakdown(const Seat& seat, U::UObject* crate)
