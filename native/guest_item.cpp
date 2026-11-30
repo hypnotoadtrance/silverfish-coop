@@ -1875,16 +1875,16 @@ namespace
     {
         if (!live(pawn) || !authority(target) || !boolean(target, STR("Alive"), true) ||
             object(target, STR("LastDamagedMe")) != pawn) return;
-        auto* resolve = find<Unreal::UFunction>(
-            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:ResolveDeath"));
-        if (!resolve || target->GetFunctionByNameInChain(resolve->GetFName()) != resolve ||
-            resolve->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || resolve->GetNumParms() != 0 ||
-            resolve->GetParmsSize() != 0 || resolve->GetReturnProperty()) return;
+        auto* die = find<Unreal::UFunction>(
+            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:Die"));
+        if (!die || target->GetFunctionByNameInChain(die->GetFName()) != die ||
+            die->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || die->GetNumParms() != 0 ||
+            die->GetParmsSize() != 0 || die->GetReturnProperty()) return;
 
-        // Preserve the credited stock hit and let the normal terminal path handle loot and quest effects.
+        // Die resolves the credited kill and schedules the stock loot and witness effects.
         const Unreal::FWeakObjectPtr lifetime{target};
         health->SetPropertyValueInContainer(target, 0.0);
-        target->ProcessEvent(resolve, nullptr);
+        target->ProcessEvent(die, nullptr);
         if (auto* remaining = lifetime.Get(); live(remaining) && boolean(remaining, STR("Alive"), true) &&
             health->GetPropertyValueInContainer(remaining) == 0.0)
             health->SetPropertyValueInContainer(remaining, surviving_health);
