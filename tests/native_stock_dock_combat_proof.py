@@ -52,14 +52,17 @@ async def fixture_reply(fixture, action, argument, *, retry=(), timeout=8):
 async def read_worker(fixture):
     raw = await fixture_reply(fixture, 194, "sample", retry=(b"dock_fixture_waiting_",))
     row = raw.decode("utf-8").split("\t")
-    assert len(row) >= 16 and row[:2] == ["stock-dock-sample", WORKER] and row[2] in {"0", "1"}, row
+    assert len(row) >= 18 and row[:2] == ["stock-dock-sample", WORKER] and row[2] in {"0", "1"}, row
     numbers = tuple(float(value) for value in (row[4], *row[7:9], *row[11:16]))
     assert all(map(math.isfinite, numbers)) and all(value in ("-", "guest", "host", "other") for value in row[5:7])
+    simulating, collision = map(int, row[16:18])
+    assert simulating in (-1, 0, 1) and -1 <= collision <= 255, row
     health, guest, host, before, after, *position = numbers
     return {"actor": row[1], "alive": row[2] == "1", "corpse": int(row[3]), "health": health,
             "target": row[5], "credit": row[6], "guest_health": guest, "host_health": host,
             "guest_hits": int(row[9]), "host_hits": int(row[10]), "hit_before": before, "hit_after": after,
-            "position": position, "drops": row[16:]}
+            "position": position, "mesh_simulating": None if simulating < 0 else bool(simulating),
+            "mesh_collision": None if collision < 0 else collision, "drops": row[18:]}
 
 
 def loadout_sample(raw):
@@ -83,6 +86,20 @@ async def wait_worker(fixture, check, description, *, timeout=8):
                 await asyncio.sleep(.10)
     except TimeoutError as error:
         raise AssertionError(f"No {description}. Last Dock worker readback was {last!r}") from error
+
+
+async def record_stock_ragdoll(shared, side, identity, fixture):
+    def ragdolled(row):
+        # PhysicsOnly and QueryAndPhysics both permit the stock body to simulate.
+        return not row["alive"] and row["mesh_simulating"] is True and row["mesh_collision"] in (2, 3)
+
+    try:
+        worker = await wait_worker(fixture, ragdolled, f"the {side} seat's exact stock worker ragdoll")
+        result = {"verified": True, "worker": worker}
+    except AssertionError as error:
+        result = {"verified": False, "error": str(error)}
+    record(shared, f"{side}-stock-dock-ragdoll", identity, **result)
+    return result
 
 
 async def approach(fixture, verb, pawn):
@@ -145,7 +162,7 @@ def record_hurt(shared, side, identity, result):
     record(shared, f"{side}-stock-dock-hurt-outcome", identity, **result)
 
 
-async def guest_hurt_witness(fixture, client, identity, first, corpse, retaliation, previous_hurt):
+async def guest_hurt_witness(fixture, client, identity, first, latest, retaliation, previous_hurt):
     scope = (identity["session"], identity["visit"], DOCK, identity["pawn"])
     result = {"verified": False, "retaliation": retaliation, "local_pawn": identity["pawn"]}
     cues = {cue["serial"]: cue for cue in retaliation["cues"]}
@@ -173,7 +190,7 @@ async def guest_hurt_witness(fixture, client, identity, first, corpse, retaliati
     else:
         result["error"] = retaliation["error"]
 
-    result["player_health"] = corpse["guest_health"]
+    result["player_health"] = latest["guest_health"]
     if client.stock_interaction_scope() == scope and result["player_health"] >= first["guest_health"]:
         try:
             observed = await wait_worker(fixture, lambda row: row["guest_health"] < first["guest_health"],
@@ -219,7 +236,8 @@ async def guest_fight(shared, fixture, client, identity):
     ready = await witness(shared, "b-stock-dock-combat-ready", identity, timeout=19)
     assert ready["guid"] == guid
     position = await guest_position(client, identity, ready["position"])
-    first = await wait_worker(fixture, lambda row: row["alive"] and not row["corpse"], "live worker replica")
+    first = await wait_worker(fixture, lambda row: row["alive"] and row["mesh_simulating"] is False,
+                              "live worker replica with animation-driven mesh")
     previous_hurt = {row["serial"] for row in worker_events(client.control)
                      if row.get("event") == "native_guest_hurt_played"}
     record(shared, "a-stock-dock-combat-loaded", identity, loadout=own, worker=first)
@@ -250,16 +268,16 @@ async def guest_fight(shared, fixture, client, identity):
     else:
         raise AssertionError(f"The pinned stock worker survived the guest's {rounds}-round magazine")
 
-    corpse = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] == sample["corpse"],
-                               "the same stock worker and ragdoll marker on the guest")
+    retaliation = await witness(shared, "b-stock-dock-hurt", identity)
+    latest = await read_worker(fixture)
+    hurt = await guest_hurt_witness(fixture, client, identity, first, latest, retaliation, previous_hurt)
+    record_hurt(shared, "a", identity, hurt)
+
     report = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
     replay = await client.gameplay_action(native_resident_combat.CONTACT, proof["operation_id"], report)
     assert replay[native_resident_combat.ContactInput.result_key] == proof, replay
-    record(shared, "a-stock-dock-kill-replayed", identity, corpse=corpse, receipt=proof)
-
-    retaliation = await witness(shared, "b-stock-dock-hurt", identity)
-    hurt = await guest_hurt_witness(fixture, client, identity, first, corpse, retaliation, previous_hurt)
-    record_hurt(shared, "a", identity, hurt)
+    record(shared, "a-stock-dock-kill-replayed", identity, authoritative_death=sample, receipt=proof)
+    ragdoll = await record_stock_ragdoll(shared, "a", identity, fixture)
 
     announced = await witness(shared, "b-stock-dock-loot", identity, timeout=18)
     drop = announced["drop"]
@@ -286,8 +304,12 @@ async def guest_fight(shared, fixture, client, identity):
     assert row.split(b"\t", 3)[:3] == [b"stock-reload-row", claim["inventory_guid"].encode("ascii"),
                                        drop["class_path"].encode("ascii")], row[:300]
     assert fingerprint(client.bridge.process.profile) == before
-    record(shared, "a-stock-dock-combat-proof", identity, verified=True, corpse=corpse,
+    record(shared, "a-stock-dock-combat-proof", identity, verified=ragdoll["verified"],
+           corpse=ragdoll.get("worker"), ragdoll=ragdoll,
            hurt=hurt, loot={"actor": item["actor"], "claimed": claim}, no_save=True)
+    if not ragdoll["verified"]:
+        await witness(shared, "b-stock-dock-combat-proof", identity)
+        raise AssertionError(ragdoll["error"])
 
 
 async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
@@ -305,7 +327,8 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     assert (guest_loadout["loadout"]["guid"], guest_loadout["loadout"]["rounds"]) == (guid, rounds), guest_loadout
     position = await approach(fixture, "stage", pawn)
     initial = await read_worker(fixture)
-    assert initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest"), initial
+    assert (initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest")
+            and initial["mesh_simulating"] is False), initial
     prior_cues = {cue[0] for cue in host_hurt_cues(host, identity, pawn)}
     cues, history = {}, []
     strike = None
@@ -328,8 +351,8 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
                                             "live retaliation from the exact worker against the detached guest", timeout=13)
                 strike = [current["hit_before"], current["hit_after"]]
             elif defeated:
-                current = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] > 0,
-                                            "the authoritative worker's stock corpse")
+                current = await wait_worker(fixture, lambda row: not row["alive"],
+                                            "the authoritative stock worker death")
             else:
                 current = await read_worker(fixture)
             assert current["host_hits"] == 0 and current["guest_health"] > 0 and current["credit"] == "guest", current
@@ -344,7 +367,6 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
                 break
         else:
             raise AssertionError(f"The pinned stock worker survived the guest's {rounds}-round magazine")
-        repeated = await witness(shared, "a-stock-dock-kill-replayed", identity, timeout=18)
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
@@ -355,10 +377,12 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
                                     if strike else "The exact worker's stock retaliation did not complete")
         record_hurt(shared, "b", identity, retaliation)
     hurt = await witness(shared, "a-stock-dock-hurt", identity)
-    assert repeated["receipt"] == proof and repeated["corpse"]["corpse"] == current["corpse"]
+    repeated = await witness(shared, "a-stock-dock-kill-replayed", identity, timeout=18)
+    assert repeated["receipt"] == proof and repeated["authoritative_death"] == current
     after_replay = await read_worker(fixture)
-    assert (after_replay["health"], after_replay["corpse"], after_replay["alive"]) == (
-        current["health"], current["corpse"], False), (current, after_replay)
+    assert (after_replay["actor"], after_replay["health"], after_replay["alive"]) == (
+        current["actor"], current["health"], False), (current, after_replay)
+    ragdoll = await record_stock_ragdoll(shared, "b", identity, fixture)
 
     def born_here():
         for row in worker_events(host.control):
@@ -385,11 +409,14 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     assert len(grant) == 1 and grant[0][4] == claim["class_path"].encode("ascii"), grant
     record(shared, "b-stock-dock-loot-claimed", identity, claim=claim)
     guest = await witness(shared, "a-stock-dock-combat-proof", identity, timeout=15)
-    assert guest["verified"] and guest["loot"]["claimed"] == claim
+    assert guest["loot"]["claimed"] == claim
     assert_checkpoint_unchanged(engine, checkpoint, revision, before)
-    record(shared, "b-stock-dock-combat-proof", identity, verified=True, worker=WORKER, shots=history,
-           hurt=hurt, corpse=after_replay, replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
+    verified = ragdoll["verified"] and guest["ragdoll"]["verified"]
+    record(shared, "b-stock-dock-combat-proof", identity, verified=verified, worker=WORKER, shots=history,
+           hurt=hurt, corpse=ragdoll.get("worker", after_replay), ragdoll=ragdoll,
+           replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
            host_pid=engine.pid, host_guest_pawn=pawn, loadout=loadout, checkpoint_unchanged=True)
+    assert verified, (ragdoll, guest["ragdoll"])
 
 
 def actor_scope(row, source, route):

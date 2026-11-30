@@ -1,6 +1,6 @@
 // Appended to the isolated stock Pause translation unit when the Dock check is requested.
 #include "campaign_npc.hpp"
-#include "stock_prop_motion.hpp"
+#include "weather_reflection.hpp"
 
 namespace
 {
@@ -48,6 +48,21 @@ namespace
         if (!hp) return {};
         const auto current = hp->GetPropertyValueInContainer(save);
         return std::isfinite(current) && current >= 0. && current <= 10000. ? std::optional{current} : std::nullopt;
+    }
+
+    std::pair<int, int> dock_stock_mesh_state(U::UObject* worker)
+    {
+        namespace reflection = silverfish::weather_reflection;
+        auto* mesh = object_field(worker, STR("Mesh"));
+        auto* skeletal = find<U::UClass>(STR("/Script/Engine.SkeletalMeshComponent"));
+        if (!live(mesh) || !skeletal || !mesh->IsA(skeletal) || mesh->GetOuterPrivate() != worker)
+            return {-1, -1};
+        const auto simulating = reflection::read_bool(mesh, STR("/Script/Engine.SceneComponent:IsAnySimulatingPhysics"));
+        reflection::Call collision{mesh, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        auto* mode = collision.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+        if (!mode) return {simulating ? static_cast<int>(*simulating) : -1, -1};
+        collision.invoke(mesh);
+        return {simulating ? static_cast<int>(*simulating) : -1, mode->GetPropertyValueInContainer(collision.data.data())};
     }
 
     void dock_combat_pre(Iteration& call, U::UObject* context, U::FFrame& frame, void*)
@@ -340,12 +355,14 @@ namespace
             const auto label = [&](auto* actor) {
                 return !actor ? "-" : actor == peer ? "guest" : actor == pawn && host ? "host" : "other";
             };
+            const auto [simulating, collision] = dock_stock_mesh_state(worker);
             auto result = std::format("stock-dock-sample\t{}\t{}\t{}\t{:.6f}\t{}\t{}\t{:.6f}\t{:.6f}\t{}\t{}"
-                "\t{:.6f}\t{:.6f}\t{:.4f}\t{:.4f}\t{:.4f}",
+                "\t{:.6f}\t{:.6f}\t{:.4f}\t{:.4f}\t{:.4f}\t{}\t{}",
                 RC::to_utf8_string(worker->GetPathName()), living ? 1 : 0,
                 silverfish::campaign_npc::resident_corpse_number(world, worker), health, label(target), label(credit),
                 *local_health, *host_health, host ? watch.retaliations : 0, host ? watch.host_hits : 0,
-                host ? watch.hit_before : 0., host ? watch.hit_after : 0., location.X(), location.Y(), location.Z());
+                host ? watch.hit_before : 0., host ? watch.hit_after : 0., location.X(), location.Y(), location.Z(),
+                simulating, collision);
             if (host)
                 for (const auto& drop : watch.drops) result.append("\t").append(drop);
             return result;
