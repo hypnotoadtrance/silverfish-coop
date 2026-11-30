@@ -72,12 +72,15 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         request = layout.parse_input(record(11, delta))
         self.assertEqual(request, layout.LayoutInput(SCOPE, 11, delta))
         self.assertEqual(layout.parse_target(request.target), (SESSION, VISIT, 11, delta))
+        last_slot = delta.replace(f"{SECOND},1,3", f"{SECOND},1,4095")
+        self.assertEqual(layout.parse_input(record(11, last_slot)), layout.LayoutInput(SCOPE, 11, last_slot))
         for invalid in (
             delta.replace(f"{FIRST},1", f"{FIRST},2"),
             delta.replace(SECOND, FIRST),
             delta.replace(scrap, AMMO_CLASS),
             delta + f";{THIRD},1,-1,-,-",
             delta.replace(f"{SECOND},1,3", f"{SECOND},1,-1"),
+            delta.replace(f"{SECOND},1,3", f"{SECOND},1,4096"),
         ):
             self.assertIsNone(layout.parse_input(record(11, invalid)))
         away = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

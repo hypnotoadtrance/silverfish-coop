@@ -1643,6 +1643,9 @@ async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character
             if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]}
     assert kit.encode("ascii") not in rows
     ball_row = rows[ball.encode("ascii")]
+    merged_ball, = (fields for row in report.split("|", 4)[4].split(";")
+                    if (fields := row.split(","))[0] == ball)
+    assert ball_row[5] == bytes.fromhex(merged_ball[4]), "The mirrored 9 mm stack differs from the stock result"
     ap, = [row for row in rows.values() if row[4] == NINE_MM_AP.item_path.encode("ascii")]
     assert ball_row[4] == NINE_MM_BALL.item_path.encode("ascii")
     assert int(re.search(ammo + rb"([0-9]+)", ball_row[5])[1]) == ball_before + 54, ball_row
@@ -1686,9 +1689,11 @@ async def prove_guest_packages(shared, fixture, client, identity):
         seen = {row.get("operation_id") for row in worker_events(client.control)}
         assert await fixture.action(seed_action + 1, guid) == b"stock-package-use\t" + guid.encode("ascii")
         outcome = await wait_for(lambda: next((row for row in worker_events(client.control)
-                                                if row.get("event") == "native_container_item_use_relayed"
+                                                if row.get("event") in ("native_container_item_use_relayed",
+                                                                        "native_container_item_use_rejected")
                                                 and row.get("operation_id") not in seen), None),
                                  "the stock package settlement", timeout=13)
+        assert outcome["event"] == "native_container_item_use_relayed", outcome
         if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
             assert await fixture.action(19) == b"stock_inventory_tab_invoked"
         assert fingerprint(client.bridge.process.profile) == before
@@ -1720,7 +1725,7 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
         _, receipts = host.guest_personal_consumables.completed[character]
         (recorded_operation, report), proof = receipts[sequence]
         assert operation == recorded_operation
-        source, reported_class, _, _ = native_resident_consumable.parse_container(report)
+        source, reported_class, _, merged = native_resident_consumable.parse_container(report)
         assert (source, reported_class) == (guid, item_class)
         payload = await read(*scope)
         rows = {parts[3]: parts for line in payload.splitlines()
@@ -1730,8 +1735,10 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
         if seed_action == 137:
             assert kind == "kit"
             for row in output.split(";"):
-                result_guid, result_class, *_ = row.split(",")
-                assert rows[result_guid.encode("ascii")][4] == result_class.encode("ascii")
+                result_guid, result_class, _, _, typed = row.split(",")
+                retained = rows[result_guid.encode("ascii")]
+                assert retained[4] == result_class.encode("ascii")
+                assert retained[5] == bytes.fromhex(typed), ("Mirrored stock package row differs", result_guid)
         else:
             assert kind == "mail" and output == "-"
         target = f"{identity['session']}@{identity['visit']}@{sequence}@{report}"
@@ -1744,7 +1751,8 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
         changed = sorted(os.path.basename(path) for path in before.keys() | current.keys()
                          if before.get(path) != current.get(path))
         assert not changed, (item_class, "changed save or campaign files", changed)
-        evidence[item_class] = {"debit": guid, "operation_id": operation, "replay_unchanged": True}
+        evidence[item_class] = {"debit": guid, "operation_id": operation, "replay_unchanged": True,
+                                "merged_stacks": len(merged)}
     runtime.write_json(shared / "b-stock-packages-proof.json", {**identity, "verified": True, "packages": evidence})
 
 

@@ -240,9 +240,12 @@
             if (changed.contains(stock.identity(after.GetRawPtr(index)))) after.RemoveValues(index, 1);
         for (const auto& [index, row] : inserts)
         {
-            if (index > after.Num() || after.Num() >= max_inventory) return "native_inventory_layout_pack_order";
-            after.InsertValues(index, 1);
-            stock.type->CopyCompleteValue(after.GetRawPtr(index), row.get());
+            // An exact recipe can settle while an unrelated guest pickup is still in flight.
+            const auto count = after.Num();
+            const auto destination = crafting ? std::min(index, count) : index;
+            if (destination > count || count >= max_inventory) return "native_inventory_layout_pack_order";
+            after.InsertValues(destination, 1);
+            stock.type->CopyCompleteValue(after.GetRawPtr(destination), row.get());
         }
         if (!ownership_current(context) || !stock.backpack->Identical(previous.get(), live_slot))
             return "native_inventory_layout_pack_conflict";

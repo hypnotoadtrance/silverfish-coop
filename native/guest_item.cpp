@@ -7039,7 +7039,8 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
     Unreal::FScriptArrayHelper next_bag(backpack, staged.get());
     next_bag.RemoveValues(source_index, 1);
     auto* value = field<Unreal::FIntProperty>(inventory.type->GetStruct().Get(), value_name);
-    if (!value) return row_error;
+    auto* weight = field<Unreal::FDoubleProperty>(inventory.type->GetStruct().Get(), weight_name);
+    if (!value || !weight) return row_error;
 
     for (const auto& row : report->results)
     {
@@ -7078,7 +7079,22 @@ std::string_view silverfish::native_guest_item::apply_detached_container_use(Unr
             if (never_drop->GetPropertyValueInContainer(previous) ||
                 !silverfish::drop_item_class::stacks(type).value_or(false))
                 return "native_personal_consumable_container_conflict_reward_stack_ineligible";
-            if (!silverfish::loot_escrow::stock_stack_matches(pawn, inventory.type, previous, typed.get(), row.after - *row.before))
+
+            // The imported wire row already round-tripped through this exporter.
+            // Compare the stock calculation at the same precision and retain its
+            // host-owned row, including the original stack's typed metadata.
+            if (!silverfish::loot_escrow::calculate_stock_stack(
+                    pawn, inventory.type, previous, typed.get(), row.after - *row.before))
+                return "native_personal_consumable_container_conflict_reward_stack_calculation";
+            const auto mass = weight->GetPropertyValueInContainer(typed.get());
+            if (inventory.identity(typed.get()) != row.guid || inventory.row_class(typed.get()) != type ||
+                inventory.ammo->GetPropertyValueInContainer(typed.get()) != row.after ||
+                !std::isfinite(mass) || mass < 0 || value->GetPropertyValueInContainer(typed.get()) < 0)
+                return "native_personal_consumable_container_conflict_reward_stack_shape";
+            const auto calculated = inventory_item_text(context, inventory, typed.get());
+            if (calculated.empty())
+                return "native_personal_consumable_container_conflict_reward_stack_export";
+            if (calculated != row.text)
                 return "native_personal_consumable_container_conflict_reward_stack_result";
         }
         const int destination = index < 0 ? next_bag.AddValue() : index - (index > source_index ? 1 : 0);
