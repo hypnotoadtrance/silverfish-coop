@@ -1190,6 +1190,31 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party[native_loot.STATE_KEY], {})
         self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: OTHER_CRATE})
 
+    async def test_guest_projects_placed_crate_without_a_runtime_marker_in_each_visit(self):
+        game = {"map": CROSSROADS, "state": "connected", "pawns": {"local": {"name": PAWN}}}
+        reply = {**game, "native_loot_crates": {
+            OTHER_CRATE: {"map": CROSSROADS, "crate": OTHER_CRATE, "state": "exhausted"},
+        }}
+        rolls = {OTHER_CRATE: self.roll(CROSSROADS, OTHER_CRATE, OPERATION)}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            RuntimeError("native_loot_crate_input_scope_unavailable"), reply, reply,
+        ]))
+        clock = Mock(return_value=100.)
+        projection = native_world_loot.ResidentCrateProjection()
+        with patch.object(native_world_loot, "time", SimpleNamespace(monotonic=clock)):
+            self.assertIs(await projection.sync(bridge, game, rolls, "old visit"), game)
+            clock.return_value = 100.24
+            self.assertIs(await projection.sync(bridge, game, rolls, "old visit"), game)
+            clock.return_value = 100.25
+            self.assertIs(await projection.sync(bridge, game, rolls, "old visit"), reply)
+            self.assertIs(await projection.sync(bridge, game, rolls, "old visit"), game)
+            self.assertIs(await projection.sync(bridge, game, rolls, "new visit"), reply)
+        self.assertEqual(bridge.command.await_args_list, [
+            call("native-resident-crate-project", CROSSROADS, visit, OTHER_CRATE,
+                 timeout=1, update_status=False, skip_if_busy=True)
+            for visit in ("old visit", "old visit", "new visit")
+        ])
+
     def test_snapshot_reads_multiple_exact_crates_with_legacy_field(self):
         unsupported = full_name(CROSSROADS, "LootCrate_Small_BP_C_99999")
         data = [

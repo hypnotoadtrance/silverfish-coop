@@ -226,12 +226,13 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[
             RuntimeError("native_loot_crate_input_scope_unavailable"), projected,
         ]))
-        old, cursor = await native_world_loot.project_resident_crate(bridge, game, rolls, "scope", "")
+        projection = native_world_loot.ResidentCrateProjection()
+        old = await projection.sync(bridge, game, rolls, "scope")
         self.assertIs(old, game)
-        self.assertEqual((cursor, bridge.command.await_count), (stale, 1))
-        snapshot, cursor = await native_world_loot.project_resident_crate(bridge, game, rolls, "scope", cursor)
+        self.assertEqual(bridge.command.await_count, 1)
+        snapshot = await projection.sync(bridge, game, rolls, "scope")
         self.assertIs(snapshot, projected)
-        self.assertEqual((cursor, bridge.command.await_count), (ready, 2))
+        self.assertEqual(bridge.command.await_count, 2)
         self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], [stale, ready])
 
     async def test_resident_projection_exhausts_only_the_matching_persistent_stock_roll(self):
@@ -242,8 +243,8 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         reply = {**game, "native_loot_crates": {recorded: {"state": "exhausted", "map": OBSERVATORY, "crate": recorded}}}
         bridge = SimpleNamespace(command=AsyncMock(return_value=reply))
         rolls = {recorded: {"map": OBSERVATORY, "crate": recorded}}
-        self.assertEqual(await native_world_loot.project_resident_crate(bridge, game, rolls, "scope", ""),
-                         (reply, recorded))
+        projection = native_world_loot.ResidentCrateProjection()
+        self.assertIs(await projection.sync(bridge, game, rolls, "scope"), reply)
         bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
                                                 timeout=1, update_status=False, skip_if_busy=True)
 
@@ -375,8 +376,16 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         bridge = runtime.Bridge(None, None)
         bridge.resident_guest_native_status = True
 
-        async def command(payload, timeout):
+        async def command(payload, timeout, **options):
             nonce, action, *arguments = payload.decode().strip().split("\t")
+            if action == "native-resident-crate-project":
+                self.assertEqual(arguments, [OBSERVATORY, metadata, self.crate])
+                self.assertTrue(options["skip_if_busy"])
+                return (f"schema\t1\nseq\t5\nack\t{nonce}\taccepted\tstock crate projected\n"
+                        f"session\tclient\tconnected\t{OBSERVATORY}\t0\t1\n"
+                        f"pawn\tlocal\t{pawn}\t10\t12\t30\t50\tPC\n"
+                        f"native-save-scope\t{owner.hex}\nnative-resident-guest-status\t1\n"
+                        f"native-loot-crate-state\t{self.crate}\texhausted\t0\t-\t-\n")
             if action == native_world_loot.FRAME:
                 area, projected, scoped, row = arguments
                 self.assertEqual((area, scoped), (OBSERVATORY, metadata))
