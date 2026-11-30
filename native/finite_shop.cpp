@@ -1,5 +1,6 @@
 #include "finite_shop.hpp"
 #include "content_paths.hpp"
+#include "loot_escrow.hpp"
 #include "session_observation.hpp"
 #include "stock_wallet.hpp"
 #include "shop_view.hpp"
@@ -1386,7 +1387,13 @@ namespace
             return days >= 0;
         }
 
-        int add_buyback(const Context& context, const void* item, int index) const
+        struct BuybackChange
+        {
+            int index{-1};
+            bool stacked{};
+        };
+
+        BuybackChange add_buyback(const Context& context, const void* item, int index) const
         {
             alignas(16) std::array<std::byte, 104> params{};
             add_item->InitializeValue_InContainer(params.data());
@@ -1394,9 +1401,10 @@ namespace
             destination->SetPropertyValueInContainer(params.data(), 2);
             preferred->SetPropertyValueInContainer(params.data(), index);
             context.shop->ProcessEvent(add, params.data());
-            const int result = success->GetPropertyValueInContainer(params.data()) &&
-                !stacked->GetPropertyValueInContainer(params.data())
-                ? added_index->GetPropertyValueInContainer(params.data()) : -1;
+            BuybackChange result;
+            if (success->GetPropertyValueInContainer(params.data()))
+                result = {added_index->GetPropertyValueInContainer(params.data()),
+                          stacked->GetPropertyValueInContainer(params.data())};
             add_item->DestroyValue_InContainer(params.data());
             return result;
         }
@@ -1409,6 +1417,45 @@ namespace
             if (!normalized) return false;
             tag->SetPropertyValueInContainer(normalized.get(), tag->GetPropertyValueInContainer(original));
             return layout.ident(original, normalized.get());
+        }
+
+        bool verify_buyback_change(const Context& context, const Layout& layout, const Offer& sold,
+                                   const void* transferred, Unreal::FScriptArrayHelper& before,
+                                   Unreal::FScriptArrayHelper& after, BuybackChange change, int day) const
+        {
+            const int index = change.index;
+            if (index < 0 || index >= after.Num() || after.Num() != before.Num() + (change.stacked ? 0 : 1))
+                return false;
+            const auto* accepted = after.GetRawPtr(index);
+            if (change.stacked)
+            {
+                const auto* previous = before.GetRawPtr(index);
+                Offer original;
+                if (!sold.stackable || !item_offer(layout, previous, original).empty() || !original.stackable ||
+                    original.klass != sold.klass || original.never_drop != sold.never_drop ||
+                    sold.quantity > max_money - original.quantity || sold.value > max_money - original.value ||
+                    !layout.payload->Identical(layout.payload->ContainerPtrToValuePtr<void>(previous),
+                                               layout.payload->ContainerPtrToValuePtr<void>(transferred)))
+                    return false;
+                auto expected = copy(layout.row, previous);
+                if (!expected || !silverfish::loot_escrow::calculate_stock_stack(
+                        context.pawn, layout.row, previous, expected.get(), sold.quantity) ||
+                    layout.ammo->GetPropertyValueInContainer(expected.get()) != original.quantity + sold.quantity ||
+                    (!layout.ident(expected.get(), accepted) && !matches_buyback(layout, expected.get(), accepted, day)))
+                    return false;
+            }
+            else if (!matches_buyback(layout, transferred, accepted, day))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < before.Num(); ++i)
+            {
+                if (change.stacked && i == index) continue;
+                const int after_index = !change.stacked && i >= index ? i + 1 : i;
+                if (!layout.ident(before.GetRawPtr(i), after.GetRawPtr(after_index))) return false;
+            }
+            return true;
         }
     };
 
@@ -1477,16 +1524,6 @@ namespace
             for (int i = 0; i < stock->Num(); ++i)
                 if (layout.identity(stock->GetRawPtr(i)) == chosen)
                     return outcome(false, "shop_sale_merchant_guid_conflict");
-        if (selected.stackable)
-        {
-            for (int i = 0; i < old_buyback; ++i)
-            {
-                auto* row = buyback.GetRawPtr(i);
-                if (layout.type->GetObjectPropertyValue(layout.type->ContainerPtrToValuePtr<void>(row)) == selected.klass)
-                    return outcome(false, "shop_sale_buyback_merge_unavailable");
-            }
-        }
-
         if constexpr (!Commit) return outcome(true, "sale-quote", encode(selected), money, money, cash, cash);
         if (wallet_before != money || units <= 0 || units > selected.quantity)
             return outcome(false, "shop_sale_quote_changed");
@@ -1535,14 +1572,12 @@ namespace
         const StockMutation mutation;
         try
         {
-            const auto inserted = sale.add_buyback(context, transferred.get(), old_buyback);
-            bool verified = buyback.Num() == old_buyback + 1 && inserted >= 0 && inserted < buyback.Num() &&
-                sale.matches_buyback(layout, transferred.get(), buyback.GetRawPtr(inserted), day) &&
+            const auto change = sale.add_buyback(context, transferred.get(), old_buyback);
+            Unreal::FScriptArrayHelper previous_buyback(layout.buyback, target_before.get());
+            const bool verified = sale.verify_buyback_change(context, layout, selected, transferred.get(),
+                previous_buyback, buyback, change, day) &&
                 layout.equal(layout.finite, finite, layout.finite, finite_before.get(), max_offers) &&
                 layout.equal(layout.backpack, source, layout.backpack, source_before.get(), max_items);
-            Unreal::FScriptArrayHelper previous_buyback(layout.buyback, target_before.get());
-            for (int i = 0; verified && i < old_buyback; ++i)
-                verified = layout.ident(previous_buyback.GetRawPtr(i), buyback.GetRawPtr(i + (i >= inserted ? 1 : 0)));
             if (verified)
             {
                 if (partial) layout.row->CopyCompleteValue(backpack.GetRawPtr(removed), remainder.get());

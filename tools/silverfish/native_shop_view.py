@@ -38,7 +38,7 @@ _REFRESH_AFTER_REFUSAL = {
     "finite_shop_refused_shop_funds_unavailable", "finite_shop_refused_shop_offer_no_longer_available",
     "finite_shop_refused_shop_sale_stock_item_requires_special_handling",
     "finite_shop_refused_shop_sale_quote_changed", "finite_shop_refused_shop_sale_merchant_funds_unavailable",
-    "finite_shop_refused_shop_sale_buyback_merge_unavailable",
+    "finite_shop_refused_shop_sale_readback_failed_rolled_back",
     "native_scientist_purchase_profile_unavailable", "finite_shop_refused_shop_scientist_purchase_profile_unavailable",
     "native_finite_shop_invalid_quantity", "finite_shop_refused_shop_quantity_unavailable",
     "finite_shop_refused_shop_quantity_row_unverified", "finite_shop_refused_shop_quantity_remainder_unverified",
