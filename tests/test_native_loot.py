@@ -1094,6 +1094,49 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(native_loot.RETIRED, host.party)
         bridge.command.assert_awaited_once()
 
+    async def test_resident_replenishment_commits_retirement_before_any_escrow_release_outcome(self):
+        slot, visit, scope = "SFCoop_" + "5" * 32, "6" * 32, "7" * 32
+        for outcome in ("travel", "scope", "timeout", "cancel"):
+            with self.subTest(outcome=outcome):
+                roll = {"id": OPERATION, "map": CROSSROADS, "crate": OTHER_CRATE, "items": [ITEM],
+                        "escrow": {"slot": slot, "map": CROSSROADS, "pending": True}}
+                host = self.host(CROSSROADS, {OTHER_CRATE: roll})
+                host.zone_epoch, host.resident_native_host = visit, True
+                host.last_game["save_scope"] = scope
+                command_calls = []
+
+                async def command(action, *args, **_):
+                    command_calls.append(action)
+                    if action == native_loot.REPLENISHMENT_CHECK:
+                        return {native_loot.REPLENISHED: [OTHER_CRATE]}
+                    self.assertEqual(args, (slot,))
+                    self.assertNotIn(OTHER_CRATE, host.party[native_loot.STATE_KEY])
+                    self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: OTHER_CRATE})
+                    if outcome == "travel":
+                        host.last_game = self.game(OBSERVATORY, save_scope=scope)
+                        host.zone_epoch = "8" * 32
+                    elif outcome == "scope":
+                        host.last_game["save_scope"] = "9" * 32
+                    elif outcome == "timeout":
+                        raise TimeoutError("release reply lost")
+                    else:
+                        raise asyncio.CancelledError()
+                    return {"ack": {"message": "stock loot escrows released"}}
+
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+                observer = native_loot.ResidentCrateReplenishment()
+                if outcome == "cancel":
+                    with self.assertRaises(asyncio.CancelledError):
+                        await observer.sync(host, bridge)
+                else:
+                    await observer.sync(host, bridge)
+                self.assertEqual(command_calls, [native_loot.REPLENISHMENT_CHECK, "native-loot-release-escrows"])
+                self.assertNotIn(OTHER_CRATE, host.party[native_loot.STATE_KEY])
+                self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: OTHER_CRATE})
+                host.checkpoint_native.assert_not_awaited()
+                if outcome == "timeout":
+                    host.control.event.assert_any_call("native_loot_escrow_release_failed", reason="release reply lost")
+
     async def test_resident_replenishment_checks_ledger_in_bounded_visit_batches(self):
         names = [name for name, area in native_loot.CRATES.items() if area == CROSSROADS and "|" not in name][:9]
         ledger = {name: {"id": f"{index:032x}", "map": CROSSROADS, "crate": name}
