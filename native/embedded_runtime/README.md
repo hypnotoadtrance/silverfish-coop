@@ -36,6 +36,12 @@ python -m bootstrap.install_stage --work $workspace --embedded-addon $embeddedDl
 
 To create a new stage in the same command, add `--game $steamGame --ue4ss $ue4ssRelease --signatures $silverfishSignatures --cpp-addon $gameplayDll`. The stage copies stock game files from the local install and needs space for a full copy. The setup checks the runtime manifest against the native DLL's pin, verifies the payload and the matching Python and Lua sources, and publishes the enabled module. A repeat with the same package validates the existing installation. Keep an existing stage idle during setup. The module verifies the manifest pin, its Windows x64 and CPython build fields, and every payload file against the manifest before importing Python. Extra files, missing files, reparse points, an unexpected `._pth`, or altered contents refuse startup.
 
+## Game datagram reassembly
+
+The embedded DLL registers its C++ reassembler as a CPython built-in before worker startup. The standalone Python tools use the matching Python implementation when that module is unavailable. Both use the same game fragment format and leave compressed payload decoding in the existing worker. [CPython built-in registration](https://docs.python.org/3.14/c-api/import.html#c.PyImport_AppendInittab)
+
+For an offline parity check, build the [test shim](../../tests/fixtures/native_game_datagram_module.cpp) with the same x64 CPython headers and `Py_NO_LINK_LIB`, as `_silverfish_game_datagram_v1.pyd`. Put its directory on `PYTHONPATH` and run `python -B -m unittest tests.test_native_game_datagram tests.test_link`. The shim is for tests. The embedded DLL supplies the built-in in the player ZIP.
+
 ## Startup
 
 The staged engine needs the exact shipping image, a stage manifest, and the bridge under the same workspace's `campaigns/<name>/run/game-bridge/<id>` or `clients/<name>/run/game-bridge/<id>`. `SILVERFISH_COOP_EMBEDDED_STARTUP` is that nonzero lowercase 32-character ID, `SILVERFISH_COOP_BRIDGE` is the full bridge directory, and `SILVERFISH_COOP_EMBEDDED_ENGINE` is `1`. The engine must have started with the same profile's `-userdir`. The guest role requires the loopback bind argument, and the host role chooses its private listener during campaign start.
