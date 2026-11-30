@@ -62,7 +62,7 @@ namespace silverfish::native_authored_pickup
     // The caller authenticates the current session/visit and exact host or detached guest save.
     loot_escrow::ClaimResult claim_resident(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, std::string_view source, std::string_view class_path,
-        int& respawn_mode, std::string& quest);
+        int& respawn_mode, std::string& quest, bool auto_equip = false);
     bool preview_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     bool restore_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     bool retire_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);

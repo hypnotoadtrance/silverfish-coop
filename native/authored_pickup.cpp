@@ -1363,9 +1363,18 @@ namespace
         if (quest && !quest->GetPropertyValueInContainer(item).IsNone() && !pickup_listener(item))
             return !streamed && resident_authored_quest_id(world, item).has_value();
         const auto category = type->GetPropertyValueInContainer(item);
-        // Stock categories 2 to 5 can take the auto-equip branch. This path
-        // handles the stock categories that always enter the backpack.
-        return cash || category <= 1 || (category >= 6 && category <= 11);
+        if (!cash && category >= 2 && category <= 5)
+        {
+            auto* klass = item->GetClassPrivate();
+            const auto inherited = [&](const wchar_t* name, const wchar_t* path) {
+                const auto* stock = find<U::UFunction>(path);
+                return stock && klass->GetFunctionByNameInChain(U::FName{name}) == stock;
+            };
+            return inherited(STR("Try_AutoEquip"),
+                STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:Try_AutoEquip")) &&
+                inherited(STR("EquipToSlot"), STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:EquipToSlot"));
+        }
+        return cash || category <= 11;
     }
 
     bool resident_visible(U::UObject* item)
@@ -4530,7 +4539,7 @@ namespace silverfish::native_authored_pickup
     }
 
     loot_escrow::ClaimResult claim_resident(U::UWorld* world, U::UObject* pawn, U::UObject* save,
-        U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode, std::string& quest)
+        U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode, std::string& quest, bool auto_equip)
     {
         respawn_mode = -1;
         quest.clear();
@@ -4726,7 +4735,10 @@ namespace silverfish::native_authored_pickup
                 return flag_restored && view_restored;
             },
         };
-        auto receipt = loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, actor, change);
+        auto* category = field<U::FByteProperty>(actor, STR("ItemType"));
+        const int item_type = category ? category->GetPropertyValueInContainer(actor) : -1;
+        auto receipt = loot_escrow::claim_placed_stock_item(world, pawn, save, canonical, actor, change,
+            auto_equip && item_type >= 2 && item_type <= 5);
         if (receipt.accepted)
         {
             // Stock quest activation and ordinary save flags stay with the game.

@@ -279,6 +279,7 @@ namespace
         bool broker_station{};
         std::string_view broker_offer;
         bool host_crate{}, host_crate_published{}, host_vehicle_pry{}, guest_vehicle_pry{};
+        bool nearby_pickup{};
     };
 
     struct ResidentInteraction
@@ -1727,17 +1728,19 @@ namespace
         return nullptr;
     }
 
-    bool record_loose_pickup(Unreal::UObject* component, Clock::time_point now)
+    bool record_loose_pickup(Unreal::UObject* component, Clock::time_point now, bool nearby = false)
     {
         prune_resident_presses(now);
         if (auto* pending = pending_loose_pickup(component))
         {
+            if (!pending->placed_loose_pickup) pending->nearby_pickup = nearby;
             pending->placed_loose_pickup = true;
             return true;
         }
         if (resident.count == pending_limit || resident_sequence == max_sequence) return false;
         resident.receipts[(resident.first + resident.count) % pending_limit] = {
-            ++resident_sequence, now + receipt_lifetime, component, {}, {}, true};
+            .sequence = ++resident_sequence, .expires = now + receipt_lifetime, .focus = component,
+            .placed_loose_pickup = true, .nearby_pickup = nearby};
         ++resident.count;
         return true;
     }
@@ -4082,7 +4085,7 @@ namespace silverfish::native_interaction_input
         const auto& press = resident.receipts[resident.first];
         return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
             press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published,
-            press.host_vehicle_pry, press.guest_vehicle_pry};
+            press.host_vehicle_pry, press.guest_vehicle_pry, press.nearby_pickup};
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)
@@ -4107,7 +4110,7 @@ namespace silverfish::native_interaction_input
         const auto source = silverfish::native_authored_pickup::resident_source(
             static_cast<Unreal::UWorld*>(resident.binding.world.Get()), component);
         return source && source->box == component && interaction_in_reach(pawn, source->actor, component) &&
-            record_loose_pickup(component, Clock::now());
+            record_loose_pickup(component, Clock::now(), true);
     }
 
     static bool record_host_crate(Unreal::UObject* pawn, Unreal::UObject* box, bool vehicle_pry)

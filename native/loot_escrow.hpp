@@ -71,7 +71,7 @@ namespace silverfish::loot_escrow
     // Commit the exact inventory row and the corresponding world change together.
     ClaimResult claim_placed_stock_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, RC::Unreal::UObject* actor,
-        const PlacedSourceChange& source);
+        const PlacedSourceChange& source, bool auto_equip = false);
     // For a stock interaction whose authored recipe creates an item from class defaults.
     ClaimResult claim_placed_stock_defaults(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* canonical, RC::Unreal::UClass* type,

@@ -1685,11 +1685,13 @@ class Bridge:
                 fields = tuple(raw[len(prefix):].decode("ascii").split("\t"))
             except UnicodeError:
                 continue
-            if len(fields) != (6 if host else 8):
+            required = 6 if host else 8
+            auto_equip = len(fields) == required + 1 and fields[-1] == "auto"
+            if len(fields) != required + auto_equip:
                 continue
-            *identity, source, class_path, serial = fields
+            *identity, source, class_path, serial = fields[:required]
             if (sequence := _held_input_sequence(serial)) and native_resident_placed_pickup.source_map(source, class_path) == identity[-2]:
-                presses.append((*identity, source, class_path, sequence))
+                presses.append((*identity, source, class_path, sequence, auto_equip))
         return presses
 
     def resident_broker_presses(self, *, host=False):

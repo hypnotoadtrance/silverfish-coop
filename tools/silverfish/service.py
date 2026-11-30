@@ -5306,14 +5306,14 @@ class Host:
         for _ in range(_NATIVE_REQUESTS_PER_PASS):
             if not self.resident_placed_inputs or self.resident_placed_pickups.pending:
                 break
-            epoch, (scope, area, pawn, source, class_path, sequence) = self.resident_placed_inputs.popleft()
+            epoch, (scope, area, pawn, source, class_path, sequence, auto_equip) = self.resident_placed_inputs.popleft()
             game = self.last_game
             if (epoch, scope, area, pawn) != (self.zone_epoch, game.get("save_scope"), game.get("map"),
                                               game.get("pawns", {}).get("local", {}).get("name")):
                 continue
             operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:placed-pickup:{sequence}").hex
             try:
-                target = native_resident_placed_pickup.target(epoch, source, class_path)
+                target = native_resident_placed_pickup.target(epoch, source, class_path, auto_equip=auto_equip)
                 await self.resident_placed_pickups.claim(self, bridge, "host", target, operation)
             except (OSError, RuntimeError, ValueError) as error:
                 self.control.event("native_resident_placed_pickup_refused", operation_id=operation,
@@ -8943,10 +8943,10 @@ class Client:
 
     def resident_placed_pickup_inputs(self, visit, deferred):
         rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_placed_pickup_presses())
-        for session, epoch, selected, _, _, source, class_path, sequence in rows:
+        for session, epoch, selected, _, _, source, class_path, sequence, auto_equip in rows:
             operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{selected}:placed-pickup:{sequence}").hex
             try:
-                yield operation, native_resident_placed_pickup.target(epoch, source, class_path)
+                yield operation, native_resident_placed_pickup.target(epoch, source, class_path, auto_equip=auto_equip)
             except ValueError:
                 continue
 
@@ -8990,7 +8990,8 @@ class Client:
                 (source, class_path, scope[1], self.invite["character_id"])):
             self.control.event("native_resident_placed_pickup_reply_unmatched", operation_id=operation)
             return
-        present = partial(view.present_claim, self, scope, claimed)
+        present = partial(view.present_claim, self, scope, claimed,
+                          auto_equip=native_resident_placed_pickup.wants_auto_equip(target))
         try:
             if credit := claimed.get("wallet_credit"):
                 native_resident_placed_pickup.verified_cash(class_path, credit)

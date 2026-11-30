@@ -1475,7 +1475,8 @@ namespace silverfish::loot_escrow
     }
 
     static ClaimResult claim_placed_item(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
-        Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source, Unreal::UClass* defaults)
+        Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source, Unreal::UClass* defaults,
+        bool auto_equip)
     {
         constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
         const bool qualified_item = defaults ? live(defaults) && actor && actor->GetClassPrivate() == defaults &&
@@ -1543,12 +1544,12 @@ namespace silverfish::loot_escrow
         std::array<Unreal::UObject*, max_party> protected_saves{};
         if (!other_saves(owner, inventory, protected_saves)) return {false, "native_placed_pickup_owner_conflict"};
 
-        auto* backpack = inventory.backpack;
-        auto* target = backpack->ContainerPtrToValuePtr<void>(save);
-        auto before = copy_value(backpack, target);
+        auto* storage = inventory.backpack;
+        auto* target = storage->ContainerPtrToValuePtr<void>(save);
+        auto before = copy_value(storage, target);
         if (!before) return {false, "native_placed_pickup_snapshot_unavailable"};
         auto item = convert(inventory, pawn, actor);
-        if (!item || saved_actor.Get() != actor || !current_owner(owner) || !backpack->Identical(before.get(), target))
+        if (!item || saved_actor.Get() != actor || !current_owner(owner) || !storage->Identical(before.get(), target))
             return {false, "native_placed_pickup_payload_unverified"};
         const auto guid = inventory.identity(item.get());
         auto* type = Unreal::Cast<Unreal::UClass>(inventory.klass(item.get()));
@@ -1568,31 +1569,40 @@ namespace silverfish::loot_escrow
         };
         if (!exclusive(guid, nullptr)) return {false, "native_placed_pickup_guid_conflict"};
 
-        Unreal::FScriptArrayHelper live_rows(backpack, target);
         auto* source_stacks = field<Unreal::FBoolProperty>(actor, STR("Stacks"));
         if (!source_stacks) return {false, "native_placed_pickup_stack_schema"};
-        const bool can_stack = source_stacks->GetPropertyValueInContainer(actor);
-        auto stack = can_stack ? propose_stack(inventory, type, item.get(), live_rows) : StackPickup{};
-        if (stack.row)
+        StackPickup stack;
+        if (source_stacks->GetPropertyValueInContainer(actor))
         {
-            const auto* current = live_rows.GetRawPtr(stack.index);
-            if (!exclusive(stack.guid, current)) return {false, "native_placed_pickup_stack_guid_conflict"};
-            if (!stock_stack_matches(pawn, inventory.row, current, stack.row.get(), stack.units)) stack = {};
-            if (saved_actor.Get() != actor || !current_owner(owner) || !backpack->Identical(before.get(), target))
-                return {false, "native_placed_pickup_stack_unverified"};
+            if (auto_equip)
+            {
+                auto* loadout = inventory.equipment->ContainerPtrToValuePtr<void>(save);
+                Unreal::FScriptArrayHelper slots(inventory.equipment, loadout);
+                stack = propose_stack(inventory, type, item.get(), slots);
+                if (stack.row)
+                {
+                    storage = inventory.equipment;
+                    target = loadout;
+                    before = copy_value(storage, target);
+                    if (!before) return {false, "native_placed_pickup_snapshot_unavailable"};
+                }
+            }
+            Unreal::FScriptArrayHelper rows(storage, target);
+            if (!stack.row) stack = propose_stack(inventory, type, item.get(), rows);
+            if (stack.row)
+            {
+                const auto* current = rows.GetRawPtr(stack.index);
+                if (!exclusive(stack.guid, current)) return {false, "native_placed_pickup_stack_guid_conflict"};
+                if (!stock_stack_matches(pawn, inventory.row, current, stack.row.get(), stack.units))
+                    return {false, "native_placed_pickup_stack_unverified"};
+                if (saved_actor.Get() != actor || !current_owner(owner) || !storage->Identical(before.get(), target))
+                    return {false, "native_placed_pickup_stack_unverified"};
+            }
         }
 
-        if (can_stack && !stack.row)
-        {
-            Unreal::FScriptArrayHelper loadout(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(save));
-            for (int index = 0; index < loadout.Num(); ++index)
-                if (inventory.klass(loadout.GetRawPtr(index)) == type)
-                    return {false, "native_placed_pickup_stock_loadout_stack_unavailable"};
-        }
-
-        auto proposed = copy_value(backpack, before.get());
+        auto proposed = copy_value(storage, before.get());
         if (!proposed) return {false, "native_placed_pickup_snapshot_unavailable"};
-        Unreal::FScriptArrayHelper staged(backpack, proposed.get());
+        Unreal::FScriptArrayHelper staged(storage, proposed.get());
         if (!stack.row && staged.Num() >= max_inventory) return {false, "native_placed_pickup_backpack_full"};
         const auto index = stack.row ? stack.index : staged.AddValue();
         const auto* expected = stack.row ? stack.row.get() : item.get();
@@ -1610,9 +1620,9 @@ namespace silverfish::loot_escrow
             bool source_restored = false;
             try
             {
-                if (saved_save.Get() == save && backpack->Identical(proposed.get(), target))
-                    backpack->CopyCompleteValue(target, before.get());
-                inventory_restored = saved_save.Get() == save && backpack->Identical(before.get(), target);
+                if (saved_save.Get() == save && storage->Identical(proposed.get(), target))
+                    storage->CopyCompleteValue(target, before.get());
+                inventory_restored = saved_save.Get() == save && storage->Identical(before.get(), target);
             }
             catch (const std::exception&) {}
             try { source_restored = source.restore(); }
@@ -1624,7 +1634,7 @@ namespace silverfish::loot_escrow
                     if (current_owner(owner) && canonical_game_instance(owner) == instance)
                     {
                         instance->ProcessEvent(refresh, nullptr);
-                        inventory_restored = current_owner(owner) && backpack->Identical(before.get(), target);
+                        inventory_restored = current_owner(owner) && storage->Identical(before.get(), target);
                     }
                     else inventory_restored = false;
                 }
@@ -1636,8 +1646,8 @@ namespace silverfish::loot_escrow
         };
         try
         {
-            backpack->CopyCompleteValue(target, proposed.get());
-            if (backpack->Identical(proposed.get(), target) && current_owner(owner) && saved_actor.Get() == actor &&
+            storage->CopyCompleteValue(target, proposed.get());
+            if (storage->Identical(proposed.get(), target) && current_owner(owner) && saved_actor.Get() == actor &&
                 source.apply() && current_owner(owner) && (!refresh || canonical_game_instance(owner) == instance))
             {
                 if (refresh)
@@ -1645,7 +1655,7 @@ namespace silverfish::loot_escrow
                     refresh_attempted = true;
                     instance->ProcessEvent(refresh, nullptr);
                 }
-                if (current_owner(owner) && backpack->Identical(proposed.get(), target) && source.settled()) return receipt;
+                if (current_owner(owner) && storage->Identical(proposed.get(), target) && source.settled()) return receipt;
             }
         }
         catch (const std::exception&) {}
@@ -1653,16 +1663,16 @@ namespace silverfish::loot_escrow
     }
 
     ClaimResult claim_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn,
-        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source)
+        Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source, bool auto_equip)
     {
-        return claim_placed_item(world, pawn, save, canonical, actor, source, nullptr);
+        return claim_placed_item(world, pawn, save, canonical, actor, source, nullptr, auto_equip);
     }
 
     ClaimResult claim_placed_stock_defaults(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
         Unreal::UObject* canonical, Unreal::UClass* type, const PlacedSourceChange& source)
     {
         if (!Unreal::IsInGameThreadRaw() || !live(type)) return {false, "native_placed_pickup_owner_unavailable"};
-        return claim_placed_item(world, pawn, save, canonical, type->GetClassDefaultObject().Get(), source, type);
+        return claim_placed_item(world, pawn, save, canonical, type->GetClassDefaultObject().Get(), source, type, false);
     }
 
     template <typename Receive>

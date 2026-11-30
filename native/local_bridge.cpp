@@ -2856,7 +2856,10 @@ namespace
         append_status_field(row, source->source);
         row.push_back('\t');
         append_status_field(row, source->class_path);
-        row.append("\t").append(std::to_string(press.sequence)).push_back('\n');
+        row.append("\t").append(std::to_string(press.sequence));
+        if (!press.nearby_pickup && silverfish::native_guest_item::stock_pickup_auto_equip(world, source->actor))
+            row.append("\tauto");
+        row.push_back('\n');
         if (!silverfish::local_bridge::queue_input(std::move(row))) return false;
         placed_pickup::preview_resident(world, source->source, source->class_path);
         return true;
@@ -8641,6 +8644,7 @@ namespace
         int respawn_mode{};
         std::int64_t status_sequence{};
         std::string quest;
+        bool auto_equip{};
     };
 
     thread_local std::deque<PlacedPickupReceipt> placed_pickup_receipts;
@@ -8652,6 +8656,7 @@ namespace
         namespace guests = silverfish::native_host_guest_save;
         const auto scope = fields[2], map = fields[3], owner = fields[4], pawn = fields[5];
         const auto operation = fields[6], source = fields[7], class_path = fields[8];
+        const bool auto_equip = fields.size() == 10;
         const auto observed = host::observe_ordinary(world, std::nullopt);
         if (!observed || observed->phase != observation::Phase::hosting || observed->map != map ||
             observed->scope != scope || !observed->roster || !observed->connection ||
@@ -8666,7 +8671,7 @@ namespace
                 return receipt.owner == owner && receipt.operation == operation;
             }); prior != placed_pickup_receipts.end())
         {
-            if (prior->source == source && prior->class_path == class_path && prior->pawn == pawn)
+            if (prior->source == source && prior->class_path == class_path && prior->pawn == pawn && prior->auto_equip == auto_equip)
             {
                 respawn_mode = prior->respawn_mode;
                 sequence = prior->status_sequence;
@@ -8701,7 +8706,7 @@ namespace
         if (mushroom) claimed = silverfish::resident_mushrooms::claim(world, claimant, save, local.save, source, class_path);
         else if (critter) claimed = silverfish::resident_critter::claim(world, claimant, save, local.save, source, class_path,
             escrow::claim_placed_stock_defaults);
-        else claimed = placed_pickup::claim_resident(world, claimant, save, local.save, source, class_path, respawn_mode, quest);
+        else claimed = placed_pickup::claim_resident(world, claimant, save, local.save, source, class_path, respawn_mode, quest, auto_equip);
         if ((mushroom || critter) && claimed.accepted) respawn_mode = 0;
         if (!claimed.accepted && !claimed.status.starts_with("mutation_unverified_"))
         {
@@ -8713,6 +8718,10 @@ namespace
         receipt.respawn_mode = respawn_mode;
         receipt.status_sequence = sequence;
         receipt.quest = quest;
+        receipt.auto_equip = auto_equip;
+        if (auto_equip && owner == "host" && receipt.result.accepted && receipt.result.inventory)
+            silverfish::native_guest_item::auto_equip_received_pickup(world, claimant, save,
+                receipt.result.inventory_guid, false, receipt.result.amount > 0);
         return receipt.result;
     }
 
@@ -8793,26 +8802,30 @@ namespace
             return "error";
         }
         const items::InventoryBootstrapVisit owner{session, visit, area, scope, pawn};
-        const auto status = items::apply_ordinary_pickup(world, owner, fields[10], class_path, fields[11], before);
+        const bool auto_equip = verb == "apply-auto" || verb == "apply-inventory-auto";
+        const auto status = items::apply_ordinary_pickup(world, owner, fields[10], class_path, fields[11], before, auto_equip);
         if (status != "added" && status != "present" && status != "merged")
         {
             error = status;
             return "error";
         }
+        if (auto_equip && (status == "added" || status == "merged"))
+            items::auto_equip_received_pickup(world, target->pawn, target->save, fields[10], true, status == "merged");
         // The world projection may have retired the actor before this row arrives.
-        return (verb == "apply-inventory" || retire()) ? status : "error";
+        return (verb == "apply-inventory" || verb == "apply-inventory-auto" || retire()) ? status : "error";
     }
 
     void dispatch_placed_pickup(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, std::string_view snapshot, RC::Unreal::UEngine* engine)
     {
         const bool claiming = action == NativeCommand::resident_placed_claim;
-        const bool valid = claiming ? fields.size() == 9 :
+        const bool valid = claiming ? (fields.size() == 9 || (fields.size() == 10 && fields[9] == "auto")) :
             (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore" || fields[9] == "replenish" ||
                                     fields[9] == "retire-streamed-host")) ||
             (fields.size() == 11 && (fields[9] == "place" || fields[9] == "clear-quest" || fields[9] == "retire-quest-host")) ||
             (fields.size() == 12 && fields[9] == "place-quest") ||
-            (fields.size() == 13 && (fields[9] == "apply" || fields[9] == "apply-inventory"));
+            (fields.size() == 13 && (fields[9] == "apply" || fields[9] == "apply-inventory" ||
+                                    fields[9] == "apply-auto" || fields[9] == "apply-inventory-auto"));
         if (!claim_native_command(ticket, action, valid)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         std::string output;

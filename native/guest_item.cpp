@@ -4390,7 +4390,7 @@ namespace
 
     template <typename Current>
     std::string_view apply_inventory_addition(Context& context, std::string_view class_path, std::string_view reported,
-                                              std::optional<int> before, const Current& current_owner)
+                                              std::optional<int> before, const Current& current_owner, bool loadout_merge = false)
     {
         if (!silverfish::content_paths::item_class(std::string_view{class_path}, 512) ||
             reported.empty() || reported.size() > max_inventory_item_text || reported.front() != '(' ||
@@ -4440,7 +4440,8 @@ namespace
         if (before)
         {
             const auto after = inventory.ammo->GetPropertyValueInContainer(row.get());
-            if (!inventory.item || inventory.backpack_index < 0 || *before <= 0 || *before >= after)
+            const bool stored = inventory.equipment_index >= 0 && inventory.equipment_index < quick_slots;
+            if (!inventory.item || (inventory.backpack_index < 0 && !(loadout_merge && stored)) || *before <= 0 || *before >= after)
                 return "native_inventory_grant_refused_stack";
             if (!identical(inventory.item))
             {
@@ -4454,7 +4455,7 @@ namespace
                     return "native_inventory_grant_refused_stack";
                 Inventory current;
                 if (!locate(context, current, expected).empty() || current.backpack_index != inventory.backpack_index ||
-                    !inventory.type->Identical(previous.get(), current.item) ||
+                    current.equipment_index != inventory.equipment_index || !inventory.type->Identical(previous.get(), current.item) ||
                     !payload->Identical(payload->ContainerPtrToValuePtr<void>(previous.get()),
                                         payload->ContainerPtrToValuePtr<void>(current.item)))
                     return "native_inventory_grant_refused_stack";
@@ -6075,6 +6076,24 @@ bool silverfish::native_guest_item::inventory_bootstrap_ready(const Unreal::UObj
 
 namespace
 {
+    std::span<const int> stock_auto_equip_slots(Unreal::UObject* item)
+    {
+        static constexpr std::array melee{0};
+        static constexpr std::array sidearm{1};
+        static constexpr std::array longarm{2, 3};
+        static constexpr std::array utility{4, 5, 6, 7};
+        auto* type = field<Unreal::FByteProperty>(item, STR("ItemType"));
+        if (!type) return {};
+        switch (type->GetPropertyValueInContainer(item))
+        {
+        case 2: return melee;
+        case 3: return sidearm;
+        case 4: return longarm;
+        case 5: return utility;
+        default: return {};
+        }
+    }
+
     struct StockCarryWeight
     {
         Unreal::UFunction* recalculate{};
@@ -6099,9 +6118,18 @@ namespace
     };
 }
 
+bool silverfish::native_guest_item::stock_pickup_auto_equip(Unreal::UWorld* world, Unreal::UObject* item)
+{
+    if (!live(world) || !live(item) || stock_auto_equip_slots(item).empty()) return false;
+    auto* instance = object(world, STR("OwningGameInstance"));
+    auto* config = object(instance, STR("GamePlay_Config"));
+    auto* setting = field<Unreal::FBoolProperty>(config, STR("AutoEquip"));
+    return live(config) && setting && setting->GetPropertyValueInContainer(config);
+}
+
 std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
     Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view guid,
-    std::string_view item_class, std::string_view text, std::optional<int> previous)
+    std::string_view item_class, std::string_view text, std::optional<int> previous, bool loadout_merge)
 {
     constexpr auto owner_error = "native_inventory_grant_refused_owner";
     const auto current_visit = [&] {
@@ -6133,7 +6161,7 @@ std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
     if (!owner_current()) return owner_error;
     StockCarryWeight carried;
     if (!carried.bind(context)) return "guest_pickup_stock_carry_schema_unavailable";
-    const auto result = apply_inventory_addition(context, item_class, text, previous, owner_current);
+    const auto result = apply_inventory_addition(context, item_class, text, previous, owner_current, loadout_merge);
     if (!inventory_addition_succeeded(result)) return result;
     context.instance->ProcessEvent(carried.recalculate, nullptr);
     if (!owner_current()) return "mutation_unverified_guest_pickup_owner_changed";
@@ -6575,6 +6603,85 @@ namespace
     };
     thread_local LocalInventoryLayout local_inventory_layout;
     thread_local std::uint64_t inventory_layout_sequence{};
+}
+
+void silverfish::native_guest_item::auto_equip_received_pickup(Unreal::UWorld* world, Unreal::UObject* pawn,
+    Unreal::UObject* save, std::string_view guid, bool report, bool merged)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(pawn) || !live(save) ||
+        pawn->GetClassPrivate() != find<Unreal::UClass>(pawn_path)) return;
+    Context context;
+    context.world = world;
+    context.pawn = pawn;
+    context.save = save;
+    context.instance = object(world, STR("OwningGameInstance"));
+    context.controller = object(pawn, STR("Controller"));
+    const Unreal::FWeakObjectPtr saved_world{world}, saved_pawn{pawn}, saved_save{save};
+    const auto current = [&] {
+        return saved_world.Get() == world && saved_pawn.Get() == pawn && saved_save.Get() == save &&
+            static_cast<Unreal::AActor*>(pawn)->GetWorld() == world && object(pawn, STR("Save")) == save &&
+            object(world, STR("OwningGameInstance")) == context.instance &&
+            object(context.instance, STR("SaveSlot_Ref")) == save &&
+            object(pawn, STR("Controller")) == context.controller && object(context.controller, STR("Pawn")) == pawn;
+    };
+    Inventory inventory;
+    if (!current() || !parse_guid(guid, context.guid) || !locate(context, inventory).empty() || !inventory.item) return;
+    if (merged)
+    {
+        if (inventory.equipment_index < 0 ||
+            inventory.selected->GetPropertyValueInContainer(save) != inventory.equipment_index) return;
+        auto* held = object(pawn, STR("EquipedItem"));
+        if (!live(held) || held->GetClassPrivate() != inventory.row_class(inventory.item) ||
+            object(held, STR("Owner")) != pawn || object(held, STR("Instigator")) != pawn) return;
+        auto* weight = field<Unreal::FDoubleProperty>(inventory.type->GetStruct().Get(), weight_name);
+        auto* value = field<Unreal::FIntProperty>(inventory.type->GetStruct().Get(), value_name);
+        auto* held_ammo = field<Unreal::FIntProperty>(held, STR("Ammo"));
+        auto* held_weight = field<Unreal::FDoubleProperty>(held, STR("Weight"));
+        auto* held_value = field<Unreal::FIntProperty>(held, STR("Value"));
+        if (!weight || !value || !held_ammo || !held_weight || !held_value) return;
+        held_ammo->SetPropertyValueInContainer(held, inventory.ammo->GetPropertyValueInContainer(inventory.item));
+        held_weight->SetPropertyValueInContainer(held, weight->GetPropertyValueInContainer(inventory.item));
+        held_value->SetPropertyValueInContainer(held, value->GetPropertyValueInContainer(inventory.item));
+        return;
+    }
+    if (inventory.backpack_index < 0) return;
+    auto* type = Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item));
+    auto* defaults = live(type) ? type->GetClassDefaultObject().Get() : nullptr;
+    auto* equipment_base = find<Unreal::UClass>(equipment_base_path);
+    if (!live(defaults) || !equipment_base || !type->IsChildOf(equipment_base)) return;
+    const auto slots = stock_auto_equip_slots(defaults);
+    if (slots.empty()) return;
+    Unreal::FScriptArrayHelper gear(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(save));
+    Unreal::FScriptArrayHelper bag(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(save));
+    if (gear.Num() < quick_slots || gear.Num() > max_bootstrap_equipment) return;
+    const auto snapshot = inventory_layout_slots(context, inventory);
+    if (!snapshot) return;
+    for (const int slot : slots)
+    {
+        auto* destination = gear.GetRawPtr(slot);
+        auto* current_item = inventory.row_class(destination);
+        // Stock Try_AutoEquip stops at an occupied slot of the same class.
+        if (current_item == type) return;
+        if (current_item) continue;
+
+        auto& observed = local_inventory_layout;
+        if (report)
+        {
+            if (observed.pawn.Get() != pawn || observed.save.Get() != save) observed = {pawn, save};
+            if (!observed.watching) observed.slots = *snapshot;
+            observed.watching = true;
+        }
+        inventory.type->CopyCompleteValue(destination, inventory.item);
+        if (inventory.identity(destination) != context.guid) return;
+        bag.RemoveValues(inventory.backpack_index, 1);
+        EquipCall equip;
+        if (current() && equip.valid(pawn)) equip.invoke(pawn, slot);
+        return;
+    }
+}
+
+namespace
+{
 
     struct BlowtorchFuelObserver
     {

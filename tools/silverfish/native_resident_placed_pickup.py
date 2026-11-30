@@ -26,11 +26,12 @@ PENDING = "native_placed_pickup_reply_pending"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
 _APPLIED = frozenset(("added", "present", "merged"))
-_VIEW_RESULTS = {"apply": _APPLIED, "apply-inventory": _APPLIED, "retire": {"retired"}, "restore": {"restored"},
+_VIEW_RESULTS = {"apply": _APPLIED, "apply-inventory": _APPLIED,
+                 "apply-auto": _APPLIED, "apply-inventory-auto": _APPLIED, "retire": {"retired"}, "restore": {"restored"},
                  "replenish": {"replenished"},
                  "place": {"placed"}, "retire-streamed-host": {"retired"}, "place-quest": {"placed"},
                  "retire-quest-host": {"retired"}, "clear-quest": {"cleared"}}
-_VIEW_LENGTHS = {"apply": 13, "apply-inventory": 13, "retire": 10, "restore": 10, "replenish": 10,
+_VIEW_LENGTHS = {"apply": 13, "apply-inventory": 13, "apply-auto": 13, "apply-inventory-auto": 13, "retire": 10, "restore": 10, "replenish": 10,
                  "place": 11, "retire-streamed-host": 10,
                  "place-quest": 12, "retire-quest-host": 11, "clear-quest": 11}
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
@@ -96,14 +97,20 @@ def parse_target(value):
     """Decode epoch@actor-occurrence@class; map comes from the exact occurrence."""
     if not isinstance(value, str) or len(value) > 858:
         raise party.RuleError("native_placed_pickup_invalid_target")
-    fields = value.split("@", 2)
+    fields = value.removesuffix("@auto").split("@", 2)
     if len(fields) != 3 or not _token(fields[0]) or not source_map(*fields[1:]):
         raise party.RuleError("native_placed_pickup_invalid_target")
     return tuple(fields)
 
 
-def target(epoch, source, class_path):
+def wants_auto_equip(value):
+    return value.endswith("@auto")
+
+
+def target(epoch, source, class_path, *, auto_equip=False):
     value = f"{epoch}@{source}@{class_path}"
+    if auto_equip:
+        value += "@auto"
     parse_target(value)
     return value
 
@@ -150,7 +157,7 @@ def parse_reply(raw, request):
     if len(header) != 6 or tuple(header[:4]) != (REPLY, "1", request[0], action):
         raise PickupReplyError("Unmatched native placed pickup reply")
     status, reason = header[4:]
-    if action == ACTION and len(request) == 9:
+    if action == ACTION and (len(request) == 9 or len(request) == 10 and request[9] == "auto"):
         expected = {"cash_credited"} if request[8] in native_loot.CASH_RANGES else {"claimed", "merged"}
     elif action == VIEW and len(request) >= 10 and len(request) == _VIEW_LENGTHS.get(request[9]):
         expected = _VIEW_RESULTS[request[9]]
@@ -242,6 +249,7 @@ class Claim:
     source: str
     class_path: str
     game: dict = field(compare=False, repr=False)
+    auto_equip: bool = False
 
     @property
     def key(self):
@@ -249,11 +257,11 @@ class Claim:
 
     @property
     def owner_source(self):
-        return self.pawn, self.source, self.class_path
+        return self.pawn, self.source, self.class_path, self.auto_equip
 
     @property
     def fingerprint(self):
-        return [ACTION, target(self.visit[1], self.source, self.class_path), None]
+        return [ACTION, target(self.visit[1], self.source, self.class_path, auto_equip=self.auto_equip), None]
 
 
 class HostClaims:
@@ -385,7 +393,7 @@ class HostClaims:
                     or not bridge.local_bridge or host.transitioning or host.native_checkpoint_unsafe or not player):
                 raise party.RuleError("native_placed_pickup_visit_unavailable")
             pawn = native_loot._scope(host, owner)
-            claim = Claim(visit, owner, pawn, operation, source, class_path, host.last_game)
+            claim = Claim(visit, owner, pawn, operation, source, class_path, host.last_game, wants_auto_equip(value))
             if prior := self._replays.get(claim.key):
                 if prior[0] != claim.owner_source:
                     raise party.RuleError("operation_id_conflict")
@@ -438,8 +446,9 @@ class HostClaims:
         self.pending = claim
         self._retry_at = time.monotonic() + .25
         try:
+            route = ("auto",) if claim.auto_equip else ()
             receipt = await bridge.command(ACTION, scope, area, claim.owner, claim.pawn,
-                                           claim.operation, claim.source, claim.class_path,
+                                           claim.operation, claim.source, claim.class_path, *route,
                                            timeout=2, update_status=False)
             row = self._read_receipt(receipt, claim.class_path)
             mushroom = claim.source.startswith(native_mushrooms.SOURCE_PREFIX)
@@ -782,7 +791,7 @@ class GuestView:
         self.retry_at.pop(source, None)
         return True
 
-    async def present_claim(self, client, scope, claim, *, inventory):
+    async def present_claim(self, client, scope, claim, *, inventory, auto_equip=False):
         source, class_path = claim.get("actor"), claim.get("class_path")
         if (not self._observe(client, scope) or len(inventory) != 4
                 or source_map(source, class_path) != scope[2] or inventory[1] != class_path
@@ -791,10 +800,12 @@ class GuestView:
             return None
         guid, _, text, prior = inventory
         if self._replenished.get(source) == class_path:
-            status = await self._command(client, scope, source, class_path, "apply-inventory", guid, text, prior)
+            verb = "apply-inventory-auto" if auto_equip else "apply-inventory"
+            status = await self._command(client, scope, source, class_path, verb, guid, text, prior)
             return {"pickup_inventory_result": status}
         self.confirmed[source] = class_path
-        status = await self._command(client, scope, source, class_path, "apply", guid, text, prior)
+        verb = "apply-auto" if auto_equip else "apply"
+        status = await self._command(client, scope, source, class_path, verb, guid, text, prior)
         if self._replenished.get(source) == class_path:
             return {"pickup_inventory_result": status}
         self.hidden[source] = class_path

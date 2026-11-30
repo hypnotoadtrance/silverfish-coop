@@ -147,8 +147,12 @@ namespace silverfish::native_guest_item
     std::string_view apply_inventory_bootstrap(RC::Unreal::UWorld* world,
         const InventoryBootstrapVisit& visit, std::string_view body);
     // Apply one authenticated typed pickup to the exact current stock backpack.
+    bool stock_pickup_auto_equip(RC::Unreal::UWorld* world, RC::Unreal::UObject* item);
+    void auto_equip_received_pickup(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+                                   std::string_view guid, bool report, bool merged);
     std::string_view apply_ordinary_pickup(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
-        std::string_view guid, std::string_view item_class, std::string_view text, std::optional<int> previous = {});
+        std::string_view guid, std::string_view item_class, std::string_view text, std::optional<int> previous = {},
+        bool loadout_merge = false);
     // Remove one settled merchant sale from the current private backpack. Empty means applied or already absent.
     std::string_view apply_ordinary_shop_transfer(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::string_view guid, std::string_view item_class, int quantity, std::optional<int> expected_ammo = {});
