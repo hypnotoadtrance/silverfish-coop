@@ -2867,7 +2867,7 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
     assert checkpoint(engine)["revision"] == revision
     assert fingerprint(engine.profile, engine.session_directory) == initial
     runtime.write_json(shared / "b-stock-host-prop-proof.json", {
-        **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": held, "dropped": current,
+        **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": held, "dropped": dropped,
     })
 
 

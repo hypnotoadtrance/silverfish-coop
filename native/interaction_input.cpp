@@ -1790,7 +1790,8 @@ namespace
         namespace input_route = silverfish::native_interaction_input;
         namespace critter = silverfish::resident_critter;
         auto* pawn = resident.binding.pawn.Get();
-        if (!input_route::resident_loose_pickup_active(pawn) || !resident_stock_interact_caller(pawn, frame)) return;
+        if (!pawn || !resident_stock_interact_caller(pawn, frame) ||
+            !input_route::resident_loose_pickup_active(pawn)) return;
         const bool critter_pickup = critter::stock_interaction(actor, function);
         constexpr auto money_interaction =
             STR("/Game/Classes/Items/Item_Money_Master.Item_Money_Master_C:SendInteractionToActor");
