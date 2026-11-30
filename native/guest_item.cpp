@@ -6648,7 +6648,10 @@ void silverfish::native_guest_item::auto_equip_received_pickup(Unreal::UWorld* w
     auto* type = Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item));
     auto* defaults = live(type) ? type->GetClassDefaultObject().Get() : nullptr;
     auto* equipment_base = find<Unreal::UClass>(equipment_base_path);
-    if (!live(defaults) || !equipment_base || !type->IsChildOf(equipment_base)) return;
+    constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+    if (!defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+        defaults->HasAnyFlags(destroyed) || defaults->IsUnreachable() || !equipment_base ||
+        type == equipment_base || !type->IsChildOf(equipment_base)) return;
     const auto slots = stock_auto_equip_slots(defaults);
     if (slots.empty()) return;
     Unreal::FScriptArrayHelper gear(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(save));
