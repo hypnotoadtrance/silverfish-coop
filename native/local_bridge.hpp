@@ -23,6 +23,12 @@ namespace silverfish::local_bridge
         std::int64_t max_crate_roll_us, max_crate_receipt_us;
         shared_loot::ResidentOpenPhases crate_open;
         bool crate_roll_dispatched_early;
+        std::uint32_t pid, game_thread_tid;
+        std::int64_t first_frame_begin_us, last_frame_end_us;
+        std::int64_t longest_frame_sequence, longest_frame_begin_us, longest_frame_end_us;
+        std::int64_t longest_frame_viewport_calls, longest_frame_viewport_us;
+        std::uint64_t longest_frame_cycles, longest_frame_pre_cycles, longest_frame_engine_cycles;
+        std::uint64_t longest_frame_between_cycles, longest_frame_viewport_cycles;
     };
     bool start_isolated_tick_sample();
     std::optional<IsolatedTickSample> finish_isolated_tick_sample();

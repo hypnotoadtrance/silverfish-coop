@@ -1386,6 +1386,7 @@ namespace
         ULONG64 cycles{}, pre_cycles{}, engine_cycles{}, between_cycles{};
         std::int64_t viewport_calls{}, viewport_micros{};
         ULONG64 viewport_cycles{};
+        std::int64_t begin_us{};
     };
 
     struct EngineTickProfile
@@ -1403,6 +1404,7 @@ namespace
         std::int64_t viewport_frames{}, viewport_unpaired_frames{}, viewport_outside{};
         BridgeClock::time_point isolated_deadline{};
         std::vector<std::int64_t> isolated_intervals;
+        std::int64_t first_frame_begin_us{}, last_frame_end_us{};
         std::int64_t max_resident_us{}, max_dispatch_us{};
         std::int64_t max_crate_roll_us{}, max_crate_receipt_us{};
         silverfish::shared_loot::ResidentOpenPhases crate_open;
@@ -1483,7 +1485,13 @@ namespace
                 interval.viewport_cycles = sample.viewport_cycles;
             }
             if (isolated && sample.isolated_intervals.size() < sample.isolated_intervals.capacity())
+            {
+                // Keep the boundaries of complete frames using the marks already sampled.
+                interval.begin_us = early.micros;
+                if (sample.isolated_intervals.empty()) sample.first_frame_begin_us = early.micros;
+                sample.last_frame_end_us = now.micros;
                 sample.isolated_intervals.push_back(interval.micros);
+            }
             if (interval.micros > sample.longest.micros) sample.longest = interval;
             if (!sample.longest_pre_tick.sequence || interval.pre_micros > sample.longest_pre_tick.pre_micros)
                 sample.longest_pre_tick = interval;
@@ -9903,10 +9911,15 @@ namespace silverfish::local_bridge
         const auto percentile = [&](std::size_t ratio) {
             return intervals[(ratio * intervals.size() + 99) / 100 - 1];
         };
-        return IsolatedTickSample{sample.count, percentile(50), percentile(99), sample.longest.micros,
+        const auto& longest = sample.longest;
+        return IsolatedTickSample{sample.count, percentile(50), percentile(99), longest.micros,
             sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames,
-            sample.longest.engine_micros, sample.longest.between_micros, sample.max_resident_us, sample.max_dispatch_us,
-            sample.max_crate_roll_us, sample.max_crate_receipt_us, sample.crate_open, sample.crate_roll_dispatched_early};
+            longest.engine_micros, longest.between_micros, sample.max_resident_us, sample.max_dispatch_us,
+            sample.max_crate_roll_us, sample.max_crate_receipt_us, sample.crate_open, sample.crate_roll_dispatched_early,
+            GetCurrentProcessId(), GetCurrentThreadId(), sample.first_frame_begin_us, sample.last_frame_end_us,
+            longest.sequence, longest.begin_us, longest.begin_us + longest.micros,
+            longest.viewport_calls, longest.viewport_micros,
+            longest.cycles, longest.pre_cycles, longest.engine_cycles, longest.between_cycles, longest.viewport_cycles};
     }
 
     void append_status_text(std::string& row, std::string_view text)

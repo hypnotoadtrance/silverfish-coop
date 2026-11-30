@@ -1612,6 +1612,15 @@ namespace
                     phases.stock_us, phases.spawn_us, phases.spawn_calls, phases.verify_us,
                     sample->crate_roll_dispatched_early ? 1 : 0);
             }
+            if (label == "stock-crossroads-frame-sample")
+            {
+                row += std::format("\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    sample->pid, sample->game_thread_tid, sample->first_frame_begin_us, sample->last_frame_end_us,
+                    sample->longest_frame_sequence, sample->longest_frame_begin_us, sample->longest_frame_end_us,
+                    sample->longest_frame_viewport_calls, sample->longest_frame_viewport_us,
+                    sample->longest_frame_cycles, sample->longest_frame_pre_cycles, sample->longest_frame_engine_cycles,
+                    sample->longest_frame_between_cycles, sample->longest_frame_viewport_cycles);
+            }
             return row;
         }
         return "stock_frame_sample_empty";

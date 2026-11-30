@@ -626,7 +626,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        assert tag == "stock-crossroads-frame-sample" and len(values) == (15 if walk else 13), interval_frame
+        assert tag == "stock-crossroads-frame-sample" and len(values) == (29 if walk else 27), interval_frame
         (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
          crate_roll, crate_receipt) = map(int, values[:13])
         assert intervals > 0 and 0 < p50 <= p99 <= longest, interval_frame
@@ -640,9 +640,25 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             "max_resident_us": resident, "max_dispatch_us": dispatch,
             "max_crate_roll_us": crate_roll, "max_crate_receipt_us": crate_receipt,
         }
+        (pid, game_thread_tid, first_begin, last_end, sequence, longest_begin, longest_end, viewport_calls,
+         viewport_us, cycles, pre_cycles, engine_cycles, between_cycles, viewport_cycles) = map(int, values[13:27])
+        assert pid == os.getpid() and game_thread_tid > 0 and 1 <= sequence <= intervals, interval_frame
+        assert 0 < first_begin <= longest_begin < longest_end <= last_end, interval_frame
+        assert longest_end - longest_begin == longest and viewport_calls >= -1, interval_frame
+        assert min(viewport_us, cycles, pre_cycles, engine_cycles, between_cycles, viewport_cycles) >= 0, interval_frame
+        result["engine_tick"]["longest_frame"] = {
+            "native_pid": pid, "game_thread_tid": game_thread_tid, "sequence": sequence,
+            "window_first_frame_begin_us": first_begin, "window_last_frame_end_us": last_end,
+            "frame_begin_us": longest_begin, "frame_end_us": longest_end,
+            "engine_begin_us": longest_end - between - engine,
+            "engine_end_us": longest_end - between,
+            "game_thread_cycles": cycles, "pre_cycles": pre_cycles, "engine_cycles": engine_cycles,
+            "between_cycles": between_cycles, "viewport_calls": viewport_calls,
+            "viewport_us": viewport_us, "viewport_cycles": viewport_cycles,
+        }
         if walk:
-            result["max_walk_cm"] = distance = float(values[13])
-            result["walk_input_ticks"] = input_ticks = int(values[14])
+            result["max_walk_cm"] = distance = float(values[27])
+            result["walk_input_ticks"] = input_ticks = int(values[28])
             moved = 50 <= distance <= 450 and input_ticks >= 10 if guest else distance == input_ticks == 0
             assert moved, interval_frame
         result["verified"] = True
