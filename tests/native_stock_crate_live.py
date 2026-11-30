@@ -1337,3 +1337,156 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         **({"doors": doors, "fixture_roll_setup": setup, "inventory_guid": claim["inventory_guid"],
             "inventory_sha256": claim["inventory_sha256"]} if cabinet else {}),
     })
+
+TRUNK_TARGETS = ("StaticMeshActor_488", "StaticMeshActor_1937",
+                 "Loot_Car_01_BP_C_1", "Loot_Car_01_BP_C_3", "Loot_Car_01_BP_C_5")
+TRUNK_STEM = "stock-host-trunk"
+
+
+async def stock_trunk_view(fixture, leaf):
+    raw = (await fixture.action(9, f"trunk-view|{leaf}")).decode("ascii").split("\t")
+    assert len(raw) == 8 and raw[0] == "stock-trunk-view", raw
+    _, crate, locked, looted, collision, *angles = raw
+    assert native_loot.resident_vehicle(crate, CROSSROADS) and crate.endswith(f":PersistentLevel.{leaf}"), raw
+    assert locked in {"0", "1"} and looted in {"0", "1"} and collision in {"0", "1", "2", "3"}, raw
+    rotation = list(map(float, angles))
+    assert all(map(math.isfinite, rotation)), raw
+    return {"crate": crate, "locked": locked == "1", "looted": looted == "1",
+            "collision": int(collision), "rotation": rotation}
+
+
+async def stock_trunk_opened(fixture, leaf, roll):
+    observed = None
+    try:
+        async with asyncio.timeout(10):
+            while True:
+                observed = await stock_trunk_view(fixture, leaf)
+                pitch, yaw, angle = observed["rotation"]
+                if (observed["crate"] == roll["crate"] and observed["looted"] and not observed["locked"]
+                        and observed["collision"] == 0 and abs(pitch) < .05 and abs(yaw) < .05
+                        and abs(angle - roll["lid_roll"]) < .05):
+                    return observed
+                await asyncio.sleep(.075)
+    except TimeoutError as error:
+        raise AssertionError(f"The exact stock trunk lid and trigger did not settle: {observed!r}") from error
+
+
+async def guest_host_trunk(shared, fixture, client, identity):
+    visit = identity["session"], identity["visit"], CROSSROADS, identity["pawn"]
+    assert client.stock_interaction_scope() == visit
+    before_files = fingerprint(client.bridge.process.profile)
+    ready = await wait_message(shared, f"b-{TRUNK_STEM}-ready.json", identity, timeout=15)
+    original = await stock_trunk_view(fixture, ready["leaf"])
+    assert original["crate"] == ready["stock"]["crate"] and not original["looted"], (original, ready)
+    runtime.write_json(shared / f"a-{TRUNK_STEM}-ready.json", {**identity, "stock": original})
+    stage = await wait_message(shared, f"b-{TRUNK_STEM}-stage.json", identity, timeout=15)
+    await await_stock_guest_prop_approach(client, stage["position"], identity=identity,
+                                          label="the guest's exact stock trunk approach")
+    runtime.write_json(shared / f"a-{TRUNK_STEM}-staged.json", identity)
+    result = await wait_message(shared, f"b-{TRUNK_STEM}-opened.json", identity, timeout=30)
+    roll = result["roll"]
+    assert (roll["opener"], roll["crate"]) == ("host", original["crate"]), roll
+    expected = {native_world_loot.crate_identity(roll["id"], row["guid"]): row["class_path"] for row in roll["items"]}
+
+    def projected():
+        current = client.gameplay.get(native_loot.STATE_KEY, {}).get(roll["crate"])
+        items = client.last_game.get(native_world_loot.KEY, {})
+        if client.stock_interaction_scope() != visit or current != roll or not expected.keys() <= items.keys():
+            return None
+        visible = {item: items[item] for item in expected}
+        assert all((row["id"], row["map"], row["pawn"], row["class_path"]) ==
+                   (key, CROSSROADS, identity["pawn"], expected[key]) for key, row in visible.items()), visible
+        return {"items": visible}
+
+    actual = await wait_for(projected, "the authoritative trunk roll and all matching guest loot replicas", timeout=12)
+    stock = await stock_trunk_opened(fixture, ready["leaf"], roll)
+    assert fingerprint(client.bridge.process.profile) == before_files and client.stock_interaction_scope() == visit
+    proof = {**identity, "leaf": ready["leaf"], "before": original, "after": stock, "roll": roll,
+             "projected": actual["items"], "save_files_unchanged": True}
+    runtime.write_json(shared / f"a-{TRUNK_STEM}-observed.json", proof)
+    restored = await wait_message(shared, f"b-{TRUNK_STEM}-restored.json", identity, timeout=14)
+    await await_stock_guest_prop_approach(client, stage["original"], identity=identity, tolerance=35.,
+                                          label="the guest's original stock trunk position")
+    assert math.dist(restored["guest"], stage["original"]) < 35 and fingerprint(client.bridge.process.profile) == before_files
+    runtime.write_json(shared / f"a-{TRUNK_STEM}-proof.json", {**proof, "verified": True, "restored": restored["guest"]})
+
+
+async def host_stock_trunk(shared, fixture, engine, host, identity, pawn, checkpoint):
+    baseline = checkpoint(engine)["revision"]
+    files = fingerprint(engine.profile, engine.session_directory)
+    started = time.time()
+    options = {}
+    for leaf in TRUNK_TARGETS:
+        stock = await stock_trunk_view(fixture, leaf)
+        options[leaf] = stock
+        if not stock["looted"] and not stock["locked"] and stock["collision"] in {1, 3}:
+            break
+    else:
+        raise AssertionError(f"No ready, unlocked authored Crossroads trunk in the bounded sample: {options!r}")
+    crate = stock["crate"]
+    assert crate not in host.party.get(native_loot.STATE_KEY, {})
+    runtime.write_json(shared / f"b-{TRUNK_STEM}-ready.json", {**identity, "leaf": leaf, "stock": stock, "candidates": options})
+    guest = await wait_message(shared, f"a-{TRUNK_STEM}-ready.json", identity, timeout=12)
+    assert guest["stock"]["crate"] == crate and not guest["stock"]["looted"]
+    attempts = []
+    failure = None
+    restored = None
+    try:
+        staged = (await fixture.action(9, f"trunk-stage|{leaf}|{pawn}")).decode("ascii").split("\t")
+        assert len(staged) == 7 and staged[0] == "stock-trunk-staged", staged
+        stage = {**identity, "position": list(map(float, staged[1:4])), "original": list(map(float, staged[4:]))}
+        runtime.write_json(shared / f"b-{TRUNK_STEM}-stage.json", stage)
+        await wait_message(shared, f"a-{TRUNK_STEM}-staged.json", identity, timeout=10)
+        for turn in (0, 45, -45, 90, -90, 135, -135, 180):
+            raw = await fixture.action(9, f"trunk-press|{leaf}|{turn}")
+            attempts.append([turn, raw.decode("ascii", errors="replace")])
+            if raw == PRESSED:
+                break
+            # An unverified accepted dispatch must never be tried from a second approach.
+            assert raw in {b"door_fixture_stock_focus_missed_exact_knob", b"door_fixture_guest_not_at_knob",
+                           b"door_fixture_stock_input_not_ready"} or raw.startswith(
+                               b"crate_fixture_stock_approach_not_found:"), attempts
+        else:
+            raise AssertionError(f"No exact stock host F focus on {crate}: {attempts!r}")
+        runtime.write_json(shared / f"b-{TRUNK_STEM}-input.json", {
+            **identity, "leaf": leaf, "crate": crate, "attempts": attempts, "stock_press": raw.decode("ascii")})
+
+        def stock_event():
+            for row in worker_events(host.control, since=started):
+                if (row.get("crate") == crate and row.get("input_source") == "resident_stock_input"
+                        and row["event"] in {"native_stock_crate_interaction", "native_stock_crate_interaction_rejected"}):
+                    assert row["event"] == "native_stock_crate_interaction", row
+                    return row
+            return None
+
+        event = await wait_for(stock_event, "the authoritative host stock trunk F roll", timeout=15)
+        roll = host.party[native_loot.STATE_KEY][crate]
+        public = native_loot.public_roll(roll)
+        assert (roll["id"], roll["opener"], roll["map"]) == (event["operation_id"], "host", CROSSROADS)
+        assert roll["escrow"]["pending"] and "lid_roll" in public
+        actual = await stock_trunk_opened(fixture, leaf, public)
+        runtime.write_json(shared / f"b-{TRUNK_STEM}-opened.json", {**identity, "roll": public, "stock": actual})
+        peer = await wait_message(shared, f"a-{TRUNK_STEM}-observed.json", identity, timeout=24)
+        assert peer["roll"] == public and peer["after"]["crate"] == crate and peer["save_files_unchanged"]
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        if host.zone_epoch == identity["visit"] and host.last_game.get("map") == CROSSROADS:
+            try:
+                raw_restore = (await fixture.action(9, "trunk-restore")).decode("ascii").split("\t")
+                assert len(raw_restore) == 7 and raw_restore[0] == "stock-trunk-restored", raw_restore
+                restored = {"host": list(map(float, raw_restore[1:4])), "guest": list(map(float, raw_restore[4:]))}
+                runtime.write_json(shared / f"b-{TRUNK_STEM}-restored.json", {**identity, **restored})
+            except (AssertionError, OSError, RuntimeError, TimeoutError, ValueError) as error:
+                if failure is None:
+                    raise
+                failure.add_note(f"Original trunk test party positions did not restore: {error!r}")
+    guest = await wait_message(shared, f"a-{TRUNK_STEM}-proof.json", identity, timeout=16)
+    assert guest["verified"] and guest["roll"] == public and restored
+    mirror = assert_checkpoint_unchanged(engine, checkpoint, baseline, files)
+    runtime.write_json(shared / f"b-{TRUNK_STEM}-proof.json", {
+        **identity, "verified": True, "host_pid": engine.pid, "leaf": leaf, "stock_press": PRESSED.decode("ascii"),
+        "event": event, "before": stock, "after": actual, "roll": public, "restored": restored,
+        "checkpoint_revision": baseline, "checkpoint_unchanged": True, "prior_checkpoint_mirror": mirror,
+    })

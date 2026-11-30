@@ -395,6 +395,143 @@ namespace
         return std::format("crate_fixture_stock_approach_not_found:floor={},teleports={}", floor_count, moves);
     }
 
+    struct StockTrunkApproach
+    {
+        U::FWeakObjectPtr world, driver, pawn, guest, connection;
+        U::FVector position, guest_position;
+        U::FRotator facing, guest_facing;
+    };
+    StockTrunkApproach stock_trunk_approach;
+
+    std::string stock_trunk_probe(const Seat& seat, std::string_view request, Role role)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        const auto split = request.find('|');
+        const auto verb = request.substr(0, split);
+        const bool host = role == Role::host;
+        if (!stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
+            object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != object_field(pawn, STR("Save")))
+            return "stock-trunk-seat-unavailable";
+        const bool same_stage = stock_trunk_approach.world.Get() == world &&
+            stock_trunk_approach.driver.Get() == seat.driver.Get() && stock_trunk_approach.pawn.Get() == pawn;
+        if (verb == "trunk-restore" && split == request.npos && host)
+        {
+            if (!same_stage) return "stock-trunk-restore-scope-unavailable";
+            const auto scope = stock_trunk_approach;
+            const auto roster = session::observe_host_roster(world, stock_crossroads_crate_map, seat.controller.Get(), pawn, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1 || roster.roster->driver != scope.driver.Get())
+                return "stock-trunk-restore-roster-unavailable";
+            const auto& peer = roster.roster->guests.front();
+            if (!peer.pawn || peer.state != session::RosterMemberState::ready ||
+                peer.pawn != scope.guest.Get() || peer.connection != scope.connection.Get())
+                return "stock-trunk-restore-guest-changed";
+            if (!pawn->K2_TeleportTo(scope.position, scope.facing) ||
+                !stock_fixture_restore_guest_pose(seat, peer.pawn, scope.guest_position, scope.guest_facing))
+                return "stock-trunk-restore-unavailable";
+            const auto actual = pawn->K2_GetActorLocation();
+            const auto position = scope.position;
+            if (std::hypot(actual.X() - position.X(), actual.Y() - position.Y(), actual.Z() - position.Z()) >= 35.)
+                return "stock-trunk-restore-position-mismatch";
+            const auto guest_position = peer.pawn->K2_GetActorLocation();
+            stock_trunk_approach = {};
+            return std::format("stock-trunk-restored\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}",
+                actual.X(), actual.Y(), actual.Z(), guest_position.X(), guest_position.Y(), guest_position.Z());
+        }
+        if (split == request.npos) return "stock-trunk-argument";
+        const auto target = request.substr(split + 1);
+        const auto extra = target.find('|');
+        const auto leaf = target.substr(0, extra);
+        using namespace silverfish::authored_loot;
+        const StockClass* type{};
+        if (leaf == "StaticMeshActor_1937") type = &car_02;
+        else if (leaf == "StaticMeshActor_488" || leaf == "Loot_Car_01_BP_C_1" ||
+                 leaf == "Loot_Car_01_BP_C_3" || leaf == "Loot_Car_01_BP_C_5") type = &car_01;
+        if (!type) return "stock-trunk-unknown-placement";
+        const auto path = world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(leaf).c_str();
+        auto* crate = find<U::UObject>(path.c_str());
+        const auto* profile = silverfish::shared_loot::authored_profile(crate);
+        if (!profile || profile->stock_class != type || !exact(crate, type->actor_class) ||
+            silverfish::shared_loot::authored_crate_world(crate) != world || crate->GetPathName() != path ||
+            !crate->HasAnyFlags(U::RF_WasLoaded)) return "stock-trunk-exact-placement-unavailable";
+        const auto name = RC::to_utf8_string(crate->GetFullName());
+        auto* looted = field<U::FBoolProperty>(crate, STR("Looted"));
+        auto* locked = field<U::FBoolProperty>(crate, STR("Locked"));
+        auto* lid = object_field(crate, STR("SM_Prop_Cabinet_Small_Door_01"));
+        auto* angles = field<U::FStructProperty>(lid, STR("RelativeRotation"));
+        auto* box = object_field(crate, STR("Box"));
+        if (!locked || !looted || !exact(lid, STR("/Script/Engine.StaticMeshComponent")) ||
+            lid->GetOuterPrivate() != crate || !angles || angles->GetSize() != sizeof(U::FRotator) ||
+            angles->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator")))
+            return "stock-trunk-state-schema-unavailable";
+
+        const bool opened = looted->GetPropertyValueInContainer(crate);
+        const bool secured = locked->GetPropertyValueInContainer(crate);
+        auto* box_type = find<U::UClass>(stock_box_type);
+        if (!box_type) return "stock-trunk-box-schema-unavailable";
+        const auto boxes = static_cast<U::AActor*>(crate)->K2_GetComponentsByClass(box_type);
+        if (boxes.Num() < 0 || boxes.Num() > 16) return "stock-trunk-box-count-unavailable";
+        const bool owned_box = exact(box, stock_box_type) && box->GetOuterPrivate() == crate &&
+            std::ranges::find(boxes, box) != boxes.end();
+        int collision = 0;
+        if (owned_box)
+        {
+            namespace reflected = silverfish::weather_reflection;
+            reflected::Call query{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+            auto* mode = query.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+            if (!mode) return "stock-trunk-collision-schema-unavailable";
+            query.invoke(box);
+            collision = mode->GetPropertyValueInContainer(query.data.data());
+        }
+        if (verb == "trunk-view" && extra == target.npos)
+        {
+            const auto pose = *angles->ContainerPtrToValuePtr<U::FRotator>(lid);
+            return std::format("stock-trunk-view\t{}\t{}\t{}\t{}\t{:.6f}\t{:.6f}\t{:.6f}", name,
+                secured ? 1 : 0, opened ? 1 : 0, collision, pose.GetPitch(), pose.GetYaw(), pose.GetRoll());
+        }
+        if (!host || extra == target.npos || opened || secured || !owned_box || !collision)
+            return "stock-trunk-press-unavailable";
+        const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!center) return "stock-trunk-location-unavailable";
+        const auto argument = target.substr(extra + 1);
+        if (verb == "trunk-stage")
+        {
+            const auto roster = session::observe_host_roster(world, stock_crossroads_crate_map, seat.controller.Get(), pawn, 1);
+            if (same_stage || !roster.roster || roster.roster->guests.size() != 1 ||
+                roster.roster->driver != seat.driver.Get()) return "stock-trunk-stage-roster-unavailable";
+            const auto& peer = roster.roster->guests.front();
+            if (!peer.pawn || peer.state != session::RosterMemberState::ready || peer.pawn_name != argument ||
+                !bool_field(peer.pawn, STR("Dead"), false)) return "stock-trunk-stage-guest-unavailable";
+            const auto grounded = [](U::AActor* actor) {
+                auto* movement = object_field(actor, STR("CharacterMovement"));
+                auto* mode = field<U::FByteProperty>(movement, STR("MovementMode"));
+                return exact(movement, STR("/Script/Engine.CharacterMovementComponent")) &&
+                    movement->GetOuterPrivate() == actor && mode &&
+                    (mode->GetPropertyValueInContainer(movement) == 1 || mode->GetPropertyValueInContainer(movement) == 2);
+            };
+            if (!grounded(pawn) || !grounded(peer.pawn)) return "stock-trunk-original-pose-unavailable";
+            stock_trunk_approach = {world, seat.driver, pawn, peer.pawn, peer.connection,
+                pawn->K2_GetActorLocation(), peer.pawn->K2_GetActorLocation(),
+                pawn->K2_GetActorRotation(), peer.pawn->K2_GetActorRotation()};
+            const auto staged = stock_crate_approach(peer.pawn, pawn, crate, box, *center, false);
+            if (staged != "stock_crate_approach_positioned") return staged;
+            if (!stock_fixture_publish_guest_pose(seat, peer.pawn)) return "stock-trunk-guest-position-unavailable";
+            const auto position = peer.pawn->K2_GetActorLocation();
+            const auto origin = stock_trunk_approach.guest_position;
+            return std::format("stock-trunk-staged\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}",
+                position.X(), position.Y(), position.Z(), origin.X(), origin.Y(), origin.Z());
+        }
+
+        if (verb != "trunk-press" || !same_stage) return "stock-trunk-press-unavailable";
+        constexpr std::array<std::string_view, 8> turns{"0", "45", "-45", "90", "-90", "135", "-135", "180"};
+        constexpr std::array degrees{0, 45, -45, 90, -90, 135, -135, 180};
+        const auto direction = std::ranges::find(turns, argument);
+        if (direction == turns.end()) return "stock-trunk-approach-unavailable";
+        const auto placed = stock_crate_approach(pawn, pawn, crate, box, *center, false, degrees[direction - turns.begin()]);
+        if (placed != "stock_crate_approach_positioned") return placed;
+        return std::string(silverfish::stock_door_fixture::press_host(pawn, box, *center, stock_crate_flag));
+    }
+
     std::string stock_crate_pickup(const Seat& seat, std::string_view actor_name)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -1137,6 +1274,8 @@ namespace
         const bool crossroads = map == stock_crossroads_crate_map;
         if ((!crossroads && map != stock_crate_map) || !bool_field(pawn, STR("Dead"), false))
             return "crate_fixture_wrong_stock_world";
+        if (crossroads && request.action == 9 && request.pawn.starts_with("trunk-"))
+            return stock_trunk_probe(seat, request.pawn, role);
         if (role == Role::client && !crossroads && request.action == 13) return stock_crate_pickup(seat, request.pawn);
         if (role == Role::client && request.action == 14) return stock_crate_inventory(seat, request.pawn);
 

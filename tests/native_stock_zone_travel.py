@@ -66,6 +66,7 @@ CROSSROADS_TRANSPORT_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
 CROSSROADS_STATUS_MEMORY_TRIAL = False
 CROSSROADS_BLUEPRINT_TIMING_TRIAL = False
 CROSSROADS_NATURAL_COLLECTION_TRIAL = False
+AUTHORED_TRUNK_TRIAL = False
 CROSSROADS_TIMING_TIMEOUT = (26 + 18 * CROSSROADS_STATUS_MEMORY_TRIAL
                              + 48 * CROSSROADS_BLUEPRINT_TIMING_TRIAL + 27 * CROSSROADS_NATURAL_COLLECTION_TRIAL)
 PARTY_RECOVERY_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"
@@ -3594,6 +3595,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             await crates.run_optional(shared, identity, "a", crates.guest(
                 shared, fixture, client, identity, crate=crates.CROSSROADS_CRATE, name="crossroads-crate"),
                 name="crossroads-crate", area=CROSSROADS)
+            if AUTHORED_TRUNK_TRIAL:
+                from ._native_stock_door_live_fixture import run_optional
+
+                await run_optional(shared, identity, "a", crates.guest_host_trunk(
+                    shared, fixture, client, identity), name="host-trunk", area=CROSSROADS, timeout=85)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -4337,6 +4343,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await crates.run_optional(shared, guest, "b", crates.host(
                 shared, fixture, engine, host, guest, character, pawn, checkpoint,
                 crate=crates.CROSSROADS_CRATE, name="crossroads-crate"), name="crossroads-crate", area=CROSSROADS)
+            if AUTHORED_TRUNK_TRIAL:
+                from ._native_stock_door_live_fixture import run_optional
+
+                await run_optional(shared, guest, "b", crates.host_stock_trunk(
+                    shared, fixture, engine, host, guest, pawn, checkpoint), name="host-trunk", area=CROSSROADS, timeout=85)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
