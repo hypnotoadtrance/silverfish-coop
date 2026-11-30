@@ -277,7 +277,7 @@ namespace
         resident_sewer_host, resident_sewer_guest,
         resident_rest_inspect, resident_rest_apply,
         resident_crate_roll, resident_host_crate_open, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
-        resident_runtime_crate_project, resident_runtime_crate_retire, resident_crate_replenishment,
+        resident_crate_project, resident_runtime_crate_retire, resident_crate_replenishment,
         resident_placed_claim, resident_placed_view, resident_placed_respawns, resident_drop_escrow,
         resident_transport_stock, resident_rest_travel,
         resident_cube_options, resident_dream_stock,
@@ -472,7 +472,7 @@ namespace
         std::pair{bag_frame_action.data(), NativeCommand::resident_bag_frame},
         std::pair{bag_apply_action.data(), NativeCommand::resident_bag_apply},
         std::pair{"native-loot-roll-local", NativeCommand::resident_crate_roll},
-        std::pair{"native-resident-runtime-crate-project", NativeCommand::resident_runtime_crate_project},
+        std::pair{"native-resident-crate-project", NativeCommand::resident_crate_project},
         std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
         std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
         std::pair{"native-world-loot-present-claim", NativeCommand::resident_world_loot_claim},
@@ -5766,7 +5766,7 @@ namespace
         namespace save = silverfish::native_save_scope;
         const bool rolling = action == NativeCommand::resident_crate_roll;
         const bool opening = action == NativeCommand::resident_host_crate_open;
-        const bool projecting = action == NativeCommand::resident_runtime_crate_project;
+        const bool projecting = action == NativeCommand::resident_crate_project;
         const bool replenishment = action == NativeCommand::resident_crate_replenishment;
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
@@ -5817,8 +5817,8 @@ namespace
             const bool applied = visit && !connection->pawns.empty() &&
                 *requested == std::array{visit->session, visit->visit, visit->scope, std::string_view{connection->pawns.front().name}} &&
                 tail.starts_with("session\tclient\tconnected\t" + area + "\t") &&
-                loot::project_resident_runtime_crate(world, connection->pawns.front().actor, crate);
-            observe_resident_ack(fields[0], applied ? save::TitleResult{true, true, "stock runtime crate projected"}
+                loot::project_resident_crate(world, connection->pawns.front().actor, crate);
+            observe_resident_ack(fields[0], applied ? save::TitleResult{true, true, "stock crate projected"}
                 : save::TitleResult{false, false, "native_loot_crate_input_scope_unavailable"});
             append_loot_columns(output, {"schema", "1"});
             append_loot_columns(output, {"seq", std::to_string(sequence)});

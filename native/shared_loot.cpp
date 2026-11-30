@@ -2018,8 +2018,11 @@ namespace silverfish::shared_loot
         const auto* profile = resident_crate_profile(actor, world);
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* stock = object_field(instance, STR("SaveSlot_Ref"));
+        const bool placed = profile && !profile->runtime_id && actor->HasAnyFlags(Unreal::RF_WasLoaded) &&
+            static_cast<Unreal::AActor*>(actor)->GetLevel() == object_field(world, STR("PersistentLevel"));
         if (!profile || !crate_on_seat(actor, world, guest, profile) || !live(pawn) ||
-            (guest ? !profile->runtime_id || !native_interaction_input::is_resident_pawn(pawn, false) : !authority(pawn, world)) ||
+            (guest ? (!profile->runtime_id && !placed) || !native_interaction_input::is_resident_pawn(pawn, false)
+                   : !authority(pawn, world)) ||
             !live(stock) ||
             object_field(pawn, STR("Save")) != stock || object_field(actor, STR("As Game Instance FP")) != instance ||
             !check_crate_settings(actor, profile) ||
@@ -2108,9 +2111,9 @@ namespace silverfish::shared_loot
         return exhaust_resident_crate(world, actor, pawn, false);
     }
 
-    bool project_resident_runtime_crate(Unreal::UWorld* world, Unreal::UObject* pawn, std::string_view name)
+    bool project_resident_crate(Unreal::UWorld* world, Unreal::UObject* pawn, std::string_view name)
     {
-        auto* crate = find_runtime_container(world, name);
+        auto* crate = find_resident_crate(world, name);
         return crate && exhaust_resident_crate(world, crate, pawn, true).empty();
     }
 

@@ -76,7 +76,7 @@ namespace silverfish::shared_loot
     bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         RC::Unreal::UObject* pawn);
-    bool project_resident_runtime_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, std::string_view name);
+    bool project_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, std::string_view name);
     void append_resident_runtime_crates(std::string&, const session_observation::Snapshot&,
         session_observation::Seat, std::string_view visit);
     void clear_resident_runtime_crates(session_observation::Seat);
