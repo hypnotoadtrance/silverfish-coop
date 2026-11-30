@@ -5023,7 +5023,10 @@ class Bridge:
         fields = (uuid.uuid4().hex, action, *arguments)
         if timing is not None:
             timing["bridge_ticket"] = fields[0]
-        long_fields = (range(8 if self.resident_host_native_status else 7, len(fields), 3)
+        first_adopt_payload = 7
+        if action == native_crate_outcome.ADOPT and self.resident_host_native_status:
+            first_adopt_payload += 2 if len(fields) > 6 and fields[6].startswith("lid=") else 1
+        long_fields = (range(first_adopt_payload, len(fields), 3)
                        if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
                        (5, 6) if action == native_board_contract.MENU_OPEN else
                        (5,) if action == native_inventory_grant.APPLY and self.local_bridge is not None else
