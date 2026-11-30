@@ -648,23 +648,30 @@ class GuestView:
             # A missing stock copy can still initialize while the visit is loading.
             return
 
-    async def project_authored_quests(self, client, frame, scope):
-        if (self._quest_projecting or not self._observe(client, scope) or not isinstance(frame, dict)
-                or (frame.get("epoch"), frame.get("map")) != scope[1:3]
-                or not isinstance(items := frame.get("items"), dict) or len(items) > _QUEST_LIMIT
-                or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE):
-            return
+    @staticmethod
+    def _authored_quest_items(frame, scope):
+        if (not isinstance(frame, dict) or (frame.get("epoch"), frame.get("map")) != scope[1:3]
+                or not isinstance(items := frame.get("items"), dict) or len(items) > _QUEST_LIMIT):
+            return None
         for source, row in items.items():
             if (not isinstance(row, dict) or not _quest_source(scope[2], source, row.get("class_path"), row.get("quest"))
                     or not valid_item_transform(row.get("transform"))):
-                return
+                return None
+        return items
+
+    async def project_authored_quests(self, client, frame, scope):
+        if (self._quest_projecting or not self._observe(client, scope)
+                or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE
+                or (items := self._authored_quest_items(frame, scope)) is None):
+            return
         self._quest_projecting = True
         try:
-            await self._project_authored_quests(client, scope, items)
+            await self._project_authored_quests(client, scope, frame, items)
         finally:
             self._quest_projecting = False
 
-    async def _project_authored_quests(self, client, scope, items):
+    async def _project_authored_quests(self, client, scope, frame, items):
+        binding = self.scope
         now = time.monotonic()
         current = items.keys() - self.confirmed.keys()
         tracked = current | self._quest_placements.keys()
@@ -686,10 +693,20 @@ class GuestView:
             if not same or now - refreshed >= _QUEST_RENEWAL:
                 due.append((attempt, source, row, previous))
 
+        latest_frame, latest_items = frame, items
         for _, source, row, previous in sorted(due)[:_QUEST_BATCH]:
-            if not self._observe(client, scope) or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE:
+            if (not self._observe(client, scope) or self.scope != binding
+                    or time.monotonic() - client.gameplay_seen >= _QUEST_MAX_AGE):
                 break
-            if row is not None and source in self.confirmed:
+            # A newer authenticated frame can arrive while a native command is pending.
+            authenticated = client.gameplay.get(native_loose_pickup.QUEST_FRAME)
+            if authenticated is not latest_frame:
+                latest_frame = authenticated
+                latest_items = self._authored_quest_items(latest_frame, scope)
+            if latest_items is None:
+                break
+            desired = None if source in self.confirmed else latest_items.get(source)
+            if row != desired:
                 continue
             self._quest_attempts[source] = time.monotonic()
             selected = row if row is not None else previous

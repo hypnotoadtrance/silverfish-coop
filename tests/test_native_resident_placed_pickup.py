@@ -551,7 +551,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             LocalCommandNotSubmitted(), {"status": "placed"}, {"status": "cleared"},
         ]))
         client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
-                                 gameplay_seen=100.)
+                                 gameplay_seen=100., gameplay={native_loose_pickup.QUEST_FRAME: frame})
         view = pickup.GuestView()
         with patch.object(pickup.time, "monotonic", return_value=100.):
             await view.project_authored_quests(client, {**frame, "epoch": NEXT_EPOCH}, scope)
@@ -582,7 +582,8 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             pickup.PickupRefused("native_quest_placement_identity_unqualified"), {"status": "placed"},
         ]))
         client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
-                                 last_game={"save_scope": SAVE}, gameplay_seen=100.)
+                                 last_game={"save_scope": SAVE}, gameplay_seen=100.,
+                                 gameplay={native_loose_pickup.QUEST_FRAME: frame})
         view = pickup.GuestView()
         with patch.object(pickup.time, "monotonic", return_value=100.):
             await view.project_authored_quests(client, frame, scope)
@@ -590,9 +591,76 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             await view.project_authored_quests(client, frame, scope)
             bridge.command.assert_awaited_once()
             changed = {**HANDOFF, "transform": {**DROP_POSE, "position": [1, 2, 3]}}
-            await view.project_authored_quests(client, {**frame, "items": {HANDOFF_SOURCE: changed}}, scope)
+            latest = {**frame, "items": {HANDOFF_SOURCE: changed}}
+            client.gameplay[native_loose_pickup.QUEST_FRAME] = latest
+            await view.project_authored_quests(client, latest, scope)
             self.assertEqual(view._quest_placements[HANDOFF_SOURCE][0], changed)
             self.assertEqual(bridge.command.await_count, 2)
+
+    async def test_quest_batch_rechecks_the_latest_desired_row_before_each_place(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        other = HANDOFF_SOURCE.replace("_C_1", "_C_2")
+        extra = HANDOFF_SOURCE.replace("_C_1", "_C_3")
+        key = native_loose_pickup.QUEST_FRAME
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF, other: HANDOFF}}
+        changed = {**HANDOFF, "transform": {**DROP_POSE, "position": [1, 2, 3]}}
+        for label, latest, result in (
+            ("removed", {**frame, "items": {}}, [HANDOFF_SOURCE]),
+            ("relocated", {**frame, "items": {other: changed}}, [HANDOFF_SOURCE]),
+            ("unavailable", None, [HANDOFF_SOURCE]),
+            ("different visit", {**frame, "epoch": NEXT_EPOCH}, [HANDOFF_SOURCE]),
+            ("different save", frame, [HANDOFF_SOURCE]),
+            ("equivalent row and unrelated change",
+             {**frame, "items": {other: {**HANDOFF, "transform": dict(DROP_POSE)}, extra: HANDOFF}},
+             [HANDOFF_SOURCE, other]),
+        ):
+            with self.subTest(label=label):
+                async def apply(*args, **options):
+                    if args[6] == HANDOFF_SOURCE:
+                        client.gameplay = {key: latest}
+                        client.gameplay_seen = time.monotonic()
+                        if label == "different save":
+                            client.last_game["save_scope"] = NEXT_EPOCH
+                    return {"status": "placed"}
+
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=apply))
+                client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
+                                         last_game={"save_scope": SAVE}, gameplay_seen=time.monotonic(),
+                                         gameplay={key: frame})
+                view = pickup.GuestView()
+                await view.project_authored_quests(client, frame, scope)
+                self.assertEqual([call.args[6] for call in bridge.command.await_args_list], result)
+                if label == "relocated":
+                    self.assertNotIn(other, view._quest_attempts)
+                    await view.project_authored_quests(client, latest, scope)
+                    self.assertEqual(bridge.command.await_args.args[6], other)
+                    self.assertTrue(bridge.command.await_args.args[10].startswith("1.000000,2.000000,3.000000,"))
+
+    async def test_quest_batch_clears_removals_but_skips_a_reappearing_source(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        other = HANDOFF_SOURCE.replace("_C_1", "_C_2")
+        key = native_loose_pickup.QUEST_FRAME
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF, other: HANDOFF}}
+
+        async def apply(*args, **options):
+            if args[8] == "clear-quest":
+                client.gameplay = {key: {**frame, "items": {other: HANDOFF}}}
+                return {"status": "cleared"}
+            return {"status": "placed"}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=apply))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
+                                 last_game={"save_scope": SAVE}, gameplay_seen=100., gameplay={key: frame})
+        view = pickup.GuestView()
+        with patch.object(pickup.time, "monotonic", return_value=100.):
+            await view.project_authored_quests(client, frame, scope)
+        with patch.object(pickup.time, "monotonic", return_value=100.5):
+            empty = {**frame, "items": {}}
+            client.gameplay[key] = empty
+            await view.project_authored_quests(client, empty, scope)
+        self.assertEqual([(call.args[6], call.args[8]) for call in bridge.command.await_args_list],
+                         [(HANDOFF_SOURCE, "place-quest"), (other, "place-quest"), (HANDOFF_SOURCE, "clear-quest")])
+        self.assertEqual(view._quest_placements, {other: (HANDOFF, 100.)})
 
     async def test_stale_publication_cannot_restore_confirmed_sources(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
