@@ -1501,6 +1501,18 @@ namespace
         return true;
     }
 
+    bool show_resident_authored_quest(U::UWorld* world, ResidentAuthoredQuestActor& entry, const DropPose& pose)
+    {
+        const auto witness = entry.actor;
+        auto* actor = U::Cast<U::AActor>(witness.Get());
+        if (!actor || !set_quest_placement_pose(actor, pose) || witness.Get() != actor) return false;
+        if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
+        if (witness.Get() != actor) return false;
+        if (hidden_drop(actor)) actor->SetActorHiddenInGame(false);
+        return witness.Get() == actor && resident_quest_identity(world, entry) && resident_visible(actor) &&
+            same_placement_pose(read_drop_pose(actor), pose);
+    }
+
     void clear_resident_authored_quests()
     {
         auto& state = resident_authored_quests;
@@ -1512,8 +1524,10 @@ namespace
                 if (!hide_resident_authored_quest(world, entry)) continue;
                 auto* actor = static_cast<U::AActor*>(entry.actor.Get());
                 if (!actor) continue;
-                actor->SetActorEnableCollision(entry.original_collision);
-                actor->SetActorHiddenInGame(entry.original_hidden);
+                if (actor->GetActorEnableCollision() != entry.original_collision)
+                    actor->SetActorEnableCollision(entry.original_collision);
+                if (entry.actor.Get() == actor && hidden_drop(actor) != entry.original_hidden)
+                    actor->SetActorHiddenInGame(entry.original_hidden);
             }
         }
         state = {};
@@ -1625,16 +1639,8 @@ namespace
         auto* entry = bind_resident_authored_quest(world, item);
         if (!entry || (state.seat.host && !entry->retired)) return;
         if (!entry->retired && entry->projected && Clock::now() < entry->expires &&
-            preview_for(world, item) == resident_previews.end())
-        {
-            auto* actor = static_cast<U::AActor*>(item);
-            if (set_quest_placement_pose(actor, entry->applied) && entry->actor.Get() == actor)
-            {
-                if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
-                if (hidden_drop(actor)) actor->SetActorHiddenInGame(false);
-                if (resident_visible(actor)) return;
-            }
-        }
+            preview_for(world, item) == resident_previews.end() &&
+            show_resident_authored_quest(world, *entry, entry->applied)) return;
         if (!entry->projected || preview_for(world, item) == resident_previews.end())
             (void)hide_resident_authored_quest(world, *entry);
     }
@@ -4324,14 +4330,7 @@ namespace silverfish::native_authored_pickup
         auto* actor = static_cast<U::AActor*>(item);
         if (!entry->projected) entry->baseline = read_drop_pose(actor);
         entry->projected = true;
-        const bool moved = set_quest_placement_pose(actor, *pose);
-        if (moved && entry->actor.Get() == actor)
-        {
-            if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
-            if (entry->actor.Get() == actor && hidden_drop(actor)) actor->SetActorHiddenInGame(false);
-        }
-        if (!moved || !resident_quest_identity(world, *entry) || !resident_visible(actor) ||
-            !same_placement_pose(read_drop_pose(actor), *pose))
+        if (!show_resident_authored_quest(world, *entry, *pose))
         {
             (void)hide_resident_authored_quest(world, *entry);
             return "native_quest_placement_view_unverified";
