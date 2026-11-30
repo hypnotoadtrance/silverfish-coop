@@ -19,6 +19,8 @@ from .native_map_preflight import valid_campaign_package
 ACTION = "native-resident-placed-pickup"
 VIEW = "native-resident-placed-pickup-view"
 RESPAWNS = "native-resident-placed-respawns"
+RESPAWN_STATUS = "native-resident-placed-respawn-revision"
+RESPAWN_REVISION = "native_resident_placed_respawn_revision"
 FRAME = "native_resident_placed_pickups"
 HOST_INPUT = b"native-resident-placed-pickup-host\t"
 GUEST_INPUT = b"native-resident-placed-pickup-guest\t"
@@ -328,6 +330,8 @@ class HostClaims:
                 self._retirements.pop(source, None)
             else:
                 self._retirements.move_to_end(source)
+        if host.last_game.get(RESPAWN_REVISION) == self._stock_revision:
+            return
         ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
         try:
             observed = await bridge.command(RESPAWNS, scope, area, pawn, str(self._stock_revision),

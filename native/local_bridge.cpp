@@ -4303,6 +4303,8 @@ namespace
                 {
                     loot::append_resident_runtime_crates(frame, connection, session::Seat::host, scope);
                     loot::append_resident_host_vehicle_lid(frame, connection.world);
+                    frame.append("native-resident-placed-respawn-revision\t").append(
+                        std::to_string(placed_pickup::resident_stock_respawn_revision(connection.world))).push_back('\n');
                     namespace mindcore = silverfish::native_mindcore;
                     namespace carry = silverfish::native_mindcore_carry;
                     append_resident_scientist_progress(frame, observation->map, save);

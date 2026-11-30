@@ -10,7 +10,7 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import guest_request_scope, native_loot, native_world_loot, runtime, service
+from tools.silverfish import guest_request_scope, native_loot, native_resident_placed_pickup, native_world_loot, runtime, service
 from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT, INPUT_LIMIT, LocalBridge, LocalCommandNotSubmitted
 from tools.silverfish.control import Control
 from tools.silverfish.travel import OBSERVATORY
@@ -809,6 +809,16 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
                         status.replace("native-save-scope\t-\n", ""),
                         status.replace("\tidle\tready", "\tclient\tconnected")):
             self.assertIsNone(bridge._parse_status(invalid))
+
+    def test_placed_respawn_revision_is_optional_and_only_applies_to_hosting(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        tag, key = native_resident_placed_pickup.RESPAWN_STATUS, native_resident_placed_pickup.RESPAWN_REVISION
+        frame = f"schema\t1\nseq\t10\nsession\thost\thosting\t{OBSERVATORY}\t1\t0\n"
+        self.assertEqual(bridge._parse_status(frame + f"{tag}\t45\n")[key], 45)
+        self.assertNotIn(key, bridge._parse_status(frame))
+        for invalid in ("0", "-1", "not-a-revision"):
+            self.assertNotIn(key, bridge._parse_status(frame + f"{tag}\t{invalid}\n"))
+        self.assertNotIn(key, bridge._parse_status(frame.replace("host\thosting", "client\tconnected") + f"{tag}\t45\n"))
 
     async def test_embedded_inputs_wake_worker_without_reading_stale_file_input(self):
         with TemporaryDirectory() as temporary:

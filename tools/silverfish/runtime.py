@@ -3714,6 +3714,9 @@ class Bridge:
                     data[native_stock_quest_journal.PHOTO_VISIT] = visit
                 elif fields == ["native-resident-stock-inventory-drops", "1"] and data.get("state") in {"hosting", "connected"}:
                     data[native_resident_inventory_drop.CAPABILITY] = True
+                elif (fields[0] == native_resident_placed_pickup.RESPAWN_STATUS and len(fields) == 2
+                      and data.get("state") == "hosting" and (revision := _held_input_sequence(fields[1]))):
+                    data[native_resident_placed_pickup.RESPAWN_REVISION] = revision
                 elif fields == ["native-buried-birth-pending", "1"] and data.get("state") == "hosting":
                     data["native_buried_birth_pending"] = True
                 elif fields[0] == "native-world-loot-capability" and len(fields) == 2 and fields[1] in {"1", "2"}:

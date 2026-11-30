@@ -2947,7 +2947,7 @@ namespace
     {
         U::FWeakObjectPtr actor;
         std::string class_path;
-        std::optional<bool> available;
+        bool available{};
     };
     std::map<std::string, ResidentRespawn, std::less<>> resident_respawns;
     std::map<U::AActor*, U::FWeakObjectPtr> pending_streamed_respawns;
@@ -3018,15 +3018,13 @@ namespace
         if (const auto prior = resident_respawns.find(source); prior != resident_respawns.end())
         {
             prior->second.actor = actor;
-            if (prior->second.class_path != class_path) prior->second.available.reset();
             prior->second.class_path = std::move(class_path);
-            resident_respawns_dirty = true;
         }
         else if (resident_respawns.size() < maximum_resident_respawns)
-        {
             resident_respawns.emplace(std::move(source), ResidentRespawn{actor, std::move(class_path), {}});
-            resident_respawns_dirty = true;
-        }
+        else return;
+        ++resident_respawn_revision;
+        resident_respawns_dirty = true;
     }
 
     std::wstring streamed_temporary_key(std::string_view source)
@@ -4287,6 +4285,11 @@ namespace silverfish::native_authored_pickup
         return U::IsInGameThreadRaw() && live(actor) && live(world) ? stock_actor_save_flag(actor, world) : std::string{};
     }
 
+    std::uint64_t resident_stock_respawn_revision(U::UWorld* world)
+    {
+        return respawn_world.Get() == world ? resident_respawn_revision : 1;
+    }
+
     std::optional<StockRespawnFrame> resident_stock_respawns(U::UWorld* world, U::UObject* canonical,
         std::uint64_t known_revision)
     {
@@ -4297,19 +4300,12 @@ namespace silverfish::native_authored_pickup
             return StockRespawnFrame{1, {}};
         if (resident_respawns_dirty)
         {
-            bool changed = false;
             for (auto& [source, stock] : resident_respawns)
             {
                 auto* actor = stock.actor.Get();
-                const bool available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false) &&
+                stock.available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false) &&
                     (!source.contains('|') || resident_visible(actor));
-                if (stock.available != available)
-                {
-                    stock.available = available;
-                    changed = true;
-                }
             }
-            if (changed) ++resident_respawn_revision;
             resident_respawns_dirty = false;
         }
         StockRespawnFrame frame{resident_respawn_revision, {}};
@@ -4317,7 +4313,7 @@ namespace silverfish::native_authored_pickup
         {
             frame.rows.reserve(resident_respawns.size());
             for (const auto& [source, stock] : resident_respawns)
-                frame.rows.push_back({source, stock.class_path, *stock.available});
+                frame.rows.push_back({source, stock.class_path, stock.available});
         }
         return frame;
     }

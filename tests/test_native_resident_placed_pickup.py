@@ -461,6 +461,49 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         await view.project(client, frame)
         self.assertEqual(view.hidden, {SOURCE: CLASS})
 
+    async def test_stock_respawn_revision_debounces_unchanged_observations_and_rechecks_new_visits(self):
+        now = 0
+        self.host.last_game[pickup.RESPAWN_REVISION] = 2
+        self.bridge.command.side_effect = [
+            {"revision": 2, "rows": {STREAM_SOURCE: (CLASS, False)}},
+            LocalCommandNotSubmitted(),
+            {"revision": 3, "rows": {STREAM_SOURCE: (CLASS, True)}},
+            {"revision": 3, "rows": {STREAM_SOURCE: (CLASS, False)}},
+        ]
+        with patch.object(pickup, "time", SimpleNamespace(monotonic=lambda: now)):
+            for now in range(12):
+                await self.worker.refresh_respawns(self.host, self.bridge)
+            self.assertEqual(self.bridge.command.await_count, 1)
+            self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
+
+            self.host.last_game[pickup.RESPAWN_REVISION] = 3
+            for now in (12, 13, 14):
+                await self.worker.refresh_respawns(self.host, self.bridge)
+            self.assertEqual(self.bridge.command.await_count, 3)
+            self.assertEqual(self.worker.frame(self.host)["items"], {})
+
+            self.host.zone_epoch = NEXT_EPOCH
+            now = 15
+            await self.worker.refresh_respawns(self.host, self.bridge)
+            self.assertEqual(self.bridge.command.await_count, 4)
+            self.assertEqual(self.bridge.command.await_args.args[-1], "0")
+            self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
+
+    async def test_unchanged_respawn_revision_does_not_delay_permanent_retirement(self):
+        self.host.last_game[pickup.RESPAWN_REVISION] = 2
+        self.bridge.command.side_effect = [
+            {"revision": 2, "rows": {}}, {**ITEM, "mode": 2}, {"status": "retired"},
+        ]
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        await self.worker.claim(self.host, self.bridge, OWNER, pickup.target(EPOCH, STREAM_SOURCE, CLASS), OPERATION)
+        self.host.last_game["pawns"]["local"]["name"] = pawn(3)
+        self.worker._next_stock_probe = 0
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        self.assertEqual([attempt.args[0] for attempt in self.bridge.command.await_args_list],
+                         [pickup.RESPAWNS, pickup.ACTION, pickup.VIEW])
+        self.assertEqual(self.bridge.command.await_args.args[8], "retire-streamed-host")
+        self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
+
     async def test_authored_quest_claim_survives_a_revisit_and_suppresses_stale_placement_rows(self):
         self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN}})
         self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {HANDOFF_SOURCE: HANDOFF}
