@@ -71,10 +71,12 @@ class GuestInteractionLaneTests(unittest.IsolatedAsyncioTestCase):
         client.invite = {"native_loot_input": True, "character_id": "guest"}
         client.control = SimpleNamespace(event=Mock())
         client.stock_door_requests = {}
+        client.pending_lockpick_unlocks = {}
+        client.trace_crate_timing = False
         client.prop_carry = SimpleNamespace(poll_local_edges=Mock())
         presses = [(1, "crate", "pawn", "memory_input")]
         client.bridge = SimpleNamespace(
-            local_bridge=object(), input_namespace=uuid.UUID(int=1),
+            local_bridge=object(), input_namespace=uuid.UUID(int=1), resident_guest_native_status=False,
             stock_interaction_ready=lambda *, crates: bool(presses) if crates else not ordinary_done.is_set(),
             native_crate_inputs=lambda: [],
             interactions=Mock(return_value=[("pickup", "object")]),
@@ -144,9 +146,11 @@ class GuestInteractionLaneTests(unittest.IsolatedAsyncioTestCase):
         client.transport = SimpleNamespace(connected=True, game_access=True)
         client.invite = {"native_loot_input": True, "character_id": "guest"}
         client.control = SimpleNamespace(event=Mock())
+        client.pending_lockpick_unlocks = {}
+        client.trace_crate_timing = False
         records = []
         client.bridge = SimpleNamespace(
-            local_bridge=object(), input_namespace=uuid.UUID(int=1),
+            local_bridge=object(), input_namespace=uuid.UUID(int=1), resident_guest_native_status=False,
             stock_interaction_ready=lambda *, crates: bool(records),
             native_crate_inputs=lambda: [],
         )
@@ -277,9 +281,19 @@ class GuestCombatInputLaneTests(unittest.IsolatedAsyncioTestCase):
         client = self.client
         area, pawn, guid, _ = self.scope
         waiting, resume, reloaded = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        reload_buffered = asyncio.Event()
+        client.last_reload_intent = 0
+        client.last_game["native_guest_primary_scope"] = {"map": area, "pawn": pawn, "guid": guid}
         client.bridge.snapshot.return_value = client.last_game
         client.bridge.native_primary_input_requests.side_effect = [[(1, *self.scope), (2, *self.scope)], []]
-        client.bridge.take_guest_reload_input.return_value = None
+
+        def capture_reload(*_):
+            if waiting.is_set() and not reload_buffered.is_set():
+                reload_buffered.set()
+                return {"map": area, "pawn": pawn, "guid": guid, "sequence": 3}
+            return None
+
+        client.bridge.take_guest_reload_input.side_effect = capture_reload
 
         async def fire(*_):
             waiting.set()
@@ -287,7 +301,9 @@ class GuestCombatInputLaneTests(unittest.IsolatedAsyncioTestCase):
             return {}
 
         async def reload(active, game):
-            self.assertFalse(active)
+            self.assertTrue(active)
+            self.assertEqual(client.stock_interaction_scope(), ("session", "new visit", area, pawn))
+            self.assertNotIn("native_guest_reload_intent", game)
             self.assertEqual(game["map"], area)
             client.stopping = True
             reloaded.set()
@@ -300,6 +316,7 @@ class GuestCombatInputLaneTests(unittest.IsolatedAsyncioTestCase):
             operation = uuid.uuid5(client.bridge.input_namespace, f"session:visit:{pawn}:primary:1").hex
             client.gameplay_action.assert_awaited_once_with("native-guest-weapon-fire", operation, guid)
             client.service_reload_input.assert_not_awaited()
+            await asyncio.wait_for(reload_buffered.wait(), 1)
             client.zone_epoch = "new visit"
             resume.set()
             await asyncio.wait_for(reloaded.wait(), 1)

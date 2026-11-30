@@ -9784,73 +9784,76 @@ class Client:
         pause_exit = (native_session_exit.PauseExit(self.bridge, self.control, "guest", engine=engine)
                       if engine is not None and self.invite.get("native_zones") and self.bridge.local_bridge is not None
                       and self.bridge.local_bridge.has_pause_exit else None)
-        held = asyncio.create_task(self.guest_held_input.run()) if self.guest_held_input else None
-        if self.bridge.resident_guest_native_status:
-            poses = (asyncio.create_task(resident_avatar_motion.follow(self))
-                     if isinstance(self.transport, link.ClientLink) and resident_avatar_motion.enabled(self.bridge)
-                     else None)
-        else:
-            poses = (asyncio.create_task(native_avatar_lean.follow(self))
-                     if native_avatar_lean.enabled(self.bridge) else None)
-        footstep_io = (asyncio.create_task(native_footsteps.follow(self))
-                       if not self.bridge.resident_guest_native_status and native_footsteps.enabled(self.bridge) else None)
-        resident = self.bridge.local_bridge is not None
-        interact = asyncio.create_task(self.run_stock_interactions(stock_ready)) if resident else None
-        crates = (asyncio.create_task(self._run_stock_crates(crate_ready))
-                  if resident and self.invite.get("native_loot_input") else None)
-        crate_lids = (asyncio.create_task(self.crate_lids.run(self))
-                      if crates is not None and self.bridge.resident_guest_native_status is not True else None)
-        combat = (asyncio.create_task(self.run_stock_combat_inputs())
-                  if resident and (self.guest_primary_input or self.bridge.resident_guest_native_status is True) else None)
-        cues = asyncio.create_task(self.run_weapon_cues()) if resident else None
-        cue_capture = (asyncio.create_task(native_weapon_fire_view.relay_resident_guest(self))
-                       if self.bridge.resident_guest_native_status and isinstance(self.transport, link.ClientLink)
-                       else None)
-        world_loot = asyncio.create_task(self.run_world_loot()) if resident else None
-        prop_poses = (asyncio.create_task(self.prop_carry.stream_local_poses())
-                      if self.prop_carry.has_local_pose_stream else None)
-        if isinstance(self.transport, link.ClientLink):
-            self.transport.set_gameplay_change_handler(self.wake_for_gameplay_change)
-            self.transport.set_drop_pose_handler(self.world_loot_wake.set)
-        try:
-            await self.run_session(pause_exit=pause_exit)
-        finally:
-            if isinstance(self.transport, link.ClientLink):
-                self.transport.set_gameplay_change_handler(None)
-                self.transport.set_drop_pose_handler(None)
-            self._cancel_gameplay_change_wakeup()
-            input_tasks = (interact, crates, crate_lids, cues, cue_capture, combat, world_loot)
-            for task in input_tasks:
-                if task is not None:
-                    task.cancel()
-            for task in input_tasks:
-                if task is not None:
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-            await self.cancel_gameplay_snapshot()
-            await self.cancel_stock_inventory()
-            await self.guest_personal_actions.close()
-            await self.guest_inventory_bootstrap.close()
-            await self.resident_bags.close()
-            await self.cooked_meals.close()
-            if self.resident_barter_view:
-                await self.resident_barter_view.close()
-            await self.sewer_view.close()
-            await self.guest_ui.close()
-            await self.guest_wallet.close()
-            await self.guest_quest_rewards.close()
-            await self.guest_reputation.close()
-            await self.guest_grants.close()
-            if pause_exit is not None:
-                pause_exit.close()
+        workers = []
+
+        def report_failure(task):
+            if not task.cancelled() and (error := task.exception()) is not None:
+                with contextlib.suppress(OSError):
+                    self.control.event("guest_worker_failed", worker=task.get_name(),
+                                       error_type=type(error).__name__, reason=str(error)[:200])
+
+        def start_worker(name, job):
+            task = asyncio.create_task(job, name=name)
+            task.add_done_callback(report_failure)
+            workers.append(task)
+
+        async def stop_workers():
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+        # Stop all game-facing tasks before releasing their views. Each release
+        # still runs if an earlier observer or inventory cleanup raises.
+        async with contextlib.AsyncExitStack() as cleanup:
+            cleanup.callback(self.prop_carry.close)
             if self.mindcore_carry:
-                self.mindcore_carry.close()
-            self.prop_carry.close()
-            for task in (held, poses, prop_poses, footstep_io):
-                if task:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                cleanup.callback(self.mindcore_carry.close)
+            if pause_exit is not None:
+                cleanup.callback(pause_exit.close)
+            for view in (self.guest_grants, self.guest_reputation, self.guest_quest_rewards, self.guest_wallet,
+                         self.guest_ui, self.sewer_view, self.resident_barter_view, self.cooked_meals,
+                         self.resident_bags, self.guest_inventory_bootstrap, self.guest_personal_actions):
+                if view is not None:
+                    cleanup.push_async_callback(view.close)
+            cleanup.push_async_callback(self.cancel_stock_inventory)
+            cleanup.push_async_callback(self.cancel_gameplay_snapshot)
+            cleanup.push_async_callback(stop_workers)
+            cleanup.callback(self._cancel_gameplay_change_wakeup)
+
+            transport = self.transport
+            linked = isinstance(transport, link.ClientLink)
+            if linked:
+                cleanup.callback(transport.set_drop_pose_handler, None)
+                cleanup.callback(transport.set_gameplay_change_handler, None)
+                transport.set_gameplay_change_handler(self.wake_for_gameplay_change)
+                transport.set_drop_pose_handler(self.world_loot_wake.set)
+
+            native = self.bridge.resident_guest_native_status
+            if self.guest_held_input:
+                start_worker("held-input", self.guest_held_input.run())
+            if native:
+                if linked and resident_avatar_motion.enabled(self.bridge):
+                    start_worker("avatar-pose", resident_avatar_motion.follow(self))
+                if linked:
+                    start_worker("weapon-cue-capture", native_weapon_fire_view.relay_resident_guest(self))
+            else:
+                if native_avatar_lean.enabled(self.bridge):
+                    start_worker("avatar-lean", native_avatar_lean.follow(self))
+                if native_footsteps.enabled(self.bridge):
+                    start_worker("footsteps", native_footsteps.follow(self))
+            if self.bridge.local_bridge is not None:
+                start_worker("stock-interaction", self.run_stock_interactions(stock_ready))
+                if self.invite.get("native_loot_input"):
+                    start_worker("stock-crate", self._run_stock_crates(crate_ready))
+                    if native is not True:
+                        start_worker("crate-lid", self.crate_lids.run(self))
+                if self.guest_primary_input or native is True:
+                    start_worker("stock-combat", self.run_stock_combat_inputs())
+                start_worker("weapon-cue-playback", self.run_weapon_cues())
+                start_worker("world-loot", self.run_world_loot())
+            if self.prop_carry.has_local_pose_stream:
+                start_worker("prop-pose", self.prop_carry.stream_local_poses())
+            await self.run_session(pause_exit=pause_exit)
 
     async def run_session(self, *, pause_exit=None) -> None:
         async def frozen_items(offset):
@@ -10230,7 +10233,7 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                 await client.run()
         except (Exception, asyncio.CancelledError) as error:
             result = "stopped" if isinstance(error, asyncio.CancelledError) else "failed"
-            control.event("client_stopping", outcome=result, error_type=type(error).__name__)
+            control.event("client_stopping", outcome=result, error_type=type(error).__name__, reason=str(error)[:200])
             raise
         finally:
             reason = client.session_stop_reason if client else None
@@ -10244,7 +10247,7 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
             except (Exception, asyncio.CancelledError) as error:
                 result = "failed"
                 cleanup_failed = True
-                control.event("client_cleanup_failed", error_type=type(error).__name__)
+                control.event("client_cleanup_failed", error_type=type(error).__name__, reason=str(error)[:200])
                 raise
             finally:
                 control.status(active=False, role="client", state=result, character_id=invite["character_id"],

@@ -26,6 +26,62 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         return client
 
+    async def test_guest_worker_failure_does_not_interrupt_session_or_leave_cleanup(self):
+        client = self.guest(AsyncMock())
+        client.bridge = runtime.Bridge(Path("unused"), None)
+        client.bridge.local_bridge = SimpleNamespace(avatar_pose_available=False, local_prop_pose_available=True)
+        worker_failed, stream_done, session_continued = (asyncio.Event() for _ in range(3))
+        client.run_stock_interactions = AsyncMock()
+        client.run_weapon_cues = AsyncMock()
+        diagnostic = ("guest_worker_failed", {"worker": "world-loot", "error_type": "RuntimeError",
+                                              "reason": "world loot projection stopped"})
+
+        async def fail_world_loot():
+            worker_failed.set()
+            raise RuntimeError("world loot projection stopped")
+
+        async def keep_streaming():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stream_done.set()
+
+        async def finish_session(*, pause_exit):
+            await worker_failed.wait()
+            await asyncio.sleep(0)
+            client.control.event.assert_called_once_with(diagnostic[0], **diagnostic[1])
+            session_continued.set()
+            client.session_stop_reason = "guest_left"
+
+        client.run_world_loot = fail_world_loot
+        client.run_session = finish_session
+        client.prop_carry.stream_local_poses = keep_streaming
+        client.prop_carry.close = Mock(side_effect=lambda: self.assertTrue(stream_done.is_set()))
+        client.guest_personal_actions.close = AsyncMock()
+        client.guest_ui.close = AsyncMock()
+        await asyncio.wait_for(client.run(), 1)
+
+        self.assertTrue(session_continued.is_set())
+        self.assertEqual(client.session_stop_reason, "guest_left")
+        client.guest_personal_actions.close.assert_awaited_once()
+        client.guest_ui.close.assert_awaited_once()
+        client.prop_carry.close.assert_called_once()
+
+    async def test_guest_release_still_cleans_up_later_views_if_a_close_fails(self):
+        client = self.guest(AsyncMock())
+        client.bridge = runtime.Bridge(Path("unused"), None)
+        client.run_session = AsyncMock()
+        client.guest_personal_actions.close = AsyncMock(side_effect=RuntimeError("pending stock report failed"))
+        client.guest_inventory_bootstrap.close = AsyncMock()
+        client.guest_ui.close = AsyncMock()
+        client.prop_carry.close = Mock()
+        with self.assertRaisesRegex(RuntimeError, "pending stock report failed"):
+            await client.run()
+
+        client.guest_inventory_bootstrap.close.assert_awaited_once()
+        client.guest_ui.close.assert_awaited_once()
+        client.prop_carry.close.assert_called_once()
+
     async def test_cooked_meals_retry_in_order_without_holding_inventory_or_snapshot_work(self):
         action = service.native_guest_consumable.COOKED_MEAL
         session, epoch, pawn = "a" * 32, "b" * 32, "Player_FP_C guest"
