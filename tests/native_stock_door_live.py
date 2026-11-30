@@ -1,9 +1,11 @@
 """Verify the pinned Crossroads hinge through genuine stock Interact wrappers."""
 
 import asyncio
+import contextlib
 import math
 import time
 import traceback
+import uuid
 
 from tools.silverfish import native_stock_door, runtime
 from tools.silverfish.travel import CROSSROADS
@@ -12,11 +14,11 @@ from ._native_resident_host_detached_save_fixture import message, wait_for
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
+STREAM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"
 ACTOR = (
     "Door_Metal_01_Window_BP_C "
     f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1"
 )
-COMPLETE = "b-stock-door-proof.json"
 HOST_COMPLETE = "b-stock-door-host-proof.json"
 WORLDS = (True, False)
 APPROACH = b"stock_door_approach_positioned"
@@ -73,8 +75,8 @@ async def run_optional(shared, identity, side, run, *, name="door", area=CROSSRO
     await message(peer_path, matches, timeout=12)
 
 
-def status_door(worker, opens, newer_than=None):
-    value = worker.last_game.get(native_stock_door.KEY, {}).get(ACTOR, {})
+def status_door(worker, opens, newer_than=None, *, actor=ACTOR):
+    value = worker.last_game.get(native_stock_door.KEY, {}).get(actor, {})
     if (worker.last_game.get("map") == CROSSROADS and value.get("open") is opens
             and value.get("locked") is False and value.get("broken") is False
             and (newer_than is None or value.get(native_stock_door.OBSERVED, 0) > newer_than)):
@@ -125,20 +127,21 @@ async def first_preview(fixture, before, opens, started):
     raise AssertionError(f"Guest preview did not move before the host request: {latest!r}")
 
 
-async def guest(shared, fixture, client, identity):
+async def guest(shared, fixture, client, identity, *, actor=ACTOR, trial="door"):
     matches = lambda row: same_visit(row, identity)
-    baseline = await message(shared / "b-stock-door-baseline.json", matches, timeout=26)
+    baseline = await message(shared / f"b-stock-{trial}-baseline.json", matches, timeout=26)
     if baseline["normalized"]:
-        await wait_for(lambda: status_door(client, False), "the stock guest hinge after the baseline close", timeout=9)
+        await wait_for(lambda: status_door(client, False, actor=actor),
+                       "the stock guest hinge after the baseline close", timeout=9)
     before = await sample(fixture, False)
     same_hinge(before, baseline["hinge"])
-    runtime.write_json(shared / "a-stock-door-baseline.json", {**identity, "hinge": before})
+    runtime.write_json(shared / f"a-stock-{trial}-baseline.json", {**identity, "hinge": before})
     original = client.apply_stock_interaction
     release = None
     queued = None
 
     async def delay_door(scope, operation, target):
-        if native_stock_door.target_actor(target) == ACTOR and release is not None:
+        if native_stock_door.target_actor(target) == actor and release is not None:
             queued.set()
             await release.wait()
         return await original(scope, operation, target)
@@ -148,7 +151,7 @@ async def guest(shared, fixture, client, identity):
         for index, opens in enumerate(WORLDS, 1):
             release, queued = asyncio.Event(), asyncio.Event()
             for side in (1, 2):
-                await message(shared / f"b-stock-door-stage-{index}-{side}.json", matches, timeout=14)
+                await message(shared / f"b-stock-{trial}-stage-{index}-{side}.json", matches, timeout=14)
                 for _ in range(15):
                     started = time.monotonic()
                     result = await fixture.action(6)
@@ -156,7 +159,7 @@ async def guest(shared, fixture, client, identity):
                         break
                     await asyncio.sleep(.1)
                 assert result == PRESSED or result in RETRY, result
-                runtime.write_json(shared / f"a-stock-door-press-{index}-{side}.json",
+                runtime.write_json(shared / f"a-stock-{trial}-press-{index}-{side}.json",
                                    {**identity, "result": result.decode("ascii")})
                 if result == PRESSED:
                     break
@@ -166,13 +169,14 @@ async def guest(shared, fixture, client, identity):
                 await asyncio.wait_for(queued.wait(), 1.)
             finally:
                 release.set()
-            host = await message(shared / f"b-stock-door-settled-{index}.json", matches, timeout=12)
-            projected = await wait_for(lambda: status_door(client, opens), "the stock guest hinge projection", timeout=9)
+            host = await message(shared / f"b-stock-{trial}-settled-{index}.json", matches, timeout=12)
+            projected = await wait_for(lambda: status_door(client, opens, actor=actor),
+                                       "the stock guest hinge projection", timeout=9)
             settled, _, retired = (await fixture.action(7, "preview")).partition(b"\n")
             hinge = hinge_sample(settled, opens)
             same_hinge(hinge, host["hinge"])
             assert retired.startswith(b"door_preview_fixture_absent:"), retired
-            runtime.write_json(shared / f"a-stock-door-settled-{index}.json",
+            runtime.write_json(shared / f"a-stock-{trial}-settled-{index}.json",
                                {**identity, "hinge": hinge, "projected": projected, "preview": preview})
             before = hinge
     finally:
@@ -182,62 +186,64 @@ async def guest(shared, fixture, client, identity):
     return identity
 
 
-async def host(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+async def host(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, actor=ACTOR, trial="door"):
     matches = lambda row: same_visit(row, identity)
     baseline_revision = checkpoint(engine)["revision"]
     initial = await fixture.action(7)
     normalized = initial == INITIALLY_OPEN
     if normalized:
-        prior_version = host.last_game.get(native_stock_door.KEY, {}).get(ACTOR, {}).get(native_stock_door.OBSERVED, 0)
+        prior_version = host.last_game.get(native_stock_door.KEY, {}).get(actor, {}).get(native_stock_door.OBSERVED, 0)
         host_pawn = host.last_game["pawns"]["local"]["name"]
         pressed = await press_host_hinge(fixture, host_pawn, close_baseline=True)
-        await wait_for(lambda: status_door(host, False, prior_version if pressed else None),
+        await wait_for(lambda: status_door(host, False, prior_version if pressed else None, actor=actor),
                        "the stock host hinge after the baseline close", timeout=8)
         before = await sample(fixture, False)
     else:
         before = hinge_sample(initial, False)
-    runtime.write_json(shared / "b-stock-door-baseline.json", {**identity, "hinge": before, "normalized": normalized})
-    guest = await message(shared / "a-stock-door-baseline.json", matches, timeout=12)
+    runtime.write_json(shared / f"b-stock-{trial}-baseline.json", {**identity, "hinge": before, "normalized": normalized})
+    guest = await message(shared / f"a-stock-{trial}-baseline.json", matches, timeout=12)
     same_hinge(before, guest["hinge"])
-    version = host.last_game.get(native_stock_door.KEY, {}).get(ACTOR, {}).get(native_stock_door.OBSERVED, 0)
+    version = host.last_game.get(native_stock_door.KEY, {}).get(actor, {}).get(native_stock_door.OBSERVED, 0)
     operations = []
     prior = {row["id"] for row in host.party["receipts"].get(character, ())}
     for index, opens in enumerate(WORLDS, 1):
         for side, action in ((1, 5), (2, 8)):
             result = await fixture.action(action, pawn)
             assert result == APPROACH, result
-            runtime.write_json(shared / f"b-stock-door-stage-{index}-{side}.json", identity)
-            press = await message(shared / f"a-stock-door-press-{index}-{side}.json", matches, timeout=14)
+            runtime.write_json(shared / f"b-stock-{trial}-stage-{index}-{side}.json", identity)
+            press = await message(shared / f"a-stock-{trial}-press-{index}-{side}.json", matches, timeout=14)
             if press["result"] == PRESSED.decode():
                 break
         assert press["result"] == PRESSED.decode(), press
-        row = await wait_for(lambda: status_door(host, opens, version), "the authoritative settled hinge", timeout=8)
+        row = await wait_for(lambda: status_door(host, opens, version, actor=actor),
+                             "the authoritative settled hinge", timeout=8)
         version = row[native_stock_door.OBSERVED]
 
         def accepted_operation():
             found = [receipt for receipt in host.party["receipts"].get(character, ())
                      if receipt["id"] not in prior
-                     and receipt.get("result", {}).get(native_stock_door.RESULT) == {"actor": ACTOR, "open": opens}]
+                     and receipt.get("result", {}).get(native_stock_door.RESULT) == {"actor": actor, "open": opens}]
             assert len(found) <= 1, found
             return found[0] if found else None
 
         receipt = await wait_for(accepted_operation, "the authenticated stock Interact door delta", timeout=4)
         delta = receipt["result"][native_stock_door.DELTA]
         assert delta["map"] == CROSSROADS and delta["epoch"] == identity["visit"]
-        assert delta["doors"][ACTOR]["open"] is opens
+        assert delta["doors"][actor]["open"] is opens
         prior.add(receipt["id"])
         hinge = await sample(fixture, opens)
         assert hinge["collision"] == before["collision"]
-        runtime.write_json(shared / f"b-stock-door-settled-{index}.json", {**identity, "hinge": hinge})
-        projected = await message(shared / f"a-stock-door-settled-{index}.json", matches, timeout=13)
+        runtime.write_json(shared / f"b-stock-{trial}-settled-{index}.json", {**identity, "hinge": hinge})
+        projected = await message(shared / f"a-stock-{trial}-settled-{index}.json", matches, timeout=13)
         same_hinge(hinge, projected["hinge"])
         operations.append({"id": receipt["id"], "version": version, "host": hinge, "guest": projected["hinge"],
                            "preview": projected["preview"]})
     assert math.dist(before["knob"], operations[0]["host"]["knob"]) > 30, operations
     same_hinge(before, operations[1]["host"])
     assert checkpoint(engine)["revision"] == baseline_revision
-    runtime.write_json(shared / COMPLETE, {**identity, "pid": engine.pid, "actor": ACTOR, "baseline": before,
-                                         "baseline_normalized": normalized, "operations": operations, "verified": True})
+    runtime.write_json(shared / f"b-stock-{trial}-proof.json",
+                       {**identity, "pid": engine.pid, "actor": actor, "baseline": before,
+                        "baseline_normalized": normalized, "operations": operations, "verified": True})
 
 
 def guest_presses_verified(shared, identity):
@@ -317,3 +323,135 @@ async def press_host_local(shared, fixture, engine, host, identity, character, c
     runtime.write_json(shared / HOST_COMPLETE, {**identity, "pid": engine.pid, "actor": ACTOR,
                                                "host_pawn": pawn, "baseline": before, "operations": operations,
                                                "verified": True})
+
+
+class StreamedDoorFixture:
+    def __init__(self, fixture):
+        self.fixture = fixture
+
+    async def action(self, action, argument=""):
+        if action in (5, 8):
+            verb = f"approach|{argument}"
+        elif action == 6:
+            verb = argument or "press"
+        else:
+            verb = argument or "read"
+        return await self.fixture.action(action, f"stream-{verb}")
+
+    async def wait_level(self, target):
+        last = b""
+        try:
+            async with asyncio.timeout(12):
+                while True:
+                    last = await self.action(7, "loaded")
+                    if last.partition(b"\t")[0] == target:
+                        return last
+                    assert last in {b"streamed-door-waiting", b"streamed-door-hidden", b"streamed-door-unloaded",
+                                    b"zone_fixture_pause_lease_unavailable"} or last.startswith(
+                                        b"streamed-door-visible\t"), last
+                    await asyncio.sleep(.08)
+        except TimeoutError as error:
+            raise AssertionError(f"Expected {target!r} for the stock streamed level, observed {last!r}") from error
+
+    async def visible_actor(self):
+        _, name = (await self.wait_level(b"streamed-door-visible")).split(b"\t", 1)
+        actor = native_stock_door.STREAM_PREFIX + name.decode("ascii")
+        assert native_stock_door.matches_area(actor, CROSSROADS) and actor.endswith(".Door_Bars_01_BP_C_1"), actor
+        return actor
+
+    async def request_level(self, verb, expected):
+        async with asyncio.timeout(6):
+            while (reply := await self.action(7, verb)) == b"zone_fixture_pause_lease_unavailable":
+                await asyncio.sleep(.08)
+        assert reply == expected, (verb, reply)
+
+
+async def prepare_streamed_door(shared, fixture, identity, side):
+    await fixture.request_level("load", b"streamed-door-loading")
+    actor = await fixture.visible_actor()
+    runtime.write_json(shared / f"{side}-stock-door-stream-loaded.json", {**identity, "actor": actor})
+    other = "a" if side == "b" else "b"
+    exact = await message(shared / f"{other}-stock-door-stream-loaded.json", lambda row: same_visit(row, identity),
+                          timeout=12)
+    assert exact["actor"] == actor, exact
+    return actor
+
+
+async def guest_streamed(shared, controller, client, identity):
+    fixture = StreamedDoorFixture(controller)
+    matches = lambda row: same_visit(row, identity)
+    unloaded = False
+    try:
+        actor = await prepare_streamed_door(shared, fixture, identity, "a")
+        await guest(shared, fixture, client, identity, actor=actor, trial="door-stream")
+        await fixture.request_level("hide", b"streamed-door-hide-queued")
+        await fixture.wait_level(b"streamed-door-hidden")
+        await wait_for(lambda: actor not in client.last_game.get(native_stock_door.KEY, {}),
+                       "retirement of the hidden guest hinge")
+        assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
+        runtime.write_json(shared / "a-stock-door-stream-hidden.json", identity)
+        opened = await message(shared / "b-stock-door-stream-hidden-open.json", matches, timeout=15)
+        assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
+        await fixture.request_level("show", b"streamed-door-show-queued")
+        assert await fixture.visible_actor() == actor
+        await wait_for(lambda: status_door(client, True, actor=actor), "streamed hinge catch-up on show", timeout=9)
+        restored = await sample(fixture, True)
+        same_hinge(restored, opened["hinge"])
+        runtime.write_json(shared / "a-stock-door-stream-reshown.json", {**identity, "hinge": restored})
+        await message(shared / "b-stock-door-stream-restore.json", matches, timeout=12)
+        await fixture.request_level("unload", b"streamed-door-unload-queued")
+        await fixture.wait_level(b"streamed-door-unloaded")
+        unloaded = True
+        await message(shared / "b-stock-door-stream-unloaded.json", matches, timeout=12)
+        try:
+            await client.gameplay_action(native_stock_door.ACTION, uuid.uuid4().hex, f"{actor}|closed")
+        except ValueError as error:
+            assert str(error) == "stock_door_scope_unavailable", error
+        else:
+            raise AssertionError("The unloaded stream accepted an obsolete door interaction")
+        assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
+        runtime.write_json(shared / "a-stock-door-stream-lifecycle.json",
+                           {**identity, "actor": actor, "catch_up": restored, "stale_refused": True, "verified": True})
+    finally:
+        if not unloaded:
+            with contextlib.suppress(AssertionError, RuntimeError, TimeoutError):
+                await fixture.request_level("unload", b"streamed-door-unload-queued")
+                await fixture.wait_level(b"streamed-door-unloaded")
+
+
+async def host_streamed(shared, controller, engine, worker, identity, character, pawn, checkpoint):
+    fixture = StreamedDoorFixture(controller)
+    matches = lambda row: same_visit(row, identity)
+    revision = checkpoint(engine)["revision"]
+    cleaned = False
+    try:
+        actor = await prepare_streamed_door(shared, fixture, identity, "b")
+        await host(shared, fixture, engine, worker, identity, character, pawn, checkpoint, actor=actor, trial="door-stream")
+        await message(shared / "a-stock-door-stream-hidden.json", matches, timeout=12)
+        closed = status_door(worker, False, actor=actor)
+        assert closed
+        await press_host_hinge(fixture, worker.last_game["pawns"]["local"]["name"])
+        opened = await wait_for(lambda: status_door(worker, True, closed[native_stock_door.OBSERVED], actor=actor),
+                                "the host's stock opening while the guest stream is hidden", timeout=9)
+        runtime.write_json(shared / "b-stock-door-stream-hidden-open.json",
+                           {**identity, "version": opened[native_stock_door.OBSERVED], "hinge": await sample(fixture, True)})
+        await message(shared / "a-stock-door-stream-reshown.json", matches, timeout=15)
+        await fixture.request_level("restore", b"door_fixture_stream_restored")
+        runtime.write_json(shared / "b-stock-door-stream-restore.json", identity)
+        await fixture.request_level("unload", b"streamed-door-unload-queued")
+        await fixture.wait_level(b"streamed-door-unloaded")
+        cleaned = True
+        await wait_for(lambda: actor not in worker.last_game.get(native_stock_door.KEY, {}),
+                       "retirement of the unloaded host hinge")
+        runtime.write_json(shared / "b-stock-door-stream-unloaded.json", identity)
+        final = await message(shared / "a-stock-door-stream-lifecycle.json", matches, timeout=15)
+        assert final["verified"] and final["stale_refused"] and final["actor"] == actor, final
+        assert checkpoint(engine)["revision"] == revision
+        runtime.write_json(shared / "b-stock-door-stream-lifecycle.json",
+                           {**identity, "actor": actor, "checkpoint_unchanged": True, "verified": True})
+    finally:
+        if not cleaned:
+            with contextlib.suppress(AssertionError, RuntimeError, TimeoutError):
+                await fixture.request_level("restore", b"door_fixture_stream_restored")
+                await fixture.request_level("unload", b"streamed-door-unload-queued")
+                await fixture.wait_level(b"streamed-door-unloaded")

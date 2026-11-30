@@ -158,6 +158,9 @@ class GuestView:
         previous = gameplay.get(KEY, {})
         current = (previous.get("map"), previous.get("epoch")) == self.scope
         rows = previous["doors"] if current else {}
+        if actor.startswith(STREAM_PREFIX) and actor not in rows and settled_at <= self.snapshot_sequence:
+            # A complete host census that retired this stream occurrence wins ties.
+            return
         version = self.receipts.get(actor, (0, None))[0]
         observed = rows.get(actor, {}).get(OBSERVED, self.snapshot_sequence)
         if settled_at < max(observed, version) or settled_at == version and rows.get(actor) == doors[actor]:
@@ -224,8 +227,7 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None):
     size = len("\t".join(("0" * 32, PROJECT, *arguments)).encode("utf-8")) + 1
     batch = []
     for name, expected in doors.items():
-        eligible = (name in local and matches_area(name, area)
-                    if resident_visit is None else actor_map(name) == area)
+        eligible = matches_area(name, area) and (resident_visit is not None or name in local)
         if (not eligible or not isinstance(expected, dict)
                 or any(type(expected.get(flag)) is not bool for flag in _FLAGS)
                 or any(type(expected.get(axis)) not in (float, int) or not -360 <= expected[axis] <= 360 for axis in _ANGLES)
@@ -369,7 +371,7 @@ class Interactions:
         area = game.get("map")
         player = host.party["players"].get(character)
         if (not epoch or epoch != host.zone_epoch or not matches_area(actor, area) or not player
-                or resident and (not direction or actor_map(actor) != area)
+                or resident and not direction
                 or host.transitioning or host.stopping or not party.REQUEST_ID.fullmatch(operation)):
             raise party.RuleError("stock_door_scope_unavailable")
         fingerprint = [ACTION, requested, None]
@@ -474,8 +476,10 @@ async def _start_motion(host, bridge, pawn, area, epoch, actor, direction, reque
     try:
         reply = await bridge.command(DISPATCH, *args, timeout=4)
     except RuntimeError as error:
-        if str(error) in {"stock_door_locked", "stock_door_in_motion"} or str(error).startswith("stock_door_guest_"):
-            raise party.RuleError(str(error)) from error
+        reason = str(error)
+        if (reason in {"stock_door_locked", "stock_door_in_motion"} or reason.startswith("stock_door_guest_")
+                or streamed_package(actor) and reason == "stock_door_scope_unavailable"):
+            raise party.RuleError(reason) from error
         raise
 
     message, separator, end_pose = reply.get("ack", {}).get("message", "").partition("|")

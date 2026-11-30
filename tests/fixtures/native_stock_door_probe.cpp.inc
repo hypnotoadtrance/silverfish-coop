@@ -13,6 +13,9 @@ namespace
     constexpr std::string_view stock_door_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr std::string_view stock_door_actor =
         "Door_Metal_01_Window_BP_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1";
+    std::string stock_streamed_door_setup(const Seat&, std::string_view);
+    U::UObject* stock_streamed_door_actor(const Seat&);
+    bool stock_fixture_restore_guest_pose(const Seat&, U::AActor*, const U::FVector&, const U::FRotator&);
 
     bool stock_door_fixture_enabled()
     {
@@ -23,10 +26,18 @@ namespace
     struct DoorFixtureRay
     {
         FixtureVector start, end;
-        U::FWeakObjectPtr world, pawn;
+        U::FWeakObjectPtr world, pawn, panel;
         std::uint8_t channel{};
     };
-    std::optional<DoorFixtureRay> stock_door_ray;
+    std::array<std::optional<DoorFixtureRay>, 2> stock_door_rays;
+
+    struct StreamDoorApproach
+    {
+        U::FWeakObjectPtr world, pawn;
+        U::FVector position;
+        U::FRotator rotation;
+    };
+    std::array<StreamDoorApproach, 2> stream_door_approaches;
 
     std::optional<bool> door_fixture_hit(const DoorFixtureRay& ray, U::UObject* panel)
     {
@@ -93,13 +104,35 @@ namespace
             return "door_fixture_wrong_stock_world";
         const silverfish::native_stock_door::Seat stock{
             world, seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
-        const auto path = world->GetPathName() + STR(":PersistentLevel.Door_Metal_01_Window_BP_C_1");
-        auto* door = find<U::UObject>(path.c_str());
+        auto argument = std::string_view{request.pawn};
+        const bool streamed = argument.starts_with("stream-");
+        if (streamed) argument.remove_prefix(7);
+        if (streamed && request.action == 7 &&
+            (argument == "load" || argument == "loaded" || argument == "show" || argument == "hide" || argument == "unload"))
+            return stock_streamed_door_setup(seat, argument);
+        if (streamed && argument == "restore")
+        {
+            if (role != Role::host) return "door_fixture_wrong_role";
+            for (auto& saved : stream_door_approaches)
+            {
+                if (saved.world.Get() != world) continue;
+                auto* moved = U::Cast<U::AActor>(saved.pawn.Get());
+                if (!moved || moved->GetWorld() != world) return "door_fixture_stream_restore_owner_changed";
+                if (moved == pawn ? !moved->K2_TeleportTo(saved.position, saved.rotation) :
+                    !stock_fixture_restore_guest_pose(seat, moved, saved.position, saved.rotation))
+                    return "door_fixture_stream_restore_failed";
+                saved = {};
+            }
+            return "door_fixture_stream_restored";
+        }
+        auto* door = streamed ? stock_streamed_door_actor(seat) : find<U::UObject>(
+            (world->GetPathName() + STR(":PersistentLevel.Door_Metal_01_Window_BP_C_1")).c_str());
         if (!live(door)) return "door_fixture_placed_actor_absent";
         const auto full_name = RC::to_utf8_string(door->GetFullName());
-        if (full_name != stock_door_actor) return "door_fixture_placed_actor_name:" + full_name;
+        if (!streamed && full_name != stock_door_actor) return "door_fixture_placed_actor_name:" + full_name;
+        const auto identity = streamed ? "stream:" + full_name : full_name;
         std::string_view diagnostic;
-        const auto pose = silverfish::native_stock_door::read(stock, stock_door_actor, &diagnostic);
+        const auto pose = silverfish::native_stock_door::read(stock, identity, &diagnostic);
         if (!pose) return "door_fixture_native_read:" + std::string(diagnostic);
         if (pose->locked) return "door_fixture_stock_hinge_locked";
         if (pose->broken) return "door_fixture_stock_lock_broken";
@@ -110,7 +143,7 @@ namespace
             return "door_fixture_exact_components_unavailable";
         if (request.action == 6)
         {
-            if (request.pawn == "close-baseline")
+            if (argument == "close-baseline")
             {
                 if (role != Role::host) return "door_fixture_wrong_role";
                 if (!pose->open) return "stock_door_baseline_already_closed";
@@ -121,14 +154,19 @@ namespace
         }
         if ((request.action == 5 || request.action == 8) && role == Role::host)
         {
+            if (streamed)
+            {
+                if (!argument.starts_with("approach|")) return "door_fixture_stream_approach_arguments";
+                argument.remove_prefix(9);
+            }
             auto* approaching = pawn;
-            if (request.pawn != RC::to_utf8_string(pawn->GetFullName()))
+            if (argument != RC::to_utf8_string(pawn->GetFullName()))
             {
                 const auto roster = session::observe_host_roster(world, stock_door_map, stock.controller, pawn, 1);
                 if (!roster.roster || roster.roster->guests.size() != 1) return "door_fixture_roster_unavailable";
                 const auto& peer = roster.roster->guests.front();
                 approaching = peer.pawn;
-                if (!approaching || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
+                if (!approaching || peer.state != session::RosterMemberState::ready || peer.pawn_name != argument ||
                     !bool_field(approaching, STR("Dead"), false)) return "door_fixture_guest_not_exact";
             }
             const auto normal = door_fixture_normal(*pose);
@@ -136,6 +174,16 @@ namespace
             const double distance = request.action == 5 ? 128. : -128.;
             const auto& point = pose->knob_location;
             const U::FVector where{point[0] + distance * (*normal)[0], point[1] + distance * (*normal)[1], point[2]};
+            if (streamed)
+            {
+                auto& saved = stream_door_approaches[approaching == pawn ? 0 : 1];
+                if (saved.world.Get() != world)
+                    saved = {world, approaching, approaching->K2_GetActorLocation(), approaching->K2_GetActorRotation()};
+                if (saved.pawn.Get() != approaching) return "door_fixture_stream_approach_owner_changed";
+                if (approaching != pawn)
+                    return stock_fixture_restore_guest_pose(seat, approaching, where, approaching->K2_GetActorRotation())
+                        ? "stock_door_approach_positioned" : "door_fixture_stream_approach_failed";
+            }
             if (!approaching->K2_TeleportTo(where, approaching->K2_GetActorRotation()))
                 return "door_fixture_stock_teleport_failed";
             auto* update = find<U::UFunction>(STR("/Script/Engine.Actor:ForceNetUpdate"));
@@ -144,6 +192,8 @@ namespace
             return "stock_door_approach_positioned";
         }
         if (request.action != 7) return "door_fixture_wrong_role";
+        auto& stock_door_ray = stock_door_rays[streamed ? 1 : 0];
+        if (stock_door_ray && stock_door_ray->panel.Get() != panel) stock_door_ray.reset();
         if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
         {
             if (pose->open) return "stock_door_initially_open";
@@ -154,7 +204,7 @@ namespace
                 return std::format("door_fixture_closed_axis_unavailable\t{:.4f}\t{:.4f}",
                     k[0] - h[0], k[1] - h[1]);
             const FixtureVector center{(h[0] + k[0]) / 2, (h[1] + k[1]) / 2, k[2] - 25.};
-            DoorFixtureRay ray{{}, {}, U::FWeakObjectPtr{world}, U::FWeakObjectPtr{pawn}};
+            DoorFixtureRay ray{{}, {}, U::FWeakObjectPtr{world}, U::FWeakObjectPtr{pawn}, U::FWeakObjectPtr{panel}};
             for (std::size_t axis = 0; axis < center.size(); ++axis)
             {
                 ray.start[axis] = center[axis] + (*normal)[axis] * 60.;
@@ -174,8 +224,8 @@ namespace
             pose->open ? 1 : 0, *hit ? 1 : 0, pose->collision,
             pose->rotation[0], pose->rotation[1], pose->rotation[2],
             pose->knob_location[0], pose->knob_location[1], pose->knob_location[2]);
-        if (role == Role::client && request.pawn == "preview")
-            result.append("\n").append(silverfish::stock_door_fixture::preview_sample(stock, stock_door_actor));
+        if (role == Role::client && argument == "preview")
+            result.append("\n").append(silverfish::stock_door_fixture::preview_sample(stock, identity));
         return result;
     }
 }

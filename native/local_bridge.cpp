@@ -2463,6 +2463,7 @@ namespace
     struct ResidentDoor
     {
         std::string actor;
+        RC::Unreal::FWeakObjectPtr streamed_occurrence;
         std::optional<door::Outcome> pose;
         std::uint64_t version{};
         std::optional<bool> pending;
@@ -2554,12 +2555,25 @@ namespace
         return seat;
     }
 
-    ResidentDoor* track_resident_door(std::string_view actor)
+    ResidentDoor* track_resident_door(std::string_view actor, RC::Unreal::UObject* occurrence)
     {
+        const bool streamed = actor.starts_with("stream:");
+        if (streamed && !occurrence) return nullptr;
         auto& rows = resident_doors.doors;
-        if (auto found = std::ranges::find(rows, actor, &ResidentDoor::actor); found != rows.end()) return &*found;
+        if (auto found = std::ranges::find(rows, actor, &ResidentDoor::actor); found != rows.end())
+        {
+            if (streamed && found->streamed_occurrence.Get() != occurrence)
+            {
+                found->streamed_occurrence = occurrence;
+                found->pose.reset();
+                found->pending.reset();
+            }
+            return &*found;
+        }
         if (rows.size() == 240) return nullptr;
-        return &rows.emplace_back(ResidentDoor{std::string{actor}});
+        auto& row = rows.emplace_back(ResidentDoor{std::string{actor}});
+        if (streamed) row.streamed_occurrence = occurrence;
+        return &row;
     }
 
     void append_door_outcome(std::string& frame, std::string_view area, std::string_view actor,
@@ -2584,15 +2598,37 @@ namespace
     void append_resident_doors(std::string& frame, const door::Seat& seat, std::string_view area,
                                std::uint64_t sequence, BridgeClock::time_point now)
     {
+        std::erase_if(resident_doors.doors, [](const auto& row) {
+            return row.actor.starts_with("stream:") && !row.streamed_occurrence.Get();
+        });
         if (!seat.server)
             for (auto& outcome : door::observe_host(seat))
-                if (auto* row = track_resident_door(outcome.actor))
+                if (auto* row = track_resident_door(outcome.actor, outcome.occurrence))
                 {
                     row->pose = std::move(outcome.outcome);
                     row->version = sequence;
                 }
         for (auto& row : resident_doors.doors)
         {
+            if (row.actor.starts_with("stream:"))
+            {
+                auto* occurrence = row.streamed_occurrence.Get();
+                if (!door::streamed_actor_visible(seat, occurrence))
+                {
+                    row.pose.reset();
+                    row.pending.reset();
+                    continue;
+                }
+                if (!seat.server && !row.pose && !row.pending)
+                {
+                    RC::Unreal::UObject* current{};
+                    if (auto actual = door::read(seat, row.actor, nullptr, &current); actual && current == occurrence)
+                    {
+                        row.pose = std::move(actual);
+                        row.version = sequence;
+                    }
+                }
+            }
             if (row.pending)
             {
                 if (now >= row.expires) row.pending.reset();
@@ -5009,10 +5045,11 @@ namespace
                     {
                         const auto row = split_fixed_fields<10>(fields[index], '|');
                         const auto expected = row ? requested_door_pose(*row) : std::nullopt;
+                        RC::Unreal::UObject* occurrence{};
                         if (expected && door::apply(seat, row->front(), *expected).empty())
-                            if (const auto actual = door::read(seat, row->front()))
+                            if (const auto actual = door::read(seat, row->front(), nullptr, &occurrence))
                             {
-                                if (auto* tracked = track_resident_door(row->front())) tracked->pose = actual;
+                                if (auto* tracked = track_resident_door(row->front(), occurrence)) tracked->pose = actual;
                                 append_door_outcome(rows, area, row->front(), *actual);
                                 continue;
                             }
@@ -5036,7 +5073,9 @@ namespace
                 {
                     auto* save = silverfish::native_host_guest_save::find_live(*observed->roster, seat.save,
                         observed->scope, fields[5], fields[3]);
-                    auto* tracked = save && door::read(seat, fields[2]) ? track_resident_door(fields[2]) : nullptr;
+                    RC::Unreal::UObject* occurrence{};
+                    auto* tracked = save && door::read(seat, fields[2], nullptr, &occurrence)
+                        ? track_resident_door(fields[2], occurrence) : nullptr;
                     if (tracked)
                     {
                         const bool open = fields[4] == "open";
@@ -5112,9 +5151,10 @@ namespace
                         const bool hinged = fields[11] == "door";
                         message = silverfish::native_loot_crate_input::settle_resident_lockpick(world, member->pawn, save,
                             fields[5], fields[2], fields[7], fields[8] == "1", *before, fields[10] == "1", hinged);
+                        RC::Unreal::UObject* occurrence{};
                         if (hinged && message.starts_with("unlocked:"))
-                            if (const auto pose = door::read(seat, fields[2]))
-                                if (auto* tracked = track_resident_door(fields[2]))
+                            if (const auto pose = door::read(seat, fields[2], nullptr, &occurrence))
+                                if (auto* tracked = track_resident_door(fields[2], occurrence))
                                 {
                                     tracked->pose = pose;
                                     tracked->pending.reset();

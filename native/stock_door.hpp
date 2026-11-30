@@ -35,6 +35,7 @@ namespace silverfish::native_stock_door
     {
         std::string actor;
         Outcome outcome;
+        RC::Unreal::UObject* occurrence{};
     };
 
     enum class Stage { refused, pending, settled };
@@ -57,7 +58,9 @@ namespace silverfish::native_stock_door
     void cancel_guest_preview(const Seat& seat, std::uint64_t sequence, std::string_view actor);
     // Refresh the exact native host lease and take newly settled stock motions.
     std::vector<LocalOutcome> observe_host(const Seat& seat);
-    std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr);
+    bool streamed_actor_visible(const Seat& seat, RC::Unreal::UObject* actor);
+    std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr,
+        RC::Unreal::UObject** occurrence = nullptr);
     Dispatch dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
         RC::Unreal::UObject* exact_detached_save, std::string_view actor, bool open);
     std::optional<Outcome> settled(const Seat& seat, std::string_view actor, bool open);

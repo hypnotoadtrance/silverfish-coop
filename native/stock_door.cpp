@@ -2,6 +2,7 @@
 #include "interaction_input.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +43,8 @@ namespace
     constexpr auto rotator_path = STR("/Script/CoreUObject.Rotator");
     constexpr auto pivot_epsilon = .05;
     constexpr auto motion_limit = std::chrono::seconds{2};
+    constexpr std::string_view streamed_prefix = "stream:";
+    constexpr std::string_view level_separator = ":PersistentLevel.";
 
     template<typename T> T* find(const U::TCHAR* path)
     {
@@ -190,13 +193,18 @@ namespace
         if (!type || !live(actor) || !actor->IsA(type)) return {};
         if (diagnostic) *diagnostic = "stock_door_actor_level_unavailable";
         auto* ending = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-        auto* level = object(seat.world, STR("PersistentLevel"));
+        auto* placed = static_cast<U::AActor*>(actor);
+        auto* level = placed->GetLevel();
+        const bool streamed = level != object(seat.world, STR("PersistentLevel"));
         if (!live(level) || !ending || ending->GetPropertyValueInContainer(actor) ||
-            static_cast<U::AActor*>(actor)->GetLevel() != level) return {};
-        // Guests project the stock visual actor in the exact persistent
-        // level of their admitted connection. Only dispatch requires authority.
+            (streamed && (actor->GetOuterPrivate() != level || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+                !silverfish::native_zone::visible_actor_level(placed, seat.world)))) return {};
+        // Only the host needs authority; guests present the matching stock occurrence.
         if (diagnostic) *diagnostic = "stock_door_actor_authority_unavailable";
-        if (!seat.server && (!actor_in_world(actor, seat.world, 3) || !actor->HasAnyFlags(U::RF_WasLoaded))) return {};
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        if (!seat.server && (!actor->HasAnyFlags(U::RF_WasLoaded) ||
+            (streamed ? !role || role->GetPropertyValueInContainer(actor) != 3 : !actor_in_world(actor, seat.world, 3))))
+            return {};
         auto* root = object(actor, STR("RootComponent"));
         auto* arrow = object(actor, STR("Arrow"));
         auto* panel = object(actor, STR("DoorMesh"));
@@ -240,17 +248,59 @@ namespace
         });
     }
 
+    std::string actor_key(const Door::Seat& seat, U::UObject* actor)
+    {
+        auto result = RC::to_utf8_string(actor->GetFullName());
+        if (static_cast<U::AActor*>(actor)->GetLevel() != object(seat.world, STR("PersistentLevel")))
+            result.insert(0, streamed_prefix);
+        return result;
+    }
+
+    U::UObject* find_streamed_actor(const Door::Seat& seat, std::string_view source)
+    {
+        const auto separator = source.find(level_separator);
+        if (separator == source.npos) return nullptr;
+        const auto owner = source.substr(0, separator);
+        const auto dot = owner.find('.');
+        if (dot == owner.npos) return nullptr;
+        const auto package = owner.substr(0, dot);
+        const auto world_export = owner.substr(dot + 1);
+        const auto leaf = source.substr(separator + level_separator.size());
+        const auto world_path = RC::to_utf8_string(seat.world->GetPathName());
+        if (package == std::string_view{world_path}.substr(0, world_path.find('.')) ||
+            !silverfish::world_path::package(package) || !name_token(world_export) || !name_token(leaf) ||
+            !U::UnrealInitializer::ShouldUseHashTables() || !U::FUObjectHashTables::IsAvailable()) return nullptr;
+        auto& objects = U::FUObjectHashTables::Get();
+        auto* scoped_outer = static_cast<U::UObject*>(nullptr);
+        for (const auto token : {package, world_export, std::string_view{"PersistentLevel"}, leaf})
+        {
+            const auto value = RC::to_generic_string(token);
+            const U::FName name{value.c_str(), U::FNAME_Find};
+            if (name.IsNone()) return nullptr;
+            scoped_outer = objects.StaticFindObjectFast(nullptr, scoped_outer, name);
+            if (!live(scoped_outer)) return nullptr;
+        }
+        return scoped_outer;
+    }
+
     std::optional<Hinge> locate(const Door::Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr)
     {
         if (diagnostic) *diagnostic = "stock_door_actor_not_found";
+        if (actor.size() > 384) return {};
+        const bool streamed = actor.starts_with(streamed_prefix);
+        if (streamed) actor.remove_prefix(streamed_prefix.size());
         const auto split = actor.find(' ');
-        if (actor.size() > 384 || split == actor.npos || !name_token(actor.substr(0, split))) return {};
+        if (split == actor.npos || !name_token(actor.substr(0, split))) return {};
         const auto source = actor.substr(split + 1);
-        auto prefix = RC::to_utf8_string(seat.world->GetPathName());
-        prefix.append(":PersistentLevel.");
-        if (!source.starts_with(prefix) || !name_token(source.substr(prefix.size()))) return {};
-        const auto target = RC::to_wstring(source);
-        auto* found = find<U::UObject>(target.c_str());
+        U::UObject* found{};
+        if (streamed) found = find_streamed_actor(seat, source);
+        else
+        {
+            auto prefix = RC::to_utf8_string(seat.world->GetPathName());
+            prefix.append(level_separator);
+            if (!source.starts_with(prefix) || !name_token(source.substr(prefix.size()))) return {};
+            found = find<U::UObject>(RC::to_wstring(source).c_str());
+        }
         if (!found || RC::to_utf8_string(found->GetFullName()) != actor) return {};
         return qualify(seat, found, diagnostic);
     }
@@ -548,7 +598,7 @@ namespace silverfish::native_stock_door
             if (!current || !pose_matches(*current, motion.goal)) continue;
             if (auto actual = observe(*door))
             {
-                outcomes.push_back({RC::to_utf8_string(actor->GetFullName()), *actual});
+                outcomes.push_back({actor_key(seat, actor), *actual, actor});
                 motion = {};
             }
         }
@@ -564,9 +614,11 @@ namespace silverfish::native_stock_door
             !native_interaction_input::guest_interaction_in_reach(seat.pawn, door->actor, knob)) return {};
         const auto state = pose(*door);
         if (!state || state->locked) return {};
-        auto name = RC::to_utf8_string(door->actor->GetFullName());
-        const auto space = name.find(' ');
-        if (name.size() > 384 || space == name.npos || !name_token(std::string_view{name}.substr(0, space))) return {};
+        auto name = actor_key(seat, door->actor);
+        auto full_name = std::string_view{name};
+        if (full_name.starts_with(streamed_prefix)) full_name.remove_prefix(streamed_prefix.size());
+        const auto space = full_name.find(' ');
+        if (name.size() > 384 || space == full_name.npos || !name_token(full_name.substr(0, space))) return {};
         return Intent{std::move(name), !state->open};
     }
 
@@ -593,7 +645,7 @@ namespace silverfish::native_stock_door
         const auto door = qualify(seat, knob->GetOuterPrivate());
         if (!door || door->knob != knob || !interaction(*door) ||
             !door->actor->HasAnyFlags(U::RF_WasLoaded) || reflected::flag(door->actor, STR("bReplicates")) != false ||
-            RC::to_utf8_string(door->actor->GetFullName()) != intent.actor) return;
+            actor_key(seat, door->actor) != intent.actor) return;
         begin_guest_preview(seat, *door, intent, sequence);
     }
 
@@ -602,7 +654,9 @@ namespace silverfish::native_stock_door
         for (auto& preview : previews)
             if (preview.sequence && (Clock::now() >= preview.expires || !preview.in_seat(seat) ||
                 !live(preview.actor.Get()) || !live(preview.panel.Get()) || !live(preview.pivot.Get()) ||
-                !live(preview.visual.Get()))) retire_preview(preview);
+                !live(preview.visual.Get()) || (preview.name.starts_with(streamed_prefix) &&
+                !streamed_actor_visible(seat, preview.actor.Get()))))
+                retire_preview(preview);
     }
 
     void cancel_guest_preview(const Seat& seat, std::uint64_t sequence, std::string_view actor)
@@ -612,12 +666,25 @@ namespace silverfish::native_stock_door
                 retire_preview(preview);
     }
 
-    std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic)
+    bool streamed_actor_visible(const Seat& seat, U::UObject* actor)
+    {
+        auto* placed = U::Cast<U::AActor>(actor);
+        if (!live(seat.world) || !live(placed) || reflected::flag(placed, STR("bActorIsBeingDestroyed")) != false)
+            return false;
+        auto* level = placed->GetLevel();
+        return live(level) && level == placed->GetOuterPrivate() && level != object(seat.world, STR("PersistentLevel")) &&
+            object(level, STR("OwningWorld")) == seat.world && reflected::flag(level, STR("bIsVisible")) == true;
+    }
+
+    std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic,
+        U::UObject** occurrence)
     {
         if (diagnostic) *diagnostic = "stock_door_local_seat_unavailable";
+        if (occurrence) *occurrence = nullptr;
         const auto door = own_seat(seat) ? locate(seat, actor, diagnostic) : std::nullopt;
         auto observed = door ? observe(*door, diagnostic) : std::nullopt;
         if (observed && diagnostic) *diagnostic = {};
+        if (observed && occurrence) *occurrence = door->actor;
         return observed;
     }
 
@@ -700,7 +767,9 @@ namespace silverfish::native_stock_door
             return {};
         }
         if (!set_relative(door->arrow, expected)) return "stock_door_projection_transform_unavailable";
-        if (!own_seat(seat) || !live(door->actor) || !live(door->arrow)) return "stock_door_projection_owner_changed";
+        if (!own_seat(seat) || !live(door->actor) || !live(door->arrow) ||
+            (actor.starts_with(streamed_prefix) && !streamed_actor_visible(seat, door->actor)))
+            return "stock_door_projection_owner_changed";
         door->open->SetPropertyValueInContainer(door->actor, expected.open);
         if (const auto actual = pose(*door); actual && pose_matches(*actual, expected))
         {

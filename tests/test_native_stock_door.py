@@ -113,6 +113,41 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             door.DISPATCH, self.actor, "guest pawn", "closed", "guest", timeout=4,
         )
 
+    async def test_resident_streamed_hinge_routes_and_refuses_missing_occurrence(self):
+        actor = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        local = "Player_FP_C local host"
+        game = self.host.last_game
+        game.update(pawns={"local": {"name": local}}, native_stock_doors={actor: self.closed})
+        self.bridge.command.return_value = {
+            **game, door.LOCAL_SCOPE: local, "ack": {"id": "c" * 32, "message": door.UNCHANGED},
+        }
+        future = asyncio.get_running_loop().create_future()
+        target = f"{self.epoch}@{actor}|closed"
+        reply = await self.actions.dispatch(self.host, self.bridge, "guest", target, self.operation, future, resident=True)
+        self.assertEqual(reply[door.RESULT], {"actor": actor, "open": False})
+        self.bridge.command.assert_awaited_once_with(door.DISPATCH, actor, "guest pawn", "closed", "guest", timeout=4)
+        self.assertIn(actor, self.actions.world_frame(game, self.epoch)["doors"])
+        game.update(sequence=9, native_stock_doors={})
+        self.assertEqual(self.actions.world_frame(game, self.epoch)["doors"], {})
+        self.bridge.command.side_effect = RuntimeError("stock_door_scope_unavailable")
+        with self.assertRaisesRegex(party.RuleError, "^stock_door_scope_unavailable$"):
+            await self.actions.dispatch(self.host, self.bridge, "guest", target, "e" * 32, future, resident=True)
+
+    def test_streamed_door_retirement_fences_same_sequence_delayed_receipt(self):
+        actor = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        scope = {"map": CROSSROADS, "epoch": self.epoch}
+        guest = door.GuestView()
+        prior = {**scope, "sequence": 10, "doors": {actor: self.closed}}
+        gameplay = {door.KEY: prior}
+        guest.reconcile(gameplay, CROSSROADS, self.epoch)
+        receipt = {**scope, "sequence": 11, "doors": {actor: dict(self.closed, open=True, yaw=90)}}
+        self.assertEqual(guest.accept(gameplay, receipt, CROSSROADS, self.epoch, actor), receipt)
+        retired = {**scope, "sequence": 11, "doors": {}}
+        gameplay[door.KEY] = retired
+        guest.reconcile(gameplay, CROSSROADS, self.epoch)
+        self.assertIsNone(guest.accept(gameplay, receipt, CROSSROADS, self.epoch, actor))
+        self.assertEqual(gameplay[door.KEY], retired)
+
     async def test_native_settlement_matches_dispatch_and_preserves_the_world_snapshot(self):
         dispatch = "c" * 32
         opening = {**self.closed, "open": True}
@@ -395,7 +430,8 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         game = {"state": "connected", "map": CROSSROADS, "sequence": 8, "save_scope": save_scope,
                 "pawns": {"local": {"name": pawn}}}
         opened = dict(self.closed, open=True, yaw=90)
-        actors = [self.actor.replace("_1719", f"_Door_{index}") for index in range(15)]
+        streamed = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        actors = [streamed, *(self.actor.replace("_1719", f"_Door_{index}") for index in range(15))]
         frame = {"map": CROSSROADS, "epoch": self.epoch, "sequence": 9, "doors": dict.fromkeys(actors, opened)}
 
         async def command(action, area, scope, *rows, timeout):
@@ -420,6 +456,9 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(len(updated[door.KEY]), len(current[door.KEY]))
             current = updated
         self.assertIs(await door.project(bridge, current, frame, self.epoch, resident_visit=visit), current)
+        hidden = {**current, door.KEY: {name: item for name, item in current[door.KEY].items() if name != streamed}}
+        reshown = await door.project(bridge, hidden, frame, self.epoch, resident_visit=visit)
+        self.assertEqual(reshown[door.KEY][streamed], opened)
 
     def test_resident_press_keeps_exact_session_visit_save_and_pawn(self):
         session, save_scope, pawn = "c" * 32, "d" * 32, "local pawn"
