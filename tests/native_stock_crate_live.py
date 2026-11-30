@@ -612,7 +612,7 @@ async def guest_runtime(shared, fixture, client, identity):
                    "retirement of the exact owner and its runtime loot", timeout=8)
     try:
         await native_action(*request)
-    except RuntimeError as refused:
+    except ValueError as refused:
         assert str(refused) == "native_loot_runtime_crate_ended", refused
     else:
         raise AssertionError("A retired runtime crate accepted another report")
