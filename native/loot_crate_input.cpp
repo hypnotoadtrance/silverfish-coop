@@ -507,7 +507,7 @@ namespace
             pending_receipts.push_back(index);
     }
 
-    void intercept(Iteration& call, U::UObject* crate, U::UFunction* method, const void* args)
+    void intercept(Iteration& call, U::UObject* crate, U::UFunction* method, const void* args, U::FFrame* frame)
     {
         if (!ready() || !crate || !method || !args || call.OriginalFunctionCallPrevented()) return;
         static const U::FName open_name{STR("SendInteractionToActor")};
@@ -550,8 +550,6 @@ namespace
         if (!world) return;
         const auto local = local_owner(world);
         if (!local.pawn) return;
-        const auto index = silverfish::shared_loot::profile_index(*profile);
-        auto& active = scope_for(index);
         const auto now = Clock::now();
         // Stock input qualifies the live target even before the background crate scan reaches it.
         if (!ready_profile(crate, world)) return;
@@ -560,6 +558,8 @@ namespace
         {
             auto* entry = parameter<U::FIntProperty>(method, STR("EntryPoint"), 0);
             if (!stock_function(owner, method, 1, sizeof(std::int32_t)) || !entry) return;
+            const auto index = loot::profile_index(*profile);
+            auto& active = scope_for(index);
             arm_scope(active, crate, world, local, now);
             const auto point = entry->GetPropertyValueInContainer(args);
             const auto& stock = *profile->stock_class;
@@ -601,10 +601,19 @@ namespace
             return;
         }
         call.PreventOriginalFunctionCall();
-        if (!call.OriginalFunctionCallPrevented() || pawn != local.pawn || sequence == max_sequence ||
+        if (!call.OriginalFunctionCallPrevented() || pawn != local.pawn ||
             !boolean(crate, STR("Looted"), false) || !boolean(pawn, STR("Holding_Interact"), true) ||
-            !hit || hit != stock_box(crate) || object(pawn, STR("InteractionTarget_Component")) != hit ||
-            !silverfish::native_interaction_input::consume_current_press(pawn)) return;
+            !hit || hit != stock_box(crate) || object(pawn, STR("InteractionTarget_Component")) != hit) return;
+        namespace input = silverfish::native_interaction_input;
+        if (local.host && input::is_resident_pawn(pawn, true))
+        {
+            if (loot::is_known_resident_crate_press(world, hit))
+                input::record_resident_host_crate_press(pawn, hit, frame);
+            return;
+        }
+        if (sequence == max_sequence || !input::consume_current_press(pawn)) return;
+        const auto index = loot::profile_index(*profile);
+        auto& active = scope_for(index);
         arm_scope(active, crate, world, local, now);
         record_interaction(active, index, now, false);
         if (!local.host && profile->stock_class->pry_entry)
@@ -1012,12 +1021,12 @@ namespace silverfish::native_loot_crate_input
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
         callbacks[0] = Hook::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* crate, U::UFunction* method, void* parameters) {
-                intercept(call, crate, method, parameters);
+                intercept(call, crate, method, parameters, nullptr);
                 begin_lockpick(call, crate, method, parameters);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate input")});
         callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* crate, U::FFrame& frame, void*) {
-                intercept(call, crate, frame.Node(), frame.Locals());
+                intercept(call, crate, frame.Node(), frame.Locals(), &frame);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate script")});
         callbacks[2] = Hook::RegisterProcessEventPostCallback(finish_lockpick,
             {false, false, STR("SilverfishCoopNative"), STR("Read completed stock lockpick attempts")});

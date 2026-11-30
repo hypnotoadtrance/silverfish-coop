@@ -278,6 +278,7 @@ namespace
         bool placed_loose_pickup{};
         bool broker_station{};
         std::string_view broker_offer;
+        bool host_crate{}, host_crate_published{};
     };
 
     struct ResidentInteraction
@@ -4078,7 +4079,7 @@ namespace silverfish::native_interaction_input
         if (!resident.count) return {};
         const auto& press = resident.receipts[resident.first];
         return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
-            press.placed_loose_pickup, press.broker_station, press.broker_offer};
+            press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published};
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)
@@ -4104,6 +4105,29 @@ namespace silverfish::native_interaction_input
             static_cast<Unreal::UWorld*>(resident.binding.world.Get()), component);
         return source && source->box == component && interaction_in_reach(pawn, source->actor, component) &&
             record_loose_pickup(component, Clock::now());
+    }
+
+    bool record_resident_host_crate_press(Unreal::UObject* pawn, Unreal::UObject* box, Unreal::FFrame* frame)
+    {
+        if (!resident.binding.host || !live(box) || !resident_stock_interact_caller(pawn, frame) ||
+            !resident_loose_pickup_active(pawn)) return false;
+        const auto now = Clock::now();
+        prune_resident_presses(now);
+        if (auto* pending = pending_loose_pickup(box); pending && pending->host_crate) return true;
+        if (resident.count == pending_limit || resident_sequence == max_sequence) return false;
+        auto& press = resident.receipts[(resident.first + resident.count) % pending_limit];
+        press = {.sequence = ++resident_sequence, .expires = now + receipt_lifetime, .focus = box, .host_crate = true};
+        ++resident.count;
+        resident.event_press = {};
+        resident.event_stock_interact = false;
+        return true;
+    }
+
+    void mark_resident_host_crate_published(std::uint64_t sequence)
+    {
+        if (!available() || !resident.count) return;
+        auto& head = resident.receipts[resident.first];
+        if (head.host_crate && head.sequence == sequence) head.host_crate_published = true;
     }
 
     bool consume_resident_interaction(std::uint64_t sequence)

@@ -48,7 +48,7 @@ namespace silverfish::shared_loot
         std::size_t slots{};
         std::string_view trait;
         int trait_calls{};
-        bool invoked{};
+        bool invoked{}, looted{};
     };
 
     // The isolated fixture requests this for one exact resident press. Spawn
@@ -62,11 +62,14 @@ namespace silverfish::shared_loot
 
     const authored_loot::Profile* authored_profile(RC::Unreal::UObject* crate);
     bool is_known_resident_crate_press(RC::Unreal::UWorld* world, RC::Unreal::UObject* box);
+    std::string resident_crate_press_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* box);
     std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save,
         ResidentOpenPhases* phases = nullptr);
+    std::optional<ResidentRoll> open_resident_host_crate(RC::Unreal::UWorld* world,
+        const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save);
     bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         RC::Unreal::UObject* pawn);

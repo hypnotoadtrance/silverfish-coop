@@ -1827,6 +1827,13 @@ namespace silverfish::shared_loot
         return Unreal::IsInGameThreadRaw() && world && resident_crate_at_box(world, box, true);
     }
 
+    std::string resident_crate_press_name(Unreal::UWorld* world, Unreal::UObject* box)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !world) return {};
+        const auto* profile = resident_crate_at_box(world, box, true);
+        return profile ? resident_container_name(box->GetOuterPrivate(), *profile) : std::string{};
+    }
+
     std::size_t resident_crate_capacity(Unreal::UWorld* world, Unreal::UObject* crate)
     {
         if (!Unreal::IsInGameThreadRaw() || !world) return 0;
@@ -1846,7 +1853,8 @@ namespace silverfish::shared_loot
         return resident_crate_profile(actor, world) && RC::to_utf8_string(actor->GetFullName()) == name ? actor : nullptr;
     }
 
-    std::optional<ResidentRoll> open_resident_crate(Unreal::UWorld* world,
+    template <bool guest>
+    static std::optional<ResidentRoll> open_resident_crate_on_seat(Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, Unreal::UObject* save, ResidentOpenPhases* phases)
     {
         const auto admission_started = phases ? timing_us() : 0;
@@ -1859,6 +1867,8 @@ namespace silverfish::shared_loot
         const auto current = native_interaction_input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
             current->pawn != press.pawn) return {};
+        if constexpr (!guest)
+            if (!current->host_crate || !current->host_crate_published) return {};
         ResidentRoll report{actor, resident_container_name(actor, *profile)};
         const auto trait_started = phases ? timing_us() : 0;
         if (phases)
@@ -1875,15 +1885,28 @@ namespace silverfish::shared_loot
             return report;
         }
         const ResidentOpen resident{world, actor, press.pawn, actor->GetClassPrivate(), profile, phases};
-        const auto result = run_open<true>(nullptr,
+        const auto result = run_open<guest>(nullptr,
             {address(actor), address(press.pawn), address(press.component), address(save), address(save)},
             report.trait != "none", static_cast<std::int64_t>(press.sequence), false, false, 0, &resident);
         report.items = result.items;
         report.slots = result.slots;
         report.trait_calls = result.trait_calls;
         report.invoked = result.invoked;
+        report.looted = result.looted;
         if (!result.ok) report.error = result.detail;
         return report;
+    }
+
+    std::optional<ResidentRoll> open_resident_crate(Unreal::UWorld* world,
+        const native_interaction_input::ResidentPress& press, Unreal::UObject* save, ResidentOpenPhases* phases)
+    {
+        return open_resident_crate_on_seat<true>(world, press, save, phases);
+    }
+
+    std::optional<ResidentRoll> open_resident_host_crate(Unreal::UWorld* world,
+        const native_interaction_input::ResidentPress& press, Unreal::UObject* save)
+    {
+        return open_resident_crate_on_seat<false>(world, press, save, nullptr);
     }
 
     bool retire_resident_roll(Unreal::UWorld* world, const ResidentRoll& roll)

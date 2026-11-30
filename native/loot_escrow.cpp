@@ -1339,14 +1339,36 @@ namespace silverfish::loot_escrow
             return shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
                 reinterpret_cast<Address>(save), reinterpret_cast<Address>(stock), owner);
         };
+        bool refresh_required = false;
         try
         {
-            return claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch),
-                                          reinterpret_cast<Address>(crate), guid, true);
+            Owner owner;
+            Unreal::UObject* instance{};
+            Unreal::UFunction* refresh{};
+            if (save == stock)
+            {
+                if (!qualify(owner)) return {false, "native_loot_claim_owner_unavailable"};
+                instance = canonical_game_instance(owner);
+                refresh = stock_carry_refresh(instance);
+                if (!refresh) return {false, "native_loot_claim_carry_schema"};
+            }
+
+            auto result = claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch),
+                                                  reinterpret_cast<Address>(crate), guid, true);
+            refresh_required = refresh && result.accepted && result.status != "already_claimed" &&
+                result.status != "cash_credited";
+            if (!refresh_required) return result;
+            if (!qualify(owner) || canonical_game_instance(owner) != instance)
+                return {false, "mutation_unverified_native_loot_carry_scope"};
+            instance->ProcessEvent(refresh, nullptr);
+            if (!qualify(owner) || canonical_game_instance(owner) != instance)
+                return {false, "mutation_unverified_native_loot_carry_scope"};
+            return result;
         }
         catch (const std::exception&)
         {
-            return {false, "native_loot_claim_payload_unavailable"};
+            return {false, refresh_required ? "mutation_unverified_native_loot_carry_refresh"
+                                           : "native_loot_claim_payload_unavailable"};
         }
     }
 
