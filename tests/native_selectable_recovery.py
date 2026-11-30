@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from tools.silverfish import link, runtime
+from tools.silverfish import link, native_gold, resident_avatar, runtime
 
 
 def _replace(stack, owner, name, replacement):
@@ -110,6 +110,28 @@ def _event(worker, since, name, **fields):
                  and all(row.get(key) == value for key, value in fields.items())), None)
 
 
+def _settled_stock_equipment(client, frame):
+    area, pawn = frame.get("map"), frame.get("pawns", {}).get("local", {}).get("name")
+    visit = client.host_session, client.zone_epoch, pawn
+    report = frame.get("native_guest_equipment_selection", {})
+    sequence, guid = report.get("sequence"), report.get("guid")
+    if ((report.get("map"), report.get("pawn")) != (area, pawn)
+            or type(sequence) is not int or not 0 < sequence < 2**53 or not native_gold.valid_guid(guid)):
+        # The current avatar can already see a held firearm while the stock selection report is pending.
+        look = resident_avatar.local_row(frame, guest_scope=(*visit[:2], area, pawn))
+        if look and look.split("|")[4] not in {"2", "3"}:
+            return {"state": "no-pending-selection"}
+        return None
+    if client.last_equipment_selection != (visit, sequence):
+        return None
+    # A terminal refusal also advances last_equipment_selection. Require the successful stock receipt.
+    event = _event(client, 0, "native_guest_equipment_selected", sequence=sequence) or {}
+    proof = event.get("native_guest_weapon", {})
+    if proof.get("ok") is True and (proof.get("map"), proof.get("guid"), proof.get("status")) == (area, guid, "equipped"):
+        return {"state": "equipped", "sequence": sequence, "guid": guid}
+    return None
+
+
 async def guest(shared, client, identity, role_frame):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
 
@@ -130,9 +152,15 @@ async def guest(shared, client, identity, role_frame):
             return frame
         return None
 
-    initial = await wait_for(live, "the current fully joined guest before packet loss", timeout=18)
+    def ready_to_arm():
+        frame = live()
+        if frame and (equipment := _settled_stock_equipment(client, frame)):
+            return frame, equipment
+        return None
+
+    initial, equipment = await wait_for(ready_to_arm, "the current fully joined guest with settled stock equipment", timeout=18)
     current.update(pawn=initial["pawns"]["local"]["name"],
-                   sequence=role_frame(initial, "guest", client.bridge, area=current["map"]))
+                   sequence=role_frame(initial, "guest", client.bridge, area=current["map"]), equipment=equipment)
     assert engine.pid == current["pid"] and transport.runtime_id
     runtime_id = transport.runtime_id
     files = fingerprint(engine.profile)
@@ -178,8 +206,52 @@ async def _inventory(bridge, identity, pawn):
     body = await bridge.capture_guest_inventory(*(identity[key] for key in KEY), pawn)
     layout, profile, *items = body.splitlines()
     assert layout.startswith(b"inventory-layout\t") and profile.startswith(b"character-profile\t1\t"), body[:200]
-    # The layout header has a live sequence. The stock profile and owned rows must be unchanged.
-    return {"item_count": len(items), "sha256": sha256(b"\n".join([profile, *sorted(items)])).hexdigest()}
+    # Keep the existing exact comparison of the profile and stock rows, excluding the selection header.
+    summary = {"item_count": len(items), "sha256": sha256(b"\n".join([profile, *sorted(items)])).hexdigest()}
+    return summary, body
+
+
+def _inventory_sections(body):
+    header, *rows = body.splitlines()
+    names = ("backpack_slots", "equipment_slots", "selected", "carried_rows")
+    layout = dict(zip(names, map(int, header.split(b"\t")[1:]), strict=True))
+    sections, items, stashes = {}, {}, {}
+    for row in rows:
+        fields = row.split(b"\t", 5)
+        tag = fields[0].decode("ascii")
+        sections.setdefault(tag, []).append(row)
+        if tag == "item":
+            _, store, slot, guid, item_class, text = fields
+            identifier = guid.decode("ascii")
+            items[identifier] = {"guid": identifier, "store": store.decode("ascii"), "slot": int(slot),
+                                 "class_path": item_class.decode("ascii"), "sha256": sha256(text).hexdigest()}
+        elif tag == "stash":
+            stash = fields[1].decode("ascii")
+            stash_slot = 0
+        elif tag == "stash-item":
+            _, guid, item_class, text = row.split(b"\t", 3)
+            stashes[f"{stash}:{stash_slot}"] = {"stash": stash, "slot": stash_slot, "guid": guid.decode("ascii"),
+                                              "class_path": item_class.decode("ascii"), "sha256": sha256(text).hexdigest()}
+            stash_slot += 1
+    sections = {tag: {"rows": len(lines), "sha256": sha256(b"\n".join(sorted(lines))).hexdigest()}
+                for tag, lines in sections.items()}
+    return {"layout": layout, "sections": sections}, items, stashes
+
+
+def _changed_inventory_rows(before, after):
+    changed = [key for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)]
+    return {"count": len(changed), "rows": [{"before": before.get(key), "after": after.get(key)} for key in changed[:24]]}
+
+
+def _inventory_difference(before, after):
+    initial, items_before, stashes_before = _inventory_sections(before)
+    latest, items_after, stashes_after = _inventory_sections(after)
+    before_sections, after_sections = initial["sections"], latest["sections"]
+    return {"before": initial, "after": latest,
+            "changed_sections": [tag for tag in sorted(before_sections.keys() | after_sections.keys())
+                                 if before_sections.get(tag) != after_sections.get(tag)],
+            "changed_items": _changed_inventory_rows(items_before, items_after),
+            "changed_stash_items": _changed_inventory_rows(stashes_before, stashes_after)}
 
 
 async def host(shared, engine, worker, evidence, character, bound, checkpoint, role_frame):
@@ -216,7 +288,7 @@ async def host(shared, engine, worker, evidence, character, bound, checkpoint, r
     driver = member.binding.driver
     revision = checkpoint(engine)["revision"]
     files = fingerprint(engine.profile, engine.session_directory)
-    inventory = await _inventory(engine.bridge, current, pawn)
+    inventory, inventory_body = await _inventory(engine.bridge, current, pawn)
     ready = {**current, "guest_pid": armed["pid"], "previous_host_guest_pawn": pawn, "revision": revision}
     cutoff = time.time()
     runtime.write_json(_path(shared, "b", "ready"), ready)
@@ -250,7 +322,15 @@ async def host(shared, engine, worker, evidence, character, bound, checkpoint, r
         return None
 
     recovered = await wait_for(reclaimed, "the same exact native character bound on the original host", timeout=38)
-    assert await _inventory(engine.bridge, current, recovered) == inventory
+    recovered_inventory, recovered_body = await _inventory(engine.bridge, current, recovered)
+    if recovered_inventory != inventory:
+        runtime.write_json(_path(shared, "b", "inventory-mismatch"), {
+            **ready, "verified": False, "host_guest_pawn": recovered, "same_native_pawn": recovered == pawn,
+            "lease_reserved_and_reclaimed": True, "same_unreal_driver": True, "new_quic_link": True,
+            "inventory_before": inventory, "inventory_after": recovered_inventory,
+            **_inventory_difference(inventory_body, recovered_body),
+        })
+    assert recovered_inventory == inventory, (inventory, recovered_inventory)
     mirror = assert_checkpoint_unchanged(engine, checkpoint, revision, files)
     runtime.write_json(_path(shared, "b", "outcome"), {
         **ready, "verified": True, "host_guest_pawn": recovered, "lease_reserved_and_reclaimed": True,
