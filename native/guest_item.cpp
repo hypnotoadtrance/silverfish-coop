@@ -1824,8 +1824,15 @@ namespace
         }
     };
 
+    Unreal::UObject* stock_owned_skeletal_mesh(Unreal::UObject* target)
+    {
+        auto* mesh = object(target, STR("Mesh"));
+        auto* skeletal = find<Unreal::UClass>(STR("/Script/Engine.SkeletalMeshComponent"));
+        return live(mesh) && skeletal && mesh->IsA(skeletal) && mesh->GetOuterPrivate() == target ? mesh : nullptr;
+    }
+
     bool resident_contact_component(const Context& context, Unreal::UObject* target, const AimVector& impact,
-        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments)
+        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool player)
     {
         ContactHitResult copy{target, hit, arguments};
         const std::array ignored{context.pawn, object(context.pawn, STR("EquipedItem"))};
@@ -1842,7 +1849,14 @@ namespace
         // The target may have moved between contact and receipt. Preserve the
         // reported vertical offset relative to the stock character's center.
         const auto shifted = ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0));
-        return test(shifted, 120.0) || test(*center, 120.0);
+        if (test(shifted, 120.0) || test(*center, 120.0)) return true;
+        if (player) return false;
+
+        // A qualified NPC can have a different skeletal pose on the host at impact.
+        auto* master = find<Unreal::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
+        auto* mesh = master && target->IsA(master) ? stock_owned_skeletal_mesh(target) : nullptr;
+        return mesh && silverfish::native_guest_melee::build_stock_contact_hit(
+            target, mesh, impact, direction, hit, hit->ContainerPtrToValuePtr<void>(arguments));
     }
 
     void enrich_resident_projectile_bone(Unreal::UObject* target, Unreal::FStructProperty* hit, void* arguments,
@@ -1943,7 +1957,7 @@ namespace
         arguments.initialize(call.damage);
         arguments.initialize(call.hit);
         auto* data = arguments.data.data();
-        if (!resident_contact_component(context, target, impact, direction, call.hit, data))
+        if (!resident_contact_component(context, target, impact, direction, call.hit, data, player))
             return "native_weapon_contact_component";
         if (player && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
         if (!bone.empty()) enrich_resident_projectile_bone(target, call.hit, data, bone);
@@ -5910,9 +5924,7 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
 Unreal::UObject* silverfish::native_guest_item::resident_projectile_mesh(Unreal::UObject* target)
 {
     if (!Unreal::IsInGameThreadRaw() || !silverfish::campaign_npc::is_authored_stock_character_npc(target)) return nullptr;
-    auto* mesh = object(target, STR("Mesh"));
-    auto* skeletal = find<Unreal::UClass>(STR("/Script/Engine.SkeletalMeshComponent"));
-    return live(mesh) && skeletal && mesh->IsA(skeletal) && mesh->GetOuterPrivate() == target ? mesh : nullptr;
+    return stock_owned_skeletal_mesh(target);
 }
 
 bool silverfish::native_guest_item::valid_resident_projectile_bone(std::string_view bone)

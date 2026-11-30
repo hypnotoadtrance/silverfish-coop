@@ -2620,6 +2620,14 @@ bool melee::resolve_contact_bone(U::UObject* mesh, std::string_view bone, U::FNa
     return true;
 }
 
+bool silverfish::native_guest_melee::build_stock_contact_hit(U::UObject* target, U::UObject* component,
+    const std::array<double, 3>& point, const std::array<double, 3>& direction,
+    U::FStructProperty* result, void* destination)
+{
+    return U::IsInGameThreadRaw() && live(target) && live(component) && component->GetOuterPrivate() == target &&
+        result && destination && make_reported_melee_hit(target, component, point, direction, {}, result, destination).empty();
+}
+
 bool silverfish::native_guest_melee::ordinary_world(RC::Unreal::UWorld* world)
 {
     return live(world) && world->GetClassPrivate() == find<U::UClass>(STR("/Script/Engine.World")) &&
