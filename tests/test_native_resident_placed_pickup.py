@@ -306,6 +306,18 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)
         self.host.checkpoint_native.assert_not_awaited()
 
+    async def test_auto_equip_request_is_replayed_only_with_the_original_route(self):
+        request = pickup.target(EPOCH, SOURCE, CLASS, auto_equip=True)
+        self.assertEqual(pickup.parse_target(request), (EPOCH, SOURCE, CLASS))
+        first = await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.assertEqual(await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION), first)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
+        self.bridge.command.assert_awaited_once_with(
+            pickup.ACTION, SAVE, OBSERVATORY, OWNER, pawn(1), OPERATION, SOURCE, CLASS, "auto",
+            timeout=2, update_status=False)
+        self.host.checkpoint_native.assert_not_awaited()
+
     async def test_persistent_pickup_marks_host_dirty_and_retires_source_on_revisit(self):
         self.bridge.command.return_value = {**ITEM, "mode": 2}
         outcome = await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
@@ -540,6 +552,19 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_presentation_keeps_auto_equip_distinct_from_nearby_pickup(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "added"}))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 invite={"character_id": OWNER})
+        view = pickup.GuestView()
+        for source, verb in ((SOURCE, "apply-auto"), (OTHER, "apply")):
+            claim = {"actor": source, "class_path": CLASS, "map": OBSERVATORY, "epoch": EPOCH, "owner": OWNER}
+            result = await view.present_claim(client, scope, claim, inventory=(GUID, CLASS, TEXT, "-"),
+                                              auto_equip=source == SOURCE)
+            self.assertEqual(result, {"pickup_inventory_result": "added"})
+            self.assertEqual(bridge.command.await_args.args[8], verb)
+
     async def test_streamed_replenishment_restores_only_the_matching_source_and_late_inventory(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
         frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {STREAM_SOURCE: CLASS, SOURCE: CLASS}}
