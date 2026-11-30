@@ -2691,12 +2691,50 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key):
     initial = fingerprint(client.bridge.process.profile)
     baseline = await message(shared / "b-stock-npc-ballistic-baseline.json", match, timeout=12)
     guid, target = baseline["guid"], f"npc:{int(key[-4:], 16)}"
-    stock = await fixture.action(76, f"{key}|fire|{guid}")
-    fields = stock.decode("ascii").split("\t")
-    assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == ["6", "5"], stock
-    sequence = int(fields[2])
-    runtime.write_json(shared / "a-stock-npc-ballistic-fired.json", {**identity, "key": key, "shot": sequence})
-    receipt = (await message(shared / "b-stock-npc-ballistic-applied.json", match, timeout=17))["contact"]
+    scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
+    relay = client.guest_personal_actions
+    send = relay._send
+    rejected = {}
+
+    async def observe_send(worker, record):
+        retry = await send(worker, record)
+        if retry or worker is not client or record.scope != scope or relay.current_scope(worker) != scope:
+            return retry
+        if isinstance(record, native_resident_combat.ShotInput) and record.body == f"{guid}|6|5":
+            firing = record.sequence
+        elif isinstance(record, native_resident_combat.ContactInput):
+            firing, item, actor, *_ = native_resident_combat.parse_body(record.action, record.body, record.sequence)
+            if (item, actor) != (guid, target):
+                return retry
+        else:
+            return retry
+        operation = record.operation(worker.bridge.input_namespace)
+        for event in reversed(worker_events(worker.control)):
+            if (event.get("event"), event.get("sequence"), event.get("operation_id")) == (
+                    f"{record.event}_rejected", record.sequence, operation):
+                rejected.setdefault(firing, {"action": record.action, "body": record.body, "event": event})
+                break
+        return retry
+
+    with patch.object(relay, "_send", observe_send):
+        stock = await fixture.action(76, f"{key}|fire|{guid}")
+        fields = stock.decode("ascii").split("\t")
+        assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == ["6", "5"], stock
+        sequence = int(fields[2])
+        runtime.write_json(shared / "a-stock-npc-ballistic-fired.json", {**identity, "key": key, "shot": sequence})
+
+        def outcome():
+            if refusal := rejected.get(sequence):
+                evidence = {**identity, "key": key, "shot": sequence, "guid": guid, "target": target, **refusal}
+                runtime.write_json(shared / "a-stock-npc-ballistic-rejected.json", evidence)
+                raise AssertionError(("Stock spawned NPC shot or contact terminally rejected", evidence))
+            try:
+                row = runtime.read_json(shared / "b-stock-npc-ballistic-applied.json")
+            except (FileNotFoundError, PermissionError):
+                return None
+            return row["contact"] if match(row) else None
+
+        receipt = await wait_for(outcome, "the host result for the exact spawned NPC shot", timeout=17)
     firing, item, actor, *_ = native_resident_combat.parse_body(
         native_resident_combat.CONTACT, receipt["contact"], receipt["sequence"])
     assert (firing, item, actor, receipt["effect"]) == (sequence, guid, target, "damaged"), receipt
