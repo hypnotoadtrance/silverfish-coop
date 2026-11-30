@@ -49,7 +49,12 @@ namespace silverfish::native_resident_wipe_inventory
         Unreal::UClass* stock_save_class(const party::Target& target)
         {
             auto* type = find<Unreal::UClass>(save_path);
-            return exact_save(target.save, type) && exact_save(target.canonical_save, type) ? type : nullptr;
+            if (!exact_save(target.save, type)) return nullptr;
+            // A connected guest owns its private save. Only the authority seats have a canonical host save.
+            const bool owner_matches = target.seat == party::Seat::guest
+                ? target.canonical_save == nullptr
+                : exact_save(target.canonical_save, type);
+            return owner_matches ? type : nullptr;
         }
 
         bool detached_save(Unreal::UObject* save, Unreal::UClass* type)
@@ -199,12 +204,15 @@ namespace silverfish::native_resident_wipe_inventory
     {
         if (!party::downed(target)) return {.reason = "native_resident_wipe_owner_unavailable"};
         auto* type = stock_save_class(target);
+        if (!type) return {.reason = "native_resident_wipe_capture_save_class"};
         auto* instance = object_field(target.world, STR("OwningGameInstance"));
         auto frame = make_frame(instance, type);
         auto* captured = qualified_frame(frame, instance, type);
+        if (!captured) return {.reason = "native_resident_wipe_capture_frame_unavailable"};
+        if (!party::downed(target) || !exact_save(target.save, type))
+            return {.reason = "native_resident_wipe_owner_unavailable"};
         Inventory inventory;
-        if (!captured || !party::downed(target) || !exact_save(target.save, type) ||
-            !inventory.bind(target.save) || !bounded(inventory, target.save))
+        if (!inventory.bind(target.save) || !bounded(inventory, target.save))
             return {.reason = "native_resident_wipe_capture_schema"};
         copy_inventory(inventory, target.save, captured);
         std::vector<Item> items;
