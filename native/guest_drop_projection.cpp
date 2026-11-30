@@ -124,6 +124,7 @@ namespace
 
     std::array<Projection, 65> projections;
     std::size_t active_projection_slots{};
+    bool resident_nearby_pending{};
 
     std::int64_t sequence{};
     std::array callbacks{Hooks::ERROR_ID, Hooks::ERROR_ID, Hooks::ERROR_ID};
@@ -387,6 +388,7 @@ namespace
     {
         lease.intent = lease.last_press = ++sequence;
         lease.intent_expiry = Clock::now() + heartbeat;
+        if (lease.resident) resident_nearby_pending = true;
     }
 
     bool inert(U::UObject* actor)
@@ -1613,6 +1615,11 @@ namespace silverfish::native_guest_drop_projection
         return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.last_press)};
     }
 
+    bool resident_nearby_pickup_pending()
+    {
+        return resident_nearby_pending;
+    }
+
     std::optional<ResidentPickup> resident_nearby_pickup(const ResidentSeat& seat)
     {
         if (!resident_seat_current(seat)) return {};
@@ -1624,6 +1631,8 @@ namespace silverfish::native_guest_drop_projection
                 managed_item(entry, entry.actor.object.Get()))
                 return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.intent)};
         }
+        // Keep the fast Interact path behind any existing Nearby intent without a second scan.
+        resident_nearby_pending = false;
         return {};
     }
 
@@ -1656,6 +1665,7 @@ namespace silverfish::native_guest_drop_projection
 
     void clear_resident_scope()
     {
+        resident_nearby_pending = false;
         if (!ready()) return;
         for (auto& entry : std::span{projections}.first(active_projection_slots))
             if (entry.lease.resident) clear(entry);

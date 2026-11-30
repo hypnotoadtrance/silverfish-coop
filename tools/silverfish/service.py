@@ -8850,7 +8850,18 @@ class Client:
         except (OSError, RuntimeError, ValueError, link.LinkError) as error:
             self.control.event("native_resident_inventory_drop_motion_deferred", reason=str(error))
 
-    async def run_stock_interactions(self) -> None:
+    @staticmethod
+    async def wait_stock_input(ready: asyncio.Event | None) -> None:
+        if ready is None:
+            await asyncio.sleep(.012)
+            return
+        # Keep polling visit changes, completed requests, and pending FIFO entries.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(.012):
+                await ready.wait()
+        ready.clear()
+
+    async def run_stock_interactions(self, ready: asyncio.Event | None = None) -> None:
         interact = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         controls = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
         ladders = asyncio.Queue(maxsize=_LOCAL_STOCK_INPUT_BACKLOG)
@@ -8973,7 +8984,7 @@ class Client:
                             queue.put_nowait(request if sequence is None else (*request, sequence))
                         except asyncio.QueueFull:
                             self.control.event("interaction_rejected", operation_id=operation, reason="stock_input_queue_full")
-                await asyncio.sleep(.012)
+                await self.wait_stock_input(ready)
         finally:
             if ladder_worker is not None:
                 workers.append(ladder_worker)
@@ -9172,14 +9183,7 @@ class Client:
                     feedback_task = asyncio.create_task(play_feedback(scope, next(iter(feedback.values()))))
                 if lockpick_task is None and lockpicks and lockpicks[0]["sequence"] not in feedback:
                     lockpick_task = asyncio.create_task(self.finish_lockpick_result(scope, lockpicks[0]))
-                if ready is None:
-                    await asyncio.sleep(.012)
-                else:
-                    # The timeout still services visit changes, completed requests, and FIFO backpressure.
-                    with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(.012):
-                            await ready.wait()
-                    ready.clear()
+                await self.wait_stock_input(ready)
         finally:
             await cancel_pending()
 
@@ -9512,6 +9516,16 @@ class Client:
                 await collector
 
     async def run(self) -> None:
+        mailbox = self.bridge.local_bridge
+        if mailbox is not None and self.bridge.resident_guest_native_status is True:
+            stock_ready = asyncio.Event()
+            # One native waiter wakes both lanes. They still read through Bridge's shared FIFO demux.
+            async with mailbox.resident_crate_input_wake(stock_ready) as crate_ready:
+                await self._run_gameplay(stock_ready if crate_ready is not None else None, crate_ready)
+        else:
+            await self._run_gameplay(None, None)
+
+    async def _run_gameplay(self, stock_ready: asyncio.Event | None, crate_ready: asyncio.Event | None) -> None:
         engine = self.bridge.process if isinstance(self.bridge.process, EmbeddedEngine) else None
         pause_exit = (native_session_exit.PauseExit(self.bridge, self.control, "guest", engine=engine)
                       if engine is not None and self.invite.get("native_zones") and self.bridge.local_bridge is not None
@@ -9527,8 +9541,8 @@ class Client:
         footstep_io = (asyncio.create_task(native_footsteps.follow(self))
                        if not self.bridge.resident_guest_native_status and native_footsteps.enabled(self.bridge) else None)
         resident = self.bridge.local_bridge is not None
-        interact = asyncio.create_task(self.run_stock_interactions()) if resident else None
-        crates = (asyncio.create_task(self.run_stock_crates())
+        interact = asyncio.create_task(self.run_stock_interactions(stock_ready)) if resident else None
+        crates = (asyncio.create_task(self._run_stock_crates(crate_ready))
                   if resident and self.invite.get("native_loot_input") else None)
         crate_lids = (asyncio.create_task(self.crate_lids.run(self))
                       if crates is not None and self.bridge.resident_guest_native_status is not True else None)

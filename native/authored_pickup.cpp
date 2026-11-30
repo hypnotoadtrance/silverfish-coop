@@ -3960,13 +3960,16 @@ namespace silverfish::native_authored_pickup
         return result == "projected" || result == "renewed";
     }
 
-    std::optional<ResidentSource> resident_source(U::UWorld* world, U::UObject* focus)
+    std::optional<ResidentSource> resident_source(U::UWorld* world, U::UObject* focus, bool ordinary_persistent)
     {
         if (!ready() || !exact(focus, STR("/Script/Engine.BoxComponent"))) return {};
         auto source = resident_binding(world, focus->GetOuterPrivate());
         if (!source || focus != source->box || (!resident_visible(source->actor) &&
             preview_for(world, source->actor) == resident_previews.end())) return {};
-        if (qualified_drop_profile(world, source->actor))
+        const auto quest_drop = qualified_drop_profile(world, source->actor);
+        if (ordinary_persistent && (quest_drop || pickup_listener(source->actor) ||
+            silverfish::stock_cash::is_family(source->actor->GetClassPrivate()))) return {};
+        if (quest_drop)
         {
             const auto& placement = resident_quest_placement;
             if ((placement.seat.host ? !drop_gate(placement.seat) :

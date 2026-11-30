@@ -1915,6 +1915,77 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge.read_input.assert_called_once()
         client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
 
+    async def test_resident_stock_wake_feeds_pickup_and_crate_through_one_fifo_drain(self):
+        client = self.guest(AsyncMock())
+        client.bridge = bridge = runtime.Bridge(Path("unused"), None)
+        bridge.resident_guest_native_status = True
+        client.invite["native_loot_input"] = True
+        session, epoch, selected = "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_2147480900"
+        scope = (session, epoch, OBSERVATORY, pawn)
+        client.host_session, client.zone_epoch = session, epoch
+        client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
+        client.stock_interaction_scope = Mock(return_value=scope)
+        crate = native_loot.default_crate(OBSERVATORY)
+        source = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
+        class_path = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
+        records = []
+        saw_crate, saw_pickup, crate_ready = (asyncio.Event() for _ in range(3))
+
+        def drain(_limit):
+            result = records.copy()
+            records.clear()
+            return result
+
+        watched = []
+
+        @asynccontextmanager
+        async def wake(stock_ready):
+            watched.append(stock_ready)
+            yield crate_ready
+
+        bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records), read_input=Mock(side_effect=drain),
+                                              resident_crate_input_wake=wake)
+
+        async def crate_finished(*_args):
+            saw_crate.set()
+
+        async def pickup_finished(*_args):
+            saw_pickup.set()
+
+        client.finish_crate_interaction = AsyncMock(side_effect=crate_finished)
+        client.finish_resident_placed_pickup = AsyncMock(side_effect=pickup_finished)
+
+        async def run_lanes(stock_ready, attached_crate_ready):
+            self.assertIs(stock_ready, watched[0])
+            self.assertIs(attached_crate_ready, crate_ready)
+            lanes = (asyncio.create_task(client.run_stock_interactions(stock_ready)),
+                     asyncio.create_task(client._run_stock_crates(crate_ready)))
+            try:
+                # Wait for both workers to reach their ordinary wait with an empty mailbox.
+                await asyncio.sleep(0)
+                gate = (session, epoch, selected, OBSERVATORY, pawn)
+                records.extend(("\t".join(("native-resident-crate-press", *gate, "2", crate)).encode(),
+                                "\t".join(("native-resident-placed-pickup-guest", *gate, source, class_path, "3")).encode()))
+                stock_ready.set()
+                crate_ready.set()
+                async with asyncio.timeout(1):
+                    await saw_crate.wait()
+                    await saw_pickup.wait()
+            finally:
+                for lane in lanes:
+                    lane.cancel()
+                await asyncio.gather(*lanes, return_exceptions=True)
+
+        with patch.object(client, "_run_gameplay", run_lanes):
+            await client.run()
+        self.assertEqual(len(watched), 1)
+        bridge.local_bridge.read_input.assert_called_once()
+        client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
+        client.finish_resident_placed_pickup.assert_awaited_once_with(
+            scope, ANY, service.native_resident_placed_pickup.target(epoch, source, class_path),
+        )
+
     async def test_resident_guest_skips_the_legacy_player_projection_lane(self):
         client = self.guest(AsyncMock())
         client.transport.connected = True

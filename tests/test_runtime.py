@@ -178,7 +178,7 @@ class LocalBridgeCommandTests(unittest.IsolatedAsyncioTestCase):
         token = 7
         library.SilverfishBridgeStartResidentCrateInputWakeV1.return_value = token
         stopped = threading.Event()
-        waiting, received = asyncio.Event(), asyncio.Event()
+        waiting, received, pickup_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
         loop = asyncio.get_running_loop()
 
         def wait(actual, cursor, maximum_ms):
@@ -195,8 +195,9 @@ class LocalBridgeCommandTests(unittest.IsolatedAsyncioTestCase):
         library.SilverfishBridgeStopResidentCrateInputWakeV1.side_effect = lambda _: stopped.set()
 
         async def run():
-            async with bridge.resident_crate_input_wake() as ready:
+            async with bridge.resident_crate_input_wake(pickup_ready) as ready:
                 await ready.wait()
+                self.assertTrue(pickup_ready.is_set())
                 received.set()
                 await asyncio.Future()
 
@@ -209,6 +210,7 @@ class LocalBridgeCommandTests(unittest.IsolatedAsyncioTestCase):
             worker.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await worker
+        library.SilverfishBridgeStartResidentCrateInputWakeV1.assert_called_once_with()
         library.SilverfishBridgeStopResidentCrateInputWakeV1.assert_called_once_with(token)
         library.SilverfishBridgeReadInputV1.assert_not_called()
         library.SilverfishBridgeReadInputBatchV1.assert_not_called()

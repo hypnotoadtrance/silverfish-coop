@@ -5610,6 +5610,11 @@ silverfish::native_transport::observe_resident_inventory_drop(const session_obse
     return ResidentInventoryDrop{record.sequence, record.body};
 }
 
+bool silverfish::native_transport::resident_inventory_drop_pending()
+{
+    return Unreal::IsInGameThreadRaw() && !resident_drop.records.empty();
+}
+
 void silverfish::native_transport::consume_resident_inventory_drop(std::uint64_t sequence)
 {
     if (Unreal::IsInGameThreadRaw() && !resident_drop.records.empty() &&

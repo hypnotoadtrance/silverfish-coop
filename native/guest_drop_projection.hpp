@@ -80,6 +80,7 @@ namespace silverfish::native_guest_drop_projection
     ResidentFrame apply_resident_frame(const ResidentSeat& seat, std::string_view epoch, std::span<const ResidentItem> items);
     std::optional<ResidentPickup> resident_pickup(const ResidentSeat& seat,
         const native_interaction_input::ResidentPress& press);
+    bool resident_nearby_pickup_pending();
     std::optional<ResidentPickup> resident_nearby_pickup(const ResidentSeat& seat);
     bool consume_resident_nearby_pickup(const ResidentSeat& seat, std::uint64_t sequence);
     bool retire_resident_item(const ResidentSeat& seat, std::string_view epoch, std::string_view id);

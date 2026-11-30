@@ -42,6 +42,7 @@ namespace silverfish::native_transport
     // The record stays queued until accepted by the local bridge.
     std::optional<ResidentInventoryDrop> observe_resident_inventory_drop(const session_observation::Snapshot& snapshot,
         RC::Unreal::UObject* save, std::string_view host_scope = {});
+    bool resident_inventory_drop_pending();
     void consume_resident_inventory_drop(std::uint64_t sequence);
     void retire_resident_inventory_drops();
     RC::Unreal::UObject* find_resident_dropped_actor(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,

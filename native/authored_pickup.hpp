@@ -44,7 +44,8 @@ namespace silverfish::native_authored_pickup
     std::optional<StockRespawnFrame> resident_stock_respawns(RC::Unreal::UWorld* world,
         RC::Unreal::UObject* canonical, std::uint64_t known_revision);
 
-    std::optional<ResidentSource> resident_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* focus);
+    std::optional<ResidentSource> resident_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* focus,
+                                                    bool ordinary_persistent = false);
     // Stock quest placement is qualified against the same local seat as authored pickup.
     std::string observe_resident_quest_placement(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view map, std::string_view visit, bool host);

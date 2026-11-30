@@ -35,7 +35,9 @@ namespace silverfish::local_bridge
         void published(std::string_view record)
         {
             if (token_ && (record.starts_with("native-resident-crate-press\t") ||
-                           record.starts_with("native-resident-lockpick-input\t")))
+                           record.starts_with("native-resident-lockpick-input\t") ||
+                           record.starts_with("native-resident-world-loot-press\t") ||
+                           record.starts_with("native-resident-placed-pickup-guest\t")))
             {
                 ++revision_;
                 changed_.notify_one();

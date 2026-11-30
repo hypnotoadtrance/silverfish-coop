@@ -494,7 +494,7 @@ class LocalBridge(LocalStatus):
         return bool(self._input_ready())
 
     @asynccontextmanager
-    async def resident_crate_input_wake(self):
+    async def resident_crate_input_wake(self, *also_ready: asyncio.Event):
         start = self._start_crate_input_wake
         if start is None or not (token := start()):
             yield None
@@ -502,11 +502,16 @@ class LocalBridge(LocalStatus):
 
         loop, ready = asyncio.get_running_loop(), asyncio.Event()
 
+        def notify():
+            ready.set()
+            for subscriber in also_ready:
+                subscriber.set()
+
         def follow():
             cursor = ctypes.c_uint64()
             while (result := self._wait_crate_input_wake(token, ctypes.byref(cursor), 250)) >= 0:
                 if result:
-                    loop.call_soon_threadsafe(ready.set)
+                    loop.call_soon_threadsafe(notify)
 
         # Use one blocking waiter for the attachment. It never reads gameplay data.
         waiter = asyncio.create_task(asyncio.to_thread(follow))

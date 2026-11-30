@@ -2509,7 +2509,7 @@ namespace
         bool sent{}, delivered{};
     };
     thread_local std::deque<ResidentCrateRoll> resident_crate_rolls;
-    thread_local std::uint64_t resident_early_crate_checked{};
+    thread_local std::uint64_t resident_early_stock_checked{};
     struct ResidentHostDropView
     {
         std::string session, visit, scope, map;
@@ -2531,7 +2531,7 @@ namespace
         silverfish::native_anomaly_fields::clear_ordinary_mobile_effects();
         silverfish::native_anomaly_fields::clear_ordinary_traps();
         resident_crate_rolls.clear();
-        resident_early_crate_checked = 0;
+        resident_early_stock_checked = 0;
         resident_ladder::clear_guest();
         silverfish::native_guest_item::retire_inventory_layout();
         personal_use::retire_resident_personal_use();
@@ -2832,18 +2832,21 @@ namespace
     namespace placed_pickup = silverfish::native_authored_pickup;
 
     bool publish_placed_pickup_press(RC::Unreal::UWorld* world, const door_input::ResidentPress& press,
-                                     std::string row)
+                                     std::string row, bool ordinary_persistent = false)
     {
-        if (const auto critter = silverfish::resident_critter::focused(world, press.component))
+        if (!ordinary_persistent)
         {
-            append_status_field(row, critter->source);
-            row.push_back('\t');
-            append_status_field(row, critter->item);
-            row.append("\t").append(std::to_string(press.sequence)).push_back('\n');
-            return silverfish::local_bridge::queue_input(std::move(row));
+            if (const auto critter = silverfish::resident_critter::focused(world, press.component))
+            {
+                append_status_field(row, critter->source);
+                row.push_back('\t');
+                append_status_field(row, critter->item);
+                row.append("\t").append(std::to_string(press.sequence)).push_back('\n');
+                return silverfish::local_bridge::queue_input(std::move(row));
+            }
         }
-        const auto source = placed_pickup::resident_source(world, press.component);
-        if (!source) return true;
+        const auto source = placed_pickup::resident_source(world, press.component, ordinary_persistent);
+        if (!source) return !ordinary_persistent;
         append_status_field(row, source->source);
         row.push_back('\t');
         append_status_field(row, source->class_path);
@@ -2963,19 +2966,23 @@ namespace
         return true;
     }
 
-    void dispatch_early_resident_crate(RC::Unreal::UEngine* engine)
+    void dispatch_early_resident_stock(RC::Unreal::UEngine* engine)
     {
         namespace guest = silverfish::native_guest_join;
         namespace items = silverfish::native_guest_item;
         namespace lockpick = silverfish::native_loot_crate_input;
-        const auto press = door_input::peek_resident_interaction(resident_early_crate_checked);
+        const auto press = door_input::peek_resident_interaction(resident_early_stock_checked);
         if (!press) return;
-        resident_early_crate_checked = press->sequence;
-        if (!press->component || press->desired_power || press->revive_candidate || press->placed_loose_pickup ||
+        resident_early_stock_checked = press->sequence;
+        if (!silverfish::weather_reflection::live(press->component) || press->desired_power || press->revive_candidate ||
             press->broker_station || !press->broker_offer.empty() || press->pawn != resident_doors.pawn.Get()) return;
         auto* world = RC::Unreal::Cast<RC::Unreal::UWorld>(resident_doors.world.Get());
         auto* save = resident_doors.save.Get();
-        if (!world || !save || !loot::is_known_resident_crate_press(world, press->component) ||
+        if (!world || !save) return;
+        const bool placed_pickup = press->placed_loose_pickup;
+        const bool crate = !placed_pickup && loot::is_known_resident_crate_press(world, press->component);
+        if (!crate && !placed_pickup && !world_loot::owns_actor(press->component->GetOuterPrivate())) return;
+        if ((!crate && (personal_use::resident_inventory_drop_pending() || world_loot::resident_nearby_pickup_pending())) ||
             world != silverfish::native_title_startup::command_world(engine) ||
             party_view::downed(world, static_cast<RC::Unreal::AActor*>(press->pawn)) ||
             !items::inventory_bootstrap_ready(save) || items::resident_throwable_pending() ||
@@ -2990,7 +2997,35 @@ namespace
         const auto& pawn = connection.pawns.front();
         if (pawn.actor != press->pawn) return;
         const door::Seat seat{world, connection.driver, connection.server_connection, connection.controller, pawn.actor, save};
-        try_publish_resident_crate(seat, *visit, pawn.name, *press, true);
+        if (crate)
+        {
+            try_publish_resident_crate(seat, *visit, pawn.name, *press, true);
+            return;
+        }
+
+        // The regular publication can retry the same head if the scoped FIFO cannot take the report.
+        bool published = false;
+        if (placed_pickup)
+            published = publish_placed_pickup_press(world, *press,
+                resident_input_prefix("native-resident-placed-pickup-guest", *visit, pawn.name), true);
+        else
+        {
+            const world_loot::ResidentSeat projection{world, seat.pawn, save,
+                visit->session, visit->visit, visit->map, visit->scope};
+            if (const auto pickup = world_loot::resident_pickup(projection, *press))
+                published = publish_resident_drop_pickup(*pickup,
+                    resident_input_prefix("native-resident-world-loot-press", *visit, pawn.name)
+#ifdef SILVERFISH_PRIVATE_STOCK_PICKUP_TIMING
+                    , press->sequence
+#endif
+                    );
+        }
+        if (!published) return;
+#ifdef SILVERFISH_PRIVATE_STOCK_PICKUP_TIMING
+        auto& timing = input_timing::pickup;
+        if (timing.stock_sequence == press->sequence && timing.enqueued_us) timing.early = true;
+#endif
+        door_input::consume_resident_interaction(press->sequence);
     }
 
     void publish_resident_stock_presses(const door::Seat& seat,
@@ -3295,7 +3330,7 @@ namespace
         }
         if (now < native_resident_next_sample)
         {
-            if (!retiring && !reply_frame) dispatch_early_resident_crate(engine);
+            if (!retiring && !reply_frame) dispatch_early_resident_stock(engine);
             return true;
         }
         native_resident_next_sample = now + resident_status_period;
