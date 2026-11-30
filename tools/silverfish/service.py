@@ -9076,6 +9076,14 @@ class Client:
             await self.project_world_loot()
 
     async def run_stock_crates(self) -> None:
+        mailbox = self.bridge.local_bridge
+        if mailbox is not None and self.bridge.resident_guest_native_status is True:
+            async with mailbox.resident_crate_input_wake() as ready:
+                await self._run_stock_crates(ready)
+        else:
+            await self._run_stock_crates(None)
+
+    async def _run_stock_crates(self, ready: asyncio.Event | None) -> None:
         pending = {}
         deferred = {}
         lockpicks = deque()
@@ -9164,7 +9172,14 @@ class Client:
                     feedback_task = asyncio.create_task(play_feedback(scope, next(iter(feedback.values()))))
                 if lockpick_task is None and lockpicks and lockpicks[0]["sequence"] not in feedback:
                     lockpick_task = asyncio.create_task(self.finish_lockpick_result(scope, lockpicks[0]))
-                await asyncio.sleep(.012)
+                if ready is None:
+                    await asyncio.sleep(.012)
+                else:
+                    # The timeout still services visit changes, completed requests, and FIFO backpressure.
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(.012):
+                            await ready.wait()
+                    ready.clear()
         finally:
             await cancel_pending()
 

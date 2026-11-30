@@ -1,6 +1,7 @@
 """Process-local commands, input, and status for the embedded engine worker."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import ctypes
 from ctypes import wintypes
 from enum import IntEnum
@@ -241,6 +242,17 @@ class LocalBridge(LocalStatus):
         self._input_ready.argtypes, self._input_ready.restype = [], ctypes.c_int
         self._read_input = library.SilverfishBridgeReadInputV1
         self._read_input.argtypes, self._read_input.restype = [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32
+        self._start_crate_input_wake = getattr(library, "SilverfishBridgeStartResidentCrateInputWakeV1", None)
+        self._wait_crate_input_wake = getattr(library, "SilverfishBridgeWaitResidentCrateInputWakeV1", None)
+        self._stop_crate_input_wake = getattr(library, "SilverfishBridgeStopResidentCrateInputWakeV1", None)
+        if all(function is not None for function in
+               (self._start_crate_input_wake, self._wait_crate_input_wake, self._stop_crate_input_wake)):
+            self._start_crate_input_wake.argtypes, self._start_crate_input_wake.restype = [], ctypes.c_uint64
+            self._wait_crate_input_wake.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint32]
+            self._wait_crate_input_wake.restype = ctypes.c_int
+            self._stop_crate_input_wake.argtypes, self._stop_crate_input_wake.restype = [ctypes.c_uint64], None
+        else:
+            self._start_crate_input_wake = None
         max_record = getattr(library, "SilverfishBridgeMaxInputRecordV1", None)
         input_padding = 0
         if max_record is not None:
@@ -480,6 +492,29 @@ class LocalBridge(LocalStatus):
 
     def input_ready(self):
         return bool(self._input_ready())
+
+    @asynccontextmanager
+    async def resident_crate_input_wake(self):
+        start = self._start_crate_input_wake
+        if start is None or not (token := start()):
+            yield None
+            return
+
+        loop, ready = asyncio.get_running_loop(), asyncio.Event()
+
+        def follow():
+            cursor = ctypes.c_uint64()
+            while (result := self._wait_crate_input_wake(token, ctypes.byref(cursor), 250)) >= 0:
+                if result:
+                    loop.call_soon_threadsafe(ready.set)
+
+        # Use one blocking waiter for the attachment. It never reads gameplay data.
+        waiter = asyncio.create_task(asyncio.to_thread(follow))
+        try:
+            yield ready
+        finally:
+            self._stop_crate_input_wake(token)
+            await waiter
 
     def publish_native_events_heartbeat(self, stamp: int) -> bool:
         return self._native_events_heartbeat is not None and bool(self._native_events_heartbeat(stamp))

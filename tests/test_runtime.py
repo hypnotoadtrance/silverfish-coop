@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 import uuid
@@ -158,6 +159,60 @@ class LocalBridgeInputTests(unittest.TestCase):
 
 
 class LocalBridgeCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_crate_wake_requires_the_complete_abi_and_a_guest_token(self):
+        library = Mock()
+        del library.SilverfishBridgeStopResidentCrateInputWakeV1
+        async with LocalBridge(library).resident_crate_input_wake() as ready:
+            self.assertIsNone(ready)
+        library.SilverfishBridgeStartResidentCrateInputWakeV1.assert_not_called()
+
+        library = Mock()
+        library.SilverfishBridgeStartResidentCrateInputWakeV1.return_value = 0
+        async with LocalBridge(library).resident_crate_input_wake() as ready:
+            self.assertIsNone(ready)
+        library.SilverfishBridgeWaitResidentCrateInputWakeV1.assert_not_called()
+
+    async def test_resident_crate_wake_signals_and_releases_the_waiter_on_cancellation(self):
+        library = Mock()
+        bridge = LocalBridge(library)
+        token = 7
+        library.SilverfishBridgeStartResidentCrateInputWakeV1.return_value = token
+        stopped = threading.Event()
+        waiting, received = asyncio.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def wait(actual, cursor, maximum_ms):
+            self.assertEqual((actual, maximum_ms), (token, 250))
+            revision = ctypes.cast(cursor, ctypes.POINTER(ctypes.c_uint64))
+            if not revision[0]:
+                revision[0] = 2
+                return 1
+            loop.call_soon_threadsafe(waiting.set)
+            self.assertTrue(stopped.wait(1))
+            return -1
+
+        library.SilverfishBridgeWaitResidentCrateInputWakeV1.side_effect = wait
+        library.SilverfishBridgeStopResidentCrateInputWakeV1.side_effect = lambda _: stopped.set()
+
+        async def run():
+            async with bridge.resident_crate_input_wake() as ready:
+                await ready.wait()
+                received.set()
+                await asyncio.Future()
+
+        worker = asyncio.create_task(run())
+        try:
+            async with asyncio.timeout(1):
+                await waiting.wait()
+                await received.wait()
+        finally:
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+        library.SilverfishBridgeStopResidentCrateInputWakeV1.assert_called_once_with(token)
+        library.SilverfishBridgeReadInputV1.assert_not_called()
+        library.SilverfishBridgeReadInputBatchV1.assert_not_called()
+
     async def test_resident_command_marks_guest_effect_only_after_ticket_submission(self):
         library = Mock()
         bridge = LocalBridge(library)

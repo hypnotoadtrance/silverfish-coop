@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1853,6 +1854,66 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         await client.service_crate_interaction(scope, schedule=schedule)
         client.bridge.resident_crate_presses.assert_called_once_with()
         schedule.assert_called_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
+
+    async def test_resident_crate_wake_uses_the_existing_demultiplexed_fifo(self):
+        for signal in (True, False):
+            with self.subTest(signal=signal):
+                await self._prove_resident_crate_fifo_wake(signal)
+
+    async def _prove_resident_crate_fifo_wake(self, signal):
+        client = self.guest(AsyncMock())
+        client.bridge = bridge = runtime.Bridge(Path("unused"), None)
+        bridge.resident_guest_native_status = True
+        client.invite["native_loot_input"] = True
+        session, epoch, selected = "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_2147480900"
+        crate = native_loot.default_crate(OBSERVATORY)
+        scope = (session, epoch, OBSERVATORY, pawn)
+        client.host_session, client.zone_epoch = session, epoch
+        client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
+        client.stock_interaction_scope = Mock(return_value=scope)
+        rows = []
+        drained_elsewhere = False
+
+        def take(_limit):
+            records = rows.copy()
+            rows.clear()
+            return records
+
+        class Ready(asyncio.Event):
+            async def wait(event):
+                nonlocal drained_elsewhere
+                if not drained_elsewhere:
+                    row = ("native-resident-crate-press", session, epoch, selected, OBSERVATORY, pawn, "2", crate)
+                    rows.extend((b"interact\t8", "\t".join(row).encode()))
+                    self.assertEqual(len(bridge.interactions()), 1)
+                    self.assertFalse(rows)
+                    drained_elsewhere = True
+                    if signal:
+                        event.set()
+                return await super().wait()
+
+        ready = Ready()
+        released = asyncio.Event()
+
+        @asynccontextmanager
+        async def wake():
+            try:
+                yield ready
+            finally:
+                released.set()
+
+        bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(rows), read_input=Mock(side_effect=take),
+                                              resident_crate_input_wake=wake)
+
+        async def finish(*_args):
+            client.stopping = True
+
+        client.finish_crate_interaction = AsyncMock(side_effect=finish)
+        await asyncio.wait_for(client.run_stock_crates(), 1)
+        self.assertTrue(released.is_set())
+        bridge.local_bridge.read_input.assert_called_once()
+        client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
 
     async def test_resident_guest_skips_the_legacy_player_projection_lane(self):
         client = self.guest(AsyncMock())

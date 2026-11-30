@@ -1,0 +1,58 @@
+#include "../../native/resident_crate_input_wake.hpp"
+
+#include <cassert>
+#include <future>
+#include <thread>
+
+int main()
+{
+    using namespace std::chrono_literals;
+    silverfish::local_bridge::ResidentCrateInputWake wake;
+    std::mutex mutex;
+    std::uint64_t token{}, cursor{};
+    {
+        std::unique_lock lock(mutex);
+        token = wake.start();
+        assert(token && !wake.start());
+        wake.published("native-stock-door-press\t1");
+        assert(wake.wait(lock, token, cursor, 0ms) == 0);
+        wake.published("native-resident-crate-press\t1");
+        wake.published("native-resident-crate-press\t2\nnative-loot-outcome-reply\t2");
+        assert(wake.wait(lock, token, cursor, 0ms) == 1 && cursor == 2);
+        assert(wake.wait(lock, token, cursor, 0ms) == 0);
+    }
+
+    std::promise<void> blocked;
+    std::jthread waiter([&] {
+        std::unique_lock lock(mutex);
+        blocked.set_value();
+        assert(wake.wait(lock, token, cursor, 2s) == 1 && cursor == 3);
+    });
+    blocked.get_future().wait();
+    {
+        std::lock_guard lock(mutex);
+        wake.published("native-resident-lockpick-input\t3");
+    }
+    waiter.join();
+
+    std::promise<void> waiting_to_detach;
+    std::jthread old_waiter([&] {
+        std::unique_lock lock(mutex);
+        waiting_to_detach.set_value();
+        assert(wake.wait(lock, token, cursor, 2s) == -1);
+    });
+    waiting_to_detach.get_future().wait();
+    {
+        std::unique_lock lock(mutex);
+        wake.detach();
+        const auto replacement = wake.start();
+        assert(replacement && replacement != token);
+        wake.retire(token);
+        wake.published("native-resident-crate-press\t1");
+        std::uint64_t next{};
+        assert(wake.wait(lock, replacement, next, 0ms) == 1 && next == 1);
+        wake.retire(replacement);
+        assert(wake.wait(lock, replacement, next, 0ms) == -1);
+    }
+    old_waiter.join();
+}

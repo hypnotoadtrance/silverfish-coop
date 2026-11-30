@@ -53,6 +53,7 @@
 #include "resident_sewer.hpp"
 #include "resident_wallet.hpp"
 #include "resident_cash_popup.hpp"
+#include "resident_crate_input_wake.hpp"
 #include "session_exit_input.hpp"
 #include "shop_view.hpp"
 #include "session_observation.hpp"
@@ -358,6 +359,7 @@ namespace
     std::mutex mutex;
     std::mutex status_mutex;
     std::condition_variable changed;
+    silverfish::local_bridge::ResidentCrateInputWake resident_crate_input_wake;
     bool runtime_initialized{};
     // Installing the native hooks and attaching a command consumer are separate startup steps.
     bool script_driver_ready{};
@@ -1080,6 +1082,7 @@ namespace
         worker_status_enabled = false;
         if (retire_status || native_resident_retiring || !resident_status_enabled) status_frame.reset();
         input.clear();
+        resident_crate_input_wake.detach();
         crate_outcome_input_enabled = false;
         prop_poses.clear();
         local_prop_pose.clear();
@@ -9544,6 +9547,28 @@ extern "C" __declspec(dllexport) int SilverfishBridgeInputReadyV1()
     return !input.empty();
 }
 
+extern "C" __declspec(dllexport) std::uint64_t SilverfishBridgeStartResidentCrateInputWakeV1()
+{
+    std::lock_guard lock(mutex);
+    if (!attached || coop_lua_registered || native_resident_retiring ||
+        (native_resident_owner != ResidentOwner::guest && native_resident_pending != ResidentOwner::guest)) return 0;
+    return resident_crate_input_wake.start();
+}
+
+extern "C" __declspec(dllexport) int SilverfishBridgeWaitResidentCrateInputWakeV1(
+    std::uint64_t token, std::uint64_t* cursor, std::uint32_t timeout_ms)
+{
+    if (!cursor) return -1;
+    std::unique_lock lock(mutex);
+    return resident_crate_input_wake.wait(lock, token, *cursor, std::chrono::milliseconds{std::min(timeout_ms, 1000u)});
+}
+
+extern "C" __declspec(dllexport) void SilverfishBridgeStopResidentCrateInputWakeV1(std::uint64_t token)
+{
+    std::lock_guard lock(mutex);
+    resident_crate_input_wake.retire(token);
+}
+
 extern "C" __declspec(dllexport) std::uint32_t SilverfishBridgeMaxInputRecordV1()
 {
     return std::max(resident_item_use_limit, resident_drop_input_limit);
@@ -10379,6 +10404,7 @@ namespace silverfish::local_bridge
             ? crate_outcome_input_limit : input_limit;
         if (!attached || record.empty() || record.size() > limit || input.size() >= input_capacity) return false;
         input.emplace_back(std::move(record));
+        resident_crate_input_wake.published(input.back());
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
         if (resident_crate_outcome && crate_sequence)
         {
