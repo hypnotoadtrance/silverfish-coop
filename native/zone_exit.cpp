@@ -2617,6 +2617,37 @@ namespace silverfish::native_zone
         return active_exit_level(actor, world, false);
     }
 
+    Unreal::AActor* find_streamed_level_actor(Unreal::UWorld* world, std::string_view path, bool visible)
+    {
+        constexpr std::string_view level_separator{":PersistentLevel."};
+        if (!Unreal::IsInGameThreadRaw() || !live_object(world) || path.size() > 384 ||
+            !Unreal::UnrealInitializer::ShouldUseHashTables() || !Unreal::FUObjectHashTables::IsAvailable())
+            return nullptr;
+        const auto level = path.find(level_separator);
+        const auto owner = path.substr(0, level);
+        const auto dot = owner.find('.');
+        if (level == path.npos || dot == owner.npos) return nullptr;
+        const auto package = owner.substr(0, dot);
+        const auto world_export = owner.substr(dot + 1);
+        const auto leaf = path.substr(level + level_separator.size());
+        const auto world_path = RC::to_utf8_string(world->GetPathName());
+        if (!silverfish::world_path::package(package) || package == std::string_view{world_path}.substr(0, world_path.find('.')) ||
+            !exit_token(RC::to_wstring(world_export)) || !exit_token(RC::to_wstring(leaf))) return nullptr;
+        auto& objects = Unreal::FUObjectHashTables::Get();
+        Unreal::UObject* parent{};
+        for (const auto token : {package, world_export, std::string_view{"PersistentLevel"}, leaf})
+        {
+            const auto label = RC::to_wstring(token);
+            const Unreal::FName name{label.c_str(), Unreal::FNAME_Find};
+            if (name.IsNone()) return nullptr;
+            parent = objects.StaticFindObjectFast(nullptr, parent, name);
+            if (!live_object(parent)) return nullptr;
+        }
+        auto* actor = Unreal::Cast<Unreal::AActor>(parent);
+        return actor && actor->GetOuterPrivate() == actor->GetLevel() &&
+            RC::to_utf8_string(actor->GetPathName()) == path && active_exit_level(actor, world, visible) ? actor : nullptr;
+    }
+
     void install_hooks()
     {
         if (!enabled()) return;

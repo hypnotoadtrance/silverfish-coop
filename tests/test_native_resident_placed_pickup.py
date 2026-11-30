@@ -17,6 +17,9 @@ OWNER = "00000000-0000-0000-0000-000000000001"
 FRIEND = "00000000-0000-0000-0000-000000000002"
 SOURCE = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_2"
 OTHER = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_9"
+STREAM_ACTOR = "/Game/Classes/Maps/CoopObservatoryCopy.Observitory_P:PersistentLevel.Bandage_BP_C_2"
+STREAM_SOURCE = f"{OBSERVATORY}|{STREAM_ACTOR}"
+STREAM_OTHER = STREAM_SOURCE.replace("_C_2", "_C_9")
 CLASS = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
 CRITTER = f"critter:{OBSERVATORY}#41"
 FROG = "/Game/Classes/Items/Item_LiveFrog.Item_LiveFrog_C"
@@ -67,9 +70,15 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(pickup.source_map(source.replace("MushroomPatch_BP_C", "OtherActor_C"), item))
         self.assertEqual(list(native_world_loot._mushroom_items(frame, area, NEXT_EPOCH, True)), [])
 
-    def test_resident_target_refuses_streamed_actor_occurrences(self):
-        with self.assertRaisesRegex(party.RuleError, "invalid_target"):
-            pickup.target(EPOCH, f"{CROSSROADS}|{SOURCE}", CLASS)
+    def test_streamed_target_qualifies_the_parent_package_and_distinguishes_the_persistent_twin(self):
+        target = pickup.target(EPOCH, STREAM_SOURCE, CLASS)
+        self.assertEqual(pickup.parse_target(target), (EPOCH, STREAM_SOURCE, CLASS))
+        self.assertEqual(pickup.source_map(STREAM_SOURCE, CLASS), OBSERVATORY)
+        self.assertNotEqual(target, pickup.target(EPOCH, SOURCE, CLASS))
+        for source, item in ((f"{OBSERVATORY}|{SOURCE}", CLASS), (STREAM_ACTOR, CLASS),
+                             (STREAM_SOURCE + "|alias", CLASS), (STREAM_SOURCE, SMALL_STACK.class_path)):
+            with self.subTest(source=source, item=item), self.assertRaisesRegex(party.RuleError, "invalid_target"):
+                pickup.target(EPOCH, source, item)
 
     def test_compact_host_and_guest_receipts_require_ticket_verb_and_exact_merge_math(self):
         request = ("1", pickup.ACTION, SAVE, OBSERVATORY, OWNER, pawn(1), OPERATION, SOURCE, CLASS)
@@ -286,6 +295,39 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "already_claimed"):
             await self.worker.claim(self.host, self.bridge, FRIEND, pickup.target(NEXT_EPOCH, SOURCE, CLASS), OTHER_OP)
         self.bridge.command.assert_awaited_once()
+
+    async def test_confirmed_streamed_claim_hydrates_only_the_current_host_visit_and_preserves_twins(self):
+        self.bridge.command.return_value = {**ITEM, "mode": 2}
+        for source, operation in ((STREAM_SOURCE, OPERATION), (STREAM_OTHER, OTHER_OP)):
+            result = await self.worker.claim(self.host, self.bridge, OWNER, pickup.target(EPOCH, source, CLASS), operation)
+            self.assertEqual(result[native_loose_pickup.PROOF]["mode"], 2)
+        self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS, STREAM_OTHER: CLASS})
+        self.host.zone_epoch = NEXT_EPOCH
+        self.bridge.command.reset_mock()
+        self.bridge.command.side_effect = [
+            LocalCommandNotSubmitted(), {"revision": 0, "rows": None},
+            {"status": "retired"}, {"revision": 0, "rows": None},
+            {"status": "retired"}, {"revision": 0, "rows": None},
+        ]
+        for expected in (STREAM_SOURCE, STREAM_OTHER, STREAM_SOURCE):
+            self.worker._next_stock_probe = 0
+            await self.worker.refresh_respawns(self.host, self.bridge)
+            visit_args = (pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, OBSERVATORY, pawn(0),
+                          expected, CLASS, "retire-streamed-host")
+            self.bridge.command.assert_any_await(*visit_args, timeout=.25, update_status=False, skip_if_busy=True)
+            self.assertEqual(self.bridge.command.await_args_list[-2].args, visit_args)
+            self.assertEqual(self.bridge.command.await_args_list[-1].args[0], pickup.RESPAWNS)
+        self.assertFalse(self.worker._streamed_claims)
+
+        self.host.last_game["pawns"]["local"]["name"] = pawn(3)
+        self.bridge.command.reset_mock()
+        self.bridge.command.side_effect = [{"status": "retired"}, {"revision": 0, "rows": None}]
+        self.worker._next_stock_probe = 0
+        await self.worker.refresh_respawns(self.host, self.bridge)
+        self.assertEqual(self.bridge.command.await_args_list[0].args,
+                         (pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, OBSERVATORY, pawn(3),
+                          STREAM_SOURCE, CLASS, "retire-streamed-host"))
+        self.host.checkpoint_native.assert_not_awaited()
 
     async def test_timed_pickup_reappears_on_stock_revisit_without_eager_save_or_stale_hide(self):
         self.bridge.command.return_value = {**ITEM, "mode": 1}

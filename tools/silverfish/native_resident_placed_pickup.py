@@ -26,8 +26,8 @@ PENDING = "native_placed_pickup_reply_pending"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
 _VIEW_RESULTS = {"apply": {"added", "present", "merged"}, "retire": {"retired"}, "restore": {"restored"},
-                 "place": {"placed"}}
-_VIEW_LENGTHS = {"apply": 13, "retire": 10, "restore": 10, "place": 11}
+                 "place": {"placed"}, "retire-streamed-host": {"retired"}}
+_VIEW_LENGTHS = {"apply": 13, "retire": 10, "restore": 10, "place": 11, "retire-streamed-host": 10}
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
 _QUANTITY = re.compile(r"[1-9][0-9]{0,9}")
 _COUNTER = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -55,7 +55,7 @@ def _token(value):
 
 def source_map(source, class_path):
     # A critter marker identifies a live native actor for the current visit.
-    if not isinstance(source, str) or "|" in source or not item_class_name(class_path):
+    if not isinstance(source, str) or not item_class_name(class_path):
         return None
     if source in native_dead_drop.BY_OCCURRENCE or class_path in native_dead_drop.ITEM_CLASSES:
         drop = native_dead_drop.BY_OCCURRENCE.get(source)
@@ -66,6 +66,8 @@ def source_map(source, class_path):
                 and class_path in _CRITTER_ITEMS else None)
     if source.startswith(native_mushrooms.SOURCE_PREFIX):
         return None if class_path in native_loot.CASH_RANGES else native_mushrooms.placed_source_map(source)
+    if "|" in source and class_path in native_loot.CASH_RANGES:
+        return None
     return actor_source_map(source)
 
 
@@ -238,6 +240,8 @@ class HostClaims:
         self._stock_visit = None
         self._stock_revision = 0
         self._stock_respawns = {}
+        self._streamed_scope = None
+        self._streamed_claims = OrderedDict()
         self._next_stock_probe = 0.0
 
     def _stock_available(self, visit, source, class_path):
@@ -254,11 +258,33 @@ class HostClaims:
         now = time.monotonic()
         if now < self._next_stock_probe:
             return
-        _, _, area, scope = visit
+        session, epoch, area, scope = visit
         pawn = native_loot._scope(host, "host")
         if not named_actor(area, pawn, "Player_FP_C"):
             return
+        if self._streamed_scope != (visit, pawn):
+            self._streamed_scope = visit, pawn
+            self._streamed_claims = OrderedDict(
+                (source, row["class_path"])
+                for source, row in host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER).items()
+                if "|" in source and row.get("resident") and row["mode"] == 2 and row["map"] == area
+                and source_map(source, row["class_path"]) == area
+            )
         self._next_stock_probe = now + 1
+        if self._streamed_claims:
+            source, class_path = next(iter(self._streamed_claims.items()))
+            try:
+                retired = await bridge.command(VIEW, session, epoch, scope, area, pawn, source, class_path,
+                                               "retire-streamed-host", timeout=.25, update_status=False,
+                                               skip_if_busy=True)
+            except (OSError, RuntimeError, ValueError):
+                retired = {}
+            if _host_visit(host) != visit or host.transitioning or native_loot._scope(host, "host") != pawn:
+                return
+            if retired.get("status") == "retired":
+                self._streamed_claims.pop(source, None)
+            else:
+                self._streamed_claims.move_to_end(source)
         try:
             observed = await bridge.command(RESPAWNS, scope, area, pawn, str(self._stock_revision),
                                             timeout=1, update_status=False, skip_if_busy=True)
@@ -358,6 +384,8 @@ class HostClaims:
             dynamic = mushroom or claim.source.startswith("critter:")
             if dynamic and row["mode"] != 0:
                 raise PickupReplyError("Invalid native runtime pickup persistence mode")
+            if "|" in claim.source and row["mode"] != 2:
+                raise PickupReplyError("Invalid native streamed pickup persistence mode")
             if claim.source in native_dead_drop.BY_OCCURRENCE and (row["mode"], row["status"]) != (2, "claimed"):
                 raise PickupReplyError("Invalid native single-claim quest placement receipt")
         except PickupRefused as error:

@@ -61,6 +61,7 @@ namespace silverfish::native_authored_pickup
     bool preview_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     bool restore_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     bool retire_resident(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
+    bool retire_resident_streamed(RC::Unreal::UWorld* world, std::string_view source, std::string_view class_path);
     void maintain_resident_previews(RC::Unreal::UWorld* current);
     bool queue_nearby_pickup(RC::Unreal::UObject* screen, RC::Unreal::UObject* pawn,
                              const std::array<std::uint32_t, 4>& guid);

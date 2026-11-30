@@ -8538,6 +8538,14 @@ namespace
         namespace items = silverfish::native_guest_item;
         const auto session = fields[2], visit = fields[3], scope = fields[4], area = fields[5], pawn = fields[6];
         const auto source = fields[7], class_path = fields[8], verb = fields[9];
+        if (verb == "retire-streamed-host")
+        {
+            error = "native_placed_pickup_scope_changed";
+            if (!native_scope_id(session) || !native_scope_id(visit) || !native_scope_id(scope) ||
+                !resident_party_host_target(world, area, scope, visit, "host", pawn)) return "error";
+            error = "native_placed_pickup_visibility_unavailable";
+            return placed_pickup::retire_resident_streamed(world, source, class_path) ? "retired" : "error";
+        }
         const auto target = resident_party_guest_target(world, session, visit, area, scope, pawn);
         error = "native_placed_pickup_scope_changed";
         if (!target) return "error";
@@ -8593,7 +8601,8 @@ namespace
     {
         const bool claiming = action == NativeCommand::resident_placed_claim;
         const bool valid = claiming ? fields.size() == 9 :
-            (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore")) ||
+            (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore" ||
+                                    fields[9] == "retire-streamed-host")) ||
             (fields.size() == 11 && fields[9] == "place") ||
             (fields.size() == 13 && fields[9] == "apply");
         if (!claim_native_command(ticket, action, valid)) return;
