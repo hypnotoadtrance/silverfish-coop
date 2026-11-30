@@ -2,6 +2,7 @@
 #include "guest_item.hpp"
 #include "guest_join.hpp"
 #include "local_bridge.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,7 @@ namespace
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hook::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
+    using silverfish::weather_reflection::find;
 
     constexpr auto owner = STR("SilverfishCoopNative");
     constexpr auto environment = "SILVERFISH_COOP_NATIVE_GUEST_RELOAD_INPUT";
@@ -52,12 +54,6 @@ namespace
     constexpr auto press_timeout = std::chrono::seconds(2);
     constexpr auto intent_timeout = std::chrono::seconds(3);
     constexpr std::uint64_t max_sequence = (std::uint64_t{1} << 53) - 1;
-
-    template <typename T>
-    T* find(const Unreal::TCHAR* path)
-    {
-        return Unreal::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
 
     template <typename T>
     T* field(Unreal::UObject* object, const Unreal::TCHAR* name)
@@ -278,10 +274,9 @@ namespace
         });
     }
 
-    bool close_selector(Unreal::UObject* widget, Unreal::UFunction* function)
+    void close_selector(Unreal::UObject* widget, Unreal::UFunction* function)
     {
-        static const Unreal::FName close_name{STR("Close")};
-        if (function->GetFName() != close_name || !live(widget)) return false;
+        if (!live(widget)) return;
         auto* selector = find<Unreal::UClass>(selector_path);
         auto* medical = field<Unreal::FBoolProperty>(widget, STR("Medical"));
         auto* highlighted = field<Unreal::FObjectProperty>(widget, STR("HighlightedButton"));
@@ -289,27 +284,27 @@ namespace
         if (!selector || widget->GetClassPrivate() != selector || !owns_reload(pawn) ||
             function->GetOuterPrivate() != selector || function->GetNumParms() != 0 || function->GetParmsSize() != 0 ||
             function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
-            !medical || medical->GetPropertyValueInContainer(widget) || !highlighted) return false;
+            !medical || medical->GetPropertyValueInContainer(widget) || !highlighted) return;
 
         press = {};
         if (auto* changing = field<Unreal::FBoolProperty>(pawn, STR("IsChangingAmmo")))
             changing->SetPropertyValueInContainer(pawn, false);
         auto* selected = object_field(widget, STR("HighlightedButton"));
-        if (!live(selected)) return true;
+        if (!live(selected)) return;
         auto* buttons = field<Unreal::FArrayProperty>(widget, STR("Buttons"));
         auto* entry = buttons ? Unreal::CastField<Unreal::FObjectProperty>(buttons->GetInner()) : nullptr;
-        if (!entry) return false;
+        if (!entry) return;
         Unreal::FScriptArrayHelper rows(buttons, buttons->ContainerPtrToValuePtr<void>(widget));
-        if (rows.Num() <= 0 || rows.Num() > 256 || entry->GetObjectPropertyValue(rows.GetRawPtr(0)) == selected) return true;
+        if (rows.Num() <= 0 || rows.Num() > 256 || entry->GetObjectPropertyValue(rows.GetRawPtr(0)) == selected) return;
 
         // Stock Close restores the cursor and removes the widget, then ejects the
         // magazine and reloads. Suppress just that inventory branch on the guest.
         highlighted->SetObjectPropertyValue(highlighted->ContainerPtrToValuePtr<void>(widget), nullptr);
-        if (!standing_autonomous(pawn) || !ordinary_can_begin_reload(pawn) || sequence == max_sequence) return true;
+        if (!standing_autonomous(pawn) || !ordinary_can_begin_reload(pawn) || sequence == max_sequence) return;
         auto weapon = reload_weapon(pawn);
         auto* receiver = weapon.receiver.Get();
         auto* barrel = weapon.underbarrel ? object_field(receiver, STR("InputIntercept")) : receiver;
-        if (weapon.guid.empty() || !barrel || object_field(widget, STR("Weapon")) != barrel) return true;
+        if (weapon.guid.empty() || !barrel || object_field(widget, STR("Weapon")) != barrel) return;
 
         bool listed = false;
         for (int index = 1; index < rows.Num(); ++index)
@@ -327,28 +322,51 @@ namespace
             ++sequence;
             publish_intent(pawn);
         }
-        return true;
     }
 
     void intercept(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, const void* parameters)
     {
-        if (!installed.load(std::memory_order_acquire) || !Unreal::IsInGameThreadRaw() || !pawn || !function ||
-            iteration.OriginalFunctionCallPrevented()) return;
-        if (!schema.pawn.Get() && Clock::now() >= next_lookup)
+        if (!installed.load(std::memory_order_acquire) || !Unreal::IsInGameThreadRaw() || !pawn || !function) return;
+
+        static const auto names = [] {
+            std::array<Unreal::FName, event_paths.size()> result;
+            std::ranges::transform(event_paths, result.begin(), [](const auto* raw) {
+                const std::basic_string_view<Unreal::TCHAR> path{raw};
+                return Unreal::FName{path.substr(path.rfind(':') + 1).data()};
+            });
+            return result;
+        }();
+        static const Unreal::FName close_name{STR("Close")}, selector_name{STR("AmmoTypeSelect_C")};
+        const auto name = function->GetFName();
+        const auto match = std::ranges::find(names, name);
+        const auto* declaring_type = name == close_name ? function->GetOuterPrivate() : nullptr;
+        const bool closing = declaring_type && declaring_type == pawn->GetClassPrivate() &&
+            declaring_type->GetFName() == selector_name;
+        if ((match == names.end() && !closing) || iteration.OriginalFunctionCallPrevented()) return;
+
+        if (!schema.pawn.Get())
         {
-            next_lookup = Clock::now() + std::chrono::milliseconds(250);
-            schema = {};
-            bind_schema();
+            const auto now = Clock::now();
+            if (now >= next_lookup)
+            {
+                next_lookup = now + std::chrono::milliseconds(250);
+                schema = {};
+                bind_schema();
+            }
         }
-        if (close_selector(pawn, function)) return;
-        if (pawn->GetClassPrivate() != schema.pawn.Get()) return;
-        const auto match = std::ranges::find_if(schema.events, [&](const auto& event) { return event.function.Get() == function; });
-        if (match == schema.events.end() || !owns_reload(pawn)) return;
-        const bool valid_event = parameters && match->elapsed && match->triggered && match->source &&
+        if (closing)
+        {
+            close_selector(pawn, function);
+            return;
+        }
+        const auto index = match - names.begin();
+        const auto& event = schema.events[index];
+        if (event.function.Get() != function || !owns_reload(pawn)) return;
+        const bool valid_event = parameters && event.elapsed && event.triggered && event.source &&
             schema.input.Get() && standing_autonomous(pawn) &&
-            match->source->GetObjectPropertyValue(match->source->ContainerPtrToValuePtr<void>(parameters)) == schema.input.Get();
-        const auto elapsed = valid_event ? match->elapsed->GetPropertyValueInContainer(parameters) : -1.0f;
-        const auto triggered = valid_event ? match->triggered->GetPropertyValueInContainer(parameters) : -1.0f;
+            event.source->GetObjectPropertyValue(event.source->ContainerPtrToValuePtr<void>(parameters)) == schema.input.Get();
+        const auto elapsed = valid_event ? event.elapsed->GetPropertyValueInContainer(parameters) : -1.0f;
+        const auto triggered = valid_event ? event.triggered->GetPropertyValueInContainer(parameters) : -1.0f;
         if (!std::isfinite(elapsed) || elapsed < 0 || !std::isfinite(triggered) || triggered < 0)
         {
             iteration.PreventOriginalFunctionCall();
@@ -357,7 +375,6 @@ namespace
         }
 
         const auto now = Clock::now();
-        const auto index = match - schema.events.begin();
         auto* changing_ammo = field<Unreal::FBoolProperty>(pawn, STR("IsChangingAmmo"));
         if (index == 2 && changing_ammo && changing_ammo->GetPropertyValueInContainer(pawn))
         {
