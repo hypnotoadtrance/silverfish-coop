@@ -1458,6 +1458,7 @@ namespace
     }
 
     void record_resident_ignition(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*);
+    void intercept_resident_hinge(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void intercept_resident_loose_pickup(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void intercept_resident_tape_station(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
     void intercept_resident_broker_station(Iteration&, Unreal::UObject*, Unreal::UFunction*, const void*, Unreal::FFrame*);
@@ -1505,6 +1506,7 @@ namespace
         if (function && function->GetFName() == receive_tick) return;
 #endif
 
+        intercept_resident_hinge(iteration, actor, function, parameters, frame);
         intercept_resident_loose_pickup(iteration, actor, function, parameters, frame);
         intercept_resident_tape_station(iteration, actor, function, parameters, frame);
         intercept_resident_broker_station(iteration, actor, function, parameters, frame);
@@ -1741,6 +1743,38 @@ namespace
                 return action_source_matches(resident.binding, frame->Locals());
         }
         return false;
+    }
+
+    void intercept_resident_hinge(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function,
+        const void* parameters, Unreal::FFrame* frame)
+    {
+        static const Unreal::FName interact{STR("SendInteractionToActor")};
+        if (resident.binding.host || !resident.binding.generation || !function || function->GetFName() != interact ||
+            !parameters || iteration.OriginalFunctionCallPrevented()) return;
+        auto* pawn = resident.binding.pawn.Get();
+        if (!pawn || !resident_stock_interact_caller(pawn, frame)) return;
+        const auto seat = resident_power_seat(pawn);
+        if (!silverfish::native_stock_door::guest_stock_callback(seat, actor, function, parameters) ||
+            !silverfish::native_interaction_input::resident_loose_pickup_active(pawn)) return;
+        auto* knob = object_field(pawn, STR("InteractionTarget_Component"));
+        const auto now = Clock::now();
+        prune_resident_presses(now);
+        if (!resident.event_depth)
+        {
+            // The script-only wrapper already recorded the exact focused press.
+            if (pending_loose_pickup(knob)) iteration.PreventOriginalFunctionCall();
+            return;
+        }
+        if (resident.event_press.focus.Get() != knob || resident.count == pending_limit ||
+            resident_sequence == max_sequence) return;
+        iteration.PreventOriginalFunctionCall();
+        if (!iteration.OriginalFunctionCallPrevented()) return;
+        // Commit this receipt here so the outer wrapper cannot record it a second time.
+        auto press = std::exchange(resident.event_press, {});
+        press.sequence = ++resident_sequence;
+        press.expires = now + receipt_lifetime;
+        resident.receipts[(resident.first + resident.count) % pending_limit] = std::move(press);
+        ++resident.count;
     }
 
     void intercept_resident_loose_pickup(Iteration& iteration, Unreal::UObject* actor,

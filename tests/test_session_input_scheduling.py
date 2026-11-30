@@ -1005,6 +1005,21 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         settle.set()
         await client.stock_door_requests[actor]
 
+    async def test_refused_resident_door_releases_the_exact_preview_sequence(self):
+        client = self.guest(AsyncMock())
+        area = OBSERVATORY
+        actor = f"Door_BP_C {area}.Observitory_P:PersistentLevel.Door_BP_C_1"
+        session, visit, save = "a" * 32, "b" * 32, "c" * 32
+        pawn = "Player_FP_C " + area + ".Observitory_P:PersistentLevel.Player_FP_C_42"
+        scope = session, visit, area, pawn
+        client.last_game["save_scope"] = save
+        client.stock_interaction_scope = Mock(return_value=scope)
+        client.apply_stock_interaction = AsyncMock(side_effect=ValueError("stock_door_locked"))
+        client.bridge.command = AsyncMock()
+        await client.finish_stock_interaction(scope, "d" * 32, native_stock_door.TARGET_PREFIX + actor + "|open", 42)
+        client.bridge.command.assert_awaited_once_with("native-stock-door-preview-cancel", area,
+            "@".join((session, visit, save, pawn)), "42", actor, timeout=.75, update_status=False)
+
     async def test_ladder_reports_bypass_linked_switches_and_keep_mount_release_order(self):
         for travel in (False, True):
             with self.subTest(travel=travel):

@@ -5,6 +5,7 @@ namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
     std::string_view press_host(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+    std::string preview_sample(const native_stock_door::Seat&, std::string_view);
 }
 
 namespace
@@ -169,9 +170,12 @@ namespace
         }
         const auto hit = door_fixture_hit(*stock_door_ray, panel);
         if (!hit) return "door_fixture_stock_trace_unavailable";
-        return std::format("door\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}",
+        auto result = std::format("door\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}",
             pose->open ? 1 : 0, *hit ? 1 : 0, pose->collision,
             pose->rotation[0], pose->rotation[1], pose->rotation[2],
             pose->knob_location[0], pose->knob_location[1], pose->knob_location[2]);
+        if (role == Role::client && request.pawn == "preview")
+            result.append("\n").append(silverfish::stock_door_fixture::preview_sample(stock, stock_door_actor));
+        return result;
     }
 }

@@ -1,5 +1,6 @@
 #include "stock_door.hpp"
 #include "interaction_input.hpp"
+#include "weather_reflection.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <ranges>
 #include <utility>
 
@@ -28,6 +30,7 @@ namespace
 {
     namespace U = RC::Unreal;
     namespace Door = silverfish::native_stock_door;
+    namespace reflected = silverfish::weather_reflection;
     using Vector = std::array<double, 3>;
     using Clock = std::chrono::steady_clock;
 
@@ -459,7 +462,7 @@ namespace
             hit->GetPropertyClass().Get() == find<U::UClass>(scene_path) ? fn : nullptr;
     }
 
-    bool set_hinge(const Hinge& door, const Door::Outcome& expected)
+    bool set_relative(U::UObject* component, const Door::Outcome& expected)
     {
         auto* fn = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_SetRelativeLocationAndRotation"));
         auto* location = input<U::FStructProperty>(fn, STR("NewLocation"));
@@ -489,9 +492,11 @@ namespace
         std::memcpy(rotation->ContainerPtrToValuePtr<void>(parameters.data()), expected.rotation.data(), sizeof(Vector));
         sweep->SetPropertyValueInContainer(parameters.data(), false);
         teleport->SetPropertyValueInContainer(parameters.data(), true);
-        door.arrow->ProcessEvent(fn, parameters.data());
+        component->ProcessEvent(fn, parameters.data());
         return true;
     }
+
+#include "stock_door_preview.inc"
 
     Door::Dispatch in_progress(const Motion& motion)
     {
@@ -563,6 +568,48 @@ namespace silverfish::native_stock_door
         const auto space = name.find(' ');
         if (name.size() > 384 || space == name.npos || !name_token(std::string_view{name}.substr(0, space))) return {};
         return Intent{std::move(name), !state->open};
+    }
+
+    bool guest_stock_callback(const Seat& seat, U::UObject* actor, U::UFunction* function, const void* args)
+    {
+        static const U::FName interact{STR("SendInteractionToActor")};
+        static const U::FName base{STR("BasicDoor_Master_C")};
+        if (!seat.server || !function || function->GetFName() != interact || !function->GetOuterPrivate() ||
+            function->GetOuterPrivate()->GetFName() != base || !args || !live(actor)) return false;
+        auto* knob = object(seat.pawn, STR("InteractionTarget_Component"));
+        if (!knob || knob->GetOuterPrivate() != actor ||
+            !actor->HasAnyFlags(U::RF_WasLoaded) || reflected::flag(actor, STR("bReplicates")) != false ||
+            !from_press(seat, knob)) return false;
+        const auto door = qualify(seat, actor);
+        return door && interaction(*door) == function &&
+            read_object(input<U::FObjectProperty>(function, STR("Player")), args) == seat.pawn &&
+            read_object(input<U::FObjectProperty>(function, STR("HitComponent")), args) == knob;
+    }
+
+    void preview_guest(const Seat& seat, U::UObject* knob, const Intent& intent, std::uint64_t sequence)
+    {
+        preview_attempt = "guest_admission";
+        if (!seat.server || !sequence || !live(knob)) return;
+        const auto door = qualify(seat, knob->GetOuterPrivate());
+        if (!door || door->knob != knob || !interaction(*door) ||
+            !door->actor->HasAnyFlags(U::RF_WasLoaded) || reflected::flag(door->actor, STR("bReplicates")) != false ||
+            RC::to_utf8_string(door->actor->GetFullName()) != intent.actor) return;
+        begin_guest_preview(seat, *door, intent, sequence);
+    }
+
+    void maintain_guest_previews(const Seat& seat)
+    {
+        for (auto& preview : previews)
+            if (preview.sequence && (Clock::now() >= preview.expires || !preview.in_seat(seat) ||
+                !live(preview.actor.Get()) || !live(preview.panel.Get()) || !live(preview.pivot.Get()) ||
+                !live(preview.visual.Get()))) retire_preview(preview);
+    }
+
+    void cancel_guest_preview(const Seat& seat, std::uint64_t sequence, std::string_view actor)
+    {
+        for (auto& preview : previews)
+            if (sequence && preview.sequence == sequence && preview.name == actor && preview.in_seat(seat))
+                retire_preview(preview);
     }
 
     std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic)
@@ -645,12 +692,23 @@ namespace silverfish::native_stock_door
         const auto before = door ? pose(*door) : std::nullopt;
         if (!before || before->locked || before->broken != expected.broken ||
             !position_matches(expected.location, door->pivot)) return "stock_door_projection_pose_unavailable";
-        if (pose_matches(*before, expected)) return {};
-        if (!set_hinge(*door, expected)) return "stock_door_projection_transform_unavailable";
+        if (pose_matches(*before, expected))
+        {
+            for (auto& preview : previews)
+                if (preview.sequence && preview.actor.Get() == door->actor && preview.in_seat(seat) &&
+                    preview.open == expected.open) retire_preview(preview);
+            return {};
+        }
+        if (!set_relative(door->arrow, expected)) return "stock_door_projection_transform_unavailable";
         if (!own_seat(seat) || !live(door->actor) || !live(door->arrow)) return "stock_door_projection_owner_changed";
         door->open->SetPropertyValueInContainer(door->actor, expected.open);
-        if (const auto actual = pose(*door); actual && pose_matches(*actual, expected)) return {};
-        if (set_hinge(*door, *before) && own_seat(seat) && live(door->actor))
+        if (const auto actual = pose(*door); actual && pose_matches(*actual, expected))
+        {
+            for (auto& preview : previews)
+                if (preview.sequence && preview.actor.Get() == door->actor && preview.in_seat(seat)) retire_preview(preview);
+            return {};
+        }
+        if (set_relative(door->arrow, *before) && own_seat(seat) && live(door->actor))
             door->open->SetPropertyValueInContainer(door->actor, before->open);
         return "stock_door_projection_readback";
     }
@@ -661,6 +719,8 @@ namespace silverfish::native_stock_door
         dispatching = nullptr;
         motions = {};
         local_host = {};
+        for (auto& preview : previews) retire_preview(preview);
+        preview_attempt = {};
     }
 
     void shutdown()
@@ -670,5 +730,34 @@ namespace silverfish::native_stock_door
         if (function && move_hook != U::InvalidCallbackId) function->UnregisterHook(move_hook);
         move_hook = U::InvalidCallbackId;
         move_hook_function.Reset();
+    }
+}
+
+namespace silverfish::stock_door_fixture
+{
+    std::string preview_sample(const native_stock_door::Seat& seat, std::string_view actor)
+    {
+        if (!seat.server || !own_seat(seat)) return "door_preview_fixture_scope_unavailable";
+        for (const auto& preview : previews)
+        {
+            if (!preview.sequence || preview.name != actor || !preview.in_seat(seat)) continue;
+            auto* pivot = preview.pivot.Get();
+            auto* visual = preview.visual.Get();
+            auto* panel = preview.panel.Get();
+            auto* rotation = field<U::FStructProperty>(pivot, STR("RelativeRotation"));
+            reflected::Call collision{visual, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+            auto* enabled = collision.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+            if (!live(panel) || !enabled || !structure(rotation, rotator_path, sizeof(Vector)))
+                return "door_preview_fixture_readback_unavailable";
+            collision.invoke(visual);
+            const auto angles = vector(rotation, pivot);
+            return std::format("preview\t{}\t{}\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", preview.sequence,
+                preview.open ? 1 : 0, preview.cue ? 1 : 0,
+                reflected::read_bool(panel, STR("/Script/Engine.SceneComponent:IsVisible")) == false ? 1 : 0,
+                reflected::read_bool(visual, STR("/Script/Engine.SceneComponent:IsVisible")) == true &&
+                    enabled->GetPropertyValueInContainer(collision.data.data()) == 0 ? 1 : 0,
+                angles[0], angles[1], angles[2]);
+        }
+        return std::string{"door_preview_fixture_absent:"}.append(preview_attempt);
     }
 }

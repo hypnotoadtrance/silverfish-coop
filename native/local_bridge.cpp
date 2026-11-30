@@ -135,6 +135,9 @@
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
 #include "../tests/fixtures/native_blueprint_dispatch_timing.hpp"
 #endif
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+#include "../tests/fixtures/native_stock_collection_witness.hpp"
+#endif
 
 namespace silverfish::local_bridge
 {
@@ -240,7 +243,8 @@ namespace
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release, resident_host_recovery_travel, resident_host_scripted_travel,
         resident_host_dream_travel,
-        resident_door_dispatch, resident_door_project, resident_lockpick, resident_lockpick_project, resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
+        resident_door_dispatch, resident_door_project, resident_door_preview_cancel, resident_lockpick, resident_lockpick_project,
+        resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_passive_tick,
         resident_weapon_shot, resident_weapon_contact, resident_melee_contact, resident_dig_contact, resident_throwable,
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
@@ -700,6 +704,7 @@ namespace
             return NativeCommand::resident_door_project;
         if (owner == ResidentOwner::guest && resident_status_enabled && !coop_lua_registered)
         {
+            if (action == "native-stock-door-preview-cancel") return NativeCommand::resident_door_preview_cancel;
             if (action == "native-resident-lockpick-project") return NativeCommand::resident_lockpick_project;
             if (action == "native-resident-stock-switch-project") return NativeCommand::resident_power_project;
             if (action == "native-stock-switch-release-local") return NativeCommand::resident_power_release;
@@ -1422,6 +1427,10 @@ namespace
         std::optional<silverfish::local_bridge::IsolatedScriptSample> script_dispatch;
         std::optional<silverfish::fixture::blueprint_dispatch_timing::FrameTiming> script_frame;
 #endif
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        std::optional<silverfish::fixture::stock_collection_witness::FrameWitness> collection_witness;
+        silverfish::local_bridge::IsolatedCollectionSample collection_sample;
+#endif
     };
 
     thread_local EngineTickProfile engine_profile;
@@ -1479,6 +1488,9 @@ namespace
         }
         const auto now = tick_mark();
         const auto [early, late, post] = std::tuple{sample.early, sample.late, sample.post};
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        if (sample.collection_witness) sample.collection_witness->observe(now.micros);
+#endif
         if (early.micros > 0 && late.micros >= early.micros && post.micros >= late.micros && now.micros >= post.micros)
         {
             EngineInterval interval{++sample.count, now.micros - early.micros, late.micros - early.micros,
@@ -1506,6 +1518,25 @@ namespace
                 if (sample.isolated_intervals.empty()) sample.first_frame_begin_us = early.micros;
                 sample.last_frame_end_us = now.micros;
                 sample.isolated_intervals.push_back(interval.micros);
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+                if (sample.collection_witness && !sample.collection_sample.first_stale_us)
+                {
+                    const auto& witness = *sample.collection_witness;
+                    auto& result = sample.collection_sample;
+                    if (witness.last_live_us >= early.micros) ++result.observed_frames;
+                    result.last_live_us = witness.last_live_us;
+                    result.first_stale_us = witness.first_stale_us;
+                    if (result.first_stale_us && result.last_live_us >= early.micros &&
+                        result.first_stale_us <= now.micros)
+                    {
+                        result.frame_sequence = interval.sequence;
+                        result.frame_begin_us = early.micros;
+                        result.engine_begin_us = late.micros;
+                        result.engine_end_us = post.micros;
+                        result.frame_end_us = now.micros;
+                    }
+                }
+#endif
             }
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
             if (auto& dispatch = sample.script_dispatch; dispatch)
@@ -1614,6 +1645,10 @@ namespace
                 [](auto&, RC::Unreal::UEngine*, float, bool) {
                     if (!engine_profile.active) return;
                     engine_profile.late = tick_mark();
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+                    if (engine_profile.collection_witness)
+                        engine_profile.collection_witness->observe(engine_profile.late.micros);
+#endif
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
                     if (engine_profile.script_dispatch) silverfish::fixture::blueprint_dispatch_timing::reset_frame();
 #endif
@@ -1626,6 +1661,10 @@ namespace
                         engine_profile.script_frame = silverfish::fixture::blueprint_dispatch_timing::snapshot_frame();
 #endif
                     engine_profile.post = tick_mark();
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+                    if (engine_profile.collection_witness)
+                        engine_profile.collection_witness->observe(engine_profile.post.micros);
+#endif
                 }, {false, false, engine_profile_owner, STR("Measure the end of a diagnostic engine tick")});
             if (engine_profile_late == Hooks::ERROR_ID || engine_profile_post == Hooks::ERROR_ID)
             {
@@ -2510,7 +2549,9 @@ namespace
             resident_doors = {session.world, session.driver, pawn, save};
         }
         silverfish::native_authored_pickup::maintain_resident_previews(session.world);
-        return {session.world, session.driver, session.server_connection, session.controller, pawn, save};
+        const door::Seat seat{session.world, session.driver, session.server_connection, session.controller, pawn, save};
+        if (seat.server) door::maintain_guest_previews(seat);
+        return seat;
     }
 
     ResidentDoor* track_resident_door(std::string_view actor)
@@ -3025,6 +3066,7 @@ namespace
                 append_status_field(row, intent->actor);
                 row.append(intent->open ? "|open\n" : "|closed\n");
                 if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+                door::preview_guest(seat, press->component, *intent, press->sequence);
             }
             else if (const auto outcome = power::from_press(seat, *press))
             {
@@ -4933,6 +4975,7 @@ namespace
         namespace guest = silverfish::native_guest_join;
         namespace session = silverfish::session_observation;
         const bool projecting = action == NativeCommand::resident_door_project;
+        const bool canceling = action == NativeCommand::resident_door_preview_cancel;
         if (!claim_native_command(ticket, action, projecting ? fields.size() >= 5 : fields.size() == 6)) return;
         const auto sequence = resident_status_sequence(status);
         auto* world = silverfish::native_title_startup::command_world(engine);
@@ -4940,7 +4983,7 @@ namespace
         std::string local, rows;
         std::string message = "stock_door_scope_unavailable";
         bool accepted{};
-        if (sequence > 0 && world && projecting && area == fields[2])
+        if (sequence > 0 && world && (projecting || canceling) && area == fields[2])
         {
             const auto visit = split_fixed_fields<4>(fields[3], '@');
             const auto observed = visit ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
@@ -4955,7 +4998,14 @@ namespace
                     accepted = true;
                     message = "stock door flags and hinge transform synchronized";
                     const auto seat = resident_door_seat(connection, lease->save);
-                    for (std::size_t index = 4; index < fields.size(); ++index)
+                    if (canceling)
+                    {
+                        auto press = unsigned_field(fields[4]);
+                        accepted = press && *press > 0 && fields[5].size() <= 384;
+                        message = accepted ? "stock door preview released" : "stock_door_preview_scope_unavailable";
+                        if (accepted) door::cancel_guest_preview(seat, static_cast<std::uint64_t>(*press), fields[5]);
+                    }
+                    for (std::size_t index = 4; projecting && index < fields.size(); ++index)
                     {
                         const auto row = split_fixed_fields<10>(fields[index], '|');
                         const auto expected = row ? requested_door_pose(*row) : std::nullopt;
@@ -4971,7 +5021,7 @@ namespace
                 }
             }
         }
-        else if (sequence > 0 && world && !projecting && (fields[4] == "open" || fields[4] == "closed"))
+        else if (sequence > 0 && world && !projecting && !canceling && (fields[4] == "open" || fields[4] == "closed"))
         {
             const auto observed = host::observe_ordinary(world, std::nullopt);
             if (observed && observed->phase == session::Phase::hosting && observed->connection && observed->roster &&
@@ -8614,7 +8664,8 @@ namespace
         else if (action == NativeCommand::reload_project) dispatch_reload_projection(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::inventory_capture || action == NativeCommand::inventory_apply)
             dispatch_guest_inventory(ticket, action, fields, *snapshot, engine, typed_body);
-        else if (action == NativeCommand::resident_door_dispatch || action == NativeCommand::resident_door_project)
+        else if (action == NativeCommand::resident_door_dispatch || action == NativeCommand::resident_door_project ||
+                 action == NativeCommand::resident_door_preview_cancel)
             dispatch_resident_door(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_lockpick_project)
             dispatch_resident_lockpick_project(ticket, fields, *snapshot, engine);
@@ -9541,6 +9592,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_health = resident_guest && native_action == NativeCommand::health;
     const bool reload_project = native_action == NativeCommand::reload_project;
     const bool door_project = native_action == NativeCommand::resident_door_project;
+    const bool door_preview_cancel = native_action == NativeCommand::resident_door_preview_cancel;
     const bool door_dispatch = native_action == NativeCommand::resident_door_dispatch;
     const bool resident_lockpick = native_action == NativeCommand::resident_lockpick;
     const bool resident_lockpick_project = native_action == NativeCommand::resident_lockpick_project;
@@ -9612,7 +9664,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
         (matrix_body && native_action != NativeCommand::resident_matrix_stock)) return 0;
     if (native_action != NativeCommand::campaign_map_package &&
         ((resident_guest && !resident_guest_command(native_action) && !resident_clock && !resident_health
-                          && !reload_fixture && !reload_project && !inventory_apply && !door_project && !resident_lockpick_project && !resident_loot
+                          && !reload_fixture && !reload_project && !inventory_apply && !door_project && !door_preview_cancel &&
+                          !resident_lockpick_project && !resident_loot
                           && !power_project && !power_release && !world_roster_project && !resident_weather && !resident_spatial_cues &&
                           !resident_avatar &&
                           !resident_quest && !resident_shop_view &&
@@ -9638,7 +9691,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_health && parsed->count < 9) ||
             (reload_fixture && parsed->count != 3) ||
             (reload_project && parsed->count != 17 && parsed->count != 21) ||
-            (door_project && parsed->count < 5) || (door_dispatch && parsed->count != 6) ||
+            (door_project && parsed->count < 5) || ((door_dispatch || door_preview_cancel) && parsed->count != 6) ||
             (resident_lockpick && parsed->count != 12) ||
             (resident_lockpick_project && (parsed->count < 5 || parsed->count > 7)) ||
             (resident_select && parsed->count != 6) ||
@@ -9960,11 +10013,24 @@ namespace silverfish::local_bridge
             !environment_enabled(L"SILVERFISH_COOP_TITLE_FIXTURES") ||
             !environment_enabled(L"SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF") ||
             engine_profile.active) return false;
+#ifndef SILVERFISH_PRIVATE_NATURAL_GC
+        if (mode == IsolatedTickMode::natural_collection) return false;
+#endif
         std::vector<std::int64_t> intervals;
         intervals.reserve(4096);
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        namespace collection = silverfish::fixture::stock_collection_witness;
+        RC::Unreal::FWeakObjectPtr sentinel;
+        if (mode == IsolatedTickMode::natural_collection &&
+            collection::make_sentinel(sentinel) != collection::SentinelResult::ready) return false;
+#endif
         register_early_engine_tick_profile();
         if (!arm_engine_tick_profile()) return false;
-        if (mode != IsolatedTickMode::frame)
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        if (mode == IsolatedTickMode::natural_collection)
+            engine_profile.collection_witness.emplace(collection::FrameWitness{sentinel});
+#endif
+        if (mode != IsolatedTickMode::frame && mode != IsolatedTickMode::natural_collection)
         {
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
             if (silverfish::fixture::blueprint_dispatch_timing::arm(mode == IsolatedTickMode::script_dispatch_unfiltered))
@@ -9996,6 +10062,7 @@ namespace silverfish::local_bridge
         };
         const auto& longest = sample.longest;
         std::optional<IsolatedScriptSample> script_dispatch;
+        std::optional<IsolatedCollectionSample> natural_collection;
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
         if (sample.script_dispatch)
         {
@@ -10003,6 +10070,9 @@ namespace silverfish::local_bridge
             script_dispatch->longest_frame = longest.script_dispatch;
             script_dispatch->longest_engine_frame = sample.longest_engine_tick.script_dispatch;
         }
+#endif
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        if (sample.collection_witness) natural_collection = sample.collection_sample;
 #endif
         return IsolatedTickSample{sample.count, percentile(50), percentile(99), longest.micros,
             sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames,
@@ -10013,7 +10083,8 @@ namespace silverfish::local_bridge
             longest.viewport_calls, longest.viewport_micros,
             longest.cycles, longest.pre_cycles, longest.engine_cycles, longest.between_cycles, longest.viewport_cycles,
             longest.title_in_engine.micros, longest.title_after_engine.micros,
-            longest.title_in_engine.cycles, longest.title_after_engine.cycles, std::move(script_dispatch)};
+            longest.title_in_engine.cycles, longest.title_after_engine.cycles, std::move(script_dispatch),
+            std::move(natural_collection)};
     }
 
     void append_status_text(std::string& row, std::string_view text)

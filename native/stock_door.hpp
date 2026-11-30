@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace RC::Unreal { class UObject; class UWorld; }
+namespace RC::Unreal { class UObject; class UFunction; class UWorld; }
 
 namespace silverfish::native_stock_door
 {
@@ -50,6 +50,11 @@ namespace silverfish::native_stock_door
 
     // The input owner supplies the exact component captured by the stock press.
     std::optional<Intent> from_press(const Seat& seat, RC::Unreal::UObject* knob);
+    bool guest_stock_callback(const Seat& seat, RC::Unreal::UObject* actor, RC::Unreal::UFunction* function,
+        const void* args);
+    void preview_guest(const Seat& seat, RC::Unreal::UObject* knob, const Intent& intent, std::uint64_t sequence);
+    void maintain_guest_previews(const Seat& seat);
+    void cancel_guest_preview(const Seat& seat, std::uint64_t sequence, std::string_view actor);
     // Refresh the exact native host lease and take newly settled stock motions.
     std::vector<LocalOutcome> observe_host(const Seat& seat);
     std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr);

@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import time
 import traceback
 
 from tools.silverfish import native_stock_door, runtime
@@ -104,6 +105,26 @@ def same_hinge(left, right):
     assert math.dist(left["knob"], right["knob"]) < 5, (left, right)
 
 
+async def first_preview(fixture, before, opens, started):
+    latest = b""
+    deadline = time.monotonic() + .7
+    while time.monotonic() < deadline:
+        latest = await fixture.action(7, "preview")
+        hinge, _, raw = latest.partition(b"\n")
+        unchanged = hinge_sample(hinge, before["open"])
+        same_hinge(before, unchanged)
+        if raw.startswith(b"preview\t"):
+            _, sequence, direction, cue, hidden, visual, *values = raw.split(b"\t")
+            assert direction == (b"1" if opens else b"0") and (cue, hidden, visual) == (b"1", b"1", b"1"), latest
+            rotation = [float(value) for value in values]
+            if math.dist(rotation, before["rotation"]) > .5:
+                return {"sequence": int(sequence), "before_request": True, "rotation": rotation,
+                        "real_hinge": unchanged, "cue_dispatched": True,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
+        await asyncio.sleep(.014)
+    raise AssertionError(f"Guest preview did not move before the host request: {latest!r}")
+
+
 async def guest(shared, fixture, client, identity):
     matches = lambda row: same_visit(row, identity)
     baseline = await message(shared / "b-stock-door-baseline.json", matches, timeout=26)
@@ -112,26 +133,52 @@ async def guest(shared, fixture, client, identity):
     before = await sample(fixture, False)
     same_hinge(before, baseline["hinge"])
     runtime.write_json(shared / "a-stock-door-baseline.json", {**identity, "hinge": before})
-    for index, opens in enumerate(WORLDS, 1):
-        for side in (1, 2):
-            await message(shared / f"b-stock-door-stage-{index}-{side}.json", matches, timeout=14)
-            for _ in range(15):
-                result = await fixture.action(6)
-                if result not in RETRY:
+    original = client.apply_stock_interaction
+    release = None
+    queued = None
+
+    async def delay_door(scope, operation, target):
+        if native_stock_door.target_actor(target) == ACTOR and release is not None:
+            queued.set()
+            await release.wait()
+        return await original(scope, operation, target)
+
+    client.apply_stock_interaction = delay_door
+    try:
+        for index, opens in enumerate(WORLDS, 1):
+            release, queued = asyncio.Event(), asyncio.Event()
+            for side in (1, 2):
+                await message(shared / f"b-stock-door-stage-{index}-{side}.json", matches, timeout=14)
+                for _ in range(15):
+                    started = time.monotonic()
+                    result = await fixture.action(6)
+                    if result not in RETRY:
+                        break
+                    await asyncio.sleep(.1)
+                assert result == PRESSED or result in RETRY, result
+                runtime.write_json(shared / f"a-stock-door-press-{index}-{side}.json",
+                                   {**identity, "result": result.decode("ascii")})
+                if result == PRESSED:
                     break
-                await asyncio.sleep(.1)
-            assert result == PRESSED or result in RETRY, result
-            runtime.write_json(shared / f"a-stock-door-press-{index}-{side}.json",
-                               {**identity, "result": result.decode("ascii")})
-            if result == PRESSED:
-                break
-        assert result == PRESSED, result
-        host = await message(shared / f"b-stock-door-settled-{index}.json", matches, timeout=12)
-        projected = await wait_for(lambda: status_door(client, opens), "the stock guest hinge projection", timeout=9)
-        hinge = await sample(fixture, opens)
-        same_hinge(hinge, host["hinge"])
-        runtime.write_json(shared / f"a-stock-door-settled-{index}.json",
-                           {**identity, "hinge": hinge, "projected": projected})
+            assert result == PRESSED, result
+            try:
+                preview = await first_preview(fixture, before, opens, started)
+                await asyncio.wait_for(queued.wait(), 1.)
+            finally:
+                release.set()
+            host = await message(shared / f"b-stock-door-settled-{index}.json", matches, timeout=12)
+            projected = await wait_for(lambda: status_door(client, opens), "the stock guest hinge projection", timeout=9)
+            settled, _, retired = (await fixture.action(7, "preview")).partition(b"\n")
+            hinge = hinge_sample(settled, opens)
+            same_hinge(hinge, host["hinge"])
+            assert retired.startswith(b"door_preview_fixture_absent:"), retired
+            runtime.write_json(shared / f"a-stock-door-settled-{index}.json",
+                               {**identity, "hinge": hinge, "projected": projected, "preview": preview})
+            before = hinge
+    finally:
+        if release is not None:
+            release.set()
+        client.apply_stock_interaction = original
     return identity
 
 
@@ -184,7 +231,8 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
         runtime.write_json(shared / f"b-stock-door-settled-{index}.json", {**identity, "hinge": hinge})
         projected = await message(shared / f"a-stock-door-settled-{index}.json", matches, timeout=13)
         same_hinge(hinge, projected["hinge"])
-        operations.append({"id": receipt["id"], "version": version, "host": hinge, "guest": projected["hinge"]})
+        operations.append({"id": receipt["id"], "version": version, "host": hinge, "guest": projected["hinge"],
+                           "preview": projected["preview"]})
     assert math.dist(before["knob"], operations[0]["host"]["knob"]) > 30, operations
     same_hinge(before, operations[1]["host"])
     assert checkpoint(engine)["revision"] == baseline_revision

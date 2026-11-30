@@ -8705,7 +8705,7 @@ class Client:
         for session, epoch, scope, area, pawn, sequence, target in self.bridge.stock_door_presses():
             if visit == (session, epoch, area, pawn) and save_scope == scope:
                 operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
-                yield operation, target
+                yield operation, target, sequence
 
     def resident_power_inputs(self, visit):
         save_scope = self.last_game.get("save_scope")
@@ -8874,10 +8874,13 @@ class Client:
                     await ladder_worker
                 self.prop_carry.poll_local_edges(scope)
                 inputs = self.bridge.interactions() if self.bridge.stock_interaction_ready(crates=False) else ()
+                door_sequences = {}
                 if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
                     inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])
                               and not native_world_loot.target_parts(edge[1])]
-                    inputs.extend(self.resident_stock_door_inputs(scope))
+                    for operation, target, sequence in self.resident_stock_door_inputs(scope):
+                        inputs.append((operation, target))
+                        door_sequences[operation] = sequence
                     inputs.extend(self.resident_power_inputs(scope))
                     inputs.extend(native_ladder.resident_inputs(self, scope))
                     inputs.extend(self.resident_world_loot_inputs(scope))
@@ -8941,7 +8944,9 @@ class Client:
                         else:
                             queue = interact
                         try:
-                            queue.put_nowait((scope, operation, target))
+                            sequence = door_sequences.get(operation)
+                            request = (scope, operation, target)
+                            queue.put_nowait(request if sequence is None else (*request, sequence))
                         except asyncio.QueueFull:
                             self.control.event("interaction_rejected", operation_id=operation, reason="stock_input_queue_full")
                 await asyncio.sleep(.012)
@@ -8961,8 +8966,7 @@ class Client:
 
     async def run_stock_input_queue(self, queue) -> None:
         while not self.stopping:
-            scope, operation, target = await queue.get()
-            await self.dispatch_stock_interaction(scope, operation, target)
+            await self.dispatch_stock_interaction(*(await queue.get()))
 
     async def project_world_loot(self) -> None:
         timing = {"worker_frame_start_us": time.monotonic_ns() // 1000} if self.trace_crate_timing else None
@@ -9140,20 +9144,21 @@ class Client:
         finally:
             await cancel_pending()
 
-    async def dispatch_stock_interaction(self, scope, operation, target) -> None:
+    async def dispatch_stock_interaction(self, scope, operation, target, door_sequence=None) -> None:
         if self.stock_interaction_scope() != scope:
             return
         if self.bridge.local_bridge is not None and (actor := native_stock_door.target_actor(target)):
             key = (scope, actor) if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True else actor
             if key not in self.stock_door_requests and len(self.stock_door_requests) < 4:
-                self.stock_door_requests[key] = asyncio.create_task(self.finish_stock_interaction(scope, operation, target))
+                self.stock_door_requests[key] = asyncio.create_task(
+                    self.finish_stock_interaction(scope, operation, target, door_sequence))
                 await asyncio.sleep(0)
             else:
                 self.control.event("interaction_rejected", operation_id=operation, reason="stock_door_in_motion")
             return
         await self.finish_stock_interaction(scope, operation, target)
 
-    async def finish_stock_interaction(self, scope, operation, target) -> None:
+    async def finish_stock_interaction(self, scope, operation, target, door_sequence=None) -> None:
         if self.stock_interaction_scope() != scope:
             return
         started = time.monotonic()
@@ -9161,6 +9166,12 @@ class Client:
             result = await self.apply_stock_interaction(scope, operation, target)
         except (ValueError, OSError, RuntimeError) as error:
             self.control.event("interaction_rejected", operation_id=operation, reason=str(error))
+            if (door_sequence and (actor := native_stock_door.target_actor(target))
+                    and self.stock_interaction_scope() == scope
+                    and (metadata := self.resident_world_loot_metadata(scope))):
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                    await self.bridge.command("native-stock-door-preview-cancel", scope[2], metadata,
+                                              str(door_sequence), actor, timeout=.75, update_status=False)
             if (self.stock_interaction_scope() == scope
                     and (target in native_authored_pickup.SOURCES or native_loose_pickup.target_path(target)
                          or native_world_loot.target_parts(target) or native_guest_drop_projection.target_parts(target))):
