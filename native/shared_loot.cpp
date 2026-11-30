@@ -6,11 +6,15 @@
 #include "enemy_loot.hpp"
 #include "loot_escrow.hpp"
 #include "interaction_input.hpp"
+#include "session_observation.hpp"
+#include "stock_actor_reference.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -31,6 +35,7 @@
 #include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -46,6 +51,9 @@ namespace silverfish::shared_loot
         std::string_view* reason = nullptr);
     static bool check_crate_spawners(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
         RC::Unreal::UObject* instance, ContainerActors& spawners, std::string_view* reason = nullptr);
+    static std::string resident_container_name(RC::Unreal::UObject*, const authored_loot::Profile&);
+    static RC::Unreal::UObject* find_runtime_container(RC::Unreal::UWorld*, std::string_view);
+    static const authored_loot::Profile* resident_runtime_profile(RC::Unreal::UObject*);
 }
 
 namespace
@@ -1746,8 +1754,10 @@ namespace silverfish::shared_loot
             bool known_only = false)
         {
             if (!live(actor)) return nullptr;
-            const auto* profile = known_only ? known_authored_profile(actor, actor->GetPathName()) : authored_profile(actor);
-            if (!profile || profile->discovery_index || profile->runtime_id) return nullptr;
+            const auto* profile = actor->HasAnyFlags(Unreal::RF_WasLoaded)
+                ? (known_only ? known_authored_profile(actor, actor->GetPathName()) : authored_profile(actor))
+                : resident_runtime_profile(actor);
+            if (!profile || (profile->discovery_index && !profile->runtime_id)) return nullptr;
             const auto* type = profile->stock_class;
             const bool ordinary_lock = type == &authored_loot::small_locker || type == &authored_loot::secure_locker ||
                 type == &authored_loot::armor_locker;
@@ -1786,6 +1796,7 @@ namespace silverfish::shared_loot
         const auto space = name.find(' ');
         if (!Unreal::IsInGameThreadRaw() || !world || space == name.npos || name.size() > 512 ||
             name.find_first_of("\t\r\n") != name.npos) return nullptr;
+        if (name.substr(name.rfind(' ') + 1).starts_with("runtime:")) return find_runtime_container(world, name);
         const auto path = RC::to_generic_string(std::string{name.substr(space + 1)});
         auto* actor = find<Unreal::UObject>(path.c_str());
         return resident_crate_profile(actor, world) && RC::to_utf8_string(actor->GetFullName()) == name ? actor : nullptr;
@@ -1804,7 +1815,7 @@ namespace silverfish::shared_loot
         const auto current = native_interaction_input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
             current->pawn != press.pawn) return {};
-        ResidentRoll report{actor, RC::to_utf8_string(actor->GetFullName())};
+        ResidentRoll report{actor, resident_container_name(actor, *profile)};
         const auto trait_started = phases ? timing_us() : 0;
         if (phases)
         {
@@ -1856,13 +1867,16 @@ namespace silverfish::shared_loot
         return retired;
     }
 
-    std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn)
+    static std::string_view exhaust_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor,
+        Unreal::UObject* pawn, bool guest)
     {
         if (!Unreal::IsInGameThreadRaw() || !world) return "native_loot_outcome_scope_unavailable";
         const auto* profile = resident_crate_profile(actor, world);
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* stock = object_field(instance, STR("SaveSlot_Ref"));
-        if (!profile || !authority(actor, world) || !authority(pawn, world) || !live(stock) ||
+        if (!profile || !crate_on_seat(actor, world, guest, profile) || !live(pawn) ||
+            (guest ? !profile->runtime_id || !native_interaction_input::is_resident_pawn(pawn, false) : !authority(pawn, world)) ||
+            !live(stock) ||
             object_field(pawn, STR("Save")) != stock || object_field(actor, STR("As Game Instance FP")) != instance ||
             !check_crate_settings(actor, profile) ||
             (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)))
@@ -1883,17 +1897,29 @@ namespace silverfish::shared_loot
             respawn->GetNumParms() || respawn->GetParmsSize() || respawn->GetReturnProperty())
             return "native_loot_outcome_actor_schema_unavailable";
 
-        if (looted->GetPropertyValueInContainer(actor)) return "native_loot_outcome_crate_already_open";
+        if (looted->GetPropertyValueInContainer(actor))
+            return guest && !query_collision_enabled(box) ? std::string_view{} : "native_loot_outcome_crate_already_open";
         const Unreal::FWeakObjectPtr actor_ref{actor}, box_ref{box};
         std::uint8_t disabled{};
         box->ProcessEvent(collision, &disabled);
         if (actor_ref.Get() != actor || box_ref.Get() != box || query_collision_enabled(box))
             return "mutation_unverified_native_loot_outcome_collision";
         looted->SetPropertyValueInContainer(actor, true);
-        actor->ProcessEvent(respawn, nullptr);
+        if (!guest) actor->ProcessEvent(respawn, nullptr);
         return actor_ref.Get() == actor && looted->GetPropertyValueInContainer(actor) &&
             object_field(instance, STR("SaveSlot_Ref")) == stock ? std::string_view{} :
             "mutation_unverified_native_loot_outcome_respawn";
+    }
+
+    std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn)
+    {
+        return exhaust_resident_crate(world, actor, pawn, false);
+    }
+
+    bool project_resident_runtime_crate(Unreal::UWorld* world, Unreal::UObject* pawn, std::string_view name)
+    {
+        auto* crate = find_runtime_container(world, name);
+        return crate && exhaust_resident_crate(world, crate, pawn, true).empty();
     }
 
     namespace
@@ -2020,7 +2046,7 @@ namespace silverfish::shared_loot
             crate->HasAnyFlags(Unreal::RF_WasLoaded) || !read_bool(crate, STR("bActorIsBeingDestroyed"), false))
             return nullptr;
         auto* actor = Unreal::Cast<Unreal::AActor>(crate);
-        if (!actor || actor->GetWorld() != world || actor->GetLevel() != object_field(world, STR("PersistentLevel")))
+        if (!actor || crate_level_world(actor) != world || !native_zone::visible_actor_level(actor, world))
             return nullptr;
         if (const auto* profile = runtime_profile(crate)) return profile->runtime_id == id ? profile : nullptr;
         auto* type = crate->GetClassPrivate();
@@ -2041,6 +2067,8 @@ namespace silverfish::shared_loot
         runtime_index.insert_or_assign(crate, index);
         return &placed.profile;
     }
+
+#include "shared_loot_runtime.inc"
 
     std::size_t profile_index(const authored_loot::Profile& profile)
     {
@@ -2365,7 +2393,11 @@ namespace silverfish::shared_loot
         spawn_callback = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             prepare_spawn, {false, false, owner, STR("Prepare exact stock crate spawn outputs")});
         if (callback == Hook::ERROR_ID || spawn_callback == Hook::ERROR_ID) uninstall_hooks();
-        else installed.store(true, std::memory_order_release);
+        else
+        {
+            install_runtime_crate_hooks();
+            installed.store(true, std::memory_order_release);
+        }
     }
 
     void uninstall_hooks()
@@ -2373,6 +2405,12 @@ namespace silverfish::shared_loot
         installed.store(false, std::memory_order_release);
         if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);
         if (spawn_callback != Hook::ERROR_ID) Hook::UnregisterCallback(spawn_callback);
+        for (auto& callback : runtime_crate_hooks)
+        {
+            if (callback != Hook::ERROR_ID) Hook::UnregisterCallback(callback);
+            callback = Hook::ERROR_ID;
+        }
+        reset_resident_runtime_crates();
         callback = Hook::ERROR_ID;
         spawn_callback = Hook::ERROR_ID;
     }

@@ -25,6 +25,7 @@ namespace silverfish::authored_loot
 }
 
 namespace silverfish::native_interaction_input { struct ResidentPress; }
+namespace silverfish::session_observation { struct Snapshot; enum class Seat; }
 
 namespace silverfish::shared_loot
 {
@@ -69,6 +70,10 @@ namespace silverfish::shared_loot
     bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         RC::Unreal::UObject* pawn);
+    bool project_resident_runtime_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, std::string_view name);
+    void append_resident_runtime_crates(std::string&, const session_observation::Snapshot&,
+        session_observation::Seat, std::string_view visit);
+    void clear_resident_runtime_crates(session_observation::Seat);
     const authored_loot::Profile* bind_runtime_crate(RC::Unreal::UObject* crate, RC::Unreal::UWorld* world,
                                                     std::uint16_t id);
     std::size_t profile_index(const authored_loot::Profile& profile);

@@ -268,6 +268,7 @@ namespace
         resident_sewer_host, resident_sewer_guest,
         resident_rest_inspect, resident_rest_apply,
         resident_crate_roll, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
+        resident_runtime_crate_project, resident_runtime_crate_retire,
         resident_placed_claim, resident_placed_view, resident_placed_respawns, resident_drop_escrow,
         resident_transport_stock, resident_rest_travel,
         resident_cube_options, resident_dream_stock,
@@ -461,6 +462,7 @@ namespace
         std::pair{bag_frame_action.data(), NativeCommand::resident_bag_frame},
         std::pair{bag_apply_action.data(), NativeCommand::resident_bag_apply},
         std::pair{"native-loot-roll-local", NativeCommand::resident_crate_roll},
+        std::pair{"native-resident-runtime-crate-project", NativeCommand::resident_runtime_crate_project},
         std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
         std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
         std::pair{"native-world-loot-present-claim", NativeCommand::resident_world_loot_claim},
@@ -477,6 +479,7 @@ namespace
         std::pair{"native-loot-claim", NativeCommand::resident_crate_claim},
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
         std::pair{"native-loot-release-escrows", NativeCommand::resident_crate_release},
+        std::pair{"native-loot-retire-runtime-escrows", NativeCommand::resident_runtime_crate_retire},
         std::pair{"native-resident-placed-pickup", NativeCommand::resident_placed_claim},
         std::pair{"native-resident-placed-respawns", NativeCommand::resident_placed_respawns},
         std::pair{"native-resident-drop-escrow", NativeCommand::resident_drop_escrow},
@@ -3367,6 +3370,7 @@ namespace
                 stock_visit = observation->phase == session::Phase::connected;
                 if (stock_visit)
                 {
+                    loot::append_resident_runtime_crates(frame, connection, session::Seat::guest, visit->visit);
                     resident_cash_popups.advance(connection.world, pawn.actor, visit->visit);
                     if (resident_tape_notice.world.Get() &&
                         (resident_tape_notice.world.Get() != connection.world || resident_tape_notice.visit != visit->visit ||
@@ -3620,6 +3624,7 @@ namespace
         // Gameplay input belongs to the active visit, which can outlive an individual Pause offer.
         if (!stock_visit)
         {
+            loot::clear_resident_runtime_crates(session::Seat::guest);
             resident_cash_popups.clear();
             clear_resident_tape_notice();
             resident_mindcore_guest_lease = {};
@@ -3887,6 +3892,7 @@ namespace
         {
             pause::clear_host();
             zone::clear_resident_host();
+            loot::clear_resident_runtime_crates(session::Seat::host);
             return false;
         }
 
@@ -3904,6 +3910,7 @@ namespace
         {
             pause::clear_host();
             zone::clear_resident_host();
+            loot::clear_resident_runtime_crates(session::Seat::host);
             if (resident_party_enabled()) clear_resident_party();
             else death::retire_resident_host();
             resident_friendly_fire_scope.clear();
@@ -4082,6 +4089,7 @@ namespace
             silverfish::native_guest_health::retire_resident_host_vitals();
         if (!hosting)
         {
+            loot::clear_resident_runtime_crates(session::Seat::host);
             silverfish::resident_mushrooms::clear();
             if (resident_party_enabled())
             {
@@ -4123,6 +4131,7 @@ namespace
                 else clear_resident_footsteps();
                 if (observation->roster && !scope.empty() && scope == observation->scope)
                 {
+                    loot::append_resident_runtime_crates(frame, connection, session::Seat::host, scope);
                     namespace mindcore = silverfish::native_mindcore;
                     namespace carry = silverfish::native_mindcore_carry;
                     append_resident_scientist_progress(frame, observation->map, save);
@@ -5329,11 +5338,13 @@ namespace
     {
         namespace save = silverfish::native_save_scope;
         const bool flushing = action == NativeCommand::resident_crate_flush;
+        const bool retiring = action == NativeCommand::resident_runtime_crate_retire;
         for (const auto slot : slots)
         {
             const auto entry = find_resident_escrow(slot);
             if (!stock_generation(slot) || (flushing && entry == resident_escrows.end()) ||
-                (entry != resident_escrows.end() && !escrow_belongs_to(*entry, roster, stock, scope)))
+                (entry != resident_escrows.end() && (!escrow_belongs_to(*entry, roster, stock, scope) ||
+                    (retiring && entry->crate.find(" runtime:") == std::string::npos))))
                 return {false, false, "native_loot_escrow_checkpoint_scope"};
         }
 
@@ -5589,10 +5600,11 @@ namespace
         namespace session = silverfish::session_observation;
         namespace save = silverfish::native_save_scope;
         const bool rolling = action == NativeCommand::resident_crate_roll;
+        const bool projecting = action == NativeCommand::resident_runtime_crate_project;
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
-        const bool valid = rolling ? size == 4 : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
+        const bool valid = rolling || projecting ? size == 4 : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
         if (!claim_native_command(ticket, action, valid)) return;
         const auto sequence = resident_status_sequence(status);
@@ -5620,6 +5632,36 @@ namespace
                         delivered = &*result;
             }
             append_resident_crate_reply(output, fields[0], area, fields[2], fields[3], delivered);
+        }
+        else if (projecting)
+        {
+            auto tail = status.substr(status.find('\n') + 1);
+            tail.remove_prefix(tail.find('\n') + 1);
+            if (tail.starts_with("ack\t")) tail.remove_prefix(tail.find('\n') + 1);
+            const auto requested = split_fixed_fields<4>(fields[2], '@');
+            const auto observation = active && area == fields[1] && requested
+                ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
+            const auto* connection = observation && observation->phase == session::Phase::connected && observation->connection
+                ? &*observation->connection : nullptr;
+            const auto visit = connection ? guest::ordinary_visit(*connection) : std::nullopt;
+            const bool applied = visit && !connection->pawns.empty() &&
+                *requested == std::array{visit->session, visit->visit, visit->scope, std::string_view{connection->pawns.front().name}} &&
+                tail.starts_with("session\tclient\tconnected\t" + area + "\t") &&
+                loot::project_resident_runtime_crate(world, connection->pawns.front().actor, fields[3]);
+            observe_resident_ack(fields[0], applied ? save::TitleResult{true, true, "stock runtime crate projected"}
+                : save::TitleResult{false, false, "native_loot_crate_input_scope_unavailable"});
+            append_loot_columns(output, {"schema", "1"});
+            append_loot_columns(output, {"seq", std::to_string(sequence)});
+            output.append(native_resident_ack);
+            output.append(tail);
+            if (applied)
+            {
+                const auto prefix = "native-loot-crate-state\t" + std::string{fields[3]} + "\t";
+                const auto pos = output.find(prefix);
+                const auto row = prefix + "exhausted\t0\t-\t-\n";
+                if (pos == output.npos) output.append(row);
+                else output.replace(pos, output.find('\n', pos) - pos + 1, row);
+            }
         }
         else
         {

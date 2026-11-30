@@ -180,6 +180,30 @@ def _crate_items(rolls, area, observed):
                            _display_count(row.get("ammo")))
 
 
+async def project_resident_runtime_crate(bridge, game, rolls, scope, cursor):
+    area = game["map"]
+    pawn = game["pawns"]["local"]["name"]
+    states = game.get("native_loot_crates", {})
+    # The exact stock owner can arrive after its loot frame. Rotate past a stale refusal.
+    ready = sorted(crate for crate in native_loot.rolls_in_area(rolls, area)
+                   if native_loot.runtime_crate(crate) and states.get(crate, {}).get("state") == "ready")
+    if not ready:
+        return game, cursor
+    crate = next((name for name in ready if name > cursor), ready[0])
+    try:
+        reply = await bridge.command("native-resident-runtime-crate-project", area, scope, crate,
+                                     timeout=1, update_status=False)
+    except RuntimeError as error:
+        if str(error) != "native_loot_crate_input_scope_unavailable":
+            raise
+        return game, crate
+    if (reply.get("state"), reply.get("map"), reply.get("pawns", {}).get("local", {}).get("name")) != (
+            "connected", area, pawn):
+        raise RuntimeError("The stock runtime crate projection changed the local seat")
+    native_loot._verify_opened(reply, area, crate, None, None)
+    return reply, crate
+
+
 def _enemy_items(frame, rolls, area, zone):
     if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, zone)
             or not native_enemy_shells.valid_epoch(zone)):
@@ -346,6 +370,7 @@ class Projection:
         self._fall_scope = None
         self._falling = {}
         self._drop_previews = {}
+        self._runtime_crate_cursor = ""
 
     def preview_player_drop(self, visit, operation, action):
         row = {"drop_id": operation, "map": visit[2], "guid": action["guid"], "class_path": action["drop_class"],
@@ -443,6 +468,7 @@ class Projection:
             self._falling.clear()
             self._fall_scope = None
             self._drop_previews.clear()
+            self._runtime_crate_cursor = ""
             return game
         area = game.get("map")
         pawn = game.get("pawns", {}).get("local", {}).get("name")
@@ -452,6 +478,9 @@ class Projection:
                 return game
             if phase == "hosting":
                 rolls = {}
+            elif active and rolls:
+                game, self._runtime_crate_cursor = await project_resident_runtime_crate(
+                    bridge, game, rolls, resident, self._runtime_crate_cursor)
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
             self.retired.clear()

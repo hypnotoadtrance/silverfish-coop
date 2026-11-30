@@ -1,0 +1,333 @@
+    namespace
+    {
+        using RuntimeClock = std::chrono::steady_clock;
+        using RuntimeSeat = session_observation::Seat;
+        constexpr double crate_marker_height = 458752.;
+        constexpr unsigned crate_marker_limit = 65535;
+        constexpr std::size_t crate_runtime_limit = 256;
+        constexpr auto marker_class = STR("/Script/Engine.TargetPoint");
+
+        struct RuntimeCrateCandidate
+        {
+            Unreal::FWeakObjectPtr object;
+            RuntimeClock::time_point earliest, expires;
+        };
+
+        struct RuntimeCrateBinding
+        {
+            Unreal::FWeakObjectPtr actor, marker;
+            Unreal::UObject* address{};
+            std::string name;
+        };
+
+        struct RuntimeCrates
+        {
+            Unreal::FWeakObjectPtr world, driver, server, base, marker_type;
+            RuntimeSeat seat{};
+            std::string visit, area;
+            bool ready{}, censused{};
+            RuntimeClock::time_point next_sample{};
+            std::deque<RuntimeCrateCandidate> pending;
+            std::deque<Unreal::FWeakObjectPtr> retiring;
+            std::deque<std::string> ended;
+            std::unordered_map<unsigned, RuntimeCrateBinding> ids;
+            std::unordered_map<Unreal::UObject*, unsigned> actors;
+        };
+
+        thread_local RuntimeCrates runtime_crates;
+        thread_local Unreal::FWeakObjectPtr runtime_serial_world;
+        thread_local unsigned runtime_serial{};
+        std::array runtime_crate_hooks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
+
+        bool runtime_scope(Unreal::UWorld* world)
+        {
+            auto* driver = runtime_crates.driver.Get();
+            auto* server = runtime_crates.server.Get();
+            return runtime_crates.ready && live(world) && world == runtime_crates.world.Get() && live(driver) &&
+                object_field(world, STR("NetDriver")) == driver && object_field(driver, STR("World")) == world &&
+                field<Unreal::FObjectProperty>(driver, STR("ServerConnection")) &&
+                object_field(driver, STR("ServerConnection")) == server &&
+                (runtime_crates.seat == RuntimeSeat::host ? !server : live(server) &&
+                    object_field(server, STR("Driver")) == driver);
+        }
+
+        unsigned crate_marker_number(Unreal::UObject* actor, Unreal::UWorld* world, bool host)
+        {
+            if (!live(actor) || !runtime_crates.marker_type.Get() || actor->GetClassPrivate() != runtime_crates.marker_type.Get() ||
+                actor->HasAnyFlags(Unreal::RF_WasLoaded) || actor->GetWorld() != world ||
+                !read_bool(actor, STR("bActorIsBeingDestroyed"), false)) return 0;
+            auto* role = field<Unreal::FByteProperty>(actor, STR("Role"));
+            if (!role || role->GetPropertyValueInContainer(actor) != (host ? 3 : 1)) return 0;
+            const double offset = static_cast<Unreal::AActor*>(actor)->K2_GetActorLocation().Z() - crate_marker_height;
+            if (!std::isfinite(offset)) return 0;
+            const auto ordinal = std::round(offset);
+            return ordinal >= 1. && ordinal <= crate_marker_limit && std::abs(offset - ordinal) < .25
+                ? static_cast<unsigned>(ordinal) : 0;
+        }
+
+        bool runtime_crate_visible(Unreal::UObject* actor, Unreal::UWorld* world, bool host)
+        {
+            auto* role = field<Unreal::FByteProperty>(actor, STR("Role"));
+            return live(actor) && runtime_crates.base.Get() && actor->IsA(static_cast<Unreal::UClass*>(runtime_crates.base.Get())) &&
+                !actor->HasAnyFlags(Unreal::RF_WasLoaded) && read_bool(actor, STR("bActorIsBeingDestroyed"), false) &&
+                role && role->GetPropertyValueInContainer(actor) == (host ? 3 : 1) &&
+                crate_level_world(static_cast<Unreal::AActor*>(actor)) == world &&
+                native_zone::visible_actor_level(static_cast<Unreal::AActor*>(actor), world);
+        }
+
+        void destroy_runtime_marker(Unreal::UObject* marker, Unreal::UWorld* world)
+        {
+            if (crate_marker_number(marker, world, true)) static_cast<Unreal::AActor*>(marker)->K2_DestroyActor();
+        }
+
+        void release_runtime_binding(unsigned number)
+        {
+            auto& registry = runtime_crates;
+            const auto entry = registry.ids.find(number);
+            if (entry == registry.ids.end()) return;
+            if (registry.seat == RuntimeSeat::host)
+            {
+                if (registry.ended.size() == crate_runtime_limit) registry.ended.pop_front();
+                registry.ended.push_back(entry->second.name);
+                if (registry.retiring.size() < crate_runtime_limit) registry.retiring.push_back(entry->second.marker);
+            }
+            registry.actors.erase(entry->second.address);
+            runtime_index.erase(entry->second.address);
+            registry.ids.erase(entry);
+        }
+
+        void enqueue_runtime_crate(Unreal::AActor* actor)
+        {
+            auto& registry = runtime_crates;
+            if (!Unreal::IsInGameThreadRaw() || !registry.ready || !live(actor) ||
+                actor->HasAnyFlags(Unreal::RF_WasLoaded) || registry.pending.size() >= crate_runtime_limit) return;
+            const bool host = registry.seat == RuntimeSeat::host;
+            if (host ? !registry.base.Get() || !actor->IsA(static_cast<Unreal::UClass*>(registry.base.Get()))
+                     : actor->GetClassPrivate() != registry.marker_type.Get()) return;
+            auto* world = static_cast<Unreal::UWorld*>(registry.world.Get());
+            if (!world || crate_level_world(actor) != world ||
+                (!host && !crate_marker_number(actor, world, false)) ||
+                std::ranges::any_of(registry.pending, [actor](const auto& queued) { return queued.object.Get() == actor; }))
+                return;
+            if (const auto present = registry.actors.find(actor); present != registry.actors.end())
+            {
+                if (registry.ids.at(present->second).actor.Get() == actor) return;
+                release_runtime_binding(present->second);
+            }
+            const auto now = RuntimeClock::now();
+            registry.pending.push_back({actor, now, now + std::chrono::seconds(12)});
+        }
+
+        bool bind_runtime_candidate(Unreal::AActor* candidate, Unreal::UWorld* world)
+        {
+            auto& registry = runtime_crates;
+            const bool host = registry.seat == RuntimeSeat::host;
+            auto* actor = host ? static_cast<Unreal::UObject*>(candidate) : object_field(candidate, STR("Owner"));
+            if (!runtime_crate_visible(actor, world, host)) return false;
+            // The host's ordinary spawn creates the replicated actor channel. Keep
+            // transient streaming-level ownership out until that route is witnessed.
+            if (static_cast<Unreal::AActor*>(actor)->GetLevel() != object_field(world, STR("PersistentLevel"))) return true;
+            if (registry.actors.contains(actor) || registry.ids.size() >= crate_runtime_limit) return true;
+            const auto* family = container_family(actor->GetClassPrivate());
+            if (!family) return true;
+            const unsigned number = host ? runtime_serial + 1 : crate_marker_number(candidate, world, false);
+            if (!number || number > crate_marker_limit || registry.ids.contains(number)) return false;
+            auto* offered = field<Unreal::FBoolProperty>(actor, STR("GuaranteeSpawn"));
+            if (!offered) return true;
+            authored_loot::Profile shape{};
+            shape.stock_class = family;
+            shape.discovery_index = 1;
+            shape.runtime_id = static_cast<std::uint16_t>(number);
+            shape.guarantee_spawn = offered->GetPropertyValueInContainer(actor);
+            if (!check_crate_settings(actor, &shape)) return false;
+            auto* marker = candidate;
+            if (host)
+            {
+                namespace reflection = weather_reflection;
+                const Unreal::FWeakObjectPtr source{actor};
+                if (!read_bool(actor, STR("bReplicates"), true))
+                {
+                    reflection::Call replicate{actor, STR("/Script/Engine.Actor:SetReplicates"), 1, 1};
+                    if (!replicate.set_bool(STR("bInReplicates"), 0, true)) return false;
+                    replicate.invoke(actor);
+                }
+                if (source.Get() != actor || !read_bool(actor, STR("bReplicates"), true)) return false;
+                marker = native_stock_actor_reference::spawn(world, static_cast<Unreal::AActor*>(actor), crate_marker_height + number);
+                if (!marker || source.Get() != actor || !native_stock_actor_reference::publish(marker))
+                {
+                    destroy_runtime_marker(marker, world);
+                    return false;
+                }
+            }
+            const auto* profile = bind_runtime_crate(actor, world, static_cast<std::uint16_t>(number));
+            auto name = profile ? resident_container_name(actor, *profile) : std::string{};
+            if (name.empty() || name.size() > 512)
+            {
+                if (host) destroy_runtime_marker(marker, world);
+                if (profile) runtime_index.erase(actor);
+                return true;
+            }
+            if (host) runtime_serial = number;
+            registry.ids.emplace(number, RuntimeCrateBinding{actor, marker, actor, std::move(name)});
+            registry.actors.emplace(actor, number);
+            return true;
+        }
+
+        void install_runtime_crate_hooks()
+        {
+            runtime_crate_hooks[0] = Hook::RegisterBeginPlayPostCallback(
+                [](Iteration&, Unreal::AActor* actor) { enqueue_runtime_crate(actor); },
+                {false, false, owner, STR("Observe stock runtime crate births")});
+            runtime_crate_hooks[1] = Hook::RegisterProcessEventPostCallback(
+                [](const Iteration& call, Unreal::UObject* actor, Unreal::UFunction* function, void*)
+                {
+                    if (!runtime_crates.ready || runtime_crates.seat != RuntimeSeat::guest || !function ||
+                        call.OriginalFunctionCallPrevented() ||
+                        function->GetFName() != Unreal::FName{STR("OnRep_Owner"), Unreal::FNAME_Find} ||
+                        !live(actor) || actor->GetClassPrivate() != runtime_crates.marker_type.Get() ||
+                        function != find<Unreal::UFunction>(STR("/Script/Engine.Actor:OnRep_Owner"))) return;
+                    enqueue_runtime_crate(static_cast<Unreal::AActor*>(actor));
+                }, {false, false, owner, STR("Observe replicated stock crate owner references")});
+            runtime_crate_hooks[2] = Hook::RegisterEndPlayPreCallback(
+                [](Iteration&, Unreal::AActor* actor, Unreal::EEndPlayReason)
+                {
+                    if (!Unreal::IsInGameThreadRaw() || !runtime_crates.ready) return;
+                    if (const auto binding = runtime_crates.actors.find(actor); binding != runtime_crates.actors.end())
+                        release_runtime_binding(binding->second);
+                }, {false, false, owner, STR("Retire stock runtime crate identities")});
+        }
+    }
+
+    static std::string resident_container_name(Unreal::UObject* actor, const authored_loot::Profile& profile)
+    {
+        if (!profile.runtime_id) return RC::to_utf8_string(actor->GetFullName());
+        const std::basic_string_view<Unreal::TCHAR> stock{profile.stock_class->actor_class}, world{profile.world};
+        const auto delimiter = stock.rfind(STR('.'));
+        if (delimiter == stock.npos) return {};
+        auto type = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
+        return RC::to_utf8_string(stock.substr(delimiter + 1)) + " " + type + " runtime:" +
+            RC::to_utf8_string(world.substr(0, world.find(STR('.')))) + ":" + std::to_string(profile.runtime_id);
+    }
+
+    static const authored_loot::Profile* resident_runtime_profile(Unreal::UObject* actor)
+    {
+        const auto& registry = runtime_crates;
+        auto* world = static_cast<Unreal::UWorld*>(registry.world.Get());
+        const auto known = registry.actors.find(actor);
+        if (known == registry.actors.end() || !runtime_scope(world)) return nullptr;
+        const auto& binding = registry.ids.at(known->second);
+        auto* marker = binding.marker.Get();
+        if (binding.actor.Get() != actor || object_field(marker, STR("Owner")) != actor ||
+            crate_marker_number(marker, world, registry.seat == RuntimeSeat::host) != known->second)
+            return nullptr;
+        return runtime_profile(actor);
+    }
+
+    static Unreal::UObject* find_runtime_container(Unreal::UWorld* world, std::string_view name)
+    {
+        if (!runtime_scope(world)) return nullptr;
+        const auto tail = name.substr(name.rfind(':') + 1);
+        if (tail.empty() || tail.size() > 5 || tail.front() == '0') return nullptr;
+        unsigned number{};
+        const auto result = std::from_chars(tail.data(), tail.data() + tail.size(), number);
+        if (result.ec != std::errc{} || result.ptr != tail.data() + tail.size() || !number) return nullptr;
+        const auto match = runtime_crates.ids.find(number);
+        if (match == runtime_crates.ids.end() || match->second.name != name) return nullptr;
+        auto* actor = match->second.actor.Get();
+        return resident_crate_profile(actor, world) ? actor : nullptr;
+    }
+
+    static void reset_resident_runtime_crates()
+    {
+        if (!Unreal::IsInGameThreadRaw()) return;
+        auto& registry = runtime_crates;
+        auto* world = static_cast<Unreal::UWorld*>(registry.world.Get());
+        for (auto& [_, binding] : registry.ids)
+        {
+            runtime_index.erase(binding.address);
+            if (registry.seat == RuntimeSeat::host && runtime_scope(world)) destroy_runtime_marker(binding.marker.Get(), world);
+        }
+        if (registry.seat == RuntimeSeat::host && runtime_scope(world))
+            for (const auto& marker : registry.retiring) destroy_runtime_marker(marker.Get(), world);
+        registry = {};
+    }
+
+    void clear_resident_runtime_crates(RuntimeSeat seat)
+    {
+        if (runtime_crates.seat == seat) reset_resident_runtime_crates();
+    }
+
+    void append_resident_runtime_crates(std::string& frame, const session_observation::Snapshot& connection,
+        RuntimeSeat seat, std::string_view visit)
+    {
+        auto& registry = runtime_crates;
+        auto* world = connection.world;
+        if (!Unreal::IsInGameThreadRaw() || visit.empty() || !live(world) || !live(connection.driver) ||
+            connection.pawns.empty() || std::ranges::find(runtime_crate_hooks, Hook::ERROR_ID) != runtime_crate_hooks.end()) return;
+        const bool host = seat == RuntimeSeat::host;
+        if (registry.world.Get() != world || registry.driver.Get() != connection.driver ||
+            registry.server.Get() != connection.server_connection || registry.seat != seat || registry.visit != visit)
+        {
+            reset_resident_runtime_crates();
+            registry.world = world;
+            registry.driver = connection.driver;
+            registry.server = connection.server_connection;
+            registry.seat = seat;
+            registry.visit = visit;
+            registry.area = connection.map;
+            registry.base = find<Unreal::UClass>(parent_class);
+            registry.marker_type = find<Unreal::UClass>(marker_class);
+            registry.ready = true;
+        }
+        // Classes may load after the first native status on a title-started world.
+        if (!registry.base.Get()) registry.base = find<Unreal::UClass>(parent_class);
+        if (!registry.marker_type.Get()) registry.marker_type = find<Unreal::UClass>(marker_class);
+        if (!runtime_scope(world) || !registry.base.Get() || !registry.marker_type.Get()) return;
+        if (host && runtime_serial_world.Get() != world)
+        {
+            runtime_serial_world = world;
+            runtime_serial = 0;
+        }
+        const auto now = RuntimeClock::now();
+        if (now >= registry.next_sample)
+        {
+            registry.next_sample = now + std::chrono::milliseconds(50);
+            if (!registry.censused && (!host || connection.clients))
+            {
+                std::vector<Unreal::AActor*> actors;
+                auto* type = static_cast<Unreal::UClass*>(host ? registry.base.Get() : registry.marker_type.Get());
+                Unreal::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+                for (auto* actor : actors) enqueue_runtime_crate(actor);
+                registry.censused = true;
+            }
+            for (std::size_t count = 0; count < 4 && !registry.retiring.empty(); ++count)
+            {
+                const auto marker = registry.retiring.front();
+                registry.retiring.pop_front();
+                destroy_runtime_marker(marker.Get(), world);
+            }
+            const auto to_check = std::min<std::size_t>(registry.pending.size(), 8);
+            for (std::size_t count = 0; count < to_check; ++count)
+            {
+                auto entry = registry.pending.front();
+                registry.pending.pop_front();
+                auto* actor = Unreal::Cast<Unreal::AActor>(entry.object.Get());
+                if (!live(actor) || now >= entry.expires) continue;
+                if ((!host || connection.clients) && now >= entry.earliest)
+                {
+                    if (bind_runtime_candidate(actor, world)) continue;
+                    entry.earliest = now + std::chrono::milliseconds(125);
+                }
+                registry.pending.push_back(entry);
+            }
+        }
+        for (const auto& [_, entry] : registry.ids)
+        {
+            auto* crate = entry.actor.Get();
+            if (!runtime_crate_visible(crate, world, host)) continue;
+            frame.append("native-loot-crate-state\t").append(entry.name)
+                .append(read_bool(crate, STR("Looted"), true) ? "\texhausted" : "\tready").append("\t0\t-\t-\n");
+        }
+        for (const auto& name : registry.ended)
+            frame.append("native-runtime-crate-ended\t").append(registry.area).append("\t").append(name).push_back('\n');
+    }

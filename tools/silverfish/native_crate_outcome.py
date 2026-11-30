@@ -24,7 +24,7 @@ class Refused(RuntimeError):
 
 def supported(crate, area, *, resident=False):
     return (isinstance(crate, str) and isinstance(area, str) and crate_area(crate) == area
-            and (not resident or crate in native_loot.CRATES)
+            and (not resident or crate in native_loot.CRATES or native_loot.runtime_crate(crate))
             and (not native_loot.lockable_container(crate, area)
                  or resident and crate.partition(" ")[0] in KEYED_LOCK_CLASSES)
             and not native_loot.random_lid(crate)
