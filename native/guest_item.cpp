@@ -4433,34 +4433,44 @@ namespace
         if (!current_owner()) return "native_inventory_grant_refused_owner";
         if (!locate(context, inventory, expected).empty()) return "native_inventory_grant_refused_guid";
 
-        const auto identical = [&](const void* target) {
-            return inventory.type->Identical(row.get(), target) &&
-                payload->Identical(payload->ContainerPtrToValuePtr<void>(row.get()), payload->ContainerPtrToValuePtr<void>(target));
+        const auto same_payload = [&](const void* first, const void* second) {
+            return payload->Identical(payload->ContainerPtrToValuePtr<void>(first), payload->ContainerPtrToValuePtr<void>(second));
         };
+        const auto same_row = [&](const void* first, const void* second) {
+            return inventory.type->Identical(first, second) && same_payload(first, second);
+        };
+        const auto identical = [&](const void* target) { return same_row(row.get(), target); };
         if (before)
         {
             const auto after = inventory.ammo->GetPropertyValueInContainer(row.get());
             const bool stored = inventory.equipment_index >= 0 && inventory.equipment_index < quick_slots;
             if (!inventory.item || (inventory.backpack_index < 0 && !(loadout_merge && stored)) || *before <= 0 || *before >= after)
                 return "native_inventory_grant_refused_stack";
-            if (!identical(inventory.item))
+
+            // The receipt carries the stock export, whose decimal weight can lose binary precision.
+            const auto matches_receipt = [&](const void* target) {
+                return identical(target) ||
+                    (inventory.ammo->GetPropertyValueInContainer(target) == after && same_payload(row.get(), target) &&
+                     inventory_item_text(context, inventory, target) == reported);
+            };
+            if (!matches_receipt(inventory.item))
             {
                 if (inventory.ammo->GetPropertyValueInContainer(inventory.item) != *before)
                     return "native_inventory_grant_refused_stack";
                 Value previous(inventory.type->AllocateAndInitializeValue(), {inventory.type});
-                if (!previous) return "native_inventory_grant_refused_storage";
+                Value calculated(inventory.type->AllocateAndInitializeValue(), {inventory.type});
+                if (!previous || !calculated) return "native_inventory_grant_refused_storage";
                 inventory.type->CopyCompleteValue(previous.get(), inventory.item);
-                if (!silverfish::loot_escrow::stock_stack_matches(context.pawn, inventory.type,
-                        previous.get(), row.get(), after - *before) || !current_owner())
+                if (!silverfish::loot_escrow::calculate_stock_stack(context.pawn, inventory.type,
+                        previous.get(), calculated.get(), after - *before) || !matches_receipt(calculated.get()) ||
+                    !current_owner())
                     return "native_inventory_grant_refused_stack";
                 Inventory current;
                 if (!locate(context, current, expected).empty() || current.backpack_index != inventory.backpack_index ||
-                    current.equipment_index != inventory.equipment_index || !inventory.type->Identical(previous.get(), current.item) ||
-                    !payload->Identical(payload->ContainerPtrToValuePtr<void>(previous.get()),
-                                        payload->ContainerPtrToValuePtr<void>(current.item)))
+                    current.equipment_index != inventory.equipment_index || !same_row(previous.get(), current.item))
                     return "native_inventory_grant_refused_stack";
-                inventory.type->CopyCompleteValue(current.item, row.get());
-                if (!identical(current.item))
+                inventory.type->CopyCompleteValue(current.item, calculated.get());
+                if (!same_row(calculated.get(), current.item))
                 {
                     inventory.type->CopyCompleteValue(current.item, previous.get());
                     return "native_inventory_grant_refused_readback";
