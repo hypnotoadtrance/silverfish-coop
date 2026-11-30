@@ -132,6 +132,10 @@
 #endif
 #include <Windows.h>
 
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+#include "../tests/fixtures/native_blueprint_dispatch_timing.hpp"
+#endif
+
 namespace silverfish::local_bridge
 {
     static bool queue_input_record(std::string record, std::size_t crate_press_size, bool* crate_outcome_queued);
@@ -1388,6 +1392,9 @@ namespace
         ULONG64 viewport_cycles{};
         std::int64_t begin_us{};
         TickMark title_in_engine, title_after_engine;
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+        std::optional<silverfish::local_bridge::IsolatedScriptFrame> script_dispatch;
+#endif
     };
 
     struct EngineTickProfile
@@ -1411,6 +1418,10 @@ namespace
         std::int64_t max_crate_roll_us{}, max_crate_receipt_us{};
         silverfish::shared_loot::ResidentOpenPhases crate_open;
         bool crate_roll_dispatched_early{};
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+        std::optional<silverfish::local_bridge::IsolatedScriptSample> script_dispatch;
+        std::optional<silverfish::fixture::blueprint_dispatch_timing::FrameTiming> script_frame;
+#endif
     };
 
     thread_local EngineTickProfile engine_profile;
@@ -1496,6 +1507,24 @@ namespace
                 sample.last_frame_end_us = now.micros;
                 sample.isolated_intervals.push_back(interval.micros);
             }
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+            if (auto& dispatch = sample.script_dispatch; dispatch)
+            {
+                if (auto& frame = sample.script_frame; frame)
+                {
+                    interval.script_dispatch = silverfish::local_bridge::IsolatedScriptFrame{
+                        interval.sequence, interval.engine_micros, frame->calls, frame->prevented_calls,
+                        frame->pre_callbacks_ns, frame->original_ns, frame->post_callbacks_ns};
+                    ++dispatch->complete_frames;
+                    dispatch->calls += frame->calls;
+                    dispatch->interaction_ticks += frame->interaction_ticks;
+                    dispatch->pre_callbacks_ns += frame->pre_callbacks_ns;
+                    dispatch->dispatch_body_ns += frame->original_ns;
+                    dispatch->post_callbacks_ns += frame->post_callbacks_ns;
+                }
+                else ++dispatch->unpaired_frames;
+            }
+#endif
             if (interval.micros > sample.longest.micros) sample.longest = interval;
             if (!sample.longest_pre_tick.sequence || interval.pre_micros > sample.longest_pre_tick.pre_micros)
                 sample.longest_pre_tick = interval;
@@ -1509,6 +1538,9 @@ namespace
         sample.viewport_start = {};
         sample.viewport_unpaired = false;
         sample.viewport_calls = sample.viewport_micros = 0;
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+        sample.script_frame.reset();
+#endif
         sample.viewport_cycles = 0;
     }
 
@@ -1566,6 +1598,9 @@ namespace
 
     void stop_engine_tick_profile()
     {
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+        silverfish::fixture::blueprint_dispatch_timing::disarm();
+#endif
         for (auto* hook : {&engine_profile_early, &engine_profile_late, &engine_profile_post,
                           &viewport_profile_pre, &viewport_profile_post}) unregister_tick_profile_hook(*hook);
     }
@@ -1577,11 +1612,20 @@ namespace
         {
             engine_profile_late = Hooks::RegisterEngineTickPreCallback(
                 [](auto&, RC::Unreal::UEngine*, float, bool) {
-                    if (engine_profile.active) engine_profile.late = tick_mark();
+                    if (!engine_profile.active) return;
+                    engine_profile.late = tick_mark();
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+                    if (engine_profile.script_dispatch) silverfish::fixture::blueprint_dispatch_timing::reset_frame();
+#endif
                 }, {false, false, engine_profile_owner, STR("Measure after the diagnostic Lua schedule")});
             engine_profile_post = Hooks::RegisterEngineTickPostCallback(
                 [](auto&, RC::Unreal::UEngine*, float, bool) {
-                    if (engine_profile.active) engine_profile.post = tick_mark();
+                    if (!engine_profile.active) return;
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+                    if (engine_profile.script_dispatch)
+                        engine_profile.script_frame = silverfish::fixture::blueprint_dispatch_timing::snapshot_frame();
+#endif
+                    engine_profile.post = tick_mark();
                 }, {false, false, engine_profile_owner, STR("Measure the end of a diagnostic engine tick")});
             if (engine_profile_late == Hooks::ERROR_ID || engine_profile_post == Hooks::ERROR_ID)
             {
@@ -9909,7 +9953,7 @@ namespace silverfish::local_bridge
         runtime_initialized = true;
     }
 
-    bool start_isolated_tick_sample()
+    bool start_isolated_tick_sample(IsolatedTickMode mode)
     {
         if (!RC::Unreal::IsInGameThreadRaw() || coop_lua_registered ||
             !environment_enabled(L"SILVERFISH_COOP_HEADLESS") ||
@@ -9920,6 +9964,19 @@ namespace silverfish::local_bridge
         intervals.reserve(4096);
         register_early_engine_tick_profile();
         if (!arm_engine_tick_profile()) return false;
+        if (mode != IsolatedTickMode::frame)
+        {
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+            if (silverfish::fixture::blueprint_dispatch_timing::arm(mode == IsolatedTickMode::script_dispatch_unfiltered))
+                engine_profile.script_dispatch.emplace();
+            else
+#endif
+            {
+                engine_profile = {};
+                stop_engine_tick_profile();
+                return false;
+            }
+        }
         engine_profile.isolated_intervals = std::move(intervals);
         engine_profile.isolated_deadline = BridgeClock::now() + std::chrono::seconds{9};
         return true;
@@ -9938,6 +9995,15 @@ namespace silverfish::local_bridge
             return intervals[(ratio * intervals.size() + 99) / 100 - 1];
         };
         const auto& longest = sample.longest;
+        std::optional<IsolatedScriptSample> script_dispatch;
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+        if (sample.script_dispatch)
+        {
+            script_dispatch = std::move(sample.script_dispatch);
+            script_dispatch->longest_frame = longest.script_dispatch;
+            script_dispatch->longest_engine_frame = sample.longest_engine_tick.script_dispatch;
+        }
+#endif
         return IsolatedTickSample{sample.count, percentile(50), percentile(99), longest.micros,
             sample.longest_pre_tick.pre_micros, sample.longest_engine_tick.engine_micros, sample.viewport_frames,
             longest.engine_micros, longest.between_micros, sample.max_resident_us, sample.max_dispatch_us,
@@ -9947,7 +10013,7 @@ namespace silverfish::local_bridge
             longest.viewport_calls, longest.viewport_micros,
             longest.cycles, longest.pre_cycles, longest.engine_cycles, longest.between_cycles, longest.viewport_cycles,
             longest.title_in_engine.micros, longest.title_after_engine.micros,
-            longest.title_in_engine.cycles, longest.title_after_engine.cycles};
+            longest.title_in_engine.cycles, longest.title_after_engine.cycles, std::move(script_dispatch)};
     }
 
     void append_status_text(std::string& row, std::string_view text)

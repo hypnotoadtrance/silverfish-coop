@@ -30,6 +30,9 @@
 
 #include "black_stone.hpp"
 #include "local_bridge.hpp"
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+#include "../tests/fixtures/native_blueprint_dispatch_timing.hpp"
+#endif
 #include "native_death.hpp"
 #include "resident_party_view.hpp"
 #include "guest_item.hpp"
@@ -1907,6 +1910,9 @@ namespace
 
         ~SilverfishNativeMod() override
         {
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+            silverfish::fixture::blueprint_dispatch_timing::uninstall();
+#endif
             silverfish::native_title_startup::uninstall_hooks();
             silverfish::session_observation::reset_phase();
             silverfish::local_bridge::stop();
@@ -1977,6 +1983,12 @@ namespace
             enabled = environment_equals("SILVERFISH_COOP_NATIVE_DEATH", "cpp");
             scoped_events = enabled && environment_equals("SILVERFISH_COOP_NATIVE_EVENTS", "1");
             client_damage = enabled && environment_equals("SILVERFISH_COOP_NATIVE_ZONE", "1");
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+            if (environment_equals("SILVERFISH_COOP_HEADLESS", "1") &&
+                environment_equals("SILVERFISH_COOP_TITLE_FIXTURES", "1") &&
+                environment_equals("SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF", "1"))
+                (void)silverfish::fixture::blueprint_dispatch_timing::install_heads();
+#endif
             silverfish::native_zone::install_hooks();
             silverfish::native_transport::install_hooks();
             silverfish::native_stock_rest::install_hooks();

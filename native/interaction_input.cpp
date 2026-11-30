@@ -51,6 +51,10 @@
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
 
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+#include "../tests/fixtures/native_blueprint_dispatch_timing.hpp"
+#endif
+
 namespace
 {
     namespace Unreal = RC::Unreal;
@@ -1494,7 +1498,12 @@ namespace
         Unreal::FFrame* frame = nullptr)
     {
         static const Unreal::FName receive_tick{STR("ReceiveTick")};
+#ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
+        if (function && function->GetFName() == receive_tick &&
+            !silverfish::fixture::blueprint_dispatch_timing::route_unfiltered_interaction_tick()) return;
+#else
         if (function && function->GetFName() == receive_tick) return;
+#endif
 
         intercept_resident_loose_pickup(iteration, actor, function, parameters, frame);
         intercept_resident_tape_station(iteration, actor, function, parameters, frame);

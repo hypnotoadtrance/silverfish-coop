@@ -16,6 +16,23 @@ namespace silverfish::local_bridge
     bool publish_weapon_cue(std::string_view area, std::string_view record, int remaining_ms = 250);
     void append_status_text(std::string& row, std::string_view text);
     void append_status_number(std::string& row, double value);
+    struct IsolatedScriptFrame
+    {
+        std::int64_t sequence{}, engine_us{};
+        std::uint32_t calls{}, prevented_calls{};
+        std::int64_t pre_callbacks_ns{}, dispatch_body_ns{}, post_callbacks_ns{};
+    };
+
+    struct IsolatedScriptSample
+    {
+        std::int64_t complete_frames{}, unpaired_frames{};
+        std::uint64_t calls{}, interaction_ticks{};
+        std::int64_t pre_callbacks_ns{}, dispatch_body_ns{}, post_callbacks_ns{};
+        std::optional<IsolatedScriptFrame> longest_frame, longest_engine_frame;
+    };
+
+    enum class IsolatedTickMode { frame, script_dispatch, script_dispatch_unfiltered };
+
     struct IsolatedTickSample
     {
         std::int64_t intervals, p50_us, p99_us, max_us, max_pre_us, max_engine_us, viewport_frames;
@@ -31,8 +48,9 @@ namespace silverfish::local_bridge
         std::uint64_t longest_frame_between_cycles, longest_frame_viewport_cycles;
         std::int64_t longest_frame_title_engine_us, longest_frame_title_between_us;
         std::uint64_t longest_frame_title_engine_cycles, longest_frame_title_between_cycles;
+        std::optional<IsolatedScriptSample> script_dispatch;
     };
-    bool start_isolated_tick_sample();
+    bool start_isolated_tick_sample(IsolatedTickMode mode = IsolatedTickMode::frame);
     std::optional<IsolatedTickSample> finish_isolated_tick_sample();
 
     struct IsolatedTitleTickMark
