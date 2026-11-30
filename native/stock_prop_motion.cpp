@@ -160,6 +160,16 @@ namespace
         return result->GetPropertyValueInContainer(call.data.data());
     }
 
+    bool movable(U::UObject* root)
+    {
+        constexpr std::uint8_t mobility_movable = 2; // EComponentMobility::Movable
+        if (auto* mobility = member<U::FByteProperty>(root, STR("Mobility")))
+            return mobility->GetPropertyValueInContainer(root) == mobility_movable;
+        auto* mobility = member<U::FEnumProperty>(root, STR("Mobility"));
+        auto* byte = mobility ? U::CastField<U::FByteProperty>(mobility->GetUnderlyingProperty()) : nullptr;
+        return byte && byte->GetPropertyValue(mobility->ContainerPtrToValuePtr<void>(root)) == mobility_movable;
+    }
+
     bool publish_rigid_motion(U::UObject* actor)
     {
         engine::Call replicates{actor, STR("/Script/Engine.Actor:SetReplicates"), 1, 1};
@@ -244,7 +254,9 @@ namespace
             auto* root = prop_root(actor, world);
             if (!root) continue;
             const U::FWeakObjectPtr body{root};
-            if (engine::owner(root) == actor && body.Get() == root && simulating(root) &&
+            // A placed body can start moving or simulating after its level becomes visible.
+            // Enroll movable roots once so later motion uses the same stock actor channel.
+            if (engine::owner(root) == actor && body.Get() == root && movable(root) &&
                 identity.Get() == actor && body.Get() == root && object_field(actor, STR("PropMesh")) == root)
                 publish_rigid_motion(actor);
         }
