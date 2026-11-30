@@ -637,14 +637,14 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
             await bridge.command(*request)
         self.assertIs(bridge._local_status, published)
 
-    async def test_resident_trunk_adopt_limits_the_typed_payload_after_the_lid(self):
+    async def test_resident_trunk_adopt_limits_the_typed_payload_after_lid_and_physics_metadata(self):
         bridge = runtime.Bridge(Path("unused"), None)
         bridge.resident_host_native_status = True
         crate = next(crate for crate, area in runtime.AUTHORED_CRATES.items()
                      if native_loot.resident_vehicle(crate, area) and crate.startswith("Loot_Car_02_BP_C "))
         area = runtime.AUTHORED_CRATES[crate]
         outcome = runtime.native_crate_outcome
-        route = ("Player_FP_C exact participant", crate, "stock-escrow", str(uuid.UUID(int=1)), "lid=87.125000")
+        vehicle = ("Player_FP_C exact participant", crate, "stock-escrow", str(uuid.UUID(int=1)), "lid=87.125000")
         item = ("A" * 32, "/Game/Classes/Items/Item_Bandage.Item_Bandage_C")
         typed = "(" + "x" * 1098 + ")"
 
@@ -656,13 +656,14 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
                               "accepted", "adopted")) + "\n"
 
         bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply))
-        adopted = await bridge.command(outcome.ADOPT, *route, *item, typed)
-        self.assertEqual((adopted["crate"], adopted["message"]), (crate, "adopted"))
-        with self.assertRaisesRegex(ValueError, "Invalid game bridge command value"):
-            await bridge.command(outcome.ADOPT, *route, item[0], "x" * 1025, typed)
-        with self.assertRaisesRegex(ValueError, "Invalid game bridge command value"):
-            await bridge.command(outcome.ADOPT, *route, *item, "x" * 8193)
-        bridge.local_bridge.command.assert_awaited_once()
+        for route in (vehicle, (*vehicle, "junk=1:Prop_Bottle_Plastic_C")):
+            adopted = await bridge.command(outcome.ADOPT, *route, *item, typed)
+            self.assertEqual((adopted["crate"], adopted["message"]), (crate, "adopted"))
+            with self.assertRaisesRegex(ValueError, "Invalid game bridge command value"):
+                await bridge.command(outcome.ADOPT, *route, item[0], "x" * 1025, typed)
+            with self.assertRaisesRegex(ValueError, "Invalid game bridge command value"):
+                await bridge.command(outcome.ADOPT, *route, *item, "x" * 8193)
+        self.assertEqual(bridge.local_bridge.command.await_count, 2)
 
     def test_resident_host_trunk_open_accepts_one_qualified_stock_move_target(self):
         crate = next(crate for crate, area in runtime.AUTHORED_CRATES.items()

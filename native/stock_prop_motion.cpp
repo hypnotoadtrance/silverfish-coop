@@ -287,20 +287,24 @@ namespace
         references = {};
     }
 
-    void publish_reference(U::UWorld* world, U::UObject* actor)
+    bool publish_reference(U::UWorld* world, U::UObject* actor)
     {
-        if (references.entries.size() >= runtime_capacity || reference_serial >= reference_limit ||
-            std::ranges::any_of(references.entries, [actor](const auto& item) { return item.second.actor.Get() == actor; }))
-            return;
+        if (references.entries.size() >= runtime_capacity || reference_serial >= reference_limit) return false;
+        if (std::ranges::any_of(references.entries, [actor](const auto& item) { return item.second.actor.Get() == actor; }))
+            return true;
         const auto reference = ++reference_serial;
         const U::FWeakObjectPtr source{actor};
         auto* marker = silverfish::native_stock_actor_reference::spawn(
             world, static_cast<U::AActor*>(actor), runtime_reference_height + reference);
-        if (!marker) return;
+        if (!marker) return false;
         if (source.Get() == actor && silverfish::native_stock_actor_reference::publish(marker) &&
             marker_reference(marker, find<U::UClass>(marker_type), world, actor, true) == reference)
+        {
             references.entries.emplace(reference, RuntimeReferences::Entry{actor, marker});
-        else retire_marker(marker, world);
+            return true;
+        }
+        retire_marker(marker, world);
+        return false;
     }
 
     void publish_release(const Grip& grip, U::UWorld* world)
@@ -491,6 +495,25 @@ namespace silverfish::native_stock_prop_motion
         if (loot_births.size() < max_queued_loot && !std::ranges::any_of(loot_births, [actor](const auto& entry) {
                 return entry.Get() == actor;
             })) loot_births.emplace_back(actor);
+    }
+
+    bool eligible_loot_body(U::UWorld* world, U::UObject* actor)
+    {
+        return U::IsInGameThreadRaw() && live(world) && live(actor) &&
+            !actor->HasAnyFlags(U::RF_WasLoaded) && prop_root(actor, world);
+    }
+
+    bool can_publish_adopted_loot(U::UWorld* world, std::string_view scope)
+    {
+        return U::IsInGameThreadRaw() && !scope.empty() && references.scope == scope && reference_scope(world) &&
+            references.entries.size() < runtime_capacity && reference_serial < reference_limit;
+    }
+
+    bool publish_adopted_loot(U::UWorld* world, U::UObject* actor, std::string_view scope)
+    {
+        return can_publish_adopted_loot(world, scope) && eligible_loot_body(world, actor) &&
+            ((flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true) ||
+             publish_rigid_motion(actor)) && publish_reference(world, actor);
     }
 
     bool ordinary_host_holds_item(U::UWorld* world, U::UObject* actor, U::UObject* save)

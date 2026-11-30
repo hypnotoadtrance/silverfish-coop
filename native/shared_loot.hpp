@@ -32,6 +32,7 @@ namespace silverfish::shared_loot
     inline constexpr std::size_t max_container_slots = 7;
     using ContainerAddresses = std::array<std::uintptr_t, max_container_slots>;
     using ContainerActors = std::array<RC::Unreal::UObject*, max_container_slots>;
+    using JunkSlots = std::array<std::string, max_container_slots>;
 
     struct EscrowOwner
     {
@@ -51,6 +52,7 @@ namespace silverfish::shared_loot
         bool invoked{}, looted{};
         std::optional<double> lid_roll;
         bool vehicle{};
+        JunkSlots junk;
     };
 
     bool capturing_resident_vehicle_lid();
@@ -83,6 +85,11 @@ namespace silverfish::shared_loot
     std::optional<ResidentRoll> open_resident_host_crate(RC::Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save);
     bool retire_resident_roll(RC::Unreal::UWorld* world, const ResidentRoll& roll);
+    std::optional<JunkSlots> parse_resident_junk(std::string_view selection, std::size_t slots, std::size_t typed_rows);
+    void queue_resident_junk(RC::Unreal::UWorld* world, RC::Unreal::UObject* driver,
+        RC::Unreal::UObject* canonical, RC::Unreal::UObject* crate, std::string_view scope, const JunkSlots& selection);
+    void publish_resident_junk(const session_observation::Snapshot& snapshot, std::string_view scope);
+    void clear_resident_junk();
     std::string_view adopt_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         RC::Unreal::UObject* pawn, std::optional<double> vehicle_roll = {});
     bool project_resident_crate(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, std::string_view name,

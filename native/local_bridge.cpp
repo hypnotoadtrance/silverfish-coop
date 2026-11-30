@@ -2891,6 +2891,9 @@ namespace
             append_status_field(body, item.row.text);
             body.push_back('\n');
         }
+        for (std::size_t slot = 0; slot < roll.junk.size(); ++slot)
+            if (!roll.junk[slot].empty())
+                append_loot_columns(body, {"loot-junk", std::to_string(slot), roll.junk[slot]});
         return body;
     }
 
@@ -4018,6 +4021,7 @@ namespace
             resident_shot_receipts.clear();
             resident_melee_receipts.clear();
             silverfish::native_stock_prop_motion::clear_ordinary_host();
+            loot::clear_resident_junk();
             host_prop::clear();
             resident_quest_xp_receipts.clear();
             silverfish::native_resident_barter::clear_host();
@@ -4041,6 +4045,7 @@ namespace
             resident_shot_receipts.clear();
             resident_melee_receipts.clear();
             silverfish::native_stock_prop_motion::clear_ordinary_host();
+            loot::clear_resident_junk();
             host_prop::clear();
         }
         if (now < native_resident_next_sample) return true;
@@ -4147,11 +4152,13 @@ namespace
         if (hosting && !scope.empty() && scope == observation->scope)
         {
             silverfish::native_stock_prop_motion::observe_ordinary_host(*observation->connection, scope);
+            loot::publish_resident_junk(*observation->connection, scope);
             append_resident_host_prop(frame, world);
         }
         else
         {
             silverfish::native_stock_prop_motion::clear_ordinary_host();
+            loot::clear_resident_junk();
             host_prop::clear();
         }
         std::optional<pause::PauseOffer> pause_offer;
@@ -5345,6 +5352,7 @@ namespace
         std::uint64_t host_press{};
         std::string host_open_reply;
         std::optional<double> lid_roll;
+        loot::JunkSlots junk;
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
 
@@ -5387,6 +5395,14 @@ namespace
             entry.instance.Get() == resident_game_instance(roster.world) && entry.scope == scope;
     }
 
+    std::size_t resident_adopt_rows(std::span<const std::string_view> fields)
+    {
+        auto offset = 6u;
+        if (fields.size() > offset && fields[offset].starts_with("lid=")) ++offset;
+        if (fields.size() > offset && fields[offset].starts_with("junk=")) ++offset;
+        return offset;
+    }
+
     std::string_view adopt_resident_escrow(const silverfish::session_observation::HostRoster& roster,
         RC::Unreal::UObject* stock, std::string_view scope, std::span<const std::string_view> fields)
     {
@@ -5398,11 +5414,20 @@ namespace
         const bool vehicle = fields.size() > 6 && fields[6].starts_with("lid=");
         const auto angle = vehicle ? title_number<double>(fields[6].substr(4)) : std::nullopt;
         if (vehicle && !angle) return "native_loot_outcome_vehicle_lid_unavailable";
-        const auto rows_offset = vehicle ? 7u : 6u;
+        const auto junk_offset = vehicle ? 7u : 6u;
+        const auto rows_offset = resident_adopt_rows(fields);
         auto* crate = loot::find_resident_crate(roster.world, crate_name, vehicle);
         const auto capacity = loot::resident_crate_capacity(roster.world, crate, angle);
-        if (!capacity || (fields.size() - rows_offset) / 3 > capacity)
+        const auto typed_count = (fields.size() - rows_offset) / 3;
+        if (!capacity || typed_count > capacity)
             return "native_loot_outcome_crate_unavailable";
+        loot::JunkSlots junk{};
+        if (rows_offset > junk_offset)
+        {
+            auto selection = loot::parse_resident_junk(fields[junk_offset].substr(5), capacity, typed_count);
+            if (!selection) return "native_loot_outcome_junk_unqualified";
+            junk = std::move(*selection);
+        }
         std::vector<escrow::StockRow> rows;
         for (std::size_t index = rows_offset; index < fields.size(); index += 3)
             rows.push_back({std::string{fields[index]}, std::string{fields[index + 1]}, std::string{fields[index + 2]}});
@@ -5413,6 +5438,7 @@ namespace
             };
             return existing->adopted && escrow_belongs_to(*existing, roster, stock, scope) && existing->crate == crate_name &&
                 existing->character == character && existing->pawn == pawn && existing->lid_roll == angle &&
+                existing->junk == junk &&
                 std::ranges::equal(existing->rows, rows, match)
                 ? "" : "native_loot_outcome_escrow_conflict";
         }
@@ -5425,6 +5451,8 @@ namespace
         ResidentEscrow entry{roster.world, instance, stock, prepared.save, std::string{scope}, std::string{slot},
             std::string{crate_name}, std::string{character}, std::string{pawn}, std::move(rows)};
         entry.lid_roll = angle;
+        entry.junk = std::move(junk);
+        const RC::Unreal::FWeakObjectPtr source{crate};
         resident_escrows.push_back(std::move(entry));
         if (!save::reference_detached_guest_save(instance, prepared.save, true))
         {
@@ -5433,7 +5461,12 @@ namespace
         }
         auto error = escrow::import_stock_rows(prepared.save, capacity, resident_escrows.back().rows);
         if (error.empty()) error = loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
-        if (error.empty()) resident_escrows.back().adopted = true;
+        if (error.empty())
+        {
+            resident_escrows.back().adopted = true;
+            if (rows_offset > junk_offset && source.Get() == crate)
+                loot::queue_resident_junk(roster.world, roster.driver, stock, crate, scope, resident_escrows.back().junk);
+        }
         else if (save::reference_detached_guest_save(instance, prepared.save, false)) resident_escrows.pop_back();
         else if (vehicle) return "mutation_unverified_native_loot_outcome_escrow_release";
         return error;
@@ -5820,7 +5853,7 @@ namespace
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
-        const auto adopt_rows = adopting && size >= 7 && fields[6].starts_with("lid=") ? 7u : 6u;
+        const auto adopt_rows = adopting ? resident_adopt_rows(fields) : 0;
         const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5 || size == 6
             : replenishment ? size >= 7 && size <= 14
             : adopting ? size >= adopt_rows && size <= adopt_rows + 21 && (size - adopt_rows) % 3 == 0

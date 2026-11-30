@@ -1112,6 +1112,13 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
             if not native_loot.valid_lid_angle(native_loot.random_lid(crate), angle):
                 raise ValueError("Unqualified stock vehicle lid")
             lid = {"lid_roll": angle}
+        junk = []
+        while len(rows) > 2 and rows[-1][0] == native_crate_outcome.JUNK_ROW:
+            _, index, stock = rows.pop()
+            if len(index) != 1 or index not in "0123456":
+                raise ValueError("Unexpected stock physics loot slot")
+            junk.append([int(index), stock])
+        junk.reverse()
         if (len(rows) % 2 or tag != "loot-traits" or lucky not in ("0", "1")
                 or (len(rows) - 2) // 2 > loot_capacity(crate)):
             raise ValueError("Unexpected stock crate outcome traits")
@@ -1122,8 +1129,12 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
                 raise ValueError("Unexpected stock crate outcome item")
             items.append(_parse_stock_loot_item(item_row))
             typed.append(typed_row[2])
+        if junk and not native_crate_outcome.valid_junk(junk, crate, len(items)):
+            raise ValueError("Unexpected stock physics loot rows")
         result["outcome"] = {"lucky_looter": lucky == "1", "trait_source": source, "trait_calls": int(calls),
                              "items": items, "typed": typed, **lid}
+        if junk:
+            result["outcome"]["junk"] = junk
         return result
     except ValueError as error:
         raise RuntimeError("The stock crate outcome payload did not verify") from error
@@ -5025,7 +5036,10 @@ class Bridge:
             timing["bridge_ticket"] = fields[0]
         first_adopt_payload = 7
         if action == native_crate_outcome.ADOPT and self.resident_host_native_status:
-            first_adopt_payload += 2 if len(fields) > 6 and fields[6].startswith("lid=") else 1
+            first_metadata = 7 if len(fields) > 6 and fields[6].startswith("lid=") else 6
+            first_adopt_payload = first_metadata + 2
+            if len(fields) > first_metadata and fields[first_metadata].startswith(native_crate_outcome.JUNK_FIELD):
+                first_adopt_payload += 1
         long_fields = (range(first_adopt_payload, len(fields), 3)
                        if action == native_crate_outcome.ADOPT and self.local_bridge is not None else
                        (5, 6) if action == native_board_contract.MENU_OPEN else

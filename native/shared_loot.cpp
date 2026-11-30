@@ -90,6 +90,7 @@ namespace
     constexpr auto karma_path =
         STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:AffectKarma");
     constexpr auto spawn_path = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C:SpawnLoot");
+    constexpr auto spawn_object_path = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C:SpawnObject");
     constexpr auto roll_path = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C:RollKarma");
     constexpr auto decide_path = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C:DecideObject");
     constexpr auto table_path = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C:RollTable");
@@ -908,9 +909,20 @@ namespace
         std::array<int, 2> table_draws{};
         std::array<int, 2> karma_draws{};
         ArmorLockerRoll armor{};
+        bool capture_junk{};
+        std::array<Unreal::FWeakObjectPtr, max_container_slots> junk{};
+        Unreal::FWeakObjectPtr junk_world, junk_instance, junk_crate, junk_pawn, junk_save;
     };
 
     using Clock = std::chrono::steady_clock;
+
+    struct ResidentJunkJob
+    {
+        Unreal::FWeakObjectPtr world, driver, save, crate, spawner, type;
+        std::string scope;
+        Clock::time_point expiry;
+    };
+    thread_local std::deque<ResidentJunkJob> resident_junk;
 
     struct GuestOpenTiming
     {
@@ -1146,6 +1158,7 @@ namespace
             ++scope.phases->spawn_calls;
         }
         auto* actor = scope.schema.item->GetObjectPropertyValue(out);
+        if (scope.junk[slot].Get() != actor) scope.junk[slot].Reset();
         if (!actor) return;
         if (!live(actor) || !actor->IsA(scope.schema.actor_type) || !authority(actor, scope.context.world))
         {
@@ -1218,7 +1231,80 @@ namespace
         return true;
     }
 
-    void capture_container_prop(Iteration& iteration, Unreal::UObject* spawner, Unreal::FFrame& frame)
+    bool junk_class_name(std::string_view name)
+    {
+        const auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+        return name.size() >= 3 && name.size() <= 64 && name.ends_with("_C") && letter(name.front()) &&
+            std::ranges::all_of(name, [&](char c) { return letter(c) || (c >= '0' && c <= '9'); });
+    }
+
+    std::size_t stock_junk_slots(const silverfish::authored_loot::StockClass* stock)
+    {
+        using namespace silverfish::authored_loot;
+        // Only the cooked SpawnLoot branches with nonzero JunkChance and the
+        // standard randomized, non-floating, collision-tested placement.
+        constexpr std::array ordinary{&small_crate, &cult_crate, &loot_stash, &suitcase, &trunk, &toolbox,
+            &cargo_crate, &small_cabinet, &fancy_cabinet, &low_table, &tool_cabinet, &medical_cabinet,
+            &shelf_cabinet, &fridge, &car_01, &car_02};
+        if (std::ranges::find(ordinary, stock) != ordinary.end()) return stock->slots;
+        if (stock == &large_cabinet || stock == &large_crate || stock == &cult_large_crate) return 4;
+        if (stock == &wardrobe || stock == &small_locker) return 3;
+        return stock == &gun_wardrobe ? 2 : 0;
+    }
+
+    Unreal::UClass* container_junk_class(Unreal::UObject* crate, std::string_view name)
+    {
+        auto* array = field<Unreal::FArrayProperty>(crate, STR("JunkLoot"));
+        auto* container = find<Unreal::UClass>(parent_class);
+        auto* item = array ? Unreal::CastField<Unreal::FClassProperty>(array->GetInner()) : nullptr;
+        auto* actor_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        auto* prop_type = find<Unreal::UClass>(prop_class);
+        if (!junk_class_name(name) || !container || array != field<Unreal::FArrayProperty>(container, STR("JunkLoot")) ||
+            !actor_type || !prop_type || !item ||
+            item->GetMetaClass().Get() != actor_type || item->GetArrayDim() != 1 || item->GetOffset_Internal() != 0)
+            return nullptr;
+        Unreal::FScriptArrayHelper rows(array, array->ContainerPtrToValuePtr<void>(crate));
+        if (rows.Num() <= 0 || rows.Num() > 64) return nullptr;
+        Unreal::UClass* match{};
+        for (int index = 0; index < rows.Num(); ++index)
+        {
+            auto* candidate = Unreal::Cast<Unreal::UClass>(item->GetObjectPropertyValue(rows.GetRawPtr(index)));
+            if (!live(candidate) || !candidate->IsChildOf(prop_type) ||
+                RC::to_utf8_string(candidate->GetName()) != name) continue;
+            if (match && match != candidate) return nullptr;
+            match = candidate;
+        }
+        return match;
+    }
+
+    struct JunkSpawnSchema
+    {
+        Unreal::UFunction* function{};
+        Unreal::FClassProperty* type{};
+        Unreal::FBoolProperty *random{}, *floating{}, *always{}, *success{};
+        Unreal::FObjectProperty* object{};
+    };
+
+    JunkSpawnSchema junk_spawn_schema(Unreal::UFunction* function)
+    {
+        auto* spawner_type = find<Unreal::UClass>(child_class);
+        auto* actor_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        if (!actor_type || function != find<Unreal::UFunction>(spawn_object_path) ||
+            !blueprint(function, spawner_type, 6) || function->GetParmsSize() < 0x19 ||
+            function->GetParmsSize() > 0x20) return {};
+        JunkSpawnSchema schema{function,
+            argument<Unreal::FClassProperty>(function, STR("Class"), false, 0),
+            argument<Unreal::FBoolProperty>(function, STR("RandomSubPosition"), false, 8),
+            argument<Unreal::FBoolProperty>(function, STR("Floating"), false, 9),
+            argument<Unreal::FBoolProperty>(function, STR("AlwaysSpawn"), false, 0xa),
+            argument<Unreal::FBoolProperty>(function, STR("Success"), true, 0x18),
+            argument<Unreal::FObjectProperty>(function, STR("Object"), true, 0x10)};
+        return schema.type && schema.type->GetMetaClass().Get() == actor_type && schema.random &&
+            schema.floating && schema.always && schema.success &&
+            schema.object && schema.object->GetPropertyClass().Get() == actor_type ? schema : JunkSpawnSchema{};
+    }
+
+    void capture_container_prop(Iteration& iteration, Unreal::UObject* spawner, Unreal::FFrame& frame, OpenScope* guest)
     {
         if (iteration.OriginalFunctionCallPrevented() || !live(spawner) || frame.Object() != spawner) return;
         auto* function = frame.Node();
@@ -1245,6 +1331,26 @@ namespace
         auto* prop_type = find<Unreal::UClass>(prop_class);
         if (!live(actor) || !prop_type || !actor->IsA(prop_type) || actor->HasAnyFlags(Unreal::RF_WasLoaded)) return;
 
+        if (guest)
+        {
+            const auto index = spawner_index(guest->context, spawner);
+            auto* graph = loot->PreviousFrame();
+            const auto schema = junk_spawn_schema(function);
+            const auto* input = frame.Locals();
+            auto* world = guest->context.world;
+            if (index < 0 || static_cast<std::size_t>(index) >= stock_junk_slots(guest->context.profile->stock_class) ||
+                guest->junk_crate.Get() != guest->context.crate || guest->junk_world.Get() != world ||
+                graph->Object() != guest->context.crate || graph->Node() != guest->schema.script ||
+                !input || !schema.function || !schema.random->GetPropertyValueInContainer(input) ||
+                schema.floating->GetPropertyValueInContainer(input) || schema.always->GetPropertyValueInContainer(input) ||
+                schema.type->GetObjectPropertyValue(schema.type->ContainerPtrToValuePtr<const void>(input)) != actor->GetClassPrivate() ||
+                !silverfish::native_stock_prop_motion::eligible_loot_body(world, actor)) return;
+            auto& output = guest->junk[static_cast<std::size_t>(index)];
+            if (!output.Get() && container_junk_class(guest->context.crate, RC::to_utf8_string(actor->GetClassPrivate()->GetName())) ==
+                actor->GetClassPrivate()) output = actor;
+            return;
+        }
+
         auto* world = silverfish::shared_loot::stock_prop_container_world(spawner, *loot->PreviousFrame());
         if (world && authority(actor, world) &&
             silverfish::native_zone::visible_actor_level(static_cast<Unreal::AActor*>(actor), world))
@@ -1267,9 +1373,11 @@ namespace
         auto* function = frame.Node();
         if (!object || !function || !installed.load(std::memory_order_acquire)) return;
         static const Unreal::FName spawn_object{STR("SpawnObject"), Unreal::FNAME_Add};
-        if (function->GetFName() == spawn_object && Unreal::IsInGameThreadRaw() &&
-            silverfish::native_host_resume::ordinary_active())
-            capture_container_prop(iteration, object, frame);
+        if (function->GetFName() == spawn_object && Unreal::IsInGameThreadRaw())
+        {
+            if (opening && opening->capture_junk) capture_container_prop(iteration, object, frame, opening);
+            else if (silverfish::native_host_resume::ordinary_active()) capture_container_prop(iteration, object, frame, nullptr);
+        }
         if (!opening) return;
         if (function == opening->schema.passive)
         {
@@ -1360,12 +1468,46 @@ namespace
         ContainerActors items{};
         std::size_t slots{};
         int trait_calls{};
+        silverfish::shared_loot::JunkSlots junk;
     };
 
     OpenReceipt open_receipt(bool ok, std::string_view detail, bool looted = false, ContainerActors items = {},
                              std::size_t slots = 0, int trait_calls = 0, bool invoked = false)
     {
         return {ok, looted, invoked, std::string{detail}, items, slots, trait_calls};
+    }
+
+    Unreal::UFunction* stock_destroy_actor()
+    {
+        auto* destroy = find<Unreal::UFunction>(STR("/Script/Engine.Actor:K2_DestroyActor"));
+        auto* actor_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        return destroy && actor_type && destroy->GetOuterPrivate() == actor_type &&
+            destroy->HasAnyFunctionFlags(Unreal::FUNC_Native) && !destroy->GetNumParms() &&
+            !destroy->GetParmsSize() && !destroy->GetReturnProperty() ? destroy : nullptr;
+    }
+
+    void retire_guest_junk(const OpenScope& scope, OpenReceipt& receipt)
+    {
+        auto* destroy = stock_destroy_actor();
+        if (!destroy) return;
+        const auto& context = scope.context;
+        for (std::size_t index = 0; index < scope.junk.size(); ++index)
+        {
+            auto* actor = scope.junk[index].Get();
+            if (!actor) continue;
+            if (scope.junk_world.Get() != context.world || scope.junk_instance.Get() != context.instance ||
+                scope.junk_crate.Get() != context.crate || scope.junk_pawn.Get() != context.pawn ||
+                scope.junk_save.Get() != context.stock ||
+                object_field(context.world, STR("OwningGameInstance")) != context.instance ||
+                object_field(context.instance, STR("SaveSlot_Ref")) != context.stock ||
+                object_field(context.pawn, STR("Save")) != context.stock) break;
+            if (!silverfish::native_stock_prop_motion::eligible_loot_body(context.world, actor)) continue;
+            auto name = RC::to_utf8_string(actor->GetClassPrivate()->GetName());
+            actor->ProcessEvent(destroy, nullptr);
+            auto* remaining = scope.junk[index].Get();
+            if (receipt.ok && (!live(remaining) || read_bool(remaining, STR("bActorIsBeingDestroyed"), true)))
+                receipt.junk[index] = std::move(name);
+        }
     }
 
     template <bool guest>
@@ -1466,6 +1608,15 @@ namespace
         schema.opener->SetObjectPropertyValue(schema.opener->ContainerPtrToValuePtr<void>(&input), context.pawn);
         schema.hit_component->SetObjectPropertyValue(schema.hit_component->ContainerPtrToValuePtr<void>(&input), context.box);
         OpenScope scope{context, schema, phases};
+        scope.capture_junk = guest && resident && stock_junk_slots(context.profile->stock_class);
+        if (scope.capture_junk)
+        {
+            scope.junk_world = context.world;
+            scope.junk_instance = context.instance;
+            scope.junk_crate = context.crate;
+            scope.junk_pawn = context.pawn;
+            scope.junk_save = context.stock;
+        }
         if (context.profile->stock_class->armor_first && !scope.armor.predict(context))
             return open_receipt(false, "stock_armor_locker_stream_unavailable");
         if (force_nonempty) scope.fixture = &fixture;
@@ -1575,7 +1726,10 @@ namespace
             if (phases) phases->verify_us = timing->verified - timing->stock_returned;
         }
         const std::string_view detail = force_nonempty ? "opened_fixture_seeded" : "opened";
-        return open_receipt(ok, ok ? detail : scope.problem, looted, items, slots, traits, true);
+        auto receipt = open_receipt(ok, ok ? detail : scope.problem, looted, items, slots, traits, true);
+        if (scope.capture_junk && std::ranges::any_of(scope.junk, [](const auto& actor) { return actor.Get() != nullptr; }))
+            retire_guest_junk(scope, receipt);
+        return receipt;
     }
 
     template <bool guest>
@@ -2177,7 +2331,7 @@ namespace silverfish::shared_loot
         if (report.vehicle)
             if (auto* component = vehicle_lid(actor); component && native_stock_door::observe_component_motion())
                 target.emplace(actor, component);
-        const auto result = run_open<guest>(nullptr,
+        auto result = run_open<guest>(nullptr,
             {address(actor), address(press.pawn), address(press.component), address(save), address(save)},
             report.trait != "none", static_cast<std::int64_t>(press.sequence), false, vehicle_pry, 0, &resident);
         report.items = result.items;
@@ -2185,6 +2339,7 @@ namespace silverfish::shared_loot
         report.trait_calls = result.trait_calls;
         report.invoked = result.invoked;
         report.looted = result.looted;
+        report.junk = std::move(result.junk);
         if (!result.ok) report.error = result.detail;
         if (result.ok && report.vehicle)
         {
@@ -2208,6 +2363,110 @@ namespace silverfish::shared_loot
         return open_resident_crate_on_seat<false>(world, press, save, nullptr);
     }
 
+    std::optional<JunkSlots> parse_resident_junk(std::string_view selection, std::size_t slots, std::size_t typed_rows)
+    {
+        if (selection.empty() || selection.size() > max_container_slots * 67 ||
+            slots > max_container_slots || typed_rows >= slots) return {};
+        JunkSlots result{};
+        int previous = -1;
+        std::size_t count{};
+        for (;;)
+        {
+            const auto end = selection.find(';');
+            const auto row = selection.substr(0, end);
+            if (row.size() < 3 || row[0] < '0' || row[0] > '6' || row[1] != ':' || !junk_class_name(row.substr(2)))
+                return {};
+            const auto slot = row[0] - '0';
+            if (slot <= previous || static_cast<std::size_t>(slot) >= slots || ++count > slots - typed_rows) return {};
+            result[static_cast<std::size_t>(slot)] = row.substr(2);
+            previous = slot;
+            if (end == std::string_view::npos) break;
+            selection.remove_prefix(end + 1);
+        }
+        return result;
+    }
+
+    void queue_resident_junk(Unreal::UWorld* world, Unreal::UObject* driver, Unreal::UObject* canonical,
+        Unreal::UObject* crate, std::string_view scope, const JunkSlots& selection)
+    {
+        constexpr std::size_t limit = 32;
+        if (!Unreal::IsInGameThreadRaw() || opening || !native_host_resume::ordinary_active() || scope.empty() ||
+            !live(world) || !live(driver) || !live(canonical) || resident_junk.size() >= limit) return;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        const auto* profile = resident_crate_profile(crate, world, false, true);
+        ContainerActors spawners{};
+        if (!profile || !crate_on_seat(crate, world, false, profile) || !read_bool(crate, STR("Looted"), true) ||
+            !live(instance) || object_field(instance, STR("SaveSlot_Ref")) != canonical ||
+            object_field(world, STR("NetDriver")) != driver || object_field(driver, STR("World")) != world ||
+            !field<Unreal::FObjectProperty>(driver, STR("ServerConnection")) ||
+            object_field(driver, STR("ServerConnection")) ||
+            !check_crate_spawners(crate, profile, instance, spawners)) return;
+        const auto expiry = Clock::now() + std::chrono::seconds{4};
+        const auto slots = stock_junk_slots(profile->stock_class);
+        for (std::size_t index = 0; index < slots && resident_junk.size() < limit; ++index)
+            if (spawners[index] && !selection[index].empty())
+                if (auto* type = container_junk_class(crate, selection[index]))
+                    resident_junk.push_back({world, driver, canonical, crate, spawners[index], type, std::string{scope}, expiry});
+    }
+
+    void publish_resident_junk(const session_observation::Snapshot& snapshot, std::string_view scope)
+    {
+        if (resident_junk.empty() || opening) return;
+        namespace props = native_stock_prop_motion;
+        auto* world = snapshot.world;
+        if (scope.empty() || snapshot.server_connection || snapshot.pawns.empty())
+        {
+            resident_junk.clear();
+            return;
+        }
+        const auto now = Clock::now();
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* canonical = object_field(instance, STR("SaveSlot_Ref"));
+        std::erase_if(resident_junk, [&](const auto& job) {
+            return job.world.Get() != world || job.driver.Get() != snapshot.driver || job.scope != scope ||
+                job.expiry <= now || !live(canonical) || job.save.Get() != canonical ||
+                snapshot.pawns.front().save != canonical;
+        });
+        if (resident_junk.empty() || snapshot.clients < 1 || !props::can_publish_adopted_loot(world, scope)) return;
+
+        // Consume before calling stock code. A failed placement never retries the spawn.
+        auto job = std::move(resident_junk.front());
+        resident_junk.pop_front();
+        auto* crate = job.crate.Get();
+        auto* spawner = job.spawner.Get();
+        auto* type = Unreal::Cast<Unreal::UClass>(job.type.Get());
+        const auto* profile = resident_crate_profile(crate, world, false, true);
+        const auto schema = junk_spawn_schema(find<Unreal::UFunction>(spawn_object_path));
+        if (!profile || !crate_on_seat(crate, world, false, profile) || !read_bool(crate, STR("Looted"), true) ||
+            !live(spawner) || spawner->GetOuterPrivate() != crate || object_field(spawner, STR("Container")) != crate ||
+            spawner->GetClassPrivate() != find<Unreal::UClass>(child_class) ||
+            object_field(spawner, STR("As Game Instance FP")) != instance || !live(type) ||
+            container_junk_class(crate, RC::to_utf8_string(type->GetName())) != type || !schema.function) return;
+
+        alignas(void*) std::array<std::byte, 0x20> parameters{};
+        schema.type->SetObjectPropertyValue(schema.type->ContainerPtrToValuePtr<void>(parameters.data()), type);
+        schema.random->SetPropertyValueInContainer(parameters.data(), true);
+        schema.floating->SetPropertyValueInContainer(parameters.data(), false);
+        schema.always->SetPropertyValueInContainer(parameters.data(), false);
+        spawner->ProcessEvent(schema.function, parameters.data());
+        auto* actor = schema.object->GetObjectPropertyValue(schema.object->ContainerPtrToValuePtr<void>(parameters.data()));
+        if (!schema.success->GetPropertyValueInContainer(parameters.data()) ||
+            !props::eligible_loot_body(world, actor) || actor->GetClassPrivate() != type) return;
+        const bool same_scope = job.world.Get() == world && job.driver.Get() == snapshot.driver &&
+            job.save.Get() == canonical && job.crate.Get() == crate && job.spawner.Get() == spawner &&
+            object_field(world, STR("OwningGameInstance")) == instance &&
+            object_field(instance, STR("SaveSlot_Ref")) == canonical && object_field(world, STR("NetDriver")) == snapshot.driver;
+        const Unreal::FWeakObjectPtr birth{actor};
+        if (same_scope && props::publish_adopted_loot(world, actor, scope)) return;
+        if (birth.Get() == actor && props::eligible_loot_body(world, actor))
+            if (auto* destroy = stock_destroy_actor()) actor->ProcessEvent(destroy, nullptr);
+    }
+
+    void clear_resident_junk()
+    {
+        resident_junk.clear();
+    }
+
     void append_resident_host_vehicle_lid(std::string& frame, Unreal::UWorld* world)
     {
         auto* actor = host_vehicle_lid.actor.Get();
@@ -2229,11 +2488,9 @@ namespace silverfish::shared_loot
     bool retire_resident_roll(Unreal::UWorld* world, const ResidentRoll& roll)
     {
         if (!Unreal::IsInGameThreadRaw() || !world || !roll.crate) return false;
-        auto* destroy = find<Unreal::UFunction>(STR("/Script/Engine.Actor:K2_DestroyActor"));
+        auto* destroy = stock_destroy_actor();
         auto* actor_type = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
-        if (!destroy || !actor_type || destroy->GetOuterPrivate() != actor_type ||
-            !destroy->HasAnyFunctionFlags(Unreal::FUNC_Native) || destroy->GetNumParms() ||
-            destroy->GetParmsSize() || destroy->GetReturnProperty()) return false;
+        if (!destroy || !actor_type) return false;
         bool retired = true;
         for (auto* item : roll.items)
         {

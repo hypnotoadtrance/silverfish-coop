@@ -27,6 +27,9 @@ namespace silverfish::native_stock_prop_motion
 
     // Use the admitted ordinary listen-host snapshot on the game thread.
     void observe_stock_loot_birth(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
+    bool eligible_loot_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
+    bool can_publish_adopted_loot(RC::Unreal::UWorld* world, std::string_view scope);
+    bool publish_adopted_loot(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, std::string_view scope);
     unsigned guest_runtime_reference(RC::Unreal::UWorld* world, RC::Unreal::UObject* connection,
         RC::Unreal::UObject* actor);
     RC::Unreal::AActor* resolve_runtime_reference(RC::Unreal::UWorld* world, std::string_view scope, unsigned reference);

@@ -1,6 +1,7 @@
 """Adopt a player's stock container result without running another roll."""
 
 import json
+import re
 import time
 from hashlib import sha256
 
@@ -16,6 +17,9 @@ REPORT = "native-loot-report-outcome"
 REPLY = "native-loot-outcome-reply"
 MAX_REPORT_BYTES = 24 * 1024
 TRAITS = {"temporary", "permanent", "backpack", "armor", "helmet", "equipment"}
+JUNK_FIELD = "junk="
+JUNK_ROW = "loot-junk"
+JUNK_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,61}_C", re.ASCII)
 
 
 class Refused(RuntimeError):
@@ -38,6 +42,20 @@ def report_body(epoch, crate, outcome):
                       separators=(",", ":"), allow_nan=False)
 
 
+def valid_junk(junk, crate, typed_count):
+    capacity = native_loot.loot_capacity(crate)
+    if not isinstance(junk, list) or not 0 < len(junk) <= capacity - typed_count:
+        return False
+    previous = -1
+    for row in junk:
+        if (not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int
+                or not previous < row[0] < capacity or not isinstance(row[1], str)
+                or not JUNK_CLASS.fullmatch(row[1])):
+            return False
+        previous = row[0]
+    return True
+
+
 def decode_report(target, area, *, resident=False):
     if not isinstance(target, str) or len(target.encode("utf-8")) > MAX_REPORT_BYTES:
         raise party.RuleError("native_loot_outcome_size")
@@ -51,6 +69,8 @@ def decode_report(target, area, *, resident=False):
             fields.add("lid_roll")
             if not native_loot.valid_lid_angle(native_loot.random_lid(crate), report.get("lid_roll")):
                 raise ValueError("Unqualified stock vehicle lid")
+        if resident and "junk" in report:
+            fields.add("junk")
         if report.keys() != fields:
             raise ValueError("Unexpected stock crate result")
         if not supported(crate, area, resident=resident) or not isinstance(epoch, str) or not party.REQUEST_ID.fullmatch(epoch):
@@ -62,6 +82,8 @@ def decode_report(target, area, *, resident=False):
         items, typed = report["items"], report["typed"]
         if not isinstance(items, list) or not isinstance(typed, list) or len(items) != len(typed) or len(items) > native_loot.loot_capacity(crate):
             raise ValueError("Invalid item count")
+        if "junk" in report and not valid_junk(report["junk"], crate, len(items)):
+            raise ValueError("Invalid stock physics loot slots")
         ids, actors = set(), set()
         _, _, sublevel = crate.partition("|")
         sublevel_world = sublevel.partition(":")[0]
@@ -138,7 +160,8 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
                       for value in (item["guid"], item["class_path"], text))
     if resident:
         lid = (f"lid={outcome['lid_roll']:.6f}",) if "lid_roll" in outcome else ()
-        arguments = (character, *lid, *arguments)
+        junk = (JUNK_FIELD + ";".join(f"{index}:{stock}" for index, stock in outcome["junk"]),) if "junk" in outcome else ()
+        arguments = (character, *lid, *junk, *arguments)
     host.native_checkpoint_unsafe = True
     try:
         try:

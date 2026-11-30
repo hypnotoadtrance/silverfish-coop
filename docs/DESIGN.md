@@ -162,6 +162,8 @@ An ordinary placed container can use its live stock class and actor path as its 
 
 For an ordinary container spawned by the host in the persistent level, replicate the stock actor and give it a shared ID through an Unreal actor reference. Each seat uses its own actor path to apply local stock behavior. Keep the shared roll in memory for the current visit. Release it when the host observes the crate end play or starts a new visit. The checkpoint still saves collected items with their owners.
 
+For supported guest-opened containers, a stock physics prop can accompany the same winning roll. The guest verifies and retires its stock copy. The host matches its crate's owned spawner and stock junk table, then tries stock placement once after accepting the roll. The prop appears when normal actor replication delivers it. A placement failure leaves the typed reward and campaign state intact. This uses the stock randomized, collision-tested junk branches. Weapon and armor slots, powered containers, and branches with different placement flags keep their existing behavior. [Stock capture and placement](../native/shared_loot.cpp), [roll adoption](../tools/silverfish/native_crate_outcome.py)
+
 For remote avatars, reuse the stock NPC poses and animations for actions that NPCs already perform, including weapon hold, aim, and fire. Use the matching equipment and action state so the game selects the correct stock pose. Reserve custom posing for actions or rigs without a suitable stock path.
 
 ## Compatibility with game updates and other mods

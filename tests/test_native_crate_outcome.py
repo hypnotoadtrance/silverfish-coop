@@ -123,6 +123,55 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
             await transfer.accept(self.host, self.bridge, "guest", contender, operation)
         self.bridge.command.assert_awaited_once()
 
+    async def test_resident_physics_junk_is_only_submitted_with_the_winning_typed_roll(self):
+        proposal = {**self.outcome, "junk": [[1, "Prop_Bottle_Plastic_C"]]}
+        body = transfer.report_body(self.epoch, self.crate, proposal)
+        operation = "a" * 32
+
+        async def adopted_without_prop(action, pawn, crate, slot, *rows, **options):
+            self.assertEqual((action, pawn, crate), (transfer.ADOPT, "guest pawn", self.crate))
+            self.assertEqual(rows, ("guest", "junk=1:Prop_Bottle_Plastic_C",
+                                    self.item["guid"], self.item["class_path"], "(Ammo=1)"))
+            # Native typed adoption succeeds independently of unavailable prop placement.
+            return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = adopted_without_prop
+        first = await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(first["native_loot_roll"]["items"], [self.item])
+        self.assertNotIn("junk", first["native_loot_roll"])
+        self.assertNotIn("junk", self.host.party[native_loot.STATE_KEY][self.crate])
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True), first)
+        other = transfer.report_body(self.epoch, self.crate, {**proposal, "junk": [[1, "Prop_Bottle_Glass_C"]]})
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", other, "b" * 32, resident=True), first)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await transfer.accept(self.host, self.bridge, "guest", other, operation, resident=True)
+        self.bridge.command.assert_awaited_once()
+
+    def test_resident_physics_junk_codec_bounds_slots_and_keeps_stock_class_names_only(self):
+        sequence = "12"
+        request = (sequence, transfer.LOCAL_ROLL, self.crate, sequence)
+        frame = "\t".join((transfer.REPLY, "1", sequence, "connected", OBSERVATORY, self.crate,
+                           sequence, "accepted", "rolled")) + "\nloot-traits\t1\tpermanent\t0\n"
+        reply = runtime._parse_crate_outcome(frame + "loot-junk\t1\tProp_Bottle_Plastic_C\n", request)
+        self.assertEqual(reply["outcome"]["junk"], [[1, "Prop_Bottle_Plastic_C"]])
+        self.assertEqual(reply["outcome"]["items"], [])
+        body = transfer.report_body(self.epoch, self.crate, reply["outcome"])
+        self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["junk"],
+                         [[1, "Prop_Bottle_Plastic_C"]])
+        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+            transfer.decode_report(body, OBSERVATORY)
+        for junk in ([], [[True, "Prop_Bottle_Plastic_C"]], [[2, "Prop_Bottle_Plastic_C"]],
+                     [[0, "/Game/Props.Prop_Bottle_Plastic_C"]], [[0, "Prop_Bottle_Plastic_C;1:Other_C"]],
+                     [[0, "A_C"], [0, "B_C"]], [[1, "A_C"], [0, "B_C"]]):
+            with self.subTest(junk=junk), self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+                transfer.decode_report(transfer.report_body(self.epoch, self.crate,
+                                                            {**reply["outcome"], "junk": junk}),
+                                       OBSERVATORY, resident=True)
+        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+            transfer.decode_report(transfer.report_body(self.epoch, self.crate, {
+                **self.outcome, "junk": [[0, "A_C"], [1, "B_C"]]}), OBSERVATORY, resident=True)
+
     async def test_trunk_refusal_only_blocks_checkpoints_after_unverified_mutation(self):
         crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
                   and name.endswith(":PersistentLevel.StaticMeshActor_1937"))
