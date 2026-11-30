@@ -33,6 +33,7 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FFrame.hpp>
@@ -1153,11 +1154,89 @@ namespace
             silverfish::native_stock_prop_motion::observe_stock_loot_birth(world, actor);
     }
 
+    struct CrateBeginPlay
+    {
+        Unreal::FWeakObjectPtr world, save;
+        std::unordered_map<Unreal::UObject*, Unreal::FWeakObjectPtr> ready;
+    };
+    thread_local CrateBeginPlay crate_begin_play;
+
+    bool replenish_enabled(Unreal::UObject* save)
+    {
+        auto* slot = field<Unreal::FStructProperty>(save, STR("GameRules"));
+        auto* type = find<Unreal::UScriptStruct>(
+            STR("/Game/Classes/Libraries/Structs/GameMode_Rules_Struct.GameMode_Rules_Struct"));
+        auto* setting = type ? field<Unreal::FBoolProperty>(type,
+            STR("ReplenishLoot_5_0542042A4D8D98E206019BA9B5A3E23F")) : nullptr;
+        return slot && type && slot->GetStruct().Get() == type && setting &&
+            setting->GetPropertyValueInContainer(slot->ContainerPtrToValuePtr<void>(save));
+    }
+
+    bool temporary_authored_crate(Unreal::UObject* crate, Unreal::UWorld* world)
+    {
+        auto* mode = field<Unreal::FByteProperty>(crate, STR("Replenish_Mode"));
+        auto* type = find<Unreal::UEnum>(replenish_enum);
+        // The cooked stock activation key uses the world leaf and actor name.
+        // A streamed copy can alias a persistent instance's stock key.
+        return mode && type && mode->GetEnum().Get() == type &&
+            mode->GetPropertyValueInContainer(crate) == 1 && authority(crate, world) &&
+            crate->HasAnyFlags(Unreal::RF_WasLoaded) &&
+            static_cast<Unreal::AActor*>(crate)->GetLevel() == object_field(world, STR("PersistentLevel"));
+    }
+
+    void capture_crate_begin_play(Iteration& iteration, Unreal::UObject* library, Unreal::FFrame& frame)
+    {
+        constexpr auto helper = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:Find_ActorOnTempActivations");
+        constexpr auto graph = STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP."
+            "LootContainer_Master_BP_C:ExecuteUbergraph_LootContainer_Master_BP");
+        auto* parent = frame.PreviousFrame();
+        auto* function = frame.Node();
+        auto* caller = parent ? parent->Node() : nullptr;
+        auto* entry = argument<Unreal::FIntProperty>(caller, STR("EntryPoint"), false, 0);
+        // Cooked ReceiveBeginPlay calls this exact entry. Its temporary branch
+        // calls the stock lookup before ClearLoot can exhaust a consumed actor.
+        if (iteration.OriginalFunctionCallPrevented() || function != find<Unreal::UFunction>(helper) ||
+            function->GetNumParms() != 3 || frame.Object() != library || !parent || !parent->Locals() ||
+            caller != find<Unreal::UFunction>(graph) || !entry ||
+            entry->GetPropertyValueInContainer(parent->Locals()) != 274 || !frame.Locals()) return;
+        auto* crate = Unreal::Cast<Unreal::AActor>(parent->Object());
+        auto* input = argument<Unreal::FObjectProperty>(function, STR("Actor"), false, 0);
+        auto* context = argument<Unreal::FObjectProperty>(function, STR("__WorldContext"), false, sizeof(void*));
+        auto* found = argument<Unreal::FBoolProperty>(function, STR("Found"), true, sizeof(void*) * 2);
+        const auto* output = find_output(frame, found);
+        auto* world = crate ? crate->GetWorld() : nullptr;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* save = object_field(instance, STR("SaveSlot_Ref"));
+        auto* cast = field<Unreal::FBoolProperty>(function, STR("K2Node_DynamicCast_bSuccess"));
+        auto* cast_instance = field<Unreal::FObjectProperty>(function, STR("K2Node_DynamicCast_AsGame_Instance_FP"));
+        auto* activations = field<Unreal::FArrayProperty>(save, STR("TempActivations"));
+        if (!input || !context || !found || !output || !live(world) || !live(instance) || !live(save) ||
+            !temporary_authored_crate(crate, world) || !cast || !cast->GetPropertyValueInContainer(frame.Locals()) ||
+            !cast_instance || cast_instance->GetObjectPropertyValue(
+                cast_instance->ContainerPtrToValuePtr<void>(frame.Locals())) != instance ||
+            object_field(crate, STR("As Game Instance FP")) != instance ||
+            save->GetClassPrivate() != find<Unreal::UClass>(save_class) || !replenish_enabled(save) ||
+            !activations || !Unreal::CastField<Unreal::FStrProperty>(activations->GetInner()) ||
+            input->GetObjectPropertyValue(input->ContainerPtrToValuePtr<void>(frame.Locals())) != crate ||
+            context->GetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(frame.Locals())) != crate) return;
+        auto& scene = crate_begin_play;
+        if (scene.world.Get() != world || scene.save.Get() != save)
+            scene = {world, save, {}};
+        if (found->GetPropertyValue(output))
+            scene.ready.erase(crate);
+        else if (scene.ready.size() < 2048 || scene.ready.contains(crate))
+            scene.ready.insert_or_assign(crate, crate);
+    }
+
     void capture(Iteration& iteration, Unreal::UObject* object, Unreal::FFrame& frame, void*)
     {
         auto* function = frame.Node();
         if (!object || !function || !installed.load(std::memory_order_acquire)) return;
         static const Unreal::FName spawn_object{STR("SpawnObject"), Unreal::FNAME_Add};
+        static const Unreal::FName temporary_lookup{STR("Find_ActorOnTempActivations"), Unreal::FNAME_Add};
+        if (function->GetFName() == temporary_lookup && Unreal::IsInGameThreadRaw() &&
+            silverfish::native_host_resume::ordinary_active())
+            capture_crate_begin_play(iteration, object, frame);
         if (function->GetFName() == spawn_object && Unreal::IsInGameThreadRaw() &&
             silverfish::native_host_resume::ordinary_active())
             capture_container_prop(iteration, object, frame);
@@ -1851,6 +1930,21 @@ namespace silverfish::shared_loot
         const auto path = RC::to_generic_string(std::string{name.substr(space + 1)});
         auto* actor = find<Unreal::UObject>(path.c_str());
         return resident_crate_profile(actor, world) && RC::to_utf8_string(actor->GetFullName()) == name ? actor : nullptr;
+    }
+
+    bool resident_crate_replenished(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
+    {
+        if (!Unreal::IsInGameThreadRaw() || crate_begin_play.world.Get() != world ||
+            crate_begin_play.save.Get() != save || !live(save) || !replenish_enabled(save)) return false;
+        auto* crate = find_resident_crate(world, name);
+        const auto match = crate_begin_play.ready.find(crate);
+        if (match == crate_begin_play.ready.end() || match->second.Get() != crate ||
+            !temporary_authored_crate(crate, world) || !read_bool(crate, STR("Looted"), false)) return false;
+        auto* value = field<Unreal::FIntProperty>(crate, STR("SpawnedValue"));
+        auto* box = object_field(crate, STR("Box"));
+        return value && value->GetPropertyValueInContainer(crate) == 0 && live(box) &&
+            box->GetOuterPrivate() == crate && box->GetClassPrivate() == find<Unreal::UClass>(STR("/Script/Engine.BoxComponent")) &&
+            query_collision_enabled(box);
     }
 
     template <bool guest>
@@ -2558,6 +2652,7 @@ namespace silverfish::shared_loot
             callback = Hook::ERROR_ID;
         }
         reset_resident_runtime_crates();
+        crate_begin_play = {};
         callback = Hook::ERROR_ID;
         spawn_callback = Hook::ERROR_ID;
     }

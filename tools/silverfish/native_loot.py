@@ -20,6 +20,8 @@ CRATE_DIAGNOSTICS = "native_loot_crate_diagnostics"
 RETIRED = "native_loot_retired_rolls"
 RUNTIME_ENDED = "native_runtime_crates_ended"
 REPLENISHED = "native_replenished_crates"
+REPLENISHMENT_CHECK = "native-loot-replenishment-check"
+REPLENISHMENT_REPLY = "native-loot-replenishment-reply"
 VEHICLE_LOCKS = "native_loot_vehicle_locks"
 STOCK_ALARMS = "native_loot_stock_alarms"
 POWER_BOX_STATES = "native_loot_power_boxes"
@@ -357,25 +359,108 @@ async def retire_replenished(host, bridge):
         if (report.get("scope") == "active" and report.get("looted") is False
                 and report.get("box") == "live" and report.get("collision") in (1, 3)):
             expired[crate] = roll
+    await _retire_replenished(host, bridge, expired)
+
+
+def _replenishment_scope(host):
+    game = host.last_game
+    return (game.get("map"), game.get("save_scope"), host.zone_epoch, _scope(host, "host"))
+
+
+def parse_replenishment_reply(raw, request):
+    rows = [row.split("\t") for row in raw.splitlines()] if raw.endswith("\n") and len(raw) <= 6144 else []
+    if (not rows or len(request) < 7 or len(request) > 14 or len(rows[0]) != 8
+            or rows[0][:7] != [REPLENISHMENT_REPLY, "1", request[0], *request[2:6]]
+            or rows[0][7] not in ("accepted", "unavailable")):
+        raise RuntimeError("The stock crate replenishment reply did not match the host visit")
+    candidates = []
+    for row in rows[1:]:
+        if (rows[0][7] != "accepted" or len(row) != 2 or row[0] != "native-loot-replenished"
+                or row[1] not in request[6:] or row[1] in candidates):
+            raise RuntimeError("The stock crate replenishment reply did not match the requested crates")
+        candidates.append(row[1])
+    return {REPLENISHED: candidates if rows[0][7] == "accepted" else None}
+
+
+class ResidentCrateReplenishment:
+    """Probe only existing rolls when the host enters a new stock map visit."""
+
+    def __init__(self):
+        self.scope = None
+        self.remaining = {}
+        self.retry_at = 0.
+
+    async def sync(self, host, bridge, *, crate=None):
+        game = host.last_game
+        scope = _replenishment_scope(host)
+        if (not all(scope) or game.get("state") != "hosting" or not host.resident_native_host
+                or host.stopping or host.transitioning or host.native_checkpoint_unsafe or host.party.get("wipe")):
+            return
+        ledger = host.party.get(STATE_KEY, {})
+        if scope != self.scope:
+            self.scope = scope
+            self.remaining = {name: roll["id"] for name, roll in rolls_in_area(ledger, scope[0]).items()
+                              if name in CRATES and "|" not in name}
+            self.retry_at = 0.
+        if ((crate is not None and crate not in self.remaining) or not self.remaining
+                or time.monotonic() < self.retry_at):
+            return
+        requested = (crate,) if crate is not None else tuple(self.remaining)[:8]
+        self.retry_at = time.monotonic() + .25
+        reply = await bridge.command(REPLENISHMENT_CHECK, *scope, *requested, timeout=.75, update_status=False)
+        if scope != _replenishment_scope(host) or self.scope != scope or host.transitioning or host.stopping:
+            return
+        confirmed = reply[REPLENISHED]
+        if confirmed is None:
+            return
+        ledger = host.party.get(STATE_KEY, {})
+        expired = {name: roll for name in confirmed if (roll := ledger.get(name))
+                   and roll["id"] == self.remaining.get(name)}
+        await _retire_replenished(host, bridge, expired, scope=scope)
+        for name in requested:
+            self.remaining.pop(name, None)
+        self.retry_at = 0.
+
+
+async def _retire_replenished(host, bridge, expired, *, scope=None):
     if not expired:
         return
-    candidate = party.load_party(host.party)
-    retired = candidate.setdefault(RETIRED, {})
+    existing = host.party.get(RETIRED, {})
     for crate, roll in expired.items():
-        if (not isinstance(roll.get("id"), str) or not party.REQUEST_ID.fullmatch(roll["id"])
-                or roll["id"] in retired):
+        if (not isinstance(roll.get("id"), str) or not party.REQUEST_ID.fullmatch(roll["id"]) or roll["id"] in existing):
             raise RuntimeError("A replenished crate has an invalid or repeated roll identity")
-        retired[roll["id"]] = crate
-        del candidate[STATE_KEY][crate]
     slots = [escrow["slot"] for roll in expired.values()
              if (escrow := roll.get("escrow")) and escrow.get("pending") is True]
     for start in range(0, len(slots), 16):
-        host.last_game = await bridge.command("native-loot-release-escrows", *slots[start:start + 16])
-        host.last_seen = time.monotonic()
+        batch = slots[start:start + 16]
+        if scope is None:
+            host.last_game = await bridge.command("native-loot-release-escrows", *batch)
+            host.last_seen = time.monotonic()
+        else:
+            reply = await bridge.command("native-loot-release-escrows", *batch, update_status=False)
+            if reply.get("ack", {}).get("message") != "stock loot escrows released":
+                raise RuntimeError("The replenished stock crate escrow release did not verify")
+    if scope is not None and scope != _replenishment_scope(host):
+        return
+    candidate = copy_pending_loot(host.party, STATE_KEY, RETIRED)
+    retired = candidate.setdefault(RETIRED, {})
+    removed = set()
+    for crate, roll in expired.items():
+        if candidate[STATE_KEY].get(crate, {}).get("id") == roll["id"]:
+            retired[roll["id"]] = crate
+            del candidate[STATE_KEY][crate]
+            removed.add(crate)
+    if not removed:
+        return
+    candidate["receipts"] = {character: [
+        receipt for receipt in entries
+        if receipt["result"].get("native_loot_crate") not in removed
+        and receipt["result"].get("native_loot_roll", {}).get("crate") not in removed
+    ] for character, entries in candidate["receipts"].items()}
     host.pending_host_save = bool(host.pending_host_save)
     host.party = candidate
-    for crate, roll in expired.items():
-        host.control.event("native_loot_roll_replenished", crate=crate, roll_id=roll["id"])
+    for crate in removed:
+        host.control.event("native_loot_roll_replenished", crate=crate, roll_id=expired[crate]["id"])
 
 
 def default_crate(area: str) -> str | None:
@@ -1100,13 +1185,15 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         fingerprint = ["native-loot-claim", guid, crate]
         if origin is not None:
             fingerprint.extend((origin, visit))
+            if origin in retired:
+                raise party.RuleError("native_loot_origin_changed")
         if receipt:
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
             typed = getattr(host, "resident_loot_claim_replays", {}).get((epoch, character, operation_id)) if resident else None
             return {**receipt["result"], native_inventory_grant.PICKUP: typed} if typed else receipt["result"]
         if origin is not None:
-            if (origin in retired or runtime_ended(host, crate, saved)
+            if (runtime_ended(host, crate, saved)
                     or saved and (saved["id"], saved.get("opener")) != (origin, character)):
                 raise party.RuleError("native_loot_origin_changed")
             if not saved:

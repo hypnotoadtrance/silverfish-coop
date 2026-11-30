@@ -103,6 +103,16 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
             await transfer.accept(self.host, self.bridge, "guest", body, "a" * 32)
         self.bridge.command.assert_not_awaited()
 
+    async def test_replenished_guest_roll_refuses_old_operation_even_with_a_replay_receipt(self):
+        operation = "a" * 32
+        body = transfer.report_body(self.epoch, self.crate, self.outcome)
+        await transfer.accept(self.host, self.bridge, "guest", body, operation)
+        self.host.party[native_loot.RETIRED] = {operation: self.crate}
+        del self.host.party[native_loot.STATE_KEY][self.crate]
+        with self.assertRaisesRegex(party.RuleError, "roll_replenished"):
+            await transfer.accept(self.host, self.bridge, "guest", body, operation)
+        self.bridge.command.assert_awaited_once()
+
     async def test_resident_crate_adoption_and_claim_settle_once_in_memory(self):
         await self.check_resident_adoption_and_claim()
 

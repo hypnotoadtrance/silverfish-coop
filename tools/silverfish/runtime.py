@@ -5239,6 +5239,8 @@ class Bridge:
                 return _parse_local_stock_loot(raw, fields, opening=False)
             if action == "native-loot-open" and raw.startswith("native-loot-open-reply\t"):
                 return _parse_local_stock_loot(raw, fields, opening=True)
+            if action == native_loot.REPLENISHMENT_CHECK:
+                return native_loot.parse_replenishment_reply(raw, fields)
             if action in (native_guest_stack_drop.BIRTH, native_guest_stack_drop.SETTLE) and raw.startswith(
                     native_guest_stack_drop.REPLY + "\t"):
                 return native_guest_stack_drop.parse_memory_reply(raw, fields)

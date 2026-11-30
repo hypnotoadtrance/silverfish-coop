@@ -1044,6 +1044,70 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(native_loot.fixture_selection("host", CROSSROADS), ("host", LEGACY_CRATE))
         self.assertEqual(native_loot.fixture_selection(f"guest2@{OTHER_CRATE}", CROSSROADS), ("guest2", OTHER_CRATE))
 
+    async def test_resident_stock_revisit_retires_only_confirmed_roll_and_old_claim_receipts(self):
+        visit, scope = "6" * 32, "7" * 32
+        slot = "SFCoop_" + "8" * 32
+        item = dict(ITEM, claimed_by="host")
+        expired = {"id": OPERATION, "map": CROSSROADS, "crate": OTHER_CRATE, "items": [item],
+                   "escrow": {"slot": slot, "map": CROSSROADS, "pending": True}}
+        untouched = self.roll(CROSSROADS, LEGACY_CRATE, "2" * 32)
+        host = self.host(CROSSROADS, {OTHER_CRATE: expired, LEGACY_CRATE: untouched})
+        host.zone_epoch, host.resident_native_host = visit, True
+        host.last_game["save_scope"] = scope
+        old_claim = dict(id="1" * 32, request=["native-loot-claim", item["guid"], OTHER_CRATE],
+                         result={"native_loot_claim": item, "native_loot_crate": OTHER_CRATE})
+        other = dict(old_claim, id="3" * 32, result={"native_loot_crate": LEGACY_CRATE})
+        host.party["receipts"]["host"] = [old_claim, other]
+        native = SimpleNamespace(command=AsyncMock(side_effect=[
+            {native_loot.REPLENISHED: [OTHER_CRATE]}, {"ack": {"message": "stock loot escrows released"}},
+        ]))
+        replenishment = native_loot.ResidentCrateReplenishment()
+        await replenishment.sync(host, native)
+        await replenishment.sync(host, native)
+        self.assertEqual(native.command.await_args_list, [
+            call(native_loot.REPLENISHMENT_CHECK, CROSSROADS, scope, visit, PAWN, OTHER_CRATE, LEGACY_CRATE,
+                 timeout=.75, update_status=False),
+            call("native-loot-release-escrows", slot, update_status=False),
+        ])
+        self.assertEqual(host.party[native_loot.STATE_KEY], {LEGACY_CRATE: untouched})
+        self.assertEqual(host.party[native_loot.RETIRED], {OPERATION: OTHER_CRATE})
+        self.assertEqual(host.party["receipts"]["host"], [other])
+        host.checkpoint_native.assert_not_awaited()
+        with self.assertRaisesRegex(party.RuleError, "roll_replenished"):
+            await native_loot.perform(host, native, "host", "open", OTHER_CRATE, OPERATION)
+        with self.assertRaisesRegex(party.RuleError, "item_unavailable"):
+            await native_loot.perform(host, native, "host", "claim", f"{item['guid']}@{OTHER_CRATE}", old_claim["id"])
+
+    async def test_late_resident_replenishment_reply_cannot_retire_another_visit(self):
+        old = self.roll(CROSSROADS, OTHER_CRATE, "2" * 32)
+        host = self.host(CROSSROADS, {OTHER_CRATE: old})
+        host.zone_epoch, host.resident_native_host = "3" * 32, True
+        host.last_game["save_scope"] = "4" * 32
+
+        async def reply(*_, **_kwargs):
+            host.zone_epoch = "5" * 32
+            return {native_loot.REPLENISHED: [OTHER_CRATE]}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=reply))
+        await native_loot.ResidentCrateReplenishment().sync(host, bridge)
+        self.assertEqual(host.party[native_loot.STATE_KEY], {OTHER_CRATE: old})
+        self.assertNotIn(native_loot.RETIRED, host.party)
+        bridge.command.assert_awaited_once()
+
+    async def test_resident_replenishment_checks_ledger_in_bounded_visit_batches(self):
+        names = [name for name, area in native_loot.CRATES.items() if area == CROSSROADS and "|" not in name][:9]
+        ledger = {name: {"id": f"{index:032x}", "map": CROSSROADS, "crate": name}
+                  for index, name in enumerate(names, 1)}
+        host = self.host(CROSSROADS, ledger)
+        host.zone_epoch, host.resident_native_host = "3" * 32, True
+        host.last_game["save_scope"] = "4" * 32
+        bridge = SimpleNamespace(command=AsyncMock(return_value={native_loot.REPLENISHED: []}))
+        observer = native_loot.ResidentCrateReplenishment()
+        for _ in range(3):
+            await observer.sync(host, bridge)
+        self.assertEqual([args.args[5:] for args in bridge.command.await_args_list], [tuple(names[:8]), tuple(names[8:])])
+        self.assertEqual(host.party[native_loot.STATE_KEY], ledger)
+
     def test_snapshot_reads_multiple_exact_crates_with_legacy_field(self):
         unsupported = full_name(CROSSROADS, "LootCrate_Small_BP_C_99999")
         data = [

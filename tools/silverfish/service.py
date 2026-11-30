@@ -347,6 +347,7 @@ class Host:
         self.resident_drop_inputs = deque()
         self.resident_crate_press = None
         self.resident_crate_seen = (None, 0)
+        self.resident_crate_replenishment = native_loot.ResidentCrateReplenishment()
         self.resident_placed_inputs = deque(maxlen=_LOCAL_STOCK_INPUT_BACKLOG)
         self.processed_stock_enemy_drops = set()
         self.stock_drop_input = native_host_stack_drop.HostDropInput()
@@ -5356,6 +5357,12 @@ class Host:
                                f"{self.control.generation}:{epoch}:{seat[0]}:host-crate:{sequence}:{crate}").hex
         source = "resident_stock_input"
         try:
+            if crate in self.party.get(native_loot.STATE_KEY, {}):
+                await self.resident_crate_replenishment.sync(self, bridge, crate=crate)
+                current = self.last_game
+                if (self.zone_epoch != epoch or seat != (current.get("save_scope"), current.get("map"),
+                        current.get("pawns", {}).get("local", {}).get("name"))):
+                    return
             result = await native_loot.perform(
                 self, bridge, "host", "open", crate, operation, defer_save=True, resident_press=sequence,
             )
@@ -5583,6 +5590,10 @@ class Host:
                 self.mindcore_carry.maintain()
             if not self.stopping and self.native_loot_input:
                 await self.service_resident_host_crates(bridge)
+                try:
+                    await self.resident_crate_replenishment.sync(self, bridge)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.control.event("native_loot_replenishment_unavailable", reason=str(error))
             if not self.stopping and self.last_game.get(resident_drops.CAPABILITY):
                 await self.service_resident_inventory_drops(bridge)
             buried_pending = self.last_game.get("native_buried_birth_pending")

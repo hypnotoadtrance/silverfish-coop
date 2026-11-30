@@ -277,7 +277,7 @@ namespace
         resident_sewer_host, resident_sewer_guest,
         resident_rest_inspect, resident_rest_apply,
         resident_crate_roll, resident_host_crate_open, resident_crate_adopt, resident_crate_claim, resident_crate_flush, resident_crate_release,
-        resident_runtime_crate_project, resident_runtime_crate_retire,
+        resident_runtime_crate_project, resident_runtime_crate_retire, resident_crate_replenishment,
         resident_placed_claim, resident_placed_view, resident_placed_respawns, resident_drop_escrow,
         resident_transport_stock, resident_rest_travel,
         resident_cube_options, resident_dream_stock,
@@ -491,6 +491,7 @@ namespace
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
         std::pair{"native-loot-release-escrows", NativeCommand::resident_crate_release},
         std::pair{"native-loot-retire-runtime-escrows", NativeCommand::resident_runtime_crate_retire},
+        std::pair{"native-loot-replenishment-check", NativeCommand::resident_crate_replenishment},
         std::pair{"native-resident-placed-pickup", NativeCommand::resident_placed_claim},
         std::pair{"native-resident-placed-respawns", NativeCommand::resident_placed_respawns},
         std::pair{"native-resident-drop-escrow", NativeCommand::resident_drop_escrow},
@@ -5766,10 +5767,12 @@ namespace
         const bool rolling = action == NativeCommand::resident_crate_roll;
         const bool opening = action == NativeCommand::resident_host_crate_open;
         const bool projecting = action == NativeCommand::resident_runtime_crate_project;
+        const bool replenishment = action == NativeCommand::resident_crate_replenishment;
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
         const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5
+            : replenishment ? size >= 7 && size <= 14
             : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
         if (!claim_native_command(ticket, action, valid)) return;
@@ -5836,7 +5839,18 @@ namespace
             const bool hosted = observed && observed->phase == session::Phase::hosting && observed->roster &&
                 observed->connection && !observed->connection->pawns.empty() && observed->scope == scope;
             auto* stock = hosted ? observed->connection->pawns.front().save : nullptr;
-            if (opening)
+            if (replenishment)
+            {
+                const bool exact = stock && fields[2] == area && fields[3] == scope && native_scope_id(fields[4]) &&
+                    fields[5] == observed->connection->pawns.front().name;
+                append_loot_columns(output, {"native-loot-replenishment-reply", "1", fields[0],
+                    fields[2], fields[3], fields[4], fields[5], exact ? "accepted" : "unavailable"});
+                if (exact)
+                    for (const auto crate : fields.subspan(6))
+                        if (loot::resident_crate_replenished(world, stock, crate))
+                            append_loot_columns(output, {"native-loot-replenished", crate});
+            }
+            else if (opening)
             {
                 append_loot_columns(output, {"native-loot-open-reply", "1"});
                 append_loot_columns(output, {"ack", fields[0], "accepted", "stock host loot open reported"});

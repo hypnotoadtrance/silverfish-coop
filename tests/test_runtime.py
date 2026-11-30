@@ -615,6 +615,21 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
             await bridge.command(*request)
         self.assertIs(bridge._local_status, published)
 
+    def test_resident_crate_replenishment_reply_is_bound_to_the_visit_and_asked_crate(self):
+        crate = runtime.native_loot.CRATE
+        area = runtime.AUTHORED_CRATES[crate]
+        scope, visit, pawn = "1" * 32, "2" * 32, "Player_FP_C exact local pawn"
+        request = ("3" * 32, runtime.native_loot.REPLENISHMENT_CHECK, area, scope, visit, pawn, crate)
+        header = "\t".join((runtime.native_loot.REPLENISHMENT_REPLY, "1", request[0], *request[2:6], "accepted")) + "\n"
+        row = f"native-loot-replenished\t{crate}\n"
+        parse = runtime.native_loot.parse_replenishment_reply
+        self.assertEqual(parse(header + row, request), {runtime.native_loot.REPLENISHED: [crate]})
+        for invalid in (header.replace(visit, "4" * 32) + row, header + row + row, header + row.replace(crate, "wrong")):
+            with self.assertRaisesRegex(RuntimeError, "did not match"):
+                parse(invalid, request)
+        self.assertEqual(parse(header.replace("accepted", "unavailable"), request),
+                         {runtime.native_loot.REPLENISHED: None})
+
     async def test_pickup_presentation_receipts_do_not_replace_resident_status(self):
         bridge = runtime.Bridge(Path("unused"), None)
         bridge.local_bridge = Mock(command=AsyncMock())

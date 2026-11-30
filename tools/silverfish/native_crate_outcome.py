@@ -97,6 +97,18 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
             or host.party["players"].get(character, {}).get("downed") is not False):
         raise party.RuleError("native_loot_outcome_scope_unavailable")
     fingerprint = [REPORT, crate, sha256(target.encode("utf-8")).hexdigest()]
+    if operation in host.party.get(native_loot.RETIRED, {}):
+        raise party.RuleError("native_loot_roll_replenished")
+    if resident and crate in host.party.get(native_loot.STATE_KEY, {}):
+        replenish = getattr(host, "resident_crate_replenishment", None)
+        if replenish is not None:
+            await replenish.sync(host, bridge, crate=crate)
+            if (host.stopping or host.transitioning or host.native_checkpoint_unsafe or host.party["wipe"]
+                    or area != host.last_game.get("map") or outcome["epoch"] != host.zone_epoch
+                    or native_loot._scope(host, character) != pawn):
+                raise party.RuleError("native_loot_outcome_scope_unavailable")
+            if operation in host.party.get(native_loot.RETIRED, {}):
+                raise party.RuleError("native_loot_roll_replenished")
     rolls = host.party.get(native_loot.STATE_KEY, {})
     if native_loot.runtime_ended(host, crate, rolls.get(crate)):
         raise party.RuleError("native_loot_runtime_crate_ended")
@@ -105,8 +117,6 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
             return receipt["result"]
-    if operation in host.party.get(native_loot.RETIRED, {}):
-        raise party.RuleError("native_loot_roll_replenished")
     if any(roll["id"] == operation and key != crate for key, roll in rolls.items()):
         raise party.RuleError("operation_id_conflict")
     if existing := rolls.get(crate):
