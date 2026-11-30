@@ -11,7 +11,7 @@ import uuid
 
 from . import native_guest_inventory, native_inventory, party
 from .content_paths import item_class_name, named_actor
-from .local_bridge import INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .local_bridge import INPUT_CAPACITY, INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .travel import OBSERVATORY
 
 
@@ -26,6 +26,7 @@ _PACK_QUANTITY = re.compile(r"(?:0|[1-9][0-9]{0,9})")
 _STASH_TEXT = re.compile(r"(?:[0-9A-F]{2}){1,7000}")
 _WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScrap_C"
 _RESIDENT_GUEST = "native_resident_guest_status"
+_PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
 _REFUSAL = re.compile(r"(?:native_inventory_layout_|mutation_unverified_)[a-z0-9_]{1,72}")
@@ -345,8 +346,10 @@ class GuestPersonalActions:
             else:
                 self.pending.popleft()
                 self.next_retry = 0.0
-        if not self.pending:
-            for record in client.bridge.resident_personal_inputs():
+        room = _PERSONAL_BACKLOG_LIMIT - len(self.pending)
+        if room:
+            # A delayed receipt must not leave personal inputs clogging the shared native queue.
+            for record in client.bridge.resident_personal_inputs(limit=room):
                 if record.scope == scope and record.sequence > self.last_sequences.get(record.action, 0):
                     self.pending.append(record)
                     self.last_sequences[record.action] = record.sequence

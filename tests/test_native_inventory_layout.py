@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -7,7 +8,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from tools.silverfish import native_inventory_layout as layout, native_resident_consumable as consumable, runtime, service
-from tools.silverfish import native_loot
+from tools.silverfish import link, native_loot
+from tools.silverfish import native_resident_combat as combat
 from tools.silverfish import native_resident_passives as passives, party
 
 
@@ -209,14 +211,17 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         illness = "104,103,7,6,11,15,1"
         tick = "\t".join((passives.ACTION, *SCOPE, "1", illness)).encode("ascii")
         bridge.local_bridge = SimpleNamespace(
-            input_ready=Mock(side_effect=(True, False)),
+            input_ready=Mock(side_effect=(True, False, False)),
             read_input=Mock(return_value=(crate, record(11), meal, tick, record(12, MOVE_BACK),
                                          "\t".join((consumable.ACTION, *SCOPE, "2", KIT)).encode("ascii"))),
         )
         self.assertEqual(bridge.native_crate_inputs(), [crate])
         self.assertTrue(bridge.resident_personal_input_pending())
-        self.assertEqual(bridge.resident_personal_inputs(), [
+        self.assertEqual(bridge.resident_personal_inputs(limit=2), [
             layout.LayoutInput(SCOPE, 11, DELTA), consumable.ConsumableInput(SCOPE, 1, MEAL),
+        ])
+        self.assertTrue(bridge.resident_personal_input_pending())
+        self.assertEqual(bridge.resident_personal_inputs(), [
             passives.PassiveInput(SCOPE, 1, illness),
             layout.LayoutInput(SCOPE, 12, MOVE_BACK), consumable.ContainerInput(SCOPE, 2, KIT),
         ])
@@ -358,6 +363,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         relay = layout.GuestPersonalActions()
         edits = [layout.LayoutInput(SCOPE, 11, DELTA), consumable.ConsumableInput(SCOPE, 1, MEAL),
                  layout.LayoutInput(SCOPE, 12, MOVE_BACK)]
+        queued = deque([edits])
         first_replied = asyncio.Event()
 
         async def deliver(action, operation, target):
@@ -371,7 +377,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             last_game={"native_resident_guest_status": True, "save_scope": SAVE},
             stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN), invite={"character_id": OWNER}, control=Mock(),
             bridge=SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE,
-                                   resident_personal_inputs=Mock(side_effect=(edits, [])),
+                                   resident_personal_inputs=Mock(side_effect=lambda **_: queued.popleft() if queued else []),
                                    wake_guest_update=Mock()),
             gameplay_action=AsyncMock(side_effect=deliver),
         )
@@ -388,6 +394,67 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(relay.can_project_health({"sequence": 24}))
         self.assertTrue(relay.can_project_health({"sequence": 25}))
         await relay.close()
+
+    async def test_slow_shot_receipt_does_not_trap_stock_door_input(self):
+        relay = layout.GuestPersonalActions()
+        self.addAsyncCleanup(relay.close)
+        bridge = runtime.Bridge(Path("."), None)
+        bridge.input_namespace = NAMESPACE
+        native_fifo = deque()
+        bridge.local_bridge = SimpleNamespace(
+            input_ready=lambda: bool(native_fifo),
+            read_input=lambda limit: [native_fifo.popleft() for _ in range(min(limit, len(native_fifo)))],
+        )
+        shot = combat.ShotInput(SCOPE, 1, f"{FIRST}|8|7")
+        contact = combat.ContactInput(SCOPE, 2, f"1|{FIRST}|npc:1|1,2,3|4000,0,-10")
+        native_fifo.append("\t".join((shot.action, *SCOPE, "1", shot.body)).encode("ascii"))
+        response_lost = asyncio.Event()
+        sent = []
+        later_edits = [layout.LayoutInput(SCOPE, i, DELTA if i % 2 else MOVE_BACK) for i in range(1, 97)]
+        operations = {entry.operation(NAMESPACE): entry for entry in (shot, contact, *later_edits)}
+
+        async def deliver(action, operation, target):
+            sent.append(operation)
+            entry = operations[operation]
+            self.assertEqual((action, target), (entry.action, entry.target))
+            if len(sent) == 1:
+                await response_lost.wait()
+                raise link.LinkError("lost reply after settlement")
+            return {entry.result_key: {
+                "session": SESSION, "visit": VISIT, "map": AREA, "character": OWNER,
+                "sequence": entry.sequence, "operation_id": operation, entry.body_key: entry.body,
+                "status": "already-applied" if entry is shot else "applied", "effect": "damaged",
+            }}
+
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": SAVE},
+            stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN),
+            invite={"character_id": OWNER}, control=Mock(), bridge=bridge, gameplay_action=deliver,
+        )
+        self.assertTrue(await relay.poll(client, True))
+        await asyncio.sleep(0)
+        self.assertEqual(sent, [shot.operation(NAMESPACE)])
+        native_fifo.append("\t".join((contact.action, *SCOPE, "2", contact.body)).encode("ascii"))
+        native_fifo.extend(record(entry.sequence, entry.delta) for entry in later_edits)
+        target = f"stock-door:BasicDoor_Master_BP_C {AREA}.Observitory_P:PersistentLevel.BasicDoor_Master_BP_C_1|open"
+        door = "\t".join(("native-stock-door-press", *SCOPE, "1", target)).encode("ascii")
+        native_fifo.append(door)
+        self.assertEqual(bridge.stock_door_presses(), [])
+        self.assertTrue(await relay.poll(client, True))
+        self.assertEqual(bridge.stock_door_presses(), [(*SCOPE, 1, target)])
+        self.assertTrue(await relay.poll(client, True))
+        self.assertEqual(list(relay.pending), [shot, contact, *later_edits])
+        self.assertEqual(sent, [shot.operation(NAMESPACE)])
+
+        self.assertFalse(await relay.poll(client, False))
+        response_lost.set()
+        self.assertTrue(await relay.task)
+        self.assertTrue(await relay.poll(client, True))
+        self.assertGreater(relay.next_retry, time.monotonic())
+        relay.next_retry = 0.0
+        await relay.flush(client)
+        self.assertEqual(sent, [entry.operation(NAMESPACE) for entry in (shot, shot, contact, *later_edits)])
+        self.assertFalse(relay.pending)
 
     async def test_consumable_settles_once_in_the_exact_retained_save(self):
         event = consumable.ConsumableInput(SCOPE, 1, MEAL.replace("|2|", "|1|"))

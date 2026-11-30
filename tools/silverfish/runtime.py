@@ -90,7 +90,7 @@ from .native_quest_catalog import parse as parse_quest_catalog
 from .native_roster import Assignment
 from .travel import CROSSROADS, SCIENTIST_SHOP
 from . import udp_ownership
-from .local_bridge import CRATE_OUTCOME_INPUT_LIMIT, SPATIAL_CUE_RECEIPT_BYTES
+from .local_bridge import CRATE_OUTCOME_INPUT_LIMIT, INPUT_CAPACITY, SPATIAL_CUE_RECEIPT_BYTES
 
 REPO = Path(__file__).resolve().parents[2]
 MOD_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -1410,9 +1410,10 @@ class Bridge:
             # callbacks a turn before processing another batch.
             await asyncio.sleep(0)
 
-    def _take_local_inputs(self, pending: deque[bytes]) -> list[bytes]:
+    def _take_local_inputs(self, pending: deque[bytes], *, limit: int | None = None) -> list[bytes]:
         # Keep unread interaction, combat, and travel inputs in the native FIFO until their collectors have room.
-        room = 64 - max(len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
+        room = INPUT_CAPACITY - max(
+                        len(self._local_interaction_records), len(self._local_crate_records), len(self._local_door_confirmations),
                         len(self._local_door_presses), len(self._local_resident_power_presses),
                         len(self._local_resident_mindcore_presses),
                         len(self._local_resident_tape_presses),
@@ -1512,6 +1513,8 @@ class Bridge:
                         self._local_held_aim = (*fields[1:4], _held_input_sequence(fields[4]), fields[5])
                 else:
                     self._local_interaction_records.append(record)
+        if limit is not None and limit < len(pending):
+            return [pending.popleft() for _ in range(limit)]
         records = list(pending)
         pending.clear()
         return records
@@ -1561,9 +1564,9 @@ class Bridge:
     def native_crate_inputs(self) -> list[bytes]:
         return self._take_local_inputs(self._local_crate_records)
 
-    def resident_personal_inputs(self) -> list[native_inventory_layout.PersonalInput]:
+    def resident_personal_inputs(self, *, limit: int | None = None) -> list[native_inventory_layout.PersonalInput]:
         records = []
-        for record in self._take_local_inputs(self._local_personal_inventory_records):
+        for record in self._take_local_inputs(self._local_personal_inventory_records, limit=limit):
             if entry := (native_inventory_layout.parse_input(record) or native_resident_consumable.parse_input(record)
                          or native_sealed_package.parse_input(record)
                          or native_resident_passives.parse_input(record)

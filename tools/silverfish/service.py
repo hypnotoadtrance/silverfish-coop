@@ -9902,6 +9902,7 @@ class Client:
                 await self.project_world_loot()
             personal_pending = await self.guest_personal_actions.poll(self, active and inventory_ready)
             if (not await self.cooked_meals.sync(self, active)
+                    and not self.bridge.resident_personal_input_pending()
                     and self.guest_personal_actions.can_project_health(self.gameplay.get(native_guest_ui.HEALTH))):
                 await self.guest_ui.sync_health(self, active)
             if active and self.last_game.get("map") == self.expected_zone and time.monotonic() - self.gameplay_seen < 2:
