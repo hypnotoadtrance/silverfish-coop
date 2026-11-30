@@ -19,6 +19,7 @@ HOLD_REQUEST = "b-stock-guest-prop-hold-request"
 HOLD_WINDOW_NS = 3_000_000_000
 HOLD_PAIR_GAP_NS = 150_000_000
 MAX_HOLD_SAMPLES = 32
+MAX_RELEASE_SAMPLES = 96
 # Allow 1 KiB per bounded body and handle sample and 4 KiB for the visit and grip metadata.
 HOLD_MANIFEST_BYTES = (MAX_HOLD_SAMPLES + 4) * 1024
 
@@ -179,6 +180,43 @@ async def _observe_stable(fixture, pawn, accept, label):
     return await _observe(fixture, pawn, stable, label)
 
 
+async def _observe_release(fixture, pawn, shared, identity, side, receipt, turned, *, peer_drop=None):
+    """Retain each seat's exact released body samples before either fixture restores its staging."""
+    host = side == "b"
+    samples, previous = [], None
+    dropped = None
+    try:
+        # The host starts observing as soon as it accepts the stock drop. Give
+        # the guest time to receive that receipt and finish its own sample.
+        async with asyncio.timeout(9 if host else 7):
+            while len(samples) < MAX_RELEASE_SAMPLES:
+                began = time.monotonic_ns()
+                pose = await _body(fixture, pawn)
+                ended = time.monotonic_ns()
+                qualifies = (_free(pose) and pose["role"] == (3 if host else 1) and pose["movement"]
+                             and (not host or pose["replicated"]) and math.hypot(*pose["velocity"]) < 12
+                             and math.dist(pose["position"], turned["position"]) > 35)
+                settled = qualifies and previous is not None and _body_converged(previous, pose, distance=4)
+                samples.append({"began_ns": began, "ended_ns": ended, "pose": pose, "settled": settled})
+                previous = pose if qualifies else None
+                peer = peer_drop.result() if settled and peer_drop is not None and peer_drop.done() else None
+                if peer is not None:
+                    assert (peer["lease"], peer["release_sequence"]) == (receipt["lease"], receipt["sequence"]), peer
+                if settled and (peer_drop is None or peer and _body_converged(pose, peer["pose"], distance=35)):
+                    dropped = pose
+                    return dropped
+                await asyncio.sleep(.10)
+    except TimeoutError:
+        pass
+    finally:
+        _write(shared, f"{side}-stock-guest-prop-release-samples", identity, lease=receipt["lease"],
+               release_sequence=receipt["sequence"], actor=receipt["actor"], dropped=dropped, samples=samples)
+    last = samples[-1]["pose"] if samples else None
+    settled_count = sum(row["settled"] for row in samples)
+    raise AssertionError(f"Guest typewriter release did not settle and converge on seat {side}: "
+                         f"{settled_count}/{len(samples)} independently settled samples, last body {last!r}")
+
+
 def _stock_target(client, serial=None, moved_from=None):
     grip = client.last_game.get(native_prop_carry.TARGET, {})
     pose = grip.get("pose", ())
@@ -321,10 +359,12 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
 
     await wait_for(lambda: _stock_target(client, grip["grab"]) is None,
                    "retirement of the released typewriter grip", timeout=5)
-    dropped = await _observe_stable(fixture, "local", lambda pose: _free(pose) and pose["role"] == 1
-                                    and math.dist(pose["position"], turned["position"]) > 35,
-                                    "settled guest release")
-    _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped)
+    host_release = (await _read(shared, "b-stock-guest-prop-release", identity))["receipt"]
+    assert (host_release["actor"], host_release["lease"], host_release["edge"]) == (FULL_ACTOR, lease, "drop")
+    assert host_release["sequence"] > serial and host_release["release_pose_applied"] is True, host_release
+    dropped = await _observe_release(fixture, "local", shared, identity, "a", host_release, turned)
+    _write(shared, "a-stock-guest-prop-dropped", identity, pose=dropped, lease=lease,
+           release_sequence=host_release["sequence"])
     remote = await _read(shared, "b-stock-guest-prop-proof", identity)
     assert remote["verified"] is True and _body_converged(dropped, remote["dropped"], distance=35), remote
     assert fingerprint(client.bridge.process.profile) == before
@@ -410,11 +450,13 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
                                  "the host to accept this guest's typewriter release", timeout=9)
         _write(shared, "b-stock-guest-prop-release", identity, receipt=release)
         assert release.get("release_pose_applied") is True, release
-        local_drop = await _read(shared, "a-stock-guest-prop-dropped", identity)
-        dropped = await _observe_stable(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3
-                                        and math.dist(pose["position"], turned["position"]) > 35
-                                        and _body_converged(pose, local_drop["pose"], distance=35),
-                                        "settled host release")
+        peer_drop = asyncio.create_task(_read(shared, "a-stock-guest-prop-dropped", identity))
+        try:
+            dropped = await _observe_release(fixture, pawn, shared, identity, "b", release, turned, peer_drop=peer_drop)
+        finally:
+            if not peer_drop.done():
+                peer_drop.cancel()
+            await asyncio.gather(peer_drop, return_exceptions=True)
     except BaseException as error:
         failure = error
         try:
