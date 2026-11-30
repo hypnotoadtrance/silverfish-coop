@@ -241,8 +241,6 @@ def _paired_hold_samples(host_samples, guest_samples):
 async def prove_guest_stock_prop(shared, fixture, client, identity):
     assert identity["map"] == CROSSROADS
     before = fingerprint(client.bridge.process.profile)
-    origin = await _observe(fixture, "local", _free, "guest baseline")
-    _write(shared, "a-stock-guest-prop-initial", identity, pose=origin)
     failure = None
     lease = serial = None
     try:
@@ -250,6 +248,13 @@ async def prove_guest_stock_prop(shared, fixture, client, identity):
             staged = await _read(shared, f"b-stock-guest-prop-stage-{attempt}", identity)
 
             where = await await_stock_guest_prop_approach(client, staged["position"], identity=identity)
+            if attempt == 0:
+                origin = await _observe_stable(
+                    fixture, "local",
+                    lambda pose: _free(pose) and pose["role"] == 1 and pose["movement"]
+                    and _body_converged(pose, staged["pose"], distance=30),
+                    "guest baseline near the host's unheld body")
+                _write(shared, "a-stock-guest-prop-initial", identity, pose=origin)
             reply = await _fixture(fixture, 98)
             _write(shared, f"a-stock-guest-prop-attempt-{attempt}", identity, reply=reply, guest_position=where)
             if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
@@ -341,14 +346,19 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
                      and type(event.get("sequence")) is int and event["sequence"] > after
                      and (exact_serial is None or event["sequence"] == exact_serial)), None)
 
-    origin = await _observe(fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3, "host baseline")
-    await _read(shared, "a-stock-guest-prop-initial", identity)
+    origin = await _observe_stable(
+        fixture, pawn, lambda pose: _free(pose) and pose["role"] == 3 and pose["replicated"] and pose["movement"],
+        "host unheld body")
     failure = grab = None
     try:
         for attempt in range(ATTEMPTS):
             position = await stage_stock_guest_prop(fixture, pawn)
-            _write(shared, f"b-stock-guest-prop-stage-{attempt}", identity, position=position, host_guest_pawn=pawn)
-            opened = await _read(shared, f"a-stock-guest-prop-attempt-{attempt}", identity)
+            _write(shared, f"b-stock-guest-prop-stage-{attempt}", identity,
+                   position=position, pose=origin, host_guest_pawn=pawn)
+            if attempt == 0:
+                local = await _read(shared, "a-stock-guest-prop-initial", identity, timeout=16)
+                assert _body_converged(local["pose"], origin, distance=30), local
+            opened = await _read(shared, f"a-stock-guest-prop-attempt-{attempt}", identity, timeout=12)
             reply = opened["reply"]
             if not reply.startswith("stock_guest_prop_fixture_focus_missed"):
                 break

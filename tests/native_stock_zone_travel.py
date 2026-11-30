@@ -2636,17 +2636,46 @@ async def stock_host_prop_fixture(fixture, action):
         while (raw := await fixture.action(action, "local")) == b"zone_fixture_pause_lease_unavailable":
             await asyncio.sleep(.1)
     rows = raw.decode("ascii").split("\t")
-    tag = {93: "stock-host-prop-grabbed", 94: "stock-host-prop-sample", 95: "stock-host-prop-released"}[action]
+    tag = {93: "stock-host-prop-grabbed", 94: "stock-host-prop-sample", 95: "stock-host-prop-released",
+           189: "stock-host-prop-impulsed"}[action]
     assert rows[:2] == [tag, STOCK_HOST_PROP_ACTOR], (action, raw)
     if action != 94:
         assert len(rows) == 2, raw
         return
-    assert len(rows) == 13 and all(value in {"0", "1"} for value in rows[8:12]), raw
+    assert len(rows) == 17 and all(value in {"0", "1"} for value in (*rows[8:12], rows[13])), raw
     values = tuple(map(float, rows[2:8]))
-    assert all(math.isfinite(value) for value in values) and rows[12] in {"0", "1", "2", "3"}, raw
+    velocity = tuple(map(float, rows[14:17]))
+    assert all(math.isfinite(value) for value in (*values, *velocity)) and rows[12] in {"0", "1", "2", "3"}, raw
     return dict(actor=rows[1], location=values[:3], rotation=values[3:], held=rows[8] == "1",
                 replicated=rows[9] == "1", movement=rows[10] == "1", local_grip=rows[11] == "1",
-                role=int(rows[12]))
+                role=int(rows[12]), owned=rows[13] == "1", velocity=velocity)
+
+
+def stock_prop_enrolled_and_free(pose, *, host):
+    return (pose["role"] == (3 if host else 1) and pose["movement"] and (pose["replicated"] or not host)
+            and not pose["held"] and not pose["owned"] and not pose["local_grip"]
+            and math.hypot(*pose["velocity"]) < 12)
+
+
+def stock_prop_pose_matches(pose, other):
+    return (math.dist(pose["location"], other["location"]) <= 30
+            and all(abs(math.remainder(left - right, 360)) <= 15
+                    for left, right in zip(pose["rotation"], other["rotation"], strict=True)))
+
+
+async def settled_stock_host_prop(fixture, *, host, label, accepts=lambda pose: True):
+    pose = previous = None
+    try:
+        async with asyncio.timeout(12):
+            while True:
+                pose = await stock_host_prop_fixture(fixture, 94)
+                ready = stock_prop_enrolled_and_free(pose, host=host) and accepts(pose)
+                if ready and previous and math.dist(pose["location"], previous["location"]) <= 4:
+                    return pose
+                previous = pose if ready else None
+                await asyncio.sleep(.12)
+    except TimeoutError as error:
+        raise AssertionError(f"{label} did not settle with an enrolled unheld typewriter: {pose!r}") from error
 
 
 async def host_prop_at(fixture, target, origin, *, distance=70):
@@ -2668,22 +2697,32 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
 
     match = lambda row: quick_slot_match(identity, row)
     initial = fingerprint(client.bridge.process.profile)
-    origin = await stock_host_prop_fixture(fixture, 94)
-    assert not origin["held"] and not origin["local_grip"], origin
-    runtime.write_json(shared / "a-stock-host-prop-initial.json", {**identity, "pose": origin})
-    staged = await message(shared / "b-stock-host-prop-observer-stage.json", match, timeout=12)
+    staged = await message(shared / "b-stock-host-prop-observer-stage.json", match, timeout=17)
     where = await await_stock_guest_prop_approach(client, staged["position"], identity=identity)
-    runtime.write_json(shared / "a-stock-host-prop-observer-ready.json", {**identity, "position": where})
+    origin = await settled_stock_host_prop(fixture, host=False, label="The guest's starting body",
+                                           accepts=lambda pose: stock_prop_pose_matches(pose, staged["pose"]))
+    runtime.write_json(shared / "a-stock-host-prop-initial.json", {**identity, "pose": origin, "position": where})
+
+    unheld = await message(shared / "b-stock-host-prop-unheld.json", match, timeout=18)
+    assert unheld["input"] == "host-impulse" and stock_prop_pose_matches(origin, unheld["origin"]), unheld
+    settled_unheld = await settled_stock_host_prop(
+        fixture, host=False, label="The guest's body after the unheld host impulse",
+        accepts=lambda pose: math.dist(pose["location"], origin["location"]) >= 20
+        and stock_prop_pose_matches(pose, unheld["pose"]))
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-stock-host-prop-unheld.json", {
+        **identity, "verified": True, "input": unheld["input"], "origin": origin, "pose": settled_unheld,
+    })
 
     held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
-    observed = await host_prop_at(fixture, held["pose"], origin["location"])
+    observed = await host_prop_at(fixture, held["pose"], settled_unheld["location"])
     runtime.write_json(shared / "a-stock-host-prop-held.json", {**identity, "pose": observed})
 
     dropped = await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
-    settled = await host_prop_at(fixture, dropped["pose"], origin["location"])
+    settled = await host_prop_at(fixture, dropped["pose"], settled_unheld["location"])
     assert not settled["local_grip"] and fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-proof.json", {
-        **identity, "verified": True, "origin": origin, "held": observed, "dropped": settled,
+        **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed, "dropped": settled,
     })
 
 
@@ -2693,26 +2732,38 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
     match = lambda row: quick_slot_match(identity, row)
     revision = checkpoint(engine)["revision"]
     initial = fingerprint(engine.profile, engine.session_directory)
-    origin = await stock_host_prop_fixture(fixture, 94)
-    guest = await message(shared / "a-stock-host-prop-initial.json", match, timeout=10)
-    assert origin["role"] == 3 and not origin["held"] and not origin["local_grip"], origin
-    assert math.dist(origin["location"], guest["pose"]["location"]) < 30, (origin, guest)
+    starting_pose = await settled_stock_host_prop(fixture, host=True, label="The host's starting body")
 
     failure = None
     try:
         position = await stage_stock_guest_prop(fixture, pawn)
         runtime.write_json(shared / "b-stock-host-prop-observer-stage.json", {
-            **identity, "position": position, "host_guest_pawn": pawn,
+            **identity, "position": position, "host_guest_pawn": pawn, "pose": starting_pose,
         })
-        ready = await message(shared / "a-stock-host-prop-observer-ready.json", match, timeout=10)
+        ready = await message(shared / "a-stock-host-prop-initial.json", match, timeout=20)
+        origin = await settled_stock_host_prop(fixture, host=True, label="The host body before the impulse")
         assert math.dist(ready["position"], position) < 65, ready
+        assert stock_prop_pose_matches(origin, ready["pose"]), (origin, ready)
+
+        await stock_host_prop_fixture(fixture, 189)
+        settled_unheld = await settled_stock_host_prop(
+            fixture, host=True, label="The host body after the unheld impulse",
+            accepts=lambda pose: 25 <= math.dist(pose["location"], origin["location"]) <= 160)
+        runtime.write_json(shared / "b-stock-host-prop-unheld.json", {
+            **identity, "input": "host-impulse", "origin": origin, "pose": settled_unheld,
+        })
+        witness = await message(shared / "a-stock-host-prop-unheld.json", match, timeout=15)
+        assert witness["verified"] and stock_prop_pose_matches(settled_unheld, witness["pose"]), witness
+        assert checkpoint(engine)["revision"] == revision
+        assert fingerprint(engine.profile, engine.session_directory) == initial
+
         await stock_host_prop_fixture(fixture, 93)
         try:
             async with asyncio.timeout(8):
                 while True:
                     held = await stock_host_prop_fixture(fixture, 94)
                     if (held["held"] and held["local_grip"] and held["replicated"] and held["movement"]
-                            and math.dist(held["location"], origin["location"]) > 15):
+                            and math.dist(held["location"], settled_unheld["location"]) > 15):
                         break
                     await asyncio.sleep(.1)
             runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
@@ -2749,7 +2800,7 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
     assert checkpoint(engine)["revision"] == revision
     assert fingerprint(engine.profile, engine.session_directory) == initial
     runtime.write_json(shared / "b-stock-host-prop-proof.json", {
-        **identity, "verified": True, "origin": origin, "held": held, "dropped": current,
+        **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": held, "dropped": current,
     })
 
 
@@ -3252,7 +3303,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             from ._native_stock_door_live_fixture import run_optional
 
             await run_optional(shared, identity, "a", prove_guest_host_prop(shared, fixture, client, identity),
-                               name="host-prop")
+                               name="host-prop", timeout=75)
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_guest_prop_proof_fixture import prove_guest_stock_prop
@@ -3956,7 +4007,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             from ._native_stock_door_live_fixture import run_optional
 
             await run_optional(shared, guest, "b", prove_host_local_prop(shared, fixture, engine, guest, pawn, checkpoint),
-                               name="host-prop")
+                               name="host-prop", timeout=75)
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_guest_prop_proof_fixture import prove_host_stock_guest_prop

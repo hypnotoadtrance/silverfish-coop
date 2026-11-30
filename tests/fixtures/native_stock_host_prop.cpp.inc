@@ -11,6 +11,8 @@ namespace
     constexpr auto host_prop_handle = STR("/Script/Engine.PhysicsHandleComponent");
     constexpr auto host_prop_mesh = STR("/Script/Engine.StaticMeshComponent");
     constexpr auto host_prop_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+    constexpr unsigned stock_host_prop_impulse_action = 189;
+    constexpr FixtureVector host_prop_authored_site{-5115., -4817., 747.};
 
     bool stock_host_prop_fixture_enabled()
     {
@@ -70,6 +72,22 @@ namespace
         return angles;
     }
 
+    bool stock_host_prop_impulse(U::UObject* mesh)
+    {
+        constexpr auto bone = sizeof(FixtureVector);
+        constexpr auto change = bone + sizeof(U::FName);
+        melee_calls::Call play{mesh, STR("/Script/Engine.PrimitiveComponent:AddImpulse"), 3, change + 1};
+        auto* bone_name = play.param<U::FNameProperty>(STR("BoneName"), bone, sizeof(U::FName));
+        if (!bone_name || play.target->GetReturnProperty() ||
+            !play.structure(STR("Impulse"), 0, bone, STR("/Script/CoreUObject.Vector")) ||
+            !play.set_bool(STR("bVelChange"), change, true)) return false;
+        // Nudge toward the open side of the table so the same prop remains usable for the carry checks.
+        play.copy_at(0, FixtureVector{0., -145., 185.});
+        play.copy_at(bone, U::FName{});
+        play.invoke(mesh);
+        return true;
+    }
+
     std::string stock_host_prop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -101,21 +119,50 @@ namespace
             (host && local_role->GetPropertyValueInContainer(actor) != 3))
             return "stock_host_prop_fixture_stock_body_state_unavailable";
         const bool held_here = object_field(pawn, STR("HeldObject")) == actor && *gripped == mesh;
+        auto* other_holder = field<U::FObjectProperty>(actor, STR("Holding Actor"));
+        if (!other_holder) return "stock_host_prop_fixture_stock_body_owner_unavailable";
+        const bool owned = object_field(actor, STR("Holding Actor")) != nullptr;
         const auto label = RC::to_utf8_string(host_prop_path);
         if (request.action == 94)
         {
             const auto angles = stock_host_prop_angles(mesh);
-            if (!angles) return "stock_host_prop_fixture_stock_body_rotation_unavailable";
-            return std::format("stock-host-prop-sample\t{}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{}\t{}\t{}\t{}\t{}",
+            const auto velocity = stock_melee_velocity(mesh);
+            if (!angles || !velocity) return "stock_host_prop_fixture_stock_body_motion_unavailable";
+            return std::format("stock-host-prop-sample\t{}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}"
+                "\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
                 label, (*center)[0], (*center)[1], (*center)[2], (*angles)[0], (*angles)[1], (*angles)[2],
                 *held_flag ? 1 : 0, *replicates ? 1 : 0, *movement ? 1 : 0, held_here ? 1 : 0,
-                local_role->GetPropertyValueInContainer(actor));
+                local_role->GetPropertyValueInContainer(actor), owned ? 1 : 0,
+                (*velocity)[0], (*velocity)[1], (*velocity)[2]);
         }
 
         const auto roster = session::observe_host_roster(world, host_prop_map, controller, pawn, 1);
         if (!roster.roster || roster.roster->guests.size() != 1 ||
             roster.roster->guests.front().state != session::RosterMemberState::ready)
             return "stock_host_prop_fixture_exact_host_party_required";
+        if (request.action == stock_host_prop_impulse_action)
+        {
+            const auto& guest = roster.roster->guests.front();
+            const auto speed = stock_melee_velocity(mesh);
+            const auto site_gap = std::hypot((*center)[0] - host_prop_authored_site[0],
+                (*center)[1] - host_prop_authored_site[1], (*center)[2] - host_prop_authored_site[2]);
+            if (site_gap > 175.) return "stock_host_prop_fixture_impulse_outside_authored_site";
+            if (!*replicates || !*movement) return "stock_host_prop_fixture_impulse_unpublished_body";
+            if (*held_flag || owned || *gripped || object_field(pawn, STR("HeldObject")) ||
+                !live(guest.pawn) || object_field(guest.pawn, STR("HeldObject")) ||
+                !speed || std::hypot((*speed)[0], (*speed)[1], (*speed)[2]) >= 12.)
+                return "stock_host_prop_fixture_impulse_body_busy";
+            const auto bone = sizeof(U::FName);
+            melee_calls::Call simulating{mesh, STR("/Script/Engine.SceneComponent:IsSimulatingPhysics"), 2, bone + 1};
+            auto* result = simulating.param<U::FBoolProperty>(STR("ReturnValue"), bone, 1, true);
+            if (!result || !simulating.param<U::FNameProperty>(STR("BoneName"), 0, bone))
+                return "stock_host_prop_fixture_impulse_simulation_unavailable";
+            simulating.copy_at(0, U::FName{});
+            simulating.invoke(mesh);
+            if (!result->GetPropertyValueInContainer(simulating.data.data()) || !stock_host_prop_impulse(mesh))
+                return "stock_host_prop_fixture_impulse_unavailable";
+            return std::format("stock-host-prop-impulsed\t{}", label);
+        }
         auto* camera = object_field(pawn, STR("Camera"));
         if (!exact(camera, STR("/Script/Engine.CameraComponent")) || camera->GetOuterPrivate() != pawn ||
             object_field(pawn, STR("Controller")) != controller)
