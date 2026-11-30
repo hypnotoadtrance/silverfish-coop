@@ -1255,22 +1255,21 @@ async def prove_guest_shot_contact(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     baseline = await message(shared / "b-stock-shot-contact-baseline.json", match, timeout=8)
     guid = baseline["guid"]
-    start = len(worker_events(client.control))
     stock = await fixture.action(34, guid)
     actual = stock.split(b"\t")
     assert actual[:4] == [b"stock-resident-shot", guid.encode("ascii"), b"7", b"6"] and len(actual) == 5, stock
     sequence = int(actual[4])
     runtime.write_json(shared / "a-stock-shot-contact-fired.json", {**identity, "shot_sequence": sequence})
-    contact = await wait_for(lambda: next((row for row in worker_events(client.control)[start:]
-                                           if row.get("event", "").startswith("native_weapon_contact_")), None),
-                             "the contact of the actual stock projectile", timeout=12)
-    assert contact["event"] == "native_weapon_contact_relayed", contact
     outcome = await message(shared / "b-stock-shot-contact-applied.json", match, timeout=12)
     proof = outcome["contact"]
     firing, item, target, *_ = native_resident_combat.parse_body(native_resident_combat.CONTACT, proof["contact"],
                                                                 proof["sequence"])
     assert (firing, item, target) == (sequence, guid, baseline["target"]), outcome
-    assert (proof["sequence"], proof["operation_id"]) == (contact["sequence"], contact["operation_id"]), contact
+    # The event tail can rotate while the shot is in flight, so match the operation instead of its list position.
+    await wait_for(lambda: next((row for row in worker_events(client.control)
+                                if (row.get("event"), row.get("sequence"), row.get("operation_id"))
+                                == ("native_weapon_contact_relayed", proof["sequence"], proof["operation_id"])), None),
+                   "the contact of the actual stock projectile", timeout=8)
     requested = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
     replay = await client.gameplay_action(native_resident_combat.CONTACT, proof["operation_id"], requested)
     assert replay[native_resident_combat.ContactInput.result_key] == proof, replay
