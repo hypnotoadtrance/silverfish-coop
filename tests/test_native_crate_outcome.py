@@ -275,14 +275,19 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         owner = (session, self.epoch, scope, OBSERVATORY, pawn)
         body = "\t".join(owner)
         crate = f"native-resident-crate-press\t{body}\t7\t{self.crate}".encode()
+        host = f"native-resident-crate-host\t{scope}\t{OBSERVATORY}\t{pawn}\t9\t{self.crate}".encode()
         pickup = f"native-resident-world-loot-press\t{body}\t{projection}\t{identity}\t8".encode()
         records = [crate, pickup, crate.replace(b"Pawn", b"Wrong").replace(b"_FP_", b"_AI_"),
-                   pickup.replace(b"\t8", b"\t0"), b"interact\t3"]
+                   pickup.replace(b"\t8", b"\t0"), host, host.replace(b"\t9\t", b"\t0\t"),
+                   host.replace(scope.encode(), b"0" * 32), b"interact\t3"]
         bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records),
                                              read_input=lambda limit: [records.pop(0) for _ in range(min(limit, len(records)))])
         self.assertEqual(bridge.resident_crate_presses(), [(*owner, 7, self.crate, None)])
         self.assertTrue(bridge.stock_interaction_ready())
         self.assertEqual(bridge.resident_world_loot_presses(), [(*owner, projection, identity, 8)])
+        self.assertTrue(bridge.resident_host_crate_ready())
+        self.assertEqual(bridge.resident_host_crate_presses(), [(scope, OBSERVATORY, pawn, 9, self.crate)])
+        self.assertFalse(bridge.resident_host_crate_ready())
         self.assertEqual(len(bridge.interactions()), 1)
         self.assertFalse(bridge.stock_interaction_ready())
 

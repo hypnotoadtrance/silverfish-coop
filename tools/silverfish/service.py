@@ -345,6 +345,8 @@ class Host:
         self.resident_placed_pickups = native_resident_placed_pickup.HostClaims()
         self.resident_drops = resident_drops.HostDrops()
         self.resident_drop_inputs = deque()
+        self.resident_crate_press = None
+        self.resident_crate_seen = (None, 0)
         self.resident_placed_inputs = deque(maxlen=_LOCAL_STOCK_INPUT_BACKLOG)
         self.processed_stock_enemy_drops = set()
         self.stock_drop_input = native_host_stack_drop.HostDropInput()
@@ -5326,6 +5328,50 @@ class Host:
             except (OSError, RuntimeError, ValueError) as error:
                 self.control.event("native_resident_broker_station_refused", sequence=sequence, reason=str(error))
 
+    async def service_resident_host_crates(self, bridge):
+        game = self.last_game
+        seat = (game.get("save_scope"), game.get("map"), game.get("pawns", {}).get("local", {}).get("name"))
+        epoch = self.zone_epoch
+        scope = (*seat, epoch)
+        if self.resident_crate_seen[0] != scope:
+            self.resident_crate_press = None
+            self.resident_crate_seen = (scope, 0)
+        incoming = bridge.resident_host_crate_presses()
+        if (not self.native_loot_input or not self.resident_native_host or not all(scope)
+                or self.stopping or self.transitioning or self.native_checkpoint_unsafe or self.party["wipe"]
+                or self.party["players"].get("host", {}).get("downed") is not False or game.get("state") != "hosting"):
+            return
+        now = time.monotonic()
+        for *owner, sequence, crate in incoming:
+            if tuple(owner) == seat and sequence > self.resident_crate_seen[1]:
+                self.resident_crate_seen = (scope, sequence)
+                self.resident_crate_press = (sequence, crate, now + 1.)
+        if not self.resident_crate_press:
+            return
+        sequence, crate, expires = self.resident_crate_press
+        self.resident_crate_press = None
+        if now >= expires:
+            return
+        operation = uuid.uuid5(uuid.NAMESPACE_OID,
+                               f"{self.control.generation}:{epoch}:{seat[0]}:host-crate:{sequence}:{crate}").hex
+        source = "resident_stock_input"
+        try:
+            result = await native_loot.perform(
+                self, bridge, "host", "open", crate, operation, defer_save=True, resident_press=sequence,
+            )
+            if result.get("native_loot_roll", {}).get("id") != operation:
+                # A peer can submit the stock result before this local press reaches the ledger.
+                raise party.RuleError("native_loot_crate_already_open")
+        except (OSError, RuntimeError, ValueError) as error:
+            if str(error) == "native_loot_bridge_busy" and not self.native_checkpoint_unsafe:
+                self.resident_crate_press = (sequence, crate, expires)
+                return
+            self.control.event("native_stock_crate_interaction_rejected", sequence=sequence,
+                               operation_id=operation, crate=crate, input_source=source, reason=str(error))
+        else:
+            self.control.event("native_stock_crate_interaction", sequence=sequence, operation_id=operation,
+                               crate=crate, entry="stock", input_source=source)
+
     async def service_resident_inventory_drops(self, bridge):
         await self.resident_drops.reconcile(self, bridge)
         game = self.last_game
@@ -5373,18 +5419,39 @@ class Host:
             if (scope, owner_map, donor) != seat:
                 continue
             try:
-                action, drop_id = self.world_loot.claim_target(game, target)
+                action, claim = self.world_loot.claim_target(game, target)
                 if action == native_guest_drop_record.PICKUP_ACTION:
                     operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:stock-drop-claim:{target}").hex
                     await self.resident_drops.perform(self, bridge, "host", resident_drops.CLAIM,
-                                                      f"{epoch}@{drop_id}", operation)
+                                                      f"{epoch}@{claim}", operation)
+                elif action == native_world_loot.CRATE_CLAIM:
+                    guid, _, crate = claim.partition("@")
+                    origin = self.party.get(native_loot.STATE_KEY, {}).get(crate, {}).get("id")
+                    if not origin or native_world_loot.crate_identity(origin, guid) != target[1]:
+                        raise party.RuleError("native_loot_origin_changed")
+                    operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:stock-crate-claim:{target}").hex
+                    result = await native_loot.perform(self, bridge, "host", "claim", f"{claim}@{origin}@{epoch}",
+                                                       operation, defer_save=True, resident=True)
+                    self.control.event("local_interaction", operation_id=operation, **result)
+                    # The authoritative stock save was already updated by the claim.
+                    # Retiring this visual actor never reapplies the item to any inventory.
+                    current = self.last_game
+                    try:
+                        retired = await self.world_loot.retire_claim(bridge, current, target, resident=metadata)
+                    except (OSError, RuntimeError, TimeoutError) as error:
+                        self.control.event("native_world_loot_retirement_deferred", reason=str(error))
+                    else:
+                        if self.last_game is current:
+                            self.last_game = retired
             except party.RuleError as error:
                 if str(error) != resident_drops.PENDING:
                     self.control.event("native_resident_inventory_drop_refused", reason=str(error))
         rows = self.resident_drops.view(self, "host")
+        game = self.last_game
+        rolls = native_loot.published(self.party.get(native_loot.STATE_KEY, {}), area, game=game)
         try:
             projected = await self.world_loot.sync(
-                bridge, game, {}, self.control.generation, epoch, active=True, resident=metadata, player_drops=rows,
+                bridge, game, rolls, self.control.generation, epoch, active=True, resident=metadata, player_drops=rows,
                 resident_drop_actors={key: row["local_actor"] for key, row in rows.items() if "local_actor" in row},
                 resident_drop_motion={key: row["moving"] for key, row in rows.items() if "moving" in row})
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
@@ -5514,6 +5581,8 @@ class Host:
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
             if self.mindcore_carry:
                 self.mindcore_carry.maintain()
+            if not self.stopping and self.native_loot_input:
+                await self.service_resident_host_crates(bridge)
             if not self.stopping and self.last_game.get(resident_drops.CAPABILITY):
                 await self.service_resident_inventory_drops(bridge)
             buried_pending = self.last_game.get("native_buried_birth_pending")
@@ -5586,7 +5655,10 @@ class Host:
                     self.zone_epoch, self.avatar_looks.rows(self, host_look=False))
             self.publish_host_status(transport, bridge)
             if not self.stopping:
-                await bridge.wait_for_interaction(.25, wake_event=self.native_request_ready)
+                await bridge.wait_for_interaction(
+                    .25, wake_event=self.native_request_ready,
+                    wake_if=bridge.resident_host_crate_ready if self.native_loot_input else None,
+                )
 
     async def run_session(self, bridge: Bridge, transport, invites, *, pause_exit=None) -> None:
         wire_board = native_wire_board.WireBoardView(bridge, self.control) if self.wire_board_enabled else None

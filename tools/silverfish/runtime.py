@@ -1164,12 +1164,16 @@ def _parse_local_stock_loot(raw: str, request: tuple[str, ...], *, opening: bool
         raise RuntimeError("The local stock loot reply did not match the request")
     if ack[2] == "error" and len(rows) == 2:
         raise RuntimeError(ack[3] or "The game declined the stock loot request")
-    if len(request) != (6 if opening else 4) or ack[2] != "accepted" or len(rows) < 3 or len(rows[2]) != 17:
+    resident_open = opening and len(request) == 8
+    valid_request = ((len(request) == 6 or (resident_open and _held_input_sequence(request[6])))
+                     if opening else len(request) == 4)
+    if not valid_request or ack[2] != "accepted" or len(rows) < 3 or len(rows[2]) != 17:
         raise RuntimeError("The local stock loot reply was incomplete")
     row = rows[2]
     pawn, crate = request[2:4]
     if (row[0:2] != ["native-loot", "open" if opening else "inspect"] or row[3:5] != [crate, pawn]
-            or any(row[index] not in ("0", "1") for index in (5, 7, 8, 13, 16)) or row[15] != "0"):
+            or any(row[index] not in ("0", "1") for index in (5, 7, 8, 13, 16)) or row[15] != "0"
+            or (resident_open and (row[2] != request[7] or native_loot.crate_area(crate) != request[7]))):
         raise RuntimeError("The local stock loot reply had an invalid scope or result")
     if opening:
         if (request[5] != "memory-escrow" or row[6] == "unlocked"
@@ -1270,6 +1274,7 @@ class Bridge:
         self._guest_update_wakeup = asyncio.Event()
         self._local_crate_records = deque(maxlen=64)
         self._local_resident_crate_presses: deque[bytes] = deque()
+        self._local_resident_host_crate_presses: deque[bytes] = deque()
         self._local_resident_loot_presses: deque[bytes] = deque()
         self._local_resident_placed_presses: deque[bytes] = deque()
         self._local_resident_drop_inputs: deque[bytes] = deque()
@@ -1384,7 +1389,7 @@ class Bridge:
                         len(self._local_resident_tape_presses),
                         len(self._local_resident_sealed_host),
                         len(self._local_resident_ladder_records),
-                        len(self._local_resident_crate_presses),
+                        len(self._local_resident_crate_presses), len(self._local_resident_host_crate_presses),
                         len(self._local_resident_loot_presses), len(self._local_resident_placed_presses),
                         len(self._local_resident_drop_inputs), len(self._local_resident_host_drop_presses),
                         len(self._local_resident_drop_motion), len(self._local_resident_transport_inputs),
@@ -1407,6 +1412,8 @@ class Bridge:
                     self._local_resident_ladder_records.append(record)
                 elif record.startswith(b"native-resident-crate-press\t"):
                     self._local_resident_crate_presses.append(record)
+                elif record.startswith(b"native-resident-crate-host\t"):
+                    self._local_resident_host_crate_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-press\t"):
                     self._local_resident_loot_presses.append(record)
                 elif record.startswith(b"native-resident-world-loot-host\t"):
@@ -1618,6 +1625,23 @@ class Bridge:
             if target := native_world_loot.target_parts(f"world-loot:{projection}:{identity}:{sequence}"):
                 presses.append((scope, area, pawn, target))
         return presses
+
+    def resident_host_crate_presses(self):
+        presses = []
+        for raw in self._take_local_inputs(self._local_resident_host_crate_presses):
+            try:
+                tag, scope, area, pawn, serial, crate = raw.decode("ascii").split("\t")
+            except (UnicodeError, ValueError):
+                continue
+            if (tag == "native-resident-crate-host" and re.fullmatch(r"[0-9a-f]{32}", scope) and scope != "0" * 32
+                    and native_world_loot.pawn_matches(area, pawn)
+                    and (sequence := _held_input_sequence(serial))
+                    and native_crate_outcome.supported(crate, area, resident=True)):
+                presses.append((scope, area, pawn, sequence, crate))
+        return presses
+
+    def resident_host_crate_ready(self):
+        return bool(self._local_resident_host_crate_presses)
 
     def resident_placed_pickup_presses(self, *, host=False):
         presses = []

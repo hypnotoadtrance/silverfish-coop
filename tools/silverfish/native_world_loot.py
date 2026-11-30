@@ -476,9 +476,7 @@ class Projection:
             metadata = resident_scope(resident, area)
             if not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
                 return game
-            if phase == "hosting":
-                rolls = {}
-            elif active and rolls:
+            if phase == "connected" and active and rolls:
                 game, self._runtime_crate_cursor = await project_resident_runtime_crate(
                     bridge, game, rolls, resident, self._runtime_crate_cursor)
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex

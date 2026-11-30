@@ -599,6 +599,12 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((item["guid"], item["ammo"], item["transform"]["position"]), ("A" * 32, 7, [4, 5, 6]))
         self.assertGreater(response[runtime.native_loot.OPEN_REPLY_BYTES], 0)
         self.assertTrue(response["native_loot"]["memory_escrow"])
+        resident = (*request, "7", area)
+        self.assertEqual((await bridge.command(*resident))["native_loot"], response["native_loot"])
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            await bridge.command(*request, "0", area)
+        with self.assertRaisesRegex(RuntimeError, "invalid scope"):
+            await bridge.command(*request, "7", "/Game/Maps/Intro/Intro_P")
 
         receipt_slot = "different-escrow"
         with self.assertRaisesRegex(RuntimeError, "invalid escrow"):

@@ -764,6 +764,120 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
     def roll(self, area, crate, operation):
         return {"id": operation, "map": area, "crate": crate, "items": [dict(ITEM)], "escrow": self.frame(area)}
 
+    async def test_resident_host_roll_with_empty_or_typed_output_retains_one_escrow(self):
+        crate = full_name(OBSERVATORY, "LootCrate_Small_BP_C_1")
+        for items in ([], [ITEM]):
+            with self.subTest(items=items):
+                host = self.host(OBSERVATORY)
+                host.resident_native_host = True
+                host.zone_epoch = "e" * 32
+                first = bool(items)
+
+                async def open_crate(verb, pawn, target, slot, memory, press, area, *, timeout):
+                    nonlocal first
+                    self.assertEqual((verb, pawn, target, memory, press, area),
+                                     ("native-loot-open", PAWN, crate, "memory-escrow", "8", OBSERVATORY))
+                    if first:
+                        first = False
+                        raise TimeoutError()
+                    return {"state": "hosting", "map": area, native_loot.OPEN_REPLY_BYTES: 200, "native_loot": {
+                        "action": "open", "map": area, "pawn": pawn, "crate": target, "escrow_slot": slot, "ok": True,
+                        "invoked": True, "looted": True, "memory_escrow": True, "trait_calls": 0, "items": items,
+                        "item_count": len(items), "lucky_looter": False, "trait_source": "none",
+                    }}
+
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=open_crate))
+                result = await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                                   defer_save=True, resident_press=8)
+                repeated = await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                                     defer_save=True, resident_press=8)
+                self.assertEqual(repeated, result)
+                self.assertEqual(result["native_loot_roll"]["items"], items)
+                saved = host.party[native_loot.STATE_KEY][crate]
+                self.assertEqual(saved["escrow"], {"slot": bridge.command.await_args.args[3],
+                                                   "map": OBSERVATORY, "pending": True})
+                self.assertEqual(bridge.command.await_count, 2 if items else 1)
+                self.assertEqual(bridge.command.await_args_list[0], bridge.command.await_args)
+                self.assertFalse(host.native_checkpoint_unsafe)
+                host.checkpoint_native.assert_not_awaited()
+                self.assertEqual(list(native_host_save.directory(self.root).glob("*.sav")), [])
+
+    async def test_resident_host_claim_uses_selected_stock_save_once_without_guest_grant(self):
+        area = CROSSROADS
+        item = {**ITEM, "ammo": -1, "transform": {"position": [3, 4, 5], "rotation": [0, 0, 0], "scale": [1, 1, 1]}}
+        slot, origin, epoch = "SFCoop_" + "2" * 32, "3" * 32, "4" * 32
+        roll = {"id": origin, "map": area, "crate": OTHER_CRATE, "opener": "host", "items": [item],
+                "escrow": {"slot": slot, "map": area, "pending": True}}
+        host = self.host(area, {OTHER_CRATE: roll})
+        host.zone_epoch, host.resident_native_host, host.queue_guest_save = epoch, True, Mock()
+        proof = {"action": "claim", "map": area, "pawn": PAWN, "crate": OTHER_CRATE, "escrow_slot": slot, "ok": True,
+                 "invoked": True, "retained": True, "status": "claimed"}
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(return_value={
+            "state": "hosting", "map": area, native_loot.CLAIM_REPLY_BYTES: 200, "native_loot": proof,
+            "native_pickup_inventory_row": {"guid": item["guid"], "text": "(Amount=1)"},
+        }))
+        target = f"{item['guid']}@{OTHER_CRATE}@{origin}@{epoch}"
+        result = await native_loot.perform(host, bridge, "host", "claim", target, OPERATION, defer_save=True, resident=True)
+        self.assertEqual(result["native_loot_claim"]["claimed_by"], "host")
+        self.assertNotIn("native_pickup_inventory_row", result)
+        self.assertEqual(await native_loot.perform(host, bridge, "host", "claim", target, OPERATION,
+                                                   defer_save=True, resident=True), result)
+        bridge.command.assert_awaited_once_with("native-loot-claim", PAWN, OTHER_CRATE, item["guid"], slot,
+                                                "3", "4", "5", "defer-save", "host", timeout=6)
+        host.queue_guest_save.assert_not_called()
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_host_stock_press_refuses_stale_seat_and_retries_only_unsubmitted_open(self):
+        host = self.host(CROSSROADS)
+        scope, epoch = "5" * 32, "6" * 32
+        host.zone_epoch, host.resident_native_host = epoch, True
+        host.last_game["save_scope"] = scope
+        host.control.generation = "7" * 32
+        host.resident_crate_press, host.resident_crate_seen = None, (None, 0)
+        current = (scope, CROSSROADS, PAWN, 8, OTHER_CRATE)
+        stale = ("a" * 32, CROSSROADS, PAWN, 9, OTHER_CRATE)
+        bridge = SimpleNamespace(resident_host_crate_presses=Mock(side_effect=[[stale, current], [current], []]))
+
+        async def open_stock(*args, **_):
+            return {"native_loot_roll": {"id": args[-1]}}
+
+        with patch.object(native_loot, "perform", AsyncMock(side_effect=party.RuleError("native_loot_bridge_busy"))) as perform:
+            await Host.service_resident_host_crates(host, bridge)
+            self.assertIsNotNone(host.resident_crate_press)
+            operation = perform.await_args.args[-1]
+            perform.side_effect = open_stock
+            await Host.service_resident_host_crates(host, bridge)
+            self.assertIsNone(host.resident_crate_press)
+            self.assertEqual(perform.await_args.args[-1], operation)
+            await Host.service_resident_host_crates(host, bridge)
+            self.assertEqual(perform.await_count, 2)
+        host.control.event.assert_called_once_with("native_stock_crate_interaction", sequence=8, operation_id=operation,
+                                                   crate=OTHER_CRATE, entry="stock", input_source="resident_stock_input")
+
+    async def test_resident_host_projects_verified_typed_crate_until_claimed(self):
+        area, visit, scope, session = CROSSROADS, "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        metadata = "@".join((session, visit, scope, pawn))
+        game = self.game(area, save_scope=scope, pawns={"local": {"name": pawn, "location": [0, 0, 0]}})
+        transform = {"position": [3, 4, 5], "rotation": [0, 0, 0], "scale": [1, 1, 1]}
+        item = {**ITEM, "ammo": -1, "transform": transform}
+        roll = {"id": OPERATION, "map": area, "crate": OTHER_CRATE, "opener": "host", "items": [item]}
+        view = native_world_loot.Projection()
+        bridge = SimpleNamespace(command=AsyncMock(return_value={
+            native_world_loot.FRAME_REPLY: ("hosting", area, pawn), native_world_loot.KEY: {},
+            native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {},
+        }))
+        await view.sync(bridge, game, {OTHER_CRATE: roll}, session, visit, active=True, resident=metadata)
+        identity = native_world_loot.crate_identity(OPERATION, item["guid"])
+        self.assertEqual(view.claim_target(game, (view.epoch, identity, 4)),
+                         (native_world_loot.CRATE_CLAIM, f"{item['guid']}@{OTHER_CRATE}"))
+        bridge.command.assert_awaited_once_with(native_world_loot.FRAME, area, view.epoch, metadata,
+                                                f"{identity}|{item['class_path']}|carry|3|4|5|0|0|0|1|1|1|0", timeout=3)
+        await view.sync(bridge, game, {OTHER_CRATE: dict(roll, items=[dict(item, claimed_by="host")])},
+                        session, visit, active=True, resident=metadata)
+        self.assertFalse(view.items)
+        self.assertEqual(bridge.command.await_args.args, (native_world_loot.FRAME, area, view.epoch, metadata))
+
     def test_interaction_uses_exact_map_crate_pawn_and_monotonic_sequence(self):
         proof = {"map": DEAD_BRIDGE, "crate": BRIDGE_CRATE, "pawn": PAWN, "entry": "stock", "sequence": 4}
         game = self.game(DEAD_BRIDGE, native_loot_crate_interaction=proof)

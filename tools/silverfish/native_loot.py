@@ -988,7 +988,8 @@ def verified_stack_merge(proof: dict, source_guid: str, source_count: int | None
 
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,
                   fixture_nonempty: bool = False, pried: bool = False, tool_receipt=None,
-                  power_sequence: int | None = None, defer_save: bool = False, resident: bool = False) -> dict:
+                  power_sequence: int | None = None, defer_save: bool = False, resident: bool = False,
+                  resident_press: int | None = None) -> dict:
     area = host.last_game.get("map")
     epoch = getattr(host, "zone_epoch", None)
     if (not host.native_zones or not (host.fixtures or host.native_loot_input) or host.native_profile is None
@@ -1001,8 +1002,15 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     if (action not in ("claim", "inspect", "approach", "seed", "open") or not isinstance(target, str)
             or not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id)):
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
-    if resident and (action != "claim" or character == "host" or not defer_save
-                     or host.last_game.get("native_guest_save_retention") is not True or bridge.local_bridge is None):
+    resident_host = character == "host" and getattr(host, "resident_native_host", False)
+    resident_open = resident_press is not None
+    if resident_open and (action != "open" or not resident_host or not defer_save or bridge.local_bridge is None
+                          or type(resident_press) is not int or not 0 < resident_press < 2**53
+                          or fixture_nonempty or pried or power_sequence is not None or tool_receipt is not None):
+        raise party.RuleError("native_loot_scope_unavailable")
+    if resident and (action != "claim" or not defer_save or bridge.local_bridge is None
+                     or (not resident_host if character == "host"
+                         else host.last_game.get("native_guest_save_retention") is not True)):
         raise party.RuleError("native_loot_scope_unavailable")
     pawn = _scope(host, character)
     if not pawn or character not in host.party["players"]:
@@ -1041,7 +1049,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             crate, = matches
     if crate_area(crate) != area:
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
-    if resident:
+    if resident or resident_open:
         from .native_crate_outcome import supported
 
         if not supported(crate, area, resident=True):
@@ -1121,7 +1129,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         arguments = (guid, escrow["slot"])
         if (transform := item.get("transform")) is not None:
             arguments += tuple(str(axis) for axis in transform["position"])
-        if defer_save and character != "host" and host.last_game.get("native_guest_save_retention"):
+        if resident or (defer_save and character != "host" and host.last_game.get("native_guest_save_retention")):
             arguments += ("defer-save",)
         if resident:
             if transform is None:
@@ -1130,7 +1138,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     elif action == "open":
         arguments = (native_host_save.new_slot(),)
         capability = SPECIAL_MEMORY_CAPABILITY if pried or power_sequence is not None else "native_guest_save_retention"
-        memory_escrow = not fixture_nonempty and (runtime_crate(crate)
+        memory_escrow = not fixture_nonempty and (resident_open or runtime_crate(crate)
                                                  or defer_save and host.last_game.get(capability) is True)
         if fixture_nonempty:
             arguments += ("fixture-nonempty",)
@@ -1140,19 +1148,32 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             arguments += ("stock-electronic-powered", str(power_sequence))
         if memory_escrow:
             arguments += ("memory-escrow",)
+        if resident_open:
+            arguments += (str(resident_press), area)
     mutates = action in ("open", "seed", "claim")
     if mutates:
         host.native_checkpoint_unsafe = True
     try:
-        snapshot = await submit_loot_command(host, bridge, f"native-loot-{action}", operation_id, pawn, crate,
-                                             *arguments, timeout=6, prior_mutation=tool_receipt is not None)
+        replayed = False
+        try:
+            snapshot = await submit_loot_command(host, bridge, f"native-loot-{action}", operation_id, pawn, crate,
+                                                 *arguments, timeout=2 if resident_open else 6,
+                                                 prior_mutation=tool_receipt is not None)
+        except TimeoutError:
+            if not resident_open:
+                raise
+            # The native receipt binds this press and the same escrow slot. Replaying
+            # after an ambiguous reply does not run the stock loot graph again.
+            replayed = True
+            snapshot = await submit_loot_command(host, bridge, "native-loot-open", operation_id, pawn, crate,
+                                                 *arguments, timeout=2, prior_mutation=True)
         proof = snapshot.get("native_loot", {})
         if (snapshot.get("state") != "hosting" or snapshot.get("map") != area
                 or (proof.get("action"), proof.get("map"), proof.get("pawn"), proof.get("crate"))
                 != (action, area, pawn, crate)):
             raise RuntimeError("The native loot proof did not match the exact participant and stock crate")
         if not proof["ok"]:
-            if mutates and proof["invoked"]:
+            if mutates and (proof["invoked"] or replayed):
                 raise RuntimeError(proof["status"] or "mutation_unverified_native_loot")
             if mutates and tool_receipt is None:
                 host.native_checkpoint_unsafe = False
@@ -1250,7 +1271,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             if not proof["invoked"] or proof["escrow_slot"] != arguments[1]:
                 raise RuntimeError("The exact stock crate item transfer did not verify")
             if resident and proof.get("retained") is not True:
-                raise RuntimeError("The stock crate item transfer did not retain the guest save")
+                raise RuntimeError("The stock crate item transfer did not verify the selected save")
             credit, merge = None, {}
             if item["class_path"] in CASH_RANGES:
                 credit = _verified_cash_credit(proof, item, snapshot.get("native_wallet"))
@@ -1303,7 +1324,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             if credit is None:
                 row = snapshot if resident or deferred and proof["status"] in ("claimed", "merged") else {}
                 reply = native_inventory_grant.with_pickup_row(host, row, result, character, area, inventory_guid)
-                if resident:
+                if resident and character != "host":
                     replays = getattr(host, "resident_loot_claim_replays", None)
                     if replays is None:
                         replays = host.resident_loot_claim_replays = {}
