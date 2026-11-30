@@ -3794,6 +3794,67 @@ namespace
         frame.append(sample.rows);
     }
 
+    void sync_resident_replication_budget(std::string* frame, const observation::HostRoster* roster)
+    {
+        namespace U = RC::Unreal;
+        namespace reflection = silverfish::weather_reflection;
+        constexpr float player_hz = 20.f;
+        struct Entry
+        {
+            U::FWeakObjectPtr pawn;
+            float stock_frequency{};
+        };
+        static std::array<Entry, observation::host_roster_limit + 1> previous;
+        static std::size_t previous_count{};
+        if (!roster && !previous_count) return;
+        const auto owned = std::span{previous}.first(previous_count);
+        std::array<Entry, observation::host_roster_limit + 1> active;
+        std::size_t count{};
+
+        if (roster)
+        {
+            const auto limit = [&](U::AActor* pawn, std::string_view name) {
+                if (!reflection::live(pawn) || pawn->GetWorld() != roster->world ||
+                    reflection::flag(pawn, STR("bActorIsBeingDestroyed")) != false ||
+                    reflection::flag(pawn, STR("bReplicates")) != true) return;
+                auto* frequency = reflection::member<U::FFloatProperty>(pawn, STR("NetUpdateFrequency"));
+                if (!frequency) return;
+                const auto current = frequency->GetPropertyValueInContainer(pawn);
+                if (!std::isfinite(current) || current <= 0.f) return;
+
+                const auto prior = std::ranges::find_if(owned, [pawn](const auto& entry) {
+                    return entry.pawn.Get() == pawn;
+                });
+                const auto stock = prior != owned.end() && current == player_hz ? prior->stock_frequency : current;
+                if (current > player_hz) frequency->SetPropertyValueInContainer(pawn, player_hz);
+                const auto effective = frequency->GetPropertyValueInContainer(pawn);
+                if (effective == player_hz && stock > player_hz)
+                    active[count++] = {pawn, stock};
+                if (frame)
+                    append_loot_columns(*frame, {"native-replication-rate", name,
+                        std::to_string(stock), std::to_string(effective)});
+            };
+            limit(roster->pawn, roster->pawn_name);
+            for (const auto& guest : roster->guests)
+                if (guest.state == observation::RosterMemberState::ready)
+                    limit(guest.pawn, guest.pawn_name);
+        }
+
+        const auto pinned = std::span{active}.first(count);
+        for (const auto& entry : owned)
+        {
+            auto* pawn = entry.pawn.Get();
+            if (!pawn || std::ranges::any_of(pinned, [pawn](const auto& current) {
+                    return current.pawn.Get() == pawn;
+                }) || reflection::flag(pawn, STR("bActorIsBeingDestroyed")) != false) continue;
+            auto* frequency = reflection::member<U::FFloatProperty>(pawn, STR("NetUpdateFrequency"));
+            if (frequency && frequency->GetPropertyValueInContainer(pawn) == player_hz)
+                frequency->SetPropertyValueInContainer(pawn, entry.stock_frequency);
+        }
+        std::copy(pinned.begin(), pinned.end(), previous.begin());
+        previous_count = count;
+    }
+
     void append_ordinary_host_roster(std::string& frame, const observation::HostRoster& roster)
     {
         struct Peer
@@ -3987,6 +4048,7 @@ namespace
         if ((!native_selectable_requested() && native_resident_requested() != ResidentOwner::host) ||
             !native_dispatch_installed.load(std::memory_order_acquire))
         {
+            sync_resident_replication_budget(nullptr, nullptr);
             pause::clear_host();
             zone::clear_resident_host();
             loot::clear_resident_runtime_crates(session::Seat::host);
@@ -4005,6 +4067,7 @@ namespace
         }
         if (unavailable)
         {
+            sync_resident_replication_budget(nullptr, nullptr);
             pause::clear_host();
             zone::clear_resident_host();
             loot::clear_resident_runtime_crates(session::Seat::host);
@@ -4029,6 +4092,7 @@ namespace
         }
         if (retiring)
         {
+            sync_resident_replication_budget(nullptr, nullptr);
             pause::clear_host();
             zone::clear_resident_host();
             death::retire_resident_host();
@@ -4144,6 +4208,8 @@ namespace
             append_status_field(frame, observation->diagnostic);
             frame.push_back('\n');
         }
+        sync_resident_replication_budget(&frame, hosting && observation->roster &&
+            !scope.empty() && scope == observation->scope ? &*observation->roster : nullptr);
         append_ordinary_host_scene(frame, hosting ? &*observation : nullptr, now);
         frame.append(silverfish::native_host_dig::observe_handoff(hosting && observation->roster &&
             !scope.empty() && scope == observation->scope ? &*observation : nullptr));
