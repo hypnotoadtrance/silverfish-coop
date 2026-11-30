@@ -2009,6 +2009,17 @@ namespace
         if (!actor || !function || (!guest_session &&
             (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active()))) return;
         const auto name = function->GetFName();
+        if (name == receive_tick)
+        {
+            // Only the stock prop and teleporter classes below suppress a directly owned Blueprint tick.
+            if (guest_session && !U::IsInGameThreadRaw()) return;
+            const auto* owner = function->GetOuterPrivate();
+            if (!owner) return;
+            const auto owner_name = owner->GetFName();
+            if ((owner_name != fuel_drum && owner_name != standing_tank_name &&
+                 owner_name != roaming_teleport && owner_name != lingering_teleport) ||
+                actor->GetClassPrivate() != owner) return;
+        }
         if (name == update_storm_track || name == rain_lightning_strike)
         {
             suppress_guest_weather(call, actor, function, name);
