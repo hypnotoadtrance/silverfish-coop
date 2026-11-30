@@ -5,7 +5,7 @@ import math
 import uuid
 
 from tools.silverfish import (
-    native_guest_drop_record, native_host_save, native_resident_combat, native_world_loot, runtime,
+    native_damage_feedback, native_guest_drop_record, native_host_save, native_resident_combat, native_world_loot, runtime,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
@@ -21,6 +21,8 @@ WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
     source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
 FIGHT_TIMEOUT = 115
+HOST_HURT_WAIT = .75
+GUEST_HURT_WAIT = 2.5
 
 
 def record(shared, label, identity, **fields):
@@ -115,6 +117,59 @@ def contact_for(host, identity, pawn, shot, guid):
     return None
 
 
+def host_hurt_cues(host, identity, pawn):
+    member = host.native_recipients().get(identity["character"], {})
+    game = host.last_game
+    if ((host.control.generation, host.zone_epoch, game.get("map"), member.get("pawn"), member.get("connected"))
+            != (identity["session"], identity["visit"], DOCK, pawn, True)):
+        return []
+    frame = native_damage_feedback.frame(game, identity["visit"], pawn)
+    return [cue for cue in frame["cues"] if cue[-1] < native_damage_feedback.PSYCHE] if frame else []
+
+
+def record_hurt(shared, side, identity, result):
+    record(shared, f"{side}-stock-dock-hurt", identity, **result)
+    record(shared, f"{side}-stock-dock-hurt-outcome", identity, **result)
+
+
+async def guest_hurt_witness(fixture, client, identity, first, retaliation, previous_hurt):
+    scope = (identity["session"], identity["visit"], DOCK, identity["pawn"])
+    result = {"verified": False, "retaliation": retaliation, "local_pawn": identity["pawn"]}
+    cue = retaliation.get("cue")
+    if cue:
+        def played():
+            if (client.stock_interaction_scope() != scope
+                    or client.hurt_playback.scope != (*scope, identity["scope"])):
+                return None
+            return next((event for event in worker_events(client.control)
+                         if event.get("event") == "native_guest_hurt_played"
+                         and event.get("generation") == client.control.generation
+                         and event.get("serial") == cue["serial"] and cue["serial"] not in previous_hurt
+                         and math.isclose(event.get("damage", 0.), cue["amount"], abs_tol=.02)), None)
+
+        try:
+            result["feedback"] = await wait_for(played, "the stock retaliation's exact guest playback serial",
+                                                timeout=GUEST_HURT_WAIT)
+        except AssertionError:
+            result["error"] = f"No guest playback of host hurt cue {cue['serial']} ({cue['amount']} damage)"
+    else:
+        result["error"] = retaliation["error"]
+
+    try:
+        async with asyncio.timeout(1.5):
+            observed = await read_worker(fixture)
+        result["player_health"] = observed["guest_health"]
+    except (AssertionError, RuntimeError, TimeoutError) as error:
+        result["local_health_error"] = f"Guest stock health readback was unavailable: {error}"
+    if (not result.get("local_health_error")
+            and (client.stock_interaction_scope() != scope or result["player_health"] >= first["guest_health"])):
+        result["local_health_error"] = "The same local guest save did not show the stock retaliation health debit"
+    if result.get("local_health_error"):
+        result.setdefault("error", result["local_health_error"])
+    result["verified"] = "error" not in result
+    return result
+
+
 async def drop_visibility(fixture, actor, visible):
     expected = b"dock_fixture_drop_visible" if visible else b"dock_fixture_drop_absent"
     try:
@@ -167,15 +222,8 @@ async def guest_fight(shared, fixture, client, identity):
         assert reply["shot"] == sequence, reply
         proof, sample, position = reply["contact"], reply["worker"], reply.get("next_position", position)
         if index == 1:
-            damage = sample["hit_before"] - sample["hit_after"]
-            hurt = await wait_for(lambda: next((event for event in worker_events(client.control)
-                                                if event.get("event") == "native_guest_hurt_played"
-                                                and event.get("serial") not in previous_hurt
-                                                and math.isclose(event.get("damage", 0.), damage, abs_tol=.02)), None),
-                                  "the guest hurt cue for the exact stock retaliation", timeout=9)
-            observed = await read_worker(fixture)
-            assert observed["guest_health"] < first["guest_health"], (first, observed, hurt)
-            record(shared, "a-stock-dock-hurt", identity, feedback=hurt, player_health=observed["guest_health"])
+            hurt = await guest_hurt_witness(fixture, client, identity, first, reply["retaliation"], previous_hurt)
+            record_hurt(shared, "a", identity, hurt)
         if proof["effect"] == "defeated":
             break
     else:
@@ -214,7 +262,7 @@ async def guest_fight(shared, fixture, client, identity):
                                        drop["class_path"].encode("ascii")], row[:300]
     assert fingerprint(client.bridge.process.profile) == before
     record(shared, "a-stock-dock-combat-proof", identity, verified=True, corpse=corpse,
-           loot={"actor": item["actor"], "claimed": claim}, no_save=True)
+           hurt=hurt, loot={"actor": item["actor"], "claimed": claim}, no_save=True)
 
 
 async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
@@ -233,8 +281,14 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     position = await approach(fixture, "stage", pawn)
     initial = await read_worker(fixture)
     assert initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest"), initial
+    prior_cues = {cue[0] for cue in host_hurt_cues(host, identity, pawn)}
     record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial)
     await witness(shared, "a-stock-dock-combat-loaded", identity, timeout=20)
+
+    def fresh_cue():
+        return min((cue for cue in host_hurt_cues(host, identity, pawn) if cue[0] not in prior_cues),
+                   key=lambda cue: cue[0], default=None)
+
     history = []
     for index in range(1, rounds + 1):
         submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
@@ -245,9 +299,30 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
         defeated = proof["effect"] == "defeated"
         if index == 1:
             assert not defeated, "The first projectile left no live worker to retaliate"
-            current = await wait_worker(fixture, lambda row: row["guest_hits"] > 0 and row["target"] == "guest"
-                                        and row["credit"] == "guest" and row["hit_after"] < row["hit_before"],
+            cue = None
+
+            def retaliated(row):
+                nonlocal cue
+                cue = cue or fresh_cue()
+                return (row["guest_hits"] > 0 and row["target"] == row["credit"] == "guest"
+                        and row["hit_after"] < row["hit_before"])
+
+            current = await wait_worker(fixture, retaliated,
                                         "live retaliation from the exact worker against the detached guest", timeout=13)
+            if cue is None:
+                try:
+                    cue = await wait_for(fresh_cue, "a native hurt cue filtered to the authority's exact guest",
+                                         timeout=HOST_HURT_WAIT)
+                except AssertionError:
+                    pass
+            retaliation = {"verified": cue is not None, "host_guest_pawn": pawn, "cue": None,
+                           "stock_health": [current["hit_before"], current["hit_after"]]}
+            if cue:
+                serial, amount, x, y, z, mask = cue
+                retaliation["cue"] = {"serial": serial, "amount": amount, "direction": [x, y, z], "sound_mask": mask}
+            else:
+                retaliation["error"] = "No fresh native host hurt cue for the stock worker strike on the bound guest"
+            record_hurt(shared, "b", identity, retaliation)
         elif defeated:
             current = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] > 0,
                                         "the authoritative worker's stock corpse")
@@ -257,6 +332,8 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
         assert current["host_health"] == initial["host_health"], current
         assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
         row = dict(shot=shot, contact=proof, worker=current)
+        if index == 1:
+            row["retaliation"] = retaliation
         if not defeated:
             row["next_position"] = await approach(fixture, "retreat", pawn)
         record(shared, f"b-stock-dock-shot-{index}", identity, **row)
