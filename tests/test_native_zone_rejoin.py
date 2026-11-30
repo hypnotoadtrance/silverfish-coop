@@ -351,6 +351,65 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
 
 
 class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
+    async def test_reconnect_rejoins_an_expired_lease_even_with_a_stale_connected_frame(self):
+        session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
+        character = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        visit = session, epoch, CITY
+        invite = {"character_id": character, "guest_id": "guest", "credential": "pass",
+                  "game_build": "build", "host": "127.0.0.1", "port": 28018,
+                  "certificate": "pinned", "native_zones": True}
+        for resumed in (True, False):
+            with self.subTest(resumed=resumed):
+                game = {"state": "connected", "map": CITY, "mode": "client", "save_scope": scope,
+                        "sequence": 10}
+
+                async def command(action, *_):
+                    if action == "native-resident-guest-return":
+                        game.update(state="ready", map=MENU, mode="idle", sequence=12)
+                    else:
+                        self.assertEqual(action, "native-resident-guest-join")
+                        game.update(state="connected", map=CITY, mode="client", sequence=14)
+                    return dict(game, sequence=game["sequence"] - 1)
+
+                async def wait_for(condition, *, timeout):
+                    self.assertTrue(condition(game))
+                    return dict(game)
+
+                bridge = SimpleNamespace(
+                    local_bridge=object(), resident_guest_lifecycle=True, resident_guest_native_status=True,
+                    process=SimpleNamespace(poll=lambda: None), snapshot=lambda: dict(game),
+                    command=AsyncMock(side_effect=command), wait_for=AsyncMock(side_effect=wait_for),
+                    wake_guest_update=Mock(),
+                )
+                response = {"accepted": True, "resumed": resumed, "character_id": character,
+                            "session_id": session, "zone_epoch": epoch, "zone": CITY}
+
+                async def admit(*_, **_options):
+                    self.assertFalse(transport.connected)
+                    transport.connected = transport.game_access = True
+                    return response
+
+                transport = SimpleNamespace(
+                    address=("127.0.0.1", 31000), game_access=False, connected=False, session_end=None,
+                    runtime_id=None, connect=AsyncMock(side_effect=admit), reset_game_endpoint=Mock(),
+                    request=AsyncMock(return_value={"ok": False}),
+                )
+                client = Client(SimpleNamespace(event=Mock()), transport, invite, bridge,
+                                allowed_maps=frozenset({CITY}))
+                client.host_session, client.zone_epoch, client.expected_zone = client.game_visit = visit
+                client.last_game, client.needs_travel = dict(game), False
+
+                self.assertEqual(await client.recover(), response)
+
+                commands = [request.args for request in bridge.command.await_args_list]
+                self.assertEqual(commands, [] if resumed else [
+                    ("native-resident-guest-return", scope),
+                    ("native-resident-guest-join", scope, *visit, "31000"),
+                ])
+                self.assertEqual(client.game_visit, visit)
+                self.assertFalse(client.needs_travel)
+                self.assertEqual(client.last_game["sequence"], 10 if resumed else 14)
+
     async def test_active_join_follows_a_new_visit_and_ignores_the_old_connection(self):
         session, epoch, successor = "a" * 32, "b" * 32, "c" * 32
         joining = {"state": "joining", "map": MENU, "sequence": 50}

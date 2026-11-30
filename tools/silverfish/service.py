@@ -6893,6 +6893,9 @@ class Client:
         if self.zone_epoch and result["zone_epoch"] != self.zone_epoch:
             self.needs_travel = True
             self.empty_zone_retry.note_transition(session, result["zone_epoch"], result["zone"])
+        elif result.get("resumed") is False and self.game_visit == (session, result["zone_epoch"], destination):
+            # The new lease has no stock connection even if the old client frame still says connected.
+            self.needs_travel = True
         self.zone_epoch = result["zone_epoch"]
         self.expected_zone = result["zone"]
         self.host_session = session
