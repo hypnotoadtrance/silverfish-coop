@@ -496,6 +496,126 @@ namespace
             exact(actor, silverfish::authored_loot::small_cabinet.actor_class);
     }
 
+    std::string stock_small_cabinet_roll_setup(U::UObject* crate, bool host)
+    {
+        constexpr auto item_base_path = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
+        constexpr auto ammo_path = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
+        constexpr double prepared_value = 128.;
+        auto* item_base = find<U::UClass>(item_base_path);
+        auto* ammo = find<U::UClass>(ammo_path);
+        auto* ammo_defaults = ammo ? ammo->GetClassDefaultObject().Get() : nullptr;
+        const auto item_value = field<U::FIntProperty>(ammo_defaults, STR("Value"));
+        const auto item_units = field<U::FIntProperty>(ammo_defaults, STR("Ammo"));
+        if (!item_base || !ammo || !ammo->IsChildOf(item_base) || !ammo_defaults ||
+            !ammo_defaults->HasAnyFlags(U::RF_ClassDefaultObject) || ammo_defaults->GetClassPrivate() != ammo ||
+            !item_value || !item_units ||
+            !bool_field(ammo_defaults, STR("Stacks"), true) ||
+            item_value->GetPropertyValueInContainer(ammo_defaults) != 3 ||
+            item_units->GetPropertyValueInContainer(ammo_defaults) != 9)
+            return "runtime_crate_fixture_cabinet_ammo_schema_unavailable";
+        constexpr int item_expected_value = 3 * 9;
+        static_assert(prepared_value * .25 > item_expected_value);
+
+        constexpr auto spawner_class = STR("/Game/Classes/Actors/Lootables/Loot_Spawner.Loot_Spawner_C");
+        constexpr std::array spawner_names{STR("Loot_Spawner"), STR("Loot_Spawner1"),
+            STR("Loot_Spawner2"), STR("Loot_Spawner3")};
+        auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+        for (const auto* name : spawner_names)
+        {
+            auto* child = object_field(crate, name);
+            auto* size = field<U::FStructProperty>(child, STR("Size"));
+            if (!exact(child, spawner_class) || child->GetOuterPrivate() != crate ||
+                object_field(child, STR("Container")) != crate || !size ||
+                !vector || size->GetStruct().Get() != vector || size->GetSize() != sizeof(FixtureVector))
+                return "runtime_crate_fixture_cabinet_spawner_size_schema_unavailable";
+            FixtureVector dimensions{};
+            std::memcpy(dimensions.data(), size->ContainerPtrToValuePtr<void>(child), sizeof(dimensions));
+            // The cooked pistol-ammo root Box has half extents 9.30203, 6, 3. Qualify a
+            // generous fit in each live stock slot even when its authored transform rotates the item.
+            if (!std::ranges::all_of(dimensions, [](double axis) { return 12. <= axis && axis <= 100.; }))
+                return "runtime_crate_fixture_cabinet_ammo_fit_unverified";
+        }
+
+        auto* defaults = crate->GetClassPrivate()->GetClassDefaultObject().Get();
+        auto* expected = field<U::FDoubleProperty>(crate, STR("SpawnerExpectedValue"));
+        auto* spawned = field<U::FIntProperty>(crate, STR("SpawnedValue"));
+        auto* table = field<U::FMapProperty>(crate, STR("Loot Table_Items"));
+        auto* key = table ? U::CastField<U::FClassProperty>(table->GetKeyProp()) : nullptr;
+        auto* weight = table ? U::CastField<U::FDoubleProperty>(table->GetValueProp()) : nullptr;
+        if (!defaults || defaults == crate || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            defaults->GetClassPrivate() != crate->GetClassPrivate() ||
+            !expected || expected->GetSize() != sizeof(double) ||
+            !spawned || spawned->GetPropertyValueInContainer(crate) != 0 ||
+            !table || table->GetSize() != sizeof(U::FScriptMap) ||
+            !key || key->GetMetaClass().Get() != item_base || key->GetSize() != sizeof(void*) ||
+            key->GetArrayDim() != 1 || key->GetOffset_Internal() != 0 ||
+            !weight || weight->GetArrayDim() != 1 || weight->GetSize() != sizeof(double))
+            return "runtime_crate_fixture_cabinet_table_schema_unavailable";
+        const auto previous = expected->GetPropertyValueInContainer(crate);
+        if (!std::isfinite(previous) || previous <= 0. || previous >= prepared_value)
+            return "runtime_crate_fixture_cabinet_expected_value_preimage_changed";
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            weight->GetSize(), weight->GetMinAlignment());
+        if (weight->GetOffset_Internal() != 0 && weight->GetOffset_Internal() != layout.ValueOffset)
+            return "runtime_crate_fixture_cabinet_table_pair_layout_unavailable";
+        auto* active = table->ContainerPtrToValuePtr<U::FScriptMap>(crate);
+        const auto* default_table = table->ContainerPtrToValuePtr<U::FScriptMap>(defaults);
+        const auto count = active->Num();
+        const auto maximum = active->GetMaxIndex();
+        if (active == default_table || count < 2 || count > maximum || maximum > 128)
+            return "runtime_crate_fixture_cabinet_table_count_unavailable";
+
+        int selected = -1;
+        double selected_weight{};
+        std::vector<int> other_rows;
+        std::vector<std::pair<std::string, double>> preimage;
+        for (int index = 0; index < maximum; ++index)
+        {
+            if (!active->IsValidIndex(index)) continue;
+            const auto* entry = static_cast<const std::byte*>(active->GetData(index, layout));
+            auto* cls = entry ? U::Cast<U::UClass>(key->GetObjectPropertyValue(entry)) : nullptr;
+            if (!live(cls) || !cls->IsChildOf(item_base))
+                return "runtime_crate_fixture_cabinet_table_item_unavailable";
+            const auto row_weight = weight->GetPropertyValue(entry + layout.ValueOffset);
+            if (!std::isfinite(row_weight) || row_weight < 0. || row_weight > 1024.)
+                return "runtime_crate_fixture_cabinet_table_weight_unavailable";
+            preimage.emplace_back(RC::to_utf8_string(cls->GetPathName()), row_weight);
+            if (cls == ammo)
+            {
+                if (selected >= 0) return "runtime_crate_fixture_cabinet_ammo_duplicate";
+                selected = index;
+                selected_weight = row_weight;
+            }
+            else other_rows.push_back(index);
+        }
+        if (selected < 0 || selected_weight <= 0. || static_cast<int>(preimage.size()) != count)
+            return "runtime_crate_fixture_cabinet_ammo_missing";
+        std::ranges::sort(preimage);
+        std::uint64_t table_signature = 14695981039346656037ull;
+        for (const auto& [path, value] : preimage)
+            for (const unsigned char byte : std::format("{}\t{:.17g}\n", path, value))
+                table_signature = (table_signature ^ byte) * 1099511628211ull;
+
+        if (!host)
+        {
+            // Scope the deterministic draw to this disposable guest instance. Preserve the original
+            // positive stock row, and let the normal stock graph accept, position and spawn it.
+            for (const auto index : other_rows) active->RemoveAt(index, layout);
+            const auto* kept = active->IsValidIndex(selected)
+                ? static_cast<const std::byte*>(active->GetData(selected, layout)) : nullptr;
+            if (active->Num() != 1 || !kept || key->GetObjectPropertyValue(kept) != ammo ||
+                weight->GetPropertyValue(kept + layout.ValueOffset) != selected_weight)
+                return "runtime_crate_fixture_cabinet_table_readback_unverified";
+            expected->SetPropertyValueInContainer(crate, prepared_value);
+        }
+        const auto current = expected->GetPropertyValueInContainer(crate);
+        if (current != (host ? previous : prepared_value))
+            return "runtime_crate_fixture_cabinet_expected_value_readback_unverified";
+        return std::format("runtime-crate-cabinet-roll-setup\t{}\t{}\t{:.17g}\t{}\t{:.17g}\t{:.17g}\t{}\t{}\t{:016x}",
+            host ? "host" : "guest", RC::to_utf8_string(ammo_path), selected_weight, item_expected_value,
+            previous, current, count, active->Num(), table_signature);
+    }
+
     std::string stock_small_cabinet_doors(U::UObject* cabinet)
     {
         if (!exact(cabinet, silverfish::authored_loot::small_cabinet.actor_class))
@@ -896,30 +1016,17 @@ namespace
         if (!scope || crate->HasAnyFlags(U::RF_WasLoaded))
             return "runtime-crate-unidentified";
         if (verb == "cabinet-doors") return stock_small_cabinet_doors(crate);
-        if (verb == "cabinet-chance")
+        if (verb == "cabinet-roll-setup")
         {
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
             auto* anchor = U::Cast<U::AActor>(stock_streamed_door_actor(seat));
             if (map != stock_crossroads_crate_map || !exact(crate, silverfish::authored_loot::small_cabinet.actor_class) ||
                 (host && crate != staged.crate.Get()) || !stock_fixture_stream_level(anchor, world) ||
                 actor->GetLevel() != anchor->GetLevel() || !bool_field(crate, STR("Looted"), false))
-                return "runtime_crate_fixture_cabinet_chance_scope_unavailable";
-            auto* chance = field<U::FDoubleProperty>(crate, STR("SpawnChance_Item"));
-            auto* defaults = crate->GetClassPrivate()->GetClassDefaultObject().Get();
-            auto* spawned = field<U::FIntProperty>(crate, STR("SpawnedValue"));
-            if (!chance || chance->GetArrayDim() != 1 || chance->GetSize() != sizeof(double) || !defaults ||
-                !defaults->HasAnyFlags(U::RF_ClassDefaultObject) || defaults->GetClassPrivate() != crate->GetClassPrivate() ||
-                field<U::FDoubleProperty>(defaults, STR("SpawnChance_Item")) != chance ||
-                chance->GetPropertyValueInContainer(defaults) != .2 || !spawned || spawned->GetPropertyValueInContainer(crate))
-                return "runtime_crate_fixture_cabinet_chance_schema_unavailable";
-            const auto previous = chance->GetPropertyValueInContainer(crate);
-            if (previous != .2 && previous != 1.) return "runtime_crate_fixture_cabinet_chance_preimage_changed";
-            // Ensure a stock roll for the isolated proof. The class default, tables and spawned item rows remain stock.
-            chance->SetPropertyValueInContainer(crate, 1.);
-            return chance->GetPropertyValueInContainer(crate) == 1. ? "runtime-crate-cabinet-chance\t1.0"
-                : "runtime_crate_fixture_cabinet_chance_readback_unverified";
+                return "runtime_crate_fixture_cabinet_roll_scope_unavailable";
+            return stock_small_cabinet_roll_setup(crate, host);
 #else
-            return "runtime_crate_fixture_cabinet_chance_scope_unavailable";
+            return "runtime_crate_fixture_cabinet_roll_scope_unavailable";
 #endif
         }
         if (verb == "observe")

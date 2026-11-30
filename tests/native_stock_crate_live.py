@@ -28,6 +28,12 @@ RUNTIME_TOOLBOX = "Loot_ToolBox_BP_C /Game/Classes/Actors/Lootables/Loot_ToolBox
 RUNTIME_SMALL_CABINET = (
     "LootCabnet_Small_BP_C /Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP_C runtime:"
 )
+CABINET_ROLL_ITEM = "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"
+CABINET_ROLL_EXPECTED_VALUE = 128.
+CABINET_ROLL_PREIMAGE = (
+    "crate", "item_class", "weight", "item_expected_value", "spawner_expected_value_before", "table_rows_before",
+    "table_preimage",
+)
 CABINET_GROUND_STEM = "stock-streamed-runtime-small-cabinet-ground"
 CABINET_STANCE_ANGLES = (0, 30, -30, 55, -55)
 CABINET_GROUND_TOLERANCE = 35.
@@ -831,6 +837,27 @@ def runtime_case(level, cabinet):
     return ("stock-streamed-runtime-crate" if level else "stock-runtime-crate"), RUNTIME_TOOLBOX
 
 
+async def stock_small_cabinet_roll_setup(shared, fixture, identity, crate, stem, side):
+    raw = (await fixture.action(197, f"cabinet-roll-setup|{crate}")).decode("ascii", errors="backslashreplace")
+    receipt = shared / f"{side}-{stem}-roll-setup.json"
+    runtime.write_json(receipt, {**identity, "crate": crate, "raw": raw})
+    fields = raw.split("\t")
+    assert len(fields) == 10 and fields[0] == "runtime-crate-cabinet-roll-setup", raw
+    _, seat, item, weight, item_expected, previous, expected, before, rows, signature = fields
+    weight, previous, expected = map(float, (weight, previous, expected))
+    item_expected, before, rows = map(int, (item_expected, before, rows))
+    assert (seat, item, item_expected) == (("guest" if side == "a" else "host"), CABINET_ROLL_ITEM, 27), raw
+    assert math.isfinite(weight) and 0. < weight <= 1024. and 2 <= before <= 128, raw
+    assert math.isfinite(previous) and 0. < previous < CABINET_ROLL_EXPECTED_VALUE, raw
+    assert (expected, rows) == ((CABINET_ROLL_EXPECTED_VALUE, 1) if side == "a" else (previous, before)), raw
+    assert re.fullmatch(r"[0-9a-f]{16}", signature), raw
+    setup = {"crate": crate, "seat": seat, "item_class": item, "weight": weight, "item_expected_value": item_expected,
+             "spawner_expected_value_before": previous, "spawner_expected_value": expected,
+             "table_rows_before": before, "table_rows": rows, "table_preimage": signature}
+    runtime.write_json(receipt, {**identity, "raw": raw, "fixture_roll_setup": setup})
+    return setup
+
+
 async def stock_small_cabinet_pose(fixture, crate):
     raw = (await fixture.action(197, f"cabinet-doors|{crate}")).decode("ascii", errors="backslashreplace")
     fields = raw.split("\t")
@@ -1012,10 +1039,15 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
     assert observed == b"runtime-crate-ready", observed
     doors = {}
     if cabinet:
-        assert await fixture.action(197, f"cabinet-chance|{crate}") == b"runtime-crate-cabinet-chance\t1.0"
+        setup = await stock_small_cabinet_roll_setup(shared, fixture, identity, crate, stem, "a")
         doors["closed"] = await stock_small_cabinet_pose(fixture, crate)
         assert not small_cabinet_doors_open(doors["closed"]), doors
-    runtime.write_json(shared / f"a-{stem}-ready.json", {**identity, "crate": crate})
+    runtime.write_json(shared / f"a-{stem}-ready.json", {
+        **identity, "crate": crate, **({"fixture_roll_setup": setup} if cabinet else {}),
+    })
+    if cabinet:
+        agreed = await wait_message(shared, f"b-{stem}-roll-setup-agreed.json", identity)
+        assert agreed["fixture_roll_setup"] == setup, agreed
     native_action = client.gameplay_action
     request = None
 
@@ -1054,6 +1086,8 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
         settled = await wait_message(shared, f"b-{stem}-adopted.json", identity)
     roll = settled["roll"]
     check_roll(roll, identity["character"], area, crate)
+    if cabinet:
+        assert all(item["class_path"] == setup["item_class"] for item in roll["items"]), roll
     assert request is not None and request[1] == roll["id"], (request, roll)
     await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(crate) == roll,
                    "the shared native runtime crate roll", timeout=8)
@@ -1110,7 +1144,7 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
         **identity, "verified": True, "roll": roll, "projected": sorted(projected), "stale_report_refused": True,
         "claim_operation": claim["claim_operation"], "pid": client.bridge.process.pid, "pickup_input": claim["input_source"],
         **({"same_roll_after_hide": True, "level": level} if stream else {}),
-        **({"doors": doors, "fixture_spawn_chance": 1.0, **inventory} if cabinet else {}),
+        **({"doors": doors, "fixture_roll_setup": setup, **inventory} if cabinet else {}),
     })
 
 
@@ -1160,7 +1194,7 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         assert crate not in worker.party.get(native_loot.STATE_KEY, {}), crate
         doors = {}
         if cabinet:
-            assert await fixture.action(197, f"cabinet-chance|{crate}") == b"runtime-crate-cabinet-chance\t1.0"
+            setup = await stock_small_cabinet_roll_setup(shared, fixture, identity, crate, stem, "b")
             doors["closed"] = await stock_small_cabinet_pose(fixture, crate)
             assert not small_cabinet_doors_open(doors["closed"]), doors
         runtime.write_json(shared / f"b-{stem}-born.json", {
@@ -1181,6 +1215,11 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         ready = await wait_message(shared, f"a-{stem}-ready.json", identity)
         assert ready["crate"] == crate, ready
         if cabinet:
+            guest_setup = ready["fixture_roll_setup"]
+            assert all(guest_setup[key] == setup[key] for key in CABINET_ROLL_PREIMAGE), (guest_setup, setup)
+            assert (guest_setup["seat"], guest_setup["spawner_expected_value"], guest_setup["table_rows"]) == (
+                "guest", CABINET_ROLL_EXPECTED_VALUE, 1), guest_setup
+            runtime.write_json(shared / f"b-{stem}-roll-setup-agreed.json", {**identity, "fixture_roll_setup": guest_setup})
             for side in range(first_stance, len(CABINET_STANCE_ANGLES)):
                 stage = first_stage if side == first_stance else await cabinet_stage(shared, fixture, identity, pawn, stem, side)
                 if "position" not in stage:
@@ -1205,6 +1244,8 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
                                   "the authenticated runtime crate adoption", timeout=12)
         roll = native_loot.public_roll(retained)
         check_roll(roll, character, area, crate)
+        if cabinet:
+            assert all(item["class_path"] == setup["item_class"] for item in roll["items"]), roll
         assert retained["runtime_visit"] == identity["visit"] and retained["escrow"]["pending"] is True, retained
         assert crate not in native_loot.checkpoint_party(worker.party).get(native_loot.STATE_KEY, {}), crate
         observed = await fixture.action(197, f"observe|{crate}")
@@ -1248,7 +1289,7 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
     assert finished["verified"] and finished["stale_report_refused"] and finished["roll"] == roll, finished
     if cabinet:
         assert all(small_cabinet_doors_open(finished["doors"][phase]) for phase in ("open", "restored")), finished
-        assert finished["fixture_spawn_chance"] == 1.0
+        assert finished["fixture_roll_setup"] == guest_setup, finished
         assert (finished["inventory_guid"], finished["inventory_sha256"]) == (
             claim["inventory_guid"], claim["inventory_sha256"]), (finished, claim)
     assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
@@ -1257,6 +1298,6 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         "retired": True, "stale_report_refused": True, "guest": finished,
         "claim_operation": claim["claim"]["operation_id"], "pid": engine.pid,
         **({"same_roll_after_hide": True, "level": level} if level else {}),
-        **({"doors": doors, "fixture_spawn_chance": 1.0, "inventory_guid": claim["inventory_guid"],
+        **({"doors": doors, "fixture_roll_setup": setup, "inventory_guid": claim["inventory_guid"],
             "inventory_sha256": claim["inventory_sha256"]} if cabinet else {}),
     })
