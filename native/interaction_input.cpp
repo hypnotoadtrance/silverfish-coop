@@ -16,6 +16,7 @@
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
 #include "stock_power.hpp"
+#include "stock_prop_motion.hpp"
 #include "subway_valve.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
@@ -2140,6 +2141,18 @@ namespace
     void event_post(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, void* parameters)
     {
         if (!available()) return;
+        static const Unreal::FName movement_notify{STR("OnRep_ReplicatedMovement")};
+        if (function && function->GetFName() == movement_notify)
+        {
+            const auto& binding = resident.binding;
+            if (binding.generation && !binding.host && !iteration.OriginalFunctionCallPrevented() &&
+                live(pawn) && pawn->HasAnyFlags(Unreal::RF_WasLoaded) &&
+                function == find<Unreal::UFunction>(STR("/Script/Engine.Actor:OnRep_ReplicatedMovement")) &&
+                Clock::now() < binding.expires && live_scope(binding) && resident_visit_matches())
+                silverfish::native_stock_prop_motion::settle_placed_replica(
+                    static_cast<Unreal::UWorld*>(binding.world.Get()), binding.pawn.Get(), pawn);
+            return;
+        }
         if (workbench_confirm.card.Get() == pawn && workbench_confirm.function.Get() == function && function)
         {
             workbench_confirm = {};

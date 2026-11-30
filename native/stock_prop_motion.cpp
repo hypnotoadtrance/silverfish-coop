@@ -2,6 +2,7 @@
 
 #include "anomaly_fields.hpp"
 #include "campaign_npc.hpp"
+#include "guest_drop_projection.hpp"
 
 #include "host_resume.hpp"
 #include "save_scope.hpp"
@@ -158,6 +159,44 @@ namespace
         call.copy_at(0, U::FName{STR("None"), U::FNAME_Find});
         call.invoke(root);
         return result->GetPropertyValueInContainer(call.data.data());
+    }
+
+    bool final_rigid_pose(U::UObject* actor, CorpsePoint& position, CorpsePoint& rotation)
+    {
+        auto* movement = member<U::FStructProperty>(actor, STR("ReplicatedMovement"));
+        auto* type = movement ? movement->GetStruct().Get() : nullptr;
+        if (!type || type != find<U::UScriptStruct>(STR("/Script/Engine.RepMovement"))) return false;
+        auto* asleep = engine::field<U::FBoolProperty>(type, STR("bSimulatedPhysicSleep"));
+        auto* physics = engine::field<U::FBoolProperty>(type, STR("bRepPhysics"));
+        const auto* row = movement->ContainerPtrToValuePtr<void>(actor);
+        if (!asleep || !physics || !asleep->GetPropertyValueInContainer(row) ||
+            !physics->GetPropertyValueInContainer(row)) return false;
+        auto* location = engine::field<U::FStructProperty>(type, STR("Location"));
+        auto* angles = engine::field<U::FStructProperty>(type, STR("Rotation"));
+        constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
+        if (!location || !angles || location->GetSize() != sizeof(position) || angles->GetSize() != sizeof(rotation) ||
+            location->GetStruct().Get() != find<U::UScriptStruct>(vector_type) ||
+            angles->GetStruct().Get() != find<U::UScriptStruct>(rotator_type)) return false;
+        std::memcpy(position.data(), location->ContainerPtrToValuePtr<void>(row), sizeof(position));
+        std::memcpy(rotation.data(), angles->ContainerPtrToValuePtr<void>(row), sizeof(rotation));
+        if (!bounded(position) || !std::ranges::all_of(rotation, [](double angle) {
+                return std::isfinite(angle) && std::abs(angle) <= 360.;
+            })) return false;
+
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        constexpr auto input = sizeof(void*);
+        constexpr auto output = input + sizeof(position);
+        engine::Call rebase{library, STR("/Script/Engine.GameplayStatics:RebaseZeroOriginOntoLocal"),
+            3, output + sizeof(position), true};
+        auto* local_position = rebase.param<U::FStructProperty>(STR("ReturnValue"), output, sizeof(position), true);
+        if (!rebase.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !rebase.structure(STR("WorldLocation"), input, sizeof(position), vector_type) ||
+            !local_position || local_position->GetStruct().Get() != find<U::UScriptStruct>(vector_type)) return false;
+        rebase.copy_at(0, actor);
+        rebase.copy_at(input, position);
+        rebase.invoke(library);
+        std::memcpy(position.data(), rebase.data.data() + output, sizeof(position));
+        return bounded(position);
     }
 
     bool movable(U::UObject* root)
@@ -360,6 +399,37 @@ namespace
 
 namespace silverfish::native_stock_prop_motion
 {
+    void settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
+            !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bReplicateMovement")) != true ||
+            flag(actor, STR("BeingHeld")) != false || object_field(actor, STR("Holding Actor")) ||
+            object_field(viewer, STR("HeldObject")) == actor) return;
+        auto* root = prop_root(actor, world, false);
+        if (!root || object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == root) return;
+        CorpsePoint position{}, rotation{};
+        if (!final_rigid_pose(actor, position, rotation) || !simulating(root)) return;
+
+        auto* placed = static_cast<U::AActor*>(actor);
+        const auto current = placed->K2_GetActorLocation();
+        const auto facing = placed->K2_GetActorRotation();
+        const auto moved = std::hypot(position[0] - current.X(), position[1] - current.Y(), position[2] - current.Z()) > 1.;
+        const auto turned = std::abs(std::remainder(rotation[0] - facing.GetPitch(), 360.)) > 1. ||
+            std::abs(std::remainder(rotation[1] - facing.GetYaw(), 360.)) > 1. ||
+            std::abs(std::remainder(rotation[2] - facing.GetRoll(), 360.)) > 1.;
+        const auto awake = engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
+        if (!moved && !turned && awake != true) return;
+
+        constexpr auto bone = sizeof(U::FName);
+        engine::Call sleep{root, STR("/Script/Engine.PrimitiveComponent:PutRigidBodyToSleep"), 1, bone};
+        if (!sleep.param<U::FNameProperty>(STR("BoneName"), 0, bone) || sleep.target->GetReturnProperty()) return;
+        const U::FWeakObjectPtr lifetime{root};
+        if ((moved || turned) && !silverfish::native_actor_pose::set_location_rotation(placed, position, rotation)) return;
+        if (lifetime.Get() != root) return;
+        sleep.copy_at(0, U::FName{});
+        sleep.invoke(root);
+    }
+
     U::UObject* authored_item_body(U::UWorld* world, U::UObject* actor, bool host)
     {
         if (!U::IsInGameThreadRaw() || !live(world) || !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
