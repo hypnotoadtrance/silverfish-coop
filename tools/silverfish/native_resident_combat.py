@@ -22,6 +22,7 @@ _MAX_RECEIPTS = 64
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
 _BONE = re.compile(r"[ -~]{1,127}")
+_PELLET_EFFECT = re.compile(r"pellets:[dkx]{1,9}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
@@ -37,7 +38,7 @@ class ContactInput(native_inventory_layout.PersonalInput):
     body_key = "contact"
 
     def verifies(self, proof, character, operation):
-        return super().verifies(proof, character, operation) and proof.get("effect") in ("damaged", "defeated")
+        return super().verifies(proof, character, operation) and _contact_effect(self.body, proof.get("effect"))
 
 
 class MeleeContactInput(native_inventory_layout.PersonalInput):
@@ -73,18 +74,40 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         if not valid_guid(guid) or ground is None:
             raise ValueError("Invalid native stock shovel contact")
         return guid, *ground
-    parts = body.split("|")
     if action == SHOT:
-        guid, before, after = parts
+        guid, before, after = body.split("|")
         if (not valid_guid(guid) or not all(_ROUNDS.fullmatch(value) for value in (before, after))
                 or not 0 <= int(after) == int(before) - 1 <= 32_767):
             raise ValueError("Invalid stock magazine debit")
         return guid, int(before), int(after)
     if action != CONTACT:
         raise ValueError("Unknown native stock shot report")
-    if len(parts) not in (5, 6, 7):
+    firing, guid, impacts = body.split("|", 2)
+    shot = native_inventory_layout._sequence(firing)
+    if not 0 < shot < sequence or not valid_guid(guid):
         raise ValueError("Invalid native projectile contact")
-    firing, guid, actor, location, velocity, *details = parts
+    if not impacts.startswith("#"):
+        return shot, guid, *_parse_contact_geometry(impacts)
+
+    ordinals = set()
+    contacts = []
+    for row in impacts.split(";"):
+        ordinal, separator, geometry = row.partition("|")
+        if not separator or len(ordinal) != 2 or ordinal[0] != "#" or ordinal[1] not in "012345678":
+            raise ValueError("Invalid native pellet ordinal")
+        index = int(ordinal[1])
+        if index in ordinals:
+            raise ValueError("Duplicate native pellet ordinal")
+        ordinals.add(index)
+        contacts.append((index, *_parse_contact_geometry(geometry)))
+    return shot, guid, tuple(contacts)
+
+
+def _parse_contact_geometry(body: str) -> tuple:
+    fields = body.split("|")
+    if len(fields) not in (3, 4, 5):
+        raise ValueError("Invalid native projectile contact")
+    actor, location, velocity, *details = fields
     player = native_guest_melee.player_identity(actor)
     spawned = actor.startswith("npc:") and native_guest_melee.contact_identity(actor)
     if details:
@@ -99,13 +122,20 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
                 or not (0 < float(health[0]) <= 1e7 and -1e7 <= float(health[1]) <= 0)):
             raise ValueError("Invalid native projectile defeat")
     point, motion = location.split(","), velocity.split(",")
-    shot = native_inventory_layout._sequence(firing)
-    if (not 0 < shot < sequence or not valid_guid(guid) or len(actor) > 256
+    if (len(actor) > 256
             or (actor_source_map(actor) is None and not (player or spawned)) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")
-    return shot, guid, actor, tuple(map(float, point)), tuple(map(float, motion)), *details
+    return actor, tuple(map(float, point)), tuple(map(float, motion)), *details
+
+
+def _contact_effect(body: str, effect: str) -> bool:
+    geometry = body.split("|", 2)[-1]
+    if not geometry.startswith("#"):
+        return effect in ("damaged", "defeated")
+    return (isinstance(effect, str) and _PELLET_EFFECT.fullmatch(effect) is not None
+            and len(effect) - len("pellets:") == geometry.count(";") + 1)
 
 
 def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:
@@ -130,11 +160,15 @@ def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     tag, schema, nonce, area, pawn, character, visit, sequence, operation, status, effect = row
     expected = fields[1] + "-reply", "1", fields[0], *fields[2:6], fields[7]
     accepted = status in native_inventory_layout.ACCEPTED
-    effects = {CONTACT: ("damaged", "defeated"), MELEE: ("hit", "defeated")}
-    expected_effects = effects.get(fields[1], ("-",)) if accepted else ("-",)
+    if accepted and fields[1] == CONTACT:
+        effect_matches = _contact_effect(fields[6], effect)
+    elif accepted and fields[1] == MELEE:
+        effect_matches = effect in ("hit", "defeated")
+    else:
+        effect_matches = effect == "-"
     if ((tag, schema, nonce, pawn, character, visit, sequence, operation) != expected
             or accepted and not named_actor(area, pawn, "Player_FP_C")
-            or not accepted and not _REFUSAL.fullmatch(status) or effect not in expected_effects):
+            or not accepted and not _REFUSAL.fullmatch(status) or not effect_matches):
         raise ShotReceiptError("Native stock shot receipt did not match the active operation")
     return dict(map=area, pawn=pawn, character=character, status=status, effect=effect)
 
@@ -166,11 +200,13 @@ class HostCombat:
         if self.quarantined.get(character) == visit:
             raise party.RuleError("native_weapon_shot_verification_required")
         if action == CONTACT:
-            actor = report[2]
+            geometry = report[2]
+            actors = [row[1] for row in geometry] if isinstance(geometry, tuple) else [geometry]
             # Native settlement resolves a spawned NPC reference to its live owner in this visit's world.
-            if (not actor.startswith("npc:") and not native_guest_melee.player_identity(actor)
-                    and actor_source_map(actor) != visit.area):
-                raise party.RuleError("native_weapon_contact_target_scope")
+            for actor in actors:
+                if (not actor.startswith("npc:") and not native_guest_melee.player_identity(actor)
+                        and actor_source_map(actor) != visit.area):
+                    raise party.RuleError("native_weapon_contact_target_scope")
         player = host.party["players"].get(character)
         if (player is None or character in host.party["pending_spawns"]
                 or action == DIG and player.get("downed") is not False):

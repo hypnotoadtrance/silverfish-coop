@@ -19,6 +19,7 @@ SKELETAL_CONTACT = CONTACT + "|Spine1"
 DEFEAT_CONTACT = SKELETAL_CONTACT + "|35.135023,-7.297336"
 PLAYER_CONTACT = CONTACT.replace(TARGET, "player:42")
 SPAWNED_CONTACT = CONTACT.replace(TARGET, "npc:65535")
+PELLETS = f"1|{GUID}|#7|npc:65535|1,2,3|4000.25,0,-10;#2|{TARGET}|1,2,4|4001,0,-10|Spine1"
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "spine_02"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
@@ -71,6 +72,38 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(receipt.replace("damaged", "-"), fields)
 
+    def test_pellet_batch_preserves_stock_impact_order_and_requires_unique_ordinals(self):
+        def wire(body):
+            return "\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, "2",
+                               body)).encode("ascii")
+
+        shot, guid, contacts = combat.parse_body(combat.CONTACT, PELLETS, 2)
+        self.assertEqual((shot, guid), (1, GUID))
+        self.assertEqual([(row[0], row[1]) for row in contacts], [(7, "npc:65535"), (2, TARGET)])
+        self.assertEqual(contacts[1][-1], "Spine1")
+        self.assertIsNotNone(combat.parse_input(wire(PELLETS.split(";")[0])))
+        report = combat.parse_input(wire(PELLETS))
+        self.assertEqual(report.target, f"{SESSION}@{EPOCH}@2@{PELLETS}")
+        for malformed in (PELLETS + ";", PELLETS.replace("#2", "#7"), PELLETS.replace("#2", "#9"),
+                          PELLETS.replace("#2", "#02"), PELLETS.replace("#2", "2"),
+                          PELLETS.replace("4001,0,-10", "nan,0,-10"), PELLETS.replace(";#", ";\n#")):
+            with self.subTest(body=malformed):
+                self.assertIsNone(combat.parse_input(wire(malformed)))
+
+    def test_pellet_reply_requires_one_exact_disposition_per_impact(self):
+        command = OP, combat.CONTACT, PAWN, OWNER, EPOCH, "2", PELLETS, f"op:{OP}"
+
+        def receipt(effect):
+            return "\t".join((combat.CONTACT + "-reply", "1", OP, AREA, PAWN, OWNER, EPOCH, "2",
+                              "op:" + OP, "applied", effect)) + "\n"
+
+        self.assertEqual(combat.parse_reply(receipt("pellets:dx"), command)["effect"], "pellets:dx")
+        for malformed in ("pellets:d", "pellets:dxd", "pellets:dz", "damaged", "-"):
+            with self.subTest(effect=malformed), self.assertRaises(combat.ShotReceiptError):
+                combat.parse_reply(receipt(malformed), command)
+        with self.assertRaises(combat.ShotReceiptError):
+            combat.parse_reply(receipt("pellets:dx"), (*command[:6], CONTACT, command[-1]))
+
     def test_skeletal_projectile_contact_preserves_only_a_bounded_npc_bone(self):
         def wire(body):
             fields = combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, "2", body
@@ -97,6 +130,29 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 combat.parse_body(combat.CONTACT, f"{SKELETAL_CONTACT}|{health}", 2)
         with self.assertRaises(ValueError):
             combat.parse_body(combat.CONTACT, PLAYER_CONTACT + "|-|5,-1", 2)
+
+    async def test_pellet_batch_replies_replay_and_reject_any_out_of_visit_target(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
+            patch.object(combat, "combat_command", new_callable=AsyncMock, return_value={
+                "map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dk",
+            }) as dispatch,
+        ):
+            target = f"{SESSION}@{EPOCH}@2@{PELLETS}"
+            result = await state.apply(host, bridge, "peer", OWNER, OP, target, combat.CONTACT)
+            self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dk")
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, target, combat.CONTACT), result)
+            with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):
+                other_map = PELLETS.replace("Tut_Dock_P", "CrossRoads_P")
+                await state.apply(host, bridge, "peer", OWNER, OP, f"{SESSION}@{EPOCH}@3@{other_map}", combat.CONTACT)
+            dispatch.assert_awaited_once()
 
     async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
         host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,

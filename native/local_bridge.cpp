@@ -3779,12 +3779,20 @@ namespace
     };
     thread_local std::deque<ResidentConsumableReceipt> resident_consumable_receipts;
 
+    struct ResidentContactReceipt
+    {
+        std::string operation, body, status, effect;
+    };
+
     struct ResidentShotReceipt
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save, projectile;
-        std::string visit, guid, operation, body, contact_operation, contact_body;
+        std::string visit, guid, operation, body;
         std::int64_t sequence{};
-        std::string shot_status, contact_status, contact_effect;
+        std::string shot_status;
+        int projectile_count{};
+        unsigned contact_ordinals{};
+        std::vector<ResidentContactReceipt> contacts;
     };
     thread_local std::deque<ResidentShotReceipt> resident_shot_receipts;
 
@@ -6730,38 +6738,118 @@ namespace
         std::string effect{"-"};
     };
 
-    ResidentShotOutcome settle_resident_shot(const ResidentGuestSave& guest, bool contact, std::string_view visit,
-        std::int64_t sequence, std::string_view operation, std::string_view body)
+    struct ResidentContactGeometry
+    {
+        std::string_view actor, bone;
+        silverfish::native_guest_item::ShotVector impact, velocity;
+        bool guest_defeat{};
+    };
+
+    std::optional<ResidentContactGeometry> parse_resident_contact_geometry(std::string_view body)
     {
         namespace items = silverfish::native_guest_item;
-        auto& receipts = resident_shot_receipts;
-        auto hit_body = body;
         std::string_view bone;
         bool guest_defeat = false;
-        if (const auto result = contact ? split_fixed_fields<7>(body, '|') : std::nullopt)
+        if (const auto result = split_fixed_fields<5>(body, '|'))
         {
             const auto health = split_fixed_fields<2>(result->back(), ',');
             const auto before = health ? title_number<double>((*health)[0]) : std::nullopt;
             const auto after = health ? title_number<double>((*health)[1]) : std::nullopt;
             if (!before || !after || !(*before > 0 && *before <= 1.0e7 && *after >= -1.0e7 && *after <= 0) ||
-                (*result)[2].starts_with("player:")) return {"native_weapon_contact_payload"};
+                (*result)[0].starts_with("player:")) return std::nullopt;
             guest_defeat = true;
-            hit_body.remove_suffix(result->back().size() + 1);
+            body.remove_suffix(result->back().size() + 1);
         }
-        if (const auto skeletal = contact ? split_fixed_fields<6>(hit_body, '|') : std::nullopt)
+        if (const auto skeletal = split_fixed_fields<4>(body, '|'))
         {
             bone = skeletal->back();
-            hit_body.remove_suffix(bone.size() + 1);
+            body.remove_suffix(bone.size() + 1);
             if (guest_defeat && bone == "-") bone = {};
-            else if (!items::valid_resident_projectile_bone(bone)) return {"native_weapon_contact_payload"};
+            else if (!items::valid_resident_projectile_bone(bone)) return std::nullopt;
         }
-        const auto hit = contact ? split_fixed_fields<5>(hit_body, '|') : std::nullopt;
+        const auto fields = split_fixed_fields<3>(body, '|');
+        if (!fields || (*fields)[0].empty()) return std::nullopt;
+        const auto impact = parse_shot_vector((*fields)[1]), velocity = parse_shot_vector((*fields)[2]);
+        if (!impact || !velocity) return std::nullopt;
+        return ResidentContactGeometry{(*fields)[0], bone, *impact, *velocity, guest_defeat};
+    }
+
+    ResidentShotOutcome settle_resident_contacts(const ResidentGuestSave& guest, ResidentShotReceipt& shot,
+        std::string_view operation, std::string_view body, std::string_view impacts)
+    {
+        namespace items = silverfish::native_guest_item;
+        const auto prior = std::ranges::find(shot.contacts, operation, &ResidentContactReceipt::operation);
+        if (prior != shot.contacts.end())
+            return prior->body == body ? ResidentShotOutcome{prior->status, prior->effect}
+                                      : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
+
+        constexpr int buckshot_count = 9;
+        const bool pellets = impacts.starts_with('#');
+        if (shot.projectile_count != (pellets ? buckshot_count : 1))
+            return {"native_weapon_contact_projectile_count"};
+        auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(shot.projectile.Get());
+        if (!projectile) return {"native_weapon_contact_payload"};
+
+        std::array<ResidentContactGeometry, buckshot_count> contacts;
+        std::size_t count{};
+        unsigned ordinals{};
+        do
+        {
+            const auto separator = pellets ? impacts.find(';') : std::string_view::npos;
+            auto row = impacts.substr(0, separator);
+            if (separator == std::string_view::npos) impacts = {};
+            else if (separator + 1 == impacts.size()) return {"native_weapon_contact_payload"};
+            else impacts.remove_prefix(separator + 1);
+
+            unsigned ordinal{};
+            if (pellets)
+            {
+                if (row.size() < 4 || row[0] != '#' || row[1] < '0' || row[1] > '8' || row[2] != '|')
+                    return {"native_weapon_contact_payload"};
+                ordinal = static_cast<unsigned>(row[1] - '0');
+                row.remove_prefix(3);
+            }
+            const auto bit = 1u << ordinal;
+            if ((ordinals & bit) || count >= contacts.size()) return {"native_weapon_contact_payload"};
+            if (shot.contact_ordinals & bit) return {"native_weapon_contact_operation_conflict"};
+            const auto contact = parse_resident_contact_geometry(row);
+            if (!contact) return {"native_weapon_contact_payload"};
+            ordinals |= bit;
+            contacts[count++] = *contact;
+        } while (!impacts.empty());
+
+        // Verify the entire batch before applying its stock impacts in capture order.
+        // The ordinals belong to one spent shell even across multiple reports or retries.
+        ResidentShotOutcome outcome{"applied", pellets ? "pellets:" : "-"};
+        for (const auto& contact : std::span{contacts}.first(count))
+        {
+            const auto result = items::apply_detached_shot_contact(guest.pawn, guest.save, projectile,
+                contact.actor, contact.impact, contact.velocity, contact.bone, contact.guest_defeat);
+            const bool applied = result == "damaged" || result == "defeated";
+            if (!pellets || result.starts_with("mutation_unverified_"))
+            {
+                outcome = {applied ? "applied" : std::string{result}, applied ? std::string{result} : "-"};
+                break;
+            }
+            outcome.effect.push_back(result == "damaged" ? 'd' : result == "defeated" ? 'k' : 'x');
+        }
+        shot.contact_ordinals |= ordinals;
+        shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect});
+        return outcome;
+    }
+
+    ResidentShotOutcome settle_resident_shot(const ResidentGuestSave& guest, bool contact, std::string_view visit,
+        std::int64_t sequence, std::string_view operation, std::string_view body)
+    {
+        namespace items = silverfish::native_guest_item;
+        auto& receipts = resident_shot_receipts;
+        const auto first = body.find('|');
+        const auto second = first == std::string_view::npos ? std::string_view::npos : body.find('|', first + 1);
+        if (second == std::string_view::npos) return {"native_weapon_shot_payload"};
         const auto shot = contact ? std::nullopt : split_fixed_fields<3>(body, '|');
-        if (!hit && !shot) return {"native_weapon_shot_payload"};
-        const std::span<const std::string_view> fields = contact ?
-            std::span<const std::string_view>{*hit} : std::span<const std::string_view>{*shot};
-        const auto firing = contact ? unsigned_field(fields[0]) : std::optional{sequence};
-        const auto guid = fields[contact ? 1 : 0];
+        if (!contact && !shot) return {"native_weapon_shot_payload"};
+        const auto firing = contact ? unsigned_field(body.substr(0, first)) : std::optional{sequence};
+        const auto guid = contact ? body.substr(first + 1, second - first - 1) : (*shot)[0];
         if (!firing || *firing <= 0 || (contact && *firing >= sequence)) return {"native_weapon_shot_sequence"};
         const auto owner = [&](const ResidentShotReceipt& entry) {
             return entry.world.Get() == guest.host.world && entry.pawn.Get() == guest.pawn &&
@@ -6774,21 +6862,7 @@ namespace
         {
             if (found == receipts.end() || found->shot_status != "applied" || found->guid != guid)
                 return {"native_weapon_contact_shot_unavailable"};
-            if (!found->contact_operation.empty())
-                return found->contact_operation == operation && found->contact_body == body
-                    ? ResidentShotOutcome{found->contact_status, found->contact_effect}
-                    : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
-            const auto impact = parse_shot_vector(fields[3]), velocity = parse_shot_vector(fields[4]);
-            auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(found->projectile.Get());
-            if (!impact || !velocity || !projectile) return {"native_weapon_contact_payload"};
-            const auto result = items::apply_detached_shot_contact(
-                guest.pawn, guest.save, projectile, fields[2], *impact, *velocity, bone, guest_defeat);
-            const bool applied = result == "damaged" || result == "defeated";
-            found->contact_operation = operation;
-            found->contact_body = body;
-            found->contact_status = applied ? "applied" : std::string{result};
-            found->contact_effect = applied ? std::string{result} : "-";
-            return {found->contact_status, found->contact_effect};
+            return settle_resident_contacts(guest, *found, operation, body, body.substr(second + 1));
         }
 
         if (found != receipts.end())
@@ -6796,7 +6870,7 @@ namespace
                 ? ResidentShotOutcome{found->shot_status} : ResidentShotOutcome{"native_weapon_shot_operation_conflict"};
         if (std::ranges::any_of(receipts, [&](const auto& entry) { return owner(entry) && entry.sequence > sequence; }))
             return {"native_weapon_shot_sequence"};
-        const auto before = title_number<int>(fields[1]), after = title_number<int>(fields[2]);
+        const auto before = title_number<int>((*shot)[1]), after = title_number<int>((*shot)[2]);
         if (!before || !after || *after < 0 || *before <= 0 || *before > 32768 || *after != *before - 1)
             return {"native_weapon_shot_payload"};
         const auto result = items::debit_detached_shot(guest.pawn, guest.save, guid, *before, *after);
@@ -6805,8 +6879,8 @@ namespace
         {
             if (receipts.size() >= 192) receipts.pop_front();
             receipts.push_back(ResidentShotReceipt{guest.host.world, guest.pawn, guest.save, result.projectile,
-                std::string{visit}, std::string{guid}, std::string{operation}, std::string{body}, {}, {},
-                sequence, outcome});
+                std::string{visit}, std::string{guid}, std::string{operation}, std::string{body},
+                sequence, outcome, result.projectile_count});
         }
         if (result.accepted)
         {

@@ -1483,6 +1483,11 @@ namespace
         STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C:CalcDmg");
     constexpr auto flight_window = std::chrono::seconds(3);
     constexpr std::size_t resident_shot_limit = 64;
+    constexpr int resident_projectile_limit = 9;
+    // A three-second flight window can hold 135 pellets at the SG-71 A's stock fire rate.
+    constexpr std::size_t resident_pending_projectile_limit = resident_shot_limit * 3;
+    constexpr std::size_t resident_contact_body_limit = 640;
+    constexpr int single_projectile_ordinal = -1;
     constexpr double maximum_contact_health = 10'000'000.0;
     using ShotVector = silverfish::native_guest_item::ShotVector;
 
@@ -1499,17 +1504,24 @@ namespace
         std::optional<FatalNpcOutcome> fatal;
     };
 
+    struct StockShotProjectile
+    {
+        U::FWeakObjectPtr actor;
+        std::optional<ResidentImpact> impact;
+    };
+
     struct StockShot
     {
-        U::FWeakObjectPtr receiver, projectile_class, projectile;
+        U::FWeakObjectPtr receiver, projectile_class;
         U::UFunction* fire{};
         const U::FFrame* frame{};
         ShotCall call{};
         Guid guid{};
-        int before{}, births{}, depth{};
-        bool owned{};
+        int before{}, expected_births{}, births{}, depth{}, impact_count{};
+        bool owned{true};
         Clock::time_point expires;
-        std::optional<ResidentImpact> impact;
+        std::array<StockShotProjectile, resident_projectile_limit> projectiles{};
+        std::array<int, resident_projectile_limit> impact_order{};
     };
 
     struct PendingImpact
@@ -1518,6 +1530,7 @@ namespace
         Guid guid;
         std::uint64_t shot;
         Clock::time_point expires;
+        int ordinal;
     };
 
     struct LocalNpcContact
@@ -1543,6 +1556,10 @@ namespace
         std::uint64_t sequence;
         std::string body;
         bool contact;
+        int births{};
+        std::uint64_t pellet_shot{};
+        std::size_t pellet_offset{};
+        bool frozen{};
     };
 
     struct FixtureImpactWitness
@@ -1626,17 +1643,39 @@ namespace
         body.append(std::format("|{},{:.8f}", before, outcome.after));
     }
 
-    std::uint64_t queue_resident_impact(std::uint64_t shot, const Guid& guid, const ResidentImpact& impact)
+    std::uint64_t queue_resident_impact(std::uint64_t shot, const Guid& guid, const ResidentImpact& impact, int ordinal)
     {
         if (resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return 0;
         const auto& p = impact.point;
         const auto& v = impact.velocity;
-        auto body = std::format("{}|{}|{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f}",
-            shot, shot_guid(guid), impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
+        const bool pellet = ordinal != single_projectile_ordinal;
+        const auto prefix = pellet ? std::format("#{}|", ordinal) : std::string{};
+        auto body = std::format("{}|{}|{}{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f}",
+            shot, shot_guid(guid), prefix, impact.actor, p[0], p[1], p[2], v[0], v[1], v[2]);
         if (!impact.bone.empty()) body.append("|").append(impact.bone);
         if (impact.fatal) append_fatal_npc_outcome(body, !impact.bone.empty(), *impact.fatal);
-        resident_shots.records.push_back({++resident_shot_sequence, std::move(body), true});
+        const auto pellet_offset = pellet ? body.find('#') : 0;
+        resident_shots.records.push_back({++resident_shot_sequence, std::move(body), true, 0,
+            pellet ? shot : 0, pellet_offset});
         return resident_shot_sequence;
+    }
+
+    void freeze_contact_batch(std::deque<ShotRecord>& records)
+    {
+        auto& first = records.front();
+        if (!first.pellet_shot || first.frozen) return;
+        first.frozen = true;
+        std::size_t count = 1;
+        while (count < records.size() && count < resident_projectile_limit)
+        {
+            const auto& next = records[count];
+            if (next.pellet_shot != first.pellet_shot ||
+                first.body.size() + 1 + next.body.size() - next.pellet_offset > resident_contact_body_limit) break;
+            first.body.push_back(';');
+            first.body.append(next.body, next.pellet_offset);
+            ++count;
+        }
+        if (count > 1) records.erase(records.begin() + 1, records.begin() + count);
     }
 
     std::optional<ShotVector> read_stock_vector(U::FStructProperty* field, const void* value, const U::TCHAR* type)
@@ -2048,13 +2087,21 @@ namespace
         if (call.OriginalFunctionCallPrevented()) return;
 
         std::optional<LocalNpcContact> npc;
-        if (auto& shot = resident_shots.active; shot && shot->projectile.Get() == projectile)
+        if (auto& shot = resident_shots.active; shot)
         {
-            if (shot->impact) return;
-            shot->impact = read_resident_impact(projectile, function, arguments, npc);
-            log_fixture_impact(resident_shot_sequence + 1, function, arguments, shot->impact.has_value());
-            if (npc) contact = StockImpactCall{projectile, function, frame, source, 0, *npc};
-            return;
+            const auto birth = std::ranges::find_if(shot->projectiles, [projectile](const auto& entry) {
+                return entry.actor.Get() == projectile;
+            });
+            if (birth != shot->projectiles.end())
+            {
+                if (birth->impact) return;
+                birth->impact = read_resident_impact(projectile, function, arguments, npc);
+                log_fixture_impact(resident_shot_sequence + 1, function, arguments, birth->impact.has_value());
+                if (birth->impact)
+                    shot->impact_order[shot->impact_count++] = static_cast<int>(birth - shot->projectiles.begin());
+                if (npc) contact = StockImpactCall{projectile, function, frame, source, 0, *npc};
+                return;
+            }
         }
         auto& impacts = resident_shots.impacts;
         const auto now = Clock::now();
@@ -2066,7 +2113,7 @@ namespace
         log_fixture_impact(shot->shot, function, arguments, impact.has_value());
         if (impact)
         {
-            const auto report = queue_resident_impact(shot->shot, shot->guid, *impact);
+            const auto report = queue_resident_impact(shot->shot, shot->guid, *impact, shot->ordinal);
             if (report && npc)
                 contact = StockImpactCall{projectile, function, frame, source, 0, *npc, report, !impact->bone.empty()};
             impacts.erase(shot);
@@ -2103,12 +2150,16 @@ namespace
         {
             auto& records = resident_shots.records;
             const auto record = std::ranges::find(records, sample.report, &ShotRecord::sequence);
-            if (record != records.end() && record->contact)
+            if (record != records.end() && record->contact && !record->frozen)
                 append_fatal_npc_outcome(record->body, sample.has_bone, outcome);
         }
-        else if (auto& active = resident_shots.active; active && active->impact &&
-            active->projectile.GetEvenIfUnreachable() == projectile)
-            active->impact->fatal = outcome;
+        else if (auto& active = resident_shots.active; active)
+        {
+            const auto birth = std::ranges::find_if(active->projectiles, [projectile](const auto& entry) {
+                return entry.actor.GetEvenIfUnreachable() == projectile;
+            });
+            if (birth != active->projectiles.end() && birth->impact) birth->impact->fatal = outcome;
+        }
     }
 
     void resident_shot_pre(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* arguments,
@@ -2159,8 +2210,9 @@ namespace
         if (!saved || !ammo) return;
         const auto before = ammo->GetPropertyValueInContainer(receiver);
         if (before < 1 || before > 4096 || saved->ammo->GetPropertyValueInContainer(saved->row) != before) return;
-        auto* projectile = silverfish::native_guest_item::stock_resident_projectile(receiver);
-        if (!projectile) return;
+        int expected_births{};
+        auto* projectile = silverfish::native_guest_item::stock_resident_projectile(receiver, &expected_births);
+        if (!projectile || (expected_births != 1 && expected_births != resident_projectile_limit)) return;
 
         StockShot active;
         active.call = source;
@@ -2170,6 +2222,7 @@ namespace
         active.projectile_class = projectile;
         active.guid = saved->guid;
         active.before = before;
+        active.expected_births = expected_births;
         active.expires = Clock::now() + flight_window;
         resident_shots.active.emplace(std::move(active));
     }
@@ -2184,12 +2237,12 @@ namespace
         auto* instigator = object_field(actor, STR("Instigator"));
         if (!pawn || (owner != pawn && instigator != pawn)) return;
 
-        if (++active->births == 1)
-        {
-            auto* role = field<U::FByteProperty>(actor, STR("Role"));
-            active->owned = owner == pawn && instigator == pawn && role && role->GetPropertyValueInContainer(actor) == 3;
-            active->projectile = actor;
-        }
+        const auto ordinal = active->births++;
+        if (ordinal >= active->expected_births) return;
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        active->owned = active->owned && owner == pawn && instigator == pawn && role &&
+            role->GetPropertyValueInContainer(actor) == 3;
+        active->projectiles[ordinal].actor = actor;
     }
 
     void resident_shot_post(Iteration& call, U::UObject* receiver, U::UFunction* function, ShotCall source,
@@ -2206,7 +2259,8 @@ namespace
         }
         auto shot = std::move(*active);
         active.reset();
-        if (call.OriginalFunctionCallPrevented() || shot.births != 1 || !shot.owned || !current_resident_shooter() ||
+        if (call.OriginalFunctionCallPrevented() || shot.births != shot.expected_births || !shot.owned ||
+            !current_resident_shooter() ||
             resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return;
 
         const auto saved = stock_local_magazine(receiver);
@@ -2223,11 +2277,12 @@ namespace
         }
 
         const auto serial = ++resident_shot_sequence;
-        resident_shots.records.push_back({serial, std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after), false});
+        resident_shots.records.push_back({serial, std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after),
+            false, shot.births});
         if (auto& witness = resident_shots.fixture_impact; witness && witness->sequence == serial)
         {
-            witness->projectile = shot.projectile;
-            auto* projectile = shot.projectile.Get();
+            witness->projectile = shot.projectiles.front().actor;
+            auto* projectile = witness->projectile.Get();
             const auto velocity = live(projectile) ? read_stock_vector(field<U::FStructProperty>(projectile, STR("Velocity")),
                 projectile, STR("/Script/CoreUObject.Vector")) : std::nullopt;
             const auto start = velocity ? static_cast<U::AActor*>(projectile)->K2_GetActorLocation() : U::FVector{};
@@ -2237,16 +2292,21 @@ namespace
                 STR("[SilverfishCoopNative] Stock projectile fixture shot={} start=({},{},{}) target=({},{},{}) velocity=({},{},{})\n"),
                 serial, start.X(), start.Y(), start.Z(), point[0], point[1], point[2], direction[0], direction[1], direction[2]);
         }
-        if (shot.impact)
+        const bool single_projectile = shot.births == 1;
+        for (int index = 0; index < shot.impact_count; ++index)
         {
-            queue_resident_impact(serial, shot.guid, *shot.impact);
-            return;
+            const auto ordinal = shot.impact_order[index];
+            queue_resident_impact(serial, shot.guid, *shot.projectiles[ordinal].impact,
+                single_projectile ? single_projectile_ordinal : ordinal);
         }
-        if (shot.projectile.Get())
+        auto& pending = resident_shots.impacts;
+        for (int ordinal = 0; ordinal < shot.births; ++ordinal)
         {
-            auto& impacts = resident_shots.impacts;
-            if (impacts.size() == resident_shot_limit) impacts.pop_front();
-            impacts.push_back({shot.projectile, shot.guid, serial, shot.expires});
+            const auto& birth = shot.projectiles[ordinal];
+            if (birth.impact || !birth.actor.Get()) continue;
+            if (pending.size() == resident_pending_projectile_limit) pending.pop_front();
+            pending.push_back({birth.actor, shot.guid, serial, shot.expires,
+                single_projectile ? single_projectile_ordinal : ordinal});
         }
     }
 
@@ -2564,6 +2624,7 @@ namespace silverfish::native_guest_primary_input
             return now >= shot.expires || !shot.projectile.Get();
         });
         if (current.records.empty()) return {};
+        freeze_contact_batch(current.records);
         const auto& first = current.records.front();
         return ResidentShot{first.sequence, first.body, first.contact};
     }
@@ -2596,9 +2657,10 @@ namespace silverfish::native_guest_primary_input
         auto* ammo = field<U::FIntProperty>(receiver, STR("Ammo"));
         const auto before = ammo ? ammo->GetPropertyValueInContainer(receiver) : -1;
         Guid expected{};
+        int expected_births{};
         if (!parse_guid(guid, expected) || !magazine || magazine->guid != expected || before < 1 ||
             magazine->ammo->GetPropertyValueInContainer(magazine->row) != before ||
-            !native_guest_item::stock_resident_projectile(receiver))
+            !native_guest_item::stock_resident_projectile(receiver, &expected_births))
             return {false, "native_resident_shot_fixture_loaded_item_required", before};
 
         auto* action = find<U::UObject>(action_path);
@@ -2837,7 +2899,8 @@ namespace silverfish::native_guest_primary_input
         const auto previous_sequence = resident_shot_sequence;
         if (lane)
         {
-            if (object_field(pawn, STR("EquipedItem")) != receiver || !current_resident_shooter() || !spread.zero(receiver))
+            if (object_field(pawn, STR("EquipedItem")) != receiver || !current_resident_shooter() ||
+                (expected_births == 1 && !spread.zero(receiver)))
                 return {false, "native_resident_shot_fixture_stock_variance_unavailable", before};
             auto* muzzle = object_field(receiver, STR("Arrow_Muzzle"));
             auto* arrow_class = find<U::UClass>(STR("/Script/Engine.ArrowComponent"));
@@ -2901,9 +2964,9 @@ namespace silverfish::native_guest_primary_input
         if (updated && after == before - 1 && updated->ammo->GetPropertyValueInContainer(updated->row) == after)
         {
             const auto receipt = std::ranges::find(resident_shots.records, previous_sequence + 1, &ShotRecord::sequence);
-            if (receipt != resident_shots.records.end() && !receipt->contact &&
+            if (receipt != resident_shots.records.end() && !receipt->contact && receipt->births == expected_births &&
                 receipt->body == std::format("{}|{}|{}", guid, before, after))
-                return {true, "stock resident primary input fired", before, after, receipt->sequence};
+                return {true, "stock resident primary input fired", before, after, receipt->sequence, receipt->births};
         }
         return {false, "native_resident_shot_fixture_debit_unverified", before, after};
     }

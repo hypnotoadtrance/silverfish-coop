@@ -1310,7 +1310,7 @@ namespace
         &profiles::thirty_06_fmj, &profiles::fifty_cal_fmj,
         &profiles::magnum_338_fmj, &profiles::magnum_338_ap,
         &profiles::five_seven_ap, &profiles::five_seven_hp,
-        &profiles::twelve_gauge_slugs, &profiles::twelve_gauge_dsapi,
+        &profiles::twelve_gauge_slugs, &profiles::twelve_gauge_dsapi, &profiles::twelve_gauge_buck,
     };
 
     const profiles::StockAmmo* resident_direct_round(Unreal::UClass* projectile)
@@ -1318,14 +1318,14 @@ namespace
         if (!live(projectile)) return nullptr;
         const auto path = projectile->GetPathName();
         const auto found = std::ranges::find_if(resident_direct_ammo, [&](const auto* round) {
-            return round->projectile_count == 1 && path == round->projectile;
+            return path == round->projectile;
         });
         return found == resident_direct_ammo.end() ? nullptr : *found;
     }
 
     // The same loaded-round proof is used before observing the local projectile
     // and before debiting the authoritative detached magazine.
-    Unreal::UClass* resident_projectile(Unreal::UObject* receiver)
+    Unreal::UClass* resident_projectile(Unreal::UObject* receiver, int* expected_births = nullptr)
     {
         auto* weapon = live(receiver) ? qualified_weapon(receiver->GetClassPrivate()) : nullptr;
         auto* cost = field<Unreal::FIntProperty>(receiver, STR("AmmoCost_PerShot"));
@@ -1334,19 +1334,29 @@ namespace
             !capacity || capacity->GetPropertyValueInContainer(receiver) < 1 ||
             !field<Unreal::FObjectProperty>(receiver, STR("InputIntercept")) ||
             object(receiver, STR("InputIntercept")) || !boolean(receiver, STR("UseEatherAsAmmo"), false)) return nullptr;
-        auto* projectile = stock_projectile(receiver);
-        const auto* round = resident_direct_round(projectile);
+        const auto* profile = stock_magazine(weapon);
         auto* ammo = mounted_ammo(receiver);
-        if (!round || !stock_round_matches(receiver, ammo, projectile, round)) return nullptr;
-        if (const auto* profile = stock_magazine(weapon))
-            return stock_magazine_shape(receiver, *profile) && magazine_round(*profile, ammo) == round ? projectile : nullptr;
-        if (const auto* bolt = stock_bolt(weapon))
-            return stock_bolt_shape(receiver, *bolt) && bolt_round(receiver, ammo, projectile) ? projectile : nullptr;
-        auto* caliber = field<Unreal::FByteProperty>(receiver, STR("Caliber"));
-        return caliber && caliber->GetPropertyValueInContainer(receiver) == round->caliber ? projectile : nullptr;
+        const auto* loaded = profile ? magazine_round(*profile, ammo) : nullptr;
+        const auto count = loaded == &profiles::twelve_gauge_buck ? loaded->projectile_count : 1;
+        auto* projectile = stock_projectile(receiver, count);
+        const auto* round = resident_direct_round(projectile);
+        if (!round || round->projectile_count != count || !stock_round_matches(receiver, ammo, projectile, round))
+            return nullptr;
+
+        bool qualified = false;
+        if (profile)
+            qualified = loaded == round && stock_magazine_shape(receiver, *profile);
+        else if (const auto* bolt = stock_bolt(weapon))
+            qualified = stock_bolt_shape(receiver, *bolt) && bolt_round(receiver, ammo, projectile);
+        else if (auto* caliber = field<Unreal::FByteProperty>(receiver, STR("Caliber")); caliber)
+            qualified = caliber->GetPropertyValueInContainer(receiver) == round->caliber;
+
+        if (!qualified) return nullptr;
+        if (expected_births) *expected_births = count;
+        return projectile;
     }
 
-    Unreal::UClass* resident_saved_projectile(const Context& context, const Inventory& inventory)
+    Unreal::UClass* resident_saved_projectile(const Context& context, const Inventory& inventory, int& projectile_count)
     {
         const auto* profile = stock_magazine(context.weapon);
         const profiles::Profile fallback{
@@ -1355,7 +1365,10 @@ namespace
         };
         const auto* round = saved_magazine_round(profile ? *profile : fallback, context.weapon, inventory);
         auto* projectile = round ? find<Unreal::UClass>(round->projectile) : nullptr;
-        return round && resident_direct_round(projectile) == round ? projectile : nullptr;
+        if (!round || (round->projectile_count != 1 && (!profile || round != &profiles::twelve_gauge_buck)) ||
+            resident_direct_round(projectile) != round) return nullptr;
+        projectile_count = round->projectile_count;
+        return projectile;
     }
 
     // A round can hit and destroy its projectile during the same Blueprint call.
@@ -5877,9 +5890,10 @@ silverfish::native_guest_item::DetachedReload silverfish::native_guest_item::rel
     return reload_stock(context, inventory, underbarrel, requested_round, true);
 }
 
-Unreal::UClass* silverfish::native_guest_item::stock_resident_projectile(Unreal::UObject* receiver)
+Unreal::UClass* silverfish::native_guest_item::stock_resident_projectile(Unreal::UObject* receiver, int* expected_births)
 {
-    return Unreal::IsInGameThreadRaw() ? resident_projectile(receiver) : nullptr;
+    if (expected_births) *expected_births = 0;
+    return Unreal::IsInGameThreadRaw() ? resident_projectile(receiver, expected_births) : nullptr;
 }
 
 silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit_detached_shot(
@@ -5895,13 +5909,15 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
         return {false, "native_weapon_shot_item_unavailable"};
     context.weapon = qualified_weapon(inventory.row_class(inventory.item));
     if (!context.weapon) return {false, "native_weapon_shot_receiver_unavailable"};
-    auto* projectile = resident_saved_projectile(context, inventory);
+    int projectile_count{};
+    auto* projectile = resident_saved_projectile(context, inventory, projectile_count);
     auto* defaults = context.weapon->GetClassDefaultObject().Get();
     auto* magazine = field<Unreal::FIntProperty>(defaults, STR("MagSize"));
     auto* receiver = equipped(context, inventory);
     auto* rounds = field<Unreal::FIntProperty>(receiver, STR("Ammo"));
-    if (!projectile || !magazine || (receiver && (!rounds || resident_projectile(receiver) != projectile ||
-        !mounted_payload_matches(receiver, inventory))))
+    int mounted_births{};
+    if (!projectile || !magazine || (receiver && (!rounds || resident_projectile(receiver, &mounted_births) != projectile ||
+        mounted_births != projectile_count || !mounted_payload_matches(receiver, inventory))))
         return {false, "native_weapon_shot_round_unavailable"};
     if (before > magazine->GetPropertyValueInContainer(defaults) ||
         (rounds && rounds->GetPropertyValueInContainer(receiver) != before) ||
@@ -5917,7 +5933,7 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
             inventory.ammo->GetPropertyValueInContainer(inventory.item) == value;
     };
     if (commit(after))
-        return {true, "fired", before, after, projectile};
+        return {true, "fired", before, after, projectile, projectile_count};
     return {false, commit(before) ? "native_weapon_shot_debit_rolled_back" : "mutation_unverified_guest_weapon_shot"};
 }
 

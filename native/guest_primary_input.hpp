@@ -37,6 +37,7 @@ namespace silverfish::native_guest_primary_input
         std::string_view message;
         int before{-1}, after{-1};
         std::uint64_t sequence{};
+        int projectile_births{};
     };
 
     ResidentShotFixture press_ordinary_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,

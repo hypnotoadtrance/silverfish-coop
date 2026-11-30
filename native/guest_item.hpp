@@ -175,9 +175,10 @@ namespace silverfish::native_guest_item
         std::string_view status;
         int before{-1}, after{-1};
         RC::Unreal::UClass* projectile{};
+        int projectile_count{};
     };
 
-    RC::Unreal::UClass* stock_resident_projectile(RC::Unreal::UObject* receiver);
+    RC::Unreal::UClass* stock_resident_projectile(RC::Unreal::UObject* receiver, int* expected_births = nullptr);
     RC::Unreal::UObject* resident_projectile_mesh(RC::Unreal::UObject* target);
     bool valid_resident_projectile_bone(std::string_view bone);
     DetachedShot debit_detached_shot(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
