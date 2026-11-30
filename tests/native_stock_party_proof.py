@@ -5,7 +5,11 @@ import math
 from pathlib import Path
 import uuid
 
-from tools.silverfish import native_host_save, native_kill_volume, native_resident_wipe, native_rest, runtime, steam_cloud
+from tools.silverfish import (
+    native_guest_drop_record, native_host_save, native_kill_volume, native_loot, native_resident_wipe, native_rest,
+    runtime, steam_cloud,
+)
+from tools.silverfish.authored_loot import runtime_crate
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
@@ -810,12 +814,41 @@ async def prove_guest_wipe_travel(shared, fixture, client, identity):
     return arrived_identity
 
 
+def wipe_travel_pending_escrows(state):
+    rows = []
+    for ledger in (native_loot.STATE_KEY, native_guest_drop_record.STATE):
+        for key, item in state.get(ledger, {}).items():
+            escrow = item.get("escrow") or {}
+            if (escrow.get("pending") is True and escrow.get("map") == CROSSROADS and escrow.get("slot")
+                    and (ledger != native_loot.STATE_KEY or not runtime_crate(key))):
+                rows.append({"ledger": ledger, "key": key, "slot": escrow["slot"]})
+    return rows
+
+
+def verify_wipe_travel_escrows(host, revision, pending, destination):
+    source = runtime.read_json(host.store.previous_path)
+    assert (source["revision"], source["world"]["map"]) == (revision, CROSSROADS), source["revision"]
+    records = []
+    for witness in pending:
+        ledger, key, slot = (witness[field] for field in ("ledger", "key", "slot"))
+        persisted = source["world"]["party"][ledger][key]["escrow"]
+        assert (persisted["slot"], persisted["map"], persisted.get("pending")) == (slot, CROSSROADS, None), persisted
+        native_host_save.verify_record(host.native_profile, persisted)
+        assert destination["world"]["party"][ledger][key]["escrow"] == persisted, (witness, persisted)
+        assert host.party[ledger][key]["escrow"] == persisted, (witness, persisted)
+        records.append({**witness, "source": persisted})
+    return records
+
+
 async def prove_host_wipe_travel(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     source = host.last_game
     assert identity["map"] == source["map"] == CROSSROADS and host.zone_epoch == identity["visit"], source
     assert source.get(native_resident_wipe.CAPABILITY) is True
     revision = checkpoint(engine)["revision"]
     before_files = fingerprint(engine.profile, engine.session_directory)
+    pending_escrows = await wait_for(lambda: wipe_travel_pending_escrows(host.party),
+                                     "a real pending Crossroads crate or drop escrow before wipe", timeout=1.5)
+    _write(shared, "b-stock-wipe-travel-source-escrows", identity, pending=pending_escrows)
     source_driver = source["native_roster"]["driver"]
     source_scope = source["save_scope"]
     host_items = [uuid.uuid4().hex.upper() for _ in range(2)]
@@ -895,6 +928,7 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     assert (departure["source"], departure["destination"], departure["revision"]) == (
         CROSSROADS, OBSERVATORY, committed["revision"]), departure
     assert committed["revision"] > travel.source_revision > revision, committed["revision"]
+    carried_escrows = verify_wipe_travel_escrows(host, travel.source_revision, pending_escrows, committed)
 
     fixture.reset_wipe_token()
     local = await _wipe_state(fixture, "local")
@@ -914,5 +948,6 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     _write(shared, "b-stock-wipe-travel-proof", destination, verified=True, source_visit=identity["visit"],
            wipe=identifier, guest_pawn=guest_pawn, guest_save=guest_save, source_driver=source_driver,
            destination_driver=destination_driver, arrival=arrival, departure=departure, receipt=receipt,
-           host=local, guest_authority=remote, stock_continue=True, guest_first=True, rules_restored=True)
+           host=local, guest_authority=remote, stock_continue=True, guest_first=True, rules_restored=True,
+           carried_escrows=carried_escrows)
     return {**destination, "pawn": guest_pawn, "sequence": frame["sequence"]}
