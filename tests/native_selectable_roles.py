@@ -159,6 +159,15 @@ async def observe_guest(client, pause_exit):
             from ._native_selectable_recovery_fixture import guest as recover_guest
 
             identity = await recover_guest(shared, client, identity, role_frame)
+            wipe = client.gameplay.get("wipe")
+            if isinstance(wipe, dict) and wipe.get("id"):
+                try:
+                    await wait_for(lambda: not client.gameplay.get("wipe"), "the party wipe to clear", timeout=8)
+                except AssertionError as error:
+                    runtime.write_json(shared / "a-guest-quit-blocked.json", {
+                        **identity, "verified": False, "blocked_by": "party-wipe", "wipe_id": wipe["id"],
+                    })
+                    raise AssertionError("Stock Guest Quit is blocked by the still-active party wipe") from error
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"] is True, departure

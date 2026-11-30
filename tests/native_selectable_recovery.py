@@ -2,7 +2,9 @@
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+import re
 import time
+import uuid
 
 from tools.silverfish import link, runtime
 
@@ -56,6 +58,48 @@ def _matches(expected, row):
 
 def _path(shared, seat, stage):
     return shared / f"{seat}-stock-transport-recovery-{stage}.json"
+
+
+def read_recovery_result(shared, guest_pid, host_pid):
+    """Verify the recovery witnesses without requiring later stock Quit receipts."""
+    if guest_pid == host_pid or any(type(pid) is not int or pid <= 0 for pid in (guest_pid, host_pid)):
+        raise ValueError("The recovery proof requires two distinct game processes")
+    armed, offline, reserved, guest, host = (
+        runtime.read_json(_path(shared, seat, stage), limit=16_384)
+        for seat, stage in (("a", "armed"), ("a", "offline"), ("b", "reserved"), ("a", "outcome"), ("b", "outcome"))
+    )
+    initial_host = runtime.read_json(shared / "b-host-ready.json", limit=16_384)
+    initial_guest = runtime.read_json(shared / "a-guest-joined.json", limit=16_384)
+    if (any(not _matches(armed, row) for row in (offline, reserved, guest, host))
+            or any(row["pid"] != guest_pid for row in (armed, offline, guest, initial_guest))
+            or any(row["pid"] != host_pid for row in (reserved, host, initial_host))
+            or guest["host_pid"] != host_pid
+            or reserved["guest_pid"] != guest_pid or host["guest_pid"] != guest_pid
+            or any(row["session"] != armed["session"] for row in (initial_host, initial_guest))
+            or initial_guest["character"] != armed["character"]):
+        raise ValueError("The recovery witnesses do not name the original pair and visit")
+    if (not re.fullmatch(r"[0-9a-f]{32}", armed["session"]) or not re.fullmatch(r"[0-9a-f]{32}", armed["visit"])
+            or not armed["map"] or uuid.UUID(armed["character"]).hex != armed["scope"]
+            or not armed["pawn"] or armed["pawn"] != offline["pawn"] or armed["pawn"] != guest["previous_pawn"]
+            or any(row["scope"] != armed["scope"] for row in (offline, guest, initial_guest))
+            or not guest["pawn"] or not host["host_pawn"] or not host["host_guest_pawn"]
+            or host["host_guest_pawn"] != guest["host_guest_pawn"] or host["host_pawn"] == host["host_guest_pawn"]
+            or any(host[key] != reserved[key] for key in ("scope", "host_pawn", "previous_host_guest_pawn", "revision"))
+            or host["scope"] != initial_host["scope"] or host["scope"] == guest["scope"]
+            or type(guest["sequence"]) is not int or type(armed["sequence"]) is not int
+            or guest["sequence"] <= armed["sequence"]):
+        raise ValueError("The recovery witnesses do not qualify the native pawns and save scopes")
+    before, after = offline["dropped"], guest["dropped"]
+    if (any(row["verified"] is not True or row["save_unchanged"] is not True or row["new_quic_link"] is not True
+            for row in (guest, host))
+            or guest["same_runtime"] is not True or host["lease_reserved_and_reclaimed"] is not True
+            or host["same_unreal_driver"] is not True
+            or any(type(before[key]) is not int or type(after[key]) is not int or not 0 <= before[key] <= after[key]
+                   for key in ("send", "receive")) or before["send"] <= 0
+            or type(host["revision"]) is not int or host["revision"] <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", host["inventory"]["sha256"])):
+        raise ValueError("The recovery witnesses do not verify packet loss, re-admission and the unchanged save")
+    return {"verified": True, "guest": guest, "host": host}
 
 
 def _event(worker, since, name, **fields):
