@@ -278,15 +278,26 @@ namespace
     U::FWeakObjectPtr unlock_world;
     std::deque<CrateUnlock> crate_unlocks;
 
-    struct GuestCrowbarPry
+    struct GuestVehiclePry
     {
         U::FWeakObjectPtr world, pawn, save, actor, box;
         std::uint64_t generation{};
         Clock::time_point expires{};
         bool queued{};
     };
-    thread_local std::deque<GuestCrowbarPry> guest_crowbar_pries;
+    thread_local std::deque<GuestVehiclePry> guest_vehicle_pries;
     thread_local U::FWeakObjectPtr crowbar_event;
+
+    struct GuestBlowtorchUse
+    {
+        U::FWeakObjectPtr torch, pawn, save, world, target, box;
+        std::uint64_t generation{};
+        silverfish::native_guest_item::BlowtorchFuel before;
+        silverfish::native_loot_crate_input::ToolCall route{};
+        const U::FFrame* frame{};
+        int depth{};
+    };
+    thread_local GuestBlowtorchUse guest_blowtorch;
 
     bool ready() { return U::IsInGameThreadRaw() && installed.load(std::memory_order_acquire); }
 
@@ -526,8 +537,79 @@ namespace
 
     constexpr auto crowbar_class = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Crowbar.MeleeWep_Crowbar_C");
     constexpr auto crowbar_pry = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Master_BP.MeleeWep_Master_BP_C:PryLock");
+    constexpr auto blowtorch_class = STR("/Game/Classes/Equipment/Eqp_BlowTorch.Eqp_BlowTorch_C");
+    constexpr auto blowtorch_input = STR("/Game/Classes/Equipment/Eqp_BlowTorch.Eqp_BlowTorch_C:Use_Item_Primary");
 
-    void observe_crowbar_pry(Iteration& call, U::UObject* actor, U::UFunction* method, U::FFrame* frame)
+    void remember_guest_vehicle_pry(U::UWorld* world, U::UObject* pawn, U::UObject* save, U::UObject* actor,
+                                   U::UObject* box, std::uint64_t generation)
+    {
+        const auto now = Clock::now();
+        std::erase_if(guest_vehicle_pries, [now, generation](const auto& pry) {
+            return pry.expires <= now || pry.generation != generation || !pry.actor.Get();
+        });
+        if (guest_vehicle_pries.size() >= 8 ||
+            std::ranges::any_of(guest_vehicle_pries, [actor](const auto& pry) { return actor == pry.actor.Get(); }))
+            return;
+        guest_vehicle_pries.push_back({world, pawn, save, actor, box, generation, now + std::chrono::seconds{2}});
+    }
+
+    void observe_blowtorch_begin(U::UObject* actor, U::UFunction* method, const void* args,
+        silverfish::native_loot_crate_input::ToolCall route, const U::FFrame* frame)
+    {
+        static const U::FName input_name{STR("Use_Item_Primary")};
+        if (!ready() || !actor || !method || method->GetFName() != input_name || !exact(actor, blowtorch_class) ||
+            method != find<U::UFunction>(blowtorch_input) ||
+            !stock_function(actor->GetClassPrivate(), method, 2, 2 * sizeof(double))) return;
+        if (auto* active = guest_blowtorch.torch.Get())
+        {
+            if (active == actor && guest_blowtorch.route == route && guest_blowtorch.frame == frame)
+                ++guest_blowtorch.depth;
+            return;
+        }
+        auto* held = parameter<U::FBoolProperty>(method, STR("Held"), 0);
+        if (!held ||
+            !parameter<U::FDoubleProperty>(method, STR("VarianceScaler"), sizeof(double))) return;
+        if (!frame && (!args || !held->GetPropertyValueInContainer(args))) return;
+        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        const auto local = local_owner(world);
+        if (local.host || !local.pawn) return;
+        const auto generation = silverfish::native_interaction_input::resident_guest_interaction_generation(local.pawn);
+        if (!generation) return;
+        auto* save = object(local.pawn, STR("Save"));
+        if (const auto before = silverfish::native_guest_item::read_resident_blowtorch_fuel(local.pawn, save, actor);
+            before && before->rounds > 0)
+            guest_blowtorch = {actor, local.pawn, save, world, {}, {}, generation, *before, route, frame};
+    }
+
+    void observe_blowtorch_end(U::UObject* actor, U::UFunction* method, bool prevented,
+        silverfish::native_loot_crate_input::ToolCall route, const U::FFrame* frame)
+    {
+        if (!ready() || !actor || actor != guest_blowtorch.torch.Get() || guest_blowtorch.route != route ||
+            guest_blowtorch.frame != frame || method != find<U::UFunction>(blowtorch_input)) return;
+        if (guest_blowtorch.depth > 0)
+        {
+            --guest_blowtorch.depth;
+            return;
+        }
+        auto use = std::exchange(guest_blowtorch, {});
+        auto* pawn = use.pawn.Get();
+        auto* save = use.save.Get();
+        if (prevented || !pawn || !save ||
+            silverfish::native_interaction_input::resident_guest_interaction_generation(pawn) != use.generation) return;
+        namespace item = silverfish::native_guest_item;
+        const auto after = item::read_resident_blowtorch_fuel(pawn, save, actor);
+        // The stock tool writes to the selected personal row before tracing its one actual target.
+        // Its fuel receipt belongs to the personal FIFO even when the trace hits no eligible trunk.
+        if (!after || !item::record_resident_blowtorch_debit(pawn, save, use.before, *after)) return;
+        auto* world = static_cast<U::UWorld*>(use.world.Get());
+        auto* target = use.target.Get();
+        auto* box = use.box.Get();
+        if (world && target && box && silverfish::shared_loot::authored_crate_world(target) == world &&
+            stock_box(target) == box && boolean(target, STR("Locked"), false) && boolean(target, STR("Looted"), false))
+            remember_guest_vehicle_pry(world, pawn, save, target, box, use.generation);
+    }
+
+    void observe_vehicle_pry(Iteration& call, U::UObject* actor, U::UFunction* method, U::FFrame* frame)
     {
         if (!ready() || !actor || !method || call.OriginalFunctionCallPrevented()) return;
         static const U::FName armed_name{STR("PryLock")};
@@ -546,30 +628,33 @@ namespace
         auto* world = silverfish::shared_loot::authored_crate_world(actor);
         if (!world) return;
         const auto local = local_owner(world);
-        if (local.host || !local.pawn || object(local.pawn, STR("ActorBeingLookedAt")) != actor) return;
+        if (local.host || !local.pawn) return;
         namespace input = silverfish::native_interaction_input;
         const auto generation = input::resident_guest_interaction_generation(local.pawn);
         if (!generation) return;
         auto* tool = object(local.pawn, STR("EquipedItem"));
+        auto* box = stock_box(actor);
+        if (!silverfish::shared_loot::is_known_resident_crate_press(world, box, true)) return;
+        auto* save = object(local.pawn, STR("Save"));
+        if (tool && guest_blowtorch.torch.Get() == tool && guest_blowtorch.pawn.Get() == local.pawn &&
+            guest_blowtorch.save.Get() == save && guest_blowtorch.world.Get() == world &&
+            guest_blowtorch.generation == generation)
+        {
+            // Use the dedicated stock torch trace. Its range and focus differ from the pawn's F interaction.
+            guest_blowtorch.target = actor;
+            guest_blowtorch.box = box;
+            return;
+        }
+        if (object(local.pawn, STR("ActorBeingLookedAt")) != actor) return;
         if (!exact(tool, crowbar_class) || object(tool, STR("Player_Ref")) != local.pawn) return;
         bool stock_call = crowbar_event.Get() == tool;
         auto* source = find<U::UFunction>(crowbar_pry);
         for (int depth = 0; source && !stock_call && frame && depth < 6; ++depth, frame = frame->PreviousFrame())
             stock_call = frame->Object() == tool && frame->Node() == source;
-        auto* box = stock_box(actor);
-        if (!stock_call || !silverfish::shared_loot::is_known_resident_crate_press(world, box, true) ||
-            !input::resident_interaction_in_reach(local.pawn, actor, box)) return;
-        auto* save = object(local.pawn, STR("Save"));
+        if (!stock_call || !input::resident_interaction_in_reach(local.pawn, actor, box)) return;
         const auto selection = silverfish::native_guest_item::observe_local_equipment_selection(local.pawn, save);
         if (!selection || selection->receiver != tool) return;
-        const auto now = Clock::now();
-        std::erase_if(guest_crowbar_pries, [now, generation](const auto& pry) {
-            return pry.expires <= now || pry.generation != generation || !pry.actor.Get();
-        });
-        if (guest_crowbar_pries.size() >= 8 ||
-            std::ranges::any_of(guest_crowbar_pries, [actor](const auto& pry) { return actor == pry.actor.Get(); }))
-            return;
-        guest_crowbar_pries.push_back({world, local.pawn, save, actor, box, generation, now + std::chrono::seconds{2}});
+        remember_guest_vehicle_pry(world, local.pawn, save, actor, box, generation);
     }
 
     void intercept(Iteration& call, U::UObject* crate, U::UFunction* method, const void* args, U::FFrame* frame)
@@ -669,10 +754,10 @@ namespace
             {
                 if (vehicle && !local.host)
                 {
-                    const auto pry = std::ranges::find_if(guest_crowbar_pries, [crate](const auto& entry) {
+                    const auto pry = std::ranges::find_if(guest_vehicle_pries, [crate](const auto& entry) {
                         return crate == entry.actor.Get();
                     });
-                    if (pry != guest_crowbar_pries.end() && !pry->queued && now < pry->expires &&
+                    if (pry != guest_vehicle_pries.end() && !pry->queued && now < pry->expires &&
                         pry->world.Get() == world && pry->pawn.Get() == local.pawn &&
                         pry->save.Get() == object(local.pawn, STR("Save")) && pry->box.Get() == stock_box(crate) &&
                         boolean(crate, STR("Locked"), false) && boolean(crate, STR("Looted"), false) &&
@@ -1126,15 +1211,27 @@ namespace silverfish::native_loot_crate_input
     bool consume_guest_vehicle_pry(U::UObject* crate, U::UObject* pawn)
     {
         if (!ready()) return false;
-        const auto pry = std::ranges::find_if(guest_crowbar_pries, [crate](const auto& entry) {
+        const auto pry = std::ranges::find_if(guest_vehicle_pries, [crate](const auto& entry) {
             return crate == entry.actor.Get();
         });
-        if (pry == guest_crowbar_pries.end() || !pry->queued || Clock::now() >= pry->expires ||
+        if (pry == guest_vehicle_pries.end() || !pry->queued || Clock::now() >= pry->expires ||
             pry->pawn.Get() != pawn || pry->save.Get() != object(pawn, STR("Save")) ||
             pry->box.Get() != stock_box(crate) || !boolean(crate, STR("Locked"), false) ||
             native_interaction_input::resident_guest_interaction_generation(pawn) != pry->generation) return false;
-        guest_crowbar_pries.erase(pry);
+        guest_vehicle_pries.erase(pry);
         return true;
+    }
+
+    bool begin_blowtorch_use(U::UObject* actor, U::UFunction* method, const void* args, ToolCall route, const U::FFrame* frame)
+    {
+        observe_blowtorch_begin(actor, method, args, route, frame);
+        return guest_blowtorch.torch.Get() != nullptr;
+    }
+
+    bool finish_blowtorch_use(U::UObject* actor, U::UFunction* method, bool prevented, ToolCall route, const U::FFrame* frame)
+    {
+        observe_blowtorch_end(actor, method, prevented, route, frame);
+        return guest_blowtorch.torch.Get() != nullptr;
     }
 
     void install_hooks()
@@ -1142,13 +1239,13 @@ namespace silverfish::native_loot_crate_input
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
         callbacks[0] = Hook::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* crate, U::UFunction* method, void* parameters) {
-                observe_crowbar_pry(call, crate, method, nullptr);
+                observe_vehicle_pry(call, crate, method, nullptr);
                 intercept(call, crate, method, parameters, nullptr);
                 begin_lockpick(call, crate, method, parameters);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate input")});
         callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* crate, U::FFrame& frame, void*) {
-                observe_crowbar_pry(call, crate, frame.Node(), &frame);
+                observe_vehicle_pry(call, crate, frame.Node(), &frame);
                 intercept(call, crate, frame.Node(), frame.Locals(), &frame);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate script")});
         callbacks[2] = Hook::RegisterProcessEventPostCallback(
@@ -1199,8 +1296,9 @@ namespace silverfish::native_loot_crate_input
             discovered_scopes.clear();
             pending_receipts.clear();
             pending_lockpick = {};
-            guest_crowbar_pries.clear();
+            guest_vehicle_pries.clear();
             crowbar_event.Reset();
+            guest_blowtorch = {};
             lockpick_results.clear();
             resident_settlements.clear();
             unlock_world.Reset();

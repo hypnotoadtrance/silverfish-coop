@@ -10,7 +10,7 @@ namespace RC::LuaMadeSimple
     class Lua;
 }
 
-namespace RC::Unreal { class UObject; class UWorld; }
+namespace RC::Unreal { struct FFrame; class UFunction; class UObject; class UWorld; }
 
 namespace silverfish::native_loot_crate_input
 {
@@ -35,6 +35,11 @@ namespace silverfish::native_loot_crate_input
         std::string_view identity);
 
     void observe_hinged_pick(RC::Unreal::UObject* actor);
+    enum class ToolCall { event, internal, script };
+    bool begin_blowtorch_use(RC::Unreal::UObject* actor, RC::Unreal::UFunction* method, const void* args,
+        ToolCall route, const RC::Unreal::FFrame* frame);
+    bool finish_blowtorch_use(RC::Unreal::UObject* actor, RC::Unreal::UFunction* method, bool prevented,
+        ToolCall route, const RC::Unreal::FFrame* frame);
     bool consume_vehicle_pry(RC::Unreal::UObject* crate, RC::Unreal::UObject* pawn);
     bool consume_guest_vehicle_pry(RC::Unreal::UObject* crate, RC::Unreal::UObject* pawn);
     bool consume_guest_open(RC::Unreal::UObject* crate, RC::Unreal::UObject* pawn, std::uint64_t sequence);

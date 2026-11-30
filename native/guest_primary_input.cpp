@@ -9,6 +9,7 @@
 #include "guest_weapon_registry.hpp"
 #include "host_resume.hpp"
 #include "local_bridge.hpp"
+#include "loot_crate_input.hpp"
 #include "stock_recoil.hpp"
 #include "resident_avatar_equipment.hpp"
 #include "weather_reflection.hpp"
@@ -1476,7 +1477,8 @@ namespace
         return result(lua, true, "stock_camera_equipped");
     }
 
-    enum class ShotCall { event, internal, script };
+    using ShotCall = silverfish::native_loot_crate_input::ToolCall;
+    thread_local bool observing_blowtorch{};
 
     constexpr auto stock_fire_path = STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C:FireWeapon");
     constexpr auto stock_impact_path =
@@ -2170,6 +2172,9 @@ namespace
         static const U::FName fire_name{STR("FireWeapon")}, impact_name{STR("CalcDmg")};
         static const U::FName spawn_name{STR("SpawnProjectile")}, recoil_name{STR("ApplyRecoil")};
         const auto name = function->GetFName();
+        static const U::FName primary_name{STR("Use_Item_Primary")};
+        if (!resident_shots.session.empty() && name == primary_name && !call.OriginalFunctionCallPrevented())
+            observing_blowtorch = silverfish::native_loot_crate_input::begin_blowtorch_use(receiver, function, arguments, source, frame);
         if (name == recoil_name)
         {
             if (!call.OriginalFunctionCallPrevented()) observe_shot_recoil(receiver, function, arguments);
@@ -2248,6 +2253,9 @@ namespace
     void resident_shot_post(Iteration& call, U::UObject* receiver, U::UFunction* function, ShotCall source,
         const U::FFrame* frame = nullptr)
     {
+        if (observing_blowtorch)
+            observing_blowtorch = silverfish::native_loot_crate_input::finish_blowtorch_use(receiver, function,
+                call.OriginalFunctionCallPrevented(), source, frame);
         finish_resident_contact(call, receiver, function, source, frame);
         auto& active = resident_shots.active;
         if (!active || active->fire != function || active->call != source || active->frame != frame ||
@@ -2380,7 +2388,7 @@ namespace
                 resident_shot_pre(call, receiver, frame.Node(), frame.Locals(), source, &frame);
         };
         const auto script_post = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
-            if (resident_shots.active || resident_shots.contact)
+            if (resident_shots.active || resident_shots.contact || observing_blowtorch)
                 resident_shot_post(call, receiver, frame.Node(), source, &frame);
             end_shot_presentation(call);
             capture_swing_cue(call, receiver, frame.Node());

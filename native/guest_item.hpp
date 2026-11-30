@@ -89,6 +89,18 @@ namespace silverfish::native_guest_item
         std::string body;
     };
 
+    struct BlowtorchFuel
+    {
+        std::string guid;
+        int rounds{};
+        bool stock_value{};
+    };
+
+    std::optional<BlowtorchFuel> read_resident_blowtorch_fuel(RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* save, RC::Unreal::UObject* actor);
+    bool record_resident_blowtorch_debit(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        const BlowtorchFuel& before, const BlowtorchFuel& after);
+
     // The ordinary resident bridge calls this on its verified local seat. A
     // report stays pending until the bridge successfully enqueues that sequence.
     std::optional<InventoryLayoutDelta> observe_inventory_layout(RC::Unreal::UObject* pawn,
@@ -100,6 +112,7 @@ namespace silverfish::native_guest_item
     void finish_resident_workbench(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
     std::optional<InventoryLayoutDelta> observe_resident_backpack(RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, bool (*stable)());
+    std::optional<InventoryLayoutDelta> peek_resident_backpack();
     void consume_resident_backpack(std::uint64_t sequence);
     void open_resident_stash(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, RC::Unreal::UObject* stash);
     void note_resident_stash_save(RC::Unreal::UObject* stash);

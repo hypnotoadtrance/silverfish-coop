@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from tools.silverfish import native_inventory_layout as layout, native_resident_consumable as consumable, runtime, service
+from tools.silverfish import native_loot
 from tools.silverfish import native_resident_passives as passives, party
 
 
@@ -64,6 +65,42 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         for malformed in (record(0), record(2**53), record("0001"), record(11, scope=(*SCOPE[:4], "stale pawn"))):
             self.assertIsNone(layout.parse_input(malformed))
         self.assertIsNone(layout.parse_input(b"\x80"))
+
+    def test_blowtorch_fuel_requires_one_bounded_stock_charge(self):
+        for before, after in ((3, 2), (2, 1), (1, 0)):
+            delta = f"fuel|{FIRST}|{before}|{after}"
+            edit = layout.LayoutInput(SCOPE, 11, delta)
+            self.assertEqual(layout.parse_input(record(11, delta)), edit)
+            self.assertEqual(layout.parse_target(edit.target), (SESSION, VISIT, 11, delta))
+        for pair in ("3|1", "3|3", "4|3", "0|0", "0|-1", "03|2", "1|０"):
+            self.assertFalse(layout.valid_body(f"fuel|{FIRST}|{pair}"))
+        for guid in ("-", "0" * 32, FIRST.lower()):
+            self.assertIsNone(layout.parse_input(record(11, f"fuel|{guid}|1|0")))
+
+    async def test_blowtorch_fuel_is_retained_once_independently_of_host_winning_the_crate(self):
+        client_scope = layout.native_guest_inventory.Visit(SESSION, VISIT, AREA, OWNER, PAWN)
+        winning_roll = {"id": "f" * 32, "character": "host", "items": []}
+        host = SimpleNamespace(resident_native_host=True, last_seen=time.monotonic(), native_checkpoint_unsafe=False,
+            party={"wipe": None, native_loot.STATE_KEY: {"stock_trunk": winning_roll}},
+            guest_lease_ids=lambda: {OWNER: "lease"})
+        bridge = SimpleNamespace(local_bridge=object())
+        layouts = layout.HostLayouts()
+        edit = layout.LayoutInput(SCOPE, 11, f"fuel|{FIRST}|3|2")
+        spent = AsyncMock(return_value={"status": "applied", "map": AREA, "pawn": PAWN, "character": OWNER})
+
+        with (patch.object(layout.native_guest_inventory.HostSnapshots, "visit", return_value=client_scope),
+              patch.object(layout.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
+              patch.object(layout, "combat_command", spent)):
+            operation = edit.operation(NAMESPACE)
+            self.assertEqual(await layouts.apply(host, bridge, "guest", OWNER, operation, edit.target), receipt(edit))
+            self.assertEqual(await layouts.apply(host, bridge, "guest", OWNER, operation, edit.target), receipt(edit))
+            conflicting = edit.target.replace("|3|2", "|2|1")
+            with self.assertRaisesRegex(party.RuleError, "native_inventory_layout_sequence_conflict"):
+                await layouts.apply(host, bridge, "guest", OWNER, operation, conflicting)
+
+        spent.assert_awaited_once_with(bridge, (layout.ACTION, PAWN, OWNER, edit.delta), operation, timeout=3)
+        self.assertEqual(host.party[native_loot.STATE_KEY], {"stock_trunk": winning_roll})
+        self.assertFalse(host.native_checkpoint_unsafe)
 
     def test_workbench_uses_exact_source_debit_and_one_typed_reward(self):
         scrap = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScrap_C"

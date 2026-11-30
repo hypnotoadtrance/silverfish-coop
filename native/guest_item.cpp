@@ -6576,6 +6576,69 @@ namespace
     thread_local LocalInventoryLayout local_inventory_layout;
     thread_local std::uint64_t inventory_layout_sequence{};
 
+    struct BlowtorchFuelObserver
+    {
+        Unreal::FWeakObjectPtr pawn, save;
+        std::deque<silverfish::native_guest_item::InventoryLayoutDelta> pending;
+    };
+    thread_local BlowtorchFuelObserver blowtorch_fuel_observer;
+
+    std::optional<int> stock_blowtorch_value(Unreal::UClass* torch, int fuel)
+    {
+        if (fuel < 0 || fuel > blowtorch_capacity) return {};
+        auto* defaults = torch->GetClassDefaultObject().Get();
+        auto* field_value = field<Unreal::FIntProperty>(defaults, STR("Value"));
+        const auto value = field_value ? field_value->GetPropertyValueInContainer(defaults) : 0;
+        if (value <= 0) return {};
+        return static_cast<int>(static_cast<double>(fuel) / blowtorch_capacity * value);
+    }
+
+    std::string_view settle_blowtorch_fuel(Unreal::UObject* pawn, Unreal::UObject* save, std::string_view body)
+    {
+        if (body.size() != 41 || body[37] != '|' || body[39] != '|' || body[38] < '1' || body[38] > '3' ||
+            body[40] != body[38] - 1) return "native_inventory_layout_fuel_format";
+        const auto before = body[38] - '0';
+        const auto after = before - 1;
+        Context context;
+        if (!parse_guid(body.substr(5, 32), context.guid)) return "native_inventory_layout_fuel_format";
+        if (!bind_detached_owner(context, pawn, save).empty()) return "native_inventory_layout_owner";
+        Inventory inventory;
+        if (!locate(context, inventory).empty() || !inventory.item ||
+            !(context.weapon = qualified_blowtorch(inventory.row_class(inventory.item))))
+            return "native_inventory_layout_fuel_item_unavailable";
+
+        const auto after_value = stock_blowtorch_value(context.weapon, after);
+        auto* row_value = field<Unreal::FIntProperty>(inventory.type->GetStruct().Get(), value_name);
+        auto* receiver = equipped(context, inventory);
+        auto* held_ammo = field<Unreal::FIntProperty>(receiver, STR("Ammo"));
+        auto* held_value = field<Unreal::FIntProperty>(receiver, STR("Value"));
+        if (!after_value || !row_value || (receiver && (!held_ammo || !held_value)))
+            return "native_inventory_layout_fuel_schema";
+        const auto old_value = row_value->GetPropertyValueInContainer(inventory.item);
+        const auto old_held_value = receiver ? held_value->GetPropertyValueInContainer(receiver) : 0;
+        const auto matches = [&](int ammo, int value, int mounted_value) {
+            return inventory.ammo->GetPropertyValueInContainer(inventory.item) == ammo &&
+                row_value->GetPropertyValueInContainer(inventory.item) == value &&
+                (!receiver || (held_ammo->GetPropertyValueInContainer(receiver) == ammo &&
+                    held_value->GetPropertyValueInContainer(receiver) == mounted_value));
+        };
+        if (matches(after, *after_value, *after_value)) return "already-applied";
+        if (!matches(before, old_value, old_held_value)) return "native_inventory_layout_fuel_preimage";
+        const auto write = [&](int ammo, int value, int mounted_value) {
+            inventory.ammo->SetPropertyValueInContainer(inventory.item, ammo);
+            row_value->SetPropertyValueInContainer(inventory.item, value);
+            if (receiver)
+            {
+                held_ammo->SetPropertyValueInContainer(receiver, ammo);
+                held_value->SetPropertyValueInContainer(receiver, mounted_value);
+            }
+            return matches(ammo, value, mounted_value);
+        };
+        if (write(after, *after_value, *after_value)) return "applied";
+        return write(before, old_value, old_held_value) ? "native_inventory_layout_fuel_rolled_back" :
+            "mutation_unverified_native_inventory_layout_fuel";
+    }
+
     #include "resident_stash_capture.inc"
     #include "resident_pack_capture.inc"
 
@@ -6603,6 +6666,41 @@ namespace
         bool dirty{};
     };
     thread_local ResidentStashObserver stash_observer;
+}
+
+std::optional<silverfish::native_guest_item::BlowtorchFuel> silverfish::native_guest_item::read_resident_blowtorch_fuel(
+    Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* actor)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(actor)) return {};
+    Context context;
+    context.weapon = qualified_blowtorch(actor->GetClassPrivate());
+    const auto current = observe_local_equipment_selection(pawn, save);
+    if (!context.weapon || !current || current->receiver != actor || !parse_guid(current->guid, context.guid) ||
+        !bind_hydrated_inventory_owner(context, pawn, save)) return {};
+    Inventory inventory;
+    if (!locate(context, inventory).empty() || !inventory.item || equipped(context, inventory) != actor) return {};
+    auto* rounds = field<Unreal::FIntProperty>(actor, STR("Ammo"));
+    auto* value = field<Unreal::FIntProperty>(actor, STR("Value"));
+    auto* row_value = field<Unreal::FIntProperty>(inventory.type->GetStruct().Get(), value_name);
+    const auto stored = inventory.ammo->GetPropertyValueInContainer(inventory.item);
+    const auto expected_value = stock_blowtorch_value(context.weapon, stored);
+    if (!expected_value || !rounds || !value || !row_value || rounds->GetPropertyValueInContainer(actor) != stored)
+        return {};
+    return BlowtorchFuel{current->guid, stored, value->GetPropertyValueInContainer(actor) == *expected_value &&
+        row_value->GetPropertyValueInContainer(inventory.item) == *expected_value};
+}
+
+bool silverfish::native_guest_item::record_resident_blowtorch_debit(Unreal::UObject* pawn, Unreal::UObject* save,
+    const BlowtorchFuel& before, const BlowtorchFuel& after)
+{
+    if (!Unreal::IsInGameThreadRaw() || before.guid != after.guid || before.rounds < 1 ||
+        after.rounds != before.rounds - 1 || !after.stock_value || inventory_layout_sequence >= (1ULL << 53) - 1)
+        return false;
+    auto& report = blowtorch_fuel_observer;
+    if (report.pawn.Get() != pawn || report.save.Get() != save) report = {pawn, save, {}};
+    if (report.pending.size() >= 16) return false;
+    report.pending.push_back({++inventory_layout_sequence, std::format("fuel|{}|{}|{}", before.guid, before.rounds, after.rounds)});
+    return true;
 }
 
 void silverfish::native_guest_item::begin_resident_backpack(Unreal::UObject* pawn, Unreal::UObject* save)
@@ -6659,10 +6757,21 @@ silverfish::native_guest_item::observe_resident_backpack(Unreal::UObject* pawn, 
     };
     finish(pack_observer, pack_report);
     finish_resident_workbench(pawn, save);
-    if (!workbench_observer.pending.empty() && (!pack_observer.pending ||
-        workbench_observer.pending.front().sequence < pack_observer.pending->sequence))
-        return workbench_observer.pending.front();
-    return pack_observer.pending;
+    if (blowtorch_fuel_observer.pawn.Get() != pawn || blowtorch_fuel_observer.save.Get() != save)
+        blowtorch_fuel_observer = {};
+    return peek_resident_backpack();
+}
+
+std::optional<silverfish::native_guest_item::InventoryLayoutDelta> silverfish::native_guest_item::peek_resident_backpack()
+{
+    if (!Unreal::IsInGameThreadRaw()) return {};
+    const auto* result = pack_observer.pending ? &*pack_observer.pending : nullptr;
+    const auto select_earlier = [&](const auto& reports) {
+        if (!reports.empty() && (!result || reports.front().sequence < result->sequence)) result = &reports.front();
+    };
+    select_earlier(workbench_observer.pending);
+    select_earlier(blowtorch_fuel_observer.pending);
+    return result ? std::optional{*result} : std::nullopt;
 }
 
 void silverfish::native_guest_item::consume_resident_backpack(std::uint64_t sequence)
@@ -6671,6 +6780,8 @@ void silverfish::native_guest_item::consume_resident_backpack(std::uint64_t sequ
     if (pack_observer.pending && pack_observer.pending->sequence == sequence) pack_observer.pending.reset();
     if (!workbench_observer.pending.empty() && workbench_observer.pending.front().sequence == sequence)
         workbench_observer.pending.pop_front();
+    if (!blowtorch_fuel_observer.pending.empty() && blowtorch_fuel_observer.pending.front().sequence == sequence)
+        blowtorch_fuel_observer.pending.pop_front();
 }
 
 void silverfish::native_guest_item::open_resident_stash(Unreal::UObject* pawn, Unreal::UObject* save, Unreal::UObject* stash)
@@ -6781,6 +6892,7 @@ void silverfish::native_guest_item::retire_inventory_layout()
         stash_observer = {};
         pack_observer = {};
         workbench_observer = {};
+        blowtorch_fuel_observer = {};
     }
 }
 
@@ -6790,6 +6902,7 @@ std::string_view silverfish::native_guest_item::apply_detached_inventory_layout(
     if (!Unreal::IsInGameThreadRaw()) return "native_inventory_layout_owner";
     if (body.starts_with("stash|")) return settle_stash(pawn, save, body);
     if (pack_record_prefix(body)) return settle_pack(pawn, save, body);
+    if (body.starts_with("fuel|")) return settle_blowtorch_fuel(pawn, save, body);
     const auto edits = parse_inventory_layout(body);
     if (!edits) return "native_inventory_layout_format";
 

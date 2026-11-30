@@ -3564,24 +3564,25 @@ namespace
                     const auto count = std::to_string(view->backpack_cards);
                     frame.append("\t0\t").append(count).append("\t").append(count).push_back('\n');
                 }
-                const auto layout = items::observe_inventory_layout(pawn.actor, visit->save, view.has_value());
-                const auto stash = items::observe_resident_stash(pawn.actor, visit->save,
+                auto layout = items::observe_inventory_layout(pawn.actor, visit->save, view.has_value());
+                auto stash = items::observe_resident_stash(pawn.actor, visit->save,
                     silverfish::native_transport::resident_stash_stable);
-                const auto backpack = items::observe_resident_backpack(pawn.actor, visit->save,
+                auto backpack = items::observe_resident_backpack(pawn.actor, visit->save,
                     silverfish::native_transport::resident_backpack_stable);
                 struct LayoutReport
                 {
-                    const std::optional<items::InventoryLayoutDelta>* delta;
+                    std::optional<items::InventoryLayoutDelta>* delta;
                     void (*consume)(std::uint64_t);
                 };
-                std::array layouts{LayoutReport{&layout, items::consume_inventory_layout},
+                const std::array layouts{LayoutReport{&layout, items::consume_inventory_layout},
                     LayoutReport{&stash, items::consume_resident_stash},
                     LayoutReport{&backpack, items::consume_resident_backpack}};
-                std::ranges::sort(layouts, {}, [](const LayoutReport& report) {
-                    return *report.delta ? (*report.delta)->sequence : std::numeric_limits<std::uint64_t>::max();
-                });
-                for (const auto& report : layouts)
+                // Reselect after each emission because backpack reports can have a second queued sequence.
+                for (std::size_t index = 0; index < layouts.size(); ++index)
                 {
+                    const auto& report = *std::ranges::min_element(layouts, {}, [](const LayoutReport& report) {
+                        return *report.delta ? (*report.delta)->sequence : std::numeric_limits<std::uint64_t>::max();
+                    });
                     if (!*report.delta) break;
                     const auto& delta = **report.delta;
                     auto row = resident_input_prefix("native-resident-inventory-layout", *visit, pawn.name);
@@ -3589,6 +3590,8 @@ namespace
                     row.append(delta.body).push_back('\n');
                     if (!silverfish::local_bridge::queue_input(std::move(row))) break;
                     report.consume(delta.sequence);
+                    if (report.delta == &backpack) backpack = items::peek_resident_backpack();
+                    else report.delta->reset();
                 }
                 if (items::inventory_bootstrap_ready(visit->save))
                 {

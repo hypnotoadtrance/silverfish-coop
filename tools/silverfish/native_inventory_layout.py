@@ -141,6 +141,12 @@ def valid_body(value: str) -> bool:
         return valid_stash_delta(value)
     if value.startswith(("pack|", "bench|")):
         return valid_pack_delta(value)
+    if value.startswith("fuel|"):
+        if len(value) != 41 or value[37] != "|" or value[39] != "|":
+            return False
+        guid, before, after = value[5:37], value[38], value[40]
+        return (bool(_GUID.fullmatch(guid)) and guid != "0" * 32 and
+                (before, after) in {("3", "2"), ("2", "1"), ("1", "0")})
     return valid_delta(value)
 
 
