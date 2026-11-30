@@ -13,6 +13,11 @@ from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_s
 from tools.silverfish.travel import OBSERVATORY
 
 
+def runtime_crate(number):
+    actor_class = "/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C"
+    return f"LootCrate_Small_BP_C {actor_class} runtime:{OBSERVATORY}:{number}"
+
+
 class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
     crate = next(name for name, area in native_loot.CRATES.items()
                  if area == OBSERVATORY and name.endswith(":PersistentLevel.LootCrate_Small_BP_C_1"))
@@ -80,6 +85,21 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.command.assert_not_awaited()
 
     async def test_resident_crate_adoption_and_claim_settle_once_in_memory(self):
+        await self.check_resident_adoption_and_claim()
+
+    async def test_resident_runtime_crate_adoption_and_claim_settle_once_in_memory(self):
+        self.crate = runtime_crate(3)
+        self.assertFalse(transfer.supported(self.crate, "/Game/Maps/Intro/Intro_P", resident=True))
+        await self.check_resident_adoption_and_claim()
+        state = self.host.party
+        self.assertEqual(state[native_loot.STATE_KEY][self.crate]["runtime_visit"], self.epoch)
+        self.assertNotIn(self.crate, native_loot.checkpoint_party(state)[native_loot.STATE_KEY])
+        self.host.last_game[native_loot.RUNTIME_ENDED] = {self.crate: True}
+        body = transfer.report_body(self.epoch, self.crate, self.outcome)
+        with self.assertRaisesRegex(party.RuleError, "runtime_crate_ended"):
+            await transfer.accept(self.host, self.bridge, "friend", body, "c" * 32, resident=True)
+
+    async def check_resident_adoption_and_claim(self):
         character = str(uuid.UUID(int=1))
         operation = "a" * 32
         party.add_player(self.host.party, character)
@@ -130,6 +150,23 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_count, 2)
         self.host.checkpoint_native.assert_not_awaited()
         self.host.queue_guest_save.assert_called_once_with(character, "guest pawn", game=self.host.last_game)
+
+    async def test_runtime_projection_skips_missing_actor_and_rotates_past_a_stale_actor(self):
+        missing, stale, ready = (runtime_crate(serial) for serial in (1, 2, 3))
+        rolls = {crate: {"crate": crate, "map": OBSERVATORY} for crate in (ready, stale, missing)}
+        game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": "guest pawn"}},
+                "native_loot_crates": {crate: {"state": "ready"} for crate in (ready, stale)}}
+        projected = {**game, "native_loot_crates": {ready: {"state": "exhausted", "map": OBSERVATORY, "crate": ready}}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            RuntimeError("native_loot_crate_input_scope_unavailable"), projected,
+        ]))
+        old, cursor = await native_world_loot.project_resident_runtime_crate(bridge, game, rolls, "scope", "")
+        self.assertIs(old, game)
+        self.assertEqual((cursor, bridge.command.await_count), (stale, 1))
+        snapshot, cursor = await native_world_loot.project_resident_runtime_crate(bridge, game, rolls, "scope", cursor)
+        self.assertIs(snapshot, projected)
+        self.assertEqual((cursor, bridge.command.await_count), (ready, 2))
+        self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], [stale, ready])
 
     async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
         session, character = "d" * 32, uuid.UUID(int=1)

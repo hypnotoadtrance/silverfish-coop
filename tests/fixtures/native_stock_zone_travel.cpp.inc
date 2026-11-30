@@ -282,6 +282,7 @@ namespace
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
     bool stock_crate_fixture_enabled();
     std::string stock_crate_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    bool stock_runtime_crate_fixture_enabled();
 #endif
 
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
@@ -2052,8 +2053,8 @@ namespace
                 if (request->action >= 178 && request->action <= 179 && lease->role == Role::client &&
                     stock_crate_fixture_enabled() && crossroads_frame_fixture_enabled())
                     result = stock_crate_frame_fixture(native_scene->seat, request->action);
-                else if (((request->action >= 9 && request->action <= 14) || request->action == 187) &&
-                    stock_crate_fixture_enabled())
+                else if ((((request->action >= 9 && request->action <= 14) || request->action == 187) &&
+                    stock_crate_fixture_enabled()) || (request->action == 197 && stock_runtime_crate_fixture_enabled()))
                     result = stock_crate_fixture_run(native_scene->seat, *request, lease->role);
                 else
 #endif
@@ -2093,6 +2094,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 #endif
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
     action_enabled |= ((action >= 9 && action <= 14) || action == 187) && stock_crate_fixture_enabled();
+    action_enabled |= action == 197 && stock_runtime_crate_fixture_enabled();
     action_enabled |= action >= 178 && action <= 179 && stock_crate_fixture_enabled() && crossroads_frame_fixture_enabled();
 #endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)

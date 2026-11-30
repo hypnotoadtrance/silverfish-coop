@@ -3402,6 +3402,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         if os.environ.get(crates.CLAIM_FLAG) == "1":
             await crates.run_optional(shared, initial, "a", crates.guest_claim(shared, fixture, client, initial),
                                       name="crate-claim", area=OBSERVATORY)
+        if os.environ.get(crates.RUNTIME_FLAG) == "1":
+            await crates.run_optional(shared, initial, "a", crates.guest_runtime(shared, fixture, client, initial),
+                                      name="runtime-crate", area=OBSERVATORY)
     if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -4078,6 +4081,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await crates.run_optional(shared, guest, "b", crates.host_claim(shared, fixture, engine, host, guest,
                                                                             character, pawn, checkpoint),
                                       name="crate-claim", area=OBSERVATORY)
+        if os.environ.get(crates.RUNTIME_FLAG) == "1":
+            await crates.run_optional(shared, guest, "b", crates.host_runtime(shared, fixture, engine, host, guest,
+                                                                              character, pawn, checkpoint),
+                                      name="runtime-crate", area=OBSERVATORY)
     if os.environ.get(STOCK_PERSONAL_USE_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
