@@ -633,10 +633,22 @@ namespace
                 if (++observed > 3) break;
                 auto* spawned = field<U::FIntProperty>(actor, STR("SpawnedValue"));
                 auto* box = object_field(actor, STR("Box"));
-                report.append(std::format("\ntoolbox\t{}\trole={}\tlooted={}\tspawned={}\tbox={}", full_name(actor),
+                auto* lid = object_field(actor, STR("SM_Prop_Cabinet_Small_Door_01"));
+                auto* rotation = field<U::FStructProperty>(lid, STR("RelativeRotation"));
+                auto* rotator = find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator"));
+                std::string lid_rotation = "-";
+                std::array<double, 3> axes{};
+                if (exact(lid, STR("/Script/Engine.StaticMeshComponent")) && lid->GetOuterPrivate() == actor &&
+                    rotation && rotator && rotation->GetStruct().Get() == rotator && rotation->GetSize() == sizeof(axes))
+                {
+                    std::memcpy(axes.data(), rotation->ContainerPtrToValuePtr<void>(lid), sizeof(axes));
+                    if (std::ranges::all_of(axes, [](double axis) { return std::isfinite(axis); }))
+                        lid_rotation = std::format("{:.2f},{:.2f},{:.2f}", axes[0], axes[1], axes[2]);
+                }
+                report.append(std::format("\ntoolbox\t{}\trole={}\tlooted={}\tspawned={}\tbox={}\tlid_rotation={}", full_name(actor),
                     role_value(actor), bool_field(actor, STR("Looted"), true),
                     spawned ? spawned->GetPropertyValueInContainer(actor) : -1,
-                    exact(box, stock_box_type) && box->GetOuterPrivate() == actor));
+                    exact(box, stock_box_type) && box->GetOuterPrivate() == actor, lid_rotation));
             }
         }
         if (auto* type = find<U::UClass>(STR("/Script/Engine.TargetPoint")))

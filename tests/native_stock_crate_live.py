@@ -728,29 +728,41 @@ async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, l
 
 async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, phase, before=None):
     item, projected = select_claim(roll)
-    replica = client.last_game.get(native_world_loot.KEY, {}).get(projected)
     scope = (identity["session"], identity["visit"], identity["map"], identity["pawn"])
-    assert client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == identity["scope"]
-    assert replica and (replica["id"], replica["class_path"], replica["pawn"], replica["map"], replica["epoch"]) == (
-        projected, item["class_path"], identity["pawn"], identity["map"], client.world_loot.epoch), replica
+    projection_epoch = client.world_loot.epoch
+
+    def current_projection():
+        game = client.last_game
+        observed = client.stock_interaction_scope(), game.get("save_scope"), client.world_loot.epoch
+        assert observed == (scope, identity["scope"], projection_epoch), observed
+        replica = game.get(native_world_loot.KEY, {}).get(projected)
+        if replica is not None:
+            assert (replica["id"], replica["class_path"], replica["pawn"], replica["map"], replica["epoch"]) == (
+                projected, item["class_path"], identity["pawn"], identity["map"], projection_epoch), replica
+        return replica
+
+    replica = await wait_for(current_projection, "the exact streamed crate projection for stock focus", timeout=2)
     actor = replica["actor"]
-    projection_epoch = replica["epoch"]
     candidates = (before["side"],) if before else range(8)
     attempts = []
     selected = None
     clock = asyncio.get_running_loop().time
+    deadline = clock() + 1.2
     try:
         for side in candidates:
             verb = f"pickup-check-{side}"
-            deadline = clock() + 1.2
             while True:
-                game = client.last_game
-                current = game.get(native_world_loot.KEY, {}).get(projected, {})
-                assert (client.stock_interaction_scope(), game.get("save_scope"), client.world_loot.epoch,
-                        current.get("actor")) == (scope, identity["scope"], projection_epoch, actor), current
+                # Primary status rows omit loot projections. Native action 197 still validates the actual actor.
+                if current := current_projection():
+                    actor = current["actor"]
                 raw = (await fixture.action(197, f"{verb}|{actor}")).decode("ascii", errors="backslashreplace")
-                observation = {"side": side, "input": verb, "readback": raw}
+                observation = {"side": side, "input": verb, "actor": actor, "readback": raw}
                 attempts.append(observation)
+                if raw == "runtime_crate_fixture_pickup_projection_unavailable" and phase == "after-show":
+                    if clock() >= deadline:
+                        break
+                    await asyncio.sleep(.08)
+                    continue
                 if raw.startswith("crate_fixture_stock_approach_not_found:"):
                     break
                 fields = raw.split("\t")
@@ -775,10 +787,20 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
             if selected:
                 break
     finally:
-        runtime.write_json(shared / f"a-stock-streamed-runtime-crate-focus-{phase}.json", {
+        witness = {
             **identity, "actor": actor, "crate": roll["crate"], "guid": item["guid"], "projection": projected,
             "attempts": attempts, "selected": selected,
-        })
+        }
+        try:
+            if phase == "after-show" and (client.stock_interaction_scope(), client.last_game.get("save_scope"),
+                                          client.world_loot.epoch) == (scope, identity["scope"], projection_epoch):
+                async with asyncio.timeout(.75):
+                    raw = await fixture.action(197, f"stream-observe|{roll['crate']}")
+                    witness["native_observation"] = raw.decode("ascii", errors="backslashreplace").splitlines()
+        except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
+            witness["native_observation_error"] = str(error)
+        finally:
+            runtime.write_json(shared / f"a-stock-streamed-runtime-crate-focus-{phase}.json", witness)
     return selected
 
 
