@@ -720,7 +720,14 @@ class GuestWipe:
             digest = client.gameplay.get(FRAME, {}).get("partition")
             if not awaiting and not self.prepared and isinstance(digest, str) and PARTITION_DIGEST.fullmatch(digest):
                 plan = await self.command(client, key, "prepare", rules.argument(choices))
-                if not isinstance(plan, PreparedPartition) or plan.digest != digest:
+                if not isinstance(plan, PreparedPartition):
+                    raise party.RuleError("native_wipe_guest_partition_mismatch")
+                if rules.keep_slots is None:
+                    # Preserve leaves each seat's live inventory intact, so its retained GUIDs may differ.
+                    valid_plan = not (choices or plan.dropped or plan.discarded or plan.bag is not None)
+                else:
+                    valid_plan = plan.digest == digest
+                if not valid_plan:
                     raise party.RuleError("native_wipe_guest_partition_mismatch")
                 await self._send(client, key, PREPARED, "prepared", choices)
                 self.prepared = True

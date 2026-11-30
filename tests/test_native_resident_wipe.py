@@ -293,6 +293,43 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_preserve_accepts_a_different_keep_all_inventory(self):
+        host_plan = wipe.PreparedPartition((GUEST_ITEM,), (), ())
+        guest_plan = wipe.PreparedPartition((GUEST_ITEM, LOCKED), (), ())
+        discarded_plan = wipe.PreparedPartition((GUEST_ITEM,), (), (LOCKED,))
+        cases = (
+            (None, (), guest_plan, host_plan.digest, True),
+            (1, (GUEST_ITEM,), guest_plan, host_plan.digest, False),
+            (None, (), discarded_plan, discarded_plan.digest, False),
+        )
+        for keep_slots, choices, plan, digest, accepted in cases:
+            with self.subTest(keep_slots=keep_slots, plan=plan):
+                frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
+                         "limit": keep_slots, "confirmed": list(choices), "awaiting": 0, "drop": False, "lose": False,
+                         "partition": digest}
+                bridge = SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock(side_effect=[
+                    {GUEST_ITEM: "selectable", LOCKED: "locked"}, True, plan,
+                ]))
+                client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, LOCAL_GUEST_PAWN),
+                                         last_game={"save_scope": SAVE}, gameplay={wipe.FRAME: frame},
+                                         gameplay_seen=wipe.time.monotonic(), invite={"character_id": NEAR},
+                                         bridge=bridge, gameplay_action=AsyncMock(return_value={
+                                             "wipe_id": IDENTIFIER, "action": wipe.PREPARED,
+                                         }), control=Mock())
+                worker = wipe.GuestWipe()
+                await worker.sync(client)
+                bridge.command.assert_awaited_with(
+                    wipe.GUEST, SESSION, EPOCH, AREA, SAVE, LOCAL_GUEST_PAWN, IDENTIFIER, "prepare",
+                    wipe.Rules(keep_slots, False, False).argument(choices), timeout=1.5, update_status=False,
+                )
+                self.assertEqual(worker.prepared, accepted)
+                if accepted:
+                    client.gameplay_action.assert_awaited_once_with(wipe.PREPARED, unittest.mock.ANY,
+                                                                  f"{EPOCH}@{IDENTIFIER}@-")
+                else:
+                    client.gameplay_action.assert_not_awaited()
+                    self.assertEqual(worker.last_error, "native_wipe_guest_partition_mismatch")
+
     async def test_rejects_a_guest_partition_that_disagrees_with_the_retained_bag(self):
         plan = wipe.PreparedPartition((HOST_ITEM,), (GUEST_ITEM,), ())
         frame = {"session": SESSION, "epoch": EPOCH, "map": AREA, "id": IDENTIFIER,
