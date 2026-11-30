@@ -3646,19 +3646,45 @@ async def prove_guest_melee_friendly_fire(shared, fixture, client, identity):
                 approach = await message(shared / f"b-{stem}-approach-{lane}.json", match, timeout=9)
                 assert (approach["guid"], approach["target"], approach["aim"]) == (guid, target, ready["aim"])
 
-                def positioned():
-                    pawn = client.last_game.get("pawns", {}).get("local", {})
+                def stance_sample():
+                    game = client.last_game
+                    pawn = game.get("pawns", {}).get("local", {})
                     point = pawn.get("location")
-                    if pawn.get("name") == identity["pawn"] and point and math.dist(point, approach["position"]) < 35:
-                        return point
-                    return None
+                    return game.get("sequence"), point if pawn.get("name") == identity["pawn"] else None
 
-                before = await wait_for(positioned, "the guest's replicated stationary melee stance", timeout=6)
+                waiting_since = time.monotonic()
+                previous = None
+
+                def settled_stance():
+                    nonlocal previous
+                    frame, point = stance_sample()
+                    if type(frame) is not int or not point or math.dist(point, approach["position"]) > 5:
+                        previous = None
+                        return None
+                    if previous is not None and frame <= previous[0]:
+                        return None
+                    stable = previous is not None and math.dist(previous[1], point) <= 2.5
+                    previous = frame, point
+                    return point if stable else None
+
+                try:
+                    before = await wait_for(settled_stance, "the guest's replicated stationary melee stance", timeout=6)
+                except AssertionError as error:
+                    frame, point = stance_sample()
+                    distance = math.dist(point, approach["position"]) if point else None
+                    elapsed = time.monotonic() - waiting_since
+                    raise AssertionError(
+                        f"{stem} lane {lane} did not settle in {elapsed:.3f}s. "
+                        f"Frame={frame}, staged={approach['position']}, guest={point}, distance_cm={distance}"
+                    ) from error
+                stance_wait_ms = round((time.monotonic() - waiting_since) * 1000, 1)
                 since = time.time()
                 reply = await _stock_melee_fixture(fixture, 90, argument, "stock-melee-guest-attempt", 5)
                 assert reply[:2] == [guid, target] and reply[2] in {"blocked", "tapped"}, reply
                 runtime.write_json(shared / f"a-{stem}-attempt-{lane}.json", {
                     **identity, "result": reply[2], "detail": reply[3], "position": before,
+                    "staged_position": approach["position"], "stance_wait_ms": stance_wait_ms,
+                    "stance_error_cm": math.dist(before, approach["position"]),
                 })
                 if reply[2] == "tapped":
                     break
@@ -3674,8 +3700,8 @@ async def prove_guest_melee_friendly_fire(shared, fixture, client, identity):
             else:
                 assert event["event"] == "native_melee_contact_rejected" and event.get("reason") == (
                     "reported_contact_friendly_fire_disabled"), event
-            after = positioned()
-            assert after and math.dist(before, after) <= 10, (before, after)
+            _, after = stance_sample()
+            assert after and math.dist(before, after) <= 10, (before, after, approach["position"], stance_wait_ms)
             runtime.write_json(shared / f"a-{stem}-contact.json", {**identity, "event": event, "target": target})
             settled = await message(shared / f"b-{stem}-settled.json", match, timeout=14)
             if enabled:
