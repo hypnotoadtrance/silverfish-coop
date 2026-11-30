@@ -738,8 +738,10 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             result["steam_frame_timing"] = _verified_steam_frame_timing(steam_frames, seconds)
         if classified is not None:
             for direction in ("sent", "received"):
+                # A datagram frame is already included in its QUIC packet's bytes.
                 classified_bytes = sum(value for key, value in classified.items()
-                                       if key.startswith(f"{direction}_") and key.endswith("_bytes"))
+                                       if key.startswith(f"{direction}_") and key.endswith("_bytes")
+                                       and not key.endswith("_frame_bytes"))
                 assert 0 < classified_bytes <= delta[f"quic_payload_bytes_{direction}"], (direction, classified, delta)
                 assert classified.get(f"{direction}_datagram_packets", 0) + classified.get(
                     f"{direction}_mixed_packets", 0) > 0, classified
