@@ -32,6 +32,11 @@ from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+try:
+    import _silverfish_game_datagram_v1 as _native_game_datagram
+except ModuleNotFoundError:
+    _native_game_datagram = None
+
 from .native_guest_consumable import RESULT as GUEST_CONSUMABLE_ACTIONS
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
 from .gameplay_snapshot import FIELD_CHANGES as GAMEPLAY_FIELD_CHANGES
@@ -141,6 +146,8 @@ _SNAPSHOT_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
 LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
 _FRAGMENT_HEADER = struct.Struct("!IHH")
 _COMPRESSED_FRAGMENT = 1 << 15
+_NATIVE_FRAGMENT_REJECTED = 0
+_NATIVE_FRAGMENT_COMPRESSED = 3
 _COMPRESS_GAME_MINIMUM = 256
 _GAME_ACK_DELAY = 0.008
 STATE_INTERVAL = 1 / 20
@@ -536,6 +543,7 @@ class _TransportStatistics:
     game_packets_compressed: int = 0
     game_fragments_queued: int = 0
     game_fragments_received: int = 0
+    game_fragments_received_native: int = 0
     game_fragments_rejected: int = 0
     game_packets_reassembled: int = 0
     game_packets_delivered: int = 0
@@ -668,13 +676,27 @@ class _PartialPacket:
 
 
 class _Reassembler:
-    def __init__(self, stats: _TransportStatistics) -> None:
+    def __init__(self, stats: _TransportStatistics, native=None) -> None:
         self._pending: dict[int, _PartialPacket] = {}
         self._stats = stats
+        self._native = native
 
     def receive(self, frame: bytes, now: float) -> bytes | None:
         stats = self._stats
         stats.game_fragments_received += 1
+        if self._native is not None:
+            result, payload, wire_bytes, expired, pending = _native_game_datagram.receive(self._native, frame, now)
+            stats.game_fragments_received_native += 1
+            stats.game_wire_payload_bytes_received += wire_bytes
+            if expired:
+                stats.reassembly_expired_packets += expired
+            if pending > stats.reassembly_max_pending_packets:
+                stats.reassembly_max_pending_packets = pending
+            if payload is not None:
+                return self._complete(payload, result == _NATIVE_FRAGMENT_COMPRESSED)
+            if result == _NATIVE_FRAGMENT_REJECTED:
+                stats.game_fragments_rejected += 1
+            return None
         if len(frame) <= _FRAGMENT_HEADER.size:
             stats.game_fragments_rejected += 1
             return None
@@ -974,7 +996,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         self.game_access = False
         self._admission_buffer = bytearray()
         self._admission_finished = False
-        self._reassembler = _Reassembler(stats)
+        self._reassembler: _Reassembler | None = None
         self._next_packet_id = 0
         self._game_enqueued: deque[float] = deque()
         self._next_game_expiry: float | None = None
@@ -1264,6 +1286,9 @@ class _LinkProtocol(QuicConnectionProtocol):
 
     def _game_payload(self, event: events.DatagramFrameReceived) -> bytes | None:
         if self.authorized and self.game_access and not self.terminated:
+            if self._reassembler is None:
+                codec = _native_game_datagram
+                self._reassembler = _Reassembler(self._stats, codec.open_receiver() if codec is not None else None)
             return self._reassembler.receive(event.data, self._loop.time())
         return None
 

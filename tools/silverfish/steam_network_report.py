@@ -27,6 +27,8 @@ LINK_COUNTERS = (
     "game_payload_bytes_queued",
     "game_wire_payload_bytes_queued",
     "game_wire_payload_bytes_received",
+    "game_fragments_received",
+    "game_fragments_received_native",
     "game_payload_bytes_delivered",
     "loot_motion_datagrams_queued",
     "loot_motion_datagrams_received",

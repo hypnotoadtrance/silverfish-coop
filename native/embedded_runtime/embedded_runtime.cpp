@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <Python.h>
+#include "game_datagram_module.hpp"
 
 #include <algorithm>
 #include <array>
@@ -667,6 +668,10 @@ namespace
         SF_PYTHON_API(Py_FinalizeEx)
 #undef SF_PYTHON_API
         if (Py_IsInitialized()) return L"python_already_initialized";
+        const auto append_builtin = resolve<decltype(&::PyImport_AppendInittab)>(module, "PyImport_AppendInittab");
+        namespace datagram = silverfish::game_datagram::python;
+        if (!append_builtin || !datagram::bind(module) || append_builtin(datagram::module_name, &datagram::initialize))
+            return L"python_datagram_module_unavailable";
         PyConfig config;
         PyConfig_InitIsolatedConfig(&config);
         config.use_environment = 0;
