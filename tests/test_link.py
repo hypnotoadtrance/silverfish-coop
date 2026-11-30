@@ -229,6 +229,22 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             stats["game_packets_queued"] = 0
             self.assertEqual(relay.statistics()["game_packets_queued"], len(sizes))
 
+    async def test_ack_pacing_applies_only_to_admitted_gameplay_links(self):
+        catalog = await start_client()
+        self.addAsyncCleanup(catalog.close)
+        self.assertTrue((await self.connect_guest(request=dict(self.request, catalog=True), client=catalog))["accepted"])
+        catalog_host = self.host._protocols[self.request["guest_id"]]
+        catalog_delay = catalog._protocol._quic._ack_delay
+        self.assertLess(catalog_delay, link._GAME_ACK_DELAY)
+        self.assertEqual(catalog_host._quic._ack_delay, catalog_delay)
+        await catalog.close()
+        await self.wait_for_host_release()
+
+        self.assertTrue((await self.connect_guest())["accepted"])
+        self.assertEqual(self.client._protocol._quic._ack_delay, link._GAME_ACK_DELAY)
+        self.assertEqual(self.host._protocols[self.request["guest_id"]]._quic._ack_delay, link._GAME_ACK_DELAY)
+        await self.exchange(128)
+
     async def test_admitted_idle_link_has_a_20_hz_worker_heartbeat_without_unreal_frames(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         client_before = self.client.statistics()

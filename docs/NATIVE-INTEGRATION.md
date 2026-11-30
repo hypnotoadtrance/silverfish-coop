@@ -288,6 +288,10 @@ On `4e3eaa3d`, the Lua-free pair passed 20 of 23 gameplay checks. One guest Old 
 
 Private ZIP coverage is limited to the tested routes. The public candidate continues to use Lua for features including combat actions, trade and quest routes, and many world interactions. The paired runs used loopback and did not measure foreground frame pacing or Steam latency.
 
+## Transport verification
+
+A three-guest replay changed the admitted gameplay link's QUIC acknowledgment window from 1 to 4 ms. The replay used real encrypted UDP and generated small Unreal-style packets, 20 Hz heartbeats, and reliable action requests. Standalone acknowledgment bytes fell by about 15% and total QUIC packet bytes by about 4%. With 25 ms of delay each way, every run returned all 60 actions, including runs with 1% simulated datagram loss. No-loss runs delivered every game packet, and mean heartbeat round trip stayed near 52 ms. The 98 focused link and Steam tests passed. The replay did not launch Unreal or exercise Steam relays. Validate the change in the next grouped game run and measure the reported receive spikes on an actual Steam party. [Link tests](../tests/test_link.py) · [Steam timing capture](PLAYING-COOP.md#network-timing)
+
 ## Replication and travel pacing
 
 On development build `9ca57961`, two isolated Direct IP processes ran with co-op Lua disabled on both seats. The guest opened and closed stock Tab, then dragged the selected Rusty Pistol to the backpack and back to its sidearm slot. The host recorded the same item GUID, slot, and ammunition at each step. The stock inventory selected the pistol when the guest put it back. A round trip through Crossroads preserved the exact selection in both new map visits.

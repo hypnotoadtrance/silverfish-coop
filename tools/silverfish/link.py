@@ -142,6 +142,7 @@ LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
 _FRAGMENT_HEADER = struct.Struct("!IHH")
 _COMPRESSED_FRAGMENT = 1 << 15
 _COMPRESS_GAME_MINIMUM = 256
+_GAME_ACK_DELAY = 0.004
 STATE_INTERVAL = 1 / 20
 # Unreal fragments always declare a nonzero size. The reserved headers carry
 # small application datagrams on the same authenticated connection.
@@ -1014,6 +1015,12 @@ class _LinkProtocol(QuicConnectionProtocol):
             stats.quic_timer_late_over_100ms += late > 100_000_000
         super()._handle_timer()
 
+    def _pace_game_acknowledgments(self) -> None:
+        if self.game_access:
+            # aioquic 1.3 advertises a 25 ms maximum ACK delay. Let it group
+            # ACKs over a short window only after gameplay admission.
+            self._quic._ack_delay = _GAME_ACK_DELAY
+
     def send_admission(self, payload: bytes) -> None:
         self._quic.send_stream_data(_ADMISSION_STREAM, payload, end_stream=True)
         self.transmit()
@@ -1706,6 +1713,7 @@ class HostLink:
                     if prior is not None:
                         prior.transport.close()
                 protocol.authorized = True
+                protocol._pace_game_acknowledgments()
                 return payload
             except Exception:
                 _LOG.warning("Host link admission failed")
@@ -2001,6 +2009,7 @@ class _ClientProtocol(_LinkProtocol):
                         _validate_response(self.response)
                         self.authorized = self.response["accepted"]
                         self.game_access = self.authorized and self.response.get("game_access", True)
+                        self._pace_game_acknowledgments()
                     except LinkError:
                         self.response = None
                     self.reply.set()
