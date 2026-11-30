@@ -15,9 +15,10 @@
 
         struct RuntimeCrateBinding
         {
-            Unreal::FWeakObjectPtr actor, marker;
+            Unreal::FWeakObjectPtr actor, marker, level;
             Unreal::UObject* address{};
             std::string name;
+            bool streamed{};
         };
 
         struct RuntimeCrates
@@ -80,7 +81,9 @@
             if (crate_marker_number(marker, world, true)) static_cast<Unreal::AActor*>(marker)->K2_DestroyActor();
         }
 
-        void release_runtime_binding(unsigned number)
+        void enqueue_runtime_crate(Unreal::AActor* actor);
+
+        void release_runtime_binding(unsigned number, bool reacquire = false)
         {
             auto& registry = runtime_crates;
             const auto entry = registry.ids.find(number);
@@ -91,9 +94,12 @@
                 registry.ended.push_back(entry->second.name);
                 if (registry.retiring.size() < crate_runtime_limit) registry.retiring.push_back(entry->second.marker);
             }
+            const auto marker = entry->second.marker;
             registry.actors.erase(entry->second.address);
             runtime_index.erase(entry->second.address);
             registry.ids.erase(entry);
+            if (reacquire && registry.seat == RuntimeSeat::guest)
+                enqueue_runtime_crate(Unreal::Cast<Unreal::AActor>(marker.Get()));
         }
 
         void enqueue_runtime_crate(Unreal::AActor* actor)
@@ -124,9 +130,8 @@
             const bool host = registry.seat == RuntimeSeat::host;
             auto* actor = host ? static_cast<Unreal::UObject*>(candidate) : object_field(candidate, STR("Owner"));
             if (!runtime_crate_visible(actor, world, host)) return false;
-            // The host's ordinary spawn creates the replicated actor channel. Keep
-            // transient streaming-level ownership out until that route is witnessed.
-            if (static_cast<Unreal::AActor*>(actor)->GetLevel() != object_field(world, STR("PersistentLevel"))) return true;
+            auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
+            const bool streamed = level != object_field(world, STR("PersistentLevel"));
             if (registry.actors.contains(actor) || registry.ids.size() >= crate_runtime_limit) return true;
             const auto* family = container_family(actor->GetClassPrivate());
             if (!family) return true;
@@ -168,7 +173,7 @@
                 return true;
             }
             if (host) runtime_serial = number;
-            registry.ids.emplace(number, RuntimeCrateBinding{actor, marker, actor, std::move(name)});
+            registry.ids.emplace(number, RuntimeCrateBinding{actor, marker, level, actor, std::move(name), streamed});
             registry.actors.emplace(actor, number);
             return true;
         }
@@ -189,11 +194,17 @@
                     enqueue_runtime_crate(static_cast<Unreal::AActor*>(actor));
                 }, {false, false, owner, STR("Observe replicated stock crate owner references")});
             runtime_crate_hooks[2] = Hook::RegisterEndPlayPreCallback(
-                [](Iteration&, Unreal::AActor* actor, Unreal::EEndPlayReason)
+                [](Iteration&, Unreal::AActor* actor, Unreal::EEndPlayReason reason)
                 {
-                    if (!Unreal::IsInGameThreadRaw() || !runtime_crates.ready) return;
-                    if (const auto binding = runtime_crates.actors.find(actor); binding != runtime_crates.actors.end())
-                        release_runtime_binding(binding->second);
+                    auto& registry = runtime_crates;
+                    if (!Unreal::IsInGameThreadRaw() || !registry.ready) return;
+                    const auto binding = registry.actors.find(actor);
+                    if (binding == registry.actors.end()) return;
+                    const auto& entry = registry.ids.at(binding->second);
+                    if (registry.seat == RuntimeSeat::host && entry.streamed &&
+                        reason == Unreal::EEndPlayReason::RemovedFromWorld)
+                        return; // The loaded-level readback distinguishes hiding from an actual unload.
+                    release_runtime_binding(binding->second, entry.streamed);
                 }, {false, false, owner, STR("Retire stock runtime crate identities")});
         }
     }
@@ -205,8 +216,19 @@
         const auto delimiter = stock.rfind(STR('.'));
         if (delimiter == stock.npos) return {};
         auto type = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
-        return RC::to_utf8_string(stock.substr(delimiter + 1)) + " " + type + " runtime:" +
+        auto name = RC::to_utf8_string(stock.substr(delimiter + 1)) + " " + type + " runtime:" +
             RC::to_utf8_string(world.substr(0, world.find(STR('.')))) + ":" + std::to_string(profile.runtime_id);
+        auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
+        if (level != object_field(runtime_crates.world.Get(), STR("PersistentLevel")))
+        {
+            if (!live(level)) return {};
+            auto path = RC::to_utf8_string(level->GetPathName());
+            if (!path.starts_with('/') || !path.ends_with(":PersistentLevel") ||
+                path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.:") != path.npos)
+                return {};
+            name.append("|").append(path);
+        }
+        return name;
     }
 
     static const authored_loot::Profile* resident_runtime_profile(Unreal::UObject* actor)
@@ -217,7 +239,8 @@
         if (known == registry.actors.end() || !runtime_scope(world)) return nullptr;
         const auto& binding = registry.ids.at(known->second);
         auto* marker = binding.marker.Get();
-        if (binding.actor.Get() != actor || object_field(marker, STR("Owner")) != actor ||
+        if (binding.actor.Get() != actor || binding.level.Get() != static_cast<Unreal::AActor*>(actor)->GetLevel() ||
+            object_field(marker, STR("Owner")) != actor ||
             crate_marker_number(marker, world, registry.seat == RuntimeSeat::host) != known->second)
             return nullptr;
         return runtime_profile(actor);
@@ -226,7 +249,8 @@
     static Unreal::UObject* find_runtime_container(Unreal::UWorld* world, std::string_view name)
     {
         if (!runtime_scope(world)) return nullptr;
-        const auto tail = name.substr(name.rfind(':') + 1);
+        const auto source = name.substr(0, name.find('|'));
+        const auto tail = source.substr(source.rfind(':') + 1);
         if (tail.empty() || tail.size() > 5 || tail.front() == '0') return nullptr;
         unsigned number{};
         const auto result = std::from_chars(tail.data(), tail.data() + tail.size(), number);
@@ -289,7 +313,8 @@
             runtime_serial = 0;
         }
         const auto now = RuntimeClock::now();
-        if (now >= registry.next_sample)
+        const bool sampling = now >= registry.next_sample;
+        if (sampling)
         {
             registry.next_sample = now + std::chrono::milliseconds(50);
             if (host && !connection.clients)
@@ -317,7 +342,8 @@
                 auto entry = registry.pending.front();
                 registry.pending.pop_front();
                 auto* actor = Unreal::Cast<Unreal::AActor>(entry.object.Get());
-                if (!live(actor) || now >= entry.expires) continue;
+                // A persistent marker may arrive while its owner's sublevel is hidden for an arbitrary time.
+                if (!live(actor) || (host && now >= entry.expires)) continue;
                 if ((!host || connection.clients) && now >= entry.earliest)
                 {
                     if (bind_runtime_candidate(actor, world)) continue;
@@ -330,13 +356,22 @@
         {
             const auto& [number, entry] = *next++;
             auto* crate = entry.actor.Get();
-            if (!live(crate))
+            auto* marker = entry.marker.Get();
+            auto* level = entry.level.Get();
+            if (!live(crate) || !live(level) || static_cast<Unreal::AActor*>(crate)->GetLevel() != level ||
+                (!host && object_field(marker, STR("Owner")) != crate))
             {
-                // Reconcile an invalidated weak reference even if EndPlay was missed.
-                release_runtime_binding(number);
+                release_runtime_binding(number, entry.streamed);
                 continue;
             }
-            if (!runtime_crate_visible(crate, world, host)) continue;
+            if (entry.streamed && (object_field(level, STR("OwningWorld")) != world ||
+                !read_bool(level, STR("bIsVisible"), true)))
+            {
+                if (host && sampling && !native_zone::loaded_actor_level(static_cast<Unreal::AActor*>(crate), world))
+                    release_runtime_binding(number);
+                continue;
+            }
+            if (!entry.streamed && !runtime_crate_visible(crate, world, host)) continue;
             frame.append("native-loot-crate-state\t").append(entry.name)
                 .append(read_bool(crate, STR("Looted"), true) ? "\texhausted" : "\tready").append("\t0\t-\t-\n");
         }

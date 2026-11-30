@@ -13,6 +13,9 @@ from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_s
 from tools.silverfish.travel import OBSERVATORY
 
 
+STREAM_LEVEL = "/Game/Classes/Maps/Maps_Dungeons/CoopCrateDock.Tut_Dock_P:PersistentLevel"
+
+
 def runtime_crate(number):
     actor_class = "/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C"
     return f"LootCrate_Small_BP_C {actor_class} runtime:{OBSERVATORY}:{number}"
@@ -54,6 +57,22 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["crate"], crate)
         with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
             transfer.decode_report(body, OBSERVATORY)
+
+    def test_streamed_runtime_roll_qualifies_its_exact_stock_output_level(self):
+        crate = f"{runtime_crate(3)}|{STREAM_LEVEL}"
+        item = {**self.item, "actor": f"Item_Bandage_C {STREAM_LEVEL}.Item_Bandage_C_11"}
+        outcome = {**self.outcome, "items": [item]}
+        self.assertTrue(transfer.supported(crate, OBSERVATORY, resident=True))
+        self.assertEqual(transfer.decode_report(transfer.report_body(self.epoch, crate, outcome),
+                                                OBSERVATORY, resident=True)["items"], [item])
+        for source in (item["actor"].replace("CoopCrateDock", "OtherCrateDock"),
+                       item["actor"].replace(":PersistentLevel.", ":OtherLevel.")):
+            with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+                body = transfer.report_body(self.epoch, crate, {**outcome, "items": [{**item, "actor": source}]})
+                transfer.decode_report(body, OBSERVATORY, resident=True)
+        for invalid in (f"{crate}.NotALevel", f"{crate}|{STREAM_LEVEL}",
+                        f"{runtime_crate(3)}|{OBSERVATORY}.Observitory_P:PersistentLevel"):
+            self.assertFalse(transfer.supported(invalid, OBSERVATORY, resident=True), invalid)
 
     async def test_first_report_wins_and_a_retry_does_not_import_twice(self):
         operation = "a" * 32
@@ -414,9 +433,11 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_runtime_retirement_requires_destruction_or_a_new_visit(self):
         actor_class = "/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C"
-        for serial, end_play in ((3, True), (4, False)):
+        for serial, end_play, streamed in ((3, True, False), (4, False, False), (5, True, True)):
             with self.subTest(end_play=end_play):
                 self.crate = f"LootCrate_Small_BP_C {actor_class} runtime:{OBSERVATORY}:{serial}"
+                if streamed:
+                    self.crate += f"|{STREAM_LEVEL}"
                 operation = f"{serial:032x}"
                 body = transfer.report_body(self.host.zone_epoch, self.crate, self.outcome)
                 await transfer.accept(self.host, self.bridge, "guest", body, operation)

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import math
+import os
 import time
 import traceback
 import uuid
@@ -392,6 +393,23 @@ async def prepare_streamed_door(shared, fixture, identity, side):
     return actor
 
 
+async def streamed_runtime_crate(shared, controller, stream, worker, identity, actor, *, host=None):
+    if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF") != "1":
+        return
+    from . import _native_stock_crate_live_fixture as crates
+
+    level = actor.split(" ", 1)[1].rsplit(".", 1)[0]
+    if host:
+        engine, character, pawn, checkpoint = host
+        await crates.run_optional(shared, identity, "b", crates.host_runtime(
+            shared, controller, engine, worker, identity, character, pawn, checkpoint, level=level),
+            name="streamed-runtime-crate", area=CROSSROADS)
+    else:
+        await crates.run_optional(shared, identity, "a", crates.guest_runtime(
+            shared, controller, worker, identity, stream=stream, level=level),
+            name="streamed-runtime-crate", area=CROSSROADS)
+
+
 async def guest_streamed(shared, controller, client, identity):
     fixture = StreamedDoorFixture(controller)
     matches = lambda row: same_visit(row, identity)
@@ -427,6 +445,7 @@ async def guest_streamed(shared, controller, client, identity):
         same_hinge(restored, opened["hinge"])
         runtime.write_json(shared / "a-stock-door-stream-reshown.json", {**identity, "hinge": restored})
         await message(shared / "b-stock-door-stream-restore.json", matches, timeout=12)
+        await streamed_runtime_crate(shared, controller, fixture, client, identity, actor)
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         unloaded = True
@@ -469,6 +488,8 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
         await message(shared / "a-stock-door-stream-reshown.json", matches, timeout=15)
         await fixture.request_level("restore", b"door_fixture_stream_restored")
         runtime.write_json(shared / "b-stock-door-stream-restore.json", identity)
+        await streamed_runtime_crate(shared, controller, fixture, worker, identity, actor,
+                                     host=(engine, character, pawn, checkpoint))
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         cleaned = True

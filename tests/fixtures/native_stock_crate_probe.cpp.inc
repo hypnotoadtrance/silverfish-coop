@@ -2,6 +2,7 @@
 #include "authored_loot_registry.hpp"
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
+#include "zone_exit.hpp"
 #include "../tests/fixtures/native_stock_crate_dispatch_timing.hpp"
 
 #include <numbers>
@@ -476,14 +477,20 @@ namespace
             result, hit, location.X(), location.Y(), location.Z(), (*center)[0], (*center)[1], (*center)[2]);
     }
 
-    std::string spawn_runtime_crate_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn)
+    std::string spawn_runtime_crate_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn,
+        std::string_view map, bool streamed)
     {
         const auto path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
-        auto* anchor = U::Cast<U::AActor>(find<U::UObject>(path.c_str()));
-        if (!stock_actor(anchor, world, 3) || !anchor->HasAnyFlags(U::RF_WasLoaded) || anchor->GetPathName() != path ||
-            silverfish::shared_loot::authored_crate_world(anchor) != world)
+        auto* anchor = !streamed ? U::Cast<U::AActor>(find<U::UObject>(path.c_str())) : nullptr;
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+        if (streamed) anchor = U::Cast<U::AActor>(stock_streamed_door_actor(seat));
+#endif
+        if (!stock_actor(anchor, world, 3) || !anchor->HasAnyFlags(U::RF_WasLoaded) ||
+            (streamed ? anchor->GetLevel() == object_field(world, STR("PersistentLevel")) ||
+                        !silverfish::native_zone::visible_actor_level(anchor, world)
+                      : anchor->GetPathName() != path || silverfish::shared_loot::authored_crate_world(anchor) != world))
             return "runtime_crate_fixture_anchor_unavailable";
-        auto* box = object_field(anchor, STR("Box"));
+        auto* box = object_field(anchor, streamed ? STR("Box_Knob") : STR("Box"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != anchor)
             return "runtime_crate_fixture_anchor_box_unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
@@ -492,7 +499,7 @@ namespace
         if (!center || !forward || !extent || std::hypot((*forward)[0], (*forward)[1]) < .9 ||
             (*extent)[0] <= 0 || (*extent)[1] <= 0)
             return "runtime_crate_fixture_anchor_geometry_unavailable";
-        const auto roster = session::observe_host_roster(world, stock_crate_map, seat.controller.Get(), pawn, 1);
+        const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), pawn, 1);
         if (!roster.roster || roster.roster->guests.size() != 1 ||
             roster.roster->guests.front().state != session::RosterMemberState::ready)
             return "runtime_crate_fixture_spawn_roster_unavailable";
@@ -519,14 +526,20 @@ namespace
         {
             const auto angle = bearing + turn * std::numbers::pi / 180.;
             const auto x = (*center)[0] + radius * std::cos(angle), y = (*center)[1] + radius * std::sin(angle);
-            const auto support = floor.ground(peer, pawn, anchor, x, y, (*center)[2] + 30., (*center)[2] - 110.);
+            const auto support = floor.ground(peer, pawn, anchor, x, y, (*center)[2] + 30., (*center)[2] - (streamed ? 220. : 110.));
             if (!support) continue;
             ++floors;
             const double z = *support + 2.;
             auto* crate = stock_weather_spawn(world, pawn, type, U::FVector{x, y, z}, safe_spawn,
-                [](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), true); });
+                [](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), true); }, streamed ? anchor : nullptr);
             if (!live(crate)) continue;
             ++spawns;
+            if (streamed && (crate->GetLevel() != anchor->GetLevel() || crate->GetOuterPrivate() != anchor->GetLevel() ||
+                object_field(crate, STR("Owner")) != anchor))
+            {
+                crate->K2_DestroyActor();
+                return "runtime_crate_fixture_spawn_not_in_exact_stream";
+            }
             const auto actual = crate->K2_GetActorLocation();
             auto* spawned_box = object_field(crate, STR("Box"));
             if (stock_actor(crate, world, 3) && crate->GetClassPrivate() == type && crate->GetLevel() == anchor->GetLevel() &&
@@ -550,7 +563,8 @@ namespace
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         const bool host = role == Role::host;
         auto& staged = runtime_crate_fixture;
-        if (session::world_package(world) != stock_crate_map) return "runtime_crate_fixture_wrong_map";
+        const auto map = session::world_package(world);
+        if (map != stock_crate_map && map != stock_crossroads_crate_map) return "runtime_crate_fixture_wrong_map";
         if (!stock_actor(pawn, world, host ? 3 : 2)) return "runtime_crate_fixture_wrong_pawn";
         if (!bool_field(pawn, STR("Dead"), false)) return "runtime_crate_fixture_pawn_not_alive";
         const std::string_view input{request.pawn};
@@ -560,8 +574,9 @@ namespace
         if (staged.world.Get() != world) staged = {};
         if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-")))
             return stock_runtime_crate_pickup(seat, request, world, pawn, verb, argument);
-        if (verb == "spawn" && host && argument.empty() && !staged.world.Get())
-            return spawn_runtime_crate_fixture(seat, world, pawn);
+        if (verb == "spawn" && host && !staged.world.Get() &&
+            (map == stock_crate_map ? argument.empty() : argument == "stream"))
+            return spawn_runtime_crate_fixture(seat, world, pawn, map, argument == "stream");
         if (verb == "destroy" && host && argument.empty())
         {
             auto* crate = U::Cast<U::AActor>(staged.crate.Get());
@@ -570,19 +585,22 @@ namespace
             staged.crate.Reset();
             return "runtime-crate-destroyed";
         }
-        if (host && (verb == "stage" || verb == "stage-alternate" || verb == "restore"))
+        if (host && (verb == "stage" || verb == "stage-alternate" || verb == "restore" || verb == "restore-stream"))
         {
-            const auto roster = session::observe_host_roster(world, stock_crate_map, seat.controller.Get(), pawn, 1);
+            const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), pawn, 1);
             if (!roster.roster || roster.roster->guests.size() != 1) return "runtime_crate_fixture_roster_unavailable";
             const auto& peer = roster.roster->guests.front();
             auto* guest = peer.pawn;
             if (!stock_actor(guest, world, 3) || peer.state != session::RosterMemberState::ready || peer.pawn_name != argument)
                 return "runtime_crate_fixture_owner_changed";
-            if (verb == "restore")
+            if (verb == "restore" || verb == "restore-stream")
             {
                 if (!staged.guest.Get()) return "runtime-crate-not-staged";
-                return staged.guest.Get() == guest && stock_fixture_restore_guest_pose(seat, guest, staged.original, staged.facing)
-                    ? "runtime-crate-restored" : "runtime_crate_fixture_restore_unverified";
+                if (staged.guest.Get() != guest || !stock_fixture_restore_guest_pose(seat, guest, staged.original, staged.facing))
+                    return "runtime_crate_fixture_restore_unverified";
+                const auto actual = guest->K2_GetActorLocation();
+                return verb == "restore" ? "runtime-crate-restored" :
+                    std::format("runtime-crate-restored\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
             }
             auto* crate = staged.crate.Get();
             auto* box = object_field(crate, STR("Box"));

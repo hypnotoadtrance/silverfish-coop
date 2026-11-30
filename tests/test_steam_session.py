@@ -112,6 +112,28 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed["mean_heartbeat_rtt_us"], 66_000)
         self.assertEqual(observed["peak_receive_interval"]["link_activity"], totals)
 
+    def test_network_report_keeps_the_slowest_frame_interval_with_its_traffic(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit", "transport": {"snapshot_received_bytes": 0}}
+        initial = {"frames": 108, "total_us": 1_010_000, "over_33_ms": 0, "over_50_ms": 0, "missed_frames": 0,
+                   "longest": {"interval_us": 19_530}}
+        hitch = {"frames": 21, "total_us": 252_000, "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1,
+                 "longest": {"interval_us": 50_080, "dispatch_us": 60, "engine_bracket_us": 47_320,
+                             "title_hook_us": 1_140}}
+        report.sample(10, frame, (0, 0, 0, 0, 3), {})
+        report.sample(11, frame, (10, 300, 10, 1_400, 3), {}, frame_timing=initial)
+        report.sample(11.25, {**frame, "transport": {"snapshot_received_bytes": 135}}, (11, 350, 12, 1_600, 3), {},
+                      frame_timing=hitch)
+        totals = report.result("host", VERSION)["overall"]
+        self.assertEqual(totals["frame_timing"], {"frames": 129, "total_us": 1_262_000,
+                                                  "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1})
+        self.assertEqual(totals["peak_receive_interval"]["frame_timing"], initial)
+        slow = totals["slowest_frame_interval"]
+        self.assertEqual((slow["map"], slow["lobby_members"], slow["received_bytes"], slow["frame_timing"]),
+                         (OBSERVATORY, 3, 200, hitch))
+        self.assertEqual(slow["link_activity"]["snapshot_received_bytes"], 135)
+
     def test_network_report_rebases_link_counters_without_changing_steam_totals(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY}, "zone_epoch": "visit"}

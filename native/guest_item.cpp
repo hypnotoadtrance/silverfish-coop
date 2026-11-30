@@ -1311,6 +1311,7 @@ namespace
         &profiles::magnum_338_fmj, &profiles::magnum_338_ap,
         &profiles::five_seven_ap, &profiles::five_seven_hp,
         &profiles::twelve_gauge_slugs, &profiles::twelve_gauge_dsapi, &profiles::twelve_gauge_buck,
+        &profiles::twelve_gauge_hyperball,
     };
 
     const profiles::StockAmmo* resident_direct_round(Unreal::UClass* projectile)
@@ -1337,7 +1338,8 @@ namespace
         const auto* profile = stock_magazine(weapon);
         auto* ammo = mounted_ammo(receiver);
         const auto* loaded = profile ? magazine_round(*profile, ammo) : nullptr;
-        const auto count = loaded == &profiles::twelve_gauge_buck ? loaded->projectile_count : 1;
+        const auto count = loaded ? loaded->projectile_count : 1;
+        if (count < 1 || count > silverfish::native_guest_item::resident_projectile_limit) return nullptr;
         auto* projectile = stock_projectile(receiver, count);
         const auto* round = resident_direct_round(projectile);
         if (!round || round->projectile_count != count || !stock_round_matches(receiver, ammo, projectile, round))
@@ -1365,8 +1367,9 @@ namespace
         };
         const auto* round = saved_magazine_round(profile ? *profile : fallback, context.weapon, inventory);
         auto* projectile = round ? find<Unreal::UClass>(round->projectile) : nullptr;
-        if (!round || (round->projectile_count != 1 && (!profile || round != &profiles::twelve_gauge_buck)) ||
-            resident_direct_round(projectile) != round) return nullptr;
+        if (!round || round->projectile_count < 1 ||
+            round->projectile_count > silverfish::native_guest_item::resident_projectile_limit ||
+            (!profile && round->projectile_count != 1) || resident_direct_round(projectile) != round) return nullptr;
         projectile_count = round->projectile_count;
         return projectile;
     }

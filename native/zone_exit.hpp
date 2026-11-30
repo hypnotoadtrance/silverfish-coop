@@ -61,6 +61,7 @@ namespace silverfish::native_zone
     bool cooked_campaign_world(std::string_view package);
     std::optional<std::string> creator_destination(std::string_view target);
     bool visible_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
+    bool loaded_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     void install_hooks();
     void uninstall_hooks();
     void register_lua(RC::LuaMadeSimple::Lua& lua);

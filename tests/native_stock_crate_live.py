@@ -1,7 +1,8 @@
 """Verify a resident guest's stock first-open and the shared typed loot outcome."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
 from hashlib import sha256
 import json
 import math
@@ -171,6 +172,65 @@ def local_roll(control, crate, operation=None):
     return rows[0] if rows else None
 
 
+@contextmanager
+def capture_local_projection_timing(client, visit, *, enabled):
+    if not enabled:
+        yield None
+        return
+
+    original = client.control.event
+    drains, projections = deque(maxlen=8), deque(maxlen=8)
+
+    def collect(event, **fields):
+        if event == "native_crate_input_timing":
+            if fields.get("crate") == CROSSROADS_CRATE:
+                drains.append(fields)
+            return
+        if event == "native_crate_projection_timing":
+            pending = client.provisional_crate_rolls.get(CROSSROADS_CRATE)
+            if pending and pending[0] == visit and fields.get("map") == visit[2]:
+                roll = pending[1]
+                requested = fields.get("crate_items", ())
+                projected = client.last_game.get(native_world_loot.KEY, {})
+                for item in roll["items"]:
+                    identity = native_world_loot.crate_identity(roll["id"], item["guid"])
+                    replica = projected.get(identity)
+                    if (identity in requested and replica and
+                            (replica.get("id"), replica.get("map"), replica.get("pawn"), replica.get("class_path")) ==
+                            (identity, visit[2], visit[3], item["class_path"])):
+                        projections.append((roll["id"], identity, fields, time.monotonic_ns() // 1000))
+            return
+        return original(event, **fields)
+
+    # Reuse the worker's optional timing stamps without logging every frame.
+    with patch.object(client, "trace_crate_timing", True), patch.object(client.control, "event", collect):
+        yield drains, projections
+
+
+def projection_intervals(capture, rolled, item, requested_us, observed_us):
+    drains, projections = capture
+    operation = rolled["operation_id"]
+    drain = next((row for row in drains if row["operation_id"] == operation), {})
+    projection = next(((fields, visible_us) for op, identity, fields, visible_us in projections
+                       if op == operation and identity == item and "native_reply_us" in fields), None)
+    if projection is None:
+        return {"status": "matching_projection_unobserved", "operation": operation, "item": item}
+    fields, visible_us = projection
+    keys = ("worker_frame_start_us", "worker_frame_ready_us", "lane_enter_us", "lane_acquired_us",
+            "native_submit_return_us", "native_reply_us")
+    times = (requested_us, drain.get("worker_input_drained_us"), rolled.get("worker_projection_wake_us"),
+             *(fields.get(key) for key in keys), visible_us, observed_us)
+    names = ("request_to_worker_drain_us", "worker_drain_to_preview_wake_us", "preview_wake_to_worker_frame_us",
+             "worker_frame_build_us", "command_setup_us", "command_lane_wait_us", "native_submit_us",
+             "native_submit_to_reply_us", "reply_to_worker_visibility_us", "worker_visibility_to_fixture_observation_us")
+    result = {"operation": operation, "item": item, "bridge_ticket": fields.get("bridge_ticket")}
+    if not all(type(value) is int for value in times) or times != tuple(sorted(times)):
+        return {**result, "status": "incomplete_or_unordered"}
+    return {**result, "status": "complete", **{
+        name: end - start for name, start, end in zip(names, times[:-1], times[1:], strict=True)
+    }}
+
+
 def check_roll(roll, character, area, crate):
     assert (roll["map"], roll["crate"], roll["opener"]) == (area, crate, character), roll
     assert party.REQUEST_ID.fullmatch(roll["id"]) and isinstance(roll["lucky_looter"], bool)
@@ -235,11 +295,15 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                 assert (replica["id"], replica["pawn"], replica["map"], replica["class_path"]) == (
                     projected, identity["pawn"], area, row["class_path"]
                 ), replica
-                return replica["actor"]
+                return replica["actor"], projected
         return None
 
     try:
-        with patch.object(client, "gameplay_action", hold_report):
+        sample_projection = (
+            (area, crate) == (CROSSROADS, CROSSROADS_CRATE) and os.environ.get(FRAME_SAMPLE_FLAG) == "1"
+        )
+        with (patch.object(client, "gameplay_action", hold_report),
+              capture_local_projection_timing(client, expected_scope, enabled=sample_projection) as projection_capture):
             for side in (1, 2):
                 staged = await wait_message(shared, f"b-{stem}-stage-{side}.json", identity)
                 if area == CROSSROADS:
@@ -247,6 +311,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                                                           label="the guest's exact Crossroads crate approach")
                 async with sample_guest_ticks(fixture) as sample:
                     for _ in range(15):
+                        requested_us = time.monotonic_ns() // 1000
                         requested = time.time()
                         pressed = await fixture.action(12)
                         if pressed not in RETRY:
@@ -267,11 +332,17 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                             assert (await fixture.action(9)).startswith(b"crate\t1\t")
                             sample["empty_stock_roll"] = {"lid_before": lid_before, "lid_open": lid_open,
                                 "input_to_lid_feedback_ms": elapsed_ms(requested, time.time())}
+                            if projection_capture is not None:
+                                sample["local_projection"] = {"status": "empty_roll"}
                         else:
-                            actor = await wait_for(lambda: visible_preview(rolled["operation_id"]),
-                                                   "the guest's stock loot before sending its report", timeout=5)
+                            actor, item = await wait_for(lambda: visible_preview(rolled["operation_id"]),
+                                                         "the guest's stock loot before sending its report", timeout=5)
+                            observed_us = time.monotonic_ns() // 1000
                             sample["input_to_visible_loot_ms"] = elapsed_ms(requested, time.time())
                             sample["actor_before_report"] = actor
+                            if projection_capture is not None:
+                                sample["local_projection"] = projection_intervals(
+                                    projection_capture, rolled, item, requested_us, observed_us)
                         release_report.set()
                 runtime.write_json(shared / f"a-{stem}-press-{side}.json",
                                    {**identity, "result": pressed.decode("ascii")})
@@ -394,7 +465,7 @@ def select_claim(roll):
     return item, native_world_loot.crate_identity(roll["id"], item["guid"])
 
 
-async def press_runtime_crate_pickup(shared, fixture, identity, actor):
+async def press_runtime_crate_pickup(shared, fixture, identity, actor, stem):
     attempts = []
     clock = asyncio.get_running_loop().time
 
@@ -449,7 +520,7 @@ async def press_runtime_crate_pickup(shared, fixture, identity, actor):
                 await menu("nearby-close")
         raise AssertionError(f"The exact projected Toolbox item could not be reached by stock input: {attempts!r}")
     finally:
-        runtime.write_json(shared / "a-stock-runtime-crate-pickup-input.json", {
+        runtime.write_json(shared / f"a-{stem}-pickup-input.json", {
             **identity, "actor": actor, "attempts": attempts,
         })
 
@@ -458,10 +529,11 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
     if roll is None:
         roll = runtime.read_json(shared / "a-stock-crate-adopted.json")["roll"]
     crate = roll["crate"]
+    area = roll["map"]
     item, projected = select_claim(roll)
     original = fingerprint(client.bridge.process.profile)
-    scope = (identity["session"], identity["visit"], OBSERVATORY, identity["pawn"])
-    seat = ("connected", OBSERVATORY, identity["pawn"])
+    scope = (identity["session"], identity["visit"], area, identity["pawn"])
+    seat = ("connected", area, identity["pawn"])
 
     def current_scope():
         return (client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == identity["scope"]
@@ -472,7 +544,7 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
     projection_epoch = client.world_loot.epoch
     assert current_scope() and party.REQUEST_ID.fullmatch(projection_epoch or ""), (scope, projection_epoch)
     assert (replica["map"], replica["epoch"], replica["pawn"], replica["class_path"], replica["id"]) == (
-        OBSERVATORY, projection_epoch, identity["pawn"], item["class_path"], projected), replica
+        area, projection_epoch, identity["pawn"], item["class_path"], projected), replica
     def retired():
         assert current_scope() and client.world_loot.epoch == projection_epoch, (scope, projection_epoch)
         current = client.gameplay.get(native_loot.STATE_KEY, {}).get(crate, {})
@@ -483,8 +555,8 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
         return None
 
     async with sample_guest_ticks(fixture) as sample:
-        if stem == "stock-runtime-crate":
-            requested, input_source = await press_runtime_crate_pickup(shared, fixture, identity, replica["actor"])
+        if native_loot.runtime_crate(crate):
+            requested, input_source = await press_runtime_crate_pickup(shared, fixture, identity, replica["actor"], stem)
         else:
             requested = time.time()
             pressed = await fixture.action(13, replica["actor"])
@@ -540,7 +612,7 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
     proof = {"claim": claim, "identity": projected}
     if not claim.get("wallet_credit"):
         guid = claim.get("inventory_guid", item["guid"])
-        body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, OBSERVATORY,
+        body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, roll["map"],
                                                            character, pawn)
         rows = [line.split(b"\t", 5) for line in body.splitlines() if line.startswith(b"item\tbackpack\t")]
         row, = [row for row in rows if row[3] == guid.encode("ascii") and row[4] == item["class_path"].encode("ascii")]
@@ -556,16 +628,23 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
     return evidence
 
 
-async def guest_runtime(shared, fixture, client, identity):
+async def guest_runtime(shared, fixture, client, identity, *, stream=None, level=None):
+    stem = "stock-streamed-runtime-crate" if stream else "stock-runtime-crate"
+    area = identity["map"]
     initial = fingerprint(client.bridge.process.profile)
-    staged = await wait_message(shared, "b-stock-runtime-crate-born.json", identity, timeout=10)
+    staged = await wait_message(shared, f"b-{stem}-born.json", identity, timeout=10)
     crate = staged["crate"]
-    assert crate.startswith(RUNTIME_TOOLBOX) and native_loot.crate_area(crate) == OBSERVATORY, crate
+    assert crate.startswith(RUNTIME_TOOLBOX) and native_loot.crate_area(crate) == area, crate
+    assert crate.partition("|")[2] == (level or ""), crate
+    if stream:
+        nearby = await wait_message(shared, f"b-{stem}-relevant.json", identity)
+        await await_stock_guest_prop_approach(client, nearby["position"], identity=identity, tolerance=35,
+                                              label="the guest entering stock streamed-crate relevance")
     await wait_for(lambda: client.last_game.get("native_loot_crates", {}).get(crate, {}).get("state") == "ready",
                    "the exact native runtime crate owner reference", timeout=8)
     observed = await fixture.action(197, f"observe|{crate}")
     assert observed == b"runtime-crate-ready", observed
-    runtime.write_json(shared / "a-stock-runtime-crate-ready.json", {**identity, "crate": crate})
+    runtime.write_json(shared / f"a-{stem}-ready.json", {**identity, "crate": crate})
     native_action = client.gameplay_action
     request = None
 
@@ -578,7 +657,7 @@ async def guest_runtime(shared, fixture, client, identity):
 
     with patch.object(client, "gameplay_action", observe_report):
         for side in (1, 2):
-            stage = await wait_message(shared, f"b-stock-runtime-crate-stage-{side}.json", identity)
+            stage = await wait_message(shared, f"b-{stem}-stage-{side}.json", identity)
             await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
                                                   label="the exact runtime crate approach")
             for _ in range(12):
@@ -587,14 +666,14 @@ async def guest_runtime(shared, fixture, client, identity):
                     break
                 await asyncio.sleep(.1)
             assert pressed == PRESSED or pressed in RETRY, pressed
-            runtime.write_json(shared / f"a-stock-runtime-crate-press-{side}.json",
+            runtime.write_json(shared / f"a-{stem}-press-{side}.json",
                                {**identity, "result": pressed.decode("ascii")})
             if pressed == PRESSED:
                 break
         assert pressed == PRESSED, pressed
-        settled = await wait_message(shared, "b-stock-runtime-crate-adopted.json", identity)
+        settled = await wait_message(shared, f"b-{stem}-adopted.json", identity)
     roll = settled["roll"]
-    check_roll(roll, identity["character"], OBSERVATORY, crate)
+    check_roll(roll, identity["character"], area, crate)
     assert request is not None and request[1] == roll["id"], (request, roll)
     await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(crate) == roll,
                    "the shared native runtime crate roll", timeout=8)
@@ -603,9 +682,30 @@ async def guest_runtime(shared, fixture, client, identity):
     projected = {native_world_loot.crate_identity(roll["id"], item["guid"]) for item in roll["items"]}
     await wait_for(lambda: projected <= client.last_game.get(native_world_loot.KEY, {}).keys(),
                    "the exact runtime crate item projections", timeout=8)
-    runtime.write_json(shared / "a-stock-runtime-crate-adopted.json", {**identity, "roll": roll, "projected": sorted(projected)})
-    claim = await guest_claim(shared, fixture, client, identity, stem="stock-runtime-crate", roll=roll)
-    await wait_message(shared, "b-stock-runtime-crate-retired.json", identity)
+    runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll, "projected": sorted(projected)})
+    if stream:
+        away = await wait_message(shared, f"b-{stem}-hide-ready.json", identity)
+        await await_stock_guest_prop_approach(client, away["position"], identity=identity, tolerance=35,
+                                              label="a safe pose outside the streamed crate level")
+        await stream.request_level("hide", b"streamed-door-hide-queued")
+        await stream.wait_level(b"streamed-door-hidden")
+        await wait_for(lambda: crate not in client.last_game.get("native_loot_crates", {}) and
+                       not projected.intersection(client.last_game.get(native_world_loot.KEY, {})),
+                       "the hidden stream's native crate and item projections", timeout=8)
+        assert client.gameplay.get(native_loot.STATE_KEY, {}).get(crate) == roll, crate
+        runtime.write_json(shared / f"a-{stem}-hidden.json", {**identity, "crate": crate})
+        await stream.request_level("show", b"streamed-door-show-queued")
+        await stream.visible_actor()
+        runtime.write_json(shared / f"a-{stem}-visible.json", {**identity, "level": level})
+        stage = await wait_message(shared, f"b-{stem}-claim-stage.json", identity)
+        await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
+                                              label="the same streamed crate pickup approach")
+        await wait_for(lambda: client.last_game.get("native_loot_crates", {}).get(crate, {}).get("state") == "exhausted"
+                       and projected <= client.last_game.get(native_world_loot.KEY, {}).keys(),
+                       "the same native stream crate and loot after show", timeout=12)
+        runtime.write_json(shared / f"a-{stem}-shown.json", {**identity, "crate": crate, "roll": roll})
+    claim = await guest_claim(shared, fixture, client, identity, stem=stem, roll=roll)
+    await wait_message(shared, f"b-{stem}-retired.json", identity)
     await wait_for(lambda: crate not in client.last_game.get("native_loot_crates", {})
                    and crate not in client.gameplay.get(native_loot.STATE_KEY, {})
                    and not projected.intersection(client.last_game.get(native_world_loot.KEY, {})),
@@ -617,30 +717,44 @@ async def guest_runtime(shared, fixture, client, identity):
     else:
         raise AssertionError("A retired runtime crate accepted another report")
     assert fingerprint(client.bridge.process.profile) == initial
-    runtime.write_json(shared / "a-stock-runtime-crate-proof.json", {
+    runtime.write_json(shared / f"a-{stem}-proof.json", {
         **identity, "verified": True, "roll": roll, "projected": sorted(projected), "stale_report_refused": True,
         "claim_operation": claim["claim_operation"], "pid": client.bridge.process.pid, "pickup_input": claim["input_source"],
+        **({"same_roll_after_hide": True, "level": level} if stream else {}),
     })
 
 
-async def host_runtime(shared, fixture, engine, worker, identity, character, pawn, checkpoint):
+async def runtime_crate_stage(fixture, pawn, verb="stage"):
+    raw = (await fixture.action(197, f"{verb}|{pawn}")).decode("ascii", errors="backslashreplace")
+    tag, *xyz = raw.split("\t")
+    assert tag == ("runtime-crate-restored" if verb == "restore-stream" else "runtime-crate-staged") and len(xyz) == 3, raw
+    position = list(map(float, xyz))
+    assert all(map(math.isfinite, position)), raw
+    return position
+
+
+async def host_runtime(shared, fixture, engine, worker, identity, character, pawn, checkpoint, *, level=None):
+    stem = "stock-streamed-runtime-crate" if level else "stock-runtime-crate"
+    area = identity["map"]
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    spawned = (await fixture.action(197, "spawn")).decode("ascii", errors="backslashreplace")
-    runtime.write_json(shared / "b-stock-runtime-crate-spawn.json", {**identity, "result": spawned})
+    spawned = (await fixture.action(197, "spawn|stream" if level else "spawn")).decode("ascii", errors="backslashreplace")
+    runtime.write_json(shared / f"b-{stem}-spawn.json", {**identity, "result": spawned})
     assert spawned.startswith("runtime-crate-spawned\t"), spawned
     try:
         _, spawned_actor, *xyz = spawned.split("\t")
-        assert spawned_actor.startswith(f"Loot_ToolBox_BP_C {OBSERVATORY}.") and len(xyz) == 3, spawned
-        position = list(map(float, xyz))
-        assert len(position) == 3 and all(map(math.isfinite, position)), spawned
+        prefix = f"{level}." if level else f"{area}."
+        assert spawned_actor.startswith(f"Loot_ToolBox_BP_C {prefix}") and len(xyz) == 3, spawned
+        spawned_position = list(map(float, xyz))
+        assert all(map(math.isfinite, spawned_position)), spawned
         observations = {}
         try:
             async with asyncio.timeout(8):
                 crate = None
                 while crate is None:
                     for name in worker.last_game.get("native_loot_crates", {}):
-                        if not name.startswith(RUNTIME_TOOLBOX) or native_loot.crate_area(name) != OBSERVATORY:
+                        if (not name.startswith(RUNTIME_TOOLBOX) or native_loot.crate_area(name) != area
+                                or name.partition("|")[2] != (level or "")):
                             continue
                         result = await fixture.action(197, f"identify|{name}")
                         observations[name] = result.decode("ascii", errors="backslashreplace")
@@ -653,41 +767,55 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
             error.add_note(f"Runtime toolbox {spawned_actor} never bound to its native owner reference: {observations!r}")
             raise
         assert crate not in worker.party.get(native_loot.STATE_KEY, {}), crate
-        runtime.write_json(shared / "b-stock-runtime-crate-born.json", {
-            **identity, "crate": crate, "spawned_actor": spawned_actor, "spawned_position": position,
+        runtime.write_json(shared / f"b-{stem}-born.json", {
+            **identity, "crate": crate, "spawned_actor": spawned_actor, "spawned_position": spawned_position,
         })
-        ready = await wait_message(shared, "a-stock-runtime-crate-ready.json", identity)
+        if level:
+            # The streamed Dock is beyond the owner's stock net cull distance from the Crossroads arrival.
+            position = await runtime_crate_stage(fixture, pawn)
+            runtime.write_json(shared / f"b-{stem}-relevant.json", {**identity, "position": position})
+        ready = await wait_message(shared, f"a-{stem}-ready.json", identity)
         assert ready["crate"] == crate, ready
         for side, verb in ((1, "stage"), (2, "stage-alternate")):
-            tag, *xyz = (await fixture.action(197, f"{verb}|{pawn}")).decode("ascii").split("\t")
-            assert tag == "runtime-crate-staged" and len(xyz) == 3, (tag, xyz)
-            position = list(map(float, xyz))
-            runtime.write_json(shared / f"b-stock-runtime-crate-stage-{side}.json", {**identity, "position": position})
-            pressed = await wait_message(shared, f"a-stock-runtime-crate-press-{side}.json", identity)
+            position = await runtime_crate_stage(fixture, pawn, verb)
+            runtime.write_json(shared / f"b-{stem}-stage-{side}.json", {**identity, "position": position})
+            pressed = await wait_message(shared, f"a-{stem}-press-{side}.json", identity)
             if pressed["result"] == PRESSED.decode("ascii"):
                 break
         assert pressed["result"] == PRESSED.decode("ascii"), pressed
         retained = await wait_for(lambda: worker.party.get(native_loot.STATE_KEY, {}).get(crate),
                                   "the authenticated runtime crate adoption", timeout=12)
         roll = native_loot.public_roll(retained)
-        check_roll(roll, character, OBSERVATORY, crate)
+        check_roll(roll, character, area, crate)
         assert retained["runtime_visit"] == identity["visit"] and retained["escrow"]["pending"] is True, retained
         assert crate not in native_loot.checkpoint_party(worker.party).get(native_loot.STATE_KEY, {}), crate
         observed = await fixture.action(197, f"observe|{crate}")
         assert observed == b"runtime-crate-exhausted", observed
-        runtime.write_json(shared / "b-stock-runtime-crate-adopted.json", {**identity, "roll": roll})
-        guest = await wait_message(shared, "a-stock-runtime-crate-adopted.json", identity)
+        runtime.write_json(shared / f"b-{stem}-adopted.json", {**identity, "roll": roll})
+        guest = await wait_message(shared, f"a-{stem}-adopted.json", identity)
         assert guest["roll"] == roll and len(guest["projected"]) == len(roll["items"]), guest
+        if level:
+            position = await runtime_crate_stage(fixture, pawn, "restore-stream")
+            assert math.dist(position, spawned_position) > 1000., (position, spawned)
+            runtime.write_json(shared / f"b-{stem}-hide-ready.json", {**identity, "position": position})
+            hidden = await wait_message(shared, f"a-{stem}-hidden.json", identity, timeout=18)
+            assert hidden["crate"] == crate and worker.party[native_loot.STATE_KEY][crate]["id"] == roll["id"], hidden
+            visible = await wait_message(shared, f"a-{stem}-visible.json", identity, timeout=18)
+            assert visible["level"] == level, visible
+            position = await runtime_crate_stage(fixture, pawn)
+            runtime.write_json(shared / f"b-{stem}-claim-stage.json", {**identity, "position": position})
+            shown = await wait_message(shared, f"a-{stem}-shown.json", identity, timeout=18)
+            assert (shown["crate"], shown["roll"]) == (crate, roll), shown
         claim = await host_claim(shared, fixture, engine, worker, identity, character, pawn, checkpoint,
-                                 stem="stock-runtime-crate", roll=roll)
+                                 stem=stem, roll=roll)
         assert worker.party[native_loot.STATE_KEY][crate]["runtime_visit"] == identity["visit"], crate
         destroyed = await fixture.action(197, "destroy")
         assert destroyed == b"runtime-crate-destroyed", destroyed
         await wait_for(lambda: crate in worker.last_game.get(native_loot.RUNTIME_ENDED, {})
                        and crate not in worker.party.get(native_loot.STATE_KEY, {}),
                        "the host's exact native runtime crate retirement", timeout=8)
-        runtime.write_json(shared / "b-stock-runtime-crate-retired.json", {**identity, "crate": crate})
-        finished = await wait_message(shared, "a-stock-runtime-crate-proof.json", identity)
+        runtime.write_json(shared / f"b-{stem}-retired.json", {**identity, "crate": crate})
+        finished = await wait_message(shared, f"a-{stem}-proof.json", identity)
     finally:
         destroyed = await fixture.action(197, "destroy")
         restored = await fixture.action(197, f"restore|{pawn}")
@@ -695,8 +823,9 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         assert restored in (b"runtime-crate-restored", b"runtime-crate-not-staged"), restored
     assert finished["verified"] and finished["stale_report_refused"] and finished["roll"] == roll, finished
     assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
-    runtime.write_json(shared / "b-stock-runtime-crate-proof.json", {
+    runtime.write_json(shared / f"b-{stem}-proof.json", {
         **identity, "verified": True, "roll": roll, "checkpoint_unchanged": True,
         "retired": True, "stale_report_refused": True, "guest": finished,
         "claim_operation": claim["claim"]["operation_id"], "pid": engine.pid,
+        **({"same_roll_after_hide": True, "level": level} if level else {}),
     })

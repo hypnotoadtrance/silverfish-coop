@@ -593,7 +593,7 @@ namespace
         return level && static_cast<Unreal::AActor*>(actor)->GetLevel() == level;
     }
 
-    bool active_exit_level(Unreal::UObject* actor, Unreal::UWorld* world)
+    bool active_exit_level(Unreal::UObject* actor, Unreal::UWorld* world, bool visible_only = true)
     {
         if (!live_object(actor) || !live_object(world)) return false;
         auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
@@ -602,7 +602,8 @@ namespace
         auto* visible = field<Unreal::FBoolProperty>(level, STR("bIsVisible"));
         auto* subworld = level->GetOuterPrivate();
         auto* package = live_object(subworld) ? subworld->GetOuterPrivate() : nullptr;
-        if (!visible || !visible->GetPropertyValueInContainer(level) || !live_object(package)) return false;
+        if (!live_object(package) || (visible_only && (!visible || !visible->GetPropertyValueInContainer(level))))
+            return false;
 
         auto* statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* lookup = find<Unreal::UFunction>(STR("/Script/Engine.GameplayStatics:GetStreamingLevel"));
@@ -2609,6 +2610,11 @@ namespace silverfish::native_zone
     bool visible_actor_level(Unreal::AActor* actor, Unreal::UWorld* world)
     {
         return active_exit_level(actor, world);
+    }
+
+    bool loaded_actor_level(Unreal::AActor* actor, Unreal::UWorld* world)
+    {
+        return active_exit_level(actor, world, false);
     }
 
     void install_hooks()

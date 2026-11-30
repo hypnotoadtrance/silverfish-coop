@@ -7,8 +7,9 @@ import time
 
 from .control import resident_status
 from .link import measure_quic_packet_mix
+from .local_bridge import SteamFrameTiming
 from .native_map_preflight import valid_campaign_package
-from .runtime import write_json
+from .runtime import SHIPPING, content_root, write_json
 
 
 ENABLE_FILE = "capture-steam-network"
@@ -78,8 +79,10 @@ class _Traffic:
     by_peer: dict[str, dict[str, int]] = field(default_factory=dict)
     peak_send_interval: dict | None = None
     peak_receive_interval: dict | None = None
+    frame_timing: dict[str, int] = field(default_factory=dict)
+    slowest_frame_interval: dict | None = None
 
-    def add(self, seconds, counters, rtt, group, link_activity, steam_activity, peers, packet_mix):
+    def add(self, seconds, counters, rtt, group, link_activity, steam_activity, peers, packet_mix, frame_timing):
         sent, send_bytes, received, receive_bytes = counters
         self.seconds += seconds
         self.samples += 1
@@ -87,24 +90,33 @@ class _Traffic:
         self.sent_bytes += send_bytes
         self.received_messages += received
         self.received_bytes += receive_bytes
-        # The last interval can be short when the player exits.
-        if seconds >= SAMPLE_SECONDS:
-            send_bps = round(send_bytes * 8 / seconds)
-            receive_bps = round(receive_bytes * 8 / seconds)
-            send_peak = self.peak_send_bps is None or send_bps > self.peak_send_bps
-            receive_peak = self.peak_receive_bps is None or receive_bps > self.peak_receive_bps
-            if send_peak or receive_peak:
-                interval = {"seconds": round(seconds, 3), "map": group[0], "lobby_members": group[1],
-                            "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
-                            "link_activity": link_activity, "steam_activity": steam_activity, "by_peer": peers}
-                if packet_mix:
-                    interval["quic_packet_mix"] = packet_mix
+        longest = (frame_timing or {}).get("longest", {}).get("interval_us", 0)
+        previous_longest = (self.slowest_frame_interval or {}).get("frame_timing", {}).get("longest", {}).get("interval_us", 0)
+        frame_peak = longest > previous_longest
+        send_bps = round(send_bytes * 8 / seconds)
+        receive_bps = round(receive_bytes * 8 / seconds)
+        # A short final interval can still contain the slowest engine frame.
+        send_peak = seconds >= SAMPLE_SECONDS and (self.peak_send_bps is None or send_bps > self.peak_send_bps)
+        receive_peak = seconds >= SAMPLE_SECONDS and (self.peak_receive_bps is None or receive_bps > self.peak_receive_bps)
+        if send_peak or receive_peak or frame_peak:
+            interval = {"seconds": round(seconds, 3), "map": group[0], "lobby_members": group[1],
+                        "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
+                        "link_activity": link_activity, "steam_activity": steam_activity, "by_peer": peers}
+            if packet_mix:
+                interval["quic_packet_mix"] = packet_mix
+            if frame_timing:
+                interval["frame_timing"] = frame_timing
             if send_peak:
                 self.peak_send_bps = send_bps
                 self.peak_send_interval = interval
             if receive_peak:
                 self.peak_receive_bps = receive_bps
                 self.peak_receive_interval = interval
+            if frame_peak:
+                self.slowest_frame_interval = interval
+        for key, amount in (frame_timing or {}).items():
+            if key != "longest":
+                self.frame_timing[key] = self.frame_timing.get(key, 0) + amount
         self.peak_heartbeat_rtt_us = max(self.peak_heartbeat_rtt_us, rtt)
         for key, amount in link_activity.items():
             self.link_activity[key] = self.link_activity.get(key, 0) + amount
@@ -125,6 +137,9 @@ class _Traffic:
         totals = asdict(self)
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
+        if not self.frame_timing:
+            del totals["frame_timing"]
+            del totals["slowest_frame_interval"]
         return {
             **totals,
             "seconds": round(self.seconds, 3),
@@ -143,7 +158,7 @@ class _Report:
         self.groups = {}
         self.previous = None
 
-    def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None):
+    def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None):
         packets, lobby_members = counters[:4], counters[4]
         area = frame.get("game", {}).get("map")
         if (not frame.get("link_connected") or frame.get("state") not in ("hosting", "connected")
@@ -164,7 +179,7 @@ class _Report:
                           if (after := pressure.get(key, before)) > before}
         mix_activity = {key: after - last_mix.get(key, 0) for key, after in packet_mix.items()
                         if after > last_mix.get(key, 0)}
-        if not (lobby_members or last_group[1] or any(delta) or steam_activity or mix_activity):
+        if not (lobby_members or last_group[1] or any(delta) or steam_activity or mix_activity or frame_timing):
             return
         peer_activity = {}
         for peer, totals in peers.items():
@@ -189,8 +204,8 @@ class _Report:
             group = None, None
         if group not in self.groups:
             self.groups[group] = _Traffic()
-        self.groups[group].add(elapsed, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity)
-        self.total.add(elapsed, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity)
+        self.groups[group].add(elapsed, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity, frame_timing)
+        self.total.add(elapsed, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity, frame_timing)
 
     def result(self, role, version):
         return {
@@ -211,28 +226,36 @@ async def capture(work, run, transport, role):
         yield
         return
     report = _Report()
+    frames = None
+    with suppress(OSError, ValueError, RuntimeError):
+        frames = SteamFrameTiming.start(content_root(work) / SHIPPING)
 
     def sample():
         report.sample(time.monotonic(), resident_status(run) or {}, transport.traffic_counters(),
-                      transport.pressure_counters(), transport.peer_traffic_counters(), packet_mix=packet_mix())
+                      transport.pressure_counters(), transport.peer_traffic_counters(), packet_mix=packet_mix(),
+                      frame_timing=frames.take() if frames else None)
 
     async def watch():
         while True:
             await asyncio.sleep(SAMPLE_SECONDS)
             sample()
 
-    with transport.measure_peer_traffic(), measure_quic_packet_mix() as packet_mix:
-        sample()
-        watcher = asyncio.create_task(watch())
-        try:
-            yield
-        finally:
-            watcher.cancel()
-            with suppress(asyncio.CancelledError):
-                await watcher
+    try:
+        with transport.measure_peer_traffic(), measure_quic_packet_mix() as packet_mix:
             sample()
-            total = report.total
-            if total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix:
-                # The opt-in report is written once after the session, outside the engine thread.
-                with suppress(OSError):
-                    await asyncio.to_thread(write_json, work / REPORT_FILE, report.result(role, transport.version))
+            watcher = asyncio.create_task(watch())
+            try:
+                yield
+            finally:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+                sample()
+    finally:
+        if frames is not None:
+            frames.close()
+        total = report.total
+        if total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix or total.frame_timing:
+            # The opt-in report is written once after the session, outside the engine thread.
+            with suppress(OSError):
+                await asyncio.to_thread(write_json, work / REPORT_FILE, report.result(role, transport.version))

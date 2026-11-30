@@ -1,6 +1,7 @@
-"""Verify stock SG-71 A buckshot on an already bound Observatory NPC."""
+"""Verify two stock multi-projectile loads on an already bound Observatory NPC."""
 
 import asyncio
+from dataclasses import dataclass
 import math
 import time
 import uuid
@@ -13,7 +14,22 @@ from ._native_resident_host_detached_save_fixture import fingerprint, message, w
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF"
 PROOF = "b-stock-buckshot-proof.json"
-SHELLS, PELLETS = 2, 9
+SHELLS = 2
+
+
+@dataclass(frozen=True)
+class ShotCase:
+    name: str
+    projectiles: int
+    minimum_damage: int
+    allow_defeat: bool = False
+
+    def path(self, seat, stage):
+        return f"{seat}-stock-{self.name}-{stage}"
+
+
+BUCKSHOT = ShotCase("buckshot", 9, 2)
+HYPERBALL = ShotCase("hyperball", 3, 1, allow_defeat=True)
 
 
 def witness(shared, identity, key, name, **fields):
@@ -33,8 +49,9 @@ def require_prior_shot(shared, identity):
             "The exact NPC did not pass the preceding stock projectile check", row)
 
 
-async def action(fixture, key, verb, guid="", *, host=False, retry=()):
-    payload = f"{key}|buckshot-{verb}" + (f"|{guid}" if guid else "")
+async def action(fixture, key, case, verb, guid="", *, host=False, retry=()):
+    prefix = "buckshot-" if case == BUCKSHOT else "buckshot-hyperball-"
+    payload = f"{key}|{prefix}{verb}" + (f"|{guid}" if guid else "")
     try:
         async with asyncio.timeout(2.5):
             while True:
@@ -43,50 +60,51 @@ async def action(fixture, key, verb, guid="", *, host=False, retry=()):
                     return raw
                 await asyncio.sleep(.05)
     except TimeoutError as error:
-        raise AssertionError(("Stock buckshot fixture action remained pending", verb, retry)) from error
+        raise AssertionError(("Stock multi-projectile fixture action remained pending", case.name, verb, retry)) from error
 
 
-async def magazine(fixture, key, guid, *, host=False):
-    raw = await action(fixture, key, "read", guid, host=host, retry=("stock_buckshot_fixture_waiting_held",))
+async def magazine(fixture, key, case, guid, *, host=False):
+    raw = await action(fixture, key, case, "read", guid, host=host, retry=("stock_buckshot_fixture_waiting_held",))
     tag, *values = raw.split("\t")
     assert tag == "stock-buckshot-magazine" and len(values) == 3, raw
     return tuple(map(int, values))
 
 
-async def select(fixture, key, guid, slot, rounds):
-    result = await action(fixture, key, "equip" if slot == 0 else "sidearm", guid)
+async def select(fixture, key, case, guid, slot, rounds):
+    result = await action(fixture, key, case, "equip" if slot == 0 else "sidearm", guid)
     assert result in ("stock-buckshot-selection-dispatched", "stock-buckshot-selection-pending"), result
     expected = rounds, slot, rounds if slot == 0 else -1
     async with asyncio.timeout(2.5):
-        while (observed := await magazine(fixture, key, guid)) != expected:
+        while (observed := await magazine(fixture, key, case, guid)) != expected:
             assert observed[0] == rounds, (expected, observed)
             await asyncio.sleep(.05)
     return expected
 
 
-async def target_health(fixture, key):
-    row = (await action(fixture, key, "health", host=True, retry=("stock_buckshot_fixture_target_binding_lost",))).split("\t")
+async def target_health(fixture, key, case):
+    row = (await action(fixture, key, case, "health", host=True, retry=("stock_buckshot_fixture_target_binding_lost",))).split("\t")
     assert len(row) == 4 and row[0] == "stock-buckshot-health" and all(value in ("0", "1") for value in row[2:]), row
     health = float(row[1])
     assert math.isfinite(health), row
     return health, row[2] == "1", row[3] == "1"
 
 
-def pellet_effects(receipts, shot, guid, target):
+def pellet_effects(receipts, shot, guid, target, case):
     settled = {}
-    valid_ordinals = {f"#{n}" for n in range(PELLETS)}
+    valid_ordinals = {f"#{n}" for n in range(case.projectiles)}
     for proof in receipts:
         shell, item, *entries = proof["contact"].split("|", 2)
         effect = proof["effect"]
         assert (shell, item) == (str(shot), guid) and len(entries) == 1 and effect.startswith("pellets:"), proof
         impacts = entries[0].split(";")
         effects = effect.removeprefix("pellets:")
-        assert len(impacts) == len(effects) and len(impacts) <= PELLETS, proof
+        assert len(impacts) == len(effects) and len(impacts) <= case.projectiles, proof
         for impact, result in zip(impacts, effects, strict=True):
             ordinal, actor, *_ = impact.split("|")
             assert ordinal in valid_ordinals and ordinal not in settled and result in "dkx", proof
             settled[ordinal] = {"target": actor, "effect": result, "operation": proof["operation_id"]}
-    return settled, sum(row["target"] == target and row["effect"] == "d" for row in settled.values())
+    damage_effects = ("d", "k") if case.allow_defeat else ("d",)
+    return settled, sum(row["target"] == target and row["effect"] in damage_effects for row in settled.values())
 
 
 def stock_receipts(host, identity, pawn, guid, shot):
@@ -107,102 +125,131 @@ def stock_receipts(host, identity, pawn, guid, shot):
     return round_proof, contacts
 
 
-async def verify_guest(shared, fixture, client, identity, key):
-    require_prior_shot(shared, identity)
+async def verify_guest_case(shared, fixture, client, identity, key, case):
     before = fingerprint(client.bridge.process.profile)
-    setup = await receive(shared, identity, key, "b-stock-buckshot-staged")
+    setup = await receive(shared, identity, key, case.path("b", "staged"))
     guid = setup["guid"]
     staged = False
     primary = False
     try:
         staged = True
-        assert await action(fixture, key, "seed", guid) == "stock-buckshot-seeded"
+        assert await action(fixture, key, case, "seed", guid) == "stock-buckshot-seeded"
         primary = True
-        await select(fixture, key, guid, 0, SHELLS)
-        fired = (await action(fixture, key, "fire", guid)).split("\t")
+        await select(fixture, key, case, guid, 0, SHELLS)
+        fired = (await action(fixture, key, case, "fire", guid)).split("\t")
         assert len(fired) == 5 and fired[0] == "stock-buckshot-fired", fired
         shot, loaded, spent, births = map(int, fired[1:])
-        assert shot > 0 and (loaded, spent, births) == (SHELLS, SHELLS - 1, PELLETS), fired
-        assert await magazine(fixture, key, guid) == (spent, 0, spent)
-        witness(shared, identity, key, "a-stock-buckshot-fired", guid=guid, shot=shot,
+        assert shot > 0 and (loaded, spent, births) == (SHELLS, SHELLS - 1, case.projectiles), fired
+        assert await magazine(fixture, key, case, guid) == (spent, 0, spent)
+        witness(shared, identity, key, case.path("a", "fired"), guid=guid, shot=shot,
                 before=loaded, after=spent, projectile_births=births)
 
-        settled = await receive(shared, identity, key, "b-stock-buckshot-contact")
+        settled = await receive(shared, identity, key, case.path("b", "contact"))
         assert (settled["guid"], settled["shot"]) == (guid, shot), settled
-        _, damaging = pellet_effects(settled["contacts"], shot, guid, settled["target"])
-        assert damaging >= 2, settled
+        _, damaging = pellet_effects(settled["contacts"], shot, guid, settled["target"], case)
+        assert damaging >= case.minimum_damage, settled
         replays = []
         for entry in settled["contacts"]:
             requested = f"{identity['session']}@{identity['visit']}@{entry['sequence']}@{entry['contact']}"
             replay = await client.gameplay_action(combat.CONTACT, entry["operation_id"], requested)
             assert replay[combat.ContactInput.result_key] == entry, replay
             replays.append(entry["operation_id"])
-        first = await select(fixture, key, guid, 1, spent)
-        second = await select(fixture, key, guid, 0, spent)
-        third = await select(fixture, key, guid, 1, spent)
+        if case == HYPERBALL:
+            # Ordinal 3 is legal on the shared wire and outside this exact three-projectile receipt.
+            entry = settled["contacts"][-1]
+            shell, item, impacts = entry["contact"].split("|", 2)
+            first_impact = impacts.split(";", 1)[0]
+            _, _, geometry = first_impact.partition("|")
+            outside_real_shot = entry["sequence"] + case.projectiles
+            invalid = f"{identity['session']}@{identity['visit']}@{outside_real_shot}@{shell}|{item}|#3|{geometry}"
+            try:
+                await client.gameplay_action(combat.CONTACT, uuid.uuid4().hex, invalid)
+            except ValueError as error:
+                assert str(error) == "native_weapon_contact_payload", str(error)
+            else:
+                raise AssertionError("Host accepted an ordinal outside the stock HyperBall shot")
+        first = await select(fixture, key, case, guid, 1, spent)
+        second = await select(fixture, key, case, guid, 0, spent)
+        third = await select(fixture, key, case, guid, 1, spent)
         primary = False
-        witness(shared, identity, key, "a-stock-buckshot-replayed", guid=guid, shot=shot, replays=replays,
-                stored_and_mounted_after_swap=[first, second, third])
-        confirmation = await receive(shared, identity, key, "b-stock-buckshot-replay-verified")
+        witness(shared, identity, key, case.path("a", "replayed"), guid=guid, shot=shot, replays=replays,
+                stored_and_mounted_after_swap=[first, second, third],
+                refused_out_of_range_ordinal=case == HYPERBALL)
+        confirmation = await receive(shared, identity, key, case.path("b", "replay-verified"))
         assert (confirmation["guid"], confirmation["shot"]) == (guid, shot), confirmation
     finally:
         if staged:
             if primary:
-                rounds, _, _ = await magazine(fixture, key, guid)
-                await select(fixture, key, guid, 1, rounds)
-            cleared = await action(fixture, key, "clear", guid)
+                rounds, _, _ = await magazine(fixture, key, case, guid)
+                await select(fixture, key, case, guid, 1, rounds)
+            cleared = await action(fixture, key, case, "clear", guid)
             assert cleared in ("stock-buckshot-cleared", "stock-buckshot-empty"), cleared
-            witness(shared, identity, key, "a-stock-buckshot-cleared", guid=guid, result=cleared)
+            witness(shared, identity, key, case.path("a", "cleared"), guid=guid, result=cleared)
     assert fingerprint(client.bridge.process.profile) == before
 
 
-async def verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint):
-    require_prior_shot(shared, identity)
+async def verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, case):
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    health_before = await target_health(fixture, key)
+    health_before = await target_health(fixture, key, case)
     assert health_before[0] > 0 and health_before[1], health_before
     guid = uuid.uuid4().hex.upper()
     target = f"npc:{int(key[-4:], 16)}"
     try:
-        assert await action(fixture, key, "seed", f"{guid}|{pawn}", host=True) == "stock-buckshot-seeded"
-        witness(shared, identity, key, "b-stock-buckshot-staged", guid=guid)
-        fired = await receive(shared, identity, key, "a-stock-buckshot-fired")
+        assert await action(fixture, key, case, "seed", f"{guid}|{pawn}", host=True) == "stock-buckshot-seeded"
+        witness(shared, identity, key, case.path("b", "staged"), guid=guid)
+        fired = await receive(shared, identity, key, case.path("a", "fired"))
         shot = fired["shot"]
-        assert (fired["guid"], fired["before"], fired["after"], fired["projectile_births"]) == (guid, 2, 1, 9), fired
+        assert (fired["guid"], fired["before"], fired["after"], fired["projectile_births"]) == (
+            guid, SHELLS, SHELLS - 1, case.projectiles), fired
 
         previous, unchanged_since = (), time.monotonic()
 
         def settled():
             nonlocal previous, unchanged_since
             debit, contacts = stock_receipts(host, identity, pawn, guid, shot)
-            ordinals, damaging = pellet_effects(contacts, shot, guid, target)
+            ordinals, damaging = pellet_effects(contacts, shot, guid, target, case)
             signature = tuple(row["operation_id"] for row in contacts)
             now = time.monotonic()
             if signature != previous:
                 previous, unchanged_since = signature, now
-            if debit and damaging >= 2 and now - unchanged_since >= .20:
+            if debit and damaging >= case.minimum_damage and now - unchanged_since >= .20:
                 return debit, contacts, ordinals, damaging
             return None
 
-        debit, contacts, ordinals, damaging = await wait_for(settled, "two exact stock buckshot pellet impacts", timeout=4)
-        health_after = await target_health(fixture, key)
+        debit, contacts, ordinals, damaging = await wait_for(settled, f"stock {case.name} projectile contact", timeout=4)
+        health_after = await target_health(fixture, key, case)
         assert health_after[0] < health_before[0] and health_after[2], (health_before, health_after, contacts)
-        witness(shared, identity, key, "b-stock-buckshot-contact", guid=guid, shot=shot, target=target, contacts=contacts)
-        replayed = await receive(shared, identity, key, "a-stock-buckshot-replayed")
+        witness(shared, identity, key, case.path("b", "contact"), guid=guid, shot=shot, target=target, contacts=contacts)
+        replayed = await receive(shared, identity, key, case.path("a", "replayed"))
         assert replayed["replays"] == [row["operation_id"] for row in contacts], replayed
         assert replayed["stored_and_mounted_after_swap"] == [[1, 1, -1], [1, 0, 1], [1, 1, -1]], replayed
-        assert (await magazine(fixture, key, guid, host=True))[0] == 1
-        assert await target_health(fixture, key) == health_after and stock_receipts(host, identity, pawn, guid, shot) == (debit, contacts)
-        witness(shared, identity, key, "b-stock-buckshot-replay-verified", guid=guid, shot=shot)
-        cleanup = await receive(shared, identity, key, "a-stock-buckshot-cleared")
+        if case == HYPERBALL:
+            assert replayed["refused_out_of_range_ordinal"] is True, replayed
+        assert (await magazine(fixture, key, case, guid, host=True))[0] == 1
+        assert await target_health(fixture, key, case) == health_after and stock_receipts(host, identity, pawn, guid, shot) == (debit, contacts)
+        witness(shared, identity, key, case.path("b", "replay-verified"), guid=guid, shot=shot)
+        cleanup = await receive(shared, identity, key, case.path("a", "cleared"))
         assert cleanup["guid"] == guid and cleanup["result"] == "stock-buckshot-cleared", cleanup
     finally:
-        assert await action(fixture, key, "clear", guid, host=True,
+        assert await action(fixture, key, case, "clear", guid, host=True,
                             retry=("stock_buckshot_fixture_waiting_sidearm",)) in ("stock-buckshot-cleared", "stock-buckshot-empty")
     assert fingerprint(engine.profile, engine.session_directory) == before and checkpoint(engine)["revision"] == revision
-    witness(shared, identity, key, PROOF.removesuffix(".json"), verified=True, guid=guid, target=target, shot=shot,
-            projectile_births=fired["projectile_births"], magazine_before=2, magazine_after=1, damage_count=damaging,
-            health_before=health_before, health_after=health_after, debit=debit, contacts=contacts, ordinals=ordinals,
-            pellets_per_report=[len(row["effect"].removeprefix("pellets:")) for row in contacts],
-            replayed=replayed, checkpoint_unchanged=True)
+    return dict(verified=True, guid=guid, target=target, shot=shot, projectile_births=fired["projectile_births"],
+                magazine_before=SHELLS, magazine_after=SHELLS - 1, damage_count=damaging,
+                health_before=health_before, health_after=health_after, debit=debit, contacts=contacts,
+                ordinals=ordinals, pellets_per_report=[len(row["effect"].removeprefix("pellets:")) for row in contacts],
+                replayed=replayed, checkpoint_unchanged=True)
+
+
+async def verify_guest(shared, fixture, client, identity, key):
+    require_prior_shot(shared, identity)
+    for case in (BUCKSHOT, HYPERBALL):
+        await verify_guest_case(shared, fixture, client, identity, key, case)
+
+
+async def verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint):
+    require_prior_shot(shared, identity)
+    buckshot = await verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, BUCKSHOT)
+    hyperball = await verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, HYPERBALL)
+    witness(shared, identity, key, PROOF.removesuffix(".json"), **buckshot, hyperball=hyperball)

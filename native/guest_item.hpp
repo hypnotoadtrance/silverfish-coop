@@ -178,6 +178,7 @@ namespace silverfish::native_guest_item
         int projectile_count{};
     };
 
+    inline constexpr int resident_projectile_limit = 9;
     RC::Unreal::UClass* stock_resident_projectile(RC::Unreal::UObject* receiver, int* expected_births = nullptr);
     RC::Unreal::UObject* resident_projectile_mesh(RC::Unreal::UObject* target);
     bool valid_resident_projectile_bone(std::string_view bone);

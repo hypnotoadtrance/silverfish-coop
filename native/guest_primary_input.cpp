@@ -1483,7 +1483,7 @@ namespace
         STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C:CalcDmg");
     constexpr auto flight_window = std::chrono::seconds(3);
     constexpr std::size_t resident_shot_limit = 64;
-    constexpr int resident_projectile_limit = 9;
+    using silverfish::native_guest_item::resident_projectile_limit;
     // A three-second flight window can hold 135 pellets at the SG-71 A's stock fire rate.
     constexpr std::size_t resident_pending_projectile_limit = resident_shot_limit * 3;
     constexpr std::size_t resident_contact_body_limit = 640;
@@ -2212,7 +2212,7 @@ namespace
         if (before < 1 || before > 4096 || saved->ammo->GetPropertyValueInContainer(saved->row) != before) return;
         int expected_births{};
         auto* projectile = silverfish::native_guest_item::stock_resident_projectile(receiver, &expected_births);
-        if (!projectile || (expected_births != 1 && expected_births != resident_projectile_limit)) return;
+        if (!projectile || expected_births < 1 || expected_births > resident_projectile_limit) return;
 
         StockShot active;
         active.call = source;
@@ -2641,7 +2641,7 @@ namespace silverfish::native_guest_primary_input
     }
 
     ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid,
-                                               U::AActor* target)
+                                               U::AActor* target, bool aim_through_release)
     {
         if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") ||
             !env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") ||
@@ -2936,7 +2936,12 @@ namespace silverfish::native_guest_primary_input
             resident_shots.fixture_impact = FixtureImpactWitness{
                 {}, contact, previous_sequence + 1, Clock::now() + flight_window};
         }
+        const auto release = [&] {
+            if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())
+                factory.dispatch(pawn, action, completed, false);
+        };
         factory.dispatch(pawn, action, started, true);
+        if (aim_through_release) release();
         const bool spread_restored = spread.restore();
         const bool muzzle_restored = muzzle_aim.restore() && [&] {
             if (!lane) return true;
@@ -2947,8 +2952,7 @@ namespace silverfish::native_guest_primary_input
                 return std::abs(std::remainder(actual - before, 360.0)) < 0.01;
             });
         }();
-        if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())
-            factory.dispatch(pawn, action, completed, false);
+        if (!aim_through_release) release();
         const bool camera_restored = aim.restore();
         const bool position_restored = position.restore();
         if (!spread_restored) return {false, "native_resident_shot_fixture_stock_variance_restore_failed", before};

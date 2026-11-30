@@ -4,12 +4,16 @@ namespace
     constexpr auto stock_buckshot_weapon = STR("/Game/Classes/Weapons/Wep_ShotGun_SemiAuto.Wep_ShotGun_SemiAuto_C");
     constexpr auto stock_buckshot_pellet = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
         "Projectile_ShotGun_Pellet.Projectile_ShotGun_Pellet_C");
+    constexpr auto stock_hyperball_weapon = STR("/Game/Classes/Weapons/Wep_ShotGun_Cult.Wep_ShotGun_Cult_C");
+    constexpr auto stock_hyperball_pellet = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
+        "Projectile_SG_HyperBall.Projectile_SG_HyperBall_C");
     constexpr int stock_buckshot_slot = 0, stock_buckshot_sidearm = 1, stock_buckshot_shells = 2;
 
     struct StockBuckshotLoadout
     {
         U::FWeakObjectPtr world, pawn, save;
         MerchantGuid guid{}, sidearm{};
+        bool hyperball{};
     } stock_buckshot_loadout;
 
     std::string stock_buckshot_fixture(const Seat& seat, Role role, U::AActor* target, std::string_view verb)
@@ -22,7 +26,12 @@ namespace
             return "stock_buckshot_fixture_wrong_seat";
         auto& loadout = stock_buckshot_loadout;
         const auto split = verb.find('|');
-        const auto action = verb.substr(0, split);
+        auto action = verb.substr(0, split);
+        constexpr std::string_view buckshot_prefix{"buckshot-"}, hyperball_prefix{"buckshot-hyperball-"};
+        const bool hyperball = action.starts_with(hyperball_prefix);
+        if (!action.starts_with(buckshot_prefix)) return "stock_buckshot_fixture_wrong_action";
+        action.remove_prefix((hyperball ? hyperball_prefix : buckshot_prefix).size());
+        const auto weapon = hyperball ? stock_hyperball_weapon : stock_buckshot_weapon;
         auto arguments = split == verb.npos ? std::string_view{} : verb.substr(split + 1);
         auto* pawn = local;
         if (host)
@@ -33,7 +42,7 @@ namespace
                 return "stock_buckshot_fixture_waiting_roster";
             const auto& peer = roster.roster->guests.front();
             pawn = peer.pawn;
-            if (action == "buckshot-seed")
+            if (action == "seed")
             {
                 const auto separator = arguments.find('|');
                 if (separator == arguments.npos || arguments.substr(separator + 1) != peer.pawn_name)
@@ -46,7 +55,7 @@ namespace
             (host ? save == object_field(local, STR("Save")) : save != object_field(seat.instance.Get(), STR("SaveSlot_Ref"))))
             return "stock_buckshot_fixture_owner_mismatch";
 
-        if (host && action == "buckshot-health" && arguments.empty())
+        if (host && action == "health" && arguments.empty())
         {
             auto* health = field<U::FDoubleProperty>(target, STR("Health"));
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
@@ -77,10 +86,10 @@ namespace
             return "stock_buckshot_fixture_original_sidearm_unavailable";
         const auto index = selected->GetPropertyValueInContainer(save);
         const auto staged_here = loadout.world.Get() == world && loadout.pawn.Get() == pawn && loadout.save.Get() == save &&
-            loadout.guid == *guid && loadout.sidearm == sidearm;
+            loadout.guid == *guid && loadout.sidearm == sidearm && loadout.hyperball == hyperball;
         auto* held = object_field(pawn, STR("EquipedItem"));
-        auto* gun = find<U::UClass>(stock_buckshot_weapon);
-        if (action == "buckshot-seed")
+        auto* gun = find<U::UClass>(weapon);
+        if (action == "seed")
         {
             if (loadout.world.Get() && !staged_here) return "stock_buckshot_fixture_scope_changed";
             if (staged_here) return "stock_buckshot_fixture_already_staged";
@@ -89,8 +98,9 @@ namespace
             for (auto* rows : {&pack, &slots})
                 for (int i = 0; i < rows->Num(); ++i)
                     if (items.identity(rows->GetRawPtr(i)) == *guid) return "stock_buckshot_fixture_duplicate_guid";
-            gun = load_fixture_item_class(stock_buckshot_weapon,
-                STR("/Game/Classes/Weapons/Wep_ShotGun_SemiAuto.Wep_ShotGun_SemiAuto"));
+            gun = load_fixture_item_class(weapon, hyperball
+                ? STR("/Game/Classes/Weapons/Wep_ShotGun_Cult.Wep_ShotGun_Cult")
+                : STR("/Game/Classes/Weapons/Wep_ShotGun_SemiAuto.Wep_ShotGun_SemiAuto"));
             auto* defaults = gun ? gun->GetClassDefaultObject().Get() : nullptr;
             const auto free_row = [row](void* data) { row->DestroyAndFreeValue(data); };
             const std::unique_ptr<void, decltype(free_row)> staged{row->AllocateAndInitializeValue(), free_row};
@@ -106,12 +116,12 @@ namespace
             std::memcpy(items.guid->ContainerPtrToValuePtr<void>(staged.get()), guid->data(), sizeof(MerchantGuid));
             items.rounds->SetPropertyValueInContainer(staged.get(), stock_buckshot_shells);
             row->CopyCompleteValue(slot, staged.get());
-            loadout = {world, pawn, save, *guid, sidearm};
+            loadout = {world, pawn, save, *guid, sidearm, hyperball};
             return row->Identical(slot, staged.get()) ? "stock-buckshot-seeded" : "stock_buckshot_fixture_seed_unverified";
         }
 
         if (!staged_here)
-            return action == "buckshot-clear" && items.identity(slot) != *guid ? "stock-buckshot-empty" :
+            return action == "clear" && items.identity(slot) != *guid ? "stock-buckshot-empty" :
                 "stock_buckshot_fixture_scope_changed";
         if (!gun || items.type(slot) != gun || items.identity(slot) != *guid)
             return "stock_buckshot_fixture_staged_row_changed";
@@ -119,7 +129,7 @@ namespace
         const bool sidearm_ready = index == stock_buckshot_sidearm && (host ||
             (live(held) && held->GetClassPrivate() == pistol_class &&
              melee_items::local_equipped_identity(pawn, held) == stock_merchant_identity(sidearm)));
-        if (action == "buckshot-clear")
+        if (action == "clear")
         {
             if (!sidearm_ready) return "stock_buckshot_fixture_waiting_sidearm";
             const auto free_row = [row](void* data) { row->DestroyAndFreeValue(data); };
@@ -130,15 +140,15 @@ namespace
             loadout = {};
             return "stock-buckshot-cleared";
         }
-        if (!host && (action == "buckshot-equip" || action == "buckshot-sidearm"))
+        if (!host && (action == "equip" || action == "sidearm"))
         {
-            const int next = action == "buckshot-equip" ? stock_buckshot_slot : stock_buckshot_sidearm;
+            const int next = action == "equip" ? stock_buckshot_slot : stock_buckshot_sidearm;
             if (index == next) return "stock-buckshot-selection-pending";
             return stock_melee_select(pawn, next) ? "stock-buckshot-selection-dispatched" :
                 "stock_buckshot_fixture_stock_selection_unavailable";
         }
-        if (host || (action == "buckshot-read" && sidearm_ready))
-            return action == "buckshot-read" ? std::format("stock-buckshot-magazine\t{}\t{}\t-1", rounds, index) :
+        if (host || (action == "read" && sidearm_ready))
+            return action == "read" ? std::format("stock-buckshot-magazine\t{}\t{}\t-1", rounds, index) :
                 "stock_buckshot_fixture_wrong_action";
         auto* ammo = field<U::FIntProperty>(held, STR("Ammo"));
         if (index != stock_buckshot_slot || !live(held) || held->GetClassPrivate() != gun || !ammo ||
@@ -146,12 +156,14 @@ namespace
             ammo->GetPropertyValueInContainer(held) != rounds) return "stock_buckshot_fixture_waiting_held";
         int expected_births{};
         auto* pellet = silverfish::native_guest_item::stock_resident_projectile(held, &expected_births);
-        if (expected_births != 9 || !pellet || pellet->GetPathName() != stock_buckshot_pellet)
+        if (expected_births != (hyperball ? 3 : 9) || !pellet ||
+            pellet->GetPathName() != (hyperball ? stock_hyperball_pellet : stock_buckshot_pellet))
             return "stock_buckshot_fixture_loaded_stock_round_unavailable";
-        if (action == "buckshot-read") return std::format("stock-buckshot-magazine\t{}\t{}\t{}", rounds, index, rounds);
-        if (action != "buckshot-fire" || rounds != stock_buckshot_shells || !bool_field(target, STR("Alive"), true))
+        if (action == "read") return std::format("stock-buckshot-magazine\t{}\t{}\t{}", rounds, index, rounds);
+        if (action != "fire" || rounds != stock_buckshot_shells || !bool_field(target, STR("Alive"), true))
             return "stock_buckshot_fixture_wrong_action";
-        const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save, arguments, target);
+        const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(
+            pawn, save, arguments, target, hyperball);
         if (!shot.accepted) return std::string{shot.message};
         return std::format("stock-buckshot-fired\t{}\t{}\t{}\t{}", shot.sequence, shot.before, shot.after, shot.projectile_births);
     }

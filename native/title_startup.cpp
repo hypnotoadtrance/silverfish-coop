@@ -1,5 +1,6 @@
 #include "title_startup.hpp"
 #include "local_bridge.hpp"
+#include "steam_frame_timing.hpp"
 #include "title_menu.hpp"
 #include "title_guest_creator.hpp"
 
@@ -270,6 +271,8 @@ void silverfish::native_title_startup::install_hooks()
     if (travel_hook == Hooks::ERROR_ID) return;
     tick_hook = Hooks::RegisterEngineTickPostCallback(
         [](auto&, U::UEngine* engine, float, bool idle) {
+            auto& frames = silverfish::steam_frame_timing::collector;
+            const bool capture = frames.begin_title();
             const auto timing = local_bridge::begin_isolated_title_tick();
             if (!idle)
             {
@@ -279,6 +282,7 @@ void silverfish::native_title_startup::install_hooks()
             }
             sample(engine, idle);
             if (timing.micros > 0) local_bridge::finish_isolated_title_tick(timing);
+            if (capture) frames.end_title();
         },
         {false, true, mod_name, STR("Publish stock title readiness before command attachment")});
     if (tick_hook == Hooks::ERROR_ID)

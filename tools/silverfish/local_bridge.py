@@ -170,6 +170,51 @@ class LocalStatus:
         return self._status_frame
 
 
+class _FrameTimingSample(ctypes.Structure):
+    _fields_ = [(field, ctypes.c_uint64) for field in (
+        "frames", "total_us", "over_33_ms", "over_50_ms", "missed_frames", "longest_us",
+        "longest_dispatch_us", "longest_engine_us", "longest_title_us", "longest_phases_available",
+    )]
+
+
+class SteamFrameTiming:
+    """Drain opt-in game-thread timing without joining its command queue."""
+
+    @classmethod
+    def start(cls, image: Path):
+        try:
+            library = _loaded_bridge_library(image)
+            if library is None:
+                return None
+            capture, sample = library.SilverfishSteamFrameCaptureV1, library.SilverfishSteamFrameSampleV1
+        except (AttributeError, OSError):
+            return None
+        capture.argtypes, capture.restype = [ctypes.c_uint32], ctypes.c_int
+        return cls(capture, sample) if capture(1) else None
+
+    def __init__(self, capture, sample):
+        sample.argtypes = [ctypes.POINTER(_FrameTimingSample), ctypes.c_uint32]
+        sample.restype = ctypes.c_int
+        self._capture, self._sample = capture, sample
+        self._buffer = _FrameTimingSample()
+
+    def take(self):
+        b = self._buffer
+        if not self._sample(ctypes.byref(b), ctypes.sizeof(b)) or not (b.frames or b.missed_frames):
+            return None
+        stats = {field: getattr(b, field) for field in ("frames", "total_us", "over_33_ms", "over_50_ms", "missed_frames")}
+        if b.frames:
+            longest = {"interval_us": b.longest_us}
+            if b.longest_phases_available:
+                longest.update(dispatch_us=b.longest_dispatch_us, engine_bracket_us=b.longest_engine_us,
+                               title_hook_us=b.longest_title_us)
+            stats["longest"] = longest
+        return stats
+
+    def close(self):
+        self._capture(0)
+
+
 class LocalBridge(LocalStatus):
     def __init__(self, library):
         super().__init__(library)

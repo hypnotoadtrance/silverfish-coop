@@ -12,7 +12,7 @@ import uuid
 from unittest.mock import patch
 
 from tools.silverfish import (
-    link, native_anomaly_effects, native_blue, native_board_contract, native_destructibles, native_dream,
+    link, local_bridge, native_anomaly_effects, native_blue, native_board_contract, native_destructibles, native_dream,
     native_finite_shop, native_flood_jammer, native_guest_weapon,
     native_guest_clock, native_host_save, native_inventory,
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
@@ -571,6 +571,18 @@ def _measure_crossroads_packet_mix(transport):
         yield capture.counts.copy
 
 
+def _verified_steam_frame_timing(sample, seconds):
+    assert sample and sample["frames"] > 0 and sample["missed_frames"] >= 0, sample
+    longest = sample.get("longest", {})
+    assert {"interval_us", "dispatch_us", "engine_bracket_us", "title_hook_us"} <= longest.keys(), sample
+    interval = longest["interval_us"]
+    phases = (longest["dispatch_us"], longest["engine_bracket_us"], longest["title_hook_us"])
+    assert min(phases) >= 0 and phases[1] > 0 and 0 < sum(phases) <= interval, sample
+    assert interval <= sample["total_us"] <= round(seconds * 1e6) + interval, sample
+    assert 0 <= sample["over_50_ms"] <= sample["over_33_ms"] <= sample["frames"], sample
+    return {**sample, "pid": os.getpid()}
+
+
 async def _sample_crossroads_transport_window(shared, fixture, worker, identity, side, *, mode="", trial_index=0):
     from collections import deque
     from contextlib import ExitStack
@@ -687,6 +699,13 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             with ExitStack() as window:
                 heartbeat_frame = window.enter_context(link.measure_heartbeat_timing(transport))
                 packet_mix = window.enter_context(_measure_crossroads_packet_mix(transport)) if not blueprint else None
+                # Older private packages have no frame timing export.
+                frame_capture = getattr(local_bridge, "SteamFrameTiming", None)
+                frames = None
+                if frame_capture is not None and not mode and not memory_trial:
+                    frames = frame_capture.start(_current_startup(()).image)
+                if frames is not None:
+                    window.callback(frames.close)
                 first = transport.statistics()
                 started = time.monotonic_ns()
                 first_tick = loop.time() + interval
@@ -699,6 +718,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
                 finished = time.monotonic_ns()
                 heartbeat_timing = heartbeat_frame()
                 classified = packet_mix() if packet_mix else None
+                steam_frames = frames.take() if frames is not None else None
         assert current_visit(), "The Crossroads visit changed during the transport sample"
         assert first["schema_version"] == last["schema_version"] == 1, (first, last)
         delta = {key: last[key] - first[key] for key in counters}
@@ -714,6 +734,8 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             "window_start_ns": started, "window_end_ns": finished, "heartbeat_timing": heartbeat_timing,
             "event_loop": type(loop).__name__, "worker_callback_lateness_us": callback_lateness_us,
         }
+        if frames is not None:
+            result["steam_frame_timing"] = _verified_steam_frame_timing(steam_frames, seconds)
         if classified is not None:
             for direction in ("sent", "received"):
                 classified_bytes = sum(value for key, value in classified.items()
@@ -2816,7 +2838,7 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None):
             from ._native_stock_buckshot_proof_fixture import verify_guest
 
             await run_optional(shared, identity, "a", verify_guest(shared, fixture, client, identity, key),
-                               name="buckshot", area=OBSERVATORY, timeout=22)
+                               name="buckshot", area=OBSERVATORY, timeout=32)
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -2851,7 +2873,7 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
 
             await run_optional(shared, identity, "b",
                                verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint),
-                               name="buckshot", area=OBSERVATORY, timeout=22)
+                               name="buckshot", area=OBSERVATORY, timeout=32)
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)

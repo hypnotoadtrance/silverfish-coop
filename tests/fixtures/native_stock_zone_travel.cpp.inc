@@ -1052,7 +1052,7 @@ namespace
     }
 
     U::AActor* stock_weather_spawn(U::UWorld* world, U::AActor* context, U::UClass* type,
-        const U::FVector& location, std::uint8_t collision, auto initialize)
+        const U::FVector& location, std::uint8_t collision, auto initialize, U::AActor* owner = nullptr)
     {
         auto* statics = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* begin = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass"));
@@ -1073,6 +1073,12 @@ namespace
             !verified_spawn(begin, 7, 0x90, 0x88) || !verified_spawn(finish, 4, 0x80, 0x78) ||
             !spawn_type || spawn_type->GetOffset_Internal() != 8 || spawn_type->GetMetaClass().Get() != actor_class)
             return nullptr;
+        if (owner)
+        {
+            auto* spawn_owner = field<U::FObjectProperty>(begin, STR("Owner"));
+            if (!stock_actor(owner, world, 3) || !spawn_owner || spawn_owner->GetOffset_Internal() != 0x78 ||
+                spawn_owner->GetPropertyClass().Get() != actor_class) return nullptr;
+        }
         struct Spawn
         {
             U::UObject* context;
@@ -1082,7 +1088,7 @@ namespace
             U::UObject* owner{};
             std::uint8_t scale{1};
             U::AActor* actor{};
-        } spawn{context, type, {}, collision};
+        } spawn{context, type, {}, collision, owner};
         spawn.transform = U::FTransform{U::FQuat(0, 0, 0, 1), location, U::FVector(1, 1, 1)};
         struct Finish
         {

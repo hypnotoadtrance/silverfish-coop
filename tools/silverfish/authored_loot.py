@@ -529,6 +529,7 @@ DISCOVERED_CAPACITIES = {"LootCrate_Small_BP_C": 2, **{
     if family not in LOCKABLE_CONTAINER_CLASSES and family not in RANDOM_LID_CLASSES
 }}
 _RUNTIME_SOURCE = re.compile(r"runtime:(/[A-Za-z0-9_/]+):([1-9][0-9]{0,4})")
+_RUNTIME_LEVEL = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel")
 
 
 def runtime_crate(crate: object) -> bool:
@@ -547,9 +548,16 @@ def crate_area(crate: object) -> str | None:
     if separator:
         if not item_class_name(actual_class):
             return None
-        if runtime := _RUNTIME_SOURCE.fullmatch(actor_source):
+        runtime_source, streamed, level = actor_source.partition("|")
+        if runtime := _RUNTIME_SOURCE.fullmatch(runtime_source):
             area, number = runtime.groups()
-            return area if int(number) <= 65535 and valid_campaign_package(area) else None
+            if int(number) > 65535 or not valid_campaign_package(area):
+                return None
+            if streamed:
+                match = _RUNTIME_LEVEL.fullmatch(level)
+                if not match or match[1] == area or not valid_campaign_package(match[1]):
+                    return None
+            return area
         source = actor_source
     return actor_source_map(source)
 

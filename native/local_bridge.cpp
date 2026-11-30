@@ -1,4 +1,5 @@
 #include "local_bridge.hpp"
+#include "steam_frame_timing.hpp"
 #include "anomaly_fields.hpp"
 #include "black_stone.hpp"
 #include "campaign_npc.hpp"
@@ -6825,14 +6826,14 @@ namespace
             return prior->body == body ? ResidentShotOutcome{prior->status, prior->effect}
                                       : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
 
-        constexpr int buckshot_count = 9;
         const bool pellets = impacts.starts_with('#');
-        if (shot.projectile_count != (pellets ? buckshot_count : 1))
+        if (shot.projectile_count < 1 || shot.projectile_count > items::resident_projectile_limit ||
+            pellets != (shot.projectile_count > 1))
             return {"native_weapon_contact_projectile_count"};
         auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(shot.projectile.Get());
         if (!projectile) return {"native_weapon_contact_payload"};
 
-        std::array<ResidentContactGeometry, buckshot_count> contacts;
+        std::array<ResidentContactGeometry, items::resident_projectile_limit> contacts;
         std::size_t count{};
         unsigned ordinals{};
         do
@@ -6846,7 +6847,8 @@ namespace
             unsigned ordinal{};
             if (pellets)
             {
-                if (row.size() < 4 || row[0] != '#' || row[1] < '0' || row[1] > '8' || row[2] != '|')
+                if (row.size() < 4 || row[0] != '#' || row[1] < '0' ||
+                    row[1] >= '0' + shot.projectile_count || row[2] != '|')
                     return {"native_weapon_contact_payload"};
                 ordinal = static_cast<unsigned>(row[1] - '0');
                 row.remove_prefix(3);
@@ -9481,6 +9483,21 @@ extern "C" __declspec(dllexport) int SilverfishBridgeEnableResidentStatusV1()
     return 1;
 }
 
+extern "C" __declspec(dllexport) int SilverfishSteamFrameCaptureV1(std::uint32_t enabled)
+{
+    if (enabled > 1 || (enabled && !native_dispatch_installed.load(std::memory_order_acquire))) return 0;
+    silverfish::steam_frame_timing::collector.enable(enabled != 0);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV1(
+    silverfish::steam_frame_timing::Sample* output, std::uint32_t size)
+{
+    if (!output || size != sizeof(*output)) return 0;
+    *output = silverfish::steam_frame_timing::collector.take();
+    return 1;
+}
+
 extern "C" __declspec(dllexport) std::uint64_t SilverfishBridgeStatusRevisionV1()
 {
     std::lock_guard lock(status_mutex);
@@ -10282,8 +10299,11 @@ namespace silverfish::local_bridge
             !environment_enabled(L"SILVERFISH_COOP_NATIVE_ZONE")) return;
         native_dispatch_hook = Hooks::RegisterEngineTickPreCallback(
             [](auto&, RC::Unreal::UEngine* engine, float, bool) {
+                auto& frames = silverfish::steam_frame_timing::collector;
+                const bool capture = frames.begin_dispatch();
                 const IsolatedWorkTimer timer{engine_profile.max_dispatch_us};
                 dispatch_native_command(engine);
+                if (capture) frames.end_dispatch();
             },
             {false, false, STR("SilverfishCoopNative"), STR("Dispatch qualified local gameplay commands")});
         native_dispatch_installed.store(native_dispatch_hook != Hooks::ERROR_ID, std::memory_order_release);

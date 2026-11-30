@@ -41,7 +41,7 @@ namespace silverfish::native_guest_primary_input
     };
 
     ResidentShotFixture press_ordinary_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
-        std::string_view guid, RC::Unreal::AActor* target = nullptr);
+        std::string_view guid, RC::Unreal::AActor* target = nullptr, bool aim_through_release = false);
 
     void install_hooks();
     void uninstall_hooks();
