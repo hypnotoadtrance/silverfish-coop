@@ -4420,7 +4420,7 @@ namespace silverfish::native_authored_pickup
         if (authored_quest)
         {
             const auto* entry = current_authored_quest();
-            if (!entry || !active_resident_authored_quest(world, *entry) || !in_range(pawn, actor))
+            if (!entry || !active_resident_authored_quest(world, *entry))
                 return {false, "native_placed_pickup_source_unavailable"};
             authored_quest_id = entry->quest;
         }
@@ -4522,8 +4522,8 @@ namespace silverfish::native_authored_pickup
                 if (authored_quest)
                 {
                     const auto* entry = current_authored_quest();
-                    if (!entry || entry->quest != authored_quest_id || !active_resident_authored_quest(world, *entry) ||
-                        !in_range(pawn, actor)) return false;
+                    if (!entry || entry->quest != authored_quest_id || !active_resident_authored_quest(world, *entry))
+                        return false;
                 }
                 if (dead_drop)
                 {
