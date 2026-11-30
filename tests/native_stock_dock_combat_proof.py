@@ -297,6 +297,7 @@ async def guest_fight(shared, fixture, client, identity):
     record(shared, "a-stock-dock-combat-loaded", identity, loadout=own, worker=first)
 
     retreat = None
+    last_host = ready
     for index in range(1, rounds + 1):
         if index > 1:
             # The host qualified the retreat lane. The stock trigger checks the actual
@@ -307,6 +308,29 @@ async def guest_fight(shared, fixture, client, identity):
             b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
             b"native_resident_shot_fixture_input_busy",
         ))
+        if raw == b"dock_fixture_worker_already_dead":
+            diagnostic = {"attempt": index, "reply": raw.decode("ascii"), "host_worker": last_host["worker"],
+                          "host_shot": last_host.get("shot"), "host_contact": last_host.get("contact")}
+            scope = (identity["session"], identity["visit"], DOCK, identity["pawn"])
+            try:
+                assert client.stock_interaction_scope() == scope, "Guest left the exact Dock visit before the sample"
+                guest_worker = await read_worker(fixture)
+                assert client.stock_interaction_scope() == scope, "Guest left the exact Dock visit during the sample"
+                diagnostic["guest_worker"] = guest_worker
+            except AssertionError as error:
+                diagnostic["guest_read_error"] = str(error)
+            try:
+                assert client.stock_interaction_scope() == scope, "Guest left the exact Dock visit before the replica read"
+                replica = await fixture_reply(fixture, 194, "replica", timeout=2)
+                assert client.stock_interaction_scope() == scope, "Guest left the exact Dock visit during the replica read"
+                fields = replica.decode("ascii").split("\t")
+                assert len(fields) == 4 and fields[0] == "stock-dock-replica", replica
+                role, remote_role, replicates = map(int, fields[1:])
+                assert role in range(4) and remote_role in range(4) and replicates in (0, 1), replica
+                diagnostic["guest_replica"] = {"role": role, "remote_role": remote_role, "replicates": bool(replicates)}
+            except (AssertionError, ValueError) as error:
+                diagnostic["guest_replica_error"] = str(error)
+            record(shared, "a-stock-dock-premature-death", identity, **diagnostic)
         row = raw.decode("ascii").split("\t")
         assert len(row) == 4 and row[0] == "stock-dock-shot", ("Stock Dock shot", raw)
         _, sequence, mag_before, remaining = row
@@ -314,9 +338,9 @@ async def guest_fight(shared, fixture, client, identity):
         sequence = int(sequence)
         record(shared, f"a-stock-dock-shot-{index}", identity, shot=sequence, remaining=int(remaining),
                guest_position=position, host_retreat=retreat)
-        reply = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
-        assert reply["shot"] == sequence, reply
-        proof, sample, retreat = reply["contact"], reply["worker"], reply.get("next_position")
+        last_host = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
+        assert last_host["shot"] == sequence, last_host
+        proof, sample, retreat = last_host["contact"], last_host["worker"], last_host.get("next_position")
         if proof["effect"] == "defeated":
             break
     else:

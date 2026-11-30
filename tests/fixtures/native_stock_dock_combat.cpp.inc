@@ -342,6 +342,14 @@ namespace
         const auto health = enemy_health->GetPropertyValueInContainer(worker);
         if (!std::isfinite(health) || health < -10000. || health > 10000.) return "dock_fixture_worker_health_unavailable";
         const bool living = alive->GetPropertyValueInContainer(worker);
+        if (request.action == 194 && verb == "replica")
+        {
+            auto* remote_role = field<U::FByteProperty>(worker, STR("RemoteRole"));
+            auto* replicates = field<U::FBoolProperty>(worker, STR("bReplicates"));
+            if (!remote_role || !replicates) return "dock_fixture_worker_replica_schema_unavailable";
+            return std::format("stock-dock-replica\t{}\t{}\t{}", actor_role->GetPropertyValueInContainer(worker),
+                remote_role->GetPropertyValueInContainer(worker), replicates->GetPropertyValueInContainer(worker) ? 1 : 0);
+        }
         if (request.action == 194 && verb == "sample")
         {
             auto& watch = dock_combat_watch;
