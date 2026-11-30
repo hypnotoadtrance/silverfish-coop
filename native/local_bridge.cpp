@@ -564,7 +564,7 @@ namespace
     bool shop_item_field_count(std::span<const std::string_view> fields)
     {
         return (fields.size() == 12 && fields[7] == "remove") ||
-            (fields.size() == 13 && (fields[7] == "receive" || fields[7] == "restore-ammo"));
+            (fields.size() == 13 && (fields[7] == "receive" || fields[7] == "reduce" || fields[7] == "restore-ammo"));
     }
 
     bool merchant_field_count(std::string_view action, std::size_t count)
@@ -9152,8 +9152,9 @@ namespace
                 status = items::rollback_take_ammo_ordinary(world, visit, guid, item_class, *quantity, fields[11], fields[12]);
             else if (const auto ammo = title_number<int>(fields[11]); ammo)
             {
-                if (kind == "remove")
-                    status = items::apply_ordinary_shop_transfer(world, visit, guid, item_class, *quantity, *ammo);
+                if (kind == "remove" || kind == "reduce")
+                    status = items::apply_ordinary_shop_transfer(world, visit, guid, item_class, *quantity, *ammo,
+                        kind == "reduce" ? fields[12] : std::string_view{});
                 else
                 {
                     const auto result = items::apply_ordinary_pickup(world, visit, guid, item_class, fields[12], {});

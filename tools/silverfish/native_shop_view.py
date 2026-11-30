@@ -37,6 +37,8 @@ _REFRESH_AFTER_REFUSAL = {
     "insufficient_merchant_funds", "finite_shop_refused_shop_quote_changed",
     "finite_shop_refused_shop_funds_unavailable", "finite_shop_refused_shop_offer_no_longer_available",
     "finite_shop_refused_shop_sale_stock_item_requires_special_handling",
+    "finite_shop_refused_shop_sale_quote_changed", "finite_shop_refused_shop_sale_merchant_funds_unavailable",
+    "finite_shop_refused_shop_sale_buyback_merge_unavailable",
     "native_scientist_purchase_profile_unavailable", "finite_shop_refused_shop_scientist_purchase_profile_unavailable",
     "native_finite_shop_invalid_quantity", "finite_shop_refused_shop_quantity_unavailable",
     "finite_shop_refused_shop_quantity_row_unverified", "finite_shop_refused_shop_quantity_remainder_unverified",
@@ -278,10 +280,11 @@ class ShopView:
         raw_price, slash, raw_quantity = raw.partition("/")
         amount = decimal(raw_price, MAX_PRICE)
         quantity = decimal(raw_quantity, MAX_PRICE) if slash else None
-        if slash and (kind != "buy" or not quantity):
-            raise ValueError("The stock merchant purchase has no confirmed quantity")
+        if slash and (kind not in {"buy", "sell"} or not quantity):
+            raise ValueError("The stock merchant selection has no confirmed quantity")
         quotes = self.rendered[1]
         if (amount is None or not valid_guid(guid) or view.get("guid") != guid or view.get("price") != amount
+                or kind == "sell" and guid in quotes
                 or kind == "buy" and (guid not in quotes or not slash and quotes[guid] != amount)):
             raise ValueError("The stock merchant selection did not match the displayed quote")
 
@@ -300,6 +303,15 @@ class ShopView:
                 or type(quantity) is not int or not 0 < quantity <= MAX_PRICE
                 or type(ammo) is not int or not -2**31 <= ammo <= MAX_PRICE):
             raise ValueError("The stock merchant transfer receipt did not match the item")
+        if sale and (remainder := report.get("inventory_remainder")) is not None:
+            row = parse_purchased_row(("", remainder["guid"], remainder["class_path"], remainder["text"]))
+            remaining = report.get("remaining_quantity")
+            if ((row["guid"], row["class_path"]) != (selected_guid, item_class) or guid == selected_guid
+                    or type(remaining) is not int or remaining <= 0 or remaining + quantity > MAX_PRICE):
+                raise ValueError("The stock merchant sale did not carry the original stack's remainder")
+            await self._project_item(client, scope, "reduce", selected_guid, item_class, quantity,
+                                     str(remaining + quantity), row["text"])
+            return
         tail = ()
         if not sale:
             row = report["inventory_row"]

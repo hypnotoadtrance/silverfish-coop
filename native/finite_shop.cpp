@@ -931,8 +931,8 @@ namespace
                            row.source, row.ammo, row.weight, row.never_drop, row.stackable, row.markup);
     }
 
-    std::string encode_purchased_row(const Context& context, const Layout& layout, const Offer& offer,
-                                     const void* transferred)
+    std::string encode_inventory_row(const Context& context, const Layout& layout, const Offer& offer,
+                                     const void* transferred, std::string_view tag)
     {
         if (layout.identity(transferred) != offer.guid || layout.item_type(transferred) != offer.klass ||
             layout.ammo->GetPropertyValueInContainer(transferred) != offer.ammo)
@@ -953,8 +953,8 @@ namespace
         if (!decoded || property->ImportText_Direct(text.data(), decoded.get(), context.guest, Unreal::PPF_Delimited,
                                                    nullptr) != text.data() + text.size() ||
             !layout.ident(transferred, decoded.get())) return {};
-        return std::format("native-finite-shop-purchased-row\t{:08X}{:08X}{:08X}{:08X}\t{}\t{}\n",
-                           offer.guid[0], offer.guid[1], offer.guid[2], offer.guid[3], offer.path, utf8);
+        return std::format("{}\t{:08X}{:08X}{:08X}{:08X}\t{}\t{}\n",
+                           tag, offer.guid[0], offer.guid[1], offer.guid[2], offer.guid[3], offer.path, utf8);
     }
 
     Guid parse_guid(std::string_view text)
@@ -977,7 +977,7 @@ namespace
         std::string_view state;
         std::string items;
         int wallet_before{-1}, wallet_after{-1}, cash_before{-1}, cash_after{-1};
-        std::string purchased_row;
+        std::string inventory_row;
     };
 
     Outcome outcome(bool accepted, std::string_view state, std::string items = {},
@@ -1207,7 +1207,8 @@ namespace
         {
             try
             {
-                purchased_row = encode_purchased_row(context, layout, selected, transferred.get());
+                purchased_row = encode_inventory_row(context, layout, selected, transferred.get(),
+                    "native-finite-shop-purchased-row");
             }
             catch (const std::exception&)
             {
@@ -1247,7 +1248,7 @@ namespace
                 if (verified)
                 {
                     auto receipt = outcome(true, "purchased", std::move(rows), money, money - selected.price, cash, cash + selected.price);
-                    receipt.purchased_row = std::move(purchased_row);
+                    receipt.inventory_row = std::move(purchased_row);
                     mark_stock_changed(context.shop);
                     return receipt;
                 }
@@ -1469,9 +1470,6 @@ namespace
         selected.price = selected.value;
         if (selected.klass->GetName() == STR("Art_BlackStone_C") || sale.loaded(context, source_row))
             return outcome(false, "shop_sale_stock_item_requires_special_handling");
-        if (selected.price > cash || selected.price > max_money - money)
-            return outcome(false, "shop_sale_merchant_funds_unavailable");
-
         Unreal::FScriptArrayHelper infinite(sale.infinite, sale.infinite->ContainerPtrToValuePtr<void>(context.shop));
         if (infinite.Num() < 0 || infinite.Num() > max_items)
             return outcome(false, "shop_sale_stock_inventory_unavailable");
@@ -1490,8 +1488,38 @@ namespace
         }
 
         if constexpr (!Commit) return outcome(true, "sale-quote", encode(selected), money, money, cash, cash);
-        if (chosen != selected.guid || units != selected.quantity || quoted_value != selected.price || wallet_before != money)
+        if (wallet_before != money || units <= 0 || units > selected.quantity)
             return outcome(false, "shop_sale_quote_changed");
+        const bool partial = units < selected.quantity;
+        Value transferred, remainder;
+        std::string remainder_row;
+        if (partial)
+        {
+            if (!selected.stackable || !stock_portion(context, layout, selected, source_row, units, false,
+                                                       transferred, remainder))
+                return outcome(false, "shop_quantity_unavailable");
+            Offer sold, rest;
+            if (!item_offer(layout, transferred.get(), sold).empty() || !item_offer(layout, remainder.get(), rest).empty() ||
+                sold.klass != selected.klass || rest.klass != selected.klass || sold.guid == chosen || rest.guid != chosen ||
+                sold.quantity != units || rest.quantity != selected.quantity - units ||
+                layout.owner_has(context.guest, sold.guid) || layout.owner_has(context.stock, sold.guid))
+                return outcome(false, "shop_quantity_row_unverified");
+            for (auto* stock : {&finite_rows, &infinite, &buyback})
+                for (int i = 0; i < stock->Num(); ++i)
+                    if (layout.identity(stock->GetRawPtr(i)) == sold.guid)
+                        return outcome(false, "shop_sale_merchant_guid_conflict");
+            remainder_row = encode_inventory_row(context, layout, rest, remainder.get(), "native-finite-shop-remaining-row");
+            if (remainder_row.empty()) return outcome(false, "shop_quantity_remainder_unverified");
+            selected = std::move(sold);
+            selected.price = selected.value;
+        }
+        else
+        {
+            transferred = copy(layout.row, source_row);
+        }
+        if (quoted_value != selected.price) return outcome(false, "shop_sale_quote_changed");
+        if (selected.price > cash || selected.price > max_money - money)
+            return outcome(false, "shop_sale_merchant_funds_unavailable");
         int day{};
         if (!sale.day(context, day)) return outcome(false, "shop_sale_stock_day_unavailable");
         auto* saved = layout.saved_shops->ContainerPtrToValuePtr<void>(context.stock);
@@ -1501,7 +1529,6 @@ namespace
         auto finite_before = copy(layout.finite, finite);
         auto saved_before = copy(layout.saved_shops, saved);
         auto flags_before = copy(layout.flags, flags);
-        auto transferred = copy(layout.row, source_row);
         if (!source_before || !target_before || !finite_before || !saved_before || !flags_before || !transferred)
             return outcome(false, "shop_sale_before_image_unavailable");
 
@@ -1518,17 +1545,23 @@ namespace
                 verified = layout.ident(previous_buyback.GetRawPtr(i), buyback.GetRawPtr(i + (i >= inserted ? 1 : 0)));
             if (verified)
             {
-                backpack.RemoveValues(removed);
+                if (partial) layout.row->CopyCompleteValue(backpack.GetRawPtr(removed), remainder.get());
+                else backpack.RemoveValues(removed);
                 wallet.change(context.instance, selected.price, false);
                 layout.merchant_cash->SetPropertyValueInContainer(context.shop, cash - selected.price);
                 context.shop->ProcessEvent(layout.save, nullptr);
                 Unreal::FScriptArrayHelper previous_bag(layout.backpack, source_before.get());
-                if (exact_removal(layout, backpack, previous_bag, removed) && !layout.owner_has(context.guest, chosen) &&
+                bool verified_bag = partial ? backpack.Num() == previous_bag.Num() :
+                    exact_removal(layout, backpack, previous_bag, removed) && !layout.owner_has(context.guest, chosen);
+                for (int i = 0; partial && verified_bag && i < backpack.Num(); ++i)
+                    verified_bag = layout.ident(backpack.GetRawPtr(i), i == removed ? remainder.get() : previous_bag.GetRawPtr(i));
+                if (verified_bag &&
                     wallet.amount(context.instance) == money + selected.price && qualified_connection(context) &&
                     read_object(context.pawn, STR("Save")) == context.guest &&
                     read_object(context.instance, STR("SaveSlot_Ref")) == context.stock && layout.verify_saved(context, true))
                 {
                     auto result = outcome(true, "sold", encode(selected), money, money + selected.price, cash, cash - selected.price);
+                    result.inventory_row = std::move(remainder_row);
                     mark_stock_changed(context.shop);
                     return result;
                 }
@@ -1849,7 +1882,7 @@ namespace silverfish::finite_shop
             rows.append("native-finite-shop-item\t").append(items.substr(0, newline + 1));
             items.remove_prefix(newline + 1);
         }
-        rows.append(result.purchased_row);
+        rows.append(result.inventory_row);
         return {true, "exact stock finite merchant verified", std::move(rows)};
     }
 

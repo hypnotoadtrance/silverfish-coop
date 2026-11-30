@@ -6170,7 +6170,7 @@ std::string_view silverfish::native_guest_item::apply_ordinary_pickup(
 
 std::string_view silverfish::native_guest_item::apply_ordinary_shop_transfer(
     Unreal::UWorld* world, const InventoryBootstrapVisit& visit, std::string_view guid,
-    std::string_view item_class, int quantity, std::optional<int> expected_ammo)
+    std::string_view item_class, int quantity, std::optional<int> expected_ammo, std::string_view remainder)
 {
     constexpr auto wrong_owner = "native_shop_transfer_refused_owner";
     constexpr auto wrong_row = "native_shop_transfer_refused_backpack_row";
@@ -6194,7 +6194,7 @@ std::string_view silverfish::native_guest_item::apply_ordinary_shop_transfer(
 
     Inventory inventory;
     if (!locate(context, inventory).empty()) return wrong_row;
-    if (!inventory.item) return {};
+    if (!inventory.item) return remainder.empty() ? std::string_view{} : wrong_row;
     if (inventory.backpack_index < 0) return wrong_row;
     auto* type = Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item));
     auto* base = inventory.item_class->GetMetaClass().Get();
@@ -6204,12 +6204,26 @@ std::string_view silverfish::native_guest_item::apply_ordinary_shop_transfer(
     auto* stacks = field<Unreal::FBoolProperty>(defaults, STR("Stacks"));
     const int raw = inventory.ammo->GetPropertyValueInContainer(inventory.item);
     if (!defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
-        !stacks || (stacks->GetPropertyValueInContainer(defaults) ? raw : 1) != quantity ||
-        (expected_ammo && raw != *expected_ammo)) return wrong_row;
-
+        !stacks) return wrong_row;
+    const bool stackable = stacks->GetPropertyValueInContainer(defaults);
+    using Value = std::unique_ptr<void, PropertyDeleter>;
+    Value retained(nullptr, {inventory.type});
+    if (remainder.empty())
+    {
+        if ((stackable ? raw : 1) != quantity || (expected_ammo && raw != *expected_ammo)) return wrong_row;
+    }
+    else
+    {
+        if (!stackable || !expected_ammo || *expected_ammo <= quantity) return wrong_row;
+        retained.reset(inventory.type->AllocateAndInitializeValue());
+        if (!retained || !import_bootstrap_row(context, inventory, retained.get(), context.guid, type, remainder) ||
+            inventory.ammo->GetPropertyValueInContainer(retained.get()) != *expected_ammo - quantity) return wrong_row;
+        if (inventory.type->Identical(inventory.item, retained.get())) return {};
+        if (raw != *expected_ammo || !silverfish::loot_escrow::stock_stack_matches(context.pawn,
+            inventory.type, inventory.item, retained.get(), -quantity)) return wrong_row;
+    }
     StockCarryWeight carried;
     if (!carried.bind(context)) return "native_shop_transfer_refused_stock_carry_schema";
-    using Value = std::unique_ptr<void, PropertyDeleter>;
     auto* property = inventory.backpack;
     auto* backpack = property->ContainerPtrToValuePtr<void>(context.save);
     Value before(property->AllocateAndInitializeValue(), {property});
@@ -6218,7 +6232,8 @@ std::string_view silverfish::native_guest_item::apply_ordinary_shop_transfer(
     property->CopyCompleteValue(before.get(), backpack);
     property->CopyCompleteValue(after.get(), backpack);
     Unreal::FScriptArrayHelper staged(property, after.get());
-    staged.RemoveValues(inventory.backpack_index, 1);
+    if (retained) inventory.type->CopyCompleteValue(staged.GetRawPtr(inventory.backpack_index), retained.get());
+    else staged.RemoveValues(inventory.backpack_index, 1);
     if (!current() || !property->Identical(before.get(), backpack)) return wrong_row;
 
     const auto refresh = [&] {

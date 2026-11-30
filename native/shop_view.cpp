@@ -1161,7 +1161,7 @@ namespace
         const auto guid = parse_guid(move->guid);
         const auto* quote = guid ? offer_for(session, *guid) : nullptr;
         const int price = move->sell || move->quantity > 0 ? move->value : quote ? quote->price : -1;
-        if (!guid || price < 0 || move->quantity < 0 || (move->sell ? quote != nullptr || move->quantity > 0 :
+        if (!guid || price < 0 || move->quantity < 0 || (move->sell ? quote != nullptr :
             (!quote || price > session.wallet || (move->quantity > 0 && !quote->markup))))
         {
             enroll(session, true);

@@ -2093,7 +2093,7 @@ namespace
         return guid == Guid{} ? std::nullopt : std::optional{StashCard{item, guid}};
     }
 
-    void show_resident_shop_take_ammo(Unreal::UObject* manager, Unreal::UFunction* function)
+    void show_resident_shop_backpack_action(Unreal::UObject* manager, Unreal::UFunction* function)
     {
         namespace engine = silverfish::weather_reflection;
         if (!stash_screen.resident || !stash_screen.accepting || !manager ||
@@ -2110,8 +2110,11 @@ namespace
         const auto& item = selected->item;
         auto* type = object_value(field<Unreal::FClassProperty>(item.structure, item_class_name), item.value);
         auto* amount = field<Unreal::FIntProperty>(item.structure, item_ammo_name);
-        if (!amount || !silverfish::native_guest_item::take_ammo_supported(type, amount->GetPropertyValueInContainer(item.value)))
-            return;
+        if (!amount) return;
+        const auto units = amount->GetPropertyValueInContainer(item.value);
+        const bool unload = silverfish::native_guest_item::take_ammo_supported(type, units);
+        const bool split = units > 1 && silverfish::drop_item_class::stacks(Unreal::Cast<Unreal::UClass>(type)).value_or(false);
+        if (!unload && !split) return;
         auto* button = object_field(menu, STR("Button_SplitStack"));
         if (!exact_class(button, STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C")))
             return;
@@ -2132,7 +2135,7 @@ namespace
             update->GetNumParms() != 1 || update->GetParmsSize() != size ||
             update->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
         alignas(16) std::array<std::byte, Unreal::FText::MaxStorageSize> arguments{};
-        const Unreal::FText label{STR("TAKE AMMO")};
+        const Unreal::FText label{unload ? STR("TAKE AMMO") : STR("SPLIT STACK")};
         label.CopyBorrowedTo(arguments.data());
         button->ProcessEvent(update, arguments.data());
         visible.copy_at(0, std::uint8_t{0});
@@ -2538,8 +2541,7 @@ namespace
                 object_field(menu, STR("ItemManager")) == manager)
             {
                 if (queue_shop_unload(call, manager, *selected)) return true;
-                if ((stash_screen.merchant && selected->item.panel != stash_screen.storage.Get()) ||
-                    !shop_quantity_card(card, *selected))
+                if (!shop_quantity_card(card, *selected))
                 {
                     call.PreventOriginalFunctionCall();
                     return true;
@@ -2547,8 +2549,9 @@ namespace
                 stash_screen.popup_item = selected->guid;
                 std::array<char, 2> flag{};
                 std::size_t size{};
-                if (getenv_s(&size, flag.data(), flag.size(), "SILVERFISH_COOP_HEADLESS") == 0 &&
-                    size == flag.size() && flag[0] == '1')
+                const bool shop_backpack = stash_screen.merchant && selected->item.panel == stash_screen.backpack.Get();
+                if (shop_backpack || (getenv_s(&size, flag.data(), flag.size(), "SILVERFISH_COOP_HEADLESS") == 0 &&
+                    size == flag.size() && flag[0] == '1'))
                 {
                     auto* hovered = field<Unreal::FObjectProperty>(manager, STR("HoveredCard"));
                     auto* close = stock_no_args(manager, Unreal::FName(STR("CloseContextMenu")));
@@ -2572,7 +2575,10 @@ namespace
             call.PreventOriginalFunctionCall();
             if (call.OriginalFunctionCallPrevented() && stash_screen.popup_item != Guid{})
             {
-                if (stash_screen.merchant) finish_shop_split(screen, manager, function, parameters);
+                const auto selected = stash_card(object_field(object_field(manager, STR("SplitStackPopup")),
+                    STR("ItemCard")), manager);
+                if (stash_screen.merchant && selected && selected->item.panel == stash_screen.storage.Get())
+                    finish_shop_split(screen, manager, function, parameters);
                 else finish_stash_split(screen, manager, function, parameters);
                 stash_screen.popup_item = {};
                 if (auto* cancel = stock_no_args(manager, entries->cancel_split)) manager->ProcessEvent(cancel, nullptr);
@@ -5919,7 +5925,7 @@ void silverfish::native_transport::install_hooks()
             if (sealed_confirmation) capture_sealed_post(iteration, context, function, StockCall::event);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, function, StockCall::event);
-            if (stash_screen.resident) show_resident_shop_take_ammo(context, function);
+            if (stash_screen.resident) show_resident_shop_backpack_action(context, function);
         }, {false, false, mod_name, STR("Observe completed local stock item use")});
     resident_use_posts[1] = Hook::RegisterProcessInternalPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
@@ -5929,7 +5935,7 @@ void silverfish::native_transport::install_hooks()
             if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::internal, frame);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::internal, &frame);
-            if (stash_screen.resident) show_resident_shop_take_ammo(context, frame.Node());
+            if (stash_screen.resident) show_resident_shop_backpack_action(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed Blueprint item use")});
     resident_use_posts[2] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
@@ -5939,7 +5945,7 @@ void silverfish::native_transport::install_hooks()
             if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::script, frame);
             if (resident_use.attempt || resident_use.packet_grant)
                 resident_use_post(iteration, context, frame.Node(), StockCall::script, &frame);
-            if (stash_screen.resident) show_resident_shop_take_ammo(context, frame.Node());
+            if (stash_screen.resident) show_resident_shop_backpack_action(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed scripted item use")});
     resident_use_hooks_ready = std::ranges::all_of(hooks, [](auto id) { return id != Hook::ERROR_ID; }) &&
         std::ranges::all_of(resident_use_posts, [](auto id) { return id != Hook::ERROR_ID; });

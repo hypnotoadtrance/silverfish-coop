@@ -54,6 +54,48 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             await view._project_transfer(client, scope, "sell", "E" * 32, {"native_finite_sale": proof})
         self.assertEqual(command.await_count, 1)
 
+    async def test_partial_sale_replays_the_exact_portion_and_projects_the_original_remainder(self):
+        session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn, guid, sold = "stock guest", "D" * 32, "E" * 32
+        row = {"guid": guid, "class_path": BALL_AMMO, "source": "backpack", "stackable": True,
+               "quantity": 10, "ammo": 10, "value": 30, "price": 30}
+        quote = {"state": "sale-quote", "map": area, "actor": actor, "pawn": pawn, "count": 1,
+                 "wallet_before": 100, "wallet_after": 100, "merchant_cash_before": 80, "merchant_cash_after": 80,
+                 "offers": [row]}
+        remainder = {"guid": guid, "class_path": BALL_AMMO, "text": "(Exact=Six)"}
+        filed = dict(quote, state="sold", wallet_after=112, merchant_cash_after=68, inventory_remainder=remainder,
+                     offers=[dict(row, guid=sold, quantity=4, ammo=4, value=12, price=12)])
+        game = {"state": "hosting", "map": area, "native_guest_save_retention": True}
+        host = SimpleNamespace(native_guest=True, native_zones=True, native_profile=object(), resident_native_host=True,
+                               stopping=False, transitioning=False, native_checkpoint_unsafe=False, last_game=game,
+                               last_seen=time.monotonic(), control=Mock(), checkpoint_native=AsyncMock(),
+                               native_pickup=Mock(), pending_guest_saves={"guest": (pawn,)},
+                               native_recipients=lambda: {"guest": {"pawn": pawn, "connected": True}},
+                               party=party.load_party(None))
+        host.party["players"]["guest"] = {"downed": False}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[dict(game, native_finite_shop=quote),
+                         dict(game, native_finite_shop=filed, **{native_finite_shop.REPLY: True})]))
+        args = host, bridge, "guest", "native-finite-shop-sell"
+        result = await native_finite_shop.perform(*args, f"{guid}@12/4", session, merchant=actor)
+        self.assertEqual(await native_finite_shop.perform(*args, f"{guid}@12/4", session, merchant=actor), result)
+        self.assertEqual(bridge.command.await_count, 2)
+        bridge.command.assert_awaited_with("native-finite-shop-sell", pawn, guid, "4", "12", "100", actor, timeout=7)
+        host.checkpoint_native.assert_not_awaited()
+        self.assertEqual(result["native_finite_sale"]["remaining_quantity"], 6)
+        self.assertEqual(host.party["economy"]["wallet"], 112)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await native_finite_shop.perform(*args, f"{guid}@12/3", session, merchant=actor)
+
+        command = AsyncMock()
+        client = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
+                                 stock_interaction_scope=Mock(return_value=(session, epoch, area, pawn)))
+        scope = (session, epoch, 1, area, pawn, actor)
+        view = ShopView()
+        await view._project_transfer(client, scope, "sell", guid, result)
+        command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save, pawn,
+                                         "reduce", guid, BALL_AMMO, "4", "10", remainder["text"], timeout=3)
+
     def test_resident_item_reply_is_bound_to_visit_and_guid(self):
         fields = ("a" * 32, native_shop_view.PROJECT_ITEM, "b" * 32, "c" * 32, GUNSMITH,
                   "d" * 32, "stock guest", "remove", "E" * 32, BALL_AMMO, "4", "4")
@@ -313,6 +355,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 view._validate_selection("buy", scope, guid, raw, screen)
         with self.assertRaises(ValueError):
             view._validate_selection("sell", scope, guid, "4/1", screen)
+        backpack_guid = "B" * 32
+        view._validate_selection("sell", scope, backpack_guid, "4/1", dict(screen, guid=backpack_guid))
         with self.assertRaises(ValueError):
             view._validate_selection("buy", (scope[0], "older visit", *scope[2:]), guid, "4/1", screen)
 

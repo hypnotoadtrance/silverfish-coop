@@ -33,6 +33,7 @@ ACTIONS = ("native-finite-shop-list", "native-finite-shop-buy", "native-finite-s
 COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity")
 REPLY = "native-finite-shop-reply"
 PURCHASED_ROW = "native-finite-shop-purchased-row"
+REMAINING_ROW = "native-finite-shop-remaining-row"
 MAX_PURCHASED_ITEM_BYTES = 8192
 MAX_PRICE = (1 << 31) - 1
 STOCK_REVISION = "native_finite_shop_stock_revision"
@@ -110,7 +111,7 @@ def parse_resident_reply(raw, fields):
     try:
         report = parse_summary(rows[1])
         revisions = {}
-        purchased = None
+        purchased = remainder = None
         if not 0 <= report["count"] <= 128 or not stock_merchant(area, report["actor"]):
             raise ValueError("Invalid merchant catalog identity")
         for row in rows[2:]:
@@ -118,6 +119,8 @@ def parse_resident_reply(raw, fields):
                 report["offers"].append(parse_item(row))
             elif row[0] == PURCHASED_ROW and len(row) == 4 and purchased is None:
                 purchased = parse_purchased_row(row)
+            elif row[0] == REMAINING_ROW and len(row) == 4 and remainder is None:
+                remainder = parse_purchased_row(row)
             elif row[0] == "native-finite-shop-stock-revision" and len(row) == 4:
                 rev = parse_stock_revision(row, phase, area, resident=True)
                 revisions[rev["actor"]] = rev["revision"]
@@ -135,6 +138,11 @@ def parse_resident_reply(raw, fields):
             report["inventory_row"] = purchased
         elif purchased is not None:
             raise ValueError("Unexpected native purchased inventory row")
+        if remainder is not None:
+            if (fields[1] != "native-finite-shop-sell" or report["state"] != "sold"
+                    or len(report["offers"]) != 1 or remainder["guid"] != fields[3]):
+                raise ValueError("Unexpected native sale remainder")
+            report["inventory_remainder"] = remainder
     except ValueError as error:
         raise RuntimeError("The native merchant receipt did not verify its stock rows") from error
     return {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
@@ -223,7 +231,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if merchant is not None:
             fingerprint.append(merchant)
         if chosen_amount:
-            if (sale or not guest or not raw_quantity.isascii() or not raw_quantity.isdigit()
+            if (not guest or sale and not resident or not raw_quantity.isascii() or not raw_quantity.isdigit()
                     or len(raw_quantity) > 10 or not 1 <= (selected_quantity := int(raw_quantity)) <= MAX_PRICE):
                 raise party.RuleError("native_finite_shop_invalid_quantity")
             fingerprint.append(selected_quantity)
@@ -267,7 +275,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
                                   or offer["class_path"] == BLANK_CLASS and offer["source"] != "shelf"):
         raise party.RuleError("native_scientist_purchase_profile_unavailable")
     quantity = offer["quantity"] if selected_quantity is None else selected_quantity
-    if selected_quantity is not None and (not offer.get("stackable") or "markup" not in offer
+    if selected_quantity is not None and (not offer.get("stackable") or not sale and "markup" not in offer
                                           or offer["source"] != "shelf" and quantity > offer["quantity"]):
         raise party.RuleError("native_finite_shop_invalid_quantity")
     if selected_quantity is None and price != offer["price"]:
@@ -293,7 +301,7 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     host.native_checkpoint_unsafe = True
     try:
         try:
-            invocation = "native-finite-shop-buy-quantity" if selected_quantity is not None else action
+            invocation = "native-finite-shop-buy-quantity" if not sale and selected_quantity is not None else action
             snapshot = await bridge.command(invocation, pawn, guid, str(quantity), str(price), str(wallet),
                                             *merchant_args, timeout=7)
         except RuntimeError as error:
@@ -308,7 +316,15 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         reported = proof["offers"]
         reusable = offer["source"] == "shelf"
         finite_split = selected_quantity is not None and not reusable and quantity < offer["quantity"]
-        if len(reported) == 1 and (reusable or finite_split):
+        if sale and finite_split:
+            if len(reported) != 1 or reported[0]["guid"] == guid:
+                raise RuntimeError("The stock merchant sale has no distinct sold portion")
+            remainder = proof.get("inventory_remainder")
+            if not remainder or (remainder["guid"], remainder["class_path"]) != (guid, offer["class_path"]):
+                raise RuntimeError("The stock merchant sale did not return the original stack's remainder")
+            proof["offer_guid"] = guid
+            reported = [dict(reported[0], guid=guid)]
+        elif len(reported) == 1 and (reusable or finite_split):
             stock_guids = {row["guid"] for row in listing["offers"]}
             received_guid = reported[0]["guid"]
             if received_guid in stock_guids:
@@ -322,6 +338,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             exact_offer = all(received.get(key) == offer.get(key) for key in
                               ("guid", "class_path", "source", "stackable", "markup")) and (
                                   received["quantity"], received["ammo"], received["price"]) == (quantity, quantity, price)
+            if sale:
+                exact_offer &= received["value"] == price
             proof["requested_quantity"] = quantity
             if not reusable:
                 proof["remaining_quantity"] = offer["quantity"] - quantity

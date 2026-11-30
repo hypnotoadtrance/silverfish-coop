@@ -153,9 +153,10 @@ namespace silverfish::native_guest_item
     std::string_view apply_ordinary_pickup(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::string_view guid, std::string_view item_class, std::string_view text, std::optional<int> previous = {},
         bool loadout_merge = false);
-    // Remove one settled merchant sale from the current private backpack. Empty means applied or already absent.
+    // Apply a settled sale to the current private backpack. Empty means applied or already reflected locally.
     std::string_view apply_ordinary_shop_transfer(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
-        std::string_view guid, std::string_view item_class, int quantity, std::optional<int> expected_ammo = {});
+        std::string_view guid, std::string_view item_class, int quantity, std::optional<int> expected_ammo = {},
+        std::string_view remainder = {});
     // Apply the stock barter debits and reward to the local backpack atomically.
     std::string_view apply_ordinary_sewer_exchange(RC::Unreal::UWorld* world, const InventoryBootstrapVisit& visit,
         std::span<const borough_barter::SewerInventoryChange> changes);
