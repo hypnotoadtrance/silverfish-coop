@@ -2134,9 +2134,17 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 #endif
     if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
-        strnlen_s(pawn, 513) > 512 || ((action >= 2 && action <= 5 || action == 8 || action == 10 || action == 11 ||
-            action == 187) &&
-            !std::string_view{pawn}.starts_with("Player_FP_C ")))
+        strnlen_s(pawn, 513) > 512)
+        return 0;
+    auto pawn_name = std::string_view{pawn};
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+    constexpr std::string_view streamed_approach = "stream-approach|";
+    if ((action == 5 || action == 8) && pawn_name.starts_with(streamed_approach) &&
+        enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"))
+        pawn_name.remove_prefix(streamed_approach.size());
+#endif
+    if (((action >= 2 && action <= 5) || action == 8 || action == 10 || action == 11 || action == 187) &&
+        !pawn_name.starts_with("Player_FP_C "))
         return 0;
     std::lock_guard lock(zone_fixture_mutex);
     if (zone_fixture_request || zone_fixture_busy) return 0;

@@ -384,12 +384,25 @@ async def guest_streamed(shared, controller, client, identity):
     try:
         actor = await prepare_streamed_door(shared, fixture, identity, "a")
         await guest(shared, fixture, client, identity, actor=actor, trial="door-stream")
+        ready = await message(shared / "b-stock-door-stream-hide-ready.json", matches, timeout=12)
+        exact_scope = identity["session"], identity["visit"], CROSSROADS, identity["pawn"]
+
+        def away_from_gate():
+            if client.stock_interaction_scope() != exact_scope:
+                return None
+            location = client.last_game.get("pawns", {}).get("local", {}).get("location")
+            if (location and len(location) == 3 and all(map(math.isfinite, location))
+                    and math.dist(location, ready["knob"]) > 1000):
+                return location
+            return None
+
+        restored_location = await wait_for(away_from_gate, "the guest back on Crossroads ground before hiding", timeout=6)
         await fixture.request_level("hide", b"streamed-door-hide-queued")
         await fixture.wait_level(b"streamed-door-hidden")
         await wait_for(lambda: actor not in client.last_game.get(native_stock_door.KEY, {}),
                        "retirement of the hidden guest hinge")
         assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
-        runtime.write_json(shared / "a-stock-door-stream-hidden.json", identity)
+        runtime.write_json(shared / "a-stock-door-stream-hidden.json", {**identity, "guest_location": restored_location})
         opened = await message(shared / "b-stock-door-stream-hidden-open.json", matches, timeout=15)
         assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
         await fixture.request_level("show", b"streamed-door-show-queued")
@@ -427,6 +440,9 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
     try:
         actor = await prepare_streamed_door(shared, fixture, identity, "b")
         await host(shared, fixture, engine, worker, identity, character, pawn, checkpoint, actor=actor, trial="door-stream")
+        closed_hinge = await sample(fixture, False)
+        await fixture.request_level("restore", b"door_fixture_stream_restored")
+        runtime.write_json(shared / "b-stock-door-stream-hide-ready.json", {**identity, "knob": closed_hinge["knob"]})
         await message(shared / "a-stock-door-stream-hidden.json", matches, timeout=12)
         closed = status_door(worker, False, actor=actor)
         assert closed
