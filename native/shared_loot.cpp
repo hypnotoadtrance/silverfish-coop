@@ -1889,8 +1889,27 @@ namespace silverfish::shared_loot
         auto* mode = field<Unreal::FByteProperty>(collision, STR("NewType"));
         auto* respawn = find<Unreal::UFunction>(
             STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C:Resolve_Respawn"));
-        if (!looted || !spawned || spawned->GetPropertyValueInContainer(actor) != 0 ||
-            !live(box) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != actor ||
+        if (!looted || !spawned || spawned->GetPropertyValueInContainer(actor) != 0)
+            return "native_loot_outcome_actor_schema_unavailable";
+
+        Unreal::UFunction* clear{};
+        if (profile->runtime_id && profile->stock_class == &authored_loot::toolbox)
+        {
+            // The stock Toolbox clear entry destroys its interaction trigger and
+            // opens the lid. It does not roll any loot or resolve respawn.
+            auto* stock_type = find<Unreal::UClass>(authored_loot::toolbox.actor_class);
+            auto* mesh_type = find<Unreal::UClass>(STR("/Script/Engine.StaticMeshComponent"));
+            auto* lid = object_field(actor, STR("SM_Prop_Cabinet_Small_Door_01"));
+            clear = find<Unreal::UFunction>(
+                STR("/Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP_C:ClearLoot"));
+            if (!blueprint(clear, stock_type, 0) || clear->GetParmsSize() ||
+                actor->GetFunctionByNameInChain(clear->GetFName()) != clear || !mesh_type ||
+                !live(lid) || !lid->IsA(mesh_type) || lid->GetOuterPrivate() != actor)
+                return "native_loot_outcome_presentation_unavailable";
+            if (guest && looted->GetPropertyValueInContainer(actor) && !live(box)) return {};
+        }
+
+        if (!live(box) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != actor ||
             !collision || !mode || mode->GetSize() != 1 || mode->GetOffset_Internal() != 0 ||
             !collision->HasAnyFunctionFlags(Unreal::FUNC_Native) || collision->GetNumParms() != 1 ||
             collision->GetParmsSize() != 1 || collision->GetReturnProperty() || !respawn ||
@@ -1906,9 +1925,17 @@ namespace silverfish::shared_loot
             return "mutation_unverified_native_loot_outcome_collision";
         looted->SetPropertyValueInContainer(actor, true);
         if (!guest) actor->ProcessEvent(respawn, nullptr);
-        return actor_ref.Get() == actor && looted->GetPropertyValueInContainer(actor) &&
-            object_field(instance, STR("SaveSlot_Ref")) == stock ? std::string_view{} :
-            "mutation_unverified_native_loot_outcome_respawn";
+        if (actor_ref.Get() != actor || !looted->GetPropertyValueInContainer(actor) ||
+            object_field(instance, STR("SaveSlot_Ref")) != stock)
+            return "mutation_unverified_native_loot_outcome_respawn";
+        if (clear)
+        {
+            actor->ProcessEvent(clear, nullptr);
+            if (actor_ref.Get() != actor || !looted->GetPropertyValueInContainer(actor) ||
+                object_field(instance, STR("SaveSlot_Ref")) != stock)
+                return "mutation_unverified_native_loot_outcome_presentation";
+        }
+        return {};
     }
 
     std::string_view adopt_resident_crate(Unreal::UWorld* world, Unreal::UObject* actor, Unreal::UObject* pawn)
