@@ -326,9 +326,16 @@
                 registry.pending.push_back(entry);
             }
         }
-        for (const auto& [_, entry] : registry.ids)
+        for (auto next = registry.ids.begin(); next != registry.ids.end();)
         {
+            const auto& [number, entry] = *next++;
             auto* crate = entry.actor.Get();
+            if (!live(crate))
+            {
+                // Reconcile an invalidated weak reference even if EndPlay was missed.
+                release_runtime_binding(number);
+                continue;
+            }
             if (!runtime_crate_visible(crate, world, host)) continue;
             frame.append("native-loot-crate-state\t").append(entry.name)
                 .append(read_bool(crate, STR("Looted"), true) ? "\texhausted" : "\tready").append("\t0\t-\t-\n");

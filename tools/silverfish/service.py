@@ -5504,6 +5504,11 @@ class Host:
             if bridge.process.poll() is not None:
                 raise RuntimeError(f"Host game exited with code {bridge.process.returncode}")
             await self.observe(bridge, transport)
+            if self.party.get(native_loot.STATE_KEY):
+                try:
+                    await native_loot.retire_runtime_crates(self, bridge)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.control.event("native_runtime_loot_retirement_deferred", reason=str(error))
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
             if self.mindcore_carry:
                 self.mindcore_carry.maintain()

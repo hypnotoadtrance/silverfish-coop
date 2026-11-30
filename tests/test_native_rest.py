@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_resident_bags, native_rest, party
+from tools.silverfish import native_loot, native_resident_bags, native_rest, party
 from tools.silverfish.service import Host
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.travel import OBSERVATORY
@@ -19,7 +19,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
             last_seen=1.0, native_zones=True, native_profile=object(), allowed_maps={OBSERVATORY},
             resident_native_host=True, stopping=False, transitioning=False, native_checkpoint_unsafe=False,
             item_travel_pending=lambda: False, world_flush_supported=False, checkpoint_native=AsyncMock(return_value=8),
-            control=SimpleNamespace(event=Mock()),
+            control=SimpleNamespace(event=Mock(), generation="session"), zone_epoch="visit",
             resident_bags=native_resident_bags.HostBags(),
         )
         self.proof = {"map": OBSERVATORY, "pawn": "host-pawn", "actor": actor, "bed": bed, "level": level,
@@ -43,6 +43,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.wire_board_enabled = False
         host.observe = AsyncMock()
         host.stock_doors = SimpleNamespace(settle=Mock())
+        host.mindcore_carry = None
         host.sync_native_health_limits = Mock()
         host.project_guest_sprints = AsyncMock()
         host.remember_resident_guest_states = Mock()
@@ -50,6 +51,8 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock())
         host.resident_party = SimpleNamespace(visit=None)
         host.resident_wipe = SimpleNamespace(draft=None)
+        host.resident_sealed_packages = SimpleNamespace(pending=None, poll_host=AsyncMock())
+        host.resident_package_handoff = SimpleNamespace(pending=None, poll=AsyncMock())
         host.resident_placed_pickups = SimpleNamespace(pending={})
         host.resident_drops = SimpleNamespace(pending={})
         host.service_resident_placed_pickups = AsyncMock()
@@ -57,10 +60,16 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.service_native_rest_requests = partial(Host.service_native_rest_requests, host)
         host.service_guest_native_batch = AsyncMock()
         host.service_requests = AsyncMock()
+        host.voice_audio = Mock()
+        host.voice_playback = SimpleNamespace(sync=AsyncMock())
+        host.avatar_looks = Mock()
+        host.resident_avatar_view = SimpleNamespace(sync=AsyncMock())
         host.publish_host_status = Mock()
         host.native_request_ready = object()
+        host.party[native_loot.STATE_KEY] = {"runtime crate": {}}
 
         async def travel(_bridge, _transport):
+            retire.assert_awaited_once_with(host, bridge)
             perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False, sequence=9)
 
         async def stop(*_args, **_kwargs):
@@ -75,7 +84,8 @@ class NativeRestTests(IsolatedAsyncioTestCase):
             ]),
             wait_for_interaction=AsyncMock(side_effect=stop),
         )
-        with patch.object(native_rest, "perform", new_callable=AsyncMock) as perform:
+        with (patch.object(native_loot, "retire_runtime_crates", new_callable=AsyncMock) as retire,
+              patch.object(native_rest, "perform", new_callable=AsyncMock) as perform):
             await Host.run_resident_host(host, bridge, object())
         bridge.resident_rest_requests.assert_called_once_with()
 
