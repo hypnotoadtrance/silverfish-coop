@@ -22,6 +22,10 @@ class RecipientTests(unittest.TestCase):
                          {"map": OBSERVATORY, "epoch": EPOCH, "pawn": PAWN, "cues": cues[-hurt.LIMIT:]})
         self.assertEqual(hurt.frame(game, EPOCH, OTHER)["cues"], [[40, 1, 0, 0, 0, 0]])
         self.assertIsNone(hurt.frame(game, "stale visit", PAWN))
+        scoped = hurt.frame(game, EPOCH, OTHER, save_scope=SAVE)
+        self.assertEqual((scoped["pawn"], scoped["save_scope"], scoped["cues"]),
+                         (OTHER, SAVE, [[40, 1, 0, 0, 0, 0]]))
+        self.assertIsNone(hurt.frame(game, EPOCH, OTHER, save_scope="invalid"))
 
     def test_receipt_must_match_exact_serial_and_command(self):
         request = ("receipt", hurt.RESIDENT, SESSION, EPOCH, OBSERVATORY, SAVE, PAWN, "24", "10",
@@ -39,7 +43,7 @@ class ResidentHurtTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.game = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE, "sequence": 100,
                      "pawns": {"local": {"name": PAWN, "health": 55, "regen": 71}}}
-        self.frame = {"map": OBSERVATORY, "epoch": EPOCH, "pawn": PAWN,
+        self.frame = {"map": OBSERVATORY, "epoch": EPOCH, "pawn": OTHER, "save_scope": SAVE,
                       "cues": [[8, 44, 20, 0, 0, 1], [9, 5, 1, 2, 3, 4]]}
         self.bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(
             return_value={"ack": {"message": "guest hurt feedback played"}}))
@@ -61,7 +65,8 @@ class ResidentHurtTests(unittest.IsolatedAsyncioTestCase):
                                                    hit_direction=[1, 2, 3])
 
     async def test_foreign_seat_previous_visit_and_special_cues_do_not_play(self):
-        await self.sync({**self.frame, "pawn": OTHER})
+        await self.sync({**self.frame, "pawn": PAWN, "save_scope": "b" * 32})
+        await self.sync({key: value for key, value in self.frame.items() if key != "save_scope"})
         await self.sync({**self.frame, "epoch": "a" * 32})
         await self.sync(scope=(SESSION, EPOCH, OBSERVATORY, OTHER))
         await self.sync({**self.frame, "cues": [[10, 2, 0, 0, 0, hurt.PSYCHE], [11, 2, 1, 0, 0, hurt.FLASH]]})

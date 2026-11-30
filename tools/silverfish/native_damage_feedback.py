@@ -33,11 +33,17 @@ def parse(fields):
         return pawn, cue
 
 
-def frame(game, epoch, pawn):
-    if game.get("state") != "hosting" or not valid_id(epoch):
+def frame(game, epoch, pawn, *, save_scope=None):
+    if (game.get("state") != "hosting" or not valid_id(epoch)
+            or (save_scope is not None and not valid_id(save_scope))):
         return None
     cues = [cue for victim, cue in game.get(KEY, ()) if victim == pawn and valid_cue(cue)]
-    return {"map": game["map"], "epoch": epoch, "pawn": pawn, "cues": cues[-LIMIT:]} if cues else None
+    if not cues:
+        return None
+    result = {"map": game["map"], "epoch": epoch, "pawn": pawn, "cues": cues[-LIMIT:]}
+    if save_scope is not None:
+        result["save_scope"] = save_scope
+    return result
 
 
 def parse_reply(raw, request):
@@ -59,19 +65,25 @@ class Playback:
             return game
         area = game.get("map")
         identity = game.get("pawns", {}).get("local", {}).get("name")
-        if (not identity or (incoming.get("map"), incoming.get("epoch")) != (area, epoch)
-                or incoming.get("pawn", identity) != identity):
+        if not identity or (incoming.get("map"), incoming.get("epoch")) != (area, epoch):
             return game
         if resident_visit:
             session, visit, selected_area, pawn = resident_visit
             selected = game.get("save_scope")
+            # The host's actor name can differ from the local pawn name after travel.
+            victim_matches = (incoming["save_scope"] == selected if "save_scope" in incoming
+                              else incoming.get("pawn") == identity)
             if (not valid_id(session) or not valid_id(selected) or (visit, selected_area, pawn) != (epoch, area, identity)
-                    or bridge.local_bridge is None or incoming.get("pawn") != identity):
+                    or bridge.local_bridge is None or not victim_matches):
                 return game
+            scope = (*resident_visit, selected)
+        else:
+            if incoming.get("pawn", identity) != identity:
+                return game
+            scope = (area, epoch, identity)
         cues = incoming.get("cues")
         if not isinstance(cues, list) or len(cues) > LIMIT:
             return game
-        scope = resident_visit or (area, epoch, identity)
         if self.scope != scope:
             self.scope, self.last = scope, {}
         latest = {}

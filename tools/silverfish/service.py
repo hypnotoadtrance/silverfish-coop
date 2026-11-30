@@ -2685,7 +2685,8 @@ class Host:
             self.voice_audio.observed(self.last_game, self.zone_epoch, resident=self.resident_native_host)
             if voice_frame := self.voice_audio.frame(self.last_game, self.zone_epoch, pawn):
                 gameplay[native_voice.KEY] = voice_frame
-            if hurt_frame := native_damage_feedback.frame(self.last_game, self.zone_epoch, pawn):
+            hurt_scope = character.replace("-", "") if self.resident_native_host else None
+            if hurt_frame := native_damage_feedback.frame(self.last_game, self.zone_epoch, pawn, save_scope=hurt_scope):
                 gameplay[native_damage_feedback.KEY] = hurt_frame
             if ground_fire := native_drum_fire.host_frame(self.last_game, self.zone_epoch):
                 gameplay[native_drum_fire.KEY] = ground_fire
