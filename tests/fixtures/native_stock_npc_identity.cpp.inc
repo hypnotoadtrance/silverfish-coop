@@ -11,6 +11,13 @@ namespace
     constexpr std::string_view stock_identity_prefix = "5346434F4F504241525445520000";
     constexpr double stock_identity_height = 262144.0;
 
+    std::string stock_buckshot_fixture(const Seat&, Role, U::AActor*, std::string_view);
+
+    bool stock_buckshot_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF");
+    }
+
     struct StockIdentityWitness
     {
         U::FWeakObjectPtr world, actor;
@@ -207,6 +214,16 @@ namespace
             const auto key = payload.substr(0, separator), verb = payload.substr(separator + 1);
             const auto number = stock_identity_number(key);
             const auto contact = std::format("npc:{}", number);
+            if (verb.starts_with("buckshot-") && stock_buckshot_fixture_enabled())
+            {
+                const bool host = role == Role::host;
+                if (!number || witness.key != key || witness.retirement_requested || request.action != (host ? 77 : 76) ||
+                    !stock_identity_actor(actor, world, host ? 3 : 1) ||
+                    (npc_identity::resolve_resident_npc(world, key) != actor &&
+                     npc_identity::resolve_resident_corpse(world, number) != actor))
+                    return "stock_buckshot_fixture_target_binding_lost";
+                return stock_buckshot_fixture(seat, role, actor, verb);
+            }
             if (!number || witness.key != key || witness.retirement_requested ||
                 !stock_identity_actor(actor, world, role == Role::host ? 3 : 1) ||
                 npc_identity::resolve_resident_npc(world, key) != actor ||
@@ -263,7 +280,8 @@ namespace
             if (!witness.retirement_requested)
             {
                 if (!stock_identity_actor(actor, world, 3) ||
-                    npc_identity::resolve_resident_npc(world, request.pawn) != actor)
+                    (npc_identity::resolve_resident_npc(world, request.pawn) != actor &&
+                     (!stock_buckshot_fixture_enabled() || npc_identity::resolve_resident_corpse(world, number) != actor)))
                     return "stock_npc_identity_host_binding_lost";
                 witness.retirement_requested = true;
                 actor->K2_DestroyActor();
