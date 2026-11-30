@@ -1568,6 +1568,57 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(client.gameplay_action.await_count, 1)
 
+    async def test_projected_pickup_handles_link_loss_on_either_side_of_roll_settlement(self):
+        epoch, origin, guid = "a" * 32, "b" * 32, "C" * 32
+        scope = ("session", epoch, OBSERVATORY, "guest pawn")
+        crate = native_loot.default_crate(OBSERVATORY)
+        claim = f"{guid}@{crate}"
+        identity = native_world_loot.crate_identity(origin, guid)
+        pending = ValueError(native_loot.CLAIM_ORIGIN_PENDING)
+        missing = service.link.LinkError("lost pickup reply")
+        result = {"picked": guid}
+        attempt = call(native_loot.CLAIM, "claim", f"{claim}@{origin}@{epoch}", defer_pickup_cue=True)
+
+        for sequence in ((missing, pending, result), (pending, missing, result),
+                         (missing, pending, missing), (pending, missing, pending)):
+            with self.subTest(sequence=sequence):
+                client = self.guest(AsyncMock())
+                client.stock_interaction_scope = Mock(return_value=scope)
+                client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True}
+                client.stock_pickup_slots = asyncio.Semaphore(1)
+                settlement = asyncio.get_running_loop().create_future()
+                client.provisional_crate_rolls[crate] = (scope, {"id": origin}, settlement)
+                pending_sent = asyncio.Event()
+                outcomes = iter(sequence)
+
+                async def reply(*args, **kwargs):
+                    outcome = next(outcomes)
+                    if outcome is pending:
+                        pending_sent.set()
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                client.gameplay_action = AsyncMock(side_effect=reply)
+                task = asyncio.create_task(
+                    client.claim_world_loot(scope, "claim", (epoch, identity), native_loot.CLAIM, claim))
+                try:
+                    await asyncio.wait_for(pending_sent.wait(), 1)
+                    await asyncio.wait_for(client.stock_pickup_slots.acquire(), 1)
+                    client.stock_pickup_slots.release()
+                    settlement.set_result(origin)
+                    if isinstance(sequence[-1], Exception):
+                        with self.assertRaises(type(sequence[-1])):
+                            await asyncio.wait_for(task, 1)
+                    else:
+                        self.assertEqual(await asyncio.wait_for(task, 1), result)
+                    self.assertEqual(client.gameplay_action.await_args_list, [attempt] * len(sequence))
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+
     async def test_pickup_waiting_for_a_request_slot_drops_input_after_travel(self):
         client = self.guest(AsyncMock())
         epoch, item = "a" * 32, "b" * 32

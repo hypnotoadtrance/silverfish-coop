@@ -9472,27 +9472,26 @@ class Client:
                     settlement, origin = acknowledgement, roll_id
                     target = f"{claim}@{origin}@{scope[1]}"
 
-        async def send():
-            async with self.stock_pickup_slots:
-                if self.stock_interaction_scope() != scope:
-                    raise ValueError("The stock pickup visit changed")
-                return await self.gameplay_action(action, operation, target, defer_pickup_cue=True)
-
-        try:
-            return await send()
-        except link.LinkError:
-            if (resident and action in (native_loot.CLAIM, resident_drops.CLAIM, native_resident_placed_pickup.ACTION)
-                    and self.stock_interaction_scope() == scope):
-                return await send()
-            raise
-        except ValueError as error:
-            if settlement is None or str(error) != native_loot.CLAIM_ORIGIN_PENDING:
-                raise
-        # Independent QUIC streams can deliver the shorter claim first. Free
-        # its request slot while waiting and retry the exact claim only once.
-        if await asyncio.shield(settlement) != origin:
-            raise ValueError("The party accepted a different stock crate roll")
-        return await send()
+        retry_link = resident and action in (
+            native_loot.CLAIM, resident_drops.CLAIM, native_resident_placed_pickup.ACTION)
+        while True:
+            try:
+                async with self.stock_pickup_slots:
+                    if self.stock_interaction_scope() != scope:
+                        raise ValueError("The stock pickup visit changed")
+                    return await self.gameplay_action(action, operation, target, defer_pickup_cue=True)
+            except link.LinkError:
+                if not retry_link or self.stock_interaction_scope() != scope:
+                    raise
+                retry_link = False
+            except ValueError as error:
+                if settlement is None or str(error) != native_loot.CLAIM_ORIGIN_PENDING:
+                    raise
+                # A claim can reach the host before the roll. Release the slot
+                # until that exact roll is accepted, independently of link loss.
+                if await asyncio.shield(settlement) != origin:
+                    raise ValueError("The party accepted a different stock crate roll")
+                settlement = None
 
     async def present_resident_crate_pickup(self, scope, operation, loot, claim, source, metadata, inventory, result):
         claimed = result.get("native_loot_claim", {})
