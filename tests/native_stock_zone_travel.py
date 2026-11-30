@@ -2733,10 +2733,10 @@ def stock_prop_pose_matches(pose, other):
                     for left, right in zip(pose["rotation"], other["rotation"], strict=True)))
 
 
-async def settled_stock_host_prop(fixture, *, host, label, accepts=lambda pose: True):
+async def settled_stock_host_prop(fixture, *, host, label, accepts=lambda pose: True, timeout=12):
     pose = previous = None
     try:
-        async with asyncio.timeout(12):
+        async with asyncio.timeout(timeout):
             while True:
                 pose = await stock_host_prop_fixture(fixture, 94)
                 ready = stock_prop_enrolled_and_free(pose, host=host) and accepts(pose)
@@ -2789,8 +2789,11 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-host-prop-held.json", {**identity, "pose": observed})
 
     dropped = await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
-    settled = await host_prop_at(fixture, dropped["pose"], settled_unheld["location"])
-    assert not settled["local_grip"] and fingerprint(client.bridge.process.profile) == initial
+    settled = await settled_stock_host_prop(
+        fixture, host=False, label="The guest's body after the host released it",
+        accepts=lambda pose: stock_prop_pose_matches(pose, dropped["pose"]),
+    )
+    assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-proof.json", {
         **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed, "dropped": settled,
     })
@@ -2840,17 +2843,11 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
             await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
         finally:
             await stock_host_prop_fixture(fixture, 95)
-        async with asyncio.timeout(6):
-            previous = held
-            while True:
-                await asyncio.sleep(.15)
-                current = await stock_host_prop_fixture(fixture, 94)
-                assert not current["held"] and not current["local_grip"], current
-                if math.dist(current["location"], previous["location"]) <= 4:
-                    break
-                previous = current
-        runtime.write_json(shared / "b-stock-host-prop-dropped.json", {**identity, "pose": current})
-        remote = await message(shared / "a-stock-host-prop-proof.json", match, timeout=12)
+        dropped = await settled_stock_host_prop(
+            fixture, host=True, label="The host's body after release", timeout=6,
+        )
+        runtime.write_json(shared / "b-stock-host-prop-dropped.json", {**identity, "pose": dropped})
+        remote = await message(shared / "a-stock-host-prop-proof.json", match, timeout=14)
         assert remote["verified"] is True
     except BaseException as error:
         failure = error
