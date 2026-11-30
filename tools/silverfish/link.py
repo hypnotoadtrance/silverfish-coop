@@ -142,7 +142,7 @@ _HEARTBEAT_TIMING_HISTORY = 256
 _HEARTBEAT_IOCP_RECEIVE_HISTORY = 8
 _MAX_GAME_PACKET = 65507
 _FRAGMENT_SIZE = 1024
-_SNAPSHOT_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
+_STREAM_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
 LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
 _FRAGMENT_HEADER = struct.Struct("!IHH")
 _COMPRESSED_FRAGMENT = 1 << 15
@@ -560,6 +560,8 @@ class _TransportStatistics:
     relay_queue_wait_over_20ms_frames: int = 0
     relay_queue_wait_over_50ms_frames: int = 0
     interaction_priority_passes: int = 0
+    large_interaction_streams_queued: int = 0
+    large_interaction_priority_passes: int = 0
     snapshot_priority_passes: int = 0
     weapon_cues_rejected_full_queue: int = 0
     prop_pose_datagrams_queued: int = 0
@@ -989,6 +991,13 @@ class _HeartbeatTimingTransport:
         return getattr(self._transport, name)
 
 
+@dataclass(slots=True)
+class _PriorityStream:
+    size: int
+    ready_at: float
+    snapshot: bool = False
+
+
 class _LinkProtocol(QuicConnectionProtocol):
     def __init__(self, stats: _TransportStatistics, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1002,9 +1011,9 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._next_packet_id = 0
         self._game_enqueued: deque[float] = deque()
         self._next_game_expiry: float | None = None
-        self._interaction_streams: dict[int, tuple[int, float]] = {}
-        self._snapshot_streams: dict[int, tuple[int, float]] = {}
-        self._snapshot_reservation_at = 0.
+        self._interaction_streams: dict[int, _PriorityStream] = {}
+        self._reserved_streams: dict[int, _PriorityStream] = {}
+        self._stream_reservation_at = 0.
         self._heartbeat_timing: _HeartbeatTimingTrace | None = None
         trace = self._quic._quic_logger
         self._packet_mix_trace = trace if isinstance(trace, _PacketMixTrace) else None
@@ -1052,25 +1061,28 @@ class _LinkProtocol(QuicConnectionProtocol):
     def _send_action_stream(self, stream_id: int, payload: bytes, *, snapshot: bool = False) -> None:
         self._quic.send_stream_data(stream_id, payload, end_stream=True)
         if self.game_access:
-            if snapshot:
-                self._snapshot_streams[stream_id] = len(payload), self._loop.time() + STATE_INTERVAL
-            elif len(payload) <= _FRAGMENT_SIZE:
-                self._interaction_streams[stream_id] = len(payload), 0.
+            size = len(payload)
+            if snapshot or size > _FRAGMENT_SIZE:
+                ready_at = self._loop.time() + (STATE_INTERVAL if snapshot else 0.)
+                self._reserved_streams[stream_id] = _PriorityStream(size, ready_at, snapshot)
+                self._stats.large_interaction_streams_queued += not snapshot
+            else:
+                self._interaction_streams[stream_id] = _PriorityStream(size, 0.)
         self.transmit()
 
-    def _ready_streams(self, tracked: dict[int, tuple[int, float]], now: float) -> set[int]:
+    def _ready_streams(self, tracked: dict[int, _PriorityStream], now: float) -> set[int]:
         ready = set()
         remaining = self._quic._remote_max_data - self._quic._remote_max_data_used
-        for stream_id, (size, ready_at) in tuple(tracked.items()):
+        for stream_id, request in tuple(tracked.items()):
             stream = self._quic._streams.get(stream_id)
             if stream is None or stream.sender.is_finished:
                 del tracked[stream_id]
                 continue
             sender = stream.sender
-            if now < ready_at or stream.is_blocked or sender.buffer_is_empty or sender.reset_pending:
+            if now < request.ready_at or stream.is_blocked or sender.buffer_is_empty or sender.reset_pending:
                 continue
-            limit = min(stream.max_stream_data_remote, sender.highest_offset + remaining, size)
-            if sender.next_offset < limit or sender.next_offset == size and sender._pending_eof:
+            limit = min(stream.max_stream_data_remote, sender.highest_offset + remaining, request.size)
+            if sender.next_offset < limit or sender.next_offset == request.size and sender._pending_eof:
                 ready.add(stream_id)
         return ready
 
@@ -1081,16 +1093,16 @@ class _LinkProtocol(QuicConnectionProtocol):
         finally:
             self._quic._datagrams_pending = pending
 
-    def _transmit_snapshot_reservation(self, stream_id: int, pending: deque[bytes], now: float) -> bool:
+    def _transmit_stream_reservation(self, stream_id: int, pending: deque[bytes], now: float) -> bool:
         quic = self._quic
         stream = quic._streams[stream_id]
         sender = stream.sender
         before = sender.next_offset, sender._pending_eof
         remote_limit = stream.max_stream_data_remote
         queue = quic._streams_queue
-        # Reserve a bounded part of one snapshot before another datagram batch.
+        # Give one large action or snapshot a bounded pass ahead of datagrams.
         # aioquic still applies the peer's flow limits and normal congestion control.
-        stream.max_stream_data_remote = min(remote_limit, before[0] + _SNAPSHOT_RESERVATION_BYTES)
+        stream.max_stream_data_remote = min(remote_limit, before[0] + _STREAM_RESERVATION_BYTES)
         quic._streams_queue = [stream]
         try:
             self._transmit_without_datagrams(pending)
@@ -1099,10 +1111,12 @@ class _LinkProtocol(QuicConnectionProtocol):
             stream.max_stream_data_remote = remote_limit
         if before == (sender.next_offset, sender._pending_eof):
             return False
-        self._stats.snapshot_priority_passes += 1
-        self._snapshot_reservation_at = now + STATE_INTERVAL
-        size, _ = self._snapshot_streams[stream_id]
-        self._snapshot_streams[stream_id] = size, self._snapshot_reservation_at
+        request = self._reserved_streams[stream_id]
+        if request.snapshot:
+            self._stats.snapshot_priority_passes += 1
+        else:
+            self._stats.large_interaction_priority_passes += 1
+        self._stream_reservation_at = request.ready_at = now + STATE_INTERVAL
         self._transmit_soon()
         return True
 
@@ -1235,7 +1249,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         now = self._loop.time()
         self._expire_game_queue(now)
         pending = self._quic._datagrams_pending
-        snapshots = self._ready_streams(self._snapshot_streams, now) if self._snapshot_streams else set()
+        reserved = self._ready_streams(self._reserved_streams, now) if self._reserved_streams else set()
         if self._interaction_streams and (ready := self._ready_streams(self._interaction_streams, now)):
             # aioquic 1.3 writes DATAGRAM frames before STREAM frames. Give a
             # small interaction a pass ahead of datagrams and bulk streams.
@@ -1248,9 +1262,9 @@ class _LinkProtocol(QuicConnectionProtocol):
                 if not self._ready_streams(self._interaction_streams, now):
                     self._transmit_soon()
                 return
-        elif pending and snapshots and now >= self._snapshot_reservation_at:
-            oldest = min(snapshots, key=lambda stream_id: (self._snapshot_streams[stream_id][1], stream_id))
-            if self._transmit_snapshot_reservation(oldest, pending, now):
+        elif pending and reserved and now >= self._stream_reservation_at:
+            oldest = min(reserved, key=lambda stream_id: (self._reserved_streams[stream_id].ready_at, stream_id))
+            if self._transmit_stream_reservation(oldest, pending, now):
                 return
         timing = self._heartbeat_timing
         trace = self._packet_mix_trace
@@ -2042,7 +2056,7 @@ class _ClientProtocol(_LinkProtocol):
         if action.abandoned:
             return
         action.abandoned = True
-        self._snapshot_streams.pop(stream_id, None)
+        self._reserved_streams.pop(stream_id, None)
         with suppress(OSError, ValueError):
             stream = self._quic._streams.get(stream_id)
             if stream is not None and stream.sender.highest_offset == 0:

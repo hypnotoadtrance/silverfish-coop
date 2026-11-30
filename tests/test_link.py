@@ -1118,7 +1118,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         game_packet = random.randbytes(link._FRAGMENT_SIZE)
         game_only_budget = 1064
         request = link._encode_action({"action": "snapshot", "zone_epoch": "9" * 32})
-        reply = random.randbytes(2 * link._SNAPSHOT_RESERVATION_BYTES)
+        reply = random.randbytes(2 * link._STREAM_RESERVATION_BYTES)
 
         for protocol, payload, budget in ((guest, request, 1200), (host, reply, 12_000)):
             with self.subTest(payload_size=len(payload)):
@@ -1174,7 +1174,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                     protocol.forward_game_packet(game_packet)
                     reschedule.reset_mock()
                     send_with_budget(budget)
-                    self.assertEqual(stream.sender.highest_offset, min(len(payload), link._SNAPSHOT_RESERVATION_BYTES))
+                    self.assertEqual(stream.sender.highest_offset, min(len(payload), link._STREAM_RESERVATION_BYTES))
                     self.assertEqual(stream.max_stream_data_remote, remote_limit)
                     self.assertEqual(len(pending), 1)
                     self.assertEqual(protocol._stats.snapshot_priority_passes, 1)
@@ -1184,6 +1184,64 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(pending)
                     self.assertFalse(protocol._game_enqueued)
                     self.assertEqual(protocol._stats.snapshot_priority_passes, 1)
+
+    async def test_large_interaction_makes_progress_before_game_queue_and_shares_snapshot_budget(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.host._protocols[self.request["guest_id"]]
+        quic = protocol._quic
+        game_packet = secrets.token_bytes(link._FRAGMENT_SIZE)
+        reply = link._encode_action({"ok": True, "result": {"inventory_row": "x" * 1300}})
+        snapshot = bytes(link._STREAM_RESERVATION_BYTES * 2)
+        self.assertGreater(len(reply), link._FRAGMENT_SIZE)
+        pending = quic._datagrams_pending
+        now = protocol._loop.time()
+
+        def send_with_budget(byte_count):
+            with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + byte_count):
+                protocol.transmit()
+
+        with (patch.object(protocol._loop, "time", return_value=now) as clock,
+              patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+              patch.object(quic, "_write_ack_frame"),
+              patch.object(quic, "_write_connection_limits"),
+              patch.object(protocol._transport, "sendto"),
+              patch.object(protocol, "_transmit_soon")):
+            snapshot_id = quic.get_next_available_stream_id()
+            action_budget = len(game_packet) + link._FRAGMENT_HEADER.size + 33
+            with patch.object(protocol, "transmit"):
+                protocol._send_action_stream(snapshot_id, snapshot, snapshot=True)
+                action_id = quic.get_next_available_stream_id()
+                protocol._send_action_stream(action_id, reply)
+            protocol.forward_game_packet(game_packet)
+            initial = list(pending)
+            action = quic._streams[action_id].sender
+            snapshot_sender = quic._streams[snapshot_id].sender
+
+            send_with_budget(action_budget)
+            self.assertGreater(action.highest_offset, 0)
+            self.assertEqual(snapshot_sender.highest_offset, 0)
+            self.assertEqual(list(pending), initial)
+            self.assertEqual(protocol._stats.large_interaction_priority_passes, 1)
+
+            # The same wall-clock interval keeps game datagrams eligible even
+            # with a pending tail on the reliable reply.
+            send_with_budget(action_budget)
+            self.assertFalse(pending)
+            self.assertEqual(protocol._stats.large_interaction_priority_passes, 1)
+            held_offset = action.highest_offset
+
+            # The next slot goes to the older eligible snapshot and remains bounded.
+            clock.return_value += link.STATE_INTERVAL + .001
+            protocol.forward_game_packet(game_packet)
+            send_with_budget(12_000)
+            self.assertEqual(snapshot_sender.highest_offset, link._STREAM_RESERVATION_BYTES)
+            self.assertEqual(action.highest_offset, held_offset)
+            self.assertEqual(protocol._stats.snapshot_priority_passes, 1)
+            self.assertEqual(len(pending), 1)
+
+            send_with_budget(action_budget)
+            self.assertFalse(pending)
+            self.assertFalse(protocol._game_enqueued)
 
     async def test_flow_blocked_interaction_leaves_relay_datagrams_eligible(self):
         self.assertTrue((await self.connect_guest())["accepted"])

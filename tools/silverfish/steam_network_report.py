@@ -41,6 +41,8 @@ LINK_COUNTERS = (
     "snapshot_replies_queued",
     "snapshot_client_timeouts",
     "snapshot_priority_passes",
+    "large_interaction_streams_queued",
+    "large_interaction_priority_passes",
     "snapshot_plaintext_bytes",
     "snapshot_encoded_bytes",
     "snapshot_received_bytes",
