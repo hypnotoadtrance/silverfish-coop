@@ -34,15 +34,16 @@ namespace silverfish::native_stock_host_guest_prop
         unsigned runtime{};
     };
 
+    struct BodyPose
+    {
+        Vector location{}, rotation{}, velocity{}, spin{};
+    };
+
     struct Pose
     {
         std::uint64_t sequence{};
         Vector location{}, rotation{};
-    };
-
-    struct BodyPose
-    {
-        Vector location{}, rotation{}, velocity{}, spin{};
+        std::optional<BodyPose> solved;
     };
 
     struct Release

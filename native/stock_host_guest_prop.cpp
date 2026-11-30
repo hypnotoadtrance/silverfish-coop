@@ -487,7 +487,8 @@ namespace
         }
     };
 
-    std::string_view apply_handoff(const Grip& grip, U::UWorld* world, const carry::BodyPose& pose)
+    std::string_view apply_body_pose(const Grip& grip, U::UWorld* world, const carry::BodyPose& pose,
+                                     bool correct_drift = false)
     {
         if (!bounded(pose.location, 1e7) || !bounded(pose.rotation, 360.) ||
             !bounded(pose.velocity, max_linear) || !bounded(pose.spin, max_angular)) return "invalid-pose";
@@ -498,7 +499,9 @@ namespace
         if (!simulating(body)) return "body-not-simulating";
         const auto prior = read_body(body);
         if (!prior) return "prior-body-unavailable";
-        if (distance(prior->location, pose.location) > handoff_offset) return "too-far-from-host-body";
+        const auto offset = distance(prior->location, pose.location);
+        if (offset > handoff_offset) return "too-far-from-host-body";
+        if (correct_drift && offset <= 3. && angles_near(prior->rotation, pose.rotation)) return {};
         BodyWriter writer{body};
         if (!writer.qualified()) return "body-writer-schema";
         if (writer.apply(pose)) return {};
@@ -745,7 +748,7 @@ namespace silverfish::native_stock_host_guest_prop
         if (grip.expires <= now || grip.release_attempts || !held(grip, scope.world))
             return {"native_prop_carry_wrong_holder"};
         const bool handoff_requested = !grip.corpse && request.solved.has_value();
-        const auto handoff_failure = handoff_requested ? apply_handoff(grip, scope.world, *request.solved) : std::string_view{};
+        const auto handoff_failure = handoff_requested ? apply_body_pose(grip, scope.world, *request.solved) : std::string_view{};
         if (!finish_grip(grip, scope.world, request.throwing ? Edge::throwing : Edge::drop, request.pitch, request.yaw))
         {
             grip.expires = now;
@@ -810,6 +813,8 @@ namespace silverfish::native_stock_host_guest_prop
             grip.next_pose = now + pose_interval;
             if (!set_handle_target(grip.handle.Get(), *pose))
                 grip.expires = now;
+            else if (pose->solved && !grip.corpse && !grip.flare && !grip.authored_item)
+                (void)apply_body_pose(grip, current_world, *pose->solved, true);
         }
     }
 

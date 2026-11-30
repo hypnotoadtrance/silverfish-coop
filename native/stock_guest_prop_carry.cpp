@@ -73,6 +73,7 @@ namespace
         unsigned corpse{}, runtime{};
         std::uint64_t sequence{};
         std::optional<Pose> sample;
+        std::optional<ReleasePose> solved;
         Clock::time_point next_sample{};
         bool unread{}, flare{}, authored_item{};
     };
@@ -283,6 +284,14 @@ namespace
         return std::format("{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}", x, y, z, pitch, yaw, roll);
     }
 
+    std::string body_columns(const ReleasePose& body)
+    {
+        const auto [dx, dy, dz] = body.velocity;
+        const auto [rx, ry, rz] = body.spin;
+        return pose_columns(body.pose) +
+            std::format("\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}", dx, dy, dz, rx, ry, rz);
+    }
+
     std::uint64_t emit(U::UObject* pawn, std::string_view action, const Grip& current,
                       const Axes& position, const std::optional<ReleasePose>& released = {})
     {
@@ -299,13 +308,7 @@ namespace
             else if (current.runtime) row.append(std::format("\truntime:{}", current.runtime));
             else row.append("\t").append(current.placement);
         }
-        if (released)
-        {
-            const auto [dx, dy, dz] = released->velocity;
-            const auto [rx, ry, rz] = released->spin;
-            row.append("\t").append(pose_columns(released->pose))
-                .append(std::format("\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}\t{:.1f}", dx, dy, dz, rx, ry, rz));
-        }
+        if (released) row.append("\t").append(body_columns(*released));
         edges.emplace_back(std::move(row));
         sequence = id;
         return id;
@@ -405,6 +408,8 @@ namespace
         const auto sample = capture_target(grip->handle.Get());
         if (!sample) return;
         grip->sample = sample;
+        grip->solved = (!grip->corpse && !grip->flare && !grip->authored_item)
+            ? capture_release(grip->root.Get()) : std::nullopt;
         grip->unread = true;
     }
 
@@ -614,7 +619,9 @@ namespace silverfish::native_stock_guest_prop_carry
     {
         if (!same_visit(world) || !grip || !grip->unread || !grip->sample || !body_held(*grip, scope->pawn.Get())) return {};
         grip->unread = false;
-        return std::format("{}\t{}\t{}", scope->pawn_name, grip->sequence, pose_columns(*grip->sample));
+        auto row = std::format("{}\t{}\t{}", scope->pawn_name, grip->sequence, pose_columns(*grip->sample));
+        if (grip->solved) row.append("\t").append(body_columns(*grip->solved));
+        return row;
     }
 
     std::optional<FilterTarget> filter_target(U::UWorld* world, std::uint64_t sequence, std::string_view actor_name)

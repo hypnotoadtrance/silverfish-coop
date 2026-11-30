@@ -174,7 +174,7 @@ namespace
     constexpr std::size_t resident_melee_body_limit = 768;
     namespace melee = silverfish::native_guest_melee;
     constexpr std::size_t input_capacity = 64;
-    constexpr std::uint32_t prop_poses_limit = 4 * 257;
+    constexpr std::uint32_t prop_poses_limit = 4 * 400;
     constexpr std::uint32_t avatar_poses_limit = 512;
     constexpr std::uint32_t resident_avatar_poses_limit = 1024;
     constexpr std::uint32_t local_prop_pose_limit = 768;
@@ -5681,6 +5681,16 @@ namespace
         return result;
     }
 
+    std::optional<host_prop::BodyPose> parse_prop_body(std::span<const std::string_view, 12> fields)
+    {
+        const auto location = parse_prop_axes(fields.subspan<0, 3>(), 1.0e7);
+        const auto rotation = parse_prop_axes(fields.subspan<3, 3>(), 360);
+        const auto velocity = parse_prop_axes(fields.subspan<6, 3>(), 6000);
+        const auto spin = parse_prop_axes(fields.subspan<9, 3>(), 7200);
+        if (!location || !rotation || !velocity || !spin) return {};
+        return host_prop::BodyPose{*location, *rotation, *velocity, *spin};
+    }
+
     void append_resident_host_prop(std::string& frame, RC::Unreal::UWorld* world)
     {
         std::string latest;
@@ -5692,15 +5702,19 @@ namespace
         for (int index = 0; index < 4 && !records.empty(); ++index)
         {
             const auto newline = records.find('\n');
-            const auto fields = split_fixed_fields<8>(records.substr(0, newline), '\t');
+            const auto row = records.substr(0, newline);
+            const auto full = split_fixed_fields<20>(row, '\t');
+            const auto target = full ? std::nullopt : split_fixed_fields<8>(row, '\t');
             records.remove_prefix(newline == records.npos ? records.size() : newline + 1);
-            if (!fields || !native_scope_id((*fields)[0])) continue;
-            const auto sequence = unsigned_field((*fields)[1]);
-            const auto axes = std::span{*fields};
-            const auto location = parse_prop_axes(axes.subspan<2, 3>(), 1.0e7);
-            const auto rotation = parse_prop_axes(axes.subspan<5, 3>(), 360);
-            if (sequence && *sequence > 0 && *sequence < (1ll << 53) && location && rotation)
-                host_prop::queue_pose((*fields)[0], {static_cast<std::uint64_t>(*sequence), *location, *rotation});
+            if (!full && !target) continue;
+            const auto fields = full ? std::span{*full}.first<8>() : std::span{*target};
+            if (!native_scope_id(fields[0])) continue;
+            const auto sequence = unsigned_field(fields[1]);
+            const auto location = parse_prop_axes(fields.subspan<2, 3>(), 1.0e7);
+            const auto rotation = parse_prop_axes(fields.subspan<5, 3>(), 360);
+            const auto solved = full ? parse_prop_body(std::span{*full}.subspan<8, 12>()) : std::nullopt;
+            if (sequence && *sequence > 0 && *sequence < (1ll << 53) && location && rotation && (!full || solved))
+                host_prop::queue_pose(fields[0], {static_cast<std::uint64_t>(*sequence), *location, *rotation, solved});
         }
         host_prop::tick(world);
         frame.append(host_prop::held_rows(world));
@@ -5800,12 +5814,8 @@ namespace
             std::optional<host_prop::BodyPose> solved;
             if (fields.size() == prop_handoff_fields)
             {
-                const auto location = parse_prop_axes(fields.subspan(8, 3).first<3>(), 1.0e7);
-                const auto rotation = parse_prop_axes(fields.subspan(11, 3).first<3>(), 360);
-                const auto velocity = parse_prop_axes(fields.subspan(14, 3).first<3>(), 6000);
-                const auto spin = parse_prop_axes(fields.subspan(17, 3).first<3>(), 7200);
-                if (!location || !rotation || !velocity || !spin) return reply("stock_prop_carry_release_pose");
-                solved = host_prop::BodyPose{*location, *rotation, *velocity, *spin};
+                solved = parse_prop_body(fields.subspan(8, 12).first<12>());
+                if (!solved) return reply("stock_prop_carry_release_pose");
             }
             result = host_prop::release(seat, {serial, fields[4] == "throw", *pitch, *yaw, solved});
         }

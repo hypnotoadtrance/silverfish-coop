@@ -58,16 +58,19 @@ class CarrierPoseTests(unittest.TestCase):
         bridge = SimpleNamespace(local_bridge=Mock())
         bridge.local_bridge.publish_prop_poses.return_value = True
 
-        def apply(number, *, scope=epoch, holder=lease):
-            data = carry.pack_pose(scope, holder, number, position)
-            self.assertEqual(len(data), 58)
-            self.assertEqual(carry.unpack_pose(data), (scope, holder, number, position))
+        body = (398.7, -42.5, 2280.6, 5.4, -103.2, 2.0, -300, 10, 80, 5, -360, 0)
+
+        def apply(number, *, scope=epoch, holder=lease, solved=()):
+            data = carry.pack_pose(scope, holder, number, position, solved)
+            expected = (scope, holder, number, position)
+            self.assertEqual(len(data), 88 if solved else 58)
+            self.assertEqual(carry.unpack_pose(data), (*expected, solved) if solved else expected)
             host.apply_pose(bridge, character, *carry.unpack_pose(data))
 
         with (patch.object(host, "_pawn", return_value="guest pawn"),
               patch.object(carry.time, "monotonic", return_value=2)):
             apply(1)
-            apply(3)
+            apply(3, solved=body)
             for stale in (2, 3):
                 with self.assertRaisesRegex(party.RuleError, "stale_pose"):
                     apply(stale)
@@ -82,7 +85,12 @@ class CarrierPoseTests(unittest.TestCase):
 
         frames = bridge.local_bridge.publish_prop_poses
         self.assertEqual(frames.call_count, 2)
-        self.assertEqual(frames.call_args.args[0].split("\t")[:3], [lease, "3", "400.1"])
+        row = frames.call_args.args[0].strip().split("\t")
+        self.assertEqual(row[:3], [lease, "3", "400.1"])
+        self.assertEqual(tuple(map(float, row[8:])), body)
+        invalid_velocity = (*body[:6], 6001, *body[7:])
+        with self.assertRaisesRegex(ValueError, "coordinates"):
+            carry.pack_pose(epoch, lease, 6, position, invalid_velocity)
         with self.assertRaisesRegex(ValueError, "frame length"):
             carry.unpack_pose(b"short")
 
@@ -524,6 +532,25 @@ class GuestPoseTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(guest.filter_job)
             self.assertEqual(guest.filter_version, 0)
             bridge.command.assert_not_awaited()
+
+    async def test_local_solved_body_samples_use_the_same_pose_cadence(self):
+        epoch, lease = "a" * 32, "b" * 32
+        transport = SimpleNamespace(game_access=True, send_prop_pose=Mock(return_value=True))
+        game = {"state": "connected", "map": "/Game/Test", "pawns": {"local": {"name": "local pawn"}}}
+        worker = SimpleNamespace(zone_epoch=epoch, expected_zone=game["map"],
+                                 needs_travel=False, server_transitioning=False,
+                                 gameplay={carry.POSE_DATAGRAM: True}, transport=transport, last_game=game)
+        guest = carry.Guest(worker)
+        guest.epoch, guest.lease, guest.grab = epoch, lease, 4
+        target = (400, 100, 80, 0, 45, 0)
+        body = (380, 103, 79, 0, 40, 1, 20, -3, 0, 5, -10, 0)
+        frame = "\t".join(map(str, ("local pawn", 4, *target, *body))).encode("ascii")
+        guest._forward_local_pose(frame, 2)
+        guest._forward_local_pose(frame, 2.02)
+        guest._forward_local_pose(frame, 2.06)
+        self.assertEqual([carry.unpack_pose(sent.args[0]) for sent in transport.send_prop_pose.call_args_list], [
+            (epoch, lease, 1, target, body), (epoch, lease, 2, target, body),
+        ])
 
     async def test_local_samples_can_move_the_current_grip_between_status_frames(self):
         epoch, lease = "a" * 32, "b" * 32

@@ -53,6 +53,7 @@ _RELEASE_FAILURES = {
     "too-far-from-host-body", "body-writer-schema", "body-readback",
 }
 _POSE_FRAME = Struct("!16s16sQiiihhh")
+_BODY_FRAME = Struct("!iiihhhhhhhhh")
 _LOCAL_POSE_INTERVAL = STATE_INTERVAL
 
 
@@ -79,16 +80,26 @@ def _token(value):
     return isinstance(value, str) and party.REQUEST_ID.fullmatch(value)
 
 
-def pack_pose(epoch, lease, sequence, position):
-    return _POSE_FRAME.pack(bytes.fromhex(epoch), bytes.fromhex(lease), _serial(sequence),
-                            *(round(axis * 10) for axis in _numbers(position, _POSE_LIMITS)))
+def pack_pose(epoch, lease, sequence, position, solved=()):
+    target = _POSE_FRAME.pack(bytes.fromhex(epoch), bytes.fromhex(lease), _serial(sequence),
+                              *(round(axis * 10) for axis in _numbers(position, _POSE_LIMITS)))
+    if not solved:
+        return target
+    body = _numbers(solved, _RELEASE_LIMITS)
+    return target + _BODY_FRAME.pack(*(round(axis * 10) for axis in body[:6]),
+                                    *(round(axis) for axis in body[6:]))
 
 
 def unpack_pose(frame):
-    if len(frame) != _POSE_FRAME.size:
+    if len(frame) not in (_POSE_FRAME.size, _POSE_FRAME.size + _BODY_FRAME.size):
         raise ValueError("Invalid physics carry frame length")
-    epoch, lease, sequence, *position = _POSE_FRAME.unpack(frame)
-    return epoch.hex(), lease.hex(), _serial(sequence), _numbers((axis / 10 for axis in position), _POSE_LIMITS)
+    epoch, lease, sequence, *position = _POSE_FRAME.unpack_from(frame)
+    target = epoch.hex(), lease.hex(), _serial(sequence), _numbers((axis / 10 for axis in position), _POSE_LIMITS)
+    if len(frame) == _POSE_FRAME.size:
+        return target
+    body = _BODY_FRAME.unpack_from(frame, _POSE_FRAME.size)
+    solved = (*[axis / 10 for axis in body[:6]], *body[6:])
+    return (*target, _numbers(solved, _RELEASE_LIMITS))
 
 
 def _corpse(fields):
@@ -401,7 +412,7 @@ class Host:
         self.apply_pose(bridge, character, epoch, lease, _serial(raw_sequence), _numbers(coordinates, _POSE_LIMITS))
         return {"ok": True}
 
-    def apply_pose(self, bridge, character, epoch, lease, sequence, position):
+    def apply_pose(self, bridge, character, epoch, lease, sequence, position, solved=()):
         from .runtime import write_text
 
         self._reset()
@@ -418,7 +429,7 @@ class Host:
         # The worker's periodic pawn snapshot can trail the actual carrier while running.
         allowed = {entry["lease"] for entry in self.holders.values() if entry["deadline"] > now}
         poses = {key: value for key, value in self.poses.items() if key in allowed}
-        poses[lease] = "\t".join((lease, str(sequence), *(str(axis) for axis in position)))
+        poses[lease] = "\t".join((lease, str(sequence), *(str(axis) for axis in (*position, *solved))))
         frame = "\n".join(poses.values()) + "\n"
         if bridge.local_bridge is None:
             # External test workers have no process-local bridge.
@@ -570,14 +581,14 @@ class Guest:
         self.filter_version = version
         self.filter_job = asyncio.create_task(self._arm_filter(confirmation, local_actor, seen))
 
-    def _send_pose(self, position, now, interval):
+    def _send_pose(self, position, now, interval, solved=()):
         service = self.service
         if (now < self.next_pose or self.pose is not None and not self.pose.done()
-                or position == self.last_pose and now < self.pose_heartbeat):
+                or not solved and position == self.last_pose and now < self.pose_heartbeat):
             return
         self.next_pose, self.sample = now + interval, self.sample + 1
         if service.gameplay.get(POSE_DATAGRAM) is True:
-            if not service.transport.send_prop_pose(pack_pose(self.epoch, self.lease, self.sample, position)):
+            if not service.transport.send_prop_pose(pack_pose(self.epoch, self.lease, self.sample, position, solved)):
                 return
         else:
             target = "@".join((self.epoch, self.lease, str(self.sample), *(f"{axis:.1f}" for axis in position)))
@@ -598,13 +609,14 @@ class Guest:
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         try:
             fields = frame.decode("ascii").split("\t")
-            if len(fields) != 8 or fields[0] != pawn or _serial(fields[1]) != self.grab:
+            if len(fields) not in (8, 20) or fields[0] != pawn or _serial(fields[1]) != self.grab:
                 return
-            position = _numbers(fields[2:], _POSE_LIMITS)
+            position = _numbers(fields[2:8], _POSE_LIMITS)
+            solved = _numbers(fields[8:], _RELEASE_LIMITS) if len(fields) == 20 else ()
         except ValueError:
             return
         self.last_local_sample = now
-        self._send_pose(position, now, _LOCAL_POSE_INTERVAL)
+        self._send_pose(position, now, _LOCAL_POSE_INTERVAL, solved)
 
     async def stream_local_poses(self):
         mailbox = self.service.bridge.local_bridge
