@@ -37,7 +37,9 @@ CABINET_ROLL_PREIMAGE = (
 CABINET_GROUND_STEM = "stock-streamed-runtime-small-cabinet-ground"
 CABINET_STANCE_ANGLES = (0, 30, -30, 55, -55)
 CABINET_GROUND_TOLERANCE = 35.
+CABINET_PICKUP_STANCE_TOLERANCE = 3.
 CABINET_APPROACH_REFUSED = {b"door_fixture_stock_focus_missed_exact_knob", b"door_fixture_guest_not_at_knob"}
+CABINET_PICKUP_RETRY = {"door_fixture_guest_input_not_ready", "door_fixture_stock_input_not_ready"}
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
 CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_3"
 COMPLETE = "b-stock-crate-proof.json"
@@ -748,8 +750,13 @@ async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, l
 
 
 async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, phase, before=None,
-                                        *, stem="stock-streamed-runtime-crate"):
+                                        *, stem="stock-streamed-runtime-crate", opening=None):
     item, projected = select_claim(roll)
+    if before and "opening" in before:
+        assert (before["guid"], before["projection"]) == (item["guid"], projected), before
+        opening = before["opening"]
+    cabinet = roll["crate"].startswith(RUNTIME_SMALL_CABINET)
+    assert (opening is not None) == cabinet, (roll["crate"], opening)
     scope = (identity["session"], identity["visit"], identity["map"], identity["pawn"])
     projection_epoch = client.world_loot.epoch
 
@@ -765,16 +772,16 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
 
     replica = await wait_for(current_projection, "the exact streamed crate projection for stock focus", timeout=2)
     actor = replica["actor"]
-    candidates = (before["side"],) if before else range(8)
+    candidates = (None,) if cabinet else (before["side"],) if before else range(8)
     action = "pickup-press" if before else "pickup-check"
     accepted = PRESSED.decode("ascii") if before else "stock_focus_matched"
     attempts = []
     selected = None
     clock = asyncio.get_running_loop().time
-    deadline = clock() + 1.2
+    deadline = clock() + (2. if cabinet else 1.2)
     try:
         for side in candidates:
-            verb = f"{action}-{side}"
+            verb = f"cabinet-{action}" if cabinet else f"{action}-{side}"
             while True:
                 # Primary status rows omit loot projections. Native action 197 still validates the actual actor.
                 if current := current_projection():
@@ -784,28 +791,40 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
                 observation = {"side": side, "input": verb, "actor": actor, "readback": raw,
                                "requested_unix": requested}
                 attempts.append(observation)
-                if raw == "runtime_crate_fixture_pickup_projection_unavailable":
+                if raw == "runtime_crate_fixture_pickup_projection_unavailable" or (cabinet and (
+                    raw == "runtime_crate_fixture_cabinet_pickup_owner_waiting"
+                    or raw.startswith("runtime_crate_fixture_cabinet_pickup_stance_waiting\t")
+                )):
                     if clock() >= deadline:
                         break
                     await asyncio.sleep(.08)
                     continue
                 if raw.startswith("crate_fixture_stock_approach_not_found:"):
+                    assert not cabinet, raw
                     break
                 fields = raw.split("\t")
-                assert len(fields) == 5 and fields[0] == "runtime-crate-pickup-focus", raw
+                expected = (6, "runtime-crate-cabinet-pickup-focus") if cabinet else (5, "runtime-crate-pickup-focus")
+                assert (len(fields), fields[0]) == expected, raw
                 _, result, hit, *positions = fields
-                approach, target = (tuple(map(float, value.split(","))) for value in positions)
+                approach, target, *eye = (tuple(map(float, value.split(","))) for value in positions)
                 assert all(len(point) == 3 and all(map(math.isfinite, point)) for point in (approach, target)), raw
                 observation.update(approach=approach, target=target, focus=hit)
+                if cabinet:
+                    assert len(eye[0]) == 3 and all(map(math.isfinite, eye[0])), raw
+                    assert math.dist(opening["position"], approach) <= CABINET_PICKUP_STANCE_TOLERANCE, (opening, observation)
+                    assert math.dist(opening["eye"], eye[0]) <= CABINET_PICKUP_STANCE_TOLERANCE, (opening, observation)
+                    observation.update(eye=eye[0], opening=opening, guid=item["guid"], projection=projected)
                 if before:
-                    assert math.dist(before["approach"], approach) <= 3., (before, observation)
+                    if not cabinet:
+                        assert math.dist(before["approach"], approach) <= 3., (before, observation)
                     assert math.dist(before["target"], target) <= .5, (before, observation)
                 if result == accepted:
                     assert hit == actor.rsplit(".", 1)[-1] + ".Box", (actor, raw)
                     selected = observation
                     break
-                assert result in {"door_fixture_stock_focus_missed_exact_knob", "door_fixture_guest_not_at_knob"}, raw
-                if not before or clock() >= deadline:
+                assert (result.encode("ascii") in CABINET_APPROACH_REFUSED
+                        or (cabinet and result in CABINET_PICKUP_RETRY)), raw
+                if not (before or cabinet) or clock() >= deadline:
                     break
                 # Reuse the collision-checked stance while the stock lid opens. The host can
                 # restore its staged guest position between samples.
@@ -922,7 +941,7 @@ async def cabinet_press(shared, fixture, identity, crate, stem, stage):
             witness.update(observed_actor=fields[2], observed_component=fields[3],
                            position=cabinet_position(fields[4:7]), facing=cabinet_position(fields[7:10]),
                            eye=cabinet_position(fields[10:13]), target=cabinet_position(fields[13:16]))
-            assert math.dist(witness["position"], stage["position"]) < 35., (stage, row)
+            assert math.dist(witness["position"], stage["position"]) <= CABINET_PICKUP_STANCE_TOLERANCE, (stage, row)
             result = fields[1].encode("ascii")
         else:
             result = raw
@@ -935,7 +954,7 @@ async def cabinet_press(shared, fixture, identity, crate, stem, stage):
     runtime.write_json(shared / f"a-{stem}-press-{stage['stance']}.json", row)
     # An exact-press ambiguity or ownership change may have dispatched; never choose another angle in that case.
     assert result == PRESSED or result in RETRY, row
-    return result
+    return result, witness if result == PRESSED else None
 
 
 async def cabinet_ground(fixture, identity, *, host_pawn=None, client=None, original=None):
@@ -1065,10 +1084,11 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
             if cabinet and "position" not in stage:
                 assert stage["raw"].startswith("crate_fixture_stock_approach_not_found:"), stage
                 continue
-            await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
+            await await_stock_guest_prop_approach(client, stage["position"], identity=identity,
+                                                  tolerance=CABINET_PICKUP_STANCE_TOLERANCE if cabinet else 35.,
                                                   label="the exact runtime crate approach")
             if cabinet:
-                pressed = await cabinet_press(shared, fixture, identity, crate, stem, stage)
+                pressed, opening = await cabinet_press(shared, fixture, identity, crate, stem, stage)
                 if pressed == PRESSED:
                     break
                 continue
@@ -1101,7 +1121,8 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
     if stream:
         if cabinet:
             doors["open"] = await wait_for_small_cabinet_doors(fixture, crate)
-        focus_before = await streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, "before-hide", stem=stem)
+        focus_before = await streamed_runtime_pickup_focus(
+            shared, fixture, client, identity, roll, "before-hide", stem=stem, opening=opening if cabinet else None)
         assert focus_before, f"The {stem} item had no exact stock pickup focus before hiding the level"
         away = await wait_message(shared, f"b-{stem}-hide-ready.json", identity)
         await await_stock_guest_prop_approach(client, away["position"], identity=identity, tolerance=35,
@@ -1117,7 +1138,10 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
         await stream.visible_actor()
         runtime.write_json(shared / f"a-{stem}-visible.json", {**identity, "level": level})
         stage = await wait_message(shared, f"b-{stem}-claim-stage.json", identity)
-        await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
+        if cabinet:
+            assert math.dist(stage["position"], opening["position"]) <= CABINET_PICKUP_STANCE_TOLERANCE, stage
+        await await_stock_guest_prop_approach(client, opening["position"] if cabinet else stage["position"],
+                                              identity=identity, tolerance=CABINET_PICKUP_STANCE_TOLERANCE if cabinet else 35.,
                                               label="the same streamed crate pickup approach")
         await wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll, stem)
         if cabinet:
@@ -1229,6 +1253,8 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
                 assert (pressed["stance"], pressed["front_angle"]) == (side, CABINET_STANCE_ANGLES[side]), pressed
                 result = pressed["result"].encode("ascii")
                 if result == PRESSED:
+                    opening = pressed["attempts"][-1]
+                    assert math.dist(opening["position"], position) <= CABINET_PICKUP_STANCE_TOLERANCE, (opening, stage)
                     break
                 assert result in RETRY, pressed
         else:
@@ -1256,6 +1282,14 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         guest = await wait_message(shared, f"a-{stem}-adopted.json", identity)
         assert guest["roll"] == roll and len(guest["projected"]) == len(roll["items"]), guest
         if level:
+            if cabinet:
+                focused = await wait_message(shared, f"a-{stem}-focus-before-hide.json", identity)
+                item, projection = select_claim(roll)
+                assert (focused["crate"], focused["guid"], focused["projection"]) == (
+                    crate, item["guid"], projection), focused
+                selected = focused["selected"]
+                assert (selected and selected["opening"] == opening and selected["guid"] == item["guid"]
+                        and selected["projection"] == projection and selected["input"] == "cabinet-pickup-check"), focused
             position = await runtime_crate_stage(fixture, pawn, "restore-stream")
             assert math.dist(position, spawned_position) > 1000., (position, spawned)
             runtime.write_json(shared / f"b-{stem}-hide-ready.json", {**identity, "position": position})
@@ -1265,6 +1299,8 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
             assert visible["level"] == level, visible
             position = await runtime_crate_stage(fixture, pawn, "stage-claim")
             assert math.dist(position, open_approach) < 35., (position, open_approach)
+            if cabinet:
+                assert math.dist(position, opening["position"]) <= CABINET_PICKUP_STANCE_TOLERANCE, (position, opening)
             runtime.write_json(shared / f"b-{stem}-claim-stage.json", {
                 **identity, "position": position, "open_approach": open_approach,
             })

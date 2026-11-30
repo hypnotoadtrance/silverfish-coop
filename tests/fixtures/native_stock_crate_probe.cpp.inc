@@ -28,6 +28,7 @@ namespace
     namespace crate_dispatch = silverfish::fixture::stock_crate_dispatch_timing;
     constexpr std::string_view stock_crate_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr std::string_view stock_crossroads_crate_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr auto runtime_cabinet_ammo_class = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
     constexpr auto stock_crate_flag = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF";
 
     bool stock_fixture_publish_guest_pose(const Seat&, U::AActor*);
@@ -473,6 +474,18 @@ namespace
         bool cabinet{};
     } runtime_crate_fixture;
 
+    struct CabinetOpeningStance
+    {
+        U::FWeakObjectPtr world, pawn, save, driver, camera, level;
+        std::string crate;
+        U::FVector position;
+        FixtureVector eye{};
+        FixtureVector pickup_target{};
+        bool focused{}, terminal{};
+    } cabinet_opening_stance;
+
+    constexpr double cabinet_pickup_stance_tolerance = 3.;
+
     std::string runtime_cabinet_ground(U::AActor* pawn)
     {
         auto* movement = object_field(pawn, STR("CharacterMovement"));
@@ -499,10 +512,9 @@ namespace
     std::string stock_small_cabinet_roll_setup(U::UObject* crate, bool host)
     {
         constexpr auto item_base_path = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
-        constexpr auto ammo_path = STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
         constexpr double prepared_value = 128.;
         auto* item_base = find<U::UClass>(item_base_path);
-        auto* ammo = find<U::UClass>(ammo_path);
+        auto* ammo = find<U::UClass>(runtime_cabinet_ammo_class);
         auto* ammo_defaults = ammo ? ammo->GetClassDefaultObject().Get() : nullptr;
         const auto item_value = field<U::FIntProperty>(ammo_defaults, STR("Value"));
         const auto item_units = field<U::FIntProperty>(ammo_defaults, STR("Ammo"));
@@ -612,7 +624,7 @@ namespace
         if (current != (host ? previous : prepared_value))
             return "runtime_crate_fixture_cabinet_expected_value_readback_unverified";
         return std::format("runtime-crate-cabinet-roll-setup\t{}\t{}\t{:.17g}\t{}\t{:.17g}\t{:.17g}\t{}\t{}\t{:016x}",
-            host ? "host" : "guest", RC::to_utf8_string(ammo_path), selected_weight, item_expected_value,
+            host ? "host" : "guest", RC::to_utf8_string(runtime_cabinet_ammo_class), selected_weight, item_expected_value,
             previous, current, count, active->Num(), table_signature);
     }
 
@@ -655,10 +667,42 @@ namespace
     std::string stock_runtime_crate_pickup(const Seat& seat, const ZoneFixtureRequest& request, U::UWorld* world,
         U::AActor* pawn, std::string_view verb, std::string_view name)
     {
+        const bool cabinet_check = verb == "cabinet-pickup-check", cabinet_press = verb == "cabinet-pickup-press";
+        const bool cabinet = cabinet_check || cabinet_press;
+        auto& opening = cabinet_opening_stance;
+        std::optional<FixtureVector> eye;
+        if (cabinet)
+        {
+            auto* camera = object_field(pawn, STR("Camera"));
+            if (opening.world.Get() != world || opening.pawn.Get() != pawn ||
+                !live(opening.save.Get()) || opening.save.Get() != object_field(pawn, STR("Save")) ||
+                !live(opening.driver.Get()) || opening.driver.Get() != seat.driver.Get() ||
+                !live(camera) || camera->GetOuterPrivate() != pawn || opening.camera.Get() != camera ||
+                opening.terminal || (cabinet_press && !opening.focused))
+                return "runtime_crate_fixture_cabinet_pickup_stance_unavailable";
+            auto* crate = U::Cast<U::AActor>(silverfish::shared_loot::find_resident_crate(world, opening.crate));
+            if (!live(crate) || !bool_field(crate, STR("Looted"), true))
+                return "runtime_crate_fixture_cabinet_pickup_owner_waiting";
+            if (!exact(crate, silverfish::authored_loot::small_cabinet.actor_class) ||
+                crate->GetLevel() != opening.level.Get() || !stock_fixture_stream_actor(crate, world, 1))
+                return "runtime_crate_fixture_cabinet_pickup_stance_unavailable";
+            eye = zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            const auto position = pawn->K2_GetActorLocation();
+            const auto& expected = opening.position;
+            if (!eye || !(std::hypot(position.X() - expected.X(), position.Y() - expected.Y(), position.Z() - expected.Z())
+                          <= cabinet_pickup_stance_tolerance) ||
+                !(std::hypot((*eye)[0] - opening.eye[0], (*eye)[1] - opening.eye[1], (*eye)[2] - opening.eye[2])
+                  <= cabinet_pickup_stance_tolerance))
+                return std::format("runtime_crate_fixture_cabinet_pickup_stance_waiting\t{:.6f},{:.6f},{:.6f}\t{}",
+                    position.X(), position.Y(), position.Z(), eye
+                        ? std::format("{:.6f},{:.6f},{:.6f}", (*eye)[0], (*eye)[1], (*eye)[2]) : "-");
+        }
         if (verb == "nearby-close" && name.empty()) return stock_runtime_crate_nearby(seat, world, "close", {});
         auto* item = stock_drop_actor(world, name);
         if (!item || !silverfish::native_guest_drop_projection::owns_actor(item))
             return "runtime_crate_fixture_pickup_projection_unavailable";
+        if (cabinet && !exact(item, runtime_cabinet_ammo_class))
+            return "runtime_crate_fixture_cabinet_pickup_item_unavailable";
         if (verb == "nearby-open") return stock_runtime_crate_nearby(seat, world, "open", name);
         if (verb == "nearby-pickup") return stock_runtime_crate_nearby(seat, world, "pickup", name);
 
@@ -667,8 +711,12 @@ namespace
             return "runtime_crate_fixture_pickup_box_unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!center) return "runtime_crate_fixture_pickup_center_unavailable";
-        const bool focus_only = verb.starts_with("pickup-check-");
-        const bool exact_approach = focus_only || verb.starts_with("pickup-press-");
+        if (cabinet_press && !(std::hypot((*center)[0] - opening.pickup_target[0],
+            (*center)[1] - opening.pickup_target[1], (*center)[2] - opening.pickup_target[2]) <= .5))
+            return std::format("runtime_crate_fixture_cabinet_pickup_target_changed\t{:.6f},{:.6f},{:.6f}",
+                (*center)[0], (*center)[1], (*center)[2]);
+        const bool focus_only = cabinet_check || verb.starts_with("pickup-check-");
+        const bool exact_approach = !cabinet && (focus_only || verb.starts_with("pickup-press-"));
         if (exact_approach && session::world_package(world) != stock_crossroads_crate_map)
             return "runtime_crate_fixture_pickup_focus_scope_unavailable";
         const bool approach_only = verb.starts_with("pickup-approach-");
@@ -691,12 +739,26 @@ namespace
             placement = stock_board_approach(seat, local, item, *center, "runtime-crate-pickup-positioned", &next);
             if (approach_only || !placement.starts_with("runtime-crate-pickup-positioned\t")) return placement;
         }
-        else if (verb != "pickup-focus") return "runtime_crate_fixture_pickup_verb_unavailable";
+        else if (!cabinet && verb != "pickup-focus") return "runtime_crate_fixture_pickup_verb_unavailable";
 
         const auto location = pawn->K2_GetActorLocation();
         std::string hit = "none";
         const auto result = focus_only ? silverfish::stock_door_fixture::focus_only(pawn, box, *center, stock_crate_flag, hit)
             : silverfish::stock_door_fixture::press_with_focus(pawn, box, *center, stock_crate_flag, hit);
+        if (cabinet)
+        {
+            if (cabinet_check && result == "stock_focus_matched")
+            {
+                opening.pickup_target = *center;
+                opening.focused = true;
+            }
+            if (cabinet_press && (result == "stock_interact_pressed" || result == "door_fixture_input_owner_changed" ||
+                result == "door_fixture_exact_press_not_recorded")) opening.terminal = true;
+            return std::format("runtime-crate-cabinet-pickup-focus\t{}\t{}\t{:.6f},{:.6f},{:.6f}\t"
+                "{:.6f},{:.6f},{:.6f}\t{:.6f},{:.6f},{:.6f}", result, hit,
+                location.X(), location.Y(), location.Z(), (*center)[0], (*center)[1], (*center)[2],
+                (*eye)[0], (*eye)[1], (*eye)[2]);
+        }
         return std::format("runtime-crate-pickup-focus\t{}\t{}\t{:.1f},{:.1f},{:.1f}\t{:.1f},{:.1f},{:.1f}",
             result, hit, location.X(), location.Y(), location.Z(), (*center)[0], (*center)[1], (*center)[2]);
     }
@@ -896,11 +958,13 @@ namespace
         const auto verb = input.substr(0, divider);
         auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
         if (staged.world.Get() != world) staged = {};
+        if (cabinet_opening_stance.world.Get() != world) cabinet_opening_stance = {};
         if (!host && map == stock_crossroads_crate_map && verb == "cabinet-ground" && argument == "local")
             return runtime_cabinet_ground(pawn);
         if (!host && map == stock_crossroads_crate_map && verb == "stream-observe")
             return readback_streamed_runtime_crate(seat, world, argument);
-        if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-")))
+        if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-") ||
+            (map == stock_crossroads_crate_map && (verb == "cabinet-pickup-check" || verb == "cabinet-pickup-press"))))
             return stock_runtime_crate_pickup(seat, request, world, pawn, verb, argument);
         const bool cabinet = argument == "stream-small-cabinet";
         if (verb == "spawn" && host && !staged.world.Get() &&
@@ -1043,11 +1107,17 @@ namespace
             const auto position = pawn->K2_GetActorLocation();
             const auto rotation = pawn->K2_GetActorRotation();
             auto* camera = object_field(pawn, STR("Camera"));
+            auto* save = object_field(pawn, STR("Save"));
             const auto eye = zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
-            if (!eye || camera->GetOuterPrivate() != pawn) return "runtime_crate_fixture_cabinet_camera_unavailable";
+            if (!eye || camera->GetOuterPrivate() != pawn || !live(save) || !live(seat.driver.Get()))
+                return "runtime_crate_fixture_cabinet_camera_unavailable";
+            const U::FWeakObjectPtr opened_level{actor->GetLevel()};
             std::array<std::string, 2> focus{"-", "-"};
             const auto result = silverfish::stock_door_fixture::press_with_exact_focus(pawn, box, *point,
                 stock_crate_flag, focus);
+            if (result == "stock_interact_pressed")
+                cabinet_opening_stance = {world, pawn, save, seat.driver, camera, opened_level, std::string{argument},
+                    position, *eye};
             return std::format("runtime-crate-cabinet-press\t{}\t{}\t{}\t"
                 "{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}",
                 result, focus[0], focus[1], position.X(), position.Y(), position.Z(),
