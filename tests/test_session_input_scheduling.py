@@ -867,6 +867,92 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guest.gameplay, gameplay)
         self.assertEqual(replies[-1][gameplay_snapshot.DELTA]["changed"][loose.QUEST_FRAME], section)
 
+    async def test_resident_drop_updates_preserve_claims_and_fall_back_without_a_base(self):
+        snapshot, record = gameplay_snapshot, service.native_guest_drop_record
+        epoch = "a" * 32
+        drops = {}
+        for index in range(1, record.MAX_ACTIVE + record.MAX_ACTIVE_ENEMY_PER_MAP + 1):
+            drop_id = f"{index:032x}"
+            enemy = index > record.MAX_ACTIVE
+            row = {
+                "owner": "host" if enemy else "guest", "guid": f"{index:032X}", "quantity": 1, "class_path": record.ITEM,
+                "map": OBSERVATORY, "location": [index * 100, 0, 0], "claim_id": None,
+                "escrow": {"map": OBSERVATORY, "slot": f"SFCoop_{drop_id}"},
+            }
+            if enemy:
+                row["enemy"] = True
+            drops[drop_id] = row
+        stock_drops = service.resident_drops.HostDrops()
+        host = SimpleNamespace(stopping=False, native_guest=False, transitioning=False, zone_epoch=epoch,
+                               map_preflight=None, gameplay_snapshots=snapshot.HostSnapshots(),
+                               authenticated_guest=Mock(return_value=("guest", "guest")),
+                               last_game={"state": "hosting", "map": OBSERVATORY},
+                               party={record.STATE: drops})
+        host.snapshot_for_guest = lambda *_: {
+            "ok": True, "gameplay": {"players": {}, record.STATE: stock_drops.view(host, "guest")},
+            "zone_epoch": host.zone_epoch, "zone": OBSERVATORY, "viewer_role": "guest", "travel_in_progress": False,
+        }
+        requests, replies = [], []
+
+        async def request(payload, *, timeout):
+            requests.append(payload)
+            reply = service.Host.guest_request(host, "capable", payload)
+            frame = service.link._encode_response(reply, snapshot=True)
+            replies.append(service.link._decode_response(frame)["result"])
+            return replies[-1]
+
+        guest = self.guest(AsyncMock(side_effect=request))
+
+        async def refresh():
+            guest.next_snapshot = 0
+            await guest.refresh_gameplay(project=False)
+
+        await refresh()
+        self.assertNotIn(snapshot.DROP_UPDATES, requests[-1])
+        await refresh()
+        self.assertIs(requests[-1][snapshot.DROP_UPDATES], True)
+        reader = snapshot.ClientSnapshots()
+        older_host_reply = replies[-1].copy()
+        older_host_reply.pop(snapshot.DROP_UPDATES)
+        reader.read(older_host_reply)
+
+        legacy_request = {"action": "snapshot", snapshot.BASE: "", snapshot.ROW_UPDATES: True}
+        legacy = service.Host.guest_request(host, "legacy", legacy_request)
+        moved, claimed = tuple(drops)[:2]
+        stock_drops.actors[moved] = epoch, "guest", "the-origin-actor"
+        pose = {"position": [514., 127., 215.], "rotation": [0., 30., 90.], "scale": [1., 1., 1.]}
+        self.assertTrue(stock_drops.move(host, "guest", epoch, native_world_loot.player_drop_identity(moved),
+                                        17, False, pose))
+        drops[claimed].update(claim_id="b" * 32, claimed_by="host")
+        del drops[claimed]["escrow"]
+        await refresh()
+        compact = replies[-1]
+        expected = stock_drops.view(host, "guest")
+        delta = compact[snapshot.DELTA]
+        self.assertEqual(delta[snapshot.ROW_CHANGES][record.STATE], {"changed": {moved: expected[moved]},
+                                                                   "removed": [claimed]})
+        self.assertNotIn(record.STATE, delta["changed"])
+        self.assertEqual(guest.gameplay[record.STATE], expected)
+        with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+            reader.read(compact)
+
+        legacy_request[snapshot.BASE] = legacy[snapshot.REVISION]
+        legacy = service.Host.guest_request(host, "legacy", legacy_request)
+        self.assertEqual(legacy[snapshot.DELTA]["changed"][record.STATE], expected)
+        encode = service.link._encode_response
+        self.assertLess(len(encode(compact, snapshot=True)), len(encode(legacy, snapshot=True)) / 2)
+
+        drops.clear()
+        await refresh()
+        self.assertEqual(replies[-1][snapshot.DELTA]["changed"][record.STATE], {})
+        self.assertEqual(guest.gameplay[record.STATE], {})
+
+        guest.gameplay_snapshots.clear()
+        await refresh()
+        self.assertNotIn(snapshot.BASE, requests[-1])
+        self.assertNotIn(snapshot.DROP_UPDATES, requests[-1])
+        self.assertEqual(replies[-1]["gameplay"][record.STATE], {})
+
     def test_snapshot_rejects_a_world_delta_without_the_host_advertising_it(self):
         client = gameplay_snapshot.ClientSnapshots()
         client.read({"gameplay": {"host_world": {"native_scene": {"game_seconds": 8}}},

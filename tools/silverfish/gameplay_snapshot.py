@@ -13,16 +13,19 @@ DELTA = "gameplay_delta"
 ROW_UPDATES = "gameplay_row_updates"
 WORLD_UPDATES = "gameplay_world_updates"
 PLACEMENT_UPDATES = "gameplay_placement_updates"
+DROP_UPDATES = "gameplay_resident_drop_updates"
 FIELD_UPDATES = "gameplay_field_updates"
 ROW_CHANGES = "rows"
 FIELD_CHANGES = "fields"
 WORLD_SECTION = "host_world"
 _PLACEMENT_SECTION = "native_authored_quest_placements"
+_DROP_SECTION = "native_guest_stack_drops"
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _MAX_PEERS = 16
 _TABLES = {
     WORLD_SECTION: None,
     _PLACEMENT_SECTION: "items",
+    _DROP_SECTION: None,
     "native_loot_rolls": None,
     "native_stock_enemy_loot": None,
     "native_stock_doors": "doors",
@@ -185,10 +188,12 @@ class HostSnapshots:
         self._peers: OrderedDict[tuple[str, str], tuple[_Snapshot, ...]] = OrderedDict()
 
     def encode(self, guest: str, character: str, base: object, reply: dict, *,
-               row_updates=False, world_updates=False, placement_updates=False, field_updates=False) -> dict:
+               row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
+               field_updates=False) -> dict:
         reply[ROW_UPDATES] = True
         reply[WORLD_UPDATES] = True
         reply[PLACEMENT_UPDATES] = True
+        reply[DROP_UPDATES] = True
         reply[FIELD_UPDATES] = True
         if base != "" and not _revision(base):
             # Advertise support without keeping a baseline for a legacy guest.
@@ -209,6 +214,8 @@ class HostSnapshots:
                     if section == WORLD_SECTION and not world_updates:
                         continue
                     if section == _PLACEMENT_SECTION and not placement_updates:
+                        continue
+                    if section == _DROP_SECTION and not drop_updates:
                         continue
                     if patch := _row_patch(section, old[section], changed[section]):
                         rows[section] = patch
@@ -246,6 +253,7 @@ class ClientSnapshots:
         self.row_updates = False
         self.world_updates = False
         self.placement_updates = False
+        self.drop_updates = False
         self.field_updates = False
 
     def _delta(self, reply, scope, revision):
@@ -262,6 +270,7 @@ class ClientSnapshots:
         if sections and (not self.row_updates or not sections.keys() <= _TABLES.keys() & base.keys()
                          or WORLD_SECTION in sections and not self.world_updates
                          or _PLACEMENT_SECTION in sections and not self.placement_updates
+                         or _DROP_SECTION in sections and not self.drop_updates
                          or sections.keys() & (changed.keys() | set(removed))):
             return None
         for section, rows in sections.items():
@@ -307,6 +316,7 @@ class ClientSnapshots:
             self.row_updates = reply.get(ROW_UPDATES) is True
             self.world_updates = self.row_updates and reply.get(WORLD_UPDATES) is True
             self.placement_updates = self.row_updates and reply.get(PLACEMENT_UPDATES) is True
+            self.drop_updates = self.row_updates and reply.get(DROP_UPDATES) is True
             self.field_updates = self.world_updates and reply.get(FIELD_UPDATES) is True
             # Local optimistic actions can edit the displayed view before the next snapshot.
             return _copy_frame(gameplay)
@@ -316,5 +326,6 @@ class ClientSnapshots:
             self.row_updates = reply.get(ROW_UPDATES) is True
             self.world_updates = self.row_updates and reply.get(WORLD_UPDATES) is True
             self.placement_updates = self.row_updates and reply.get(PLACEMENT_UPDATES) is True
+            self.drop_updates = self.row_updates and reply.get(DROP_UPDATES) is True
             self.field_updates = self.world_updates and reply.get(FIELD_UPDATES) is True
         return gameplay

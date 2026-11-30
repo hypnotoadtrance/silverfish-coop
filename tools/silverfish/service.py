@@ -2839,7 +2839,8 @@ class Host:
             native_package_handoff_journal.ACK,
             native_flashlight.GUEST_SOURCE, native_player_avatar.GUEST_LIGHTER, native_player_avatar.GUEST_VISOR,
             gameplay_snapshot.BASE, gameplay_snapshot.ROW_UPDATES, gameplay_snapshot.WORLD_UPDATES,
-            gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.FIELD_UPDATES, native_map_preflight.VOTE,
+            gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.DROP_UPDATES, gameplay_snapshot.FIELD_UPDATES,
+            native_map_preflight.VOTE,
         }:
             if self.map_preflight:
                 self.map_preflight.receive(character, request.get("zone_epoch"), request.get(native_map_preflight.VOTE))
@@ -2885,6 +2886,7 @@ class Host:
                 row_updates=request.get(gameplay_snapshot.ROW_UPDATES) is True,
                 world_updates=request.get(gameplay_snapshot.WORLD_UPDATES) is True,
                 placement_updates=request.get(gameplay_snapshot.PLACEMENT_UPDATES) is True,
+                drop_updates=request.get(gameplay_snapshot.DROP_UPDATES) is True,
                 field_updates=request.get(gameplay_snapshot.FIELD_UPDATES) is True,
             )
         action = request.get("action")
@@ -8018,6 +8020,8 @@ class Client:
                 request[gameplay_snapshot.WORLD_UPDATES] = True
             if self.gameplay_snapshots.placement_updates:
                 request[gameplay_snapshot.PLACEMENT_UPDATES] = True
+            if self.gameplay_snapshots.drop_updates:
+                request[gameplay_snapshot.DROP_UPDATES] = True
             if self.gameplay_snapshots.field_updates:
                 request[gameplay_snapshot.FIELD_UPDATES] = True
         if active:
