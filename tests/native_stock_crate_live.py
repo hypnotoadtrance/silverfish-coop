@@ -781,8 +781,8 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
                 assert result in {"door_fixture_stock_focus_missed_exact_knob", "door_fixture_guest_not_at_knob"}, raw
                 if not before or clock() >= deadline:
                     break
-                # Stock ClearLoot can animate the lid after the projected item is visible.
-                verb = "pickup-check"
+                # Reuse the collision-checked stance while the stock lid opens. The host can
+                # restore its staged guest position between samples.
                 await asyncio.sleep(.08)
             if selected:
                 break
@@ -861,6 +861,7 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
     runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll, "projected": sorted(projected)})
     if stream:
         focus_before = await streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, "before-hide")
+        assert focus_before, "The Toolbox item had no exact stock pickup focus before hiding the level"
         away = await wait_message(shared, f"b-{stem}-hide-ready.json", identity)
         await await_stock_guest_prop_approach(client, away["position"], identity=identity, tolerance=35,
                                               label="a safe pose outside the streamed crate level")
