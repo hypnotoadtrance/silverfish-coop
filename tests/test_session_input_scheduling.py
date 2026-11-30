@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
@@ -2571,6 +2572,40 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         await client.refresh_gameplay(project=False)
         self.assertEqual(client.gameplay, {door.KEY: delta, "host_world": {"clock": 9}})
         self.assertEqual(client.transport.request.await_count, 2)
+
+    async def test_native_host_subscribes_its_request_wait_to_the_stock_mailbox(self):
+        host = service.Host.__new__(service.Host)
+        host.last_game = {service.NATIVE_RESIDENT_HOST_STATUS: True}
+        host.native_loot_input = True
+        host.native_request_ready = asyncio.Event()
+        host.mindcore_carry = None
+        host.stock_doors = Mock()
+        transport = object()
+        entered = []
+
+        @contextlib.asynccontextmanager
+        async def watch(subscriber):
+            self.assertIs(subscriber, host.native_request_ready)
+            entered.append(True)
+            try:
+                subscriber.set()
+                yield asyncio.Event()
+            finally:
+                entered.pop()
+
+        async def run(bridge, active_transport, *, pause_exit, native_input_wake):
+            self.assertIs(bridge.local_bridge.resident_crate_input_wake, watch)
+            self.assertIs(active_transport, transport)
+            self.assertIsNone(pause_exit)
+            self.assertTrue(native_input_wake)
+            self.assertTrue(entered and host.native_request_ready.is_set())
+
+        host.run_resident_host = AsyncMock(side_effect=run)
+        bridge = SimpleNamespace(local_bridge=SimpleNamespace(resident_crate_input_wake=watch))
+        await host.run(bridge, transport)
+        host.run_resident_host.assert_awaited_once()
+        self.assertFalse(entered)
+        self.assertIsNone(host.prop_carry_bridge)
 
     async def test_bridge_idle_wait_wakes_for_a_host_request_without_local_input(self):
         with TemporaryDirectory() as temporary:

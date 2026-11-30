@@ -1675,6 +1675,9 @@ class Bridge:
     def resident_host_crate_ready(self):
         return bool(self._local_resident_host_crate_presses)
 
+    def resident_placed_pickup_ready(self):
+        return bool(self._local_resident_placed_presses)
+
     def resident_placed_pickup_presses(self, *, host=False):
         presses = []
         for raw in self._take_local_inputs(self._local_resident_placed_presses):

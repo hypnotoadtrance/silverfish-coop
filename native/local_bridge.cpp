@@ -9955,9 +9955,10 @@ extern "C" __declspec(dllexport) int SilverfishBridgeInputReadyV1()
 extern "C" __declspec(dllexport) std::uint64_t SilverfishBridgeStartResidentCrateInputWakeV1()
 {
     std::lock_guard lock(mutex);
-    if (!attached || coop_lua_registered || native_resident_retiring ||
-        (native_resident_owner != ResidentOwner::guest && native_resident_pending != ResidentOwner::guest)) return 0;
-    return resident_crate_input_wake.start();
+    const auto role = native_resident_owner != ResidentOwner::none ? native_resident_owner : native_resident_pending;
+    if (!attached || coop_lua_registered || native_resident_retiring || role == ResidentOwner::none) return 0;
+    using Seat = silverfish::local_bridge::ResidentCrateInputWake::Seat;
+    return resident_crate_input_wake.start(role == ResidentOwner::host ? Seat::host : Seat::guest);
 }
 
 extern "C" __declspec(dllexport) int SilverfishBridgeWaitResidentCrateInputWakeV1(

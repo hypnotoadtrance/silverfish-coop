@@ -8,12 +8,13 @@ int main()
 {
     using namespace std::chrono_literals;
     silverfish::local_bridge::ResidentCrateInputWake wake;
+    using Seat = decltype(wake)::Seat;
     std::mutex mutex;
     std::uint64_t token{}, cursor{};
     {
         std::unique_lock lock(mutex);
-        token = wake.start();
-        assert(token && !wake.start());
+        token = wake.start(Seat::guest);
+        assert(token && !wake.start(Seat::host));
         wake.published("native-stock-door-press\t1");
         assert(wake.wait(lock, token, cursor, 0ms) == 0);
         wake.published("native-resident-crate-press\t1");
@@ -50,12 +51,16 @@ int main()
     {
         std::unique_lock lock(mutex);
         wake.detach();
-        const auto replacement = wake.start();
+        const auto replacement = wake.start(Seat::host);
         assert(replacement && replacement != token);
         wake.retire(token);
         wake.published("native-resident-crate-press\t1");
+        wake.published("native-resident-placed-pickup-guest\t2");
         std::uint64_t next{};
-        assert(wake.wait(lock, replacement, next, 0ms) == 1 && next == 1);
+        assert(wake.wait(lock, replacement, next, 0ms) == 0 && next == 0);
+        wake.published("native-resident-crate-host\t3");
+        wake.published("native-resident-placed-pickup-host\t4");
+        assert(wake.wait(lock, replacement, next, 0ms) == 1 && next == 2);
         wake.retire(replacement);
         assert(wake.wait(lock, replacement, next, 0ms) == -1);
     }

@@ -5228,7 +5228,12 @@ class Host:
                 self, bridge, transport, footsteps=footstep_io))
                            if pose_link else None)
             try:
-                await self.run_resident_host(bridge, transport, pause_exit=pause_exit)
+                mailbox = bridge.local_bridge
+                wake = (mailbox.resident_crate_input_wake(self.native_request_ready)
+                        if mailbox is not None and self.native_loot_input else contextlib.nullcontext())
+                async with wake as ready:
+                    await self.run_resident_host(bridge, transport, pause_exit=pause_exit,
+                                                 native_input_wake=ready is not None)
             finally:
                 self.prop_carry_bridge = None
                 if self.mindcore_carry:
@@ -5567,8 +5572,13 @@ class Host:
                 self._resident_transport_retry_at = time.monotonic() + 2
                 break
 
-    async def run_resident_host(self, bridge: Bridge, transport, *, pause_exit=None) -> None:
+    async def run_resident_host(self, bridge: Bridge, transport, *, pause_exit=None, native_input_wake=False) -> None:
         board = native_wire_board.WireBoardView(bridge, self.control) if self.wire_board_enabled else None
+
+        def stock_input_ready():
+            # Other collectors may have drained the native FIFO into the shared demultiplexer.
+            return (bridge.resident_host_crate_ready()
+                    or (not self.resident_placed_pickups.pending and bridge.resident_placed_pickup_ready()))
 
         async def end_session(_operation):
             return await self.end_session(bridge, transport)
@@ -5581,6 +5591,9 @@ class Host:
         while not self.stopping:
             if bridge.process.poll() is not None:
                 raise RuntimeError(f"Host game exited with code {bridge.process.returncode}")
+            if native_input_wake and self.native_requests.empty():
+                # Consume the last stock pulse before this pass drains its input.
+                self.native_request_ready.clear()
             await self.observe(bridge, transport)
             if self.party.get(native_loot.STATE_KEY):
                 try:
@@ -5670,7 +5683,8 @@ class Host:
             if not self.stopping:
                 await bridge.wait_for_interaction(
                     .25, wake_event=self.native_request_ready,
-                    wake_if=bridge.resident_host_crate_ready if self.native_loot_input else None,
+                    wake_if=(stock_input_ready if native_input_wake else
+                             bridge.resident_host_crate_ready if self.native_loot_input else None),
                 )
 
     async def run_session(self, bridge: Bridge, transport, invites, *, pause_exit=None) -> None:

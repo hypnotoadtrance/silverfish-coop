@@ -12,9 +12,12 @@ namespace silverfish::local_bridge
     class ResidentCrateInputWake
     {
     public:
-        std::uint64_t start()
+        enum class Seat { guest, host };
+
+        std::uint64_t start(Seat seat)
         {
             if (token_) return 0;
+            seat_ = seat;
             if (!++last_token_) ++last_token_;
             revision_ = 0;
             return token_ = last_token_;
@@ -34,14 +37,17 @@ namespace silverfish::local_bridge
 
         void published(std::string_view record)
         {
-            if (token_ && (record.starts_with("native-resident-crate-press\t") ||
-                           record.starts_with("native-resident-lockpick-input\t") ||
-                           record.starts_with("native-resident-world-loot-press\t") ||
-                           record.starts_with("native-resident-placed-pickup-guest\t")))
-            {
-                ++revision_;
-                changed_.notify_one();
-            }
+            if (!token_) return;
+            const bool relevant = seat_ == Seat::host
+                ? record.starts_with("native-resident-crate-host\t") ||
+                  record.starts_with("native-resident-placed-pickup-host\t")
+                : record.starts_with("native-resident-crate-press\t") ||
+                  record.starts_with("native-resident-lockpick-input\t") ||
+                  record.starts_with("native-resident-world-loot-press\t") ||
+                  record.starts_with("native-resident-placed-pickup-guest\t");
+            if (!relevant) return;
+            ++revision_;
+            changed_.notify_one();
         }
 
         int wait(std::unique_lock<std::mutex>& lock, std::uint64_t token, std::uint64_t& cursor,
@@ -56,6 +62,7 @@ namespace silverfish::local_bridge
 
     private:
         std::condition_variable changed_;
+        Seat seat_{Seat::guest};
         std::uint64_t last_token_{}, token_{}, revision_{};
     };
 }
