@@ -252,6 +252,22 @@ namespace
         return std::format("stock_drop_waiting_nearby_floor_actor\t{}", displayed.size());
     }
 
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+    std::string stock_runtime_crate_nearby(const Seat& seat, U::UWorld* world,
+        std::string_view verb, std::string_view actor)
+    {
+        if (verb != "pickup") return stock_drop_menu_state(seat, verb);
+        const MerchantItems items;
+        if (!items.valid()) return "runtime_crate_fixture_nearby_item_schema_unavailable";
+        constexpr std::string_view nearby_row{"stock-drop-nearby\t"};
+        const auto visible = stock_drop_observe(seat, items, world, "nearby", actor);
+        if (!visible.starts_with(nearby_row)) return visible;
+        const auto result = stock_drop_observe(seat, items, world, "pickup", actor);
+        return result == "stock-drop-pickup-pressed"
+            ? std::format("runtime-crate-nearby-pickup\t{}", std::string_view{visible}.substr(nearby_row.size())) : result;
+    }
+#endif
+
     std::string stock_inventory_drop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());

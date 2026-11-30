@@ -9,6 +9,8 @@
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+    std::string_view press_with_focus(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&,
+        const char*, std::string&);
 }
 
 namespace
@@ -20,6 +22,10 @@ namespace
 
     bool stock_fixture_publish_guest_pose(const Seat&, U::AActor*);
     bool stock_fixture_restore_guest_pose(const Seat&, U::AActor*, const U::FVector&, const U::FRotator&);
+    std::string stock_board_approach(const Seat&, const ZoneFixtureRequest&, U::AActor*, const FixtureVector&,
+        std::string_view, std::size_t*);
+    U::AActor* stock_drop_actor(U::UWorld*, std::string_view);
+    std::string stock_runtime_crate_nearby(const Seat&, U::UWorld*, std::string_view, std::string_view);
 
     struct CrossroadsCrateStage
     {
@@ -436,6 +442,40 @@ namespace
         U::FRotator facing;
     } runtime_crate_fixture;
 
+    std::string stock_runtime_crate_pickup(const Seat& seat, const ZoneFixtureRequest& request, U::UWorld* world,
+        U::AActor* pawn, std::string_view verb, std::string_view name)
+    {
+        if (verb == "nearby-close" && name.empty()) return stock_runtime_crate_nearby(seat, world, "close", {});
+        auto* item = stock_drop_actor(world, name);
+        if (!item || !silverfish::native_guest_drop_projection::owns_actor(item))
+            return "runtime_crate_fixture_pickup_projection_unavailable";
+        if (verb == "nearby-open") return stock_runtime_crate_nearby(seat, world, "open", name);
+        if (verb == "nearby-pickup") return stock_runtime_crate_nearby(seat, world, "pickup", name);
+
+        auto* box = object_field(item, STR("Box"));
+        if (!exact(box, stock_box_type) || box->GetOuterPrivate() != item)
+            return "runtime_crate_fixture_pickup_box_unavailable";
+        const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!center) return "runtime_crate_fixture_pickup_center_unavailable";
+        const bool approach_only = verb.starts_with("pickup-approach-");
+        const auto side = approach_only ? verb.substr(16) : verb.starts_with("pickup-focus-") ? verb.substr(13) : "";
+        std::string placement = "current";
+        if (side.size() == 1 && side.front() >= '0' && side.front() <= '3')
+        {
+            std::size_t next = static_cast<std::size_t>(side.front() - '0');
+            ZoneFixtureRequest local{request.token, "local", request.action, request.serial};
+            placement = stock_board_approach(seat, local, item, *center, "runtime-crate-pickup-positioned", &next);
+            if (approach_only || !placement.starts_with("runtime-crate-pickup-positioned\t")) return placement;
+        }
+        else if (verb != "pickup-focus") return "runtime_crate_fixture_pickup_verb_unavailable";
+
+        std::string hit = "none";
+        const auto result = silverfish::stock_door_fixture::press_with_focus(pawn, box, *center, stock_crate_flag, hit);
+        const auto location = pawn->K2_GetActorLocation();
+        return std::format("runtime-crate-pickup-focus\t{}\t{}\t{:.1f},{:.1f},{:.1f}\t{:.1f},{:.1f},{:.1f}",
+            result, hit, location.X(), location.Y(), location.Z(), (*center)[0], (*center)[1], (*center)[2]);
+    }
+
     std::string spawn_runtime_crate_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn)
     {
         const auto path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
@@ -518,6 +558,8 @@ namespace
         const auto verb = input.substr(0, divider);
         const auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
         if (staged.world.Get() != world) staged = {};
+        if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-")))
+            return stock_runtime_crate_pickup(seat, request, world, pawn, verb, argument);
         if (verb == "spawn" && host && argument.empty() && !staged.world.Get())
             return spawn_runtime_crate_fixture(seat, world, pawn);
         if (verb == "destroy" && host && argument.empty())

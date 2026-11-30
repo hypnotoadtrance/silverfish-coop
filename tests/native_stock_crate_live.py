@@ -394,6 +394,66 @@ def select_claim(roll):
     return item, native_world_loot.crate_identity(roll["id"], item["guid"])
 
 
+async def press_runtime_crate_pickup(shared, fixture, identity, actor):
+    attempts = []
+    clock = asyncio.get_running_loop().time
+
+    async def action(verb):
+        requested = time.time()
+        raw = await fixture.action(197, verb if verb == "nearby-close" else f"{verb}|{actor}")
+        result = raw.decode("ascii", errors="backslashreplace")
+        attempts.append({"input": verb, "result": result})
+        return requested, result
+
+    async def menu(verb):
+        deadline = clock() + 2
+        expected = "stock-drop-menu\t" + verb.removeprefix("nearby-")
+        while True:
+            _, result = await action(verb)
+            if result == expected:
+                return
+            assert result.startswith("stock_drop_waiting_inventory_") and clock() < deadline, result
+            await asyncio.sleep(.10)
+
+    try:
+        for verb in ("pickup-focus", *(f"pickup-focus-{side}" for side in range(4))):
+            requested, result = await action(verb)
+            if result == "board_fixture_exact_floor_unavailable":
+                continue
+            tag, *fields = result.split("\t")
+            assert tag == "runtime-crate-pickup-focus" and len(fields) == 4, result
+            if fields[0] == PRESSED.decode("ascii"):
+                return requested, "interact"
+            assert fields[0] in {"door_fixture_stock_focus_missed_exact_knob", "door_fixture_guest_not_at_knob"}, result
+
+        for side in (None, 1, 3):
+            if side is not None:
+                _, positioned = await action(f"pickup-approach-{side}")
+                if positioned == "board_fixture_exact_floor_unavailable":
+                    continue
+                assert positioned.startswith("runtime-crate-pickup-positioned\t"), positioned
+            try:
+                await menu("nearby-open")
+                deadline = clock() + 1
+                while True:
+                    requested, result = await action("nearby-pickup")
+                    if result.startswith("runtime-crate-nearby-pickup\t"):
+                        _, guid, count = result.split("\t")
+                        assert native_loot.valid_guid(guid) and int(count) >= 0, result
+                        return requested, "nearby"
+                    assert result.startswith("stock_drop_waiting_nearby_"), result
+                    if clock() >= deadline:
+                        break
+                    await asyncio.sleep(.10)
+            finally:
+                await menu("nearby-close")
+        raise AssertionError(f"The exact projected Toolbox item could not be reached by stock input: {attempts!r}")
+    finally:
+        runtime.write_json(shared / "a-stock-runtime-crate-pickup-input.json", {
+            **identity, "actor": actor, "attempts": attempts,
+        })
+
+
 async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", roll=None):
     if roll is None:
         roll = runtime.read_json(shared / "a-stock-crate-adopted.json")["roll"]
@@ -423,9 +483,13 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
         return None
 
     async with sample_guest_ticks(fixture) as sample:
-        requested = time.time()
-        pressed = await fixture.action(13, replica["actor"])
-        assert pressed == PRESSED, pressed
+        if stem == "stock-runtime-crate":
+            requested, input_source = await press_runtime_crate_pickup(shared, fixture, identity, replica["actor"])
+        else:
+            requested = time.time()
+            pressed = await fixture.action(13, replica["actor"])
+            assert pressed == PRESSED, pressed
+            input_source = "interact"
         applied = await wait_message(shared, f"b-{stem}-claim-accepted.json", identity, timeout=12)
         claim = applied["claim"]
         assert claim["guid"] == item["guid"] and claim["claimed_by"] == identity["character"]
@@ -441,7 +505,7 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
             event = await wait_for(pickup_event, "the exact typed guest stock pickup result", timeout=8)
             sample["input_to_inventory_applied_ms"] = elapsed_ms(requested, event["time_unix"])
     evidence = {"projected_actor": replica["actor"], "projection_epoch": projection_epoch, "retired": True,
-                "timing": sample, "claim_operation": claim["operation_id"], "crate": crate}
+                "timing": sample, "claim_operation": claim["operation_id"], "crate": crate, "input_source": input_source}
     if guid:
         assert event["outcome"] in {"added", "present", "merged"}
         tag, _, text = (await fixture.action(14, guid)).partition(b"\t")
@@ -555,7 +619,7 @@ async def guest_runtime(shared, fixture, client, identity):
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-runtime-crate-proof.json", {
         **identity, "verified": True, "roll": roll, "projected": sorted(projected), "stale_report_refused": True,
-        "claim_operation": claim["claim_operation"], "pid": client.bridge.process.pid,
+        "claim_operation": claim["claim_operation"], "pid": client.bridge.process.pid, "pickup_input": claim["input_source"],
     })
 
 
